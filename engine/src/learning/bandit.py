@@ -1,0 +1,232 @@
+"""
+Ralph Trades V3 - Thompson Sampling (Multi-Armed Bandit)
+
+Selects which strategy type to test next, balancing:
+- Exploitation: Test strategies that have historically worked
+- Exploration: Try uncertain strategies to learn
+"""
+
+import numpy as np
+from typing import Optional
+from dataclasses import dataclass
+
+import structlog
+
+log = structlog.get_logger()
+
+
+@dataclass
+class BanditArm:
+    """A single arm (strategy/instrument/regime combo) in the bandit."""
+
+    strategy_type_id: str
+    instrument_id: str
+    regime_id: int
+    alpha: float = 1.0  # Beta distribution param (successes + 1)
+    beta: float = 1.0  # Beta distribution param (failures + 1)
+    total_trials: int = 0
+    total_wins: int = 0
+
+    @property
+    def win_rate(self) -> float:
+        """Estimated win rate."""
+        if self.total_trials == 0:
+            return 0.5
+        return self.total_wins / self.total_trials
+
+    @property
+    def uncertainty(self) -> float:
+        """Measure of uncertainty (wider distribution = more uncertain)."""
+        return 1.0 / (self.alpha + self.beta)
+
+    def sample(self) -> float:
+        """
+        Sample from the Beta distribution.
+        Higher values mean we think this arm is more likely to succeed.
+        """
+        return np.random.beta(self.alpha, self.beta)
+
+    def update(self, success: bool):
+        """Update the distribution after observing a result."""
+        if success:
+            self.alpha += 1.0
+            self.total_wins += 1
+        else:
+            self.beta += 1.0
+        self.total_trials += 1
+
+
+class ThompsonSampler:
+    """
+    Thompson Sampling for strategy/instrument selection.
+
+    Maintains a Beta distribution for each (strategy_type, instrument, regime) combo.
+    Selects the next combo to test by sampling from each distribution
+    and picking the one with the highest sample.
+    """
+
+    def __init__(self):
+        self.arms: dict[tuple[str, str, int], BanditArm] = {}
+
+    def _get_key(
+        self, strategy_type_id: str, instrument_id: str, regime_id: int
+    ) -> tuple:
+        return (strategy_type_id, instrument_id, regime_id)
+
+    def get_or_create_arm(
+        self, strategy_type_id: str, instrument_id: str, regime_id: int
+    ) -> BanditArm:
+        """Get existing arm or create a new one with uniform prior."""
+        key = self._get_key(strategy_type_id, instrument_id, regime_id)
+
+        if key not in self.arms:
+            self.arms[key] = BanditArm(
+                strategy_type_id=strategy_type_id,
+                instrument_id=instrument_id,
+                regime_id=regime_id,
+            )
+
+        return self.arms[key]
+
+    def load_from_db(self, weights: list[dict]):
+        """
+        Load bandit weights from database.
+
+        Args:
+            weights: List of dicts with keys: strategy_type_id, instrument_id,
+                    regime_id, alpha, beta, total_trials, total_wins
+        """
+        for w in weights:
+            key = self._get_key(
+                w["strategy_type_id"], w["instrument_id"], w["regime_id"]
+            )
+            self.arms[key] = BanditArm(
+                strategy_type_id=w["strategy_type_id"],
+                instrument_id=w["instrument_id"],
+                regime_id=w["regime_id"],
+                alpha=w["alpha"],
+                beta=w["beta"],
+                total_trials=w["total_trials"],
+                total_wins=w["total_wins"],
+            )
+
+        log.info("bandit_loaded", n_arms=len(self.arms))
+
+    def select_strategy(
+        self,
+        instrument_id: str,
+        regime_id: int,
+        available_strategies: list[str],
+        exclude_exhausted: Optional[set[str]] = None,
+    ) -> str:
+        """
+        Select the next strategy type to test for a given instrument/regime.
+
+        Args:
+            instrument_id: The instrument we're testing on
+            regime_id: The current market regime
+            available_strategies: List of strategy type IDs to choose from
+            exclude_exhausted: Strategy types that have been fully explored
+
+        Returns:
+            The strategy_type_id to test next
+        """
+        if exclude_exhausted:
+            available_strategies = [
+                s for s in available_strategies if s not in exclude_exhausted
+            ]
+
+        if not available_strategies:
+            raise ValueError("No strategies available to select")
+
+        samples = {}
+
+        for strategy_id in available_strategies:
+            arm = self.get_or_create_arm(strategy_id, instrument_id, regime_id)
+            samples[strategy_id] = arm.sample()
+
+        selected = max(samples, key=samples.get)
+
+        log.debug(
+            "bandit_selected",
+            instrument=instrument_id,
+            regime=regime_id,
+            selected=selected,
+            sample_value=samples[selected],
+        )
+
+        return selected
+
+    def select_instrument(
+        self, available_instruments: list[str], regime_id: int, strategy_type_id: str
+    ) -> str:
+        """
+        Select the next instrument to test for a given strategy/regime.
+
+        This allows the system to naturally gravitate toward instruments
+        where strategies are working.
+        """
+        samples = {}
+
+        for instrument_id in available_instruments:
+            arm = self.get_or_create_arm(strategy_type_id, instrument_id, regime_id)
+            samples[instrument_id] = arm.sample()
+
+        return max(samples, key=samples.get)
+
+    def update(
+        self, strategy_type_id: str, instrument_id: str, regime_id: int, success: bool
+    ):
+        """
+        Update the bandit after observing a result.
+
+        Args:
+            strategy_type_id: The strategy that was tested
+            instrument_id: The instrument it was tested on
+            regime_id: The regime during the test
+            success: Whether the strategy passed filters
+        """
+        arm = self.get_or_create_arm(strategy_type_id, instrument_id, regime_id)
+        arm.update(success)
+
+        log.debug(
+            "bandit_updated",
+            strategy=strategy_type_id,
+            instrument=instrument_id,
+            regime=regime_id,
+            success=success,
+            new_alpha=arm.alpha,
+            new_beta=arm.beta,
+        )
+
+    def get_stats(self) -> dict:
+        """Get summary statistics for all arms."""
+        return {
+            "total_arms": len(self.arms),
+            "total_trials": sum(a.total_trials for a in self.arms.values()),
+            "total_wins": sum(a.total_wins for a in self.arms.values()),
+            "arms_with_trials": sum(
+                1 for a in self.arms.values() if a.total_trials > 0
+            ),
+        }
+
+    def get_top_arms(self, n: int = 10) -> list[BanditArm]:
+        """Get the top N arms by estimated win rate."""
+        arms_with_trials = [a for a in self.arms.values() if a.total_trials >= 5]
+        sorted_arms = sorted(arms_with_trials, key=lambda a: a.win_rate, reverse=True)
+        return sorted_arms[:n]
+
+    def export_to_db_format(self) -> list[dict]:
+        """Export arms to database format for persistence."""
+        return [
+            {
+                "strategy_type_id": arm.strategy_type_id,
+                "instrument_id": arm.instrument_id,
+                "regime_id": arm.regime_id,
+                "alpha": arm.alpha,
+                "beta": arm.beta,
+                "total_trials": arm.total_trials,
+                "total_wins": arm.total_wins,
+            }
+            for arm in self.arms.values()
+        ]

@@ -1,0 +1,202 @@
+"""
+Ralph Trades V3 - Deflated Sharpe Ratio
+
+Prevents false positives by adjusting the required Sharpe ratio
+based on the number of trials conducted.
+
+Based on: "The Deflated Sharpe Ratio: Correcting for Selection Bias,
+Backtest Overfitting, and Non-Normality" by Marcos Lopez de Prado (2014)
+"""
+
+import numpy as np
+from scipy import stats
+from typing import Optional
+from dataclasses import dataclass
+
+import structlog
+
+log = structlog.get_logger()
+
+
+@dataclass
+class DSRResult:
+    """Result of Deflated Sharpe Ratio calculation."""
+
+    observed_sharpe: float
+    deflated_sharpe: float
+    minimum_required: float
+    n_trials: int
+    is_significant: bool
+    probability_of_skill: float
+
+
+def deflated_sharpe_ratio(
+    observed_sharpe: float,
+    n_trials: int,
+    sharpe_std: float = 1.0,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
+    n_observations: int = 252,
+) -> DSRResult:
+    """
+    Calculate the probability that an observed Sharpe ratio is genuine skill
+    rather than luck from multiple testing.
+
+    Args:
+        observed_sharpe: The Sharpe ratio of the strategy
+        n_trials: Number of backtests/strategies tried
+        sharpe_std: Standard deviation of Sharpe ratios across trials
+        skewness: Skewness of returns (0 for normal)
+        kurtosis: Kurtosis of returns (3 for normal)
+        n_observations: Number of return observations
+
+    Returns:
+        DSRResult with deflated metrics
+    """
+    if n_trials <= 1:
+        return DSRResult(
+            observed_sharpe=observed_sharpe,
+            deflated_sharpe=observed_sharpe,
+            minimum_required=0.0,
+            n_trials=n_trials,
+            is_significant=observed_sharpe > 1.0,
+            probability_of_skill=1.0 if observed_sharpe > 1.0 else 0.5,
+        )
+
+    # Expected maximum Sharpe under null hypothesis
+    # E[max(Z)] ≈ sqrt(2 * log(N)) - (log(log(N)) + log(4π)) / (2 * sqrt(2 * log(N)))
+    log_n = np.log(n_trials)
+    expected_max = sharpe_std * (
+        np.sqrt(2 * log_n)
+        - (np.log(log_n) + np.log(4 * np.pi)) / (2 * np.sqrt(2 * log_n))
+    )
+
+    # Standard error of Sharpe ratio
+    # SE(SR) = sqrt((1 + 0.5*SR^2 - γ3*SR + (γ4-3)/4 * SR^2) / (T-1))
+    se_sharpe = np.sqrt(
+        (
+            1
+            + 0.5 * observed_sharpe**2
+            - skewness * observed_sharpe
+            + ((kurtosis - 3) / 4) * observed_sharpe**2
+        )
+        / max(n_observations - 1, 1)
+    )
+
+    # Probability that observed Sharpe exceeds expected max under null
+    # This is the "Probabilistic Sharpe Ratio" deflated for multiple testing
+    if se_sharpe > 0:
+        z_score = (observed_sharpe - expected_max) / se_sharpe
+        prob_skill = stats.norm.cdf(z_score)
+    else:
+        prob_skill = 1.0 if observed_sharpe > expected_max else 0.0
+
+    # Deflated Sharpe: The Sharpe that would be expected given N trials
+    deflated = observed_sharpe - expected_max
+
+    # Minimum required Sharpe for significance at 95% confidence
+    min_required = expected_max + 1.645 * se_sharpe
+
+    is_significant = observed_sharpe > min_required and prob_skill > 0.95
+
+    log.debug(
+        "dsr_calculated",
+        observed=observed_sharpe,
+        deflated=deflated,
+        min_required=min_required,
+        n_trials=n_trials,
+        prob_skill=prob_skill,
+        is_significant=is_significant,
+    )
+
+    return DSRResult(
+        observed_sharpe=observed_sharpe,
+        deflated_sharpe=deflated,
+        minimum_required=min_required,
+        n_trials=n_trials,
+        is_significant=is_significant,
+        probability_of_skill=prob_skill,
+    )
+
+
+def minimum_sharpe_required(
+    n_trials: int, confidence: float = 0.95, sharpe_std: float = 1.0
+) -> float:
+    """
+    Calculate the minimum Sharpe ratio required to be statistically significant
+    given the number of trials conducted.
+
+    This is a simplified version for quick filtering.
+
+    Args:
+        n_trials: Number of backtests/strategies tried
+        confidence: Desired confidence level (default 0.95)
+        sharpe_std: Standard deviation of Sharpe ratios
+
+    Returns:
+        Minimum Sharpe ratio required
+    """
+    if n_trials <= 1:
+        return 1.0
+
+    # Expected max under null
+    log_n = np.log(n_trials)
+    expected_max = sharpe_std * (
+        np.sqrt(2 * log_n)
+        - (np.log(log_n) + np.log(4 * np.pi)) / (2 * np.sqrt(2 * log_n))
+    )
+
+    # Add margin for confidence
+    z_conf = stats.norm.ppf(confidence)
+
+    return expected_max + z_conf * 0.1  # 0.1 is approximate SE
+
+
+def get_hurdle_table(max_trials: int = 10000) -> dict[int, float]:
+    """
+    Generate a lookup table of minimum Sharpe requirements.
+
+    Useful for quick lookups without recalculation.
+    """
+    trial_counts = [1, 10, 50, 100, 500, 1000, 5000, 10000]
+    trial_counts = [t for t in trial_counts if t <= max_trials]
+
+    return {n: round(minimum_sharpe_required(n), 2) for n in trial_counts}
+
+
+# Pre-computed hurdle table for common trial counts
+SHARPE_HURDLES = {
+    1: 1.0,
+    10: 1.5,
+    50: 1.9,
+    100: 2.1,
+    500: 2.5,
+    1000: 2.7,
+    5000: 3.1,
+    10000: 3.3,
+}
+
+
+def quick_hurdle(n_trials: int) -> float:
+    """
+    Quick lookup of Sharpe hurdle from pre-computed table.
+    Uses linear interpolation between known values.
+    """
+    if n_trials <= 1:
+        return 1.0
+
+    sorted_keys = sorted(SHARPE_HURDLES.keys())
+
+    # Find surrounding values
+    lower_key = max(k for k in sorted_keys if k <= n_trials)
+    upper_key = min((k for k in sorted_keys if k > n_trials), default=sorted_keys[-1])
+
+    if lower_key == upper_key:
+        return SHARPE_HURDLES[lower_key]
+
+    # Linear interpolation
+    lower_val = SHARPE_HURDLES[lower_key]
+    upper_val = SHARPE_HURDLES[upper_key]
+
+    ratio = (n_trials - lower_key) / (upper_key - lower_key)
+    return lower_val + ratio * (upper_val - lower_val)

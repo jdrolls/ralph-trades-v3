@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""
+Ralph Trades V3 - Main Engine Entry Point
+
+The self-learning strategy discovery loop.
+"""
+
+import asyncio
+import random
+import signal
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Optional, Any
+import json
+
+import numpy as np
+import structlog
+
+# Add parent to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from src.config import get_settings
+from src.utils.logging import configure_logging, RunContext
+from src.utils.hashing import hash_params
+from src.learning import (
+    ThompsonSampler,
+    OptimizerCache,
+    create_default_detector,
+    quick_hurdle,
+    deflated_sharpe_ratio,
+)
+from src.core.apex import evaluate_strategy_for_apex
+from src.database.connection import get_db
+from src.database.models import (
+    Instrument,
+    StrategyType,
+    Run,
+    BanditWeight,
+    OptimizerState,
+    RegimeHistory,
+    Winner,
+    Regime,
+)
+
+
+settings = get_settings()
+log = structlog.get_logger()
+
+# Global shutdown flag
+shutdown_requested = False
+
+
+def handle_shutdown(signum, frame):
+    """Handle graceful shutdown."""
+    global shutdown_requested
+    log.info("shutdown_requested", signal=signum)
+    shutdown_requested = True
+
+
+def convert_numpy_types(obj: Any) -> Any:
+    """Convert numpy types to Python native types for JSON serialization."""
+    if isinstance(obj, np.integer):
+        return int(obj)
+    elif isinstance(obj, np.floating):
+        return float(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {k: convert_numpy_types(v) for k, v in obj.items()}
+    elif isinstance(obj, (list, tuple)):
+        return [convert_numpy_types(item) for item in obj]
+    return obj
+
+
+class RalphEngine:
+    """
+    The main Ralph V3 engine.
+
+    Orchestrates the self-learning strategy discovery loop:
+    1. Regime Detection - What is the market doing?
+    2. Strategy Selection - Which strategy type to test? (Thompson Sampling)
+    3. Parameter Suggestion - What parameters to use? (Bayesian Optimization)
+    4. Deduplication - Have we tested this before?
+    5. Backtest Execution - Run the pessimistic backtest
+    6. Learning - Update bandit and optimizer
+    7. Validation - Apply DSR to winners
+    """
+
+    def __init__(self):
+        self.settings = get_settings()
+        self.bandit = ThompsonSampler()
+        self.optimizer_cache = OptimizerCache()
+        self.regime_detector = create_default_detector()
+
+        # Cache for database entities (stored as dicts to avoid SQLAlchemy detached instances)
+        self.instruments: list[dict] = []
+        self.strategy_types: list[dict] = []
+        self.regimes: dict[str, int] = {}  # name -> id
+
+        # Stats
+        self.runs_this_session = 0
+        self.winners_this_session = 0
+        self.start_time = datetime.now()
+
+    def load_from_database(self):
+        """Load instruments, strategies, and bandit weights from database."""
+        with get_db() as db:
+            # Load instruments - convert to dicts to avoid detached instance errors
+            instruments = db.query(Instrument).filter(Instrument.active == True).all()
+            self.instruments = [
+                {"id": i.id, "symbol": i.symbol, "description": i.description}
+                for i in instruments
+            ]
+            log.info("loaded_instruments", count=len(self.instruments))
+
+            # Load strategy types - convert to dicts
+            strategies = (
+                db.query(StrategyType).filter(StrategyType.active == True).all()
+            )
+            self.strategy_types = [
+                {"id": s.id, "name": s.name, "parameter_schema": s.parameter_schema}
+                for s in strategies
+            ]
+            log.info("loaded_strategy_types", count=len(self.strategy_types))
+
+            # Load regimes
+            regimes = db.query(Regime).all()
+            self.regimes = {r.name: r.id for r in regimes}
+            log.info("loaded_regimes", count=len(self.regimes))
+
+            # Load bandit weights
+            weights = db.query(BanditWeight).all()
+            weight_dicts = [
+                {
+                    "strategy_type_id": w.strategy_type_id,
+                    "instrument_id": w.instrument_id,
+                    "regime_id": w.regime_id,
+                    "alpha": w.alpha,
+                    "beta": w.beta,
+                    "total_trials": w.total_trials,
+                    "total_wins": w.total_wins,
+                }
+                for w in weights
+            ]
+            self.bandit.load_from_db(weight_dicts)
+
+    def get_current_regime(self, instrument_id: str) -> int:
+        """
+        Get the current regime for an instrument.
+
+        For now, returns a simple rule-based regime.
+        TODO: Integrate with full regime detection.
+        """
+        # Default to LowVol_Trending for now
+        return self.regimes.get("LowVol_Trending", 1)
+
+    def select_instrument(self) -> dict:
+        """Select an instrument to test (no preference - goes where results are)."""
+        return random.choice(self.instruments)
+
+    def check_duplicate(
+        self, strategy_type_id: str, instrument_id: str, params: dict, regime_id: int
+    ) -> bool:
+        """Check if this exact configuration has been tested in this regime."""
+        param_hash = hash_params(strategy_type_id, instrument_id, params)
+
+        with get_db() as db:
+            exists = (
+                db.query(Run)
+                .filter(Run.parameter_hash == param_hash, Run.regime_id == regime_id)
+                .first()
+                is not None
+            )
+
+        return exists
+
+    def run_backtest(self, strategy_type: dict, instrument: dict, params: dict) -> dict:
+        """
+        Run a pessimistic backtest.
+
+        TODO: Integrate with actual backtest engine.
+        For now, returns mock results including trade-level data.
+        """
+        # Mock backtest result
+        # In production, this calls the actual backtest engine
+        import numpy as np
+        import pandas as pd
+        from datetime import datetime, timedelta
+
+        # Simulate some variance
+        sharpe = np.random.normal(0.5, 1.5)
+        profit = sharpe * 1000 + np.random.normal(0, 500)
+        trades = max(5, int(np.random.normal(50, 20)))
+
+        # Generate mock trade-level data for Apex simulation
+        # This simulates a year of trading
+        start_date = datetime.now() - timedelta(days=365)
+        trade_dates = pd.date_range(start=start_date, periods=trades, freq="D")
+
+        # Generate realistic trade profits
+        # Mix of wins and losses based on win rate
+        win_rate = 0.3 + np.random.random() * 0.4
+        avg_win = abs(profit / (trades * win_rate)) if win_rate > 0 else 100
+        avg_loss = abs(profit / (trades * (1 - win_rate))) if win_rate < 1 else 50
+
+        trade_profits = []
+        for _ in range(trades):
+            if np.random.random() < win_rate:
+                # Winner
+                trade_profits.append(np.random.exponential(avg_win))
+            else:
+                # Loser
+                trade_profits.append(-np.random.exponential(avg_loss))
+
+        # Create trades DataFrame
+        trades_df = pd.DataFrame(
+            {
+                "CloseTime": trade_dates,
+                "Profit": trade_profits,
+                "MAE": [
+                    abs(p) * 0.5 if p < 0 else abs(p) * 0.2 for p in trade_profits
+                ],  # Mock MAE
+            }
+        )
+
+        return {
+            "net_profit": profit,
+            "sharpe_ratio": sharpe,
+            "sortino_ratio": sharpe * 1.2,
+            "max_drawdown": abs(profit * 0.3),
+            "max_drawdown_pct": 5 + np.random.random() * 10,
+            "total_trades": trades,
+            "win_rate": win_rate,
+            "avg_trade_value": profit / max(trades, 1),
+            "profit_factor": max(0.5, 1 + sharpe * 0.3),
+            "trades": trades_df,  # NEW: Trade-level data for Apex
+        }
+
+    def save_run(
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+        regime_id: int,
+        result: dict,
+        passed: bool,
+        failure_reason: Optional[str] = None,
+        execution_time_ms: int = 0,
+    ) -> str:
+        """Save a run to the database."""
+        param_hash = hash_params(strategy_type["id"], instrument["id"], params)
+
+        # Convert numpy types to Python types for JSON serialization
+        clean_params = convert_numpy_types(params)
+        clean_result = convert_numpy_types(result)
+
+        # Extract Apex metrics if available
+        apex_data = clean_result.get("apex")
+
+        with get_db() as db:
+            run = Run(
+                strategy_type_id=strategy_type["id"],
+                instrument_id=instrument["id"],
+                parameters=clean_params,
+                parameter_hash=param_hash,
+                regime_id=regime_id,
+                backtest_start=date.today() - timedelta(days=365),
+                backtest_end=date.today(),
+                net_profit=float(clean_result.get("net_profit"))
+                if clean_result.get("net_profit") is not None
+                else None,
+                sharpe_ratio=float(clean_result.get("sharpe_ratio"))
+                if clean_result.get("sharpe_ratio") is not None
+                else None,
+                sortino_ratio=float(clean_result.get("sortino_ratio"))
+                if clean_result.get("sortino_ratio") is not None
+                else None,
+                max_drawdown=float(clean_result.get("max_drawdown"))
+                if clean_result.get("max_drawdown") is not None
+                else None,
+                max_drawdown_pct=float(clean_result.get("max_drawdown_pct"))
+                if clean_result.get("max_drawdown_pct") is not None
+                else None,
+                total_trades=int(clean_result.get("total_trades"))
+                if clean_result.get("total_trades") is not None
+                else None,
+                win_rate=float(clean_result.get("win_rate"))
+                if clean_result.get("win_rate") is not None
+                else None,
+                avg_trade_value=float(clean_result.get("avg_trade_value"))
+                if clean_result.get("avg_trade_value") is not None
+                else None,
+                profit_factor=float(clean_result.get("profit_factor"))
+                if clean_result.get("profit_factor") is not None
+                else None,
+                # Apex metrics
+                apex_phase1_pr90=float(apex_data["phase1"]["pr90"])
+                if apex_data
+                else None,
+                apex_phase1_contracts=float(apex_data["phase1"]["contracts"])
+                if apex_data
+                else None,
+                apex_phase1_avg_days=float(apex_data["phase1"]["avg_days"])
+                if apex_data
+                else None,
+                apex_phase2_pr90=float(apex_data["phase2"]["pr90"])
+                if apex_data
+                else None,
+                apex_phase2_contracts=float(apex_data["phase2"]["contracts"])
+                if apex_data
+                else None,
+                apex_phase2_avg_days=float(apex_data["phase2"]["avg_days"])
+                if apex_data
+                else None,
+                apex_phase3_pr365=float(apex_data["phase3"]["pr365"])
+                if apex_data
+                else None,
+                apex_phase3_contracts=float(apex_data["phase3"]["contracts"])
+                if apex_data
+                else None,
+                apex_phase3_avg_days=float(apex_data["phase3"]["avg_days"])
+                if apex_data
+                else None,
+                apex_best_phase=int(apex_data["best_phase"]) if apex_data else None,
+                apex_best_pr=float(apex_data["best_pr"]) if apex_data else None,
+                passed_filter=passed,
+                failure_reason=failure_reason,
+                execution_time_ms=execution_time_ms,
+                raw_results=clean_result,
+            )
+            db.add(run)
+            db.commit()
+
+            return str(run.id)
+
+    def save_winner(
+        self,
+        run_id: str,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+        result: dict,
+        n_trials: int,
+    ):
+        """Save a winner to the database."""
+        dsr_result = deflated_sharpe_ratio(
+            observed_sharpe=result["sharpe_ratio"], n_trials=n_trials
+        )
+
+        # Convert numpy types
+        clean_params = convert_numpy_types(params)
+
+        # Extract Apex metrics
+        apex_data = result.get("apex")
+        apex_best_phase = result.get("apex_best_phase")
+        apex_best_pr = result.get("apex_best_pr")
+
+        # Get phase-specific metrics
+        if apex_data and apex_best_phase:
+            phase_key = f"phase{apex_best_phase}"
+            apex_contracts = apex_data[phase_key]["contracts"]
+            apex_avg_days = apex_data[phase_key]["avg_days"]
+        else:
+            apex_contracts = None
+            apex_avg_days = None
+
+        with get_db() as db:
+            winner = Winner(
+                run_id=run_id,
+                strategy_type_id=strategy_type["id"],
+                instrument_id=instrument["id"],
+                parameters=clean_params,
+                net_profit=float(result["net_profit"]),
+                sharpe_ratio=float(result["sharpe_ratio"]),
+                deflated_sharpe=float(dsr_result.deflated_sharpe),
+                trials_at_discovery=int(n_trials),
+                # Apex metrics
+                apex_phase=int(apex_best_phase) if apex_best_phase else None,
+                apex_pass_rate=float(apex_best_pr) if apex_best_pr else None,
+                apex_contracts=float(apex_contracts) if apex_contracts else None,
+                apex_avg_days=float(apex_avg_days) if apex_avg_days else None,
+            )
+            db.add(winner)
+            db.commit()
+
+            log.info(
+                "winner_saved",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+                sharpe=result["sharpe_ratio"],
+                deflated_sharpe=dsr_result.deflated_sharpe,
+                apex_phase=apex_best_phase,
+                apex_pr=apex_best_pr,
+            )
+
+    def update_bandit_in_db(
+        self, strategy_type_id: str, instrument_id: str, regime_id: int, success: bool
+    ):
+        """Update bandit weights in database."""
+        with get_db() as db:
+            weight = (
+                db.query(BanditWeight)
+                .filter(
+                    BanditWeight.strategy_type_id == strategy_type_id,
+                    BanditWeight.instrument_id == instrument_id,
+                    BanditWeight.regime_id == regime_id,
+                )
+                .first()
+            )
+
+            if weight:
+                if success:
+                    weight.alpha += 1.0
+                    weight.total_wins += 1
+                else:
+                    weight.beta += 1.0
+                weight.total_trials += 1
+                weight.last_updated = datetime.now()
+            else:
+                weight = BanditWeight(
+                    strategy_type_id=strategy_type_id,
+                    instrument_id=instrument_id,
+                    regime_id=regime_id,
+                    alpha=2.0 if success else 1.0,
+                    beta=1.0 if success else 2.0,
+                    total_trials=1,
+                    total_wins=1 if success else 0,
+                )
+                db.add(weight)
+
+            db.commit()
+
+    def count_trials(
+        self, strategy_type_id: str, instrument_id: str, regime_id: int
+    ) -> int:
+        """Count total trials for a strategy/instrument/regime combo."""
+        with get_db() as db:
+            count = (
+                db.query(Run)
+                .filter(
+                    Run.strategy_type_id == strategy_type_id,
+                    Run.instrument_id == instrument_id,
+                    Run.regime_id == regime_id,
+                )
+                .count()
+            )
+        return count
+
+    async def run_loop(self):
+        """The main discovery loop."""
+        global shutdown_requested
+
+        log.info("engine_starting")
+        self.load_from_database()
+
+        if not self.instruments or not self.strategy_types:
+            log.error(
+                "no_data",
+                instruments=len(self.instruments),
+                strategies=len(self.strategy_types),
+            )
+            return
+
+        strategy_type_ids = [s["id"] for s in self.strategy_types]
+
+        while not shutdown_requested:
+            try:
+                # 1. Select instrument (no preference)
+                instrument = self.select_instrument()
+
+                # 2. Get current regime
+                regime_id = self.get_current_regime(instrument["id"])
+
+                # 3. Select strategy type (Thompson Sampling)
+                strategy_type_id = self.bandit.select_strategy(
+                    instrument_id=instrument["id"],
+                    regime_id=regime_id,
+                    available_strategies=strategy_type_ids,
+                )
+                strategy_type = next(
+                    s for s in self.strategy_types if s["id"] == strategy_type_id
+                )
+
+                # 4. Get or create optimizer
+                optimizer = self.optimizer_cache.get_or_create(
+                    strategy_type_id=strategy_type_id,
+                    instrument_id=instrument["id"],
+                    regime_id=regime_id,
+                    parameter_schema=strategy_type["parameter_schema"],
+                )
+
+                # 5. Check if space exhausted
+                if optimizer.is_exhausted:
+                    log.debug(
+                        "space_exhausted",
+                        strategy=strategy_type_id,
+                        instrument=instrument["id"],
+                    )
+                    continue
+
+                # 6. Suggest parameters
+                suggestion = optimizer.suggest()
+                if suggestion.is_exhausted:
+                    continue
+
+                params = suggestion.suggested_params
+
+                # 7. Check for duplicate
+                if self.check_duplicate(
+                    strategy_type_id, instrument["id"], params, regime_id
+                ):
+                    log.debug("duplicate_skipped", strategy=strategy_type_id)
+                    continue
+
+                # 8. Run backtest
+                with RunContext(
+                    strategy=strategy_type_id, instrument=instrument["id"]
+                ) as ctx:
+                    start_ms = datetime.now()
+                    result = self.run_backtest(strategy_type, instrument, params)
+                    execution_time_ms = int(
+                        (datetime.now() - start_ms).total_seconds() * 1000
+                    )
+
+                    ctx.add("sharpe", round(result["sharpe_ratio"], 2))
+                    ctx.add("profit", round(result["net_profit"], 2))
+
+                # 8b. Run Apex evaluation
+                if "trades" in result and not result["trades"].empty:
+                    try:
+                        apex_results = evaluate_strategy_for_apex(
+                            trades_df=result["trades"],
+                            instrument=instrument["id"],
+                            base_contracts=1.0,
+                        )
+
+                        # Add Apex metrics to result
+                        result["apex"] = apex_results
+                        result["apex_best_phase"] = apex_results["best_phase"]
+                        result["apex_best_pr"] = apex_results["best_pr"]
+
+                        log.debug(
+                            "apex_evaluated",
+                            strategy=strategy_type_id,
+                            instrument=instrument["id"],
+                            best_phase=apex_results["best_phase"],
+                            best_pr=round(apex_results["best_pr"], 3),
+                        )
+                    except Exception as e:
+                        log.warning("apex_evaluation_failed", error=str(e))
+                        result["apex"] = None
+                        result["apex_best_phase"] = None
+                        result["apex_best_pr"] = None
+                else:
+                    result["apex"] = None
+                    result["apex_best_phase"] = None
+                    result["apex_best_pr"] = None
+
+                # 9. Evaluate - NEW: Use Apex pass rate as primary filter
+                sharpe = result.get("sharpe_ratio", 0)
+                profit_factor = result.get("profit_factor", 0)
+                total_trades = result.get("total_trades", 0)
+                apex_best_pr = result.get("apex_best_pr", 0)
+
+                # NEW CRITERIA: Pass if Apex pass rate > 50% in any phase
+                # Fallback to old criteria if Apex evaluation failed
+                if apex_best_pr is not None and apex_best_pr > 0:
+                    passed = apex_best_pr >= 0.50
+                    failure_reason = (
+                        None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
+                    )
+                else:
+                    # Fallback to traditional filters
+                    passed = (
+                        sharpe >= self.settings.engine_min_sharpe
+                        and profit_factor >= self.settings.engine_min_profit_factor
+                        and total_trades >= self.settings.engine_min_trades
+                    )
+
+                    failure_reason = None
+                    if not passed:
+                        if sharpe < self.settings.engine_min_sharpe:
+                            failure_reason = f"Low Sharpe: {sharpe:.2f}"
+                        elif profit_factor < self.settings.engine_min_profit_factor:
+                            failure_reason = f"Low PF: {profit_factor:.2f}"
+                        else:
+                            failure_reason = f"Few trades: {total_trades}"
+
+                # 10. Save run
+                run_id = self.save_run(
+                    strategy_type=strategy_type,
+                    instrument=instrument,
+                    params=params,
+                    regime_id=regime_id,
+                    result=result,
+                    passed=passed,
+                    failure_reason=failure_reason,
+                    execution_time_ms=execution_time_ms,
+                )
+
+                # 11. Update learning systems
+                # Use Apex pass rate for optimizer if available, otherwise use Sharpe
+                optimization_score = (
+                    apex_best_pr if apex_best_pr is not None else sharpe
+                )
+                optimizer.record(params, optimization_score)
+
+                # Bandit rewards based on passing criteria (which now uses Apex)
+                self.bandit.update(
+                    strategy_type_id, instrument["id"], regime_id, passed
+                )
+                self.update_bandit_in_db(
+                    strategy_type_id, instrument["id"], regime_id, passed
+                )
+
+                self.runs_this_session += 1
+
+                # 12. Validate winners with DSR
+                if passed:
+                    n_trials = self.count_trials(
+                        strategy_type_id, instrument["id"], regime_id
+                    )
+                    min_sharpe = quick_hurdle(n_trials)
+
+                    if sharpe > min_sharpe:
+                        self.save_winner(
+                            run_id=run_id,
+                            strategy_type=strategy_type,
+                            instrument=instrument,
+                            params=params,
+                            result=result,
+                            n_trials=n_trials,
+                        )
+                        self.winners_this_session += 1
+                        log.info(
+                            "WINNER_FOUND",
+                            strategy=strategy_type_id,
+                            instrument=instrument["id"],
+                            sharpe=sharpe,
+                            hurdle=min_sharpe,
+                        )
+
+                # 13. Pace
+                await asyncio.sleep(0.1)
+
+            except Exception as e:
+                log.error("loop_error", error=str(e))
+                await asyncio.sleep(1)
+
+        # Shutdown
+        duration = datetime.now() - self.start_time
+        log.info(
+            "engine_stopped",
+            runs=self.runs_this_session,
+            winners=self.winners_this_session,
+            duration_minutes=round(duration.total_seconds() / 60, 1),
+        )
+
+
+async def main():
+    """Main entry point."""
+    configure_logging(level="INFO")
+
+    # Register signal handlers
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
+    engine = RalphEngine()
+    await engine.run_loop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

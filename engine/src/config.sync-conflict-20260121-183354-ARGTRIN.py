@@ -1,0 +1,58 @@
+"""
+Ralph Trades V3 - Configuration Module
+
+Loads settings from environment variables with validation.
+"""
+
+from pydantic_settings import BaseSettings
+from pydantic import Field
+from functools import lru_cache
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment."""
+
+    # Database
+    postgres_host: str = Field(default="localhost")
+    postgres_port: int = Field(default=5432)
+    postgres_db: str = Field(default="ralph")
+    postgres_user: str = Field(default="ralph")
+    postgres_password: str = Field(default="")
+
+    @property
+    def database_url(self) -> str:
+        return f"postgresql://{self.postgres_user}:{self.postgres_password}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+
+    @property
+    def async_database_url(self) -> str:
+        return f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
+
+    # DataBento
+    databento_api_key: str = Field(default="")
+
+    # Engine settings
+    engine_backtest_days: int = Field(default=365)
+    engine_min_trades: int = Field(default=20)
+    engine_min_sharpe: float = Field(default=1.5)
+    engine_min_profit_factor: float = Field(default=1.5)
+
+    # Notifications
+    telegram_bot_token: str = Field(default="")
+    telegram_chat_id: str = Field(default="")
+    google_sheets_credentials_path: str = Field(default="")
+    google_sheets_spreadsheet_id: str = Field(default="")
+
+    # Research
+    anthropic_api_key: str = Field(default="")
+    research_exhaustion_threshold: int = Field(default=90)
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+        extra = "ignore"  # Ignore extra fields from .env
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    """Get cached settings instance."""
+    return Settings()
