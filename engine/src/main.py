@@ -63,8 +63,12 @@ def convert_numpy_types(obj: Any) -> Any:
     import pandas as pd
 
     if isinstance(obj, pd.DataFrame):
-        # Convert DataFrame to list of dicts
-        return obj.to_dict("records")
+        # Convert DataFrame to list of dicts, converting timestamps to strings
+        df_dict = obj.to_dict("records")
+        return convert_numpy_types(df_dict)  # Recursively convert timestamps
+    elif isinstance(obj, pd.Timestamp):
+        # Convert pandas Timestamp to ISO format string
+        return obj.isoformat()
     elif isinstance(obj, np.integer):
         return int(obj)
     elif isinstance(obj, np.floating):
