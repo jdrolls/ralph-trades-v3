@@ -60,7 +60,12 @@ def handle_shutdown(signum, frame):
 
 def convert_numpy_types(obj: Any) -> Any:
     """Convert numpy types to Python native types for JSON serialization."""
-    if isinstance(obj, np.integer):
+    import pandas as pd
+
+    if isinstance(obj, pd.DataFrame):
+        # Convert DataFrame to list of dicts
+        return obj.to_dict("records")
+    elif isinstance(obj, np.integer):
         return int(obj)
     elif isinstance(obj, np.floating):
         return float(obj)
