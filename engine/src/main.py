@@ -262,7 +262,10 @@ class RalphEngine:
 
         # Convert numpy types to Python types for JSON serialization
         clean_params = convert_numpy_types(params)
-        clean_result = convert_numpy_types(result)
+
+        # Remove trades DataFrame from result before serialization (too large for raw_results)
+        result_for_db = {k: v for k, v in result.items() if k != "trades"}
+        clean_result = convert_numpy_types(result_for_db)
 
         # Extract Apex metrics if available
         apex_data = clean_result.get("apex")
