@@ -25,6 +25,9 @@ export default function RootLayout({
                   <a href="/" className="text-ralph-muted hover:text-ralph-text px-3 py-2 text-sm">
                     Dashboard
                   </a>
+                  <a href="/apex" className="text-ralph-accent hover:text-ralph-text px-3 py-2 text-sm font-semibold">
+                    Apex
+                  </a>
                   <a href="/runs" className="text-ralph-muted hover:text-ralph-text px-3 py-2 text-sm">
                     Runs
                   </a>

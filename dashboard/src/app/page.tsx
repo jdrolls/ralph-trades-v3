@@ -78,31 +78,41 @@ export default function Dashboard() {
 
   return (
     <div className="space-y-8">
-      {/* Header */}
-      <div>
-        <h1 className="text-2xl font-bold text-ralph-text">Dashboard</h1>
-        <p className="text-ralph-muted mt-1">Self-Learning Strategy Discovery Engine</p>
+      {/* Header with Ralph */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-2xl font-bold text-ralph-text">Ralph Trades Dashboard</h1>
+          <p className="text-ralph-muted mt-1">Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration</p>
+        </div>
+        <img src="/ralph-trading.png" alt="Ralph Trading" className="h-24 w-24 object-contain" />
       </div>
 
       {/* Stats Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
         <StatCard 
           label="Total Runs" 
           value={stats?.total_runs.toLocaleString() || 0}
           subValue={`+${stats?.runs_today || 0} today`}
         />
         <StatCard 
-          label="Pass Rate" 
-          value={`${((stats?.passed_runs || 0) / Math.max(stats?.total_runs || 1, 1) * 100).toFixed(1)}%`}
+          label="Apex Phase 1 PR" 
+          value={stats?.apex_phase1_pass_rate ? `${(stats.apex_phase1_pass_rate * 100).toFixed(1)}%` : 'N/A'}
+          subValue="90-day pass rate"
         />
         <StatCard 
-          label="Winners" 
-          value={stats?.total_winners || 0}
-          subValue={`+${stats?.winners_today || 0} today`}
+          label="Apex Phase 2 PR" 
+          value={stats?.apex_phase2_pass_rate ? `${(stats.apex_phase2_pass_rate * 100).toFixed(1)}%` : 'N/A'}
+          subValue="90-day pass rate"
         />
         <StatCard 
-          label="Active Combos" 
-          value={`${stats?.active_strategies || 0} x ${stats?.active_instruments || 0}`}
+          label="Apex Phase 3 PR" 
+          value={stats?.apex_phase3_pass_rate ? `${(stats.apex_phase3_pass_rate * 100).toFixed(1)}%` : 'N/A'}
+          subValue="365-day pass rate"
+        />
+        <StatCard 
+          label="Apex Winners" 
+          value={stats?.apex_winners || 0}
+          subValue={`${stats?.total_winners || 0} total winners`}
         />
       </div>
 
@@ -190,17 +200,27 @@ export default function Dashboard() {
                       {winner.status}
                     </span>
                   </div>
-                  <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
-                    <div>
+                  <div className="mt-2 space-y-1 text-xs">
+                    <div className="flex justify-between">
                       <span className="text-ralph-muted">Sharpe:</span>
-                      <span className="text-ralph-text ml-1">{winner.sharpe_ratio.toFixed(2)}</span>
+                      <span className="text-ralph-text">{winner.sharpe_ratio.toFixed(2)}</span>
                     </div>
-                    <div>
-                      <span className="text-ralph-muted">Profit:</span>
-                      <span className={`ml-1 ${winner.net_profit >= 0 ? 'text-ralph-success' : 'text-ralph-error'}`}>
-                        ${winner.net_profit.toFixed(0)}
-                      </span>
-                    </div>
+                    {winner.apex_phase && winner.apex_pass_rate && (
+                      <>
+                        <div className="flex justify-between">
+                          <span className="text-ralph-muted">Apex Phase {winner.apex_phase}:</span>
+                          <span className="text-ralph-accent font-semibold">{(winner.apex_pass_rate * 100).toFixed(1)}% PR</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-ralph-muted">Contracts:</span>
+                          <span className="text-ralph-text">{winner.apex_contracts?.toFixed(1)}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-ralph-muted">Avg Days:</span>
+                          <span className="text-ralph-text">{winner.apex_avg_days?.toFixed(0)}</span>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               ))}

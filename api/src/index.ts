@@ -29,7 +29,11 @@ app.get('/api/stats', async (c) => {
       (SELECT COUNT(*) FROM instruments WHERE active = true) as active_instruments,
       (SELECT COUNT(*) FROM strategy_types WHERE active = true) as active_strategies,
       (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
-      (SELECT COUNT(*) FROM winners WHERE created_at > NOW() - INTERVAL '24 hours') as winners_today
+      (SELECT COUNT(*) FROM winners WHERE created_at > NOW() - INTERVAL '24 hours') as winners_today,
+      (SELECT AVG(apex_phase1_pr90) FROM runs WHERE apex_phase1_pr90 IS NOT NULL) as apex_phase1_pass_rate,
+      (SELECT AVG(apex_phase2_pr90) FROM runs WHERE apex_phase2_pr90 IS NOT NULL) as apex_phase2_pass_rate,
+      (SELECT AVG(apex_phase3_pr365) FROM runs WHERE apex_phase3_pr365 IS NOT NULL) as apex_phase3_pass_rate,
+      (SELECT COUNT(*) FROM winners WHERE apex_phase IS NOT NULL) as apex_winners
   `;
   
   return c.json(stats[0]);
@@ -289,6 +293,40 @@ app.post('/api/winners/:id/deploy', async (c) => {
   `;
   
   return c.json({ success: true });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// APEX
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/apex/phase1', async (c) => {
+  const winners = await sql`
+    SELECT * FROM winners 
+    WHERE apex_phase = 1 AND apex_pass_rate > 0.50
+    ORDER BY apex_pass_rate DESC
+    LIMIT 100
+  `;
+  return c.json(winners);
+});
+
+app.get('/api/apex/phase2', async (c) => {
+  const winners = await sql`
+    SELECT * FROM winners 
+    WHERE apex_phase = 2 AND apex_pass_rate > 0.50
+    ORDER BY apex_pass_rate DESC
+    LIMIT 100
+  `;
+  return c.json(winners);
+});
+
+app.get('/api/apex/phase3', async (c) => {
+  const winners = await sql`
+    SELECT * FROM winners 
+    WHERE apex_phase = 3 AND apex_pass_rate > 0.50
+    ORDER BY apex_pass_rate DESC
+    LIMIT 100
+  `;
+  return c.json(winners);
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
