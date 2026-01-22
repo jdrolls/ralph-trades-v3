@@ -35,14 +35,32 @@ export default function Dashboard() {
   useEffect(() => {
     async function loadData() {
       try {
-        const [statsData, winnersData, heatmapData] = await Promise.all([
+        const results = await Promise.allSettled([
           api.stats(),
           api.winners(),
           api.heatmap(),
         ]);
-        setStats(statsData);
-        setWinners(winnersData.slice(0, 5));
-        setHeatmap(heatmapData);
+        
+        // Handle stats
+        if (results[0].status === 'fulfilled') {
+          setStats(results[0].value);
+        } else {
+          console.error('Failed to load stats:', results[0].reason);
+        }
+        
+        // Handle winners
+        if (results[1].status === 'fulfilled') {
+          setWinners(results[1].value.slice(0, 5));
+        } else {
+          console.error('Failed to load winners:', results[1].reason);
+        }
+        
+        // Handle heatmap
+        if (results[2].status === 'fulfilled') {
+          setHeatmap(results[2].value);
+        } else {
+          console.error('Failed to load heatmap:', results[2].reason);
+        }
       } catch (error) {
         console.error('Failed to load data:', error);
       } finally {
