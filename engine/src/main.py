@@ -61,14 +61,18 @@ def handle_shutdown(signum, frame):
 def convert_numpy_types(obj: Any) -> Any:
     """Convert numpy types to Python native types for JSON serialization."""
     import pandas as pd
+    from datetime import datetime, date
 
     if isinstance(obj, pd.DataFrame):
         # Convert DataFrame to list of dicts, converting timestamps to strings
         df_dict = obj.to_dict("records")
         return convert_numpy_types(df_dict)  # Recursively convert timestamps
-    elif isinstance(obj, pd.Timestamp):
-        # Convert pandas Timestamp to ISO format string
+    elif isinstance(obj, (pd.Timestamp, datetime, date)):
+        # Convert pandas Timestamp/datetime/date to ISO format string
         return obj.isoformat()
+    elif isinstance(obj, (np.bool_, bool)):
+        # Convert numpy bool to Python bool
+        return bool(obj)
     elif isinstance(obj, np.integer):
         return int(obj)
     elif isinstance(obj, np.floating):
