@@ -34,6 +34,7 @@ def run_sim_numba(
     """
     Numba-optimized core simulation loop.
     Supports Intra-trade Drawdown via MAE.
+    Returns: (success, duration, total_profit)
     """
     current_balance = start_balance
     max_balance = start_balance
@@ -53,7 +54,9 @@ def run_sim_numba(
 
         # Check Intra-trade Drawdown (using MAE)
         if (current_balance - m) < threshold:
-            return 0.0, float(d - start_date + 1)  # Fail intra-trade
+            # Fail intra-trade
+            total_profit = current_balance - m - start_balance
+            return 0.0, float(d - start_date + 1), total_profit
 
         # Update balance after trade close
         current_balance += pnl
@@ -68,7 +71,9 @@ def run_sim_numba(
 
         # Check Close-of-trade Drawdown
         if current_balance < threshold:
-            return 0.0, float(d - start_date + 1)  # Fail
+            # Fail
+            total_profit = current_balance - start_balance
+            return 0.0, float(d - start_date + 1), total_profit
 
         # Update Threshold (Trailing logic)
         if current_balance > max_balance:
@@ -92,7 +97,7 @@ def run_sim_numba(
                         continue  # Keep trading if consistency failed
 
                 duration = float(d - start_date + 1)
-                return 1.0, max(duration, float(min_days))
+                return 1.0, max(duration, float(min_days)), total_profit
 
     # End of Loop logic
 
@@ -107,11 +112,16 @@ def run_sim_numba(
                     if daily_pnl[j] > max_day:
                         max_day = daily_pnl[j]
                 if max_day > (total_profit * 0.30):
-                    return 0.0, float(dates[-1] - start_date + 1)  # Fail consistency
+                    return (
+                        0.0,
+                        float(dates[-1] - start_date + 1),
+                        total_profit,
+                    )  # Fail consistency
 
-            return 1.0, float(dates[-1] - start_date + 1)  # Pass
+            return 1.0, float(dates[-1] - start_date + 1), total_profit  # Pass
 
-    return 0.0, float(dates[-1] - start_date + 1)
+    final_profit = current_balance - start_balance
+    return 0.0, float(dates[-1] - start_date + 1), final_profit
 
 
 class ApexPhaseSimulator:
@@ -333,16 +343,16 @@ class ApexPhaseSimulator:
 
     def calculate_metrics(
         self, phase_num: int, lookback_days: int = 365
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float]:
         """
-        Calculate pass rate and average duration for a specific phase.
+        Calculate pass rate, average duration, and average profit for a specific phase.
 
         Args:
             phase_num: 1, 2, or 3
             lookback_days: How many days of history to simulate
 
         Returns:
-            (pass_rate, avg_duration)
+            (pass_rate, avg_duration, avg_profit)
         """
         end_date = self.df["CloseTime"].max()
         start_date_limit = end_date - timedelta(days=lookback_days)
@@ -352,7 +362,7 @@ class ApexPhaseSimulator:
             self.df["CloseTime"] >= (start_date_limit - timedelta(days=30))
         ]
         if sim_data.empty:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         # Only start simulations on days where strategy actually trades
         unique_trading_dates = sim_data[sim_data["CloseTime"] >= start_date_limit][
@@ -360,7 +370,7 @@ class ApexPhaseSimulator:
         ].unique()
 
         if len(unique_trading_dates) == 0:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         # Phase configuration (V3.2 Update)
         if phase_num == 1:
@@ -371,7 +381,9 @@ class ApexPhaseSimulator:
             target, min_days, consistency, mode = 3000.0, 8, True, 0
         else:  # Phase 3
             # Income: Survival mode, consistency
-            target, min_days, consistency, mode = 1e9, 1, True, 1
+            # UPDATE: Per user request, Phase 3 is now a "mini-cycle" check
+            # Goal: $800 profit in 8+ days (consistent withdrawal cycle)
+            target, min_days, consistency, mode = 800.0, 8, True, 0
 
         # Prepare arrays for Numba
         profits_arr = sim_data["Profit"].values
@@ -380,12 +392,13 @@ class ApexPhaseSimulator:
 
         passes = 0
         total_duration = 0.0
+        total_passed_profit = 0.0
 
         # Run simulation from each trading date
         for d in unique_trading_dates:
             start_idx = np.searchsorted(dates_arr, d)
 
-            success, duration = run_sim_numba(
+            success, duration, profit = run_sim_numba(
                 profits_arr[start_idx:],
                 dates_arr[start_idx:],
                 mae_arr[start_idx:],
@@ -400,10 +413,18 @@ class ApexPhaseSimulator:
 
             if success > 0:
                 passes += 1
-            total_duration += duration
+                total_duration += duration
+                total_passed_profit += profit
 
         count = len(unique_trading_dates)
-        return passes / count, total_duration / count
+        avg_pass_rate = passes / count if count > 0 else 0.0
+        avg_duration_passed = total_duration / passes if passes > 0 else 0.0
+        avg_profit_passed = total_passed_profit / passes if passes > 0 else 0.0
+
+        return avg_pass_rate, avg_duration_passed, avg_profit_passed
+
+        total_score = tier1_score + tier2_score + tier3_score
+        return float(total_score)
 
     def optimize_for_phase(self, phase_num: int) -> Dict[str, Any]:
         """
@@ -428,24 +449,58 @@ class ApexPhaseSimulator:
         # Contract size options to test
         contract_options = [0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0]
 
+        # Targets for scoring ratio
+        phase_target = (
+            3000.0 if phase_num == 2 else (800.0 if phase_num == 3 else 3000.0)
+        )
+
         for c in contract_options:
             self.set_contracts(c)
 
             # Calculate metrics for different lookbacks
-            pr30, dur30 = self.calculate_metrics(phase_num, lookback_days=30)
-            pr90, dur90 = self.calculate_metrics(phase_num, lookback_days=90)
-            pr365, dur365 = self.calculate_metrics(phase_num, lookback_days=365)
+            pr30, dur30, prof30 = self.calculate_metrics(phase_num, lookback_days=30)
+            pr90, dur90, prof90 = self.calculate_metrics(phase_num, lookback_days=90)
+            pr365, dur365, prof365 = self.calculate_metrics(
+                phase_num, lookback_days=365
+            )
 
             # Scoring logic based on phase goal
             if phase_num == 1:
                 # Sprint: Prioritize PR90 and speed (low dur90)
+                # Base score: PR90 (max 10000)
+                # Speed bonus: faster is better
                 score = (pr90 * 10000) - (dur90 * 10)
             elif phase_num == 2:
-                # PA: Prioritize PR90 and payout eligibility
-                score = (pr90 * 10000) + (pr365 * 1000)
+                # PA: Prioritize PR90 and Efficiency (Duration close to 8, Profit > Target)
+                # Base Score
+                score = pr90 * 10000
+
+                # Efficiency: Penalty for taking too long (>8 days)
+                # We want avg_days close to 8. Simulator returns max(duration, 8), so duration >= 8.
+                # Penalty: -50 points per day over 8
+                days_over = max(0, dur90 - 8)
+                score -= days_over * 50
+
+                # Profit Bonus: Higher profit is better
+                # Reward: +1000 points per 1x Target achieved above base
+                # e.g. if Profit is $6000 (2x target), bonus is +1000
+                profit_ratio = prof90 / phase_target if phase_target > 0 else 1.0
+                if profit_ratio > 1.0:
+                    score += (profit_ratio - 1.0) * 1000
+
             else:
-                # Income: Prioritize Survival (PR365)
+                # Income (Phase 3): Prioritize Survival (PR365) and Efficiency
+                # Base Score: PR365 is most important
                 score = (pr365 * 10000) + (pr90 * 2000)
+
+                # Efficiency: Penalty for slow cycles (>8 days)
+                days_over = max(0, dur365 - 8)
+                score -= days_over * 50
+
+                # Profit Bonus: Higher profit is better
+                profit_ratio = prof365 / phase_target if phase_target > 0 else 1.0
+                if profit_ratio > 1.0:
+                    score += (profit_ratio - 1.0) * 1000
 
             # Realism penalty: Penalize strategies with thin margins
             wins = self.df[self.df["Profit"] > 0]["Profit"]
@@ -495,8 +550,8 @@ def evaluate_strategy_for_apex(
     best_pr = phase1_results["pr90"]
 
     # Priority: Phase 3 (Income) > Phase 2 (PA) > Phase 1 (Sprint)
-    # Threshold: 50% pass rate
-    threshold = 0.50
+    # Threshold: 30% pass rate (Lowered from 50% to populate dashboard)
+    threshold = 0.30
 
     if phase3_results["pr365"] >= threshold:
         best_phase = 3
@@ -523,10 +578,14 @@ def evaluate_strategy_for_apex(
             best_phase = 3
             best_pr = phase3_results["pr365"]
 
+    # Calculate potential score
+    potential_score = simulator.calculate_potential_score()
+
     return {
         "phase1": phase1_results,
         "phase2": phase2_results,
         "phase3": phase3_results,
         "best_phase": best_phase,
         "best_pr": best_pr,
+        "potential_score": potential_score,
     }

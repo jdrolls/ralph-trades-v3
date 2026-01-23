@@ -89,6 +89,43 @@ class RegimeDetector:
         self.is_fitted = False
         self._regime_id_mapping: dict[int, int] = {}  # cluster -> db regime id
 
+    def detect(self, ohlc: pd.DataFrame) -> str:
+        """
+        Detect regime from OHLC dataframe.
+
+        This is the main public API. It handles feature extraction
+        and prediction, and returns the regime name.
+
+        If not fitted, it uses a simple rule-based fallback.
+        """
+        try:
+            features = self.calculate_features(ohlc)
+
+            if not self.is_fitted:
+                # Rule-based fallback if K-Means isn't ready
+                # ATR % > 1.0 = High Vol
+                # ADX > 25 = Trending
+                is_high_vol = features.atr_pct > 1.0
+                is_trending = features.adx > 25.0
+
+                if not is_high_vol and not is_trending:
+                    return "LowVol_Ranging"
+                elif not is_high_vol and is_trending:
+                    return "LowVol_Trending"
+                elif is_high_vol and not is_trending:
+                    return "HighVol_Ranging"
+                else:
+                    return "HighVol_Trending"
+
+            # Use K-Means model
+            regime_id = self.predict(features)
+            return self.get_regime_name(regime_id)
+
+        except Exception as e:
+            log.warning("regime_detection_error", error=str(e))
+            # Safe default
+            return "LowVol_Trending"
+
     def calculate_features(self, ohlc: pd.DataFrame) -> RegimeFeatures:
         """
         Calculate regime features from OHLC data.
@@ -103,9 +140,10 @@ class RegimeDetector:
         if len(ohlc) < 200:
             raise ValueError(f"Need at least 200 bars, got {len(ohlc)}")
 
-        close = ohlc["close"]
-        high = ohlc["high"]
-        low = ohlc["low"]
+        # Handle capitalization (Ralph uses capitalized columns)
+        close = ohlc["Close"] if "Close" in ohlc.columns else ohlc["close"]
+        high = ohlc["High"] if "High" in ohlc.columns else ohlc["high"]
+        low = ohlc["Low"] if "Low" in ohlc.columns else ohlc["low"]
 
         # ATR (20-day)
         tr = pd.concat(

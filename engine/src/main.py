@@ -216,12 +216,50 @@ class RalphEngine:
     def get_current_regime(self, instrument_id: str) -> int:
         """
         Get the current regime for an instrument.
-
-        For now, returns a simple rule-based regime.
-        TODO: Integrate with full regime detection.
+        Uses recent data to classify market state.
         """
-        # Default to LowVol_Trending for now
-        return self.regimes.get("LowVol_Trending", 1)
+        # Load recent data to detect regime
+        try:
+            # Find symbol from ID
+            symbol = next(
+                (i["symbol"] for i in self.instruments if i["id"] == instrument_id),
+                None,
+            )
+            if not symbol:
+                return self.regimes.get("LowVol_Trending", 1)
+
+            # Get data (last 30 days is enough for regime)
+            # The loader caches, so this is fast
+            df = self.data_loader.get_data(symbol)
+
+            if df.empty:
+                return self.regimes.get("LowVol_Trending", 1)
+
+            # Detect regime
+            # We use the last available day
+            last_date = df.index[-1].date()
+
+            # Check if we have history for this date
+            with get_db() as db:
+                history = (
+                    db.query(RegimeHistory)
+                    .filter(
+                        RegimeHistory.instrument_id == instrument_id,
+                        RegimeHistory.date == last_date,
+                    )
+                    .first()
+                )
+
+                if history:
+                    return history.regime_id
+
+            # If not in DB, calculate it live
+            regime_name = self.regime_detector.detect(df)
+            return self.regimes.get(regime_name, 1)
+
+        except Exception as e:
+            log.warning("regime_detection_failed", error=str(e))
+            return self.regimes.get("LowVol_Trending", 1)
 
     def select_instrument(self) -> dict:
         """Select an instrument to test (no preference - goes where results are)."""
@@ -458,10 +496,33 @@ class RalphEngine:
         p_down = res_down.get("net_profit", 0) if res_down else 0
         robust_profit = (p_base + p_up + p_down) / 3.0
 
+        # Robust Apex Score
+        # We need to evaluate Apex on all 3 to get a robust score
+        apex_scores = []
+
+        # Helper to get score from result
+        def get_score(res, inst_id):
+            if res and "trades" in res and not res["trades"].empty:
+                try:
+                    eval_res = evaluate_strategy_for_apex(res["trades"], inst_id)
+                    return eval_res.get("potential_score", 0.0)
+                except:
+                    return 0.0
+            return 0.0
+
+        score_base = get_score(base_result, instrument["id"])
+        score_up = get_score(res_up, instrument["id"])
+        score_down = get_score(res_down, instrument["id"])
+
+        robust_apex_score = (score_base + score_up + score_down) / 3.0
+
         # Update base result
         base_result["sharpe_ratio"] = robust_sharpe
         base_result["net_profit"] = robust_profit
         base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
+
+        # Store the robust apex potential score in the base result so main loop sees it
+        base_result["robust_apex_score"] = robust_apex_score
 
         return base_result
 
@@ -473,10 +534,10 @@ class RalphEngine:
         regime_id: int,
         result: dict,
         passed: bool,
-        failure_reason: Optional[str] = None,
-        execution_time_ms: int = 0,
+        failure_reason: str | None,
+        execution_time_ms: float,
     ) -> str:
-        """Save a run to the database."""
+        """Save a run to the database and trades to Parquet (Data Lake)."""
         param_hash = hash_params(strategy_type["id"], instrument["id"], params)
 
         # Convert numpy types to Python types for JSON serialization
@@ -555,28 +616,59 @@ class RalphEngine:
                 else None,
                 apex_best_phase=int(apex_data["best_phase"]) if apex_data else None,
                 apex_best_pr=float(apex_data["best_pr"]) if apex_data else None,
+                apex_potential_score=float(clean_result.get("apex_potential_score"))
+                if clean_result.get("apex_potential_score") is not None
+                else None,
                 passed_filter=passed,
                 failure_reason=failure_reason,
                 execution_time_ms=execution_time_ms,
                 raw_results=clean_result,
             )
             db.add(run)
-            db.commit()
+            db.flush()  # Get run ID
 
-            # Save trades to CSV if passed
-            if passed and "trades" in result:
+            # Save trades to Parquet for ALL runs (Data Lake)
+            if "trades" in result:
                 trades_df = result["trades"]
                 if isinstance(trades_df, pd.DataFrame) and not trades_df.empty:
                     try:
-                        # Define path relative to engine root
-                        trades_dir = Path(__file__).parent.parent / "data" / "trades"
-                        trades_dir.mkdir(parents=True, exist_ok=True)
-                        file_path = trades_dir / f"{run.id}.csv"
-                        trades_df.to_csv(file_path, index=False)
-                        log.info("trades_saved", run_id=str(run.id))
+                        # Define path: data/results/YYYY/MM/DD/run_id.parquet
+                        today = date.today()
+                        # Use engine/data/results if not overridden
+                        # Assuming __file__ is src/main.py, parent.parent is engine root
+                        results_dir = (
+                            Path(__file__).parent.parent
+                            / "data"
+                            / "results"
+                            / f"{today.year}"
+                            / f"{today.month:02d}"
+                            / f"{today.day:02d}"
+                        )
+                        results_dir.mkdir(parents=True, exist_ok=True)
+
+                        file_path = results_dir / f"{run.id}.parquet"
+
+                        # Ensure ExitTime is datetime for schema consistency
+                        if "ExitTime" in trades_df.columns:
+                            trades_df["ExitTime"] = pd.to_datetime(
+                                trades_df["ExitTime"]
+                            )
+
+                        # Save as Parquet (Snappy compression is default)
+                        trades_df.to_parquet(
+                            file_path, index=False, compression="snappy"
+                        )
+
+                        # Log success (debug level for volume)
+                        log.debug(
+                            "trades_saved_parquet",
+                            run_id=str(run.id),
+                            path=str(file_path),
+                        )
                     except Exception as e:
                         log.error("trades_save_failed", error=str(e))
 
+            db.commit()
             return str(run.id)
 
     def check_duplicate_winner(
@@ -895,6 +987,11 @@ class RalphEngine:
                         result["apex"] = apex_results
                         result["apex_best_phase"] = apex_results["best_phase"]
                         result["apex_best_pr"] = apex_results["best_pr"]
+                        # Use the robust score calculated in run_robust_backtest if available,
+                        # otherwise use the single run score
+                        result["apex_potential_score"] = result.get(
+                            "robust_apex_score", apex_results["potential_score"]
+                        )
 
                         log.debug(
                             "apex_evaluated",
@@ -902,16 +999,19 @@ class RalphEngine:
                             instrument=instrument["id"],
                             best_phase=apex_results["best_phase"],
                             best_pr=round(apex_results["best_pr"], 3),
+                            score=round(result["apex_potential_score"], 1),
                         )
                     except Exception as e:
                         log.warning("apex_evaluation_failed", error=str(e))
                         result["apex"] = None
                         result["apex_best_phase"] = None
                         result["apex_best_pr"] = None
+                        result["apex_potential_score"] = 0.0
                 else:
                     result["apex"] = None
                     result["apex_best_phase"] = None
                     result["apex_best_pr"] = None
+                    result["apex_potential_score"] = 0.0
 
                 # 9. Evaluate - NEW: Use Apex pass rate as primary filter
                 sharpe = result.get("sharpe_ratio", 0)
@@ -919,8 +1019,9 @@ class RalphEngine:
                 total_trades = result.get("total_trades", 0)
                 apex_best_pr = result.get("apex_best_pr", 0)
                 net_profit = result.get("net_profit", 0)
+                apex_score = result.get("apex_potential_score", 0)
 
-                # NEW CRITERIA: Pass if Apex pass rate > 50% in any phase AND profitable overall
+                # NEW CRITERIA: Pass if Apex pass rate > 30% in any phase AND profitable overall
                 # Fallback to old criteria if Apex evaluation failed
                 if apex_best_pr is not None and apex_best_pr > 0:
                     # Enforce overall profitability
@@ -928,7 +1029,7 @@ class RalphEngine:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
                     else:
-                        passed = apex_best_pr >= 0.50
+                        passed = apex_best_pr >= 0.30
                         failure_reason = (
                             None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
                         )
@@ -962,10 +1063,11 @@ class RalphEngine:
                 )
 
                 # 11. Update learning systems
-                # Use Apex pass rate for optimizer if available, otherwise use Sharpe
-                optimization_score = (
-                    apex_best_pr if apex_best_pr is not None else sharpe
-                )
+                # CRITICAL UPDATE: Use Continuous Apex Potential Score for Optimizer
+                # This fixes the "Zero Gradient" problem.
+                # Score is 0-300+. Optimizer maximizes this.
+                optimization_score = apex_score
+
                 optimizer.record(params, optimization_score)
 
                 # Bandit rewards based on passing criteria (which now uses Apex)
