@@ -9,9 +9,9 @@
 Ralph Trades V3 is a **self-learning strategy discovery engine** integrated with **Apex Trader Funding** evaluation criteria. It runs continuously to find profitable algorithmic trading strategies that can pass funded account challenges.
 
 ### Core Objectives
-1.  **Discovery:** Use Thompson Sampling and Bayesian Optimization to explore the parameter space of various trading strategies (Trend, Mean Reversion, Breakout, etc.).
-2.  **Validation:** Test every strategy against strict Apex Phase 1, 2, and 3 rules (Profit Targets, Trailing Drawdown, Consistency).
-3.  **Visualization:** Provide a real-time dashboard for monitoring performance and downloading winning strategies.
+1.  **Discovery:** Use Thompson Sampling and Bayesian Optimization to explore the parameter space of various strategies (Trend, Mean Reversion, Breakout).
+2.  **Validation:** Test every strategy against strict Apex Phase 1, 2, and 3 rules using **Real Historical Data**.
+3.  **Visualization:** Provide a real-time dashboard for monitoring performance, pass rates (30/90/365d), and downloading winning strategies.
 
 ---
 
@@ -22,34 +22,19 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** integrated with
 **User:** `administrator`
 **Root Path:** `/home/administrator/live/ralph-trades-v3`
 
-### Services (Systemd User Units)
-All services run as user systemd units. Use `systemctl --user` to manage them.
+### Deployment Model
+We use a hybrid approach:
+1.  **Systemd Services:** Used for `ralph-api` and `ralph-dashboard` to ensure high availability.
+2.  **Shell Script (`restart_all.sh`):** Used for the `engine` and coordinating full restarts.
 
-| Service | Description | Port | Command |
-|---------|-------------|------|---------|
-| `ralph-dashboard` | Next.js Frontend | 3000 | `/usr/bin/node .../next start -H 0.0.0.0` |
-| `ralph-api` | Bun/Hono Backend | 4000 | `~/.bun/bin/bun run src/index.ts` |
-| *Engine* | Python Core | N/A | Currently ran via nohup, plan to migrate to `ralph-engine` service |
-
-**Key Commands:**
-```bash
-# Restart Dashboard
-systemctl --user restart ralph-dashboard
-
-# Restart API
-systemctl --user restart ralph-api
-
-# Check Logs
-journalctl --user -u ralph-api -f
-journalctl --user -u ralph-dashboard -f
-```
+**IMPORTANT:** The `engine` is currently started via `nohup` in `restart_all.sh` rather than a systemd unit. This is to allow for easy updates via the control script.
 
 ### Database
 - **Type:** PostgreSQL 16
 - **Host:** `127.0.0.1` (Port 5432)
 - **Database:** `ralph`
 - **User:** `ralph`
-- **Password:** `ralph` (Simple password for local/vps internal access)
+- **Password:** `ralph` (**CRITICAL:** Do not use `ralph_v3_secret` - that is legacy).
 - **Connection String:** `postgres://ralph:ralph@127.0.0.1:5432/ralph`
 
 ---
@@ -57,84 +42,101 @@ journalctl --user -u ralph-dashboard -f
 ## 3. Technology Stack
 
 ### Engine (The Brain)
-- **Language:** Python 3.12 (in `.venv`)
-- **Libraries:** Pandas, NumPy, SQLAlchemy, Pydantic, Structlog.
+- **Language:** Python 3.12 (Managed via `pyproject.toml` + `.venv`)
+- **Key Libs:** `pandas`, `numpy`, `sqlalchemy`, `structlog`, `pyarrow`, `fastparquet`.
 - **Location:** `engine/`
-- **Entry Point:** `engine/src/main.py`
-- **Key Logic:**
-    - `src/core/apex.py`: Simulates Apex Phase 1/2/3 rules.
-    - `src/learning.py`: Thompson Sampling & Bayesian Optimization.
-    - `src/database/models.py`: SQLAlchemy ORM models.
+- **Data Source:** **DataBento Parquet Files** (Real 1-minute bars).
+    - Cache Path: `~/vault/Trading/data/cache` (on VPS).
+- **Key Modules:**
+    - `src/main.py`: The orchestration loop.
+    - `src/core/apex.py`: Apex Phase Simulator (Sprint/PA/Income logic).
+    - `src/backtest/vectorized.py`: High-performance NumPy backtester.
+    - `src/data/loader.py`: Loads/caches DataBento parquet files.
 
 ### API (The Gateway)
-- **Language:** TypeScript
-- **Runtime:** Bun
-- **Framework:** Hono
-- **Database Driver:** Postgres.js
+- **Language:** TypeScript (Bun + Hono)
 - **Location:** `api/`
-- **Entry Point:** `api/src/index.ts`
 - **Endpoints:**
-    - `/api/stats`: Dashboard metrics.
-    - `/api/apex/phase[1-3]`: Leaderboards.
-    - `/api/trades/:id`: Download trade CSVs.
+    - `/api/stats`: Dashboard summary.
+    - `/api/engine/status`: Start/Stop control.
+    - `/api/export/ninjascript/:id`: Generate `.cs` strategies.
+    - `/api/export/report/:id`: Generate `.md` reports.
 
 ### Dashboard (The UI)
-- **Language:** TypeScript
-- **Framework:** Next.js 14 (App Router)
-- **Styling:** Tailwind CSS
+- **Language:** TypeScript (Next.js 14)
 - **Location:** `dashboard/`
-- **Build:** `bun run build` -> `next start`
+- **Features:** Interactive Charts (Recharts), Apex Leaderboards, Strategy Downloads.
 
 ---
 
-## 4. Key Workflows
+## 4. Key Logic & Decisions
 
-### Trade Data Saving
-- **Trigger:** When the engine finds a "Winner" (Passes Apex Criteria + DSR), it saves trade data.
-- **Storage:** CSV files saved to `engine/data/trades/{run_id}.csv`.
-- **Serving:** API serves these files via `/api/trades/:id`.
-- **UI:** Download links available on Winners and Apex pages.
+### Apex Phases
+The engine evaluates every strategy against three distinct goals:
+*   **Phase 1 (Sprint):** Hit $3k profit ASAP. (Pass in 1 day allowed).
+*   **Phase 2 (PA Builder):** Hit $3k profit with consistency (8 days min).
+*   **Phase 3 (Income):** Survive 365 days with steady profit.
 
-### Apex Evaluation Logic
-- **Priority:** Phase 3 > Phase 2 > Phase 1.
-- **Criteria:**
-    - Phase 1 ($50k): $3k Profit, 10 days.
-    - Phase 2 ($100k): $3k Profit, 10 days, Consistency.
-    - Phase 3 ($250k): $3.2k Profit, 365 days, Consistency.
-- **Code:** `engine/src/core/apex.py` -> `evaluate_strategy_for_apex`.
+### The DSR Decision (Deflated Sharpe Ratio)
+*   **Status:** **DISABLED**.
+*   **Reason:** DSR is an institutional metric that penalizes "lucky" discoveries after many trials. It is inappropriate for Apex evaluations, which are short-term sprints. If a strategy passes the Apex rules and makes money, it is a "Winner" for our purposes, even if DSR calls it a statistical fluke.
 
----
-
-## 5. Deployment Guide
-
-**To Deploy Updates:**
-
-1.  **Sync Code:**
-    ```bash
-    rsync -avz --exclude 'node_modules' --exclude '.venv' . dora:~/live/ralph-trades-v3/
-    ```
-
-2.  **Restart Services (VPS):**
-    ```bash
-    ssh dora "systemctl --user restart ralph-api ralph-dashboard"
-    ```
-
-3.  **Restart Engine (VPS):**
-    ```bash
-    ssh dora "pkill -f 'python3 -m src.main'; cd ~/live/ralph-trades-v3/engine && nohup .venv/bin/python3 -m src.main > /tmp/ralph-engine.log 2>&1 &"
-    ```
+### Strategy Naming
+*   Strategies are assigned deterministic "Superhero" names (e.g., "Iron Condor", "Golden Dragon") based on their parameters hash. This makes them memorable and easy to track.
 
 ---
 
-## 6. Roadmap & Status
+## 5. Development Guide
 
+### Running Locally
+```bash
+# 1. Database
+docker-compose up -d postgres
+
+# 2. Engine
+cd engine
+source .venv/bin/activate
+# Ensure you have data in engine/data/cache or point to vault
+python -m src.main
+
+# 3. API
+cd api
+bun run src/index.ts
+
+# 4. Dashboard
+cd dashboard
+npm run dev
+```
+
+### Deploying to VPS
+Use the provided script to sync code and restart services safely:
+
+```bash
+# 1. Sync Code
+rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
+
+# 2. Restart (Handles API, Dashboard, and Engine)
+ssh dora "cd ~/live/ralph-trades-v3 && bash scripts/restart_all.sh"
+```
+
+---
+
+## 6. Common Pitfalls
+
+1.  **DB Password:** Always use `ralph`, not the complex one found in old config files.
+2.  **Service Conflicts:** If `restart_all.sh` fails, check if systemd is holding the ports (`lsof -i :3000`). You may need to `systemctl --user stop ralph-dashboard`.
+3.  **Data Missing:** The engine requires parquet files in the cache directory. If it says "No data", ensure the VPS has access to `~/vault/Trading/data/cache`.
+4.  **Edit Safety:** When using the `Edit` tool, verify the file content first. The codebase moves fast.
+
+---
+
+## 7. Roadmap Status
 - [x] Phase 1: Core Engine & Dashboard
-- [x] Apex Integration (Phases 1-3)
-- [x] Trade CSV Export
-- [x] Systemd Stability
-- [ ] **Phase 2: Research Module** (Integrate LLM for strategy generation)
-- [ ] **Phase 3: Live Execution** (Connect to NinjaTrader/Rithmic)
+- [x] Phase 2: Apex Integration (Phases 1-3)
+- [x] Phase 3: Engine Control & Exports
+- [x] Phase 4: Real Data (DataBento Integration)
+- [ ] Phase 5: Notifications (Telegram/Sheets)
+- [ ] Phase 6: Live Execution Bridge
 
 ---
-
 **End of Context.**
