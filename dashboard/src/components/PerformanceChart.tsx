@@ -67,6 +67,16 @@ export default function PerformanceChart() {
   }, [selectedWinnerId, winners]);
 
   const selectedWinner = winners.find(w => w.id === selectedWinnerId);
+  
+  // Extract PR metrics safely for chart context
+  let pr30, pr90, pr365;
+  if (selectedWinner) {
+      const p = (selectedWinner.apex_phase || 1) as 1 | 2 | 3;
+      // Use "as any" bypass because api.ts interface update might not be propagated to this file's context yet in IDE
+      pr30 = (selectedWinner as any)[`apex_phase${p}_pr30`];
+      pr90 = (selectedWinner as any)[`apex_phase${p}_pr90`];
+      pr365 = (selectedWinner as any)[`apex_phase${p}_pr365`];
+  }
 
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
@@ -79,7 +89,7 @@ export default function PerformanceChart() {
         >
           {winners.map(w => (
             <option key={w.id} value={w.id}>
-              {w.strategy_type_id} - {w.instrument_id} (Phase {w.apex_phase || '?'})
+              {(w as any).name || 'Unknown'} - {w.strategy_type_id} ({w.instrument_id.replace('.v.0', '')})
             </option>
           ))}
         </select>
@@ -113,18 +123,26 @@ export default function PerformanceChart() {
       </div>
       
       {selectedWinner && (
-        <div className="grid grid-cols-4 gap-4 mt-6 text-sm">
+        <div className="grid grid-cols-5 gap-4 mt-6 text-sm">
           <div className="bg-ralph-bg p-3 rounded">
             <div className="text-ralph-muted">Net Profit</div>
-            <div className="font-mono text-ralph-success">${selectedWinner.net_profit?.toFixed(2)}</div>
+            <div className="font-mono text-ralph-success">${selectedWinner.net_profit?.toFixed(0)}</div>
           </div>
           <div className="bg-ralph-bg p-3 rounded">
             <div className="text-ralph-muted">Sharpe</div>
             <div className="font-mono text-ralph-text">{selectedWinner.sharpe_ratio?.toFixed(2)}</div>
           </div>
           <div className="bg-ralph-bg p-3 rounded">
-            <div className="text-ralph-muted">Pass Rate</div>
+            <div className="text-ralph-muted">Pass Rate (Best)</div>
             <div className="font-mono text-ralph-accent">{(selectedWinner.apex_pass_rate! * 100).toFixed(1)}%</div>
+          </div>
+          <div className="bg-ralph-bg p-3 rounded">
+            <div className="text-ralph-muted">Pass Breakdown</div>
+            <div className="font-mono text-xs mt-1">
+                30d: <span className={pr30 > 0.5 ? "text-ralph-success" : "text-ralph-muted"}>{pr30 ? (pr30*100).toFixed(0) : '-'}%</span><br/>
+                90d: <span className={pr90 > 0.5 ? "text-ralph-success" : "text-ralph-muted"}>{pr90 ? (pr90*100).toFixed(0) : '-'}%</span><br/>
+                365d: <span className={pr365 > 0.5 ? "text-ralph-success" : "text-ralph-muted"}>{pr365 ? (pr365*100).toFixed(0) : '-'}%</span>
+            </div>
           </div>
           <div className="bg-ralph-bg p-3 rounded">
             <div className="text-ralph-muted">Phase</div>

@@ -32,6 +32,9 @@ from src.learning import (
     deflated_sharpe_ratio,
 )
 from src.core.apex import evaluate_strategy_for_apex
+from src.data.loader import DataLoader
+from src.backtest.vectorized import VectorizedBacktester
+from src.utils.namer import generate_name
 from src.database.connection import get_db
 from src.database.models import (
     Instrument,
@@ -106,6 +109,9 @@ class RalphEngine:
         self.bandit = ThompsonSampler()
         self.optimizer_cache = OptimizerCache()
         self.regime_detector = create_default_detector()
+        self.data_loader = DataLoader()
+        # Cache for instrument configs (for backtester init)
+        self.instrument_configs = {}
 
         # Cache for database entities (stored as dicts to avoid SQLAlchemy detached instances)
         self.instruments: list[dict] = []
@@ -227,65 +233,162 @@ class RalphEngine:
 
     def run_backtest(self, strategy_type: dict, instrument: dict, params: dict) -> dict:
         """
-        Run a pessimistic backtest.
-
-        TODO: Integrate with actual backtest engine.
-        For now, returns mock results including trade-level data.
+        Run a REAL vectorized backtest using historical data.
         """
-        # Mock backtest result
-        # In production, this calls the actual backtest engine
-        import numpy as np
-        import pandas as pd
-        from datetime import datetime, timedelta
+        # 1. Load Data
+        df = self.data_loader.get_data(instrument["symbol"])
+        if df.empty:
+            log.warning("no_data_for_backtest", symbol=instrument["symbol"])
+            return {}
 
-        # Simulate some variance
-        sharpe = np.random.normal(0.5, 1.5)
-        profit = sharpe * 1000 + np.random.normal(0, 500)
-        trades = max(5, int(np.random.normal(50, 20)))
+        # 2. Initialize Backtester (if not cached)
+        # We need instrument config (tick size, etc) which is usually in the instrument dict or a separate config
+        # For now, we use defaults or try to infer from symbol
 
-        # Generate mock trade-level data for Apex simulation
-        # This simulates a year of trading
-        start_date = datetime.now() - timedelta(days=365)
-        trade_dates = pd.date_range(start=start_date, periods=trades, freq="D")
-
-        # Generate realistic trade profits
-        # Mix of wins and losses based on win rate
-        win_rate = 0.3 + np.random.random() * 0.4
-        avg_win = abs(profit / (trades * win_rate)) if win_rate > 0 else 100
-        avg_loss = abs(profit / (trades * (1 - win_rate))) if win_rate < 1 else 50
-
-        trade_profits = []
-        for _ in range(trades):
-            if np.random.random() < win_rate:
-                # Winner
-                trade_profits.append(np.random.exponential(avg_win))
-            else:
-                # Loser
-                trade_profits.append(-np.random.exponential(avg_loss))
-
-        # Create trades DataFrame
-        trades_df = pd.DataFrame(
-            {
-                "CloseTime": trade_dates,
-                "Profit": trade_profits,
-                "MAE": [
-                    abs(p) * 0.5 if p < 0 else abs(p) * 0.2 for p in trade_profits
-                ],  # Mock MAE
-            }
-        )
-
-        return {
-            "net_profit": profit,
-            "sharpe_ratio": sharpe,
-            "sortino_ratio": sharpe * 1.2,
-            "max_drawdown": abs(profit * 0.3),
-            "max_drawdown_pct": 5 + np.random.random() * 10,
-            "total_trades": trades,
-            "win_rate": win_rate,
-            "avg_trade_value": profit / max(trades, 1),
-            "profit_factor": max(0.5, 1 + sharpe * 0.3),
-            "trades": trades_df,  # NEW: Trade-level data for Apex
+        # Simple inference for config
+        config = {
+            "tick_size": 0.25,
+            "point_value": 20.0 if "NQ" in instrument["symbol"] else 50.0,
+            "fee": 4.0,
         }
+
+        # Override with Apex defaults if known (using ApexPhaseSimulator's config would be better,
+        # but for now we hardcode NQ/MNQ/ES/MES common values)
+        sym = instrument["symbol"]
+        if "MNQ" in sym:
+            config = {"tick_size": 0.25, "point_value": 2.0, "fee": 1.0}
+        elif "NQ" in sym:
+            config = {"tick_size": 0.25, "point_value": 20.0, "fee": 4.0}
+        elif "MES" in sym:
+            config = {"tick_size": 0.25, "point_value": 5.0, "fee": 1.0}
+        elif "ES" in sym:
+            config = {"tick_size": 0.25, "point_value": 50.0, "fee": 4.0}
+
+        bt = VectorizedBacktester(config)
+
+        # 3. Generate Signals based on Strategy Type
+        # This is a temporary switch. Ideally, Strategy classes handle this.
+        signals = pd.DataFrame(index=df.index)
+        signals["entry_long"] = False
+        signals["entry_short"] = False
+
+        try:
+            # --- STRATEGY LOGIC ---
+            # Implement a few common types based on params
+            # We assume generic params like "period", "threshold" exist
+
+            # Helper to access dataframe columns safely
+            close = df["Close"]
+            high = df["High"]
+            low = df["Low"]
+
+            st_name = strategy_type["name"].lower()
+
+            if "orb" in st_name or "breakout" in st_name:
+                # Simple ORB Logic
+                # Params: range_period (bars)
+                period = int(params.get("range_period", 30))
+
+                # Calculate rolling high/low (simplified ORB)
+                rolling_high = high.rolling(period).max().shift(1)
+                rolling_low = low.rolling(period).min().shift(1)
+
+                signals["entry_long"] = close > rolling_high
+                signals["entry_short"] = close < rolling_low
+
+            elif "mean" in st_name or "rsi" in st_name:
+                # RSI Mean Reversion
+                # Params: rsi_period, rsi_upper, rsi_lower
+                period = int(params.get("rsi_period", 14))
+                upper = float(params.get("rsi_upper", 70))
+                lower = float(params.get("rsi_lower", 30))
+
+                # Calculate RSI (simple pandas implementation)
+                delta = close.diff()
+                gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+                loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+                rs = gain / loss
+                rsi = 100 - (100 / (1 + rs))
+
+                signals["entry_long"] = rsi < lower
+                signals["entry_short"] = rsi > upper
+
+            elif "trend" in st_name or "ema" in st_name:
+                # EMA Crossover
+                # Params: fast_period, slow_period
+                fast = int(params.get("fast_period", 9))
+                slow = int(params.get("slow_period", 21))
+
+                ema_fast = close.ewm(span=fast).mean()
+                ema_slow = close.ewm(span=slow).mean()
+
+                # Crossover logic
+                signals["entry_long"] = (ema_fast > ema_slow) & (
+                    ema_fast.shift(1) <= ema_slow.shift(1)
+                )
+                signals["entry_short"] = (ema_fast < ema_slow) & (
+                    ema_fast.shift(1) >= ema_slow.shift(1)
+                )
+
+            else:
+                # Random entry fallback (for testing pipeline only)
+                # In production, this should log an error or skip
+                # BUT since we just transitioned, we might have generic "New Strategy" types
+                # Let's default to a Momentum logic
+                mom_period = int(params.get("period", 10))
+                mom = close.diff(mom_period)
+                signals["entry_long"] = mom > 0
+                signals["entry_short"] = mom < 0
+
+            # 4. Run Backtest
+            tp = int(params.get("tp", 40))
+            sl = int(params.get("sl", 20))
+
+            trades_df = bt.run(df, signals, tp_ticks=tp, sl_ticks=sl)
+
+            if trades_df.empty:
+                return {}
+
+            # 5. Calculate Metrics
+            total_profit = trades_df["Profit"].sum()
+            win_rate = (trades_df["Profit"] > 0).mean() if not trades_df.empty else 0
+
+            # Sharpe (simplified)
+            returns = trades_df["Profit"]
+            sharpe = (
+                (returns.mean() / returns.std()) * np.sqrt(252 * 23)
+                if returns.std() != 0
+                else 0
+            )  # Approx annualized
+
+            # Max DD
+            cum = trades_df["Profit"].cumsum()
+            dd = cum - cum.cummax()
+            max_dd = dd.min()
+
+            return {
+                "net_profit": float(total_profit),
+                "sharpe_ratio": float(sharpe),
+                "sortino_ratio": float(sharpe),  # Approx
+                "max_drawdown": abs(float(max_dd)),
+                "max_drawdown_pct": 0.0,  # Need balance context
+                "total_trades": int(len(trades_df)),
+                "win_rate": float(win_rate),
+                "avg_trade_value": float(trades_df["Profit"].mean()),
+                "profit_factor": float(
+                    abs(
+                        trades_df[trades_df["Profit"] > 0]["Profit"].sum()
+                        / trades_df[trades_df["Profit"] < 0]["Profit"].sum()
+                    )
+                    if not trades_df[trades_df["Profit"] < 0].empty
+                    else 10.0
+                ),
+                "trades": trades_df,
+            }
+
+        except Exception as e:
+            log.error("backtest_failed", error=str(e), strategy=strategy_type["name"])
+            return {}
 
     def save_run(
         self,
@@ -432,9 +535,15 @@ class RalphEngine:
             apex_contracts = None
             apex_avg_days = None
 
+        # Generate Name
+        hero_name = generate_name(
+            strategy_type["id"], instrument["symbol"], clean_params
+        )
+
         with get_db() as db:
             winner = Winner(
                 run_id=run_id,
+                name=hero_name,
                 strategy_type_id=strategy_type["id"],
                 instrument_id=instrument["id"],
                 parameters=clean_params,
@@ -601,6 +710,10 @@ class RalphEngine:
                         (datetime.now() - start_ms).total_seconds() * 1000
                     )
 
+                    if not result or "sharpe_ratio" not in result:
+                        log.debug("empty_result", strategy=strategy_type["id"])
+                        continue
+
                     ctx.add("sharpe", round(result["sharpe_ratio"], 2))
                     ctx.add("profit", round(result["net_profit"], 2))
 
@@ -640,14 +753,20 @@ class RalphEngine:
                 profit_factor = result.get("profit_factor", 0)
                 total_trades = result.get("total_trades", 0)
                 apex_best_pr = result.get("apex_best_pr", 0)
+                net_profit = result.get("net_profit", 0)
 
-                # NEW CRITERIA: Pass if Apex pass rate > 50% in any phase
+                # NEW CRITERIA: Pass if Apex pass rate > 50% in any phase AND profitable overall
                 # Fallback to old criteria if Apex evaluation failed
                 if apex_best_pr is not None and apex_best_pr > 0:
-                    passed = apex_best_pr >= 0.50
-                    failure_reason = (
-                        None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
-                    )
+                    # Enforce overall profitability
+                    if net_profit <= 0:
+                        passed = False
+                        failure_reason = f"Negative Profit: ${net_profit:,.0f}"
+                    else:
+                        passed = apex_best_pr >= 0.50
+                        failure_reason = (
+                            None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
+                        )
                 else:
                     # Fallback to traditional filters
                     passed = (

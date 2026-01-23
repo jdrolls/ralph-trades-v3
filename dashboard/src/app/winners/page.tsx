@@ -3,6 +3,29 @@
 import { useEffect, useState } from 'react';
 import { api, Winner } from '@/lib/api';
 
+function DownloadButton({ type, id, runId }: { type: string; id: string; runId?: string }) {
+  const getUrl = () => {
+    const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+    switch(type) {
+      case 'csv': return `${base}/api/trades/${runId}`;
+      case 'cs': return `${base}/api/export/ninjascript/${id}`;
+      case 'md': return `${base}/api/export/report/${id}`;
+      default: return '#';
+    }
+  }
+  
+  return (
+    <a 
+      href={getUrl()} 
+      target="_blank" 
+      rel="noopener noreferrer"
+      className="text-[10px] px-2 py-1 bg-ralph-bg border border-ralph-border rounded hover:bg-ralph-accent/10 hover:border-ralph-accent hover:text-ralph-text text-ralph-muted transition-colors font-mono uppercase"
+    >
+      .{type}
+    </a>
+  );
+}
+
 export default function WinnersPage() {
   const [winners, setWinners] = useState<Winner[]>([]);
   const [loading, setLoading] = useState(true);
@@ -19,14 +42,11 @@ export default function WinnersPage() {
       }
     }
     loadWinners();
-    
     const interval = setInterval(loadWinners, 30000);
     return () => clearInterval(interval);
   }, []);
 
-  if (loading) {
-    return <div className="text-ralph-muted">Loading winners...</div>;
-  }
+  if (loading) return <div className="text-ralph-muted">Loading winners...</div>;
 
   return (
     <div className="space-y-6">
@@ -35,130 +55,88 @@ export default function WinnersPage() {
         <p className="text-ralph-muted mt-1">Strategies that passed Deflated Sharpe Ratio validation</p>
       </div>
 
-      <div className="grid gap-4">
-        {winners.length > 0 ? (
-          winners.map(winner => (
-            <div key={winner.id} className="bg-ralph-card border border-ralph-border rounded-lg p-6">
-              <div className="flex items-start justify-between">
-                <div className="flex-1">
-                  <div className="flex items-center space-x-3">
-                    <span className="text-xl font-bold text-ralph-text">
-                      {winner.strategy_type_id}
-                    </span>
-                    <span className="text-ralph-muted">on</span>
-                    <span className="text-lg text-ralph-accent">
-                      {winner.instrument_id.replace('.v.0', '')}
-                    </span>
-                    <span className={`text-xs px-2 py-1 rounded ${
-                      winner.status === 'deployed' ? 'bg-ralph-success/20 text-ralph-success' :
-                      winner.status === 'validated' ? 'bg-ralph-accent/20 text-ralph-accent' :
-                      'bg-ralph-muted/20 text-ralph-muted'
-                    }`}>
-                      {winner.status}
-                    </span>
-                  </div>
-                  
-                  <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
-                    <div>
-                      <div className="text-ralph-muted text-xs">Sharpe Ratio</div>
-                      <div className="text-ralph-text text-lg font-mono">
-                        {winner.sharpe_ratio.toFixed(2)}
+      <div className="bg-ralph-card border border-ralph-border rounded-lg p-6 overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-xs text-ralph-muted border-b border-ralph-border">
+              <th className="text-left py-3 px-4">Strategy</th>
+              <th className="text-right py-3 px-4">Profit</th>
+              <th className="text-right py-3 px-4">Sharpe</th>
+              <th className="text-right py-3 px-4">Apex Phase</th>
+              <th className="text-right py-3 px-4">30d / 90d / 365d</th>
+              <th className="text-right py-3 px-4">Created</th>
+              <th className="text-right py-3 px-4">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {winners.length > 0 ? (
+              winners.map((winner) => {
+                // For general winners table, show best phase breakdown
+                const p = (winner.apex_phase || 1) as 1 | 2 | 3;
+                // Since we don't have types for these optional props in api.ts yet, cast
+                const pr30 = winner[`apex_phase${p}_pr30` as keyof Winner] as number | undefined;
+                const pr90 = winner[`apex_phase${p}_pr90` as keyof Winner] as number | undefined;
+                const pr365 = winner[`apex_phase${p}_pr365` as keyof Winner] as number | undefined;
+
+                return (
+                  <tr key={winner.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 transition-colors">
+                    <td className="py-3 px-4">
+                      <div className="font-medium text-ralph-text flex items-center">
+                        {winner.id.substring(0,8)} {/* Use ID prefix if name missing for now, or fallback */}
+                        {/* Assuming winner.name added in API update, if not it will be undefined */}
+                        {(winner as any).name || 'Unknown Hero'}
+                        <span className="ml-2 text-xs text-ralph-muted bg-ralph-bg px-1.5 rounded border border-ralph-border">
+                            {winner.strategy_type_id}
+                        </span>
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-ralph-muted text-xs">Deflated Sharpe</div>
-                      <div className="text-ralph-accent text-lg font-mono">
-                        {winner.deflated_sharpe.toFixed(2)}
+                      <div className="text-xs text-ralph-muted">{winner.instrument_id.replace('.v.0', '')}</div>
+                    </td>
+                    <td className="text-right py-3 px-4 text-ralph-success font-mono">
+                      ${winner.net_profit.toLocaleString()}
+                    </td>
+                    <td className="text-right py-3 px-4 text-ralph-text font-mono">
+                      {winner.sharpe_ratio.toFixed(2)}
+                    </td>
+                    <td className="text-right py-3 px-4">
+                      {winner.apex_phase ? (
+                        <span className={`inline-block px-2 py-1 rounded text-xs font-bold ${
+                          winner.apex_phase === 1 ? 'bg-blue-900/30 text-blue-400' :
+                          winner.apex_phase === 2 ? 'bg-green-900/30 text-green-400' :
+                          'bg-purple-900/30 text-purple-400'
+                        }`}>
+                          Phase {winner.apex_phase}
+                        </span>
+                      ) : (
+                        <span className="text-ralph-muted text-xs">-</span>
+                      )}
+                    </td>
+                    <td className="text-right py-3 px-4 font-mono text-xs text-ralph-muted">
+                        <span className={pr30 && pr30 > 0.5 ? "text-ralph-success" : ""}>{pr30 ? (pr30 * 100).toFixed(0) : '-'}</span> / 
+                        <span className={pr90 && pr90 > 0.5 ? "text-ralph-success" : ""}> {pr90 ? (pr90 * 100).toFixed(0) : '-'}</span> / 
+                        <span className={pr365 && pr365 > 0.5 ? "text-ralph-success" : ""}> {pr365 ? (pr365 * 100).toFixed(0) : '-'}</span>
+                    </td>
+                    <td className="text-right py-3 px-4 text-ralph-muted text-xs">
+                      {new Date(winner.created_at).toLocaleDateString()}
+                    </td>
+                    <td className="text-right py-3 px-4">
+                      <div className="flex justify-end space-x-2">
+                        <DownloadButton type="csv" id={winner.id} runId={winner.run_id} />
+                        <DownloadButton type="cs" id={winner.id} />
+                        <DownloadButton type="md" id={winner.id} />
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-ralph-muted text-xs">Net Profit</div>
-                      <div className={`text-lg font-mono ${
-                        winner.net_profit >= 0 ? 'text-ralph-success' : 'text-ralph-error'
-                      }`}>
-                        ${winner.net_profit.toFixed(0)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-ralph-muted text-xs">Trials at Discovery</div>
-                      <div className="text-ralph-text text-lg font-mono">
-                        {winner.trials_at_discovery}
-                      </div>
-                    </div>
-                  </div>
-                  
-                  {/* Apex Metrics */}
-                  {winner.apex_phase && winner.apex_pass_rate !== null && (
-                    <div className="mt-4 pt-4 border-t border-ralph-border">
-                      <div className="text-ralph-muted text-xs mb-2">Apex Trader Funding</div>
-                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                        <div>
-                          <div className="text-ralph-muted text-xs">Phase</div>
-                          <div className={`text-lg font-mono ${
-                            winner.apex_phase === 1 ? 'text-blue-400' :
-                            winner.apex_phase === 2 ? 'text-green-400' :
-                            'text-purple-400'
-                          }`}>
-                            Phase {winner.apex_phase}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-ralph-muted text-xs">Pass Rate</div>
-                          <div className="text-ralph-accent text-lg font-mono">
-                            {winner.apex_pass_rate.toFixed(1)}%
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-ralph-muted text-xs">Contracts</div>
-                          <div className="text-ralph-text text-lg font-mono">
-                            {winner.apex_contracts}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-ralph-muted text-xs">Avg Days</div>
-                          <div className="text-ralph-text text-lg font-mono">
-                            {winner.apex_avg_days?.toFixed(1) || 'N/A'}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                  
-                  <div className="mt-4 flex items-center justify-between">
-                    <details>
-                      <summary className="text-ralph-muted text-sm cursor-pointer hover:text-ralph-text">
-                        View Parameters
-                      </summary>
-                      <pre className="mt-2 text-xs text-ralph-muted bg-ralph-bg p-3 rounded overflow-x-auto">
-                        {JSON.stringify(winner.parameters, null, 2)}
-                      </pre>
-                    </details>
-                    
-                    <a 
-                      href={`${process.env.NEXT_PUBLIC_API_URL || 'http://69.30.247.103:4000'}/api/trades/${winner.run_id}`}
-                      className="text-ralph-accent hover:text-ralph-text text-sm flex items-center bg-ralph-accent/10 px-3 py-1.5 rounded transition-colors"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                      </svg>
-                      Download Trades (CSV)
-                    </a>
-                  </div>
-                </div>
-                
-                <div className="text-ralph-muted text-xs">
-                  {new Date(winner.created_at).toLocaleString()}
-                </div>
-              </div>
-            </div>
-          ))
-        ) : (
-          <div className="bg-ralph-card border border-ralph-border rounded-lg p-12 text-center">
-            <div className="text-ralph-muted">No winners yet. Keep searching!</div>
-          </div>
-        )}
+                    </td>
+                  </tr>
+                );
+              })
+            ) : (
+              <tr>
+                <td colSpan={7} className="py-12 text-center text-ralph-muted">
+                  No winners yet. Keep searching!
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
     </div>
   );

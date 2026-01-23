@@ -9,7 +9,7 @@ function DownloadButton({ type, id, runId }: { type: string; id: string; runId?:
     switch(type) {
       case 'csv': return `${base}/api/trades/${runId}`;
       case 'cs': return `${base}/api/export/ninjascript/${id}`;
-      // Future: MD, PY
+      case 'md': return `${base}/api/export/report/${id}`;
       default: return '#';
     }
   }
@@ -74,20 +74,39 @@ function PhaseLeaderboard({ phase, winners, loading }: { phase: number; winners:
               <tr className="text-xs text-ralph-muted border-b border-ralph-border">
                 <th className="text-left pb-2 pl-2">Strategy</th>
                 <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('apex_pass_rate')}>Pass Rate {sortField === 'apex_pass_rate' && (sortDir === 'asc' ? '↑' : '↓')}</th>
+                <th className="text-right pb-2">30d / 90d / 365d</th>
                 <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('sharpe_ratio')}>Sharpe {sortField === 'sharpe_ratio' && (sortDir === 'asc' ? '↑' : '↓')}</th>
                 <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('apex_avg_days')}>Avg Days {sortField === 'apex_avg_days' && (sortDir === 'asc' ? '↑' : '↓')}</th>
                 <th className="text-right pb-2 pr-2">Downloads</th>
               </tr>
             </thead>
             <tbody>
-              {sortedWinners.slice(0, 10).map((winner) => (
+              {sortedWinners.slice(0, 10).map((winner) => {
+                // Determine which phase metrics to show based on the leaderboard context or best phase
+                // Actually, let's show the breakdown for the CURRENT phase being displayed
+                const p = phase as 1 | 2 | 3;
+                const pr30 = winner[`apex_phase${p}_pr30` as keyof Winner] as number | undefined;
+                const pr90 = winner[`apex_phase${p}_pr90` as keyof Winner] as number | undefined;
+                const pr365 = winner[`apex_phase${p}_pr365` as keyof Winner] as number | undefined;
+
+                return (
                 <tr key={winner.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 transition-colors">
                   <td className="py-3 pl-2">
-                    <div className="font-medium text-ralph-text">{winner.strategy_type_id}</div>
+                    <div className="font-medium text-ralph-text flex items-center">
+                      {winner.name || 'Unknown Hero'}
+                      <span className="ml-2 text-xs text-ralph-muted font-normal bg-ralph-bg px-1.5 rounded border border-ralph-border">
+                        {winner.strategy_type_id}
+                      </span>
+                    </div>
                     <div className="text-xs text-ralph-muted">{winner.instrument_id.replace('.v.0', '')}</div>
                   </td>
                   <td className={`text-right py-3 font-mono font-bold ${phaseInfo.color}`}>
                     {(winner.apex_pass_rate! * 100).toFixed(1)}%
+                  </td>
+                  <td className="text-right py-3 font-mono text-xs text-ralph-muted">
+                    <span className={pr30 && pr30 > 0.5 ? "text-ralph-success" : ""}>{pr30 ? (pr30 * 100).toFixed(0) : '-'}</span> / 
+                    <span className={pr90 && pr90 > 0.5 ? "text-ralph-success" : ""}> {pr90 ? (pr90 * 100).toFixed(0) : '-'}</span> / 
+                    <span className={pr365 && pr365 > 0.5 ? "text-ralph-success" : ""}> {pr365 ? (pr365 * 100).toFixed(0) : '-'}</span>
                   </td>
                   <td className="text-right py-3 font-mono text-ralph-text">
                     {winner.sharpe_ratio.toFixed(2)}
@@ -99,10 +118,12 @@ function PhaseLeaderboard({ phase, winners, loading }: { phase: number; winners:
                     <div className="flex justify-end space-x-2">
                       <DownloadButton type="csv" id={winner.id} runId={winner.run_id} />
                       <DownloadButton type="cs" id={winner.id} />
+                      <DownloadButton type="md" id={winner.id} />
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -109,6 +109,36 @@ app.post('/api/engine/stop', async (c) => {
 // EXPORTS
 // ═══════════════════════════════════════════════════════════════════════════
 
+app.get('/api/export/report/:id', async (c) => {
+  const id = c.req.param('id');
+  const winners = await sql`
+    SELECT w.*, r.parameters, r.net_profit, r.win_rate, r.profit_factor, r.max_drawdown, r.total_trades
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.id = ${id}
+  `;
+  
+  if (winners.length === 0) return c.text('Winner not found', 404);
+  const winner = winners[0];
+  
+  const proc = Bun.spawn([
+    'python3', 
+    '../engine/src/tools/generate_report.py',
+    '--data', JSON.stringify(winner)
+  ], {
+    cwd: '../engine'
+  });
+  
+  const output = await new Response(proc.stdout).text();
+  
+  return new Response(output, {
+    headers: {
+      'Content-Type': 'text/markdown',
+      'Content-Disposition': `attachment; filename="${winner.name || 'Strategy'}.md"`,
+    },
+  });
+});
+
 app.get('/api/export/ninjascript/:id', async (c) => {
   const id = c.req.param('id');
   const winners = await sql`
@@ -351,22 +381,43 @@ app.get('/api/heatmap/phase3', async (c) => {
 app.get('/api/winners', async (c) => {
   const status = c.req.query('status');
   
-  let query;
+  // Base query joins runs to get raw_results for detailed Apex metrics
+  let query = sql`
+    SELECT w.*, r.raw_results
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+  `;
+  
   if (status) {
-    query = sql`
-      SELECT * FROM winners 
-      WHERE status = ${status}
-      ORDER BY created_at DESC
-    `;
-  } else {
-    query = sql`
-      SELECT * FROM winners 
-      ORDER BY created_at DESC
-      LIMIT 100
-    `;
+    query = sql`${query} WHERE w.status = ${status}`;
   }
   
-  const winners = await query;
+  query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
+  
+  const rows = await query;
+  
+  // Transform rows to include flattened Apex metrics from raw_results
+  const winners = rows.map(row => {
+    const apex = row.raw_results?.apex || {};
+    return {
+      ...row,
+      // Flatten Apex Phase 1
+      apex_phase1_pr30: apex.phase1?.pr30 ?? null,
+      apex_phase1_pr90: apex.phase1?.pr90 ?? null,
+      apex_phase1_pr365: apex.phase1?.pr365 ?? null,
+      // Flatten Apex Phase 2
+      apex_phase2_pr30: apex.phase2?.pr30 ?? null,
+      apex_phase2_pr90: apex.phase2?.pr90 ?? null,
+      apex_phase2_pr365: apex.phase2?.pr365 ?? null,
+      // Flatten Apex Phase 3
+      apex_phase3_pr30: apex.phase3?.pr30 ?? null,
+      apex_phase3_pr90: apex.phase3?.pr90 ?? null,
+      apex_phase3_pr365: apex.phase3?.pr365 ?? null,
+      // Remove large raw object to save bandwidth
+      raw_results: undefined 
+    };
+  });
+  
   return c.json(winners);
 });
 
@@ -391,34 +442,44 @@ app.get('/api/winners/:id', async (c) => {
 // APEX
 // ═══════════════════════════════════════════════════════════════════════════
 
-app.get('/api/apex/phase1', async (c) => {
-  const winners = await sql`
-    SELECT * FROM winners 
-    WHERE apex_phase = 1 AND apex_pass_rate > 0.50
-    ORDER BY apex_pass_rate DESC
+async function getApexWinners(phase: number) {
+  const rows = await sql`
+    SELECT w.*, r.raw_results 
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.apex_phase = ${phase} AND w.apex_pass_rate > 0.50
+    ORDER BY w.apex_pass_rate DESC
     LIMIT 100
   `;
-  return c.json(winners);
+  
+  return rows.map(row => {
+    const apex = row.raw_results?.apex || {};
+    return {
+      ...row,
+      apex_phase1_pr30: apex.phase1?.pr30 ?? null,
+      apex_phase1_pr90: apex.phase1?.pr90 ?? null,
+      apex_phase1_pr365: apex.phase1?.pr365 ?? null,
+      apex_phase2_pr30: apex.phase2?.pr30 ?? null,
+      apex_phase2_pr90: apex.phase2?.pr90 ?? null,
+      apex_phase2_pr365: apex.phase2?.pr365 ?? null,
+      apex_phase3_pr30: apex.phase3?.pr30 ?? null,
+      apex_phase3_pr90: apex.phase3?.pr90 ?? null,
+      apex_phase3_pr365: apex.phase3?.pr365 ?? null,
+      raw_results: undefined
+    };
+  });
+}
+
+app.get('/api/apex/phase1', async (c) => {
+  return c.json(await getApexWinners(1));
 });
 
 app.get('/api/apex/phase2', async (c) => {
-  const winners = await sql`
-    SELECT * FROM winners 
-    WHERE apex_phase = 2 AND apex_pass_rate > 0.50
-    ORDER BY apex_pass_rate DESC
-    LIMIT 100
-  `;
-  return c.json(winners);
+  return c.json(await getApexWinners(2));
 });
 
 app.get('/api/apex/phase3', async (c) => {
-  const winners = await sql`
-    SELECT * FROM winners 
-    WHERE apex_phase = 3 AND apex_pass_rate > 0.50
-    ORDER BY apex_pass_rate DESC
-    LIMIT 100
-  `;
-  return c.json(winners);
+  return c.json(await getApexWinners(3));
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

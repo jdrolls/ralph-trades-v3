@@ -68,8 +68,8 @@ function HeatmapTable({ title, data, color }: { title: string, data: HeatmapCell
                         <div className="absolute hidden group-hover:block z-10 bg-ralph-bg border border-ralph-border rounded p-2 text-xs whitespace-nowrap -top-20 left-1/2 transform -translate-x-1/2 shadow-xl">
                           <div>Runs: {cell.total_runs}</div>
                           <div>Wins (&gt;50% PR): {cell.wins}</div>
-                          <div>Best PR: {cell.best_sharpe?.toFixed(1)}%</div>
-                          <div>Avg PR: {cell.avg_sharpe?.toFixed(1)}%</div>
+                          <div>Best PR: {cell.best_sharpe ? cell.best_sharpe.toFixed(1) : 0}%</div>
+                          <div>Avg PR: {cell.avg_sharpe ? cell.avg_sharpe.toFixed(1) : 0}%</div>
                         </div>
                       </div>
                     ) : (
