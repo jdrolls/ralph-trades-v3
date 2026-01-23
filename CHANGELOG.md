@@ -1,5 +1,27 @@
 # Ralph Trades V3 - Changelog
 
+## [3.2.0] - 2026-01-23 - Stability & Export
+
+### 🛡️ Infrastructure Upgrade
+- Migrated Dashboard and API to **Systemd User Services** for production stability.
+- **Auto-restart** on failure.
+- **Correct port binding** (0.0.0.0) ensuring external access.
+
+### 💾 Data Export
+- **Trade CSV Export:** Winners generated after this update now save detailed trade logs to `engine/data/trades/`.
+- **Download Links:** Added "Download Trades" links to Winners and Apex pages.
+
+### 🐛 Fixes
+- **Apex Phase Logic:** Corrected prioritization logic (Phase 3 > 2 > 1). Previously favored Phase 1.
+- **Dashboard Metrics:** Aligned Main Dashboard card to show `MAX` pass rate (matching Apex Leaderboard) instead of `AVG`.
+- **Database Migration:** Migrated historical runs to correct Apex Phase classification (restoring 160+ Phase 3 winners).
+
+### 📖 Documentation
+- Added `docs/agents.md` as the master context file for AI agents.
+- Updated `README.md`.
+
+---
+
 ## [3.1.0] - 2026-01-22 - Apex Integration
 
 ### 🎯 Major Feature: Apex Trader Funding Integration
