@@ -9,8 +9,7 @@ Uses K-Means clustering to classify market states based on:
 
 import numpy as np
 import pandas as pd
-from sklearn.cluster import KMeans
-from sklearn.preprocessing import StandardScaler
+from sklearn.cluster import MiniBatchKMeans
 from typing import Optional
 from dataclasses import dataclass
 from datetime import date
@@ -32,15 +31,48 @@ class RegimeFeatures:
         return np.array([self.atr_pct, self.adx, self.price_vs_sma200])
 
 
+class WelfordScaler:
+    """Online Standard Scaler using Welford's algorithm for streaming data."""
+
+    def __init__(self, n_features: int = 3):
+        self.n = 0
+        self.mean = np.zeros(n_features)
+        self.M2 = np.zeros(n_features)  # Sum of squares of differences
+
+    def update(self, x: np.ndarray):
+        """Update stats with new data point x."""
+        self.n += 1
+        delta = x - self.mean
+        self.mean += delta / self.n
+        delta2 = x - self.mean
+        self.M2 += delta * delta2
+
+    def transform(self, x: np.ndarray) -> np.ndarray:
+        """Standardize x using current running stats."""
+        if self.n < 2:
+            return np.zeros_like(x)
+
+        var = self.M2 / (self.n - 1)
+        std = np.sqrt(var)
+        # Avoid division by zero
+        return (x - self.mean) / (std + 1e-8)
+
+    def inverse_transform(self, x: np.ndarray) -> np.ndarray:
+        """Reverse standardization."""
+        if self.n < 2:
+            return x
+
+        var = self.M2 / (self.n - 1)
+        std = np.sqrt(var)
+        return (x * (std + 1e-8)) + self.mean
+
+
 class RegimeDetector:
     """
-    K-Means clustering for market regime detection.
+    Online K-Means clustering for market regime detection.
 
-    Default 4 regimes:
-    - LowVol_Ranging: Low volatility, no trend (ADX < 25)
-    - LowVol_Trending: Low volatility, trending (ADX >= 25)
-    - HighVol_Ranging: High volatility, no trend
-    - HighVol_Trending: High volatility, trending
+    Uses MiniBatchKMeans and WelfordScaler to learn regimes incrementally
+    without look-ahead bias.
     """
 
     REGIME_NAMES = {
@@ -52,8 +84,8 @@ class RegimeDetector:
 
     def __init__(self, n_regimes: int = 4):
         self.n_regimes = n_regimes
-        self.model = KMeans(n_clusters=n_regimes, random_state=42, n_init=10)
-        self.scaler = StandardScaler()
+        self.model = MiniBatchKMeans(n_clusters=n_regimes, random_state=42, n_init=10)
+        self.scaler = WelfordScaler(n_features=3)
         self.is_fitted = False
         self._regime_id_mapping: dict[int, int] = {}  # cluster -> db regime id
 
@@ -108,8 +140,15 @@ class RegimeDetector:
             historical_features: Array of shape (n_samples, 3)
                                  Columns: [atr_pct, adx, price_vs_sma200]
         """
+        # Batch initialize scaler (much faster than iterative update for initial fit)
+        self.scaler.n = len(historical_features)
+        self.scaler.mean = np.mean(historical_features, axis=0)
+        var = np.var(historical_features, axis=0, ddof=1)
+        self.scaler.M2 = var * (self.scaler.n - 1)
+
         # Scale features
-        scaled = self.scaler.fit_transform(historical_features)
+        std = np.sqrt(var)
+        scaled = (historical_features - self.scaler.mean) / (std + 1e-8)
 
         # Fit K-Means
         self.model.fit(scaled)

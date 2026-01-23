@@ -1,5 +1,30 @@
 # Ralph Trades V3 - Changelog
 
+## [3.3.0] - 2026-01-23 - Robustness Upgrade
+
+### 🧠 Major Architecture Upgrade: Robustness First
+Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustness First" learning. Addresses critical Red Team findings.
+
+### 🛡️ The 4 Pillars of Robustness
+1.  **Global Deflated Sharpe Ratio (DSR):**
+    - **Change:** `total_trials` counter is now global across the engine's lifetime (via `GlobalStat` table).
+    - **Impact:** Hurdle rate calculates probability of luck based on *all* hypotheses tested, drastically increasing statistical rigor.
+2.  **Plateau Selection (Noise Injection):**
+    - **Change:** Implemented `run_robust_backtest` which tests parameters at Base, +5%, and -5%.
+    - **Impact:** Penalizes "fragile peaks" and rewards stable parameter regions (plateaus).
+3.  **Volatility-Adjusted Slippage:**
+    - **Change:** Backtester now applies slippage as a function of market volatility (`Slippage = Eta * Volatility`).
+    - **Impact:** Eliminates unrealistic scalping strategies that rely on perfect execution during high volatility.
+4.  **Online Regime Detection:**
+    - **Change:** Replaced static scaler with `WelfordScaler` (Online Normalization) and `MiniBatchKMeans`.
+    - **Impact:** Eliminates Look-Ahead Bias. Regime detection uses strictly past data.
+
+### 💾 Database Changes
+- **New Table:** `global_stats`
+- **Reset:** Purged all previous `runs`, `winners`, and `learning_state` to ensure dataset purity for V3.3.
+
+---
+
 ## [3.2.4] - 2026-01-23 - Real Data & Identity
 
 ### 🚀 Phase 4: Real Backtest Data

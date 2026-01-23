@@ -26,6 +26,9 @@ class VectorizedBacktester:
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
         self.fee = instrument_config.get("fee", 4.0)  # Round trip
+        self.eta = instrument_config.get(
+            "slippage_eta", 0.1
+        )  # Volatility impact constant
 
     def run(
         self, data: pd.DataFrame, signals: pd.DataFrame, tp_ticks: int, sl_ticks: int
@@ -48,6 +51,18 @@ class VectorizedBacktester:
         lows = data["Low"].values
         closes = data["Close"].values
         times = data.index.values
+
+        # Pre-calc volatility for slippage model (Simple 14-period ATR proxy)
+        # TR = max(H-L, |H-Cp|, |L-Cp|)
+        h_l = highs - lows
+        h_cp = np.abs(highs - np.roll(closes, 1))
+        l_cp = np.abs(lows - np.roll(closes, 1))
+        tr = np.maximum(h_l, np.maximum(h_cp, l_cp))
+
+        # Rolling mean normalized by price
+        # Using pandas for rolling, then back to numpy
+        vol_series = pd.Series(tr).rolling(window=14, min_periods=1).mean()
+        volatility = (vol_series / pd.Series(opens)).fillna(0.001).values
 
         entry_long = signals["entry_long"].values
         entry_short = signals["entry_short"].values
@@ -74,13 +89,21 @@ class VectorizedBacktester:
             if position == 0:
                 if entry_long[i]:
                     position = 1
-                    entry_price = opens[i + 1]  # Enter on next open
+                    # Entry Slippage
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    entry_price = opens[i + 1] * (1 + impact)  # Pay more
+
                     entry_idx = i + 1
                     i += 1
                     continue
                 elif entry_short[i]:
                     position = -1
-                    entry_price = opens[i + 1]  # Enter on next open
+                    # Entry Slippage
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    entry_price = opens[i + 1] * (1 - impact)  # Sell less
+
                     entry_idx = i + 1
                     i += 1
                     continue
@@ -106,12 +129,16 @@ class VectorizedBacktester:
 
                 # Check Low for Stop
                 if current_low <= stop_price:
-                    exit_price = stop_price
+                    # SL Slippage (Market Order)
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    exit_price = stop_price * (1 - impact)  # Sell lower
+
                     exit_reason = "SL"
                     mae = sl_dist  # Max Adverse Excursion hit stop
                 # Check High for Target
                 elif current_high >= target_price:
-                    exit_price = target_price
+                    exit_price = target_price  # Limit Order (No slippage)
                     exit_reason = "TP"
                     # Approximate MAE for winning trade
                     mae = max(0.0, entry_price - current_low)
@@ -124,7 +151,11 @@ class VectorizedBacktester:
 
                 # Check High for Stop
                 if current_high >= stop_price:
-                    exit_price = stop_price
+                    # SL Slippage
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    exit_price = stop_price * (1 + impact)  # Buy higher
+
                     exit_reason = "SL"
                     mae = sl_dist
                 # Check Low for Target

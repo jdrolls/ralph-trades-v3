@@ -315,3 +315,16 @@ class SpaceExhaustion(Base):
     total_tested: Mapped[int] = mapped_column(Integer, default=0)
     coverage_pct: Mapped[float] = mapped_column(Float, default=0)
     exhausted_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+
+class GlobalStat(Base):
+    """Global engine statistics for DSR calculation."""
+
+    __tablename__ = "global_stats"
+
+    key: Mapped[str] = mapped_column(String, primary_key=True)
+    value_int: Mapped[Optional[int]] = mapped_column(Integer)
+    value_float: Mapped[Optional[float]] = mapped_column(Float)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )

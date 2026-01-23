@@ -45,6 +45,7 @@ from src.database.models import (
     RegimeHistory,
     Winner,
     Regime,
+    GlobalStat,
 )
 
 
@@ -398,6 +399,62 @@ class RalphEngine:
             log.error("backtest_failed", error=str(e), strategy=strategy_type["name"])
             return {}
 
+    def run_robust_backtest(
+        self, strategy_type: dict, instrument: dict, params: dict
+    ) -> dict:
+        """
+        Run a robust backtest using Noise Injection (Plateau Selection).
+        Tests params, params+5%, params-5% and averages the results.
+        """
+        # 1. Base Run
+        base_result = self.run_backtest(strategy_type, instrument, params)
+        if not base_result or "sharpe_ratio" not in base_result:
+            return base_result
+
+        # 2. Jitter Runs
+        p_up = params.copy()
+        p_down = params.copy()
+
+        has_jitter = False
+        for k, v in params.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                # Don't jitter categorical/fixed params if defined in schema (simplified check here)
+                if v != 0:
+                    has_jitter = True
+                    if isinstance(v, int):
+                        delta = max(1, int(abs(v) * 0.05))
+                        p_up[k] = v + delta
+                        p_down[k] = v - delta
+                    else:
+                        p_up[k] = v * 1.05
+                        p_down[k] = v * 0.95
+
+        if not has_jitter:
+            return base_result
+
+        res_up = self.run_backtest(strategy_type, instrument, p_up)
+        res_down = self.run_backtest(strategy_type, instrument, p_down)
+
+        # 3. Average Metrics
+        s_base = base_result.get("sharpe_ratio", 0)
+        s_up = res_up.get("sharpe_ratio", 0) if res_up else 0
+        s_down = res_down.get("sharpe_ratio", 0) if res_down else 0
+
+        robust_sharpe = (s_base + s_up + s_down) / 3.0
+
+        # Also average profit to avoid "stable loser" bias
+        p_base = base_result.get("net_profit", 0)
+        p_up = res_up.get("net_profit", 0) if res_up else 0
+        p_down = res_down.get("net_profit", 0) if res_down else 0
+        robust_profit = (p_base + p_up + p_down) / 3.0
+
+        # Update base result
+        base_result["sharpe_ratio"] = robust_sharpe
+        base_result["net_profit"] = robust_profit
+        base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
+
+        return base_result
+
     def save_run(
         self,
         strategy_type: dict,
@@ -512,6 +569,37 @@ class RalphEngine:
 
             return str(run.id)
 
+    def check_duplicate_winner(
+        self,
+        strategy_type_id: str,
+        instrument_id: str,
+        net_profit: float,
+        sharpe: float,
+    ) -> bool:
+        """
+        Check if a winner with identical metrics already exists.
+        Avoids cluttering the leaderboard with 50 clones of the same strategy.
+        """
+        with get_db() as db:
+            # Check for same strategy type, instrument, and very similar profit/sharpe
+            # Floating point tolerance
+            tolerance = 0.001
+
+            exists = (
+                db.query(Winner)
+                .filter(
+                    Winner.strategy_type_id == strategy_type_id,
+                    Winner.instrument_id == instrument_id,
+                    Winner.net_profit >= net_profit * (1 - tolerance),
+                    Winner.net_profit <= net_profit * (1 + tolerance),
+                    Winner.sharpe_ratio >= sharpe * (1 - tolerance),
+                    Winner.sharpe_ratio <= sharpe * (1 + tolerance),
+                )
+                .first()
+            )
+
+            return exists is not None
+
     def save_winner(
         self,
         run_id: str,
@@ -522,6 +610,21 @@ class RalphEngine:
         n_trials: int,
     ):
         """Save a winner to the database."""
+
+        # Deduplication check
+        if self.check_duplicate_winner(
+            strategy_type["id"],
+            instrument["id"],
+            float(result["net_profit"]),
+            float(result["sharpe_ratio"]),
+        ):
+            log.info(
+                "duplicate_winner_skipped",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+            )
+            return
+
         dsr_result = deflated_sharpe_ratio(
             observed_sharpe=result["sharpe_ratio"], n_trials=n_trials
         )
@@ -631,6 +734,28 @@ class RalphEngine:
             )
         return count
 
+    def get_global_trials(self) -> int:
+        """Get the total number of trials run by the engine globally."""
+        with get_db() as db:
+            stat = db.query(GlobalStat).filter(GlobalStat.key == "total_trials").first()
+            if stat and stat.value_int is not None:
+                return stat.value_int
+            return 0
+
+    def increment_global_trials(self):
+        """Increment global trial counter."""
+        with get_db() as db:
+            stat = db.query(GlobalStat).filter(GlobalStat.key == "total_trials").first()
+            if not stat:
+                stat = GlobalStat(key="total_trials", value_int=0)
+                db.add(stat)
+
+            if stat.value_int is None:
+                stat.value_int = 0
+
+            stat.value_int += 1
+            db.commit()
+
     async def run_loop(self):
         """The main discovery loop."""
         global shutdown_requested
@@ -713,7 +838,8 @@ class RalphEngine:
                         f"Testing {strategy_type_id} on {instrument['id']}"
                     )
                     start_ms = datetime.now()
-                    result = self.run_backtest(strategy_type, instrument, params)
+                    # Use Robust Backtest (Noise Injection)
+                    result = self.run_robust_backtest(strategy_type, instrument, params)
                     execution_time_ms = int(
                         (datetime.now() - start_ms).total_seconds() * 1000
                     )
@@ -821,6 +947,9 @@ class RalphEngine:
 
                 self.runs_this_session += 1
 
+                # 11b. Increment global trials for DSR
+                self.increment_global_trials()
+
                 # 12. Validate winners with DSR (DISABLED for V3.2.4)
                 # DSR is too strict for Apex evaluations. We trust the Apex Simulator.
                 if passed:
@@ -836,9 +965,7 @@ class RalphEngine:
                         instrument=instrument,
                         params=params,
                         result=result,
-                        n_trials=self.count_trials(
-                            strategy_type_id, instrument["id"], regime_id
-                        ),
+                        n_trials=self.get_global_trials(),  # Use Global Count
                     )
                     self.winners_this_session += 1
                     log.info(
