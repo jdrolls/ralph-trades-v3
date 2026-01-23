@@ -25,40 +25,49 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 
 ## Quick Start
 
-### 1. Start Database
+### 1. Developer / AI Agent Context
+
+**See [docs/agents.md](docs/agents.md) for complete architectural details, deployment guides, and system context.**
+
+### 2. Infrastructure (VPS)
+
+The system runs on a VPS using Systemd user services.
 
 ```bash
-cd ~/live/ralph-trades-v3
-cp .env.example .env
-# Edit .env with your POSTGRES_PASSWORD
+# Manage Services
+systemctl --user status ralph-dashboard
+systemctl --user status ralph-api
 
+# Check Logs
+journalctl --user -u ralph-api -f
+journalctl --user -u ralph-dashboard -f
+```
+
+### 3. Local Development
+
+**Database:**
+```bash
 docker-compose up -d postgres
 ```
 
-### 2. Seed Data
-
+**API:**
 ```bash
-cd engine
-uv venv
-source .venv/bin/activate
-uv pip install -e .
-
-python ../scripts/seed_instruments.py
-python ../scripts/seed_strategies.py
-```
-
-### 3. Start API
-
-```bash
-cd ../api
+cd api
 bun install
 bun run dev
 ```
 
-### 4. Start Engine
-
+**Dashboard:**
 ```bash
-cd ../engine
+cd dashboard
+bun install
+bun run dev
+```
+
+**Engine:**
+```bash
+cd engine
+# Ensure .venv is active
 python -m src.main
 ```
 
@@ -129,9 +138,7 @@ See `docs/EXTENDING.md` for guides on adding:
 
 ## Documentation
 
-- `docs/PLAN.md` - Full implementation plan
-- `docs/EXTENDING.md` - Extension guides
-- `docs/ARCHITECTURE.md` - System design
+- `docs/agents.md` - **Master Context File** (Start Here)
 
 ## License
 
