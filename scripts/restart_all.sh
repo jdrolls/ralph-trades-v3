@@ -13,7 +13,7 @@ sleep 2
 
 echo "Starting API..."
 cd ~/live/ralph-trades-v3/api
-DATABASE_URL='postgres://ralph:ralph_v3_secret@localhost:5432/ralph' \
+DATABASE_URL='postgres://ralph:ralph@localhost:5432/ralph' \
   nohup ~/.bun/bin/bun run src/index.ts > /tmp/ralph-api.log 2>&1 &
 API_PID=$!
 echo "API started (PID: $API_PID)"
@@ -32,7 +32,7 @@ sleep 2
 echo "Starting Engine..."
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
-POSTGRES_PASSWORD='ralph_v3_secret' \
+POSTGRES_PASSWORD='ralph' \
   nohup python3 -m src.main > /tmp/ralph-engine.log 2>&1 &
 ENGINE_PID=$!
 echo "Engine started (PID: $ENGINE_PID)"

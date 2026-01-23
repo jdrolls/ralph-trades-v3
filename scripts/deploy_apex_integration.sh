@@ -23,7 +23,7 @@ NC='\033[0m' # No Color
 DB_HOST="localhost"
 DB_USER="ralph"
 DB_NAME="ralph"
-DB_PASSWORD="${POSTGRES_PASSWORD:-ralph_v3_secret}"
+DB_PASSWORD="${POSTGRES_PASSWORD:-ralph}"
 
 # Step 1: Verify we're in the right directory
 echo -e "${YELLOW}Step 1: Verifying directory...${NC}"

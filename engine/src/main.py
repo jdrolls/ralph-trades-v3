@@ -117,6 +117,42 @@ class RalphEngine:
         self.winners_this_session = 0
         self.start_time = datetime.now()
 
+    def check_status(self) -> bool:
+        """Check status.json for running state."""
+        try:
+            status_path = Path(__file__).parent.parent / "state" / "status.json"
+            if not status_path.exists():
+                return True  # Default to running if no file
+
+            with open(status_path, "r") as f:
+                data = json.load(f)
+                return data.get("running", True)
+        except Exception:
+            return True
+
+    def update_status(self, task: str):
+        """Update current task in status.json."""
+        try:
+            status_path = Path(__file__).parent.parent / "state" / "status.json"
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Read existing to preserve running state
+            current_data = {"running": True}
+            if status_path.exists():
+                try:
+                    with open(status_path, "r") as f:
+                        current_data = json.load(f)
+                except:
+                    pass
+
+            current_data["current_task"] = task
+            current_data["last_update"] = datetime.now().isoformat()
+
+            with open(status_path, "w") as f:
+                json.dump(current_data, f)
+        except Exception as e:
+            log.warning("status_update_failed", error=str(e))
+
     def load_from_database(self):
         """Load instruments, strategies, and bandit weights from database."""
         with get_db() as db:
@@ -497,6 +533,14 @@ class RalphEngine:
 
         while not shutdown_requested:
             try:
+                # 0. Check status file
+                if not self.check_status():
+                    self.update_status("Paused")
+                    await asyncio.sleep(1)
+                    continue
+
+                self.update_status("Selecting strategy")
+
                 # 1. Select instrument (no preference)
                 instrument = self.select_instrument()
 
@@ -548,6 +592,9 @@ class RalphEngine:
                 with RunContext(
                     strategy=strategy_type_id, instrument=instrument["id"]
                 ) as ctx:
+                    self.update_status(
+                        f"Testing {strategy_type_id} on {instrument['id']}"
+                    )
                     start_ms = datetime.now()
                     result = self.run_backtest(strategy_type, instrument, params)
                     execution_time_ms = int(

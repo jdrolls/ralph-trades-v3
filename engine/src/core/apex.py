@@ -2,7 +2,10 @@
 Ralph Trades V3 - Apex Phase Simulator
 
 Evaluates strategies against Apex Trader Funding evaluation criteria.
-Adapted from prop-firm-success/src/tools/phase_simulator.py
+Updated for V3.2:
+- Phase 1: Sprint (1 day allowed, hit target fast)
+- Phase 2: PA Builder (8 days min, consistency)
+- Phase 3: Income (Survival mode, consistency)
 """
 
 import pandas as pd
@@ -26,6 +29,7 @@ def run_sim_numba(
     max_threshold,
     min_days,
     consistency_rule,
+    mode,  # 0 = Target Reach, 1 = Survival
 ):
     """
     Numba-optimized core simulation loop.
@@ -75,19 +79,37 @@ def run_sim_numba(
             if new_threshold > threshold:
                 threshold = new_threshold
 
-        # Check Target
+        # MODE 0: Target Reach (Sprint/Eval)
+        if mode == 0:
+            total_profit = current_balance - start_balance
+            if total_profit >= target_profit:
+                if consistency_rule:
+                    max_day = -1e10
+                    for j in range(day_ptr):
+                        if daily_pnl[j] > max_day:
+                            max_day = daily_pnl[j]
+                    if max_day > (total_profit * 0.30):
+                        continue  # Keep trading if consistency failed
+
+                duration = float(d - start_date + 1)
+                return 1.0, max(duration, float(min_days))
+
+    # End of Loop logic
+
+    # MODE 1: Survival (Income)
+    if mode == 1:
+        # If we survived until here, we check profit > 0 and consistency
         total_profit = current_balance - start_balance
-        if total_profit >= target_profit:
+        if total_profit > 0:
             if consistency_rule:
                 max_day = -1e10
                 for j in range(day_ptr):
                     if daily_pnl[j] > max_day:
                         max_day = daily_pnl[j]
                 if max_day > (total_profit * 0.30):
-                    continue
+                    return 0.0, float(dates[-1] - start_date + 1)  # Fail consistency
 
-            duration = float(d - start_date + 1)
-            return 1.0, max(duration, float(min_days))
+            return 1.0, float(dates[-1] - start_date + 1)  # Pass
 
     return 0.0, float(dates[-1] - start_date + 1)
 
@@ -95,8 +117,6 @@ def run_sim_numba(
 class ApexPhaseSimulator:
     """
     Simulates Apex Trader Funding evaluation phases.
-
-    Takes trade-level data and determines pass rates for each phase.
     """
 
     # Instrument configuration (fee and slippage info)
@@ -342,13 +362,16 @@ class ApexPhaseSimulator:
         if len(unique_trading_dates) == 0:
             return 0.0, 0.0
 
-        # Phase configuration
+        # Phase configuration (V3.2 Update)
         if phase_num == 1:
-            target, min_days, consistency = 3000.0, 1, False
+            # Sprint: 1 day allowed, no consistency
+            target, min_days, consistency, mode = 3000.0, 1, False, 0
         elif phase_num == 2:
-            target, min_days, consistency = 3000.0, 8, True
+            # PA Builder: 8 days min, consistency
+            target, min_days, consistency, mode = 3000.0, 8, True, 0
         else:  # Phase 3
-            target, min_days, consistency = 3200.0, 8, True
+            # Income: Survival mode, consistency
+            target, min_days, consistency, mode = 1e9, 1, True, 1
 
         # Prepare arrays for Numba
         profits_arr = sim_data["Profit"].values
@@ -372,6 +395,7 @@ class ApexPhaseSimulator:
                 self.MAX_THRESHOLD,
                 min_days,
                 consistency,
+                mode,
             )
 
             if success > 0:
@@ -413,11 +437,14 @@ class ApexPhaseSimulator:
             pr365, dur365 = self.calculate_metrics(phase_num, lookback_days=365)
 
             # Scoring logic based on phase goal
-            if phase_num in [1, 2]:
-                # Focus: 90-day pass rate (clear the hurdle)
-                score = (pr90 * 10000) - (dur90 * 10) + (pr365 * 1000)
+            if phase_num == 1:
+                # Sprint: Prioritize PR90 and speed (low dur90)
+                score = (pr90 * 10000) - (dur90 * 10)
+            elif phase_num == 2:
+                # PA: Prioritize PR90 and payout eligibility
+                score = (pr90 * 10000) + (pr365 * 1000)
             else:
-                # Focus: 365-day survival (payout consistency)
+                # Income: Prioritize Survival (PR365)
                 score = (pr365 * 10000) + (pr90 * 2000)
 
             # Realism penalty: Penalize strategies with thin margins
@@ -463,11 +490,12 @@ def evaluate_strategy_for_apex(
     phase2_results = simulator.optimize_for_phase(2)
     phase3_results = simulator.optimize_for_phase(3)
 
-    # Determine best phase (highest phase with >50% PR)
+    # Determine best phase
     best_phase = 1
     best_pr = phase1_results["pr90"]
 
-    # Priority: Phase 3 > Phase 2 > Phase 1 (if passing threshold met)
+    # Priority: Phase 3 (Income) > Phase 2 (PA) > Phase 1 (Sprint)
+    # Threshold: 50% pass rate
     threshold = 0.50
 
     if phase3_results["pr365"] >= threshold:
@@ -480,10 +508,8 @@ def evaluate_strategy_for_apex(
         best_phase = 1
         best_pr = phase1_results["pr90"]
 
-    # If none passed threshold, keep Phase 1 (or whatever had highest PR)
-    # The previous logic (below) was maximizing PR, which favored Phase 1 always.
+    # Fallback logic
     if best_pr < threshold:
-        # Fallback to finding the absolute best PR across phases
         if (
             phase1_results["pr90"] >= phase2_results["pr90"]
             and phase1_results["pr90"] >= phase3_results["pr365"]

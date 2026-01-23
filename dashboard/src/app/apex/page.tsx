@@ -3,12 +3,54 @@
 import { useEffect, useState } from 'react';
 import { api, Winner } from '@/lib/api';
 
+function DownloadButton({ type, id, runId }: { type: string; id: string; runId?: string }) {
+  const getUrl = () => {
+    const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+    switch(type) {
+      case 'csv': return `${base}/api/trades/${runId}`;
+      case 'cs': return `${base}/api/export/ninjascript/${id}`;
+      // Future: MD, PY
+      default: return '#';
+    }
+  }
+  
+  return (
+    <a 
+      href={getUrl()} 
+      target="_blank" 
+      rel="noopener noreferrer"
+      className="text-[10px] px-2 py-1 bg-ralph-bg border border-ralph-border rounded hover:bg-ralph-accent/10 hover:border-ralph-accent hover:text-ralph-text text-ralph-muted transition-colors font-mono"
+    >
+      .{type.toUpperCase()}
+    </a>
+  );
+}
+
 function PhaseLeaderboard({ phase, winners, loading }: { phase: number; winners: Winner[]; loading: boolean }) {
+  const [sortField, setSortField] = useState<keyof Winner>('apex_pass_rate');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
   const phaseInfo = {
-    1: { name: 'Phase 1', description: '$50K Account - 90 Day Pass Rate', color: 'text-blue-400' },
-    2: { name: 'Phase 2', description: '$100K Account - 90 Day Pass Rate', color: 'text-purple-400' },
-    3: { name: 'Phase 3', description: '$250K Account - 365 Day Pass Rate', color: 'text-green-400' },
+    1: { name: 'Phase 1: Evaluation', description: '$3K Target - Sprint Mode', color: 'text-blue-400' },
+    2: { name: 'Phase 2: PA Builder', description: '$3K Buffer - Consistency Mode', color: 'text-purple-400' },
+    3: { name: 'Phase 3: Income', description: 'Survival - Marathon Mode', color: 'text-green-400' },
   }[phase] || { name: `Phase ${phase}`, description: '', color: 'text-ralph-accent' };
+
+  const handleSort = (field: keyof Winner) => {
+    if (sortField === field) {
+      setSortDir(sortDir === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortField(field);
+      setSortDir('desc');
+    }
+  };
+
+  const sortedWinners = [...winners].sort((a, b) => {
+    const valA = a[sortField] ?? 0;
+    const valB = b[sortField] ?? 0;
+    if (valA === valB) return 0;
+    return sortDir === 'asc' ? (valA > valB ? 1 : -1) : (valA < valB ? 1 : -1);
+  });
 
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
@@ -26,48 +68,47 @@ function PhaseLeaderboard({ phase, winners, loading }: { phase: number; winners:
       {loading ? (
         <div className="text-center py-8 text-ralph-muted">Loading...</div>
       ) : winners.length > 0 ? (
-        <div className="space-y-2">
-          {winners.slice(0, 10).map((winner, idx) => (
-            <div key={winner.id} className="flex items-center justify-between p-3 bg-ralph-bg rounded border border-ralph-border hover:border-ralph-accent transition-colors">
-              <div className="flex items-center space-x-3">
-                <div className={`text-lg font-bold ${phaseInfo.color} w-6`}>#{idx + 1}</div>
-                <div>
-                  <div className="font-medium text-ralph-text">
-                    {winner.strategy_type_id}
-                    <span className="text-ralph-muted ml-2 text-sm">
-                      {winner.instrument_id.replace('.v.0', '')}
-                    </span>
-                  </div>
-                  <div className="text-xs text-ralph-muted mt-1">
-                    Sharpe: {winner.sharpe_ratio.toFixed(2)} | 
-                    Contracts: {winner.apex_contracts?.toFixed(1)} | 
-                    Avg Days: {winner.apex_avg_days?.toFixed(0)}
-                  </div>
-                  <a 
-                    href={`${process.env.NEXT_PUBLIC_API_URL || 'http://69.30.247.103:4000'}/api/trades/${winner.run_id}`}
-                    className="text-ralph-accent hover:underline text-xs mt-2 flex items-center"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <svg className="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                    </svg>
-                    Download Trades
-                  </a>
-                </div>
-              </div>
-              <div className="text-right">
-                <div className={`text-xl font-bold ${phaseInfo.color}`}>
-                  {winner.apex_pass_rate ? `${(winner.apex_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-                </div>
-                <div className="text-xs text-ralph-muted">Pass Rate</div>
-              </div>
-            </div>
-          ))}
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-xs text-ralph-muted border-b border-ralph-border">
+                <th className="text-left pb-2 pl-2">Strategy</th>
+                <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('apex_pass_rate')}>Pass Rate {sortField === 'apex_pass_rate' && (sortDir === 'asc' ? '↑' : '↓')}</th>
+                <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('sharpe_ratio')}>Sharpe {sortField === 'sharpe_ratio' && (sortDir === 'asc' ? '↑' : '↓')}</th>
+                <th className="text-right pb-2 cursor-pointer hover:text-ralph-text" onClick={() => handleSort('apex_avg_days')}>Avg Days {sortField === 'apex_avg_days' && (sortDir === 'asc' ? '↑' : '↓')}</th>
+                <th className="text-right pb-2 pr-2">Downloads</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sortedWinners.slice(0, 10).map((winner) => (
+                <tr key={winner.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 transition-colors">
+                  <td className="py-3 pl-2">
+                    <div className="font-medium text-ralph-text">{winner.strategy_type_id}</div>
+                    <div className="text-xs text-ralph-muted">{winner.instrument_id.replace('.v.0', '')}</div>
+                  </td>
+                  <td className={`text-right py-3 font-mono font-bold ${phaseInfo.color}`}>
+                    {(winner.apex_pass_rate! * 100).toFixed(1)}%
+                  </td>
+                  <td className="text-right py-3 font-mono text-ralph-text">
+                    {winner.sharpe_ratio.toFixed(2)}
+                  </td>
+                  <td className="text-right py-3 font-mono text-ralph-muted">
+                    {winner.apex_avg_days?.toFixed(0) || '-'}
+                  </td>
+                  <td className="text-right py-3 pr-2">
+                    <div className="flex justify-end space-x-2">
+                      <DownloadButton type="csv" id={winner.id} runId={winner.run_id} />
+                      <DownloadButton type="cs" id={winner.id} />
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       ) : (
         <div className="text-center py-8 text-ralph-muted">
-          No strategies passed Phase {phase} yet. Keep searching!
+          No strategies passed Phase {phase} yet.
         </div>
       )}
     </div>
@@ -98,8 +139,6 @@ export default function ApexPage() {
       }
     }
     loadData();
-    
-    // Refresh every 30 seconds
     const interval = setInterval(loadData, 30000);
     return () => clearInterval(interval);
   }, []);
@@ -109,30 +148,10 @@ export default function ApexPage() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-ralph-text">Apex Trader Funding Leaderboards</h1>
+          <h1 className="text-3xl font-bold text-ralph-text">Apex Leaderboards</h1>
           <p className="text-ralph-muted mt-2">
-            Strategies validated against Apex evaluation criteria. Sorted by pass rate.
+            Strategies optimized for specific funding phases.
           </p>
-        </div>
-        <img src="/ralph-trading.png" alt="Ralph Trading" className="h-20 w-20 object-contain" />
-      </div>
-
-      {/* Summary Stats */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-ralph-card border border-blue-500/30 rounded-lg p-4">
-          <div className="text-blue-400 text-sm font-semibold">Phase 1 ($50K)</div>
-          <div className="text-3xl font-bold text-ralph-text mt-2">{phase1Winners.length}</div>
-          <div className="text-ralph-muted text-sm mt-1">Passing Strategies</div>
-        </div>
-        <div className="bg-ralph-card border border-purple-500/30 rounded-lg p-4">
-          <div className="text-purple-400 text-sm font-semibold">Phase 2 ($100K)</div>
-          <div className="text-3xl font-bold text-ralph-text mt-2">{phase2Winners.length}</div>
-          <div className="text-ralph-muted text-sm mt-1">Passing Strategies</div>
-        </div>
-        <div className="bg-ralph-card border border-green-500/30 rounded-lg p-4">
-          <div className="text-green-400 text-sm font-semibold">Phase 3 ($250K)</div>
-          <div className="text-3xl font-bold text-ralph-text mt-2">{phase3Winners.length}</div>
-          <div className="text-ralph-muted text-sm mt-1">Passing Strategies</div>
         </div>
       </div>
 
@@ -145,24 +164,20 @@ export default function ApexPage() {
 
       {/* Info Box */}
       <div className="bg-ralph-card border border-ralph-accent/30 rounded-lg p-6">
-        <h3 className="text-lg font-semibold text-ralph-accent mb-3">About Apex Evaluation</h3>
-        <div className="space-y-2 text-sm text-ralph-muted">
-          <p>
-            <strong className="text-ralph-text">Phase 1:</strong> $50K account evaluated over 90 days. 
-            Strategies must meet profit targets and drawdown limits consistently.
-          </p>
-          <p>
-            <strong className="text-ralph-text">Phase 2:</strong> $100K account evaluated over 90 days. 
-            Higher profit targets with stricter risk management requirements.
-          </p>
-          <p>
-            <strong className="text-ralph-text">Phase 3:</strong> $250K account evaluated over 365 days. 
-            Long-term consistency and risk management are critical.
-          </p>
-          <p className="mt-4 text-ralph-accent">
-            Pass Rate (PR) represents the percentage of evaluation attempts that would pass Apex criteria 
-            based on historical backtest data.
-          </p>
+        <h3 className="text-lg font-semibold text-ralph-accent mb-3">About Apex Phases</h3>
+        <div className="space-y-4 text-sm text-ralph-muted">
+          <div>
+            <strong className="text-ralph-text block mb-1">Phase 1: Evaluation (The Sprint)</strong>
+            Goal: Hit $3,000 profit target. Max Drawdown $2,500. Optimized for speed and pass rate.
+          </div>
+          <div>
+            <strong className="text-ralph-text block mb-1">Phase 2: PA Builder (The First Payout)</strong>
+            Goal: Reach $3,000 profit buffer. 30% Consistency Rule applied. Min 8 trading days. Optimized for eligibility.
+          </div>
+          <div>
+            <strong className="text-ralph-text block mb-1">Phase 3: Income (The Marathon)</strong>
+            Goal: Long-term survival and steady income ("Base Hits"). Optimized for risk-adjusted returns and survival over 365 days.
+          </div>
         </div>
       </div>
     </div>

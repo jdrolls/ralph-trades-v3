@@ -2,7 +2,7 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.1.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.2.0-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/DEPLOYMENT_STATUS.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
@@ -20,7 +20,7 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 
 - **3.5-4.0 backtests/second**
 - **5-10% win rate** (Apex filter - stricter than generic Sharpe)
-- **150-300 winners/day** (all Apex-validated)
+- **1,500+ winners found** (all Apex-validated)
 - **Runs continuously 24/7**
 
 ## Quick Start
@@ -75,17 +75,23 @@ python -m src.main
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3                              │
+│                     RALPH TRADES V3.2                           │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
 │  │   BRAIN     │    │   ENGINE    │    │      ORACLE         │  │
 │  │ (PostgreSQL)│◄──►│  (Python)   │◄──►│  - Regime Detector  │  │
-│  │             │    │             │    │  - Thompson Sampler │  │
-│  │ Port: 5432  │    │ systemd svc │    │  - Bayesian Opt     │  │
-│  └─────────────┘    └─────────────┘    │  - DSR Validator    │  │
-│                                         └─────────────────────┘  │
-│        ┌─────────────────────────────────────────────────┐      │
+│  │             │    │ systemd svc │    │  - Thompson Sampler │  │
+│  │ Port: 5432  │    │             │    │  - Bayesian Opt     │  │
+│  └─────────────┘    └──────┬──────┘    │  - Apex Simulator   │  │
+│                            │           └─────────────────────┘  │
+│                            │                                     │
+│                            ▼                                     │
+│                     ┌──────────────┐                             │
+│                     │ STATUS FILE  │                             │
+│                     └──────┬───────┘                             │
+│                            │                                     │
+│        ┌───────────────────▼─────────────────────────────┐      │
 │        │                 HONO API (Port 4000)             │      │
 │        └─────────────────────────────────────────────────┘      │
 │        ┌─────────────────────────────────────────────────┐      │
@@ -104,7 +110,7 @@ python -m src.main
 | **Regime Detection** | K-Means clustering classifies market into 4 states |
 | **Thompson Sampling** | Multi-armed bandit selects which strategy to test |
 | **Bayesian Optimization** | Gaussian Process suggests optimal parameters |
-| **Deflated Sharpe Ratio** | Prevents false positives from multiple testing |
+| **Apex Simulator** | Validates against Phase 1 (Sprint), 2 (PA), 3 (Income) rules |
 
 ### Database Tables
 
@@ -121,11 +127,11 @@ python -m src.main
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/stats` | Dashboard summary |
-| GET | `/api/runs` | Paginated run history |
-| GET | `/api/bandits` | Bandit weights |
-| GET | `/api/regimes/current` | Today's regime |
-| GET | `/api/heatmap` | Strategy x Instrument matrix |
-| GET | `/api/winners` | Leaderboard |
+| GET | `/api/engine/status` | Check if engine is running |
+| POST | `/api/engine/start` | Start engine loop |
+| POST | `/api/engine/stop` | Stop engine loop |
+| GET | `/api/export/ninjascript/:id` | Generate .cs strategy file |
+| GET | `/api/apex/phase[1-3]` | Phase-specific leaderboards |
 
 ## Extending
 
@@ -139,6 +145,7 @@ See `docs/EXTENDING.md` for guides on adding:
 ## Documentation
 
 - `docs/agents.md` - **Master Context File** (Start Here)
+- `docs/APEX_INTEGRATION.md` - Apex Logic Details
 
 ## License
 

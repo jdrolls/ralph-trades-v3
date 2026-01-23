@@ -37,7 +37,7 @@ app.get('/api/stats', async (c) => {
 
 app.get('/api/trades/:runId', async (c) => {
   const runId = c.req.param('runId');
-  const filePath = `public/trades/${runId}.csv`;
+  const filePath = `../engine/data/trades/${runId}.csv`; // Correct path relative to API
   try {
     const file = Bun.file(filePath);
     if (await file.exists()) {
@@ -52,6 +52,98 @@ app.get('/api/trades/:runId', async (c) => {
   } catch (e) {
     return c.text('Error reading trades', 500);
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ENGINE CONTROL
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/engine/status', async (c) => {
+  try {
+    const statusFile = Bun.file('../engine/state/status.json');
+    if (await statusFile.exists()) {
+      const status = await statusFile.json();
+      return c.json(status);
+    }
+    return c.json({ running: true, current_task: 'Unknown', last_update: '' });
+  } catch (e) {
+    return c.json({ running: false, error: String(e) });
+  }
+});
+
+app.post('/api/engine/start', async (c) => {
+  try {
+    const statusFile = Bun.file('../engine/state/status.json');
+    let data = { running: true, current_task: 'Starting...', last_update: new Date().toISOString() };
+    
+    if (await statusFile.exists()) {
+      const existing = await statusFile.json();
+      data = { ...existing, running: true, last_update: new Date().toISOString() };
+    }
+    
+    await Bun.write('../engine/state/status.json', JSON.stringify(data));
+    return c.json({ success: true, status: data });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
+  }
+});
+
+app.post('/api/engine/stop', async (c) => {
+  try {
+    const statusFile = Bun.file('../engine/state/status.json');
+    let data = { running: false, current_task: 'Stopping...', last_update: new Date().toISOString() };
+    
+    if (await statusFile.exists()) {
+      const existing = await statusFile.json();
+      data = { ...existing, running: false, last_update: new Date().toISOString() };
+    }
+    
+    await Bun.write('../engine/state/status.json', JSON.stringify(data));
+    return c.json({ success: true, status: data });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EXPORTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+app.get('/api/export/ninjascript/:id', async (c) => {
+  const id = c.req.param('id');
+  const winners = await sql`
+    SELECT w.*, r.parameters 
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.id = ${id}
+  `;
+  
+  if (winners.length === 0) return c.text('Winner not found', 404);
+  const winner = winners[0];
+  
+  const proc = Bun.spawn([
+    'python3', 
+    '../engine/src/tools/generate_ninjascript.py',
+    '--name', `Ralph_${winner.strategy_type_id}_${winner.id.substring(0,8)}`,
+    '--type', winner.strategy_type_id,
+    '--params', JSON.stringify(winner.parameters)
+  ], {
+    cwd: '../engine'
+  });
+  
+  const output = await new Response(proc.stdout).text();
+  const error = await new Response(proc.stderr).text();
+  
+  if (error && !output) {
+      return c.text(`Error generating script: ${error}`, 500);
+  }
+  
+  return new Response(output, {
+    headers: {
+      'Content-Type': 'text/plain',
+      'Content-Disposition': `attachment; filename="Ralph_${winner.strategy_type_id}_${winner.id.substring(0,8)}.cs"`,
+    },
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -142,7 +234,7 @@ app.get('/api/bandits', async (c) => {
       b.beta,
       b.total_trials,
       b.total_wins,
-      ROUND(b.total_wins::numeric / NULLIF(b.total_trials, 0) * 100, 1) as win_rate,
+      b.total_wins::numeric / NULLIF(b.total_trials, 0) * 100 as win_rate,
       b.last_updated,
       r.name as regime_name
     FROM bandit_weights b
@@ -183,45 +275,6 @@ app.get('/api/regimes/current', async (c) => {
   return c.json(current);
 });
 
-app.get('/api/regimes/history', async (c) => {
-  const days = parseInt(c.req.query('days') || '30');
-  const instrument = c.req.query('instrument');
-  
-  let query;
-  if (instrument) {
-    query = sql`
-      SELECT 
-        rh.date,
-        rh.instrument_id,
-        rh.regime_id,
-        r.name as regime_name,
-        r.color
-      FROM regime_history rh
-      JOIN regimes r ON r.id = rh.regime_id
-      WHERE rh.date > NOW() - INTERVAL '${days} days'
-        AND rh.instrument_id = ${instrument}
-      ORDER BY rh.date DESC
-    `;
-  } else {
-    query = sql`
-      SELECT 
-        rh.date,
-        rh.instrument_id,
-        rh.regime_id,
-        r.name as regime_name,
-        r.color
-      FROM regime_history rh
-      JOIN regimes r ON r.id = rh.regime_id
-      WHERE rh.date > NOW() - INTERVAL '${days} days'
-      ORDER BY rh.date DESC
-      LIMIT 500
-    `;
-  }
-  
-  const history = await query;
-  return c.json(history);
-});
-
 // ═══════════════════════════════════════════════════════════════════════════
 // HEATMAP
 // ═══════════════════════════════════════════════════════════════════════════
@@ -256,10 +309,6 @@ app.get('/api/heatmap/phase1', async (c) => {
     FROM apex_heatmap_phase1
     ORDER BY strategy_type_id, instrument_id
   `;
-  console.log(`Phase 1 Heatmap Rows: ${heatmap.length}`);
-  if (heatmap.length > 0) {
-    console.log('Sample row:', heatmap[0]);
-  }
   return c.json(heatmap);
 });
 
@@ -338,30 +387,6 @@ app.get('/api/winners/:id', async (c) => {
   return c.json(winners[0]);
 });
 
-app.post('/api/winners/:id/validate', async (c) => {
-  const id = c.req.param('id');
-  
-  await sql`
-    UPDATE winners 
-    SET status = 'validated', validated_at = NOW()
-    WHERE id = ${id}
-  `;
-  
-  return c.json({ success: true });
-});
-
-app.post('/api/winners/:id/deploy', async (c) => {
-  const id = c.req.param('id');
-  
-  await sql`
-    UPDATE winners 
-    SET status = 'deployed', deployed_at = NOW()
-    WHERE id = ${id}
-  `;
-  
-  return c.json({ success: true });
-});
-
 // ═══════════════════════════════════════════════════════════════════════════
 // APEX
 // ═══════════════════════════════════════════════════════════════════════════
@@ -419,74 +444,6 @@ app.get('/api/strategies', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// EXHAUSTION
-// ═══════════════════════════════════════════════════════════════════════════
-
-app.get('/api/exhaustion', async (c) => {
-  const trigger = await sql`SELECT * FROM research_trigger`;
-  
-  const spaces = await sql`
-    SELECT 
-      se.strategy_type_id,
-      se.instrument_id,
-      se.regime_id,
-      se.total_possible,
-      se.total_tested,
-      se.coverage_pct,
-      se.exhausted_at,
-      r.name as regime_name
-    FROM space_exhaustion se
-    LEFT JOIN regimes r ON r.id = se.regime_id
-    ORDER BY se.coverage_pct DESC
-    LIMIT 50
-  `;
-  
-  return c.json({
-    trigger: trigger[0],
-    spaces
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
-// RESEARCH
-// ═══════════════════════════════════════════════════════════════════════════
-
-app.get('/api/research/papers', async (c) => {
-  const papers = await sql`
-    SELECT 
-      id, title, authors, source, url, 
-      summary, relevance_score, reviewed,
-      fetched_at, analyzed_at
-    FROM research_papers
-    ORDER BY fetched_at DESC
-    LIMIT 50
-  `;
-  return c.json(papers);
-});
-
-app.get('/api/research/ideas', async (c) => {
-  const implemented = c.req.query('implemented');
-  
-  let query;
-  if (implemented !== undefined) {
-    query = sql`
-      SELECT * FROM strategy_ideas
-      WHERE implemented = ${implemented === 'true'}
-      ORDER BY created_at DESC
-    `;
-  } else {
-    query = sql`
-      SELECT * FROM strategy_ideas
-      ORDER BY created_at DESC
-      LIMIT 50
-    `;
-  }
-  
-  const ideas = await query;
-  return c.json(ideas);
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
 // START SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -494,9 +451,6 @@ const port = parseInt(process.env.PORT || '4000');
 
 console.log(`Ralph API starting on port ${port}`);
 console.log(`DB URL set: ${!!process.env.DATABASE_URL}`);
-if (process.env.DATABASE_URL) {
-  console.log(`DB URL: ${process.env.DATABASE_URL.replace(/:[^:@]+@/, ':***@')}`);
-}
 
 export default {
   port,
