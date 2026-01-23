@@ -463,17 +463,39 @@ def evaluate_strategy_for_apex(
     phase2_results = simulator.optimize_for_phase(2)
     phase3_results = simulator.optimize_for_phase(3)
 
-    # Determine best phase
+    # Determine best phase (highest phase with >50% PR)
     best_phase = 1
     best_pr = phase1_results["pr90"]
 
-    if phase2_results["pr90"] > best_pr:
-        best_phase = 2
-        best_pr = phase2_results["pr90"]
+    # Priority: Phase 3 > Phase 2 > Phase 1 (if passing threshold met)
+    threshold = 0.50
 
-    if phase3_results["pr365"] > best_pr:
+    if phase3_results["pr365"] >= threshold:
         best_phase = 3
         best_pr = phase3_results["pr365"]
+    elif phase2_results["pr90"] >= threshold:
+        best_phase = 2
+        best_pr = phase2_results["pr90"]
+    elif phase1_results["pr90"] >= threshold:
+        best_phase = 1
+        best_pr = phase1_results["pr90"]
+
+    # If none passed threshold, keep Phase 1 (or whatever had highest PR)
+    # The previous logic (below) was maximizing PR, which favored Phase 1 always.
+    if best_pr < threshold:
+        # Fallback to finding the absolute best PR across phases
+        if (
+            phase1_results["pr90"] >= phase2_results["pr90"]
+            and phase1_results["pr90"] >= phase3_results["pr365"]
+        ):
+            best_phase = 1
+            best_pr = phase1_results["pr90"]
+        elif phase2_results["pr90"] >= phase3_results["pr365"]:
+            best_phase = 2
+            best_pr = phase2_results["pr90"]
+        else:
+            best_phase = 3
+            best_pr = phase3_results["pr365"]
 
     return {
         "phase1": phase1_results,

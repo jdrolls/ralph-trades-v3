@@ -23,20 +23,35 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.0.0' }));
 app.get('/api/stats', async (c) => {
   const stats = await sql`
     SELECT 
-      (SELECT COUNT(*) FROM runs) as total_runs,
-      (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as passed_runs,
-      (SELECT COUNT(*) FROM winners) as total_winners,
-      (SELECT COUNT(*) FROM instruments WHERE active = true) as active_instruments,
-      (SELECT COUNT(*) FROM strategy_types WHERE active = true) as active_strategies,
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
-      (SELECT COUNT(*) FROM winners WHERE created_at > NOW() - INTERVAL '24 hours') as winners_today,
-      (SELECT AVG(apex_phase1_pr90) FROM runs WHERE apex_phase1_pr90 IS NOT NULL) as apex_phase1_pass_rate,
-      (SELECT AVG(apex_phase2_pr90) FROM runs WHERE apex_phase2_pr90 IS NOT NULL) as apex_phase2_pass_rate,
-      (SELECT AVG(apex_phase3_pr365) FROM runs WHERE apex_phase3_pr365 IS NOT NULL) as apex_phase3_pass_rate,
-      (SELECT COUNT(*) FROM winners WHERE apex_phase IS NOT NULL) as apex_winners
+      COUNT(*) as total_runs,
+      MAX(apex_phase1_pr90) as apex_phase1_pass_rate,
+      MAX(apex_phase2_pr90) as apex_phase2_pass_rate,
+      MAX(apex_phase3_pr365) as apex_phase3_pass_rate,
+      COUNT(*) FILTER (WHERE apex_best_pr >= 0.5) as apex_winners,
+      COUNT(*) FILTER (WHERE passed_filter = true) as total_winners,
+      COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
+    FROM runs
   `;
-  
   return c.json(stats[0]);
+});
+
+app.get('/api/trades/:runId', async (c) => {
+  const runId = c.req.param('runId');
+  const filePath = `public/trades/${runId}.csv`;
+  try {
+    const file = Bun.file(filePath);
+    if (await file.exists()) {
+      return new Response(file, {
+        headers: {
+          'Content-Type': 'text/csv',
+          'Content-Disposition': `attachment; filename="trades_${runId}.csv"`,
+        },
+      });
+    }
+    return c.text('Trades not found', 404);
+  } catch (e) {
+    return c.text('Error reading trades', 500);
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -225,6 +240,58 @@ app.get('/api/heatmap', async (c) => {
     ORDER BY strategy_type_id, instrument_id
   `;
   
+  return c.json(heatmap);
+});
+
+app.get('/api/heatmap/phase1', async (c) => {
+  const heatmap = await sql`
+    SELECT 
+      strategy_type_id,
+      instrument_id,
+      total_runs,
+      wins,
+      win_rate,
+      avg_pass_rate as avg_sharpe,
+      best_pass_rate as best_sharpe
+    FROM apex_heatmap_phase1
+    ORDER BY strategy_type_id, instrument_id
+  `;
+  console.log(`Phase 1 Heatmap Rows: ${heatmap.length}`);
+  if (heatmap.length > 0) {
+    console.log('Sample row:', heatmap[0]);
+  }
+  return c.json(heatmap);
+});
+
+app.get('/api/heatmap/phase2', async (c) => {
+  const heatmap = await sql`
+    SELECT 
+      strategy_type_id,
+      instrument_id,
+      total_runs,
+      wins,
+      win_rate,
+      avg_pass_rate as avg_sharpe,
+      best_pass_rate as best_sharpe
+    FROM apex_heatmap_phase2
+    ORDER BY strategy_type_id, instrument_id
+  `;
+  return c.json(heatmap);
+});
+
+app.get('/api/heatmap/phase3', async (c) => {
+  const heatmap = await sql`
+    SELECT 
+      strategy_type_id,
+      instrument_id,
+      total_runs,
+      wins,
+      win_rate,
+      avg_pass_rate as avg_sharpe,
+      best_pass_rate as best_sharpe
+    FROM apex_heatmap_phase3
+    ORDER BY strategy_type_id, instrument_id
+  `;
   return c.json(heatmap);
 });
 
@@ -426,6 +493,10 @@ app.get('/api/research/ideas', async (c) => {
 const port = parseInt(process.env.PORT || '4000');
 
 console.log(`Ralph API starting on port ${port}`);
+console.log(`DB URL set: ${!!process.env.DATABASE_URL}`);
+if (process.env.DATABASE_URL) {
+  console.log(`DB URL: ${process.env.DATABASE_URL.replace(/:[^:@]+@/, ':***@')}`);
+}
 
 export default {
   port,

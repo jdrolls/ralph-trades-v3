@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -H 69.30.247.103",
     "build": "next build",
     "start": "next start",
     "lint": "next lint"

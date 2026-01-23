@@ -4,8 +4,7 @@
 
 import postgres from 'postgres';
 
-const connectionString = process.env.DATABASE_URL || 
-  'postgres://ralph:ralph@localhost:5432/ralph';
+const connectionString = process.env.DATABASE_URL || 'postgres://ralph:ralph@127.0.0.1:5432/ralph';
 
 export const sql = postgres(connectionString, {
   max: 10,

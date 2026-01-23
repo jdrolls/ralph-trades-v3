@@ -83,8 +83,8 @@ export default function Dashboard() {
   }
 
   // Build heatmap matrix
-  const strategies = [...new Set(heatmap.map(h => h.strategy_type_id))];
-  const instruments = [...new Set(heatmap.map(h => h.instrument_id))];
+  const strategies = Array.from(new Set(heatmap.map(h => h.strategy_type_id)));
+  const instruments = Array.from(new Set(heatmap.map(h => h.instrument_id)));
   const heatmapMatrix: Record<string, Record<string, number>> = {};
   
   heatmap.forEach(cell => {

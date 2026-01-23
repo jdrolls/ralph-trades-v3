@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any
 import json
+import pandas as pd
 
 import numpy as np
 import structlog
@@ -347,6 +348,20 @@ class RalphEngine:
             )
             db.add(run)
             db.commit()
+
+            # Save trades to CSV if passed
+            if passed and "trades" in result:
+                trades_df = result["trades"]
+                if isinstance(trades_df, pd.DataFrame) and not trades_df.empty:
+                    try:
+                        # Define path relative to engine root
+                        trades_dir = Path(__file__).parent.parent / "data" / "trades"
+                        trades_dir.mkdir(parents=True, exist_ok=True)
+                        file_path = trades_dir / f"{run.id}.csv"
+                        trades_df.to_csv(file_path, index=False)
+                        log.info("trades_saved", run_id=str(run.id))
+                    except Exception as e:
+                        log.error("trades_save_failed", error=str(e))
 
             return str(run.id)
 

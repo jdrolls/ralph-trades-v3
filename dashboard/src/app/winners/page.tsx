@@ -87,14 +87,65 @@ export default function WinnersPage() {
                     </div>
                   </div>
                   
-                  <details className="mt-4">
-                    <summary className="text-ralph-muted text-sm cursor-pointer hover:text-ralph-text">
-                      View Parameters
-                    </summary>
-                    <pre className="mt-2 text-xs text-ralph-muted bg-ralph-bg p-3 rounded overflow-x-auto">
-                      {JSON.stringify(winner.parameters, null, 2)}
-                    </pre>
-                  </details>
+                  {/* Apex Metrics */}
+                  {winner.apex_phase && winner.apex_pass_rate !== null && (
+                    <div className="mt-4 pt-4 border-t border-ralph-border">
+                      <div className="text-ralph-muted text-xs mb-2">Apex Trader Funding</div>
+                      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                        <div>
+                          <div className="text-ralph-muted text-xs">Phase</div>
+                          <div className={`text-lg font-mono ${
+                            winner.apex_phase === 1 ? 'text-blue-400' :
+                            winner.apex_phase === 2 ? 'text-green-400' :
+                            'text-purple-400'
+                          }`}>
+                            Phase {winner.apex_phase}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-ralph-muted text-xs">Pass Rate</div>
+                          <div className="text-ralph-accent text-lg font-mono">
+                            {winner.apex_pass_rate.toFixed(1)}%
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-ralph-muted text-xs">Contracts</div>
+                          <div className="text-ralph-text text-lg font-mono">
+                            {winner.apex_contracts}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-ralph-muted text-xs">Avg Days</div>
+                          <div className="text-ralph-text text-lg font-mono">
+                            {winner.apex_avg_days?.toFixed(1) || 'N/A'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  
+                  <div className="mt-4 flex items-center justify-between">
+                    <details>
+                      <summary className="text-ralph-muted text-sm cursor-pointer hover:text-ralph-text">
+                        View Parameters
+                      </summary>
+                      <pre className="mt-2 text-xs text-ralph-muted bg-ralph-bg p-3 rounded overflow-x-auto">
+                        {JSON.stringify(winner.parameters, null, 2)}
+                      </pre>
+                    </details>
+                    
+                    <a 
+                      href={`${process.env.NEXT_PUBLIC_API_URL || 'http://69.30.247.103:4000'}/api/trades/${winner.run_id}`}
+                      className="text-ralph-accent hover:text-ralph-text text-sm flex items-center bg-ralph-accent/10 px-3 py-1.5 rounded transition-colors"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <svg className="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                      </svg>
+                      Download Trades (CSV)
+                    </a>
+                  </div>
                 </div>
                 
                 <div className="text-ralph-muted text-xs">

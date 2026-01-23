@@ -43,6 +43,17 @@ function PhaseLeaderboard({ phase, winners, loading }: { phase: number; winners:
                     Contracts: {winner.apex_contracts?.toFixed(1)} | 
                     Avg Days: {winner.apex_avg_days?.toFixed(0)}
                   </div>
+                  <a 
+                    href={`${process.env.NEXT_PUBLIC_API_URL || 'http://69.30.247.103:4000'}/api/trades/${winner.run_id}`}
+                    className="text-ralph-accent hover:underline text-xs mt-2 flex items-center"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <svg className="w-3 h-3 mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                    </svg>
+                    Download Trades
+                  </a>
                 </div>
               </div>
               <div className="text-right">
