@@ -127,6 +127,9 @@ class RalphEngine:
         self.strategy_types: list[dict] = []
         self.regimes: dict[str, int] = {}  # name -> id
 
+        # Missing data blacklist (instrument_id -> valid_after_datetime)
+        self.missing_data_blacklist: dict[str, datetime] = {}
+
         # Stats
         self.runs_this_session = 0
         self.winners_this_session = 0
@@ -248,6 +251,13 @@ class RalphEngine:
         df = self.data_loader.get_data(instrument["symbol"])
         if df.empty:
             log.warning("no_data_for_backtest", symbol=instrument["symbol"])
+            # Blacklist this instrument for 1 hour
+            self.missing_data_blacklist[instrument["id"]] = datetime.now() + timedelta(
+                hours=1
+            )
+            log.info(
+                "instrument_blacklisted", symbol=instrument["symbol"], duration="1h"
+            )
             return {}
 
         # 2. Initialize Backtester (if not cached)
@@ -784,7 +794,28 @@ class RalphEngine:
                 self.update_status("Selecting strategy")
 
                 # 1. Select instrument (no preference)
-                instrument = self.select_instrument()
+                # Filter out blacklisted instruments
+                now = datetime.now()
+                available_instruments = [
+                    i
+                    for i in self.instruments
+                    if i["id"] not in self.missing_data_blacklist
+                    or now > self.missing_data_blacklist[i["id"]]
+                ]
+
+                # Cleanup blacklist
+                if random.random() < 0.05:  # Occasional cleanup
+                    self.missing_data_blacklist = {
+                        k: v for k, v in self.missing_data_blacklist.items() if now < v
+                    }
+
+                if not available_instruments:
+                    # If all blacklisted, clear blacklist to force retry
+                    log.warning("all_instruments_blacklisted_clearing")
+                    self.missing_data_blacklist.clear()
+                    available_instruments = self.instruments
+
+                instrument = random.choice(available_instruments)
 
                 # 2. Get current regime
                 regime_id = self.get_current_regime(instrument["id"])
