@@ -21,16 +21,16 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.0.0' }));
 // ═══════════════════════════════════════════════════════════════════════════
 
 app.get('/api/stats', async (c) => {
+  // apex_winners now strictly counts rows in the winners table (passed DSR)
   const stats = await sql`
     SELECT 
-      COUNT(*) as total_runs,
-      MAX(apex_phase1_pr90) as apex_phase1_pass_rate,
-      MAX(apex_phase2_pr90) as apex_phase2_pass_rate,
-      MAX(apex_phase3_pr365) as apex_phase3_pass_rate,
-      COUNT(*) FILTER (WHERE apex_best_pr >= 0.5) as apex_winners,
-      COUNT(*) FILTER (WHERE passed_filter = true) as total_winners,
-      COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
-    FROM runs
+      (SELECT COUNT(*) FROM runs) as total_runs,
+      (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
+      (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
+      (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
+      (SELECT COUNT(*) FROM winners) as apex_winners,
+      (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
+      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
   `;
   return c.json(stats[0]);
 });

@@ -216,6 +216,7 @@ class Winner(Base):
     )
     run_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), ForeignKey("runs.id"))
 
+    name: Mapped[Optional[str]] = mapped_column(String)  # Added via migration
     strategy_type_id: Mapped[Optional[str]] = mapped_column(String)
     instrument_id: Mapped[Optional[str]] = mapped_column(String)
     parameters: Mapped[Optional[dict]] = mapped_column(JSONB)

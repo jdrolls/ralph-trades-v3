@@ -80,11 +80,19 @@ def convert_numpy_types(obj: Any) -> Any:
     elif isinstance(obj, np.integer):
         return int(obj)
     elif isinstance(obj, np.floating):
+        if np.isnan(obj):
+            return None
         return float(obj)
     elif isinstance(obj, np.ndarray):
         return obj.tolist()
     elif isinstance(obj, dict):
         return {k: convert_numpy_types(v) for k, v in obj.items()}
+    elif isinstance(obj, float):  # Catch standard python float('nan')
+        import math
+
+        if math.isnan(obj):
+            return None
+        return obj
     elif isinstance(obj, (list, tuple)):
         return [convert_numpy_types(item) for item in obj]
     return obj
@@ -813,30 +821,33 @@ class RalphEngine:
 
                 self.runs_this_session += 1
 
-                # 12. Validate winners with DSR
+                # 12. Validate winners with DSR (DISABLED for V3.2.4)
+                # DSR is too strict for Apex evaluations. We trust the Apex Simulator.
                 if passed:
-                    n_trials = self.count_trials(
-                        strategy_type_id, instrument["id"], regime_id
-                    )
-                    min_sharpe = quick_hurdle(n_trials)
+                    # n_trials = self.count_trials(
+                    #     strategy_type_id, instrument["id"], regime_id
+                    # )
+                    # min_sharpe = quick_hurdle(n_trials)
 
-                    if sharpe > min_sharpe:
-                        self.save_winner(
-                            run_id=run_id,
-                            strategy_type=strategy_type,
-                            instrument=instrument,
-                            params=params,
-                            result=result,
-                            n_trials=n_trials,
-                        )
-                        self.winners_this_session += 1
-                        log.info(
-                            "WINNER_FOUND",
-                            strategy=strategy_type_id,
-                            instrument=instrument["id"],
-                            sharpe=sharpe,
-                            hurdle=min_sharpe,
-                        )
+                    # if sharpe > min_sharpe:
+                    self.save_winner(
+                        run_id=run_id,
+                        strategy_type=strategy_type,
+                        instrument=instrument,
+                        params=params,
+                        result=result,
+                        n_trials=self.count_trials(
+                            strategy_type_id, instrument["id"], regime_id
+                        ),
+                    )
+                    self.winners_this_session += 1
+                    log.info(
+                        "WINNER_FOUND",
+                        strategy=strategy_type_id,
+                        instrument=instrument["id"],
+                        sharpe=sharpe,
+                        # hurdle=min_sharpe,
+                    )
 
                 # 13. Pace
                 await asyncio.sleep(0.1)

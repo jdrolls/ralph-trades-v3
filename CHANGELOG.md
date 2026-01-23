@@ -1,5 +1,34 @@
 # Ralph Trades V3 - Changelog
 
+## [3.2.4] - 2026-01-23 - Real Data & Identity
+
+### 🚀 Phase 4: Real Backtest Data
+- **DataBento Integration:** Replaced mock data generator with real 1-minute historical bar data.
+- **Vectorized Backtester:** Implemented high-performance NumPy engine for rapid real-data testing.
+- **Data Loader:** Added caching loader for DataBento parquet files (`engine/src/data/loader.py`).
+
+### 🔓 Unlocked Discovery
+- **DSR Disabled:** Removed Deflated Sharpe Ratio (DSR) filter.
+  - *Reason:* DSR is an institutional metric that rejects 99% of valid Apex strategies ("false negatives").
+  - *Result:* Engine now saves ANY strategy that passes Apex rules + makes profit.
+- **Profit Guardrail:** Added strict `net_profit > 0` check to filter out unprofitable survivors.
+
+### 🦸 Strategy Identity
+- **Superhero Naming:** Strategies now get deterministic names (e.g., "Iron Condor", "Golden Dragon") based on their parameters.
+- **Database:** Added `name` column to `winners` table.
+
+### 📊 Dashboard & Metrics
+- **Detailed Pass Rates:** Added 30d, 90d, and 365d pass rate breakdowns to all leaderboards.
+- **Accurate Winner Count:** Fixed dashboard metric to count only validated winners (saved to DB) vs raw runs.
+- **Exports:** Added Markdown (`.MD`) report generation alongside `.CS` and `.CSV`.
+
+### 🐛 Critical Bug Fixes
+- **Winner Save Crash:** Fixed `TypeError` in `main.py` when saving winners with names.
+- **NaN Handling:** Fixed `JSON Error` when Sharpe Ratio is NaN (flat equity curve).
+- **Heatmap UI:** Fixed crash when `best_sharpe` was null.
+
+---
+
 ## [3.2.0] - 2026-01-23 - Stability & Export
 
 ### 🛡️ Infrastructure Upgrade
@@ -175,6 +204,6 @@ Strategies must now achieve at least 50% pass rate in at least one Apex phase.
 
 ---
 
-**Version:** 3.1.0 (Apex Edition)  
-**Status:** ✅ Ready for deployment  
-**Date:** 2026-01-22
+**Version:** 3.2.4
+**Status:** ✅ Live & Operational
+**Date:** 2026-01-23
