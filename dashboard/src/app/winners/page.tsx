@@ -62,7 +62,7 @@ export default function WinnersPage() {
               <th className="text-left py-3 px-4">Strategy</th>
               <th className="text-right py-3 px-4">Profit</th>
               <th className="text-right py-3 px-4">Sharpe</th>
-              <th className="text-right py-3 px-4">Apex Phase</th>
+              <th className="text-right py-3 px-4">Passed Phases</th>
               <th className="text-right py-3 px-4">30d / 90d / 365d</th>
               <th className="text-right py-3 px-4">Created</th>
               <th className="text-right py-3 px-4">Actions</th>
@@ -98,17 +98,36 @@ export default function WinnersPage() {
                       {winner.sharpe_ratio.toFixed(2)}
                     </td>
                     <td className="text-right py-3 px-4">
-                      {winner.apex_phase ? (
-                        <span className={`inline-block px-2 py-1 rounded text-xs font-bold ${
-                          winner.apex_phase === 1 ? 'bg-blue-900/30 text-blue-400' :
-                          winner.apex_phase === 2 ? 'bg-green-900/30 text-green-400' :
-                          'bg-purple-900/30 text-purple-400'
-                        }`}>
-                          Phase {winner.apex_phase}
-                        </span>
-                      ) : (
-                        <span className="text-ralph-muted text-xs">-</span>
-                      )}
+                      <div className="flex justify-end gap-1 flex-wrap">
+                        {/* Check Phase 3 (Survival) */}
+                        {(winner.apex_phase3_pr365 ?? 0) >= 0.50 && (
+                          <span className="inline-block px-2 py-1 rounded text-xs font-bold bg-purple-900/30 text-purple-400">
+                            P3
+                          </span>
+                        )}
+                        {/* Check Phase 2 (PA) */}
+                        {(winner.apex_phase2_pr90 ?? 0) >= 0.50 && (
+                          <span className="inline-block px-2 py-1 rounded text-xs font-bold bg-green-900/30 text-green-400">
+                            P2
+                          </span>
+                        )}
+                        {/* Check Phase 1 (Sprint) */}
+                        {(winner.apex_phase1_pr90 ?? 0) >= 0.50 && (
+                          <span className="inline-block px-2 py-1 rounded text-xs font-bold bg-blue-900/30 text-blue-400">
+                            P1
+                          </span>
+                        )}
+                        {/* Fallback using legacy field if specific metrics missing */}
+                        {!(winner.apex_phase3_pr365 || winner.apex_phase2_pr90 || winner.apex_phase1_pr90) && winner.apex_phase && (
+                           <span className={`inline-block px-2 py-1 rounded text-xs font-bold ${
+                            winner.apex_phase === 1 ? 'bg-blue-900/30 text-blue-400' :
+                            winner.apex_phase === 2 ? 'bg-green-900/30 text-green-400' :
+                            'bg-purple-900/30 text-purple-400'
+                          }`}>
+                            Phase {winner.apex_phase}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="text-right py-3 px-4 font-mono text-xs text-ralph-muted">
                         <span className={pr30 && pr30 > 0.5 ? "text-ralph-success" : ""}>{pr30 ? (pr30 * 100).toFixed(0) : '-'}</span> / 
