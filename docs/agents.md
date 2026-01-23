@@ -24,17 +24,17 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** integrated with
 
 ### Deployment Model
 We use a hybrid approach:
-1.  **Systemd Services:** Used for `ralph-api` and `ralph-dashboard` to ensure high availability.
+1.  **Systemd User Services:** Used for `ralph-api` and `ralph-dashboard` to ensure high availability (`systemctl --user`).
 2.  **Shell Script (`restart_all.sh`):** Used for the `engine` and coordinating full restarts.
 
 **IMPORTANT:** The `engine` is currently started via `nohup` in `restart_all.sh` rather than a systemd unit. This is to allow for easy updates via the control script.
 
 ### Database
-- **Type:** PostgreSQL 16
+- **Type:** PostgreSQL 16 (Native System Install - NOT Docker)
 - **Host:** `127.0.0.1` (Port 5432)
 - **Database:** `ralph`
 - **User:** `ralph`
-- **Password:** `ralph` (**CRITICAL:** Do not use `ralph_v3_secret` - that is legacy).
+- **Password:** `ralph`
 - **Connection String:** `postgres://ralph:ralph@127.0.0.1:5432/ralph`
 
 ---
@@ -78,8 +78,20 @@ The engine evaluates every strategy against three distinct goals:
 *   **Phase 3 (Income):** Survive 365 days with steady profit.
 
 ### The DSR Decision (Deflated Sharpe Ratio)
-*   **Status:** **DISABLED**.
-*   **Reason:** DSR is an institutional metric that penalizes "lucky" discoveries after many trials. It is inappropriate for Apex evaluations, which are short-term sprints. If a strategy passes the Apex rules and makes money, it is a "Winner" for our purposes, even if DSR calls it a statistical fluke.
+*   **Status:** **ENABLED (Global Count)**.
+*   **Reason:** DSR is a critical robustness metric that prevents false discoveries ("lucky" strategies) by adjusting the Sharpe Ratio based on the total number of independent trials (backtests) run globally. We enable it to ensure only statistically significant strategies are promoted to the "Winners" circle.
+
+### Optimization Strategy: Robustness First / Plateau Selection
+*   **Method:** We prioritize broad, stable parameter regions ("Plateaus") over narrow, high-performance spikes ("Peaks").
+*   **Implementation:** The engine looks for clusters of profitable parameters rather than single best points, ensuring strategies are robust to market noise.
+
+### Regime Detection
+*   **Method:** **Online / Zero-Lookahead**.
+*   **Details:** Regimes (Trend/MeanRev/Vol) are detected in real-time using only past data. No future data peeking is allowed, ensuring backtest realism.
+
+### Slippage Model
+*   **Type:** **Volatility-Adjusted**.
+*   **Details:** Slippage is dynamic based on current market volatility (ATR), simulating wider spreads during high-volatility events.
 
 ### Strategy Naming
 *   Strategies are assigned deterministic "Superhero" names (e.g., "Iron Condor", "Golden Dragon") based on their parameters hash. This makes them memorable and easy to track.
@@ -91,7 +103,8 @@ The engine evaluates every strategy against three distinct goals:
 ### Running Locally
 ```bash
 # 1. Database
-docker-compose up -d postgres
+# Ensure local Postgres is running (brew services start postgresql@14 or similar)
+# Create DB 'ralph' and user 'ralph' with password 'ralph'
 
 # 2. Engine
 cd engine
@@ -123,7 +136,7 @@ ssh dora "cd ~/live/ralph-trades-v3 && bash scripts/restart_all.sh"
 
 ## 6. Common Pitfalls
 
-1.  **DB Password:** Always use `ralph`, not the complex one found in old config files.
+1.  **DB Password:** Always use `ralph`. Legacy configs may reference `ralph_v3_secret` - ignore them.
 2.  **Service Conflicts:** If `restart_all.sh` fails, check if systemd is holding the ports (`lsof -i :3000`). You may need to `systemctl --user stop ralph-dashboard`.
 3.  **Data Missing:** The engine requires parquet files in the cache directory. If it says "No data", ensure the VPS has access to `~/vault/Trading/data/cache`.
 4.  **Edit Safety:** When using the `Edit` tool, verify the file content first. The codebase moves fast.

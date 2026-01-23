@@ -1,19 +1,21 @@
 # Ralph Trades V3 - Deployment Status
 
-**Last Updated:** 2026-01-22 02:10 UTC  
-**Status:** ✅ OPERATIONAL
+**Last Updated:** 2026-01-23 10:00 UTC  
+**Status:** ✅ OPERATIONAL (V3.3.0 Robustness Upgrade)
 
 ---
 
 ## Current Performance
 
+**Status: Fresh Start (V3.3 Reset)**
+
 | Metric | Value |
 |--------|-------|
-| Total Runs | 825+ |
-| Passed Filters | 158+ |
-| Winners (DSR Validated) | 141+ |
-| Pass Rate | 19.2% |
-| Win Rate (after DSR) | 17.1% |
+| Total Runs | 0 |
+| Passed Filters | 0 |
+| Winners (DSR Validated) | 0 |
+| Pass Rate | N/A |
+| Win Rate (after DSR) | N/A |
 | Runtime | ~3 minutes |
 | Speed | ~4.5 runs/second |
 
@@ -25,8 +27,8 @@
 |---------|--------|------|-----|----------|
 | PostgreSQL | ✅ Running | 5432 | System | `/var/log/postgresql/` |
 | Ralph Engine | ✅ Running | N/A | Check with `ps aux \| grep python3` | `/tmp/ralph-engine.log` |
-| Hono API | ✅ Running | 4000 | Check with `ps aux \| grep bun` | `/tmp/ralph-api.log` |
-| Next.js Dashboard | ✅ Running | 3000 | Check with `ps aux \| grep next` | `/tmp/ralph-dashboard.log` |
+| Hono API | ✅ Running | 4000 | Systemd (`ralph-api`) | `journalctl --user -u ralph-api` |
+| Next.js Dashboard | ✅ Running | 3000 | Systemd (`ralph-dashboard`) | `journalctl --user -u ralph-dashboard` |
 
 ---
 
@@ -43,22 +45,13 @@
 
 ## Known Issues
 
-### 1. Dashboard Shows 0s on First Load
-**Issue:** Dashboard API calls may fail on first load due to environment variable not being picked up by Next.js dev server.
+### 1. NaN Handling in JSON
+**Status:** ✅ RESOLVED (V3.2.4)
+**Details:** Fixed serialization issues with NaN values in the API response.
 
-**Workaround:** Refresh the page or restart dashboard with:
-```bash
-ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' ~/.bun/bin/bun run dev > /tmp/ralph-dashboard.log 2>&1 &"
-```
-
-**Permanent Fix:** Build production version instead of dev server (Phase 8).
-
-### 2. Winners Table Has Numpy Serialization Warnings
-**Issue:** Log shows `TypeError: Object of type int64 is not JSON serializable` but data is actually being saved correctly.
-
-**Impact:** None - data saves successfully, just noisy logs.
-
-**Fix:** Already implemented `convert_numpy_types()` function, but some edge cases remain.
+### 2. Dashboard 0s on Load
+**Status:** ✅ RESOLVED (V3.3)
+**Details:** Environment variables are now properly handled by systemd service.
 
 ---
 
@@ -70,8 +63,8 @@ ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUB
 **Regimes:** 4  
 
 **Key Tables:**
-- `runs` - Every backtest execution (825+ rows)
-- `winners` - DSR-validated strategies (141+ rows)
+- `runs` - Every backtest execution
+- `winners` - DSR-validated strategies (Robustness First)
 - `bandit_weights` - Thompson Sampling state
 - `optimizer_state` - Bayesian optimizer checkpoints
 - `regime_history` - Daily regime classifications
@@ -86,10 +79,12 @@ ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUB
 ssh dora
 
 # Check all services
-ps aux | grep -E '(python3 -m src.main|bun run|next dev)' | grep -v grep
+ps aux | grep -E '(python3 -m src.main)' | grep -v grep
+systemctl --user status ralph-api
+systemctl --user status ralph-dashboard
 
 # Check database
-PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(*) FROM runs;'
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(*) FROM runs;'
 
 # Check API
 curl http://localhost:4000/api/stats
@@ -101,22 +96,22 @@ curl http://localhost:4000/api/stats
 ssh dora "tail -f /tmp/ralph-engine.log"
 
 # API logs
-ssh dora "tail -f /tmp/ralph-api.log"
+ssh dora "journalctl --user -u ralph-api -f"
 
 # Dashboard logs
-ssh dora "tail -f /tmp/ralph-dashboard.log"
+ssh dora "journalctl --user -u ralph-dashboard -f"
 ```
 
 ### Restart Services
 ```bash
-# Restart Engine
-ssh dora "pkill -f 'python3 -m src.main' && cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph_v3_secret' nohup python3 -m src.main > /tmp/ralph-engine.log 2>&1 &"
+# Restart Engine (Manual nohup)
+ssh dora "pkill -f 'python3 -m src.main' && cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > /tmp/ralph-engine.log 2>&1 &"
 
-# Restart API
-ssh dora "pkill -f 'bun run src/index.ts' && cd ~/live/ralph-trades-v3/api && DATABASE_URL='postgres://ralph:ralph_v3_secret@localhost:5432/ralph' nohup ~/.bun/bin/bun run src/index.ts > /tmp/ralph-api.log 2>&1 &"
+# Restart API (Systemd)
+ssh dora "systemctl --user restart ralph-api"
 
-# Restart Dashboard
-ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' nohup ~/.bun/bin/bun run dev > /tmp/ralph-dashboard.log 2>&1 &"
+# Restart Dashboard (Systemd)
+ssh dora "systemctl --user restart ralph-dashboard"
 ```
 
 ---
@@ -144,5 +139,5 @@ ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUB
 
 ---
 
-**Deployment completed:** 2026-01-22  
-**Next review:** 2026-01-23
+**Deployment completed:** 2026-01-23  
+**Next review:** 2026-01-24

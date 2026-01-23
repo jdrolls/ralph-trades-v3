@@ -90,7 +90,7 @@ SSH to VPS and run the migration:
 ```bash
 ssh dora
 cd ~/live/ralph-trades-v3
-PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph -f scripts/migrate_apex_columns.sql
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f scripts/migrate_apex_columns.sql
 ```
 
 **Expected output:**
@@ -106,7 +106,7 @@ CREATE VIEW
 ### Step 2: Verify Migration
 
 ```bash
-PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph -c "
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
 SELECT column_name, data_type 
 FROM information_schema.columns 
 WHERE table_name = 'runs' AND column_name LIKE 'apex%'
@@ -141,7 +141,7 @@ WINNER_FOUND strategy=trend instrument=NQ sharpe=2.1 apex_phase=1 apex_pr=0.673
 After 10-20 runs, check that Apex metrics are being saved:
 
 ```bash
-PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph -c "
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
 SELECT 
     COUNT(*) as total_runs,
     COUNT(*) FILTER (WHERE apex_best_pr IS NOT NULL) as runs_with_apex,
