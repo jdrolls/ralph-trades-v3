@@ -2,6 +2,7 @@
 
 import { usePathname } from 'next/navigation';
 import { useEffect, useState } from 'react';
+import Link from 'next/link';
 
 export default function Navigation() {
   const pathname = usePathname();
@@ -44,13 +45,12 @@ export default function Navigation() {
     }
   };
 
+  // V3.4.2: New 4-page navigation structure
   const navLinks = [
-    { name: 'Dashboard', href: '/' },
-    { name: 'Apex', href: '/apex' },
-    { name: 'Runs', href: '/runs' },
-    { name: 'Heatmap', href: '/heatmap' },
-    { name: 'Winners', href: '/winners' },
-    { name: 'Regimes', href: '/regimes' },
+    { name: 'Overview', href: '/' },
+    { name: 'Leaderboard', href: '/leaderboard' },
+    { name: 'Learning', href: '/learning' },
+    { name: 'Explorer', href: '/explorer' },
   ];
 
   return (
@@ -58,24 +58,26 @@ export default function Navigation() {
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-14">
           <div className="flex items-center space-x-8">
-            <span className="text-lg font-bold text-ralph-text flex items-center">
-              RALPH V3.2
-            </span>
-            <div className="flex space-x-4">
+            <Link href="/" className="text-lg font-bold text-ralph-text flex items-center gap-2 hover:text-ralph-accent transition-colors">
+              <span className="text-xl">🐕</span>
+              RALPH V3.4
+            </Link>
+            <div className="flex space-x-1">
               {navLinks.map((link) => {
-                const isActive = pathname === link.href;
+                const isActive = pathname === link.href || 
+                  (link.href !== '/' && pathname.startsWith(link.href));
                 return (
-                  <a
+                  <Link
                     key={link.name}
                     href={link.href}
-                    className={`px-3 py-2 text-sm transition-colors ${
+                    className={`px-3 py-2 text-sm transition-colors rounded ${
                       isActive
-                        ? 'text-ralph-accent font-semibold bg-ralph-accent/10 rounded'
-                        : 'text-ralph-muted hover:text-ralph-text'
+                        ? 'text-ralph-accent font-semibold bg-ralph-accent/10'
+                        : 'text-ralph-muted hover:text-ralph-text hover:bg-ralph-bg'
                     }`}
                   >
                     {link.name}
-                  </a>
+                  </Link>
                 );
               })}
             </div>

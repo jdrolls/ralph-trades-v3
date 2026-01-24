@@ -3,8 +3,8 @@ import type { Metadata } from 'next'
 import Navigation from '@/components/Navigation'
 
 export const metadata: Metadata = {
-  title: 'Ralph Trades V3.2',
-  description: 'Self-Learning Strategy Discovery Engine',
+  title: 'Ralph Trades V3.4',
+  description: 'Self-Learning Strategy Discovery Engine - Learning Observatory',
 }
 
 export default function RootLayout({

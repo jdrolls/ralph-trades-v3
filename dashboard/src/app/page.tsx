@@ -1,8 +1,10 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { api, Stats, Winner } from '@/lib/api';
-import PerformanceChart from '@/components/PerformanceChart';
+import Link from 'next/link';
+import { api, EnhancedStats, ActivityItem } from '@/lib/api';
+import ScoreHistogram from '@/components/ScoreHistogram';
+import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -14,9 +16,9 @@ function StatCard({ label, value, subValue }: { label: string; value: string | n
   );
 }
 
-export default function Dashboard() {
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [winners, setWinners] = useState<Winner[]>([]);
+export default function Overview() {
+  const [stats, setStats] = useState<EnhancedStats | null>(null);
+  const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({ running: false });
   const [loading, setLoading] = useState(true);
 
@@ -24,13 +26,13 @@ export default function Dashboard() {
     async function loadData() {
       try {
         const results = await Promise.allSettled([
-          api.stats(),
-          api.winners(),
+          api.statsEnhanced(),
+          api.activity(10),
           fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/engine/status`).then(r => r.json())
         ]);
         
         if (results[0].status === 'fulfilled') setStats(results[0].value);
-        if (results[1].status === 'fulfilled') setWinners(results[1].value.slice(0, 5));
+        if (results[1].status === 'fulfilled') setActivity(results[1].value);
         if (results[2].status === 'fulfilled') setEngineStatus(results[2].value);
       } catch (error) {
         console.error('Failed to load data:', error);
@@ -58,8 +60,18 @@ export default function Dashboard() {
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold text-ralph-text">Dashboard</h1>
+          <h1 className="text-2xl font-bold text-ralph-text">Overview</h1>
           <p className="text-ralph-muted mt-1">Real-time Strategy Discovery & Validation</p>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm ${
+            engineStatus.running 
+              ? 'bg-green-900/30 text-green-400' 
+              : 'bg-gray-800 text-gray-400'
+          }`}>
+            <span className={`w-2 h-2 rounded-full ${engineStatus.running ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`} />
+            {engineStatus.running ? 'Engine Running' : 'Engine Stopped'}
+          </span>
         </div>
       </div>
 
@@ -73,17 +85,17 @@ export default function Dashboard() {
         <StatCard 
           label="Phase 1 (Sprint)" 
           value={stats?.apex_phase1_pass_rate ? `${(stats.apex_phase1_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-          subValue="Pass Rate"
+          subValue="Best Pass Rate"
         />
         <StatCard 
           label="Phase 2 (PA)" 
           value={stats?.apex_phase2_pass_rate ? `${(stats.apex_phase2_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-          subValue="Pass Rate"
+          subValue="Best Pass Rate"
         />
         <StatCard 
           label="Phase 3 (Income)" 
           value={stats?.apex_phase3_pass_rate ? `${(stats.apex_phase3_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-          subValue="Survival Rate"
+          subValue="Best Survival Rate"
         />
         <StatCard 
           label="Winners Found" 
@@ -94,73 +106,56 @@ export default function Dashboard() {
 
       {/* Main Content */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Performance Chart */}
+        {/* Score Distribution */}
         <div className="lg:col-span-2">
-          <PerformanceChart />
+          <ScoreHistogram 
+            data={stats?.score_distribution || []} 
+            title="Optimization Score Distribution"
+            height={280}
+          />
         </div>
 
-        {/* Right Column: Engine Status & Recent Winners */}
+        {/* Right Column: Top Performers & Activity */}
         <div className="space-y-6">
-          {/* Active Strategies */}
+          {/* Top Performers */}
           <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-            <h2 className="text-lg font-semibold text-ralph-text mb-4">Engine Activity</h2>
-            
-            <div className="space-y-3">
-              <div>
-                <div className="flex justify-between text-sm mb-1">
-                  <span className="text-ralph-text">Status</span>
-                  <span className={engineStatus.running ? "text-ralph-success" : "text-ralph-error"}>
-                    {engineStatus.running ? "Running" : "Stopped"}
-                  </span>
-                </div>
-                {engineStatus.running && (
-                  <div className="w-full bg-gray-700 rounded-full h-2 overflow-hidden relative">
-                    <div className="bg-ralph-accent h-2 rounded-full absolute w-1/3 animate-[shimmer_1.5s_infinite]"></div>
-                  </div>
-                )}
-              </div>
-              
-              <div className="bg-ralph-bg p-3 rounded text-xs font-mono text-ralph-muted break-all">
-                {engineStatus.current_task || "Idle"}
-              </div>
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-lg font-semibold text-ralph-text">Top Performers</h2>
+              <Link href="/leaderboard" className="text-xs text-ralph-accent hover:underline">
+                View All →
+              </Link>
             </div>
-          </div>
-
-          {/* Recent Winners */}
-          <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-            <h2 className="text-lg font-semibold text-ralph-text mb-4">Recent Winners</h2>
             
-            {winners.length > 0 ? (
+            {stats?.top_performers && stats.top_performers.length > 0 ? (
               <div className="space-y-3">
-                {winners.map(winner => (
-                  <div key={winner.id} className="border border-ralph-border rounded p-3 hover:bg-ralph-bg transition-colors">
-                    <div className="flex justify-between items-start">
+                {stats.top_performers.map((performer, idx) => (
+                  <Link
+                    key={performer.id}
+                    href={`/explorer/${performer.id}`}
+                    className="flex items-center justify-between p-2 rounded hover:bg-ralph-bg transition-colors"
+                  >
+                    <div className="flex items-center gap-3">
+                      <span className="text-ralph-muted text-sm font-mono w-5">{idx + 1}.</span>
                       <div>
-                        <div className="text-ralph-text font-medium text-sm">
-                          {winner.strategy_type_id}
+                        <div className="text-sm font-medium text-ralph-text">
+                          {performer.strategy_type_id}
                         </div>
-                        <div className="text-ralph-muted text-xs">
-                          {winner.instrument_id.replace('.v.0', '')}
+                        <div className="text-xs text-ralph-muted">
+                          {performer.instrument_id.replace('.v.0', '')}
                         </div>
                       </div>
-                      {winner.apex_phase && (
-                        <span className={`text-xs px-2 py-0.5 rounded font-mono ${
-                          winner.apex_phase === 1 ? 'bg-blue-900/30 text-blue-400' :
-                          winner.apex_phase === 2 ? 'bg-green-900/30 text-green-400' :
-                          'bg-purple-900/30 text-purple-400'
-                        }`}>
-                          P{winner.apex_phase}
-                        </span>
-                      )}
                     </div>
-                    <div className="mt-2 flex justify-between text-xs">
-                      <div className="flex space-x-3">
-                        <span className="text-ralph-muted">Score: <span className="text-ralph-accent">{winner.apex_potential_score?.toFixed(0) || '-'}</span></span>
-                        <span className="text-ralph-muted">Pass: <span className="text-ralph-text">{(winner.apex_pass_rate! * 100).toFixed(0)}%</span></span>
-                      </div>
-                      <span className="text-ralph-success font-mono">+${winner.net_profit?.toLocaleString(undefined, {maximumFractionDigits: 0})}</span>
+                    <div className="flex items-center gap-2">
+                      <PhaseIndicatorsCompact
+                        phase1={performer.apex_phase >= 1}
+                        phase2={performer.apex_phase >= 2}
+                        phase3={performer.apex_phase >= 3}
+                      />
+                      <span className="text-sm font-mono text-ralph-accent font-bold">
+                        {performer.optimization_score?.toFixed(1)}
+                      </span>
                     </div>
-                  </div>
+                  </Link>
                 ))}
               </div>
             ) : (
@@ -168,12 +163,78 @@ export default function Dashboard() {
                 No winners yet
               </div>
             )}
+          </div>
+
+          {/* Recent Activity */}
+          <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+            <h2 className="text-lg font-semibold text-ralph-text mb-4">Recent Activity</h2>
             
-            <a href="/winners" className="block text-center text-ralph-accent text-sm mt-4 hover:underline">
-              View Leaderboard →
-            </a>
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {activity.length > 0 ? (
+                activity.map((item) => (
+                  <div
+                    key={item.run_id}
+                    className="flex items-center justify-between py-2 border-b border-ralph-border/30 last:border-0"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full ${item.passed ? 'bg-green-400' : 'bg-red-400'}`} />
+                      <span className="text-xs text-ralph-text">
+                        {item.strategy_type_id}
+                      </span>
+                      <span className="text-xs text-ralph-muted">
+                        {item.instrument_id.replace('.v.0', '')}
+                      </span>
+                    </div>
+                    <span className={`text-xs font-mono ${item.passed ? 'text-green-400' : 'text-ralph-muted'}`}>
+                      {item.score?.toFixed(1) || '-'}
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <div className="text-ralph-muted text-center py-4 text-sm">
+                  No recent activity
+                </div>
+              )}
+            </div>
           </div>
         </div>
+      </div>
+
+      {/* Quick Links */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <Link
+          href="/leaderboard"
+          className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent/50 transition-colors group"
+        >
+          <div className="text-lg font-semibold text-ralph-text group-hover:text-ralph-accent transition-colors">
+            📊 Leaderboard
+          </div>
+          <div className="text-sm text-ralph-muted mt-1">
+            View all strategies ranked by phase scores
+          </div>
+        </Link>
+        <Link
+          href="/learning"
+          className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent/50 transition-colors group"
+        >
+          <div className="text-lg font-semibold text-ralph-text group-hover:text-ralph-accent transition-colors">
+            🧠 Learning
+          </div>
+          <div className="text-sm text-ralph-muted mt-1">
+            Explore what the Bayesian system has learned
+          </div>
+        </Link>
+        <Link
+          href="/explorer"
+          className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent/50 transition-colors group"
+        >
+          <div className="text-lg font-semibold text-ralph-text group-hover:text-ralph-accent transition-colors">
+            🔍 Explorer
+          </div>
+          <div className="text-sm text-ralph-muted mt-1">
+            Deep dive into individual strategies
+          </div>
+        </Link>
       </div>
     </div>
   );
