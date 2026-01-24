@@ -275,7 +275,8 @@ class Winner(Base):
     deployed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
     # Relationships
-    run: Mapped["Run"] = relationship()
+    run: Mapped["Run"] = relationship(foreign_keys=[run_id])
+    refined_run: Mapped[Optional["Run"]] = relationship(foreign_keys=[refined_run_id])
 
 
 class ResearchPaper(Base):
