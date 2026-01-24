@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { api, LeaderboardEntry, Winner } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
-import StatusBadge from '@/components/StatusBadge';
+import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 
@@ -148,7 +148,7 @@ export default function LeaderboardPage() {
       key: 'refinement_status',
       label: 'Status',
       align: 'center',
-      render: (value) => <StatusBadge status={value as Winner['refinement_status']} />,
+      render: (value) => <StatusBadge status={value as RefinementStatus} />,
     },
   ];
 

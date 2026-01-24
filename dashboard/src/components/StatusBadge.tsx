@@ -1,6 +1,6 @@
 'use client';
 
-type RefinementStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | null;
+export type RefinementStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | null | undefined;
 
 interface StatusBadgeProps {
   status: RefinementStatus;
