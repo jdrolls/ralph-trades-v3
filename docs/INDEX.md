@@ -1,6 +1,6 @@
 # Ralph Trades V3 Documentation Index
 
-**Version:** 3.4.1  
+**Version:** 3.4.3  
 **Last Updated:** 2026-01-24
 
 ---
@@ -33,6 +33,7 @@
 
 | Document | Purpose |
 |----------|---------|
+| [PLAN_V3-4-3.md](PLAN_V3-4-3.md) | V3.4.3 parallel performance plan |
 | [PLAN_V3-4.md](PLAN_V3-4.md) | V3.4 continuous scoring plan |
 | [PLAN_V3-4-1.md](PLAN_V3-4-1.md) | V3.4.1 refinement phase plan |
 | [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements roadmap |

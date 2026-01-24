@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.3 - January 2026)**
+**Current Architecture (V3.4.3 - January 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -48,11 +48,18 @@ cd api
 ~/.bun/bin/bun run src/index.ts   # Start API (port 4000)
 ```
 
-**Engine:**
+**Engine (Single Worker - Legacy):**
 ```bash
 cd engine
 source .venv/bin/activate
 POSTGRES_PASSWORD='ralph' python3 -m src.main
+```
+
+**Engine (Parallel Workers - V3.4.3 Recommended):**
+```bash
+cd engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
 ```
 
 ### Background Processes (Production)
@@ -65,8 +72,11 @@ nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
 # API
 nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &
 
-# Engine
+# Engine (Single Worker - Legacy)
 POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
+
+# Engine (Parallel Workers - V3.4.3 Recommended)
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &
 ```
 
 ### Database Management

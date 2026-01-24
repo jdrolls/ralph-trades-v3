@@ -159,6 +159,12 @@ class RalphEngine:
         self.winners_this_session = 0
         self.start_time = datetime.now()
 
+        # V3.4.3: Parallel worker support
+        self.worker_id: int = 0
+        self.shutdown_event: Optional[any] = (
+            None  # multiprocessing.Event when in parallel mode
+        )
+
     def check_status(self) -> bool:
         """Check status.json for running state."""
         try:
@@ -244,6 +250,28 @@ class RalphEngine:
                     key = (state.strategy_type_id, state.instrument_id, state.regime_id)
                     self.optimizer_saved_states[key] = state.model_pickle
             log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states))
+
+    def refresh_bandit_from_db(self):
+        """
+        V3.4.3: Reload bandit weights from database.
+        Called periodically by workers to sync with other workers' discoveries.
+        """
+        with get_db() as db:
+            weights = db.query(BanditWeight).all()
+            weight_dicts = [
+                {
+                    "strategy_type_id": w.strategy_type_id,
+                    "instrument_id": w.instrument_id,
+                    "regime_id": w.regime_id,
+                    "alpha": w.alpha,
+                    "beta": w.beta,
+                    "total_trials": w.total_trials,
+                    "total_wins": w.total_wins,
+                }
+                for w in weights
+            ]
+            self.bandit.load_from_db(weight_dicts)
+        log.debug("bandit_refreshed", worker_id=self.worker_id)
 
     def get_current_regime(self, instrument_id: str) -> int:
         """
@@ -981,6 +1009,11 @@ class RalphEngine:
         strategy_type_ids = [s["id"] for s in self.strategy_types]
 
         while not shutdown_requested:
+            # V3.4.3: Check multiprocessing shutdown event (for parallel mode)
+            if self.shutdown_event is not None and self.shutdown_event.is_set():
+                log.info("shutdown_event_received", worker_id=self.worker_id)
+                break
+
             try:
                 # 0. Check status file
                 if not self.check_status():
@@ -1061,7 +1094,7 @@ class RalphEngine:
                     log.debug("duplicate_skipped", strategy=strategy_type_id)
                     continue
 
-                # 8. Run backtest
+                # 8. Run backtest - V3.4.3: TIERED EVALUATION
                 with RunContext(
                     strategy=strategy_type_id, instrument=instrument["id"]
                 ) as ctx:
@@ -1069,15 +1102,59 @@ class RalphEngine:
                         f"Testing {strategy_type_id} on {instrument['id']}"
                     )
                     start_ms = datetime.now()
-                    # Use Robust Backtest (Noise Injection)
-                    result = self.run_robust_backtest(strategy_type, instrument, params)
-                    execution_time_ms = int(
-                        (datetime.now() - start_ms).total_seconds() * 1000
-                    )
+
+                    # STAGE 1: Quick single backtest (no jitter)
+                    result = self.run_backtest(strategy_type, instrument, params)
 
                     if not result or "sharpe_ratio" not in result:
                         log.debug("empty_result", strategy=strategy_type["id"])
                         continue
+
+                    quick_sharpe = result.get("sharpe_ratio", 0)
+                    quick_profit = result.get("net_profit", 0)
+
+                    # STAGE 2: Only run robust backtest if promising
+                    # V3.4.3: Tiered evaluation - saves ~50% compute on failures
+                    if self.settings.ralph_tiered_eval:
+                        if (
+                            quick_sharpe > self.settings.ralph_quick_filter_sharpe
+                            and quick_profit > 0
+                        ):
+                            # Promising - run robust backtest (3x with jitter)
+                            result = self.run_robust_backtest(
+                                strategy_type, instrument, params
+                            )
+                            if not result or "sharpe_ratio" not in result:
+                                log.debug(
+                                    "robust_empty_result", strategy=strategy_type["id"]
+                                )
+                                continue
+                            log.debug(
+                                "tiered_passed_stage2",
+                                strategy=strategy_type_id,
+                                quick_sharpe=round(quick_sharpe, 2),
+                                robust_sharpe=round(result.get("sharpe_ratio", 0), 2),
+                            )
+                        else:
+                            # Not promising - skip robust and Apex
+                            log.debug(
+                                "tiered_quick_filter_failed",
+                                strategy=strategy_type_id,
+                                sharpe=round(quick_sharpe, 2),
+                                profit=round(quick_profit, 2),
+                            )
+                    else:
+                        # Original behavior: always run robust
+                        result = self.run_robust_backtest(
+                            strategy_type, instrument, params
+                        )
+                        if not result or "sharpe_ratio" not in result:
+                            log.debug("empty_result", strategy=strategy_type["id"])
+                            continue
+
+                    execution_time_ms = int(
+                        (datetime.now() - start_ms).total_seconds() * 1000
+                    )
 
                     ctx.add("sharpe", round(result["sharpe_ratio"], 2))
                     ctx.add("profit", round(result["net_profit"], 2))
@@ -1231,6 +1308,8 @@ class RalphEngine:
                 if self.runs_since_checkpoint >= self.checkpoint_interval:
                     self.save_optimizer_states()
                     self.runs_since_checkpoint = 0
+                    # V3.4.3: Also refresh bandit weights from DB (sync with other workers)
+                    self.refresh_bandit_from_db()
 
                 # 11b. Increment global trials for DSR
                 self.increment_global_trials()
@@ -1261,11 +1340,12 @@ class RalphEngine:
                         # hurdle=min_sharpe,
                     )
 
-                # 13. Pace
-                await asyncio.sleep(0.1)
+                # 13. Pace - V3.4.3: Reduced sleep for higher throughput
+                sleep_seconds = self.settings.ralph_loop_sleep_ms / 1000.0
+                await asyncio.sleep(sleep_seconds)
 
             except Exception as e:
-                log.error("loop_error", error=str(e))
+                log.error("loop_error", error=str(e), worker_id=self.worker_id)
                 await asyncio.sleep(1)
 
         # Shutdown

@@ -36,6 +36,21 @@ class Settings(BaseSettings):
     engine_min_sharpe: float = Field(default=1.5)
     engine_min_profit_factor: float = Field(default=1.5)
 
+    # V3.4.3: Parallel performance settings
+    ralph_workers: int = Field(default=5, description="Number of parallel workers")
+    ralph_tiered_eval: bool = Field(
+        default=True, description="Enable tiered evaluation"
+    )
+    ralph_quick_filter_sharpe: float = Field(
+        default=0.5, description="Quick filter Sharpe threshold"
+    )
+    ralph_robust_filter_sharpe: float = Field(
+        default=1.0, description="Robust filter Sharpe threshold"
+    )
+    ralph_loop_sleep_ms: int = Field(
+        default=10, description="Sleep between iterations (ms)"
+    )
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

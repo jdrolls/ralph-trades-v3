@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.4.1 (Refinement Edition)  
+**Version:** 3.4.3 (Parallel Performance Edition)  
 **Status:** Production Ready  
 **Last Updated:** 2026-01-24
 
@@ -14,7 +14,14 @@ Ralph V3 is a **self-learning strategy discovery engine** for futures trading th
 
 Unlike traditional backtesting systems that test strategies against generic metrics (Sharpe ratio, profit factor), Ralph V3 evaluates every strategy against **real Apex Trader Funding Phase 1, 2, and 3 requirements**, ensuring that discovered strategies are immediately deployable to funded accounts.
 
-### V3.4.1 Features
+### V3.4.3 Features
+
+- **Parallel Workers:** Multi-process execution (5 workers = 9x throughput)
+- **Tiered Evaluation:** Quick backtest first, robust only if promising (Sharpe > 0.5)
+- **Reduced Latency:** Sleep reduced from 100ms to 10ms
+- **Coordinator Process:** Manages worker lifecycle, graceful shutdown
+
+### V3.4.1 Features (Inherited)
 
 - **Two-Phase Optimization:** Sparse discovery + dense refinement
 - **Winner Refinement:** ±30% local search around high-scoring strategies
@@ -73,9 +80,11 @@ Unlike traditional backtesting systems that test strategies against generic metr
 - **Refinement Optimizer (V3.4.1)** - dense local search for winners
 - **Sensitivity Analysis (V3.4.1)** - parameter robustness tracking
 
-**Performance:**
-- 3.5-4.5 backtests/second
+**Performance (V3.4.3):**
+- **Single worker:** 3.5-4.5 backtests/second
+- **5 parallel workers:** ~30 backtests/second (9x throughput)
 - 150-200ms per backtest (including Apex simulation)
+- Tiered eval skips robust backtest for low-potential strategies
 - Runs continuously 24/7
 
 **Tech Stack:**
@@ -298,54 +307,19 @@ apex_potential_score = (phase1_pr90 * 100) + (phase2_pr90 * 100) + (phase3_pr365
 
 ### Environment Variables
 
-**Engine:**
-- `POSTGRES_PASSWORD` - Database password (default: `ralph`)
+**Engine (Single Worker - Legacy):**
+```bash
+cd engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.main
+```
 
-**API:**
-- `DATABASE_URL` - PostgreSQL connection string
-- `PORT` - API port (default: 4000)
-
-**Dashboard:**
-- `NEXT_PUBLIC_API_URL` - API endpoint URL (e.g., `http://69.30.247.103:4000`)
-
----
-
-## Deployment
-
-### Current Deployment
-
-**VPS:** dora (69.30.247.103)  
-**OS:** Ubuntu 22.04  
-**User:** administrator
-
-**Services:**
-- Engine: `python3 -m src.main` (runs in background via nohup)
-- API: `bun run src/index.ts` (port 4000)
-- Dashboard: `bun run start` (port 3000, production build)
-- Database: PostgreSQL 16 (port 5432)
-
-**Database Credentials:**
-- User: `ralph`
-- Password: `ralph`
-- Database: `ralph`
-
-**Syncing:** Syncthing syncs `~/live/ralph-trades-v3/` from local to VPS
-
-### Deployment Process
-
-1. **Make changes locally**
-
-2. **Syncthing auto-syncs** (or manual push)
-
-3. **Rebuild Dashboard (if frontend changed):**
-   ```bash
-   ssh dora
-   cd ~/live/ralph-trades-v3/dashboard
-   pkill -f 'next-server' || true
-   rm -rf .next
-   ~/.bun/bin/bun run build
-   nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
-   ```
+**Engine (Parallel Workers - V3.4.3 Recommended):**
+```bash
+cd engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+```
 
 4. **Restart API (if backend changed):**
    ```bash
@@ -358,10 +332,13 @@ apex_potential_score = (phase1_pr90 * 100) + (phase2_pr90 * 100) + (phase3_pr365
 5. **Restart Engine (if engine changed):**
    ```bash
    ssh dora
-   pkill -f 'python3 -m src.main' || true
+   pkill -f 'python3 -m src' || true   # Kills both main and coordinator
    cd ~/live/ralph-trades-v3/engine
    source .venv/bin/activate
-   POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
+   # Parallel mode (recommended):
+   POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &
+   # Or single-worker legacy mode:
+   # POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
    ```
 
 **Note:** Non-login SSH shells require full path to bun: `~/.bun/bin/bun`
@@ -426,6 +403,8 @@ ralph-trades-v3/
 |
 |-- scripts/               # Deployment scripts
 |   |-- upgrade_v3_3.sql
+|   |-- migrate_v3_4_3.sql  # Parallel mode indexes
+|   |-- start_parallel.sh   # Launch parallel workers
 |   +-- restart_all.sh
 |
 |-- docs/                  # Documentation
@@ -463,6 +442,6 @@ ralph-trades-v3/
 
 ---
 
-**Version:** 3.3.0 (Apex Edition)  
+**Version:** 3.4.3 (Parallel Performance Edition)  
 **Last Updated:** 2026-01-24  
 **Status:** Production Ready

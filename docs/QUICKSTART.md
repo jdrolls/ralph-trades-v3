@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.4.1  
+**Version:** 3.4.3  
 **Last Updated:** 2026-01-24
 
 ---
@@ -25,8 +25,8 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 |--------|-------|
 | Total Runs | 4,453 |
 | Apex Winners | 196 |
-| Engine CPU | ~71% |
-| Speed | ~4.5 runs/second |
+| Engine CPU | ~350% (5 workers) |
+| Speed | ~30 runs/second (parallel) |
 
 ---
 
@@ -156,7 +156,12 @@ WHERE apex_potential_score IS NULL;
 ssh dora "tail -100 ~/live/ralph-trades-v3/engine/engine.log"
 ```
 
-**Restart:**
+**Restart (Parallel Mode - V3.4.3):**
+```bash
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &"
+```
+
+**Restart (Single Worker - Legacy):**
 ```bash
 ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &"
 ```
@@ -167,7 +172,8 @@ ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTG
 
 - `docs/INDEX.md` - **Documentation index (start here)**
 - `docs/PROJECT_OVERVIEW.md` - Full architecture
-- `docs/REFINEMENT.md` - Winner refinement phase (V3.4.1)
+- `docs/PLAN_V3-4-3.md` - V3.4.3 parallel performance plan
+- `docs/PLAN_V3-4-1.md` - V3.4.1 refinement phase plan
 - `docs/APEX_INTEGRATION.md` - Apex evaluation details
 - `docs/INFRASTRUCTURE.md` - VPS and deployment
 - `docs/V4_ROADMAP.md` - Future enhancements

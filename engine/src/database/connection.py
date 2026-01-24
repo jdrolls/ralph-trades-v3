@@ -2,6 +2,8 @@
 Ralph Trades V3 - Database Connection Module
 
 Provides async and sync database connections via SQLAlchemy.
+
+V3.4.3: Increased pool sizes for parallel workers.
 """
 
 from sqlalchemy import create_engine
@@ -15,18 +17,20 @@ from src.config import get_settings
 settings = get_settings()
 
 # Sync engine (for scripts and simple operations)
+# V3.4.3: Increased pool_size from 5 to 20 for parallel workers
 sync_engine = create_engine(
     settings.database_url,
-    pool_size=5,
-    max_overflow=10,
+    pool_size=20,
+    max_overflow=20,
     pool_pre_ping=True,
 )
 
 # Async engine (for main loop)
+# V3.4.3: Increased pool_size from 10 to 30 for parallel workers
 async_engine = create_async_engine(
     settings.async_database_url,
-    pool_size=10,
-    max_overflow=20,
+    pool_size=30,
+    max_overflow=30,
 )
 
 # Session factories

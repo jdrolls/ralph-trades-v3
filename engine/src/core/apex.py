@@ -632,7 +632,8 @@ class ApexPhaseSimulator:
         }
 
         # Contract size options to test
-        contract_options = [0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0]
+        # V3.4.3: Reduced from 10 to 5 options for 2x faster Apex evaluation
+        contract_options = [0.2, 0.5, 1.0, 2.0, 5.0]
 
         # Targets for scoring ratio
         phase_target = (
