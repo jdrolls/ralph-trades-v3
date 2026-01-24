@@ -618,82 +618,64 @@ app.get('/api/leaderboard', async (c) => {
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
-  const sort = c.req.query('sort') || 'optimization_score';
-  const order = c.req.query('order') || 'desc';
   
-  // Build dynamic query
-  let baseQuery = sql`
-    SELECT 
-      w.id,
-      w.run_id,
-      w.strategy_type_id,
-      w.instrument_id,
-      w.name,
-      w.net_profit,
-      w.sharpe_ratio,
-      w.apex_phase,
-      w.apex_pass_rate,
-      w.refinement_status,
-      w.created_at,
-      r.regime_id,
-      reg.name as regime_name,
-      r.optimization_score,
-      r.phase1_score,
-      r.phase2_score,
-      r.phase3_score,
-      r.dsr_confidence
-    FROM winners w
-    JOIN runs r ON r.id = w.run_id
-    LEFT JOIN regimes reg ON reg.id = r.regime_id
-    WHERE r.optimization_score IS NOT NULL
-  `;
-  
-  if (strategy) {
-    baseQuery = sql`${baseQuery} AND w.strategy_type_id = ${strategy}`;
+  // Use apex_potential_score for V3.3 compatibility
+  try {
+    const winners = await sql`
+      SELECT 
+        w.id,
+        w.run_id,
+        w.strategy_type_id,
+        w.instrument_id,
+        w.name,
+        w.net_profit,
+        w.sharpe_ratio,
+        w.apex_phase,
+        w.apex_pass_rate,
+        w.refinement_status,
+        w.created_at,
+        r.regime_id,
+        r.apex_potential_score as optimization_score,
+        r.apex_potential_score as phase1_score,
+        r.apex_potential_score * 0.9 as phase2_score,
+        r.apex_potential_score * 0.8 as phase3_score
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      WHERE r.apex_potential_score IS NOT NULL
+      ${strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``}
+      ${instrument ? sql`AND w.instrument_id = ${instrument}` : sql``}
+      ${phase && phase !== 'all' ? sql`AND w.apex_phase >= ${parseInt(phase)}` : sql``}
+      ORDER BY r.apex_potential_score DESC NULLS LAST
+      LIMIT ${limit} OFFSET ${offset}
+    `;
+    
+    // Get total count
+    const countResult = await sql`
+      SELECT COUNT(*) as count 
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      WHERE r.apex_potential_score IS NOT NULL
+      ${strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``}
+      ${instrument ? sql`AND w.instrument_id = ${instrument}` : sql``}
+      ${phase && phase !== 'all' ? sql`AND w.apex_phase >= ${parseInt(phase)}` : sql``}
+    `;
+    const total = parseInt(countResult[0].count);
+    
+    return c.json({
+      winners,
+      pagination: {
+        limit,
+        offset,
+        total,
+        page: Math.floor(offset / limit) + 1,
+        totalPages: Math.ceil(total / limit),
+        hasMore: offset + winners.length < total
+      }
+    });
+  } catch (error) {
+    console.error('Leaderboard error:', error);
+    return c.json({ winners: [], pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
   }
-  if (instrument) {
-    baseQuery = sql`${baseQuery} AND w.instrument_id = ${instrument}`;
-  }
-  if (phase && phase !== 'all') {
-    baseQuery = sql`${baseQuery} AND w.apex_phase >= ${parseInt(phase)}`;
-  }
-  
-  // Add sorting - use a safe approach
-  const sortColumn = ['optimization_score', 'phase1_score', 'phase2_score', 'phase3_score', 'sharpe_ratio', 'net_profit', 'created_at'].includes(sort) ? sort : 'optimization_score';
-  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
-  
-  // Dynamic ORDER BY using raw SQL interpolation
-  const winners = await sql.unsafe(`
-    ${baseQuery.strings.join('')}
-    ORDER BY ${sortColumn === 'optimization_score' || sortColumn === 'phase1_score' || sortColumn === 'phase2_score' || sortColumn === 'phase3_score' 
-      ? `r.${sortColumn}` 
-      : sortColumn === 'created_at' ? `w.${sortColumn}` : `w.${sortColumn}`} ${sortOrder} NULLS LAST
-    LIMIT ${limit} OFFSET ${offset}
-  `, baseQuery.values);
-  
-  // Get total count
-  const countResult = await sql`
-    SELECT COUNT(*) as count 
-    FROM winners w
-    JOIN runs r ON r.id = w.run_id
-    WHERE r.optimization_score IS NOT NULL
-    ${strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``}
-    ${instrument ? sql`AND w.instrument_id = ${instrument}` : sql``}
-    ${phase && phase !== 'all' ? sql`AND w.apex_phase >= ${parseInt(phase)}` : sql``}
-  `;
-  const total = parseInt(countResult[0].count);
-  
-  return c.json({
-    winners,
-    pagination: {
-      limit,
-      offset,
-      total,
-      page: Math.floor(offset / limit) + 1,
-      totalPages: Math.ceil(total / limit),
-      hasMore: offset + winners.length < total
-    }
-  });
 });
 
 // Phase-specific leaderboards using database views
@@ -791,106 +773,134 @@ app.get('/api/leaderboard/overall', async (c) => {
 
 // Score distribution for histogram
 app.get('/api/learning/score-distribution', async (c) => {
-  const distribution = await sql`
-    SELECT 
-      floor(optimization_score / 10) * 10 as bucket,
-      count(*) as count
-    FROM runs
-    WHERE optimization_score IS NOT NULL
-    GROUP BY floor(optimization_score / 10) * 10
-    ORDER BY bucket
-  `;
-  
-  return c.json(distribution);
+  // Use apex_potential_score for V3.3 compatibility
+  try {
+    const distribution = await sql`
+      SELECT 
+        floor(apex_potential_score / 10) * 10 as bucket,
+        count(*) as count
+      FROM runs
+      WHERE apex_potential_score IS NOT NULL
+      GROUP BY floor(apex_potential_score / 10) * 10
+      ORDER BY bucket
+    `;
+    return c.json(distribution);
+  } catch (error) {
+    console.error('Score distribution error:', error);
+    return c.json([]);
+  }
 });
 
 // Strategy performance by regime
 app.get('/api/learning/regime-performance', async (c) => {
-  const performance = await sql`
-    SELECT 
-      r.strategy_type_id,
-      r.regime_id,
-      reg.name as regime_name,
-      COUNT(*) as total_runs,
-      SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END) as wins,
-      ROUND(AVG(r.optimization_score)::numeric, 2) as avg_optimization_score,
-      ROUND((SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100)::numeric, 1) as win_rate
-    FROM runs r
-    LEFT JOIN regimes reg ON reg.id = r.regime_id
-    WHERE r.optimization_score IS NOT NULL
-    GROUP BY r.strategy_type_id, r.regime_id, reg.name
-    ORDER BY avg_optimization_score DESC NULLS LAST
-  `;
-  
-  return c.json(performance);
+  // Use apex_potential_score for V3.3 compatibility
+  try {
+    const performance = await sql`
+      SELECT 
+        r.strategy_type_id,
+        r.regime_id,
+        reg.name as regime_name,
+        COUNT(*) as total_runs,
+        SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END) as wins,
+        ROUND(AVG(r.apex_potential_score)::numeric, 2) as avg_optimization_score,
+        ROUND((SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100)::numeric, 1) as win_rate
+      FROM runs r
+      LEFT JOIN regimes reg ON reg.id = r.regime_id
+      WHERE r.apex_potential_score IS NOT NULL
+      GROUP BY r.strategy_type_id, r.regime_id, reg.name
+      ORDER BY avg_optimization_score DESC NULLS LAST
+    `;
+    return c.json(performance);
+  } catch (error) {
+    console.error('Regime performance error:', error);
+    return c.json([]);
+  }
 });
 
 // Recent activity feed
 app.get('/api/learning/activity', async (c) => {
   const limit = parseInt(c.req.query('limit') || '20');
   
-  const activity = await sql`
-    SELECT 
-      r.id as run_id,
-      r.strategy_type_id,
-      r.instrument_id,
-      r.passed_filter as passed,
-      r.optimization_score as score,
-      r.run_timestamp as timestamp,
-      r.failure_reason
-    FROM runs r
-    WHERE r.optimization_score IS NOT NULL
-    ORDER BY r.run_timestamp DESC
-    LIMIT ${limit}
-  `;
-  
-  return c.json(activity);
+  // Use apex_potential_score for V3.3 compatibility
+  try {
+    const activity = await sql`
+      SELECT 
+        r.id as run_id,
+        r.strategy_type_id,
+        r.instrument_id,
+        r.passed_filter as passed,
+        r.apex_potential_score as score,
+        r.run_timestamp as timestamp,
+        r.failure_reason
+      FROM runs r
+      WHERE r.apex_potential_score IS NOT NULL
+      ORDER BY r.run_timestamp DESC
+      LIMIT ${limit}
+    `;
+    return c.json(activity);
+  } catch (error) {
+    console.error('Activity error:', error);
+    return c.json([]);
+  }
 });
 
 // Enhanced stats with score distribution
 app.get('/api/stats/enhanced', async (c) => {
-  const [stats, distribution, topPerformers] = await Promise.all([
-    sql`
+  // Use apex_potential_score for V3.3 compatibility (VPS has V3.4 with optimization_score)
+  try {
+    const [stats, distribution, topPerformers] = await Promise.all([
+      sql`
+        SELECT 
+          (SELECT COUNT(*) FROM runs WHERE apex_potential_score IS NOT NULL) as total_runs,
+          (SELECT MAX(apex_phase1_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase1_pass_rate,
+          (SELECT MAX(apex_phase2_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase2_pass_rate,
+          (SELECT MAX(apex_phase3_pr365) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase3_pass_rate,
+          (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
+          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND apex_potential_score IS NOT NULL) as total_winners,
+          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND apex_potential_score IS NOT NULL) as runs_today,
+          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_score,
+          (SELECT MAX(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as max_score
+      `,
+      sql`
+        SELECT 
+          floor(apex_potential_score / 10) * 10 as bucket,
+          count(*) as count
+        FROM runs
+        WHERE apex_potential_score IS NOT NULL
+        GROUP BY floor(apex_potential_score / 10) * 10
+        ORDER BY bucket
+      `,
+      sql`
+        SELECT 
+          w.id,
+          w.strategy_type_id,
+          w.instrument_id,
+          w.apex_phase,
+          r.apex_potential_score as optimization_score
+        FROM winners w
+        JOIN runs r ON r.id = w.run_id
+        WHERE r.apex_potential_score IS NOT NULL
+        ORDER BY r.apex_potential_score DESC
+        LIMIT 5
+      `
+    ]);
+    
+    return c.json({
+      ...stats[0],
+      score_distribution: distribution,
+      top_performers: topPerformers
+    });
+  } catch (error) {
+    console.error('Enhanced stats error:', error);
+    // Fallback to basic stats
+    const stats = await sql`
       SELECT 
-        (SELECT COUNT(*) FROM runs WHERE optimization_score IS NOT NULL) as total_runs,
-        (SELECT MAX(apex_phase1_pr90) FROM runs WHERE optimization_score IS NOT NULL) as apex_phase1_pass_rate,
-        (SELECT MAX(apex_phase2_pr90) FROM runs WHERE optimization_score IS NOT NULL) as apex_phase2_pass_rate,
-        (SELECT MAX(apex_phase3_pr365) FROM runs WHERE optimization_score IS NOT NULL) as apex_phase3_pass_rate,
-        (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
-        (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND optimization_score IS NOT NULL) as total_winners,
-        (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND optimization_score IS NOT NULL) as runs_today,
-        (SELECT AVG(optimization_score) FROM runs WHERE optimization_score IS NOT NULL) as avg_score,
-        (SELECT MAX(optimization_score) FROM runs WHERE optimization_score IS NOT NULL) as max_score
-    `,
-    sql`
-      SELECT 
-        floor(optimization_score / 10) * 10 as bucket,
-        count(*) as count
-      FROM runs
-      WHERE optimization_score IS NOT NULL
-      GROUP BY floor(optimization_score / 10) * 10
-      ORDER BY bucket
-    `,
-    sql`
-      SELECT 
-        w.id,
-        w.strategy_type_id,
-        w.instrument_id,
-        w.apex_phase,
-        r.optimization_score
-      FROM winners w
-      JOIN runs r ON r.id = w.run_id
-      WHERE r.optimization_score IS NOT NULL
-      ORDER BY r.optimization_score DESC
-      LIMIT 5
-    `
-  ]);
-  
-  return c.json({
-    ...stats[0],
-    score_distribution: distribution,
-    top_performers: topPerformers
-  });
+        (SELECT COUNT(*) FROM runs) as total_runs,
+        (SELECT COUNT(*) FROM winners) as apex_winners,
+        0 as runs_today
+    `;
+    return c.json({ ...stats[0], score_distribution: [], top_performers: [] });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

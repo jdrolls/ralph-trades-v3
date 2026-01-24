@@ -89,11 +89,11 @@ export default function LearningPage() {
                       <div className="w-24 h-2 bg-gray-800 rounded-full overflow-hidden">
                         <div
                           className="h-full bg-ralph-accent transition-all"
-                          style={{ width: `${Math.min(regime.win_rate || 0, 100)}%` }}
+                          style={{ width: `${Math.min(typeof regime.win_rate === 'string' ? parseFloat(regime.win_rate) : (regime.win_rate || 0), 100)}%` }}
                         />
                       </div>
                       <span className="text-xs font-mono text-ralph-text w-12 text-right">
-                        {regime.win_rate?.toFixed(1) || 0}%
+                        {(typeof regime.win_rate === 'string' ? parseFloat(regime.win_rate) : regime.win_rate)?.toFixed(1) || 0}%
                       </span>
                     </div>
                   </div>
@@ -116,7 +116,10 @@ export default function LearningPage() {
           </div>
           <div className="bg-ralph-bg rounded-lg p-4 text-center">
             <div className="text-3xl font-bold text-green-400">
-              {bandits.filter(b => b.win_rate > 30).length}
+              {bandits.filter(b => {
+                const rate = typeof b.win_rate === 'string' ? parseFloat(b.win_rate) : b.win_rate;
+                return rate > 30;
+              }).length}
             </div>
             <div className="text-xs text-ralph-muted mt-1">Profitable Combinations (&gt;30% win rate)</div>
           </div>

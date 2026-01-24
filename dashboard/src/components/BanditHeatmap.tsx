@@ -9,7 +9,7 @@ interface BanditWeight {
   beta: number;
   total_trials: number;
   total_wins: number;
-  win_rate: number;
+  win_rate: number | string; // API may return as string
   regime_name?: string;
 }
 
@@ -19,12 +19,13 @@ interface BanditHeatmapProps {
   onCellClick?: (strategy: string, instrument: string) => void;
 }
 
-function getWinRateColor(winRate: number): string {
-  // winRate is 0-100
-  if (winRate >= 60) return 'bg-green-600';
-  if (winRate >= 40) return 'bg-green-800';
-  if (winRate >= 25) return 'bg-yellow-700';
-  if (winRate >= 10) return 'bg-orange-800';
+function getWinRateColor(winRate: number | string): string {
+  // winRate is 0-100, may come as string from API
+  const rate = typeof winRate === 'string' ? parseFloat(winRate) : winRate;
+  if (rate >= 60) return 'bg-green-600';
+  if (rate >= 40) return 'bg-green-800';
+  if (rate >= 25) return 'bg-yellow-700';
+  if (rate >= 10) return 'bg-orange-800';
   return 'bg-red-900';
 }
 
@@ -131,14 +132,16 @@ export default function BanditHeatmap({
                     ? getWinRateColor(cell.win_rate)
                     : getConfidenceColor(cell.alpha, cell.beta);
 
+                const winRateNum = typeof cell.win_rate === 'string' ? parseFloat(cell.win_rate) : cell.win_rate;
+
                 return (
                   <td key={inst} className="px-1 py-1">
                     <div
                       className={`w-full h-8 ${colorClass} rounded flex items-center justify-center text-white font-mono cursor-pointer hover:ring-2 hover:ring-ralph-accent transition-all`}
-                      title={`${strat} on ${inst}\nWin Rate: ${cell.win_rate.toFixed(1)}%\nTrials: ${cell.total_trials}\nWins: ${cell.total_wins}\nα: ${cell.alpha.toFixed(1)}, β: ${cell.beta.toFixed(1)}`}
+                      title={`${strat} on ${inst}\nWin Rate: ${winRateNum.toFixed(1)}%\nTrials: ${cell.total_trials}\nWins: ${cell.total_wins}\nα: ${cell.alpha.toFixed(1)}, β: ${cell.beta.toFixed(1)}`}
                       onClick={() => onCellClick?.(strat, inst)}
                     >
-                      {cell.win_rate.toFixed(0)}%
+                      {winRateNum.toFixed(0)}%
                     </div>
                   </td>
                 );

@@ -151,17 +151,17 @@ export interface BanditWeight {
   beta: number;
   total_trials: number;
   total_wins: number;
-  win_rate: number;
+  win_rate: number | string; // API may return as string
 }
 
 export interface RegimePerformance {
   strategy_type_id: string;
   regime_id: number;
   regime_name: string;
-  total_runs: number;
-  wins: number;
-  avg_optimization_score: number;
-  win_rate: number;
+  total_runs: number | string;
+  wins: number | string;
+  avg_optimization_score: number | string;
+  win_rate: number | string;
 }
 
 export interface ActivityItem {
