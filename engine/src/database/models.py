@@ -136,6 +136,19 @@ class Run(Base):
     apex_best_pr: Mapped[Optional[float]] = mapped_column(Float)
     apex_potential_score: Mapped[Optional[float]] = mapped_column(Float)
 
+    # V3.4 Per-Phase Scoring
+    phase1_score: Mapped[Optional[float]] = mapped_column(Float)
+    phase2_score: Mapped[Optional[float]] = mapped_column(Float)
+    phase3_score: Mapped[Optional[float]] = mapped_column(Float)
+    optimization_score: Mapped[Optional[float]] = mapped_column(Float)
+    dsr_confidence: Mapped[Optional[float]] = mapped_column(Float)
+    phase_weights: Mapped[Optional[dict]] = mapped_column(JSONB)
+
+    # V3.4 Additional Apex metrics for scoring
+    apex_phase2_consistency_margin: Mapped[Optional[float]] = mapped_column(Float)
+    apex_phase3_consistency_margin: Mapped[Optional[float]] = mapped_column(Float)
+    apex_phase3_mini_cycles: Mapped[Optional[float]] = mapped_column(Float)
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
     engine_version: Mapped[str] = mapped_column(String, default="3.0.0")

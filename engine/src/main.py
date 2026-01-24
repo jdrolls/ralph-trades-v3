@@ -30,8 +30,17 @@ from src.learning import (
     create_default_detector,
     quick_hurdle,
     deflated_sharpe_ratio,
+    get_dsr_confidence,
 )
-from src.core.apex import evaluate_strategy_for_apex
+from src.core.apex import (
+    evaluate_strategy_for_apex,
+    calculate_phase1_score,
+    calculate_phase2_score,
+    calculate_phase3_score,
+    calculate_all_phase_scores,
+    calculate_optimization_target,
+    PhaseWeights,
+)
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
 from src.utils.namer import generate_name
@@ -127,8 +136,15 @@ class RalphEngine:
         self.strategy_types: list[dict] = []
         self.regimes: dict[str, int] = {}  # name -> id
 
+        # V3.4: Cache for optimizer saved states loaded from DB
+        self.optimizer_saved_states: dict[tuple, bytes] = {}
+
         # Missing data blacklist (instrument_id -> valid_after_datetime)
         self.missing_data_blacklist: dict[str, datetime] = {}
+
+        # V3.4: Checkpoint interval (save optimizer state every N runs)
+        self.checkpoint_interval = 100
+        self.runs_since_checkpoint = 0
 
         # Stats
         self.runs_this_session = 0
@@ -172,7 +188,7 @@ class RalphEngine:
             log.warning("status_update_failed", error=str(e))
 
     def load_from_database(self):
-        """Load instruments, strategies, and bandit weights from database."""
+        """Load instruments, strategies, bandit weights, and optimizer states from database."""
         with get_db() as db:
             # Load instruments - convert to dicts to avoid detached instance errors
             instruments = db.query(Instrument).filter(Instrument.active == True).all()
@@ -212,6 +228,14 @@ class RalphEngine:
                 for w in weights
             ]
             self.bandit.load_from_db(weight_dicts)
+
+            # V3.4: Load optimizer states
+            optimizer_states = db.query(OptimizerState).all()
+            for state in optimizer_states:
+                if state.model_pickle:
+                    key = (state.strategy_type_id, state.instrument_id, state.regime_id)
+                    self.optimizer_saved_states[key] = state.model_pickle
+            log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states))
 
     def get_current_regime(self, instrument_id: str) -> int:
         """
@@ -619,6 +643,23 @@ class RalphEngine:
                 apex_potential_score=float(clean_result.get("apex_potential_score"))
                 if clean_result.get("apex_potential_score") is not None
                 else None,
+                # V3.4: Per-phase scores
+                phase1_score=float(clean_result.get("phase1_score"))
+                if clean_result.get("phase1_score") is not None
+                else None,
+                phase2_score=float(clean_result.get("phase2_score"))
+                if clean_result.get("phase2_score") is not None
+                else None,
+                phase3_score=float(clean_result.get("phase3_score"))
+                if clean_result.get("phase3_score") is not None
+                else None,
+                optimization_score=float(clean_result.get("optimization_score"))
+                if clean_result.get("optimization_score") is not None
+                else None,
+                dsr_confidence=float(clean_result.get("dsr_confidence"))
+                if clean_result.get("dsr_confidence") is not None
+                else None,
+                phase_weights=clean_result.get("phase_weights"),
                 passed_filter=passed,
                 failure_reason=failure_reason,
                 execution_time_ms=execution_time_ms,
@@ -820,6 +861,57 @@ class RalphEngine:
 
             db.commit()
 
+    def save_optimizer_states(self):
+        """
+        V3.4: Save all cached optimizer states to database.
+        Called periodically and on graceful shutdown.
+        """
+        with get_db() as db:
+            saved_count = 0
+            for key, optimizer in self.optimizer_cache.cache.items():
+                strategy_type_id, instrument_id, regime_id = key
+
+                try:
+                    state_bytes = optimizer.save_state()
+
+                    # Upsert: check if exists, then update or insert
+                    existing = (
+                        db.query(OptimizerState)
+                        .filter(
+                            OptimizerState.strategy_type_id == strategy_type_id,
+                            OptimizerState.instrument_id == instrument_id,
+                            OptimizerState.regime_id == regime_id,
+                        )
+                        .first()
+                    )
+
+                    if existing:
+                        existing.model_pickle = state_bytes
+                        existing.observation_count = optimizer.observation_count
+                        existing.best_score = optimizer.best_score
+                        existing.best_params = optimizer.best_params
+                        existing.exhausted = optimizer.is_exhausted
+                        existing.last_updated = datetime.now()
+                    else:
+                        new_state = OptimizerState(
+                            strategy_type_id=strategy_type_id,
+                            instrument_id=instrument_id,
+                            regime_id=regime_id,
+                            model_pickle=state_bytes,
+                            observation_count=optimizer.observation_count,
+                            best_score=optimizer.best_score,
+                            best_params=optimizer.best_params,
+                            exhausted=optimizer.is_exhausted,
+                        )
+                        db.add(new_state)
+
+                    saved_count += 1
+                except Exception as e:
+                    log.warning("optimizer_save_failed", key=key, error=str(e))
+
+            db.commit()
+            log.info("optimizer_states_saved", count=saved_count)
+
     def count_trials(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
     ) -> int:
@@ -922,12 +1014,15 @@ class RalphEngine:
                     s for s in self.strategy_types if s["id"] == strategy_type_id
                 )
 
-                # 4. Get or create optimizer
+                # 4. Get or create optimizer (V3.4: with saved state)
+                optimizer_key = (strategy_type_id, instrument["id"], regime_id)
+                saved_state = self.optimizer_saved_states.get(optimizer_key)
                 optimizer = self.optimizer_cache.get_or_create(
                     strategy_type_id=strategy_type_id,
                     instrument_id=instrument["id"],
                     regime_id=regime_id,
                     parameter_schema=strategy_type["parameter_schema"],
+                    saved_state=saved_state,
                 )
 
                 # 5. Check if space exhausted
@@ -993,6 +1088,29 @@ class RalphEngine:
                             "robust_apex_score", apex_results["potential_score"]
                         )
 
+                        # V3.4: Calculate per-phase scores
+                        phase_scores = calculate_all_phase_scores(apex_results)
+                        result["phase1_score"] = phase_scores["phase1"]
+                        result["phase2_score"] = phase_scores["phase2"]
+                        result["phase3_score"] = phase_scores["phase3"]
+
+                        # V3.4: Calculate DSR confidence and optimization score
+                        n_global_trials = self.get_global_trials()
+                        sharpe_for_dsr = result.get("sharpe_ratio", 0) or 0
+                        dsr_conf = get_dsr_confidence(n_global_trials, sharpe_for_dsr)
+                        result["dsr_confidence"] = dsr_conf
+
+                        # Use default equal weights (can be configured later)
+                        weights = PhaseWeights()
+                        result["optimization_score"] = calculate_optimization_target(
+                            phase_scores, weights, dsr_conf
+                        )
+                        result["phase_weights"] = {
+                            "phase1": weights.phase1,
+                            "phase2": weights.phase2,
+                            "phase3": weights.phase3,
+                        }
+
                         log.debug(
                             "apex_evaluated",
                             strategy=strategy_type_id,
@@ -1000,6 +1118,10 @@ class RalphEngine:
                             best_phase=apex_results["best_phase"],
                             best_pr=round(apex_results["best_pr"], 3),
                             score=round(result["apex_potential_score"], 1),
+                            phase1=round(phase_scores["phase1"], 1),
+                            phase2=round(phase_scores["phase2"], 1),
+                            phase3=round(phase_scores["phase3"], 1),
+                            opt_score=round(result["optimization_score"], 1),
                         )
                     except Exception as e:
                         log.warning("apex_evaluation_failed", error=str(e))
@@ -1007,11 +1129,23 @@ class RalphEngine:
                         result["apex_best_phase"] = None
                         result["apex_best_pr"] = None
                         result["apex_potential_score"] = 0.0
+                        result["phase1_score"] = 0.0
+                        result["phase2_score"] = 0.0
+                        result["phase3_score"] = 0.0
+                        result["optimization_score"] = 0.0
+                        result["dsr_confidence"] = 1.0
+                        result["phase_weights"] = None
                 else:
                     result["apex"] = None
                     result["apex_best_phase"] = None
                     result["apex_best_pr"] = None
                     result["apex_potential_score"] = 0.0
+                    result["phase1_score"] = 0.0
+                    result["phase2_score"] = 0.0
+                    result["phase3_score"] = 0.0
+                    result["optimization_score"] = 0.0
+                    result["dsr_confidence"] = 1.0
+                    result["phase_weights"] = None
 
                 # 9. Evaluate - NEW: Use Apex pass rate as primary filter
                 sharpe = result.get("sharpe_ratio", 0)
@@ -1063,10 +1197,9 @@ class RalphEngine:
                 )
 
                 # 11. Update learning systems
-                # CRITICAL UPDATE: Use Continuous Apex Potential Score for Optimizer
-                # This fixes the "Zero Gradient" problem.
-                # Score is 0-300+. Optimizer maximizes this.
-                optimization_score = apex_score
+                # V3.4: Use the new optimization_score (DSR-adjusted weighted phase scores)
+                # Falls back to apex_potential_score for compatibility
+                optimization_score = result.get("optimization_score", apex_score)
 
                 optimizer.record(params, optimization_score)
 
@@ -1079,6 +1212,12 @@ class RalphEngine:
                 )
 
                 self.runs_this_session += 1
+                self.runs_since_checkpoint += 1
+
+                # V3.4: Periodic checkpoint of optimizer states
+                if self.runs_since_checkpoint >= self.checkpoint_interval:
+                    self.save_optimizer_states()
+                    self.runs_since_checkpoint = 0
 
                 # 11b. Increment global trials for DSR
                 self.increment_global_trials()
@@ -1117,6 +1256,10 @@ class RalphEngine:
                 await asyncio.sleep(1)
 
         # Shutdown
+        # V3.4: Save optimizer states on graceful shutdown
+        log.info("saving_optimizer_states_on_shutdown")
+        self.save_optimizer_states()
+
         duration = datetime.now() - self.start_time
         log.info(
             "engine_stopped",

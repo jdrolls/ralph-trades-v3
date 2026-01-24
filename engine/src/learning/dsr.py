@@ -6,6 +6,8 @@ based on the number of trials conducted.
 
 Based on: "The Deflated Sharpe Ratio: Correcting for Selection Bias,
 Backtest Overfitting, and Non-Normality" by Marcos Lopez de Prado (2014)
+
+V3.4 Update: Added apply_dsr_confidence() for continuous scoring.
 """
 
 import numpy as np
@@ -16,6 +18,100 @@ from dataclasses import dataclass
 import structlog
 
 log = structlog.get_logger()
+
+
+# ==============================================================================
+# V3.4 DSR Confidence Multiplier
+# ==============================================================================
+
+
+def apply_dsr_confidence(
+    raw_score: float,
+    n_trials: int,
+    observed_sharpe: float,
+    sharpe_std: float = 1.0,
+    n_observations: int = 252,
+) -> float:
+    """
+    Apply DSR as a confidence multiplier instead of a rejection gate.
+
+    This transforms DSR from binary (pass/fail) to continuous (0.3-1.0 multiplier).
+    Strategies with statistical significance get full credit; uncertain ones are
+    discounted but not zeroed.
+
+    Args:
+        raw_score: The raw phase score (0-100)
+        n_trials: Number of backtests/strategies tried globally
+        observed_sharpe: The Sharpe ratio of the strategy
+        sharpe_std: Standard deviation of Sharpe ratios across trials
+        n_observations: Number of return observations
+
+    Returns:
+        DSR-adjusted score (raw_score * confidence)
+    """
+    if n_trials <= 1:
+        # With only 1 trial, give benefit of the doubt
+        return raw_score
+
+    # Calculate probability of skill using existing DSR function
+    dsr_result = deflated_sharpe_ratio(
+        observed_sharpe=observed_sharpe,
+        n_trials=n_trials,
+        sharpe_std=sharpe_std,
+        n_observations=n_observations,
+    )
+
+    # probability_of_skill ranges 0-1
+    # We use it as a confidence multiplier with floor at 0.3
+    # This ensures strategies are never completely zeroed
+    confidence = max(0.3, min(1.0, dsr_result.probability_of_skill))
+
+    adjusted_score = raw_score * confidence
+
+    log.debug(
+        "dsr_confidence_applied",
+        raw_score=raw_score,
+        confidence=confidence,
+        adjusted_score=adjusted_score,
+        n_trials=n_trials,
+        observed_sharpe=observed_sharpe,
+        prob_skill=dsr_result.probability_of_skill,
+    )
+
+    return adjusted_score
+
+
+def get_dsr_confidence(
+    n_trials: int,
+    observed_sharpe: float,
+    sharpe_std: float = 1.0,
+    n_observations: int = 252,
+) -> float:
+    """
+    Get the DSR confidence multiplier without applying it to a score.
+
+    Useful when you need to store the confidence separately.
+
+    Args:
+        n_trials: Number of backtests/strategies tried globally
+        observed_sharpe: The Sharpe ratio of the strategy
+        sharpe_std: Standard deviation of Sharpe ratios across trials
+        n_observations: Number of return observations
+
+    Returns:
+        Confidence multiplier (0.3-1.0)
+    """
+    if n_trials <= 1:
+        return 1.0
+
+    dsr_result = deflated_sharpe_ratio(
+        observed_sharpe=observed_sharpe,
+        n_trials=n_trials,
+        sharpe_std=sharpe_std,
+        n_observations=n_observations,
+    )
+
+    return max(0.3, min(1.0, dsr_result.probability_of_skill))
 
 
 @dataclass

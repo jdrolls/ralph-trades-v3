@@ -13,9 +13,179 @@ import numpy as np
 from datetime import datetime, timedelta
 from numba import njit
 from typing import Optional, Dict, Any
+from dataclasses import dataclass
 import structlog
 
 log = structlog.get_logger()
+
+
+# ==============================================================================
+# V3.4 Continuous Scoring System
+# ==============================================================================
+
+
+@dataclass
+class PhaseWeights:
+    """User-configurable optimization priorities."""
+
+    phase1: float = 0.33  # Sprint (fast eval wins)
+    phase2: float = 0.33  # PA Builder (balanced)
+    phase3: float = 0.34  # Income (sustainable wins)
+
+    def normalize(self):
+        """Ensure weights sum to 1.0."""
+        total = self.phase1 + self.phase2 + self.phase3
+        if total > 0:
+            self.phase1 /= total
+            self.phase2 /= total
+            self.phase3 /= total
+
+
+def calculate_phase1_score(apex_result: dict) -> float:
+    """
+    Calculate Phase 1 (Sprint) score (0-100).
+
+    Optimizes for: Fast achievement of $3,000 target.
+
+    Components:
+    - Base score (0-80): 90-day pass rate
+    - Speed bonus (0-20): Fewer days = higher score
+
+    Args:
+        apex_result: Dict containing phase1 metrics from Apex evaluation.
+                    Must have phase1.pr90 and phase1.avg_days
+
+    Returns:
+        Score from 0-100
+    """
+    phase1 = apex_result.get("phase1", {})
+    pr90 = phase1.get("pr90", 0.0)
+    avg_days = phase1.get("avg_days", 30.0)
+
+    # Core score from pass rate (0-80)
+    base_score = pr90 * 80.0
+
+    # Speed bonus: fewer days = higher score (max +20)
+    # Baseline: 30 days. Each day faster = +1 point, capped at 20
+    speed_bonus = max(0.0, min(20.0, 30.0 - avg_days))
+
+    return base_score + speed_bonus
+
+
+def calculate_phase2_score(apex_result: dict) -> float:
+    """
+    Calculate Phase 2 (PA Builder) score (0-100).
+
+    Optimizes for: Consistent profit accumulation with 30% rule compliance.
+
+    Components:
+    - Base score (0-70): 90-day pass rate
+    - Consistency bonus (0-20): Margin above 30% rule
+    - Efficiency bonus (0-10): Faster completion
+
+    Args:
+        apex_result: Dict containing phase2 metrics from Apex evaluation.
+
+    Returns:
+        Score from 0-100
+    """
+    phase2 = apex_result.get("phase2", {})
+    pr90 = phase2.get("pr90", 0.0)
+    avg_days = phase2.get("avg_days", 30.0)
+    consistency_margin = phase2.get("consistency_margin", 0.0)
+
+    # Base score from pass rate (0-70)
+    base_score = pr90 * 70.0
+
+    # Consistency bonus: how much buffer above 30% rule (0-20)
+    # consistency_margin is 0-1 where 0.2 means 20% buffer
+    consistency_bonus = min(20.0, consistency_margin * 100.0)
+
+    # Efficiency bonus: faster completion (0-10)
+    # Baseline: 30 days. Each 3 days faster = +1 point
+    efficiency_bonus = max(0.0, min(10.0, (30.0 - avg_days) / 3.0))
+
+    return base_score + consistency_bonus + efficiency_bonus
+
+
+def calculate_phase3_score(apex_result: dict) -> float:
+    """
+    Calculate Phase 3 (Income) score (0-100).
+
+    Optimizes for: Sustainable $800 mini-cycle completion over 365 days.
+
+    Components:
+    - Base score (0-60): 365-day pass rate
+    - Cycle bonus (0-30): More completed mini-cycles
+    - Consistency bonus (0-10): Margin above 30% rule
+
+    Args:
+        apex_result: Dict containing phase3 metrics from Apex evaluation.
+
+    Returns:
+        Score from 0-100
+    """
+    phase3 = apex_result.get("phase3", {})
+    pr365 = phase3.get("pr365", 0.0)
+    mini_cycles = phase3.get("mini_cycles_completed", 0)
+    consistency_margin = phase3.get("consistency_margin", 0.0)
+
+    # Base score from 365-day pass rate (0-60)
+    base_score = pr365 * 60.0
+
+    # Cycle bonus: more mini-cycles = more income extracted (0-30)
+    # 3 points per cycle, capped at 30
+    cycle_bonus = min(30.0, mini_cycles * 3.0)
+
+    # Consistency bonus (0-10)
+    consistency_bonus = min(10.0, consistency_margin * 50.0)
+
+    return base_score + cycle_bonus + consistency_bonus
+
+
+def calculate_all_phase_scores(apex_result: dict) -> dict:
+    """
+    Calculate scores for all three phases.
+
+    Args:
+        apex_result: Full Apex evaluation result with phase1, phase2, phase3.
+
+    Returns:
+        Dict with phase1, phase2, phase3 scores (0-100 each)
+    """
+    return {
+        "phase1": calculate_phase1_score(apex_result),
+        "phase2": calculate_phase2_score(apex_result),
+        "phase3": calculate_phase3_score(apex_result),
+    }
+
+
+def calculate_optimization_target(
+    phase_scores: dict,
+    weights: PhaseWeights,
+    dsr_confidence: float = 1.0,
+) -> float:
+    """
+    Calculate the single optimization target for Bayesian optimizer.
+
+    Args:
+        phase_scores: Dict with phase1, phase2, phase3 scores (0-100)
+        weights: PhaseWeights instance for user priorities
+        dsr_confidence: DSR confidence multiplier (0.3-1.0)
+
+    Returns:
+        Weighted, DSR-adjusted score (typically 0-100)
+    """
+    weights.normalize()
+
+    raw_combined = (
+        phase_scores.get("phase1", 0) * weights.phase1
+        + phase_scores.get("phase2", 0) * weights.phase2
+        + phase_scores.get("phase3", 0) * weights.phase3
+    )
+
+    # Apply DSR confidence
+    return raw_combined * dsr_confidence
 
 
 @njit
