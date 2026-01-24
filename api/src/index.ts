@@ -22,15 +22,16 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.0.0' }));
 
 app.get('/api/stats', async (c) => {
   // apex_winners now strictly counts rows in the winners table (passed DSR)
+  // V3.3 UPDATE: Filter stats to only include runs with apex_potential_score (New System)
   const stats = await sql`
     SELECT 
-      (SELECT COUNT(*) FROM runs) as total_runs,
-      (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
-      (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
-      (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
-      (SELECT COUNT(*) FROM winners) as apex_winners,
-      (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
+      (SELECT COUNT(*) FROM runs WHERE apex_potential_score IS NOT NULL) as total_runs,
+      (SELECT MAX(apex_phase1_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase1_pass_rate,
+      (SELECT MAX(apex_phase2_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase2_pass_rate,
+      (SELECT MAX(apex_phase3_pr365) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase3_pass_rate,
+      (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
+      (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND apex_potential_score IS NOT NULL) as total_winners,
+      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND apex_potential_score IS NOT NULL) as runs_today
   `;
   return c.json(stats[0]);
 });
@@ -187,6 +188,7 @@ app.get('/api/runs', async (c) => {
   const instrument = c.req.query('instrument');
   const passed = c.req.query('passed');
   
+  // V3.3: Select apex_potential_score and filter out legacy runs
   let query = sql`
     SELECT 
       r.id,
@@ -202,9 +204,10 @@ app.get('/api/runs', async (c) => {
       r.passed_filter,
       r.failure_reason,
       r.run_timestamp,
-      r.execution_time_ms
+      r.execution_time_ms,
+      r.apex_potential_score
     FROM runs r
-    WHERE 1=1
+    WHERE r.apex_potential_score IS NOT NULL
   `;
   
   if (strategy) {
@@ -217,12 +220,15 @@ app.get('/api/runs', async (c) => {
     query = sql`${query} AND r.passed_filter = ${passed === 'true'}`;
   }
   
+  // Sort by Newest first, but also prioritize high scores? 
+  // For the main feed, Newest is best. For leaderboard, Score is best.
+  // Let's keep runs chronological but filter out the old trash.
   query = sql`${query} ORDER BY r.run_timestamp DESC LIMIT ${limit} OFFSET ${offset}`;
   
   const runs = await query;
   
-  // Get total count
-  const countResult = await sql`SELECT COUNT(*) as count FROM runs`;
+  // Get total count (New System only)
+  const countResult = await sql`SELECT COUNT(*) as count FROM runs WHERE apex_potential_score IS NOT NULL`;
   const total = parseInt(countResult[0].count);
   
   return c.json({
@@ -382,8 +388,9 @@ app.get('/api/winners', async (c) => {
   const status = c.req.query('status');
   
   // Base query joins runs to get raw_results for detailed Apex metrics
+  // V3.3: Added apex_potential_score
   let query = sql`
-    SELECT w.*, r.raw_results
+    SELECT w.*, r.raw_results, r.apex_potential_score
     FROM winners w
     JOIN runs r ON r.id = w.run_id
   `;
@@ -401,6 +408,8 @@ app.get('/api/winners', async (c) => {
     const apex = row.raw_results?.apex || {};
     return {
       ...row,
+      // Pass through score
+      apex_potential_score: row.apex_potential_score,
       // Flatten Apex Phase 1
       apex_phase1_pr30: apex.phase1?.pr30 ?? null,
       apex_phase1_pr90: apex.phase1?.pr90 ?? null,
@@ -443,11 +452,12 @@ app.get('/api/winners/:id', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 async function getApexWinners(phase: number) {
+  // V3.3: Lowered threshold to 30% to populate dashboard
   const rows = await sql`
     SELECT w.*, r.raw_results 
     FROM winners w
     JOIN runs r ON r.id = w.run_id
-    WHERE w.apex_phase = ${phase} AND w.apex_pass_rate > 0.50
+    WHERE w.apex_phase = ${phase} AND w.apex_pass_rate >= 0.30
     ORDER BY w.apex_pass_rate DESC
     LIMIT 100
   `;

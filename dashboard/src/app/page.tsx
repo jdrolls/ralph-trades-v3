@@ -67,7 +67,7 @@ export default function Dashboard() {
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
         <StatCard 
           label="Total Runs" 
-          value={stats?.total_runs.toLocaleString() || 0}
+          value={parseInt(String(stats?.total_runs || 0)).toLocaleString()}
           subValue={`+${stats?.runs_today || 0} today`}
         />
         <StatCard 
@@ -87,7 +87,7 @@ export default function Dashboard() {
         />
         <StatCard 
           label="Winners Found" 
-          value={stats?.apex_winners || 0}
+          value={parseInt(String(stats?.apex_winners || 0)).toLocaleString()}
           subValue="Apex Validated"
         />
       </div>
@@ -154,8 +154,11 @@ export default function Dashboard() {
                       )}
                     </div>
                     <div className="mt-2 flex justify-between text-xs">
-                      <span className="text-ralph-muted">Pass Rate:</span>
-                      <span className="text-ralph-accent font-mono">{(winner.apex_pass_rate! * 100).toFixed(0)}%</span>
+                      <div className="flex space-x-3">
+                        <span className="text-ralph-muted">Score: <span className="text-ralph-accent">{winner.apex_potential_score?.toFixed(0) || '-'}</span></span>
+                        <span className="text-ralph-muted">Pass: <span className="text-ralph-text">{(winner.apex_pass_rate! * 100).toFixed(0)}%</span></span>
+                      </div>
+                      <span className="text-ralph-success font-mono">+${winner.net_profit?.toLocaleString(undefined, {maximumFractionDigits: 0})}</span>
                     </div>
                   </div>
                 ))}

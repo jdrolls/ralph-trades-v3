@@ -534,7 +534,7 @@ class RalphEngine:
         regime_id: int,
         result: dict,
         passed: bool,
-        failure_reason: str | None,
+        failure_reason: Optional[str],
         execution_time_ms: float,
     ) -> str:
         """Save a run to the database and trades to Parquet (Data Lake)."""

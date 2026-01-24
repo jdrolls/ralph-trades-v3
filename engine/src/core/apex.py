@@ -423,8 +423,23 @@ class ApexPhaseSimulator:
 
         return avg_pass_rate, avg_duration_passed, avg_profit_passed
 
-        total_score = tier1_score + tier2_score + tier3_score
-        return float(total_score)
+    def calculate_potential_score(self) -> float:
+        """
+        Calculate a continuous potential score (0-300+) for the optimizer.
+        Combines scores from all three phases.
+        """
+        # Optimize for each phase to get their best scores
+        res1 = self.optimize_for_phase(1)
+        res2 = self.optimize_for_phase(2)
+        res3 = self.optimize_for_phase(3)
+
+        # Normalize scores to roughly 0-100 range for better optimizer handling
+        # Raw scores are ~0-10000 (pass rate * 10000)
+        s1 = max(0.0, res1.get("score", 0.0)) / 100.0
+        s2 = max(0.0, res2.get("score", 0.0)) / 100.0
+        s3 = max(0.0, res3.get("score", 0.0)) / 100.0
+
+        return s1 + s2 + s3
 
     def optimize_for_phase(self, phase_num: int) -> Dict[str, Any]:
         """
@@ -519,6 +534,7 @@ class ApexPhaseSimulator:
                     "pr90": pr90,
                     "pr365": pr365,
                     "avg_days": dur90 if phase_num < 3 else dur365,
+                    "score": score,
                 }
 
         return best_results

@@ -81,6 +81,7 @@ export default function RunsPage() {
               <th className="px-4 py-3">Time</th>
               <th className="px-4 py-3">Strategy</th>
               <th className="px-4 py-3">Instrument</th>
+              <th className="px-4 py-3 text-right">Score</th>
               <th className="px-4 py-3 text-right">Sharpe</th>
               <th className="px-4 py-3 text-right">Profit</th>
               <th className="px-4 py-3 text-right">Trades</th>
@@ -95,6 +96,9 @@ export default function RunsPage() {
                 </td>
                 <td className="px-4 py-3 text-ralph-text font-mono">{run.strategy_type_id}</td>
                 <td className="px-4 py-3 text-ralph-text">{run.instrument_id.replace('.v.0', '')}</td>
+                <td className="px-4 py-3 text-right font-mono text-ralph-accent">
+                  {run.apex_potential_score?.toFixed(1) || '-'}
+                </td>
                 <td className={`px-4 py-3 text-right font-mono ${
                   run.sharpe_ratio >= 1.5 ? 'text-ralph-success' : 
                   run.sharpe_ratio >= 0 ? 'text-ralph-text' : 'text-ralph-error'

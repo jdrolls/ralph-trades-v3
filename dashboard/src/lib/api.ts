@@ -51,6 +51,7 @@ export interface Run {
   failure_reason: string | null;
   run_timestamp: string;
   execution_time_ms: number;
+  apex_potential_score?: number; // V3.3
 }
 
 export interface Winner {
@@ -65,12 +66,13 @@ export interface Winner {
   trials_at_discovery: number;
   status: string;
   created_at: string;
-  name?: string; // Added field
+  name?: string;
   // Apex metrics (Base)
   apex_phase: number | null;
   apex_pass_rate: number | null;
   apex_contracts: number | null;
   apex_avg_days: number | null;
+  apex_potential_score?: number; // V3.3
   
   // Extended Apex metrics (From API join)
   apex_phase1_pr30?: number;

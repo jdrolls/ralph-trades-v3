@@ -4,7 +4,7 @@ Ralph Trades V3 - Database Models
 SQLAlchemy ORM models for all tables.
 """
 
-from datetime import datetime, date
+from datetime import datetime, date as DateObj
 from typing import Optional
 from uuid import UUID
 
@@ -103,8 +103,8 @@ class Run(Base):
 
     # Context
     regime_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("regimes.id"))
-    backtest_start: Mapped[date] = mapped_column(Date, nullable=False)
-    backtest_end: Mapped[date] = mapped_column(Date, nullable=False)
+    backtest_start: Mapped[DateObj] = mapped_column(Date, nullable=False)
+    backtest_end: Mapped[DateObj] = mapped_column(Date, nullable=False)
     run_timestamp: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     # Results
@@ -134,6 +134,7 @@ class Run(Base):
     apex_phase3_avg_days: Mapped[Optional[float]] = mapped_column(Float)
     apex_best_phase: Mapped[Optional[int]] = mapped_column(Integer)
     apex_best_pr: Mapped[Optional[float]] = mapped_column(Float)
+    apex_potential_score: Mapped[Optional[float]] = mapped_column(Float)
 
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
@@ -194,7 +195,7 @@ class RegimeHistory(Base):
     __tablename__ = "regime_history"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    date: Mapped[date] = mapped_column(Date, nullable=False)
+    date: Mapped[DateObj] = mapped_column(Date, nullable=False)
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
 
