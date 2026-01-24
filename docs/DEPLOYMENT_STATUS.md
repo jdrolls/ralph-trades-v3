@@ -1,34 +1,31 @@
 # Ralph Trades V3 - Deployment Status
 
-**Last Updated:** 2026-01-23 10:00 UTC  
-**Status:** ✅ OPERATIONAL (V3.3.0 Robustness Upgrade)
+**Last Updated:** 2026-01-24  
+**Status:** OPERATIONAL (V3.3.0)
 
 ---
 
 ## Current Performance
 
-**Status: Fresh Start (V3.3 Reset)**
-
 | Metric | Value |
 |--------|-------|
-| Total Runs | 0 |
-| Passed Filters | 0 |
-| Winners (DSR Validated) | 0 |
-| Pass Rate | N/A |
-| Win Rate (after DSR) | N/A |
-| Runtime | ~3 minutes |
+| Total Runs | 4,453 |
+| Apex Winners (score >= 200) | 196 |
+| DSR-Validated Winners | 246 |
+| Pass Rate | ~5.5% |
+| Engine CPU | ~71% |
 | Speed | ~4.5 runs/second |
 
 ---
 
 ## Services Running on VPS (69.30.247.103)
 
-| Service | Status | Port | PID | Log File |
-|---------|--------|------|-----|----------|
-| PostgreSQL | ✅ Running | 5432 | System | `/var/log/postgresql/` |
-| Ralph Engine | ✅ Running | N/A | Check with `ps aux \| grep python3` | `/tmp/ralph-engine.log` |
-| Hono API | ✅ Running | 4000 | Systemd (`ralph-api`) | `journalctl --user -u ralph-api` |
-| Next.js Dashboard | ✅ Running | 3000 | Systemd (`ralph-dashboard`) | `journalctl --user -u ralph-dashboard` |
+| Service | Status | Port | Process | Log |
+|---------|--------|------|---------|-----|
+| PostgreSQL | Running | 5432 | System service | `/var/log/postgresql/` |
+| Engine | Running | N/A | `python3 -m src.main` | `engine/engine.log` |
+| API | Running | 4000 | `bun run src/index.ts` | `api/api.log` |
+| Dashboard | Running | 3000 | `next-server` (production) | `dashboard/dashboard.log` |
 
 ---
 
@@ -36,38 +33,46 @@
 
 | Service | URL | Status |
 |---------|-----|--------|
-| Dashboard | http://69.30.247.103:3000 | ✅ Accessible |
-| API | http://69.30.247.103:4000 | ✅ Accessible |
-| API Health | http://69.30.247.103:4000/health | ✅ Returns `{"status":"ok"}` |
-| API Stats | http://69.30.247.103:4000/api/stats | ✅ Returns live data |
+| Dashboard | http://69.30.247.103:3000 | Accessible |
+| API | http://69.30.247.103:4000 | Accessible |
+| API Health | http://69.30.247.103:4000/health | Returns `{"status":"ok"}` |
+| API Stats | http://69.30.247.103:4000/api/stats | Returns live data |
 
 ---
 
-## Known Issues
+## Database Credentials
 
-### 1. NaN Handling in JSON
-**Status:** ✅ RESOLVED (V3.2.4)
-**Details:** Fixed serialization issues with NaN values in the API response.
-
-### 2. Dashboard 0s on Load
-**Status:** ✅ RESOLVED (V3.3)
-**Details:** Environment variables are now properly handled by systemd service.
+| Field | Value |
+|-------|-------|
+| Host | localhost |
+| Port | 5432 |
+| Database | ralph |
+| User | ralph |
+| Password | ralph |
 
 ---
 
-## Database Schema
+## Key V3.3 Changes
 
-**Tables:** 12  
-**Instruments:** 17  
-**Strategy Types:** 5  
-**Regimes:** 4  
+### 1. Apex Potential Score
+- Continuous score (0-300) instead of binary pass/fail
+- Formula: `phase1_pr90*100 + phase2_pr90*100 + phase3_pr365*100`
+- Enables gradient-based optimization
 
-**Key Tables:**
-- `runs` - Every backtest execution
-- `winners` - DSR-validated strategies (Robustness First)
-- `bandit_weights` - Thompson Sampling state
-- `optimizer_state` - Bayesian optimizer checkpoints
-- `regime_history` - Daily regime classifications
+### 2. Phase 3 Updated
+- Now tests $800 mini-cycles (not $3,200 survival)
+- 8 days minimum, 30% consistency rule
+- More realistic for income phase validation
+
+### 3. Production Build
+- Dashboard runs as production build (`bun run build && bun run start`)
+- Fixes 400 errors on JavaScript chunks
+- Faster page loads
+
+### 4. Data Lake
+- All trades saved to Parquet files
+- Location: `data/results/{YYYY}/{MM}/{DD}/{run_id}.parquet`
+- Enables re-scoring without re-running backtests
 
 ---
 
@@ -75,13 +80,10 @@
 
 ### Check Status
 ```bash
-# SSH to VPS
 ssh dora
 
 # Check all services
-ps aux | grep -E '(python3 -m src.main)' | grep -v grep
-systemctl --user status ralph-api
-systemctl --user status ralph-dashboard
+ps aux | grep -E '(python3 -m src.main|bun run|next-server)' | grep -v grep
 
 # Check database
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(*) FROM runs;'
@@ -92,37 +94,51 @@ curl http://localhost:4000/api/stats
 
 ### View Logs
 ```bash
-# Engine logs
-ssh dora "tail -f /tmp/ralph-engine.log"
+# Engine
+ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log"
 
-# API logs
-ssh dora "journalctl --user -u ralph-api -f"
+# API
+ssh dora "tail -f ~/live/ralph-trades-v3/api/api.log"
 
-# Dashboard logs
-ssh dora "journalctl --user -u ralph-dashboard -f"
+# Dashboard
+ssh dora "tail -f ~/live/ralph-trades-v3/dashboard/dashboard.log"
 ```
 
 ### Restart Services
 ```bash
-# Restart Engine (Manual nohup)
-ssh dora "pkill -f 'python3 -m src.main' && cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > /tmp/ralph-engine.log 2>&1 &"
+# Restart Engine
+ssh dora "pkill -f 'python3 -m src.main'; cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &"
 
-# Restart API (Systemd)
-ssh dora "systemctl --user restart ralph-api"
+# Restart API
+ssh dora "pkill -f 'bun run src/index.ts'; cd ~/live/ralph-trades-v3/api && nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &"
 
-# Restart Dashboard (Systemd)
-ssh dora "systemctl --user restart ralph-dashboard"
+# Rebuild and Restart Dashboard
+ssh dora "pkill -f 'next-server'; cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &"
+```
+
+**Note:** Use full path `~/.bun/bin/bun` for non-login SSH shells.
+
+---
+
+## Backfill Commands
+
+If `apex_potential_score` is NULL for existing runs:
+```sql
+UPDATE runs SET apex_potential_score = 
+  COALESCE(apex_phase1_pr90, 0) * 100 + 
+  COALESCE(apex_phase2_pr90, 0) * 100 + 
+  COALESCE(apex_phase3_pr365, 0) * 100
+WHERE apex_potential_score IS NULL;
 ```
 
 ---
 
 ## Next Steps
 
-1. **Monitor for 24 hours** - Let the engine run and collect data
-2. **Review winners** - Check if strategies make sense
-3. **Phase 6** - Add Telegram notifications (see V4_ROADMAP.md)
-4. **Phase 7** - Add research module when spaces exhausted (see V4_ROADMAP.md)
-5. **Production Build** - Build Next.js for production instead of dev server
+1. Monitor engine for 24+ hours
+2. Review winners quality
+3. Add Telegram notifications (see V4_ROADMAP.md)
+4. Integrate real backtest data (DataBento)
 
 ---
 
@@ -131,13 +147,13 @@ ssh dora "systemctl --user restart ralph-dashboard"
 | Component | Local Path | VPS Path |
 |-----------|------------|----------|
 | Project Root | `~/live/ralph-trades-v3/` | `~/live/ralph-trades-v3/` |
-| Documentation | `docs/` | Synced via Syncthing |
 | Engine | `engine/` | Synced via Syncthing |
 | API | `api/` | Synced via Syncthing |
 | Dashboard | `dashboard/` | Synced via Syncthing |
-| Database | N/A | `/var/lib/postgresql/16/main/` |
+| Database | N/A | PostgreSQL 16 |
+| Data Lake | `data/results/` | Synced via Syncthing |
 
 ---
 
-**Deployment completed:** 2026-01-23  
-**Next review:** 2026-01-24
+**Deployment completed:** 2026-01-24  
+**Next review:** 2026-01-25

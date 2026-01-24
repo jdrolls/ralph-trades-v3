@@ -1,142 +1,149 @@
 # AI Agent Onboarding - Ralph Trades V3
- 
- **Purpose:** This document provides a complete briefing for an AI agent (like Claude, GPT-4, etc.) to understand the Ralph Trades V3 project and continue development from the current state.
- 
- ---
- 
- ## Project Context
- 
- You are working on **Ralph Trades V3**, a self-learning strategy discovery engine for futures trading that uses machine learning to find profitable strategies and validates them against Apex Trader Funding evaluation criteria.
- 
- ### Current Version
- **3.2.0 (Apex Edition)** - Apex Phase 1/2/3 Logic, Engine Control, Export Tools
- 
- ### Your Role
- You are the Lead Developer/Architect. Your immediate tasks are:
- 1.  Implement Phase 4: Real Backtest Integration (DataBento)
- 2.  Maintain the production environment on VPS `dora`
- 3.  Refine strategy logic based on performance metrics
- 
- ---
- 
- ## Quick Start (First 5 Minutes)
- 
- ### 1. Read These Files (In Order)
- ```bash
- # Essential reading (15 minutes total)
- 1. ~/live/ralph-trades-v3/docs/PROJECT_OVERVIEW.md    # 7 min - Architecture and concepts
- 2. ~/live/ralph-trades-v3/docs/APEX_INTEGRATION.md    # 5 min - Apex logic details
- 3. ~/live/ralph-trades-v3/README.md                   # 3 min - Quick reference
- ```
- 
- ### 2. Understand Current State
- - **Code:** All in `~/live/ralph-trades-v3/`
- - **Status:** V3.2.0 deployed and running
- - **VPS:** Services controlled via Systemd (`ralph-api`, `ralph-dashboard`)
- - **Data:** Currently using **MOCK DATA** (random generation). Moving to REAL DATA is the next milestone.
- 
- ### 3. Key Components
- - **Engine:** Python loop, file-based status control (`engine/state/status.json`)
- - **Apex Logic:** `engine/src/core/apex.py` (Phase 1=Sprint, Phase 2=PA, Phase 3=Survival)
- - **API:** Bun/Hono (`api/src/index.ts`)
- - **Dashboard:** Next.js (`dashboard/src/app/page.tsx`)
- 
- ---
- 
- ## System Architecture
- 
- ```
- ┌─────────────────────────────────────────────────────────┐
- │  RALPH V3.2: ML-Powered Strategy Discovery Engine      │
- ├─────────────────────────────────────────────────────────┤
- │                                                         │
- │  ENGINE (Python)  →  API (Bun)  →  DASHBOARD (Next.js) │
- │       ↓                                                 │
- │  PostgreSQL (12 tables, 4 views)                       │
- │                                                         │
- │  KEY INNOVATION: Apex Phase Simulator                  │
- │  • Phase 1 (Sprint): 1-day pass, speed focus           │
- │  • Phase 2 (PA): Consistency, 8-day min                │
- │  • Phase 3 (Income): Survival, 365-day test            │
- │                                                         │
- └─────────────────────────────────────────────────────────┘
- ```
- 
- ---
- 
- ## Development Workflow
- 
- ### 1. Make Changes Locally
- ```bash
- cd ~/live/ralph-trades-v3
- # Edit files
- ```
- 
- ### 2. Test Locally
- ```bash
- # Engine
- cd engine
- source .venv/bin/activate
- python3 -m src.main
- 
- # API
- cd api
- bun run src/index.ts
- 
- # Dashboard
- cd dashboard
- npm run dev
- ```
- 
- ### 3. Commit and Push
- ```bash
- git add .
- git commit -m "feat: description"
- git push
- ```
- 
- ### 4. Deploy to VPS
- ```bash
- # Sync code
- rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
- 
- # Restart services
- ssh dora "cd ~/live/ralph-trades-v3 && bash scripts/restart_all.sh"
- ```
- 
- ---
- 
- ## Troubleshooting
- 
- ### Engine Not Running
- ```bash
- tail -50 /tmp/ralph-engine.log
- # Check if paused
- curl http://localhost:4000/api/engine/status
- ```
- 
- ### API Error 500
- ```bash
- tail -f /tmp/ralph-api.log
- ```
- 
- ---
- 
- ## Your First Prompt
- 
- When you're ready to start Phase 4 (Real Data), use this prompt:
- 
- ```
- I'm starting Phase 4 of Ralph Trades V3.
- 
- Current state:
- - V3.2.0 (Apex Logic Complete)
- - Engine running on Mock Data
- 
- Goal: Integrate DataBento for real historical backtesting.
- 
- Please help me create a plan to:
- 1. Set up DataBento client in `engine/src/data`
- 2. Download historical tick data for NQ/ES
- 3. Replace the mock generator in `run_backtest` with real data feed.
- ```
+
+**Purpose:** Complete briefing for an AI agent to understand and continue development on Ralph Trades V3.
+
+---
+
+## Project Context
+
+You are working on **Ralph Trades V3**, a self-learning strategy discovery engine for futures trading that uses machine learning to find profitable strategies and validates them against Apex Trader Funding evaluation criteria.
+
+### Current Version
+**3.3.0 (Apex Edition)** - Apex Potential Score, Regime Detection, Data Lake
+
+### Your Role
+Lead Developer/Architect with tasks:
+1. Maintain the production environment on VPS `dora`
+2. Implement V4 features (notifications, real data integration)
+3. Refine strategy logic based on performance metrics
+
+---
+
+## Quick Start (First 5 Minutes)
+
+### 1. Read These Files (In Order)
+```
+1. ~/live/ralph-trades-v3/docs/PROJECT_OVERVIEW.md    # Architecture
+2. ~/live/ralph-trades-v3/docs/APEX_INTEGRATION.md    # Apex logic
+3. ~/live/ralph-trades-v3/docs/INFRASTRUCTURE.md      # VPS deployment
+```
+
+### 2. Current State
+- **Version:** 3.3.0
+- **Total Runs:** 4,453
+- **Apex Winners:** 196 (score >= 200)
+- **VPS:** 69.30.247.103 (hostname: dora)
+- **Dashboard:** http://69.30.247.103:3000
+- **API:** http://69.30.247.103:4000
+
+### 3. Key Components
+- **Engine:** Python loop at `engine/src/main.py`
+- **Apex Logic:** `engine/src/core/apex.py` (Phase 1=Sprint, Phase 2=PA, Phase 3=Income)
+- **API:** Bun/Hono at `api/src/index.ts`
+- **Dashboard:** Next.js at `dashboard/src/app/`
+
+---
+
+## Architecture
+
+```
++-------------------------------------------------------------+
+|  RALPH V3.3: ML-Powered Strategy Discovery Engine           |
++-------------------------------------------------------------+
+|                                                             |
+|  ENGINE (Python)  -->  API (Bun)  -->  DASHBOARD (Next.js)  |
+|       |                                                     |
+|       v                                                     |
+|  PostgreSQL (12 tables, 4 views)                            |
+|       |                                                     |
+|       v                                                     |
+|  Data Lake (Parquet files)                                  |
++-------------------------------------------------------------+
+
+KEY INNOVATION: apex_potential_score (0-300)
+- Continuous optimization target instead of binary pass/fail
+- Formula: phase1_pr90*100 + phase2_pr90*100 + phase3_pr365*100
+```
+
+---
+
+## Database Credentials
+
+| Field | Value |
+|-------|-------|
+| Host | localhost (on VPS) |
+| Port | 5432 |
+| Database | ralph |
+| User | ralph |
+| Password | ralph |
+
+---
+
+## Common Operations
+
+### SSH to VPS
+```bash
+ssh dora
+cd ~/live/ralph-trades-v3
+```
+
+### Check Services
+```bash
+ps aux | grep -E '(python3 -m src.main|bun run|next-server)' | grep -v grep
+```
+
+### Restart Dashboard (After Code Changes)
+```bash
+cd dashboard
+pkill -f 'next-server' || true
+rm -rf .next
+~/.bun/bin/bun run build
+nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
+```
+
+### Check API Stats
+```bash
+curl http://localhost:4000/api/stats
+```
+
+---
+
+## Important Notes
+
+### Bun Path
+Use full path on VPS: `~/.bun/bin/bun` (not just `bun`)
+
+### Dashboard Production Build
+Always build before running:
+```bash
+~/.bun/bin/bun run build
+~/.bun/bin/bun run start
+```
+Never use `bun run dev` in production.
+
+### Environment Variable
+Dashboard requires at BUILD time:
+```
+NEXT_PUBLIC_API_URL=http://69.30.247.103:4000
+```
+
+---
+
+## Current Tasks
+
+1. **Monitor** - Engine is running, collecting data
+2. **V4 Features** - Telegram notifications, Google Sheets
+3. **Real Data** - DataBento integration for actual backtests
+
+---
+
+## Key Files
+
+| File | Purpose |
+|------|---------|
+| `engine/src/main.py` | Main discovery loop |
+| `engine/src/core/apex.py` | Apex simulator + potential score |
+| `engine/src/database/models.py` | ORM models |
+| `api/src/index.ts` | REST API endpoints |
+| `dashboard/src/app/page.tsx` | Main dashboard page |
+| `dashboard/.env.local` | API URL configuration |

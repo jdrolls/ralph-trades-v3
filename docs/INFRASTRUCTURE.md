@@ -1,29 +1,31 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (As of Jan 2026)**
+**Current Architecture (V3.3 - January 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
-## 🌍 Environments
+## Environments
 
 ### 1. Local Development (`/Users/jdrolls/live/ralph-trades-v3`)
-*   **Purpose:** Coding, git management, script editing.
-*   **Sync:** Files are synced to VPS via Syncthing.
-*   **Database:** NO local database running by default.
-*   **Execution:** Do **not** run the engine or heavy scripts here. Dependencies are not guaranteed.
+- **Purpose:** Coding, git management, script editing
+- **Sync:** Files synced to VPS via Syncthing
+- **Database:** NO local database running by default
+- **Execution:** Do **not** run the engine here for production. Use VPS.
 
 ### 2. Production VPS (`dora`)
-*   **Path:** `/home/administrator/live/ralph-trades-v3`
-*   **Purpose:** Running the Engine, API, Dashboard, and Database.
-*   **Database:** **Native PostgreSQL 16** (Service).
-    *   *Correction:* Previous documentation mentioned Docker. The VPS runs Native Postgres.
-    *   **Port:** 5432 (Localhost access only).
-    *   **User/Pass:** `ralph` / `ralph`
-*   **Runtime:**
-    *   **Python:** Virtual environment at `engine/.venv`.
-    *   **JS/TS:** Bun is NOT installed globally. Node.js is used for Next.js.
+- **IP:** 69.30.247.103
+- **Path:** `/home/administrator/live/ralph-trades-v3`
+- **Purpose:** Running the Engine, API, Dashboard, and Database
+- **Database:** Native PostgreSQL 16 (not Docker)
+  - **Port:** 5432 (localhost access only)
+  - **User:** `ralph`
+  - **Password:** `ralph`
+- **Runtime:**
+  - **Python:** Virtual environment at `engine/.venv`
+  - **Bun:** Installed at `~/.bun/bin/bun` (use full path in scripts)
+  - **Node.js:** Also available for Next.js
 
-## 🛠 Common Operations
+## Common Operations
 
 ### Connecting to VPS
 ```bash
@@ -31,63 +33,93 @@ ssh dora
 cd live/ralph-trades-v3
 ```
 
-### Managing Services
-The API and Dashboard are managed via **Systemd User Services**:
+### Running Services
 
+**Dashboard (Production Build):**
 ```bash
-# Status
-systemctl --user status ralph-api
-systemctl --user status ralph-dashboard
-
-# Start/Stop
-systemctl --user start ralph-api ralph-dashboard
-systemctl --user stop ralph-api ralph-dashboard
-
-# Logs
-journalctl --user -u ralph-api -f
+cd dashboard
+~/.bun/bin/bun run build      # Build production bundle
+~/.bun/bin/bun run start      # Start production server (port 3000)
 ```
 
-### Running the Engine
-The engine is currently run as a background process (detached), not a systemd service.
+**API:**
+```bash
+cd api
+~/.bun/bin/bun run src/index.ts   # Start API (port 4000)
+```
 
-**Start Engine:**
+**Engine:**
 ```bash
 cd engine
 source .venv/bin/activate
-nohup python3 -m src.main > engine.log 2>&1 &
+POSTGRES_PASSWORD='ralph' python3 -m src.main
 ```
 
-**Stop Engine:**
-```bash
-pkill -f "src.main"
-```
+### Background Processes (Production)
 
-**Monitor Engine:**
+Use `nohup` for persistent services:
 ```bash
-tail -f engine/engine.log
+# Dashboard
+nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
+
+# API
+nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &
+
+# Engine
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
 ```
 
 ### Database Management
-Since Postgres is native, use `psql` directly:
-
 ```bash
 # Connect
-psql -U ralph -d ralph
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph
 
 # Run SQL Script
-psql -U ralph -d ralph < scripts/some_script.sql
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph < scripts/some_script.sql
 ```
 
-## ⚠️ "Gotchas" to Avoid
+## Important Notes
 
-1.  **Do NOT use Docker commands on VPS.**
-    *   `docker-compose` is not installed/configured for the app stack.
-    *   Use `systemctl` for app services and `psql` for DB.
+### Bun Path
+Non-login SSH shells don't have `~/.bun/bin` in PATH. Always use full path:
+```bash
+# WRONG (fails in scripts/SSH)
+bun run build
 
-2.  **Do NOT run Python scripts locally if they need DB access.**
-    *   Scripts like `reset_db.py` expect `localhost:5432`.
-    *   Run them on the VPS: `ssh dora "cd ... && python3 ..."`
+# CORRECT
+~/.bun/bin/bun run build
+```
 
-3.  **Bun vs Node:**
-    *   The `api` and `dashboard` folders have `package.json`.
-    *   On VPS, use `npm` or `node` if `bun` is missing.
+### Dashboard Production Build
+Always build before running in production:
+```bash
+rm -rf .next                    # Clear old build
+~/.bun/bin/bun run build        # Create production build
+~/.bun/bin/bun run start        # Run production server
+```
+
+Running `bun run dev` in production causes 400 errors on JS chunks.
+
+### Environment Variables
+Dashboard requires `NEXT_PUBLIC_API_URL` at BUILD time:
+```bash
+# Set in dashboard/.env.local
+NEXT_PUBLIC_API_URL=http://69.30.247.103:4000
+```
+
+## "Gotchas" to Avoid
+
+1. **Do NOT use Docker commands on VPS**
+   - No Docker is configured for the app stack
+   - Use native PostgreSQL and process management
+
+2. **Do NOT run Python scripts locally if they need DB access**
+   - Scripts expect `localhost:5432`
+   - Run them on VPS: `ssh dora "cd ... && python3 ..."`
+
+3. **Always rebuild dashboard after code changes**
+   - Production builds cache aggressively
+   - Delete `.next` and rebuild
+
+4. **Use full bun path in SSH commands**
+   - `~/.bun/bin/bun` not just `bun`

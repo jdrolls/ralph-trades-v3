@@ -8,10 +8,15 @@ I'm taking over development of **Ralph Trades V3**, a self-learning strategy dis
 
 ## Current State
 
-- **Version:** 3.1.0 (Apex Edition)
-- **Status:** Apex integration complete, ready for deployment
-- **Repository:** https://github.com/apexedgeagency/ralph-trades-v3
-- **VPS:** dora (69.30.247.103) - currently running V3.0.0 (pre-Apex)
+- **Version:** 3.3.0 (Apex Edition with Real Data)
+- **Status:** Production - Engine running on VPS
+- **VPS:** dora (69.30.247.103) - Ralph V3 with Apex integration
+- **SSH:** `ssh dora` (configured in ~/.ssh/config)
+
+## Quick Health Check (Run First!)
+```bash
+ssh dora "cd ~/live/ralph-trades-v3 && pgrep -f 'python.*src.main' && echo 'Engine: OK' || echo 'Engine: DOWN'"
+```
 
 ## What I've Read
 
@@ -55,12 +60,10 @@ bash scripts/deploy_apex_integration.sh
 **Verification:**
 ```bash
 # Check logs for Apex evaluations
-tail -f /tmp/ralph-engine.log | grep apex
+ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log | grep apex"
 
 # Check database for Apex data
-PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph -c "
-SELECT COUNT(*) FROM runs WHERE apex_best_pr IS NOT NULL;
-"
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT COUNT(*) FROM runs WHERE apex_best_pr IS NOT NULL;\""
 ```
 
 ### Task 2: Begin V4 Dashboard Redesign 📊

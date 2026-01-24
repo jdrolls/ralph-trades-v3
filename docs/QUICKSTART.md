@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**For:** Jonathan Rhoades  
-**Created:** 2026-01-22
+**Version:** 3.3.0  
+**Last Updated:** 2026-01-24
 
 ---
 
@@ -12,26 +12,21 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 1. **Remembers** every backtest (successes AND failures)
 2. **Learns** which strategies work in which market conditions
 3. **Adapts** its search using Bayesian Optimization and Thompson Sampling
-4. **Validates** winners with Deflated Sharpe Ratio to prevent false positives
-
-**Key Innovation:** Instead of random search, Ralph V3 uses machine learning to focus compute on high-probability areas and avoid testing the same failures repeatedly.
+4. **Validates** winners against Apex Trader Funding evaluation criteria
+5. **Calculates** continuous potential scores for gradient-based optimization
 
 ---
 
-## Current Status (2026-01-22)
+## Current Status
 
-✅ **OPERATIONAL** on VPS (69.30.247.103)
+**OPERATIONAL** on VPS (69.30.247.103)
 
-**Performance (First 3 Minutes):**
-- 831 backtests completed
-- 159 passed initial filters (19% pass rate)
-- 142 validated winners (17% win rate after DSR)
-- Top winner: Deflated Sharpe 4.31
-
-**Best Strategies:**
-1. Trend following on MNQ (Sharpe 5.26, DSR 4.31)
-2. Donchian breakout on YM (Sharpe 4.72, DSR 4.13)
-3. Opening Range on MYM (Sharpe 4.59, DSR 3.79)
+| Metric | Value |
+|--------|-------|
+| Total Runs | 4,453 |
+| Apex Winners | 196 |
+| Engine CPU | ~71% |
+| Speed | ~4.5 runs/second |
 
 ---
 
@@ -53,17 +48,12 @@ ssh dora "curl -s http://localhost:4000/api/stats | python3 -m json.tool"
 
 ### View Live Logs
 ```bash
-ssh dora "tail -f /tmp/ralph-engine.log"
-```
-
-### Restart Everything
-```bash
-ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log"
 ```
 
 ### Query Database
 ```bash
-ssh dora "PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph"
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph"
 ```
 
 **Useful Queries:**
@@ -71,15 +61,18 @@ ssh dora "PGPASSWORD='ralph_v3_secret' psql -h localhost -U ralph -d ralph"
 -- Total runs
 SELECT COUNT(*) FROM runs;
 
+-- Apex winners by score
+SELECT COUNT(*) FROM runs WHERE apex_potential_score >= 200;
+
+-- Top 10 by potential score
+SELECT strategy_type_id, instrument_id, apex_potential_score, apex_best_pr
+FROM runs 
+WHERE apex_potential_score IS NOT NULL
+ORDER BY apex_potential_score DESC 
+LIMIT 10;
+
 -- Winners by strategy
 SELECT strategy_type_id, COUNT(*) FROM winners GROUP BY strategy_type_id;
-
--- Top 10 winners
-SELECT strategy_type_id, instrument_id, sharpe_ratio, deflated_sharpe 
-FROM winners ORDER BY deflated_sharpe DESC LIMIT 10;
-
--- Heatmap
-SELECT * FROM heatmap_data;
 ```
 
 ---
@@ -90,32 +83,30 @@ SELECT * FROM heatmap_data;
 Every day, the system classifies the market into one of 4 regimes:
 - **LowVol_Ranging** - Choppy, low volatility
 - **LowVol_Trending** - Smooth trend, low volatility
-- **HighVol_Ranging** - Choppy, high volatility  
+- **HighVol_Ranging** - Choppy, high volatility
 - **HighVol_Trending** - Strong trend, high volatility
 
 ### 2. Strategy Selection (Thompson Sampling)
-The **Multi-Armed Bandit** decides which strategy type to test next:
+The Multi-Armed Bandit decides which strategy type to test next:
 - Strategies that have worked get more trials (exploitation)
 - Uncertain strategies get occasional trials (exploration)
-- Each (strategy, instrument, regime) combo has its own probability
 
 ### 3. Parameter Optimization (Bayesian)
-Within a strategy type, **Gaussian Process** models the performance surface:
-- Suggests parameters likely to beat the current best
+Gaussian Process models the performance surface:
+- Suggests parameters likely to beat current best
 - Avoids testing parameters near known failures
-- Marks space as "exhausted" after 500 observations
 
-### 4. Deduplication
-Before running a backtest:
-- Hash the (strategy, instrument, parameters, regime)
-- Check if this exact combo was tested before
-- Skip if duplicate
+### 4. Apex Evaluation
+Every backtest is evaluated against Apex Trader Funding rules:
+- **Phase 1:** $3,000 profit, 1 day min
+- **Phase 2:** $3,000 profit, 8 days min, 30% consistency
+- **Phase 3:** $800 mini-cycle, 8 days min, 30% consistency
 
-### 5. Validation (Deflated Sharpe Ratio)
-When a strategy passes filters:
-- Calculate how many trials were needed to find it
-- Raise the bar based on trial count (prevents false positives)
-- Only save if Sharpe > minimum_required(n_trials)
+### 5. Potential Score
+Continuous score (0-300) combining all phase pass rates:
+```
+apex_potential_score = phase1_pr90*100 + phase2_pr90*100 + phase3_pr365*100
+```
 
 ---
 
@@ -123,59 +114,51 @@ When a strategy passes filters:
 
 | Page | URL | Description |
 |------|-----|-------------|
-| Dashboard | `/` | Overview, stats, heatmap, recent winners |
+| Dashboard | `/` | Overview, stats, recent runs |
 | Runs | `/runs` | Searchable table of all backtests |
-| Heatmap | `/heatmap` | Strategy × Instrument win rate matrix |
 | Winners | `/winners` | Leaderboard of validated strategies |
-| Regimes | `/regimes` | Current market regime classifications |
+| Heatmap | `/heatmap` | Strategy x Instrument matrix |
+| Regimes | `/regimes` | Market regime timeline |
+| Apex | `/apex` | Apex-specific leaderboards |
 
 ---
 
 ## Troubleshooting
 
-### Dashboard shows 0s
-**Cause:** API URL not set correctly or CORS issue  
-**Fix:** Restart dashboard with correct API URL:
+### Dashboard shows "Loading..."
+**Cause:** JavaScript chunks returning 400 errors
+**Fix:** Rebuild dashboard:
 ```bash
-ssh dora "pkill -f 'next dev' && cd ~/live/ralph-trades-v3/dashboard && NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' ~/.bun/bin/bun run dev > /tmp/ralph-dashboard.log 2>&1 &"
+ssh dora "cd ~/live/ralph-trades-v3/dashboard && pkill -f 'next-server' && rm -rf .next && ~/.bun/bin/bun run build && nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &"
+```
+
+### API returns 0 runs
+**Cause:** `apex_potential_score` is NULL
+**Fix:** Backfill:
+```sql
+UPDATE runs SET apex_potential_score = 
+  COALESCE(apex_phase1_pr90, 0) * 100 + 
+  COALESCE(apex_phase2_pr90, 0) * 100 + 
+  COALESCE(apex_phase3_pr365, 0) * 100
+WHERE apex_potential_score IS NULL;
 ```
 
 ### Engine stopped
 **Check logs:**
 ```bash
-ssh dora "tail -100 /tmp/ralph-engine.log"
+ssh dora "tail -100 ~/live/ralph-trades-v3/engine/engine.log"
 ```
 
 **Restart:**
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph_v3_secret' nohup python3 -m src.main > /tmp/ralph-engine.log 2>&1 &"
-```
-
-### Database connection failed
-**Check PostgreSQL:**
-```bash
-ssh dora "echo 'Acidfree1!' | sudo -S systemctl status postgresql"
-```
-
-**Restart if needed:**
-```bash
-ssh dora "echo 'Acidfree1!' | sudo -S systemctl restart postgresql"
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &"
 ```
 
 ---
 
-## What's Next?
+## Key Documentation
 
-See `docs/V4_ROADMAP.md` for future enhancements:
-- Telegram notifications
-- Google Sheets integration
-- LLM-powered research module
-- NinjaTrader auto-deployment
-
----
-
-**For detailed documentation, see:**
-- `docs/PLAN.md` - Full architecture
-- `docs/EXTENDING.md` - How to add instruments/strategies/regimes
-- `docs/DEPLOYMENT_STATUS.md` - Current deployment details
+- `docs/PROJECT_OVERVIEW.md` - Full architecture
+- `docs/APEX_INTEGRATION.md` - Apex evaluation details
+- `docs/INFRASTRUCTURE.md` - VPS and deployment
 - `docs/V4_ROADMAP.md` - Future enhancements

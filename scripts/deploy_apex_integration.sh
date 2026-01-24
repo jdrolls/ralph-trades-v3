@@ -73,10 +73,10 @@ FROM information_schema.columns
 WHERE table_name = 'runs' AND column_name LIKE 'apex%';
 ")
 
-if [ "$APEX_COLUMNS" -eq 11 ]; then
-    echo -e "${GREEN}✓ All 11 Apex columns added to runs table${NC}"
+if [ "$APEX_COLUMNS" -ge 11 ]; then
+    echo -e "${GREEN}✓ Found $APEX_COLUMNS Apex columns in runs table (minimum 11 required)${NC}"
 else
-    echo -e "${RED}ERROR: Expected 11 Apex columns, found $APEX_COLUMNS${NC}"
+    echo -e "${RED}ERROR: Expected at least 11 Apex columns, found $APEX_COLUMNS${NC}"
     exit 1
 fi
 
@@ -112,11 +112,11 @@ echo ""
 
 # Step 8: Verify engine is running
 echo -e "${YELLOW}Step 8: Verifying engine is running...${NC}"
-if pgrep -f "python3 -m src.main" > /dev/null; then
+if pgrep -f "python.*src.main" > /dev/null; then
     echo -e "${GREEN}✓ Engine is running${NC}"
 else
     echo -e "${RED}WARNING: Engine may not be running${NC}"
-    echo "Check logs: tail -f /tmp/ralph-engine.log"
+    echo "Check logs: tail -f ~/live/ralph-trades-v3/engine/engine.log"
 fi
 echo ""
 
@@ -157,7 +157,7 @@ if [ "$RUNS_WITH_APEX" -gt 0 ]; then
     "
 else
     echo -e "${YELLOW}⚠ No Apex metrics yet (this is normal if just started)${NC}"
-    echo "Monitor logs: tail -f /tmp/ralph-engine.log | grep apex"
+    echo "Monitor logs: tail -f ~/live/ralph-trades-v3/engine/engine.log | grep apex"
 fi
 
 echo ""
@@ -166,7 +166,7 @@ echo -e "${GREEN}Apex Integration Deployment Complete!${NC}"
 echo "═══════════════════════════════════════════════════════════════════════════"
 echo ""
 echo "Next steps:"
-echo "  1. Monitor logs: tail -f /tmp/ralph-engine.log | grep -E '(apex|WINNER)'"
+echo "  1. Monitor logs: tail -f ~/live/ralph-trades-v3/engine/engine.log | grep -E '(apex|WINNER)'"
 echo "  2. Check dashboard: http://$(hostname -I | awk '{print $1}'):3000"
 echo "  3. Query Apex leaderboard: SELECT * FROM apex_leaderboard LIMIT 10;"
 echo ""

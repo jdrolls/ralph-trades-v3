@@ -1,32 +1,81 @@
-# Ralph V3 - Apex Integration Complete
+# Ralph V3 - Apex Integration
 
-**Status:** ✅ READY FOR DEPLOYMENT  
-**Date:** 2026-01-22  
-**Version:** 3.1.0 (Apex Edition)
+**Status:** DEPLOYED  
+**Version:** 3.3.0  
+**Last Updated:** 2026-01-24
 
 ---
 
-## What Changed
+## Overview
 
-Ralph V3 now evaluates **every strategy** against Apex Trader Funding evaluation criteria, not just generic Sharpe ratios.
+Ralph V3 evaluates **every strategy** against Apex Trader Funding evaluation criteria, not just generic Sharpe ratios.
 
-### Before (Generic Metrics)
-- **Filter:** Sharpe > 1.5, Profit Factor > 1.5
-- **Problem:** No idea if strategies can actually pass Apex evaluations
-- **Result:** 150 "winners" that might fail in real Apex accounts
+### Key Metrics
 
-### After (Apex Metrics)
-- **Filter:** Apex Pass Rate > 50% in at least one phase
-- **Benefit:** Every winner is **immediately deployable** to Apex accounts
-- **Result:** Fewer winners, but all are Apex-validated
+| Metric | Description |
+|--------|-------------|
+| `apex_phase1_pr90` | Phase 1 pass rate (90-day lookback) |
+| `apex_phase2_pr90` | Phase 2 pass rate (90-day lookback) |
+| `apex_phase3_pr365` | Phase 3 pass rate (365-day lookback) |
+| `apex_best_phase` | Which phase (1, 2, or 3) has best pass rate |
+| `apex_best_pr` | Pass rate for best phase |
+| `apex_potential_score` | Continuous score (0-300) for optimization |
+
+---
+
+## Apex Phase Rules (V3.3 Updated)
+
+| Phase | Name | Profit Target | Min Days | Consistency | Mode |
+|-------|------|---------------|----------|-------------|------|
+| **Phase 1** | Sprint | $3,000 | 1 day | None | Target Reach |
+| **Phase 2** | PA Builder | $3,000 | 8 days | 30% rule | Target Reach |
+| **Phase 3** | Income | $800 | 8 days | 30% rule | Mini-Cycle |
+
+### Phase 3 Update (V3.3)
+Previously Phase 3 tested $3,200 survival. Now it tests **$800 mini-cycles**, representing realistic withdrawal cycles in the income phase.
+
+### Trailing Drawdown
+All phases use:
+- Starting balance: $50,000
+- Trailing drawdown: $2,500
+- Max threshold: $47,500
+
+### Consistency Rule (Phase 2 & 3)
+No single trading day can contribute more than 30% of total profit.
+
+---
+
+## Apex Potential Score (NEW in V3.3)
+
+### The Problem
+The optimizer received `0.0` for any run that failed pass criteria, even if it made $2,900 profit. This created a "flat surface" where learning was impossible.
+
+### The Solution
+Implemented a continuous `apex_potential_score` (0-300+):
+
+```
+apex_potential_score = (phase1_pr90 * 100) + (phase2_pr90 * 100) + (phase3_pr365 * 100)
+```
+
+### Score Interpretation
+
+| Score Range | Meaning |
+|-------------|---------|
+| 0-50 | Poor - fails most simulations |
+| 50-100 | Marginal - occasional passes |
+| 100-150 | Moderate - passes some phases |
+| 150-200 | Good - passes multiple phases |
+| 200-300 | Excellent - **Apex Winner** |
+
+### Winner Criteria
+A run qualifies as an "Apex Winner" when `apex_potential_score >= 200`, meaning it passes all three phases with combined 200%+ pass rate.
 
 ---
 
 ## How It Works
 
 ### 1. Trade-Level Evaluation
-
-Every backtest now returns trade-by-trade data:
+Every backtest returns trade-by-trade data:
 ```python
 {
     "CloseTime": datetime,
@@ -35,311 +84,100 @@ Every backtest now returns trade-by-trade data:
 }
 ```
 
-### 2. Apex Phase Simulation
+### 2. Contract Size Optimization
+For each phase, the simulator tests multiple contract sizes:
+- 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0
 
-For each strategy, Ralph runs the **ApexPhaseSimulator** which:
+Micro contracts are automatically used when size < 1.0.
 
-1. **Tests multiple contract sizes** (0.1, 0.2, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0)
-2. **Simulates Apex rules** for each phase:
-   - **Phase 1:** $3,000 profit, 1 day min, no consistency rule
-   - **Phase 2:** $3,000 profit, 8 days min, 30% consistency rule
-   - **Phase 3:** $3,200 profit, 8 days min, 30% consistency rule
-3. **Calculates pass rates** over 30, 90, and 365-day lookbacks
-4. **Optimizes contract size** for each phase
-5. **Determines best phase** and stores metrics
-
-### 3. New Passing Criteria
-
-```python
-# OLD
-passed = (sharpe >= 1.5 and profit_factor >= 1.5)
-
-# NEW
-passed = (apex_best_pr >= 0.50)  # At least 50% pass rate in best phase
-```
-
-### 4. Database Schema
-
-**New columns in `runs` table:**
-- `apex_phase1_pr90` - Phase 1 pass rate (90-day)
-- `apex_phase1_contracts` - Optimal contract size for Phase 1
-- `apex_phase1_avg_days` - Average days to pass Phase 1
-- `apex_phase2_pr90` - Phase 2 pass rate (90-day)
-- `apex_phase2_contracts` - Optimal contract size for Phase 2
-- `apex_phase2_avg_days` - Average days to pass Phase 2
-- `apex_phase3_pr365` - Phase 3 pass rate (365-day)
-- `apex_phase3_contracts` - Optimal contract size for Phase 3
-- `apex_phase3_avg_days` - Average days to pass Phase 3
-- `apex_best_phase` - Which phase (1, 2, or 3) has highest pass rate
-- `apex_best_pr` - Pass rate for best phase
-
-**New columns in `winners` table:**
-- `apex_phase` - Best phase for this strategy
-- `apex_pass_rate` - Pass rate for that phase
-- `apex_contracts` - Recommended contract size
-- `apex_avg_days` - Average days to pass
+### 3. Pass Rate Calculation
+For each starting date in the lookback period:
+1. Simulate Apex rules from that date forward
+2. Track success/failure
+3. Calculate percentage of successful simulations
 
 ---
 
-## Deployment Instructions
+## Database Schema
 
-### Step 1: Run Database Migration
-
-SSH to VPS and run the migration:
-
-```bash
-ssh dora
-cd ~/live/ralph-trades-v3
-PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f scripts/migrate_apex_columns.sql
+### runs table columns
+```sql
+apex_phase1_pr90      REAL    -- Phase 1 pass rate (90-day)
+apex_phase1_contracts REAL    -- Optimal contracts for Phase 1
+apex_phase1_avg_days  REAL    -- Average days to pass Phase 1
+apex_phase2_pr90      REAL    -- Phase 2 pass rate (90-day)
+apex_phase2_contracts REAL    -- Optimal contracts for Phase 2
+apex_phase2_avg_days  REAL    -- Average days to pass Phase 2
+apex_phase3_pr365     REAL    -- Phase 3 pass rate (365-day)
+apex_phase3_contracts REAL    -- Optimal contracts for Phase 3
+apex_phase3_avg_days  REAL    -- Average days to pass Phase 3
+apex_best_phase       INTEGER -- 1, 2, or 3
+apex_best_pr          REAL    -- Best phase pass rate
+apex_potential_score  REAL    -- Continuous score (0-300)
 ```
 
-**Expected output:**
-```
-ALTER TABLE
-ALTER TABLE
-CREATE INDEX
-CREATE INDEX
-...
-CREATE VIEW
-```
-
-### Step 2: Verify Migration
-
-```bash
-PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
-SELECT column_name, data_type 
-FROM information_schema.columns 
-WHERE table_name = 'runs' AND column_name LIKE 'apex%'
-ORDER BY column_name;
-"
-```
-
-**Expected:** 11 rows showing apex_* columns
-
-### Step 3: Restart Engine
-
-```bash
-ssh dora
-bash ~/live/ralph-trades-v3/scripts/restart_all.sh
-```
-
-### Step 4: Monitor Logs
-
-```bash
-ssh dora
-tail -f /tmp/ralph-engine.log | grep -E '(apex|WINNER)'
-```
-
-**Expected output:**
-```
-apex_evaluated strategy=trend instrument=NQ best_phase=1 best_pr=0.673
-WINNER_FOUND strategy=trend instrument=NQ sharpe=2.1 apex_phase=1 apex_pr=0.673
-```
-
-### Step 5: Verify Data
-
-After 10-20 runs, check that Apex metrics are being saved:
-
-```bash
-PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
-SELECT 
-    COUNT(*) as total_runs,
-    COUNT(*) FILTER (WHERE apex_best_pr IS NOT NULL) as runs_with_apex,
-    COUNT(*) FILTER (WHERE apex_best_pr > 0.50) as apex_passable,
-    ROUND(AVG(apex_best_pr) * 100, 1) as avg_apex_pr_pct
-FROM runs
-WHERE run_timestamp > NOW() - INTERVAL '1 hour';
-"
-```
-
-**Expected:**
-```
- total_runs | runs_with_apex | apex_passable | avg_apex_pr_pct 
-------------+----------------+---------------+-----------------
-         20 |             20 |             3 |            34.2
+### winners table columns
+```sql
+apex_phase      INTEGER  -- Best phase for this strategy
+apex_pass_rate  REAL     -- Pass rate for that phase
+apex_contracts  REAL     -- Recommended contract size
+apex_avg_days   REAL     -- Average days to pass
 ```
 
 ---
 
-## New Queries
+## API Endpoints
 
-### Top Apex Winners by Phase
+```
+GET /api/stats
+  - Returns apex_phase1_pass_rate, apex_phase2_pass_rate, apex_phase3_pass_rate
+  - Returns apex_winners count (score >= 200)
+
+GET /api/runs
+  - Includes all apex_* columns
+  - Filters by apex_potential_score IS NOT NULL
+
+GET /api/winners
+  - Includes apex_phase, apex_pass_rate, apex_contracts
+```
+
+---
+
+## Backfill Command
+
+If existing runs have NULL `apex_potential_score`:
 
 ```sql
--- Phase 1 Leaderboard
-SELECT * FROM apex_leaderboard WHERE apex_phase = 1 LIMIT 10;
-
--- Phase 2 Leaderboard
-SELECT * FROM apex_leaderboard WHERE apex_phase = 2 LIMIT 10;
-
--- Phase 3 Leaderboard
-SELECT * FROM apex_leaderboard WHERE apex_phase = 3 LIMIT 10;
+UPDATE runs SET apex_potential_score = 
+  COALESCE(apex_phase1_pr90, 0) * 100 + 
+  COALESCE(apex_phase2_pr90, 0) * 100 + 
+  COALESCE(apex_phase3_pr365, 0) * 100
+WHERE apex_potential_score IS NULL;
 ```
-
-### Apex Heatmaps
-
-```sql
--- Phase 1 Heatmap
-SELECT * FROM apex_heatmap_phase1 ORDER BY avg_pr90_pct DESC;
-
--- Phase 2 Heatmap
-SELECT * FROM apex_heatmap_phase2 ORDER BY avg_pr90_pct DESC;
-
--- Phase 3 Heatmap
-SELECT * FROM apex_heatmap_phase3 ORDER BY avg_pr365_pct DESC;
-```
-
-### Best Strategies for Each Instrument
-
-```sql
-SELECT 
-    instrument_id,
-    strategy_type_id,
-    apex_phase,
-    apex_pass_rate,
-    apex_contracts,
-    apex_avg_days,
-    created_at
-FROM winners
-WHERE apex_pass_rate > 0.60
-ORDER BY instrument_id, apex_pass_rate DESC;
-```
-
----
-
-## Expected Outcomes
-
-### Immediate (First Hour)
-- ✅ All runs have Apex metrics
-- ✅ Fewer strategies pass (stricter filter)
-- ✅ Winners show phase and pass rate
-
-### Short-Term (First Day)
-- ✅ 5-10% of runs pass Apex filter (vs 17% with old filter)
-- ✅ Winners are concentrated in Phase 1 (easiest to pass)
-- ✅ Contract sizes optimized per strategy
-
-### Long-Term (First Week)
-- ✅ Leaderboard shows deployable strategies
-- ✅ Can export winners directly to Apex accounts
-- ✅ No more "looks good but fails Apex" surprises
-
----
-
-## Troubleshooting
-
-### Issue: No Apex metrics in database
-
-**Check:**
-```bash
-tail -100 /tmp/ralph-engine.log | grep apex
-```
-
-**Possible causes:**
-1. Migration didn't run → Re-run migration script
-2. Engine not restarted → Run `restart_all.sh`
-3. Backtest not returning trades → Check `run_backtest()` returns `trades` key
-
-### Issue: All strategies failing Apex filter
-
-**Check:**
-```sql
-SELECT 
-    MAX(apex_best_pr) as best_pr,
-    AVG(apex_best_pr) as avg_pr
-FROM runs
-WHERE apex_best_pr IS NOT NULL;
-```
-
-**If avg_pr < 0.20:**
-- Mock data might be too random
-- Adjust contract size options in `apex.py`
-- Lower threshold temporarily to 0.30 for testing
-
-### Issue: Apex evaluation taking too long
-
-**Check execution time:**
-```sql
-SELECT AVG(execution_time_ms) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 hour';
-```
-
-**If > 5000ms:**
-- Reduce contract_options in `ApexPhaseSimulator.optimize_for_phase()`
-- Reduce lookback_days (currently 30, 90, 365)
-
----
-
-## Next Steps (V4 Roadmap)
-
-1. **Dashboard Redesign** - Show Phase 1/2/3 metrics instead of Sharpe
-2. **Telegram Notifications** - Alert when Apex-passable strategy found
-3. **Google Sheets Integration** - Auto-populate leaderboard
-4. **NinjaScript Generator** - Auto-generate code for winners
-5. **Live Deployment** - One-click deploy to Apex account
-
----
-
-## Files Changed
-
-### New Files
-- `engine/src/core/__init__.py` - Core module exports
-- `engine/src/core/apex.py` - ApexPhaseSimulator implementation
-- `scripts/migrate_apex_columns.sql` - Database migration
-- `docs/APEX_INTEGRATION.md` - This file
-
-### Modified Files
-- `engine/src/main.py` - Integrated Apex evaluation into main loop
-- `engine/src/database/models.py` - Added Apex columns to Run and Winner models
-
-### Database Changes
-- 11 new columns in `runs` table
-- 4 new columns in `winners` table
-- 4 new views: `apex_leaderboard`, `apex_heatmap_phase1/2/3`
-- Updated `heatmap_data` view with Apex metrics
 
 ---
 
 ## Performance Impact
 
-**Before Apex Integration:**
-- ~4.5 backtests/second
-- ~100ms per backtest
+| Metric | Without Apex | With Apex |
+|--------|--------------|-----------|
+| Backtests/second | ~5.0 | ~4.0 |
+| Time per backtest | ~100ms | ~200ms |
+| Apex overhead | 0ms | ~100ms |
 
-**After Apex Integration:**
-- ~3.5 backtests/second (estimated)
-- ~150-200ms per backtest (due to Apex simulation)
-
-**Mitigation:**
-- Apex simulation is highly optimized (Numba JIT)
-- Only runs on strategies that pass quick hurdle
-- Can be disabled by setting `apex_enabled=False` in config
+The Apex simulator is highly optimized with Numba JIT compilation.
 
 ---
 
-## Success Metrics
+## Files
 
-Track these to measure Apex integration success:
-
-```sql
--- Daily Apex Stats
-SELECT 
-    DATE(run_timestamp) as date,
-    COUNT(*) as total_runs,
-    COUNT(*) FILTER (WHERE apex_best_pr > 0.50) as apex_passable,
-    ROUND(AVG(apex_best_pr) * 100, 1) as avg_pr_pct,
-    COUNT(DISTINCT strategy_type_id || instrument_id) as unique_combos_tested
-FROM runs
-WHERE run_timestamp > NOW() - INTERVAL '7 days'
-GROUP BY DATE(run_timestamp)
-ORDER BY date DESC;
-```
-
-**Target Metrics:**
-- Apex passable rate: 5-10% of all runs
-- Average PR: 30-40% across all runs
-- Winners per day: 2-5 Apex-validated strategies
+| File | Purpose |
+|------|---------|
+| `engine/src/core/apex.py` | ApexPhaseSimulator class |
+| `engine/src/database/models.py` | Run and Winner ORM models |
+| `api/src/index.ts` | API endpoints with Apex data |
 
 ---
 
-**Status:** ✅ READY FOR DEPLOYMENT  
-**Next Action:** Run migration on VPS and restart engine
+**Status:** DEPLOYED  
+**Current Stats:** 4,453 runs, 196 apex winners

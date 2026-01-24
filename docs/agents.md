@@ -152,4 +152,84 @@ ssh dora "cd ~/live/ralph-trades-v3 && bash scripts/restart_all.sh"
 - [ ] Phase 6: Live Execution Bridge
 
 ---
+
+## 8. Operations Runbook (AI Agent Quick Reference)
+
+**IMPORTANT:** Before debugging any production issue, read this section first.
+
+### SSH Access
+```bash
+# SSH hostname is "dora" (configured in ~/.ssh/config)
+ssh dora
+
+# WRONG: These will fail
+# ssh vps
+# ssh 69.30.247.103  # Works but use hostname for consistency
+```
+
+### Quick Health Check
+```bash
+# Run this ONE command to check everything:
+ssh dora "cd ~/live/ralph-trades-v3 && echo '=== ENGINE ===' && pgrep -f 'python -m src.main' && echo 'Running' || echo 'NOT RUNNING' && echo '=== RECENT RUNS ===' && PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -c \"SELECT COUNT(*) || ' runs in last 5 min' FROM runs WHERE run_timestamp > NOW() - INTERVAL '5 minutes';\""
+```
+
+### Engine Management
+
+**Start Engine:**
+```bash
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.main >> engine.log 2>&1 &"
+```
+
+**Stop Engine:**
+```bash
+ssh dora "pkill -f 'python -m src.main'"
+```
+
+**Check Engine Logs:**
+```bash
+# Correct log location (NOT /tmp/ralph-engine.log)
+ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log"
+
+# Search for errors
+ssh dora "tail -500 ~/live/ralph-trades-v3/engine/engine.log | grep -iE 'error|failed|exception'"
+
+# Watch live (with grep for important events)
+ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log | grep -E 'WINNER|error|apex'"
+```
+
+### Database Quick Queries
+```bash
+# Recent runs with Apex data
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT run_timestamp, strategy_type_id, instrument_id, apex_best_pr FROM runs ORDER BY run_timestamp DESC LIMIT 5;\""
+
+# Winner count
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT COUNT(*) FROM winners;\""
+
+# Check schema (verify columns exist)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT column_name FROM information_schema.columns WHERE table_name = 'runs' AND column_name LIKE 'apex%' ORDER BY column_name;\""
+```
+
+### Common Failure Modes
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| `ModuleNotFoundError: pandas` | venv not activated | Use `source .venv/bin/activate` before starting |
+| Engine running but no DB writes | DB connection failed | Check `POSTGRES_PASSWORD=ralph` is set |
+| Dashboard empty | Engine died | Check engine process, restart if needed |
+| Deploy script fails "Expected 11 columns" | Schema has 12 columns now | Ignore - validation is outdated |
+| `ssh vps` fails | Wrong hostname | Use `ssh dora` |
+
+### File Locations
+
+| What | VPS Path |
+|------|----------|
+| Project Root | `~/live/ralph-trades-v3` |
+| Engine | `~/live/ralph-trades-v3/engine/` |
+| Engine venv | `~/live/ralph-trades-v3/engine/.venv/` |
+| Engine Log | `~/live/ralph-trades-v3/engine/engine.log` |
+| Data Cache | `~/vault/Trading/data/cache/` |
+| API | `~/live/ralph-trades-v3/api/` |
+| Dashboard | `~/live/ralph-trades-v3/dashboard/` |
+
+---
 **End of Context.**
