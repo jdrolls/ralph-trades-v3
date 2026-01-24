@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.3.0  
+**Version:** 3.4.1  
 **Last Updated:** 2026-01-24
 
 ---
@@ -9,11 +9,11 @@
 
 Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
-1. **Remembers** every backtest (successes AND failures)
-2. **Learns** which strategies work in which market conditions
-3. **Adapts** its search using Bayesian Optimization and Thompson Sampling
+1. **Discovers** promising strategies via sparse grid search
+2. **Refines** winners with dense ±30% local optimization
+3. **Learns** which strategies work in which market conditions
 4. **Validates** winners against Apex Trader Funding evaluation criteria
-5. **Calculates** continuous potential scores for gradient-based optimization
+5. **Analyzes** parameter sensitivity (robust vs fragile)
 
 ---
 
@@ -108,6 +108,13 @@ Continuous score (0-300) combining all phase pass rates:
 apex_potential_score = phase1_pr90*100 + phase2_pr90*100 + phase3_pr365*100
 ```
 
+### 6. Winner Refinement (V3.4.1)
+High-scoring winners (score >= 60) trigger refinement:
+- Dense grid search ±30% around winning parameters
+- Tests 175-875 additional combinations per winner
+- Calculates sensitivity and robustness metrics
+- Identifies fragile vs robust strategies
+
 ---
 
 ## Dashboard Pages
@@ -158,7 +165,9 @@ ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTG
 
 ## Key Documentation
 
+- `docs/INDEX.md` - **Documentation index (start here)**
 - `docs/PROJECT_OVERVIEW.md` - Full architecture
+- `docs/REFINEMENT.md` - Winner refinement phase (V3.4.1)
 - `docs/APEX_INTEGRATION.md` - Apex evaluation details
 - `docs/INFRASTRUCTURE.md` - VPS and deployment
 - `docs/V4_ROADMAP.md` - Future enhancements

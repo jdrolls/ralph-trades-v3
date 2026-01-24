@@ -29,7 +29,7 @@ STRATEGY_TYPES = {
             "orb_min": {
                 "type": "int",
                 "min": 1,
-                "max": 120,
+                "max": 180,  # Extended from 120 for longer ranges
                 "description": "Opening range duration in minutes",
             },
             "start_hour": {
@@ -42,13 +42,13 @@ STRATEGY_TYPES = {
             "tp_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000 for refinement
                 "description": "Take profit in ticks (0 = exit on close)",
             },
             "sl_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000 for refinement
                 "description": "Stop loss in ticks (0 = exit on close)",
             },
             "exit_on_close": {
@@ -65,26 +65,26 @@ STRATEGY_TYPES = {
         "parameter_schema": {
             "fast": {
                 "type": "int",
-                "min": 5,
-                "max": 100,
+                "min": 3,  # Extended from 5 for faster MAs
+                "max": 150,  # Extended from 100 for refinement
                 "description": "Fast MA period",
             },
             "slow": {
                 "type": "int",
-                "min": 20,
-                "max": 300,
+                "min": 10,  # Extended from 20 for shorter ranges
+                "max": 400,  # Extended from 300 for refinement
                 "description": "Slow MA period",
             },
             "tp_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Stop loss in ticks",
             },
             "exit_on_close": {
@@ -101,26 +101,26 @@ STRATEGY_TYPES = {
         "parameter_schema": {
             "window": {
                 "type": "int",
-                "min": 10,
-                "max": 200,
+                "min": 5,  # Extended from 10 for shorter lookbacks
+                "max": 250,  # Extended from 200 for refinement
                 "description": "Lookback period",
             },
             "dev": {
                 "type": "float",
-                "min": 1.0,
-                "max": 4.0,
+                "min": 0.5,  # Extended from 1.0 for tighter bands
+                "max": 5.0,  # Extended from 4.0 for refinement
                 "description": "Standard deviation multiplier",
             },
             "tp_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Stop loss in ticks",
             },
             "exit_on_close": {
@@ -137,20 +137,20 @@ STRATEGY_TYPES = {
         "parameter_schema": {
             "window": {
                 "type": "int",
-                "min": 5,
-                "max": 200,
+                "min": 3,  # Extended from 5 for shorter channels
+                "max": 250,  # Extended from 200 for refinement
                 "description": "Channel lookback period",
             },
             "tp_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 2000,
+                "max": 3000,  # Extended from 2000
                 "description": "Stop loss in ticks",
             },
             "exit_on_close": {
@@ -167,20 +167,20 @@ STRATEGY_TYPES = {
         "parameter_schema": {
             "dist_ticks": {
                 "type": "int",
-                "min": 20,
-                "max": 500,
+                "min": 10,  # Extended from 20 for tighter triggers
+                "max": 600,  # Extended from 500 for refinement
                 "description": "Distance from VA in ticks to trigger",
             },
             "tp_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 500,
+                "max": 600,  # Extended from 500
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
                 "min": 0,
-                "max": 500,
+                "max": 600,  # Extended from 500
                 "description": "Stop loss in ticks",
             },
             "exit_on_close": {

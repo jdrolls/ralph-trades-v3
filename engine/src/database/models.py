@@ -149,6 +149,12 @@ class Run(Base):
     apex_phase3_consistency_margin: Mapped[Optional[float]] = mapped_column(Float)
     apex_phase3_mini_cycles: Mapped[Optional[float]] = mapped_column(Float)
 
+    # V3.4.1 Refinement tracking
+    refinement_parent_id: Mapped[Optional[UUID]] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("runs.id")
+    )
+    is_refinement: Mapped[bool] = mapped_column(Boolean, default=False)
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
     engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
@@ -247,6 +253,16 @@ class Winner(Base):
     apex_avg_days: Mapped[Optional[float]] = mapped_column(Float)
 
     status: Mapped[str] = mapped_column(String, default="discovered")
+
+    # V3.4.1 Refinement status and sensitivity
+    sensitivity_scores: Mapped[Optional[dict]] = mapped_column(JSONB)
+    refinement_status: Mapped[str] = mapped_column(String, default="pending")
+    refined_run_id: Mapped[Optional[UUID]] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("runs.id")
+    )
+    refined_improvement_pct: Mapped[Optional[float]] = mapped_column(Float)
+    robustness_score: Mapped[Optional[float]] = mapped_column(Float)
+    critical_params: Mapped[Optional[list]] = mapped_column(ARRAY(String))
 
     ninja_script: Mapped[Optional[str]] = mapped_column(Text)
 

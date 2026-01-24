@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.3.0 (Apex Edition)  
+**Version:** 3.4.1 (Refinement Edition)  
 **Status:** Production Ready  
 **Last Updated:** 2026-01-24
 
@@ -13,6 +13,14 @@ Ralph V3 is a **self-learning strategy discovery engine** for futures trading th
 ### Key Innovation
 
 Unlike traditional backtesting systems that test strategies against generic metrics (Sharpe ratio, profit factor), Ralph V3 evaluates every strategy against **real Apex Trader Funding Phase 1, 2, and 3 requirements**, ensuring that discovered strategies are immediately deployable to funded accounts.
+
+### V3.4.1 Features
+
+- **Two-Phase Optimization:** Sparse discovery + dense refinement
+- **Winner Refinement:** ±30% local search around high-scoring strategies
+- **Sensitivity Analysis:** Track parameter robustness vs fragility
+- **Session Variants:** Test London (3am), NY (9am), Noon (12pm) sessions
+- **Extended Parameters:** Wider ranges for fine-tuning
 
 ---
 
@@ -62,6 +70,8 @@ Unlike traditional backtesting systems that test strategies against generic metr
 - Deflated Sharpe Ratio validation
 - Deduplication via parameter hashing
 - Data Lake (Parquet storage for all trades)
+- **Refinement Optimizer (V3.4.1)** - dense local search for winners
+- **Sensitivity Analysis (V3.4.1)** - parameter robustness tracking
 
 **Performance:**
 - 3.5-4.5 backtests/second

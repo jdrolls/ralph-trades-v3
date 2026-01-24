@@ -493,6 +493,121 @@ app.get('/api/apex/phase3', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// REFINEMENT (V3.4.1)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Queue a winner for refinement
+app.post('/api/winners/:id/refine', async (c) => {
+  const id = c.req.param('id');
+  
+  // Update winner refinement status
+  const result = await sql`
+    UPDATE winners 
+    SET refinement_status = 'pending'
+    WHERE id = ${id}
+    RETURNING id, refinement_status
+  `;
+  
+  if (result.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  
+  return c.json({ 
+    success: true, 
+    message: 'Winner queued for refinement',
+    winner_id: id,
+    status: 'pending'
+  });
+});
+
+// Get refinement status for a winner
+app.get('/api/winners/:id/refinement', async (c) => {
+  const id = c.req.param('id');
+  
+  // Get winner with refinement info
+  const winners = await sql`
+    SELECT 
+      w.id,
+      w.refinement_status,
+      w.sensitivity_scores,
+      w.robustness_score,
+      w.critical_params,
+      w.refined_run_id,
+      w.refined_improvement_pct
+    FROM winners w
+    WHERE w.id = ${id}
+  `;
+  
+  if (winners.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  
+  const winner = winners[0];
+  
+  // Get refinement runs if any
+  const refinementRuns = await sql`
+    SELECT 
+      r.id,
+      r.parameters,
+      r.optimization_score,
+      r.phase1_score,
+      r.phase2_score,
+      r.phase3_score,
+      r.sharpe_ratio,
+      r.net_profit,
+      r.run_timestamp
+    FROM runs r
+    WHERE r.refinement_parent_id = (
+      SELECT run_id FROM winners WHERE id = ${id}
+    )
+    ORDER BY r.optimization_score DESC
+    LIMIT 50
+  `;
+  
+  return c.json({
+    ...winner,
+    refinement_runs: refinementRuns,
+    total_refinement_runs: refinementRuns.length
+  });
+});
+
+// Get all winners pending refinement
+app.get('/api/refinement/queue', async (c) => {
+  const winners = await sql`
+    SELECT 
+      w.id,
+      w.name,
+      w.strategy_type_id,
+      w.instrument_id,
+      w.apex_pass_rate,
+      w.sharpe_ratio,
+      w.refinement_status,
+      w.created_at
+    FROM winners w
+    WHERE w.refinement_status = 'pending'
+    ORDER BY w.apex_pass_rate DESC
+    LIMIT 100
+  `;
+  
+  return c.json(winners);
+});
+
+// Get refinement statistics
+app.get('/api/refinement/stats', async (c) => {
+  const stats = await sql`
+    SELECT 
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'pending') as pending,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress') as in_progress,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed') as completed,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'skipped') as skipped,
+      (SELECT AVG(refined_improvement_pct) FROM winners WHERE refined_improvement_pct IS NOT NULL) as avg_improvement,
+      (SELECT AVG(robustness_score) FROM winners WHERE robustness_score IS NOT NULL) as avg_robustness
+  `;
+  
+  return c.json(stats[0]);
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // INSTRUMENTS & STRATEGIES
 // ═══════════════════════════════════════════════════════════════════════════
 

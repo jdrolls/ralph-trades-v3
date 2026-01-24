@@ -26,9 +26,58 @@ function DownloadButton({ type, id, runId }: { type: string; id: string; runId?:
   );
 }
 
+function RefineButton({ id, status, onRefine }: { id: string; status?: string; onRefine: (id: string) => void }) {
+  const isDisabled = status === 'in_progress' || status === 'completed';
+  
+  const getStatusColor = () => {
+    switch(status) {
+      case 'completed': return 'bg-green-900/30 text-green-400 border-green-700';
+      case 'in_progress': return 'bg-yellow-900/30 text-yellow-400 border-yellow-700';
+      case 'pending': return 'bg-blue-900/30 text-blue-400 border-blue-700';
+      default: return 'bg-ralph-bg text-ralph-muted border-ralph-border hover:bg-ralph-accent/10 hover:border-ralph-accent hover:text-ralph-text';
+    }
+  };
+  
+  const getLabel = () => {
+    switch(status) {
+      case 'completed': return 'Refined';
+      case 'in_progress': return 'Refining...';
+      case 'pending': return 'Queued';
+      default: return 'Refine';
+    }
+  };
+  
+  return (
+    <button
+      onClick={() => !isDisabled && onRefine(id)}
+      disabled={isDisabled}
+      className={`text-[10px] px-2 py-1 border rounded transition-colors font-mono uppercase ${getStatusColor()} ${isDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}
+    >
+      {getLabel()}
+    </button>
+  );
+}
+
 export default function WinnersPage() {
   const [winners, setWinners] = useState<Winner[]>([]);
   const [loading, setLoading] = useState(true);
+
+  const handleRefine = async (id: string) => {
+    try {
+      const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+      const response = await fetch(`${base}/api/winners/${id}/refine`, {
+        method: 'POST',
+      });
+      if (response.ok) {
+        // Update local state to show pending status
+        setWinners(prev => prev.map(w => 
+          w.id === id ? { ...w, refinement_status: 'pending' } as Winner : w
+        ));
+      }
+    } catch (error) {
+      console.error('Failed to queue refinement:', error);
+    }
+  };
 
   useEffect(() => {
     async function loadWinners() {
@@ -64,6 +113,7 @@ export default function WinnersPage() {
               <th className="text-right py-3 px-4">Sharpe</th>
               <th className="text-right py-3 px-4">Passed Phases</th>
               <th className="text-right py-3 px-4">30d / 90d / 365d</th>
+              <th className="text-right py-3 px-4">Robustness</th>
               <th className="text-right py-3 px-4">Created</th>
               <th className="text-right py-3 px-4">Actions</th>
             </tr>
@@ -134,11 +184,29 @@ export default function WinnersPage() {
                         <span className={pr90 && pr90 > 0.5 ? "text-ralph-success" : ""}> {pr90 ? (pr90 * 100).toFixed(0) : '-'}</span> / 
                         <span className={pr365 && pr365 > 0.5 ? "text-ralph-success" : ""}> {pr365 ? (pr365 * 100).toFixed(0) : '-'}</span>
                     </td>
+                    <td className="text-right py-3 px-4">
+                      {(winner as any).robustness_score != null ? (
+                        <span className={`font-mono text-xs ${
+                          (winner as any).robustness_score >= 0.7 ? 'text-green-400' :
+                          (winner as any).robustness_score >= 0.4 ? 'text-yellow-400' :
+                          'text-red-400'
+                        }`}>
+                          {((winner as any).robustness_score * 100).toFixed(0)}%
+                        </span>
+                      ) : (
+                        <span className="text-ralph-muted text-xs">-</span>
+                      )}
+                    </td>
                     <td className="text-right py-3 px-4 text-ralph-muted text-xs">
                       {new Date(winner.created_at).toLocaleDateString()}
                     </td>
                     <td className="text-right py-3 px-4">
                       <div className="flex justify-end space-x-2">
+                        <RefineButton 
+                          id={winner.id} 
+                          status={(winner as any).refinement_status}
+                          onRefine={handleRefine}
+                        />
                         <DownloadButton type="csv" id={winner.id} runId={winner.run_id} />
                         <DownloadButton type="cs" id={winner.id} />
                         <DownloadButton type="md" id={winner.id} />
@@ -149,7 +217,7 @@ export default function WinnersPage() {
               })
             ) : (
               <tr>
-                <td colSpan={7} className="py-12 text-center text-ralph-muted">
+                <td colSpan={8} className="py-12 text-center text-ralph-muted">
                   No winners yet. Keep searching!
                 </td>
               </tr>

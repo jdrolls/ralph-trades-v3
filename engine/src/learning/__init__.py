@@ -10,6 +10,18 @@ from .dsr import (
     apply_dsr_confidence,
     get_dsr_confidence,
 )
+from .refinement import (
+    RefinementOptimizer,
+    RefinementResult,
+    create_refinement_grid_from_preset,
+)
+from .sensitivity import (
+    SensitivityProfile,
+    calculate_robustness_score,
+    identify_critical_params,
+    create_sensitivity_profile,
+    sensitivity_from_refinement_results,
+)
 
 __all__ = [
     "RegimeDetector",
@@ -24,4 +36,13 @@ __all__ = [
     "quick_hurdle",
     "apply_dsr_confidence",
     "get_dsr_confidence",
+    # V3.4.1 Refinement
+    "RefinementOptimizer",
+    "RefinementResult",
+    "create_refinement_grid_from_preset",
+    "SensitivityProfile",
+    "calculate_robustness_score",
+    "identify_critical_params",
+    "create_sensitivity_profile",
+    "sensitivity_from_refinement_results",
 ]
