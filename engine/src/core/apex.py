@@ -6,15 +6,25 @@ Updated for V3.2:
 - Phase 1: Sprint (1 day allowed, hit target fast)
 - Phase 2: PA Builder (8 days min, consistency)
 - Phase 3: Income (Survival mode, consistency)
+
+Updated for V3.5:
+- Uses tradeable days instead of days with trades for accurate time estimates
+- Phase scoring penalizes low-frequency strategies appropriately
 """
 
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from numba import njit
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from dataclasses import dataclass
 import structlog
+
+from src.utils.trading_calendar import (
+    count_trading_days,
+    get_trading_days,
+    estimate_calendar_days_for_trading_days,
+)
 
 log = structlog.get_logger()
 
@@ -41,78 +51,109 @@ class PhaseWeights:
             self.phase3 /= total
 
 
-def calculate_phase1_score(apex_result: dict) -> float:
+def calculate_phase1_score(
+    apex_result: dict, trades_per_tradeable_day: float = 1.0
+) -> float:
     """
     Calculate Phase 1 (Sprint) score (0-100).
 
     Optimizes for: Fast achievement of $3,000 target.
 
+    V3.5 UPDATE: Uses tradeable days instead of days with trades.
+    A strategy that only trades once per week will take ~5x longer
+    in actual calendar time than its "avg_days" suggests.
+
     Components:
     - Base score (0-80): 90-day pass rate
-    - Speed bonus (0-20): Fewer days = higher score
+    - Speed bonus (0-20): Fewer tradeable days = higher score
 
     Args:
         apex_result: Dict containing phase1 metrics from Apex evaluation.
                     Must have phase1.pr90 and phase1.avg_days
+        trades_per_tradeable_day: Trade frequency (1.0 = trades daily)
 
     Returns:
         Score from 0-100
     """
     phase1 = apex_result.get("phase1", {})
     pr90 = phase1.get("pr90", 0.0)
-    avg_days = phase1.get("avg_days", 30.0)
+    avg_days_with_trades = phase1.get("avg_days", 30.0)
+
+    # V3.5: Calculate expected tradeable days based on frequency
+    if "avg_tradeable_days" in phase1:
+        expected_tradeable_days = phase1["avg_tradeable_days"]
+    else:
+        freq = (
+            min(trades_per_tradeable_day, 1.0) if trades_per_tradeable_day > 0 else 0.01
+        )
+        expected_tradeable_days = avg_days_with_trades / freq
 
     # Core score from pass rate (0-80)
     base_score = pr90 * 80.0
 
-    # Speed bonus: fewer days = higher score (max +20)
-    # Baseline: 30 days. Each day faster = +1 point, capped at 20
-    speed_bonus = max(0.0, min(20.0, 30.0 - avg_days))
+    # Speed bonus: fewer tradeable days = higher score (max +20)
+    speed_bonus = max(-10.0, min(20.0, 30.0 - expected_tradeable_days))
 
-    return base_score + speed_bonus
+    return max(0.0, base_score + speed_bonus)
 
 
-def calculate_phase2_score(apex_result: dict) -> float:
+def calculate_phase2_score(
+    apex_result: dict, trades_per_tradeable_day: float = 1.0
+) -> float:
     """
     Calculate Phase 2 (PA Builder) score (0-100).
 
     Optimizes for: Consistent profit accumulation with 30% rule compliance.
 
+    V3.5 UPDATE: Uses tradeable days instead of days with trades.
+
     Components:
     - Base score (0-70): 90-day pass rate
     - Consistency bonus (0-20): Margin above 30% rule
-    - Efficiency bonus (0-10): Faster completion
+    - Efficiency bonus (0-10): Faster completion in tradeable days
 
     Args:
         apex_result: Dict containing phase2 metrics from Apex evaluation.
+        trades_per_tradeable_day: Trade frequency (1.0 = trades daily)
 
     Returns:
         Score from 0-100
     """
     phase2 = apex_result.get("phase2", {})
     pr90 = phase2.get("pr90", 0.0)
-    avg_days = phase2.get("avg_days", 30.0)
+    avg_days_with_trades = phase2.get("avg_days", 30.0)
     consistency_margin = phase2.get("consistency_margin", 0.0)
+
+    # V3.5: Calculate expected tradeable days
+    if "avg_tradeable_days" in phase2:
+        expected_tradeable_days = phase2["avg_tradeable_days"]
+    else:
+        freq = (
+            min(trades_per_tradeable_day, 1.0) if trades_per_tradeable_day > 0 else 0.01
+        )
+        expected_tradeable_days = avg_days_with_trades / freq
 
     # Base score from pass rate (0-70)
     base_score = pr90 * 70.0
 
     # Consistency bonus: how much buffer above 30% rule (0-20)
-    # consistency_margin is 0-1 where 0.2 means 20% buffer
     consistency_bonus = min(20.0, consistency_margin * 100.0)
 
-    # Efficiency bonus: faster completion (0-10)
-    # Baseline: 30 days. Each 3 days faster = +1 point
-    efficiency_bonus = max(0.0, min(10.0, (30.0 - avg_days) / 3.0))
+    # Efficiency bonus: faster completion in tradeable days (0-10)
+    efficiency_bonus = max(-5.0, min(10.0, (30.0 - expected_tradeable_days) / 3.0))
 
-    return base_score + consistency_bonus + efficiency_bonus
+    return max(0.0, base_score + consistency_bonus + efficiency_bonus)
 
 
-def calculate_phase3_score(apex_result: dict) -> float:
+def calculate_phase3_score(
+    apex_result: dict, trades_per_tradeable_day: float = 1.0
+) -> float:
     """
     Calculate Phase 3 (Income) score (0-100).
 
     Optimizes for: Sustainable $800 mini-cycle completion over 365 days.
+
+    V3.5 UPDATE: Low frequency strategies are penalized for cycle completion.
 
     Components:
     - Base score (0-60): 365-day pass rate
@@ -121,6 +162,7 @@ def calculate_phase3_score(apex_result: dict) -> float:
 
     Args:
         apex_result: Dict containing phase3 metrics from Apex evaluation.
+        trades_per_tradeable_day: Trade frequency (for potential penalty)
 
     Returns:
         Score from 0-100
@@ -134,29 +176,42 @@ def calculate_phase3_score(apex_result: dict) -> float:
     base_score = pr365 * 60.0
 
     # Cycle bonus: more mini-cycles = more income extracted (0-30)
-    # 3 points per cycle, capped at 30
     cycle_bonus = min(30.0, mini_cycles * 3.0)
 
     # Consistency bonus (0-10)
     consistency_bonus = min(10.0, consistency_margin * 50.0)
 
-    return base_score + cycle_bonus + consistency_bonus
+    # V3.5: Frequency penalty for very low frequency strategies
+    if trades_per_tradeable_day < 0.2:
+        cycle_bonus *= 0.5
+
+    return max(0.0, base_score + cycle_bonus + consistency_bonus)
 
 
-def calculate_all_phase_scores(apex_result: dict) -> dict:
+def calculate_all_phase_scores(
+    apex_result: dict, trades_per_tradeable_day: float = 1.0
+) -> dict:
     """
     Calculate scores for all three phases.
 
+    V3.5 UPDATE: Now accepts trades_per_tradeable_day for frequency-aware scoring.
+
     Args:
         apex_result: Full Apex evaluation result with phase1, phase2, phase3.
+        trades_per_tradeable_day: Trade frequency (1.0 = trades daily)
 
     Returns:
-        Dict with phase1, phase2, phase3 scores (0-100 each)
+        Dict with phase1, phase2, phase3 scores (0-100 each) and total (0-300)
     """
+    p1 = calculate_phase1_score(apex_result, trades_per_tradeable_day)
+    p2 = calculate_phase2_score(apex_result, trades_per_tradeable_day)
+    p3 = calculate_phase3_score(apex_result, trades_per_tradeable_day)
+
     return {
-        "phase1": calculate_phase1_score(apex_result),
-        "phase2": calculate_phase2_score(apex_result),
-        "phase3": calculate_phase3_score(apex_result),
+        "phase1": p1,
+        "phase2": p2,
+        "phase3": p3,
+        "total": p1 + p2 + p3,
     }
 
 
