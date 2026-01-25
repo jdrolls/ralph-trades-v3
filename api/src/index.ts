@@ -690,7 +690,7 @@ app.get('/api/leaderboard', async (c) => {
           CASE 
             WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
               AND r.backtest_end > r.backtest_start 
-            THEN r.total_trades::float / NULLIF(EXTRACT(EPOCH FROM (r.backtest_end - r.backtest_start)) / 86400, 0)
+            THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
             ELSE NULL 
           END as trades_per_day,
           r.apex_potential_score as optimization_score,
@@ -738,7 +738,7 @@ app.get('/api/leaderboard', async (c) => {
           CASE 
             WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
               AND r.backtest_end > r.backtest_start 
-            THEN r.total_trades::float / NULLIF(EXTRACT(EPOCH FROM (r.backtest_end - r.backtest_start)) / 86400, 0)
+            THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
             ELSE NULL 
           END as trades_per_day
         FROM winners w
