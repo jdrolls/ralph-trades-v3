@@ -1106,8 +1106,54 @@ class RalphEngine:
                     # STAGE 1: Quick single backtest (no jitter)
                     result = self.run_backtest(strategy_type, instrument, params)
 
+                    # V3.4.3 FIX: Save failed runs instead of skipping
                     if not result or "sharpe_ratio" not in result:
-                        log.debug("empty_result", strategy=strategy_type["id"])
+                        execution_time_ms = int(
+                            (datetime.now() - start_ms).total_seconds() * 1000
+                        )
+                        # Create minimal result for failed run
+                        empty_result = {
+                            "net_profit": 0.0,
+                            "sharpe_ratio": 0.0,
+                            "sortino_ratio": 0.0,
+                            "max_drawdown": 0.0,
+                            "max_drawdown_pct": 0.0,
+                            "total_trades": 0,
+                            "win_rate": 0.0,
+                            "avg_trade_value": 0.0,
+                            "profit_factor": 0.0,
+                            "apex": None,
+                            "apex_best_phase": None,
+                            "apex_best_pr": None,
+                            "apex_potential_score": 0.0,
+                            "phase1_score": 0.0,
+                            "phase2_score": 0.0,
+                            "phase3_score": 0.0,
+                            "optimization_score": 0.0,
+                            "dsr_confidence": 1.0,
+                            "phase_weights": None,
+                        }
+                        log.debug("empty_result_saved", strategy=strategy_type["id"])
+                        self.save_run(
+                            strategy_type=strategy_type,
+                            instrument=instrument,
+                            params=params,
+                            regime_id=regime_id,
+                            result=empty_result,
+                            passed=False,
+                            failure_reason="No trades generated",
+                            execution_time_ms=execution_time_ms,
+                        )
+                        # Still update optimizer with zero score
+                        optimizer.record(params, 0.0)
+                        self.bandit.update(
+                            strategy_type_id, instrument["id"], regime_id, False
+                        )
+                        self.update_bandit_in_db(
+                            strategy_type_id, instrument["id"], regime_id, False
+                        )
+                        self.runs_this_session += 1
+                        self.increment_global_trials()
                         continue
 
                     quick_sharpe = result.get("sharpe_ratio", 0)
@@ -1125,9 +1171,54 @@ class RalphEngine:
                                 strategy_type, instrument, params
                             )
                             if not result or "sharpe_ratio" not in result:
-                                log.debug(
-                                    "robust_empty_result", strategy=strategy_type["id"]
+                                # V3.4.3 FIX: Save failed robust run
+                                execution_time_ms = int(
+                                    (datetime.now() - start_ms).total_seconds() * 1000
                                 )
+                                empty_result = {
+                                    "net_profit": 0.0,
+                                    "sharpe_ratio": 0.0,
+                                    "sortino_ratio": 0.0,
+                                    "max_drawdown": 0.0,
+                                    "max_drawdown_pct": 0.0,
+                                    "total_trades": 0,
+                                    "win_rate": 0.0,
+                                    "avg_trade_value": 0.0,
+                                    "profit_factor": 0.0,
+                                    "apex": None,
+                                    "apex_best_phase": None,
+                                    "apex_best_pr": None,
+                                    "apex_potential_score": 0.0,
+                                    "phase1_score": 0.0,
+                                    "phase2_score": 0.0,
+                                    "phase3_score": 0.0,
+                                    "optimization_score": 0.0,
+                                    "dsr_confidence": 1.0,
+                                    "phase_weights": None,
+                                }
+                                log.debug(
+                                    "robust_empty_result_saved",
+                                    strategy=strategy_type["id"],
+                                )
+                                self.save_run(
+                                    strategy_type=strategy_type,
+                                    instrument=instrument,
+                                    params=params,
+                                    regime_id=regime_id,
+                                    result=empty_result,
+                                    passed=False,
+                                    failure_reason="No trades in robust backtest",
+                                    execution_time_ms=execution_time_ms,
+                                )
+                                optimizer.record(params, 0.0)
+                                self.bandit.update(
+                                    strategy_type_id, instrument["id"], regime_id, False
+                                )
+                                self.update_bandit_in_db(
+                                    strategy_type_id, instrument["id"], regime_id, False
+                                )
+                                self.runs_this_session += 1
+                                self.increment_global_trials()
                                 continue
                             log.debug(
                                 "tiered_passed_stage2",
@@ -1149,7 +1240,53 @@ class RalphEngine:
                             strategy_type, instrument, params
                         )
                         if not result or "sharpe_ratio" not in result:
-                            log.debug("empty_result", strategy=strategy_type["id"])
+                            # V3.4.3 FIX: Save failed run
+                            execution_time_ms = int(
+                                (datetime.now() - start_ms).total_seconds() * 1000
+                            )
+                            empty_result = {
+                                "net_profit": 0.0,
+                                "sharpe_ratio": 0.0,
+                                "sortino_ratio": 0.0,
+                                "max_drawdown": 0.0,
+                                "max_drawdown_pct": 0.0,
+                                "total_trades": 0,
+                                "win_rate": 0.0,
+                                "avg_trade_value": 0.0,
+                                "profit_factor": 0.0,
+                                "apex": None,
+                                "apex_best_phase": None,
+                                "apex_best_pr": None,
+                                "apex_potential_score": 0.0,
+                                "phase1_score": 0.0,
+                                "phase2_score": 0.0,
+                                "phase3_score": 0.0,
+                                "optimization_score": 0.0,
+                                "dsr_confidence": 1.0,
+                                "phase_weights": None,
+                            }
+                            log.debug(
+                                "empty_result_saved", strategy=strategy_type["id"]
+                            )
+                            self.save_run(
+                                strategy_type=strategy_type,
+                                instrument=instrument,
+                                params=params,
+                                regime_id=regime_id,
+                                result=empty_result,
+                                passed=False,
+                                failure_reason="No trades generated",
+                                execution_time_ms=execution_time_ms,
+                            )
+                            optimizer.record(params, 0.0)
+                            self.bandit.update(
+                                strategy_type_id, instrument["id"], regime_id, False
+                            )
+                            self.update_bandit_in_db(
+                                strategy_type_id, instrument["id"], regime_id, False
+                            )
+                            self.runs_this_session += 1
+                            self.increment_global_trials()
                             continue
 
                     execution_time_ms = int(
