@@ -74,6 +74,12 @@ class WorkerCoordinator:
         self.target_discovery = n_workers
         self.target_refinement = 0
 
+        # V3.5: Auto-robustness mode switching
+        self.auto_robustness = True
+        self.robustness_check_interval = 60  # seconds
+        self.unvalidated_threshold = 5  # Switch to refinement when N winners pending
+        self.last_robustness_check = time.time()
+
     def read_mode_file(self) -> Dict[str, Any]:
         """Read the mode configuration file."""
         try:
@@ -322,6 +328,8 @@ class WorkerCoordinator:
                 # Periodically check for mode changes
                 if time.time() - last_mode_check >= mode_check_interval:
                     self.check_and_adjust_workers()
+                    # V3.5: Auto-robustness mode switching
+                    self.auto_adjust_mode()
                     last_mode_check = time.time()
 
                 time.sleep(1)
@@ -369,6 +377,98 @@ class WorkerCoordinator:
             "total": len(self.all_workers),
             "alive": sum(1 for p in self.all_workers if p.is_alive()),
         }
+
+    # ========== V3.5: Auto-Robustness Mode Switching ==========
+
+    def check_unvalidated_winners(self) -> int:
+        """Count winners without robustness validation."""
+        try:
+            from src.config import get_settings
+            from sqlalchemy import create_engine, text
+
+            settings = get_settings()
+            engine = create_engine(settings.database_url)
+            with engine.connect() as conn:
+                result = conn.execute(
+                    text("""
+                    SELECT COUNT(*) FROM winners 
+                    WHERE robustness_validated = FALSE 
+                    AND created_at > NOW() - INTERVAL '7 days'
+                """)
+                )
+                return result.scalar() or 0
+        except Exception as e:
+            log.warning("failed_to_check_unvalidated_winners", error=str(e))
+            return 0
+
+    def auto_adjust_mode(self):
+        """Automatically switch between discovery and refinement modes."""
+        if not self.auto_robustness:
+            return
+
+        # Only check periodically
+        if time.time() - self.last_robustness_check < self.robustness_check_interval:
+            return
+
+        self.last_robustness_check = time.time()
+        unvalidated = self.check_unvalidated_winners()
+
+        if unvalidated >= self.unvalidated_threshold:
+            if self.current_mode != "refinement":
+                log.info(
+                    "auto_switching_to_refinement",
+                    unvalidated_winners=unvalidated,
+                    threshold=self.unvalidated_threshold,
+                )
+                # Keep 2 discovery workers, rest on refinement
+                self.target_discovery = min(2, self.n_workers)
+                self.target_refinement = self.n_workers - self.target_discovery
+                self.current_mode = "refinement"
+                self._save_mode_file()
+                self._rebalance_workers()
+        else:
+            if self.current_mode != "discovery":
+                log.info("auto_switching_to_discovery", unvalidated_winners=unvalidated)
+                self.target_discovery = self.n_workers
+                self.target_refinement = 0
+                self.current_mode = "discovery"
+                self._save_mode_file()
+                self._rebalance_workers()
+
+    def _save_mode_file(self):
+        """Save current mode to file for external visibility."""
+        from datetime import datetime
+
+        MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(MODE_FILE, "w") as f:
+            json.dump(
+                {
+                    "mode": self.current_mode,
+                    "discovery_workers": self.target_discovery,
+                    "refinement_workers": self.target_refinement,
+                    "auto_robustness": self.auto_robustness,
+                    "updated_at": datetime.now().isoformat(),
+                },
+                f,
+                indent=2,
+            )
+
+    def _rebalance_workers(self):
+        """Rebalance workers after mode change."""
+        # Adjust discovery workers
+        self._adjust_workers(
+            self.discovery_workers,
+            self.target_discovery,
+            self._spawn_discovery_worker,
+            "discovery",
+        )
+        # Adjust refinement workers
+        self._adjust_workers(
+            self.refinement_workers,
+            self.target_refinement,
+            self._spawn_refinement_worker,
+            "refinement",
+        )
 
 
 def main():
