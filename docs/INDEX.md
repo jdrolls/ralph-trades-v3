@@ -1,9 +1,18 @@
 # Ralph Trades V3 Documentation Index
 
 **Version:** 3.4.3  
-**Last Updated:** 2026-01-24
+**Last Updated:** 2026-01-25
 
 ---
+
+## Operations (Start Here)
+
+| Document | Purpose |
+|----------|---------|
+| [RUNBOOK.md](RUNBOOK.md) | **Operations playbook - start/stop/monitor/troubleshoot** |
+| [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference and common queries |
+| [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and fixes |
+| [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
 
 ## Core Documentation
 
@@ -11,7 +20,6 @@
 |----------|---------|
 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Architecture, components, data flow |
 | [QUICKSTART.md](QUICKSTART.md) | Getting started guide |
-| [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | Deployment and VPS setup |
 
 ## Feature Documentation
 

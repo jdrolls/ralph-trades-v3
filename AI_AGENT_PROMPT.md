@@ -1,4 +1,4 @@
-# AI Agent Starting Prompt
+# AI Agent Starting Prompt - Ralph Trades V3
 
 **Use this prompt when handing off Ralph Trades V3 to a new AI agent:**
 
@@ -8,108 +8,180 @@ I'm taking over development of **Ralph Trades V3**, a self-learning strategy dis
 
 ## Current State
 
-- **Version:** 3.3.0 (Apex Edition with Real Data)
-- **Status:** Production - Engine running on VPS
-- **VPS:** dora (69.30.247.103) - Ralph V3 with Apex integration
+- **Version:** 3.4.3 (Parallel Performance Edition)
+- **Status:** Production - Coordinator + 5 workers running on VPS
+- **VPS:** dora (69.30.247.103)
 - **SSH:** `ssh dora` (configured in ~/.ssh/config)
 
 ## Quick Health Check (Run First!)
+
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3 && pgrep -f 'python.*src.main' && echo 'Engine: OK' || echo 'Engine: DOWN'"
+# Check if coordinator is running (should see 6 processes: 1 coord + 5 workers)
+ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+
+# Check run rate (should be 30-60 runs/min)
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';\""
+
+# Check winner rate
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT COUNT(*) FROM runs WHERE failure_reason IS NULL AND run_timestamp > NOW() - INTERVAL '1 hour';\""
 ```
 
 ## What I've Read
 
 I've reviewed the following documentation:
 1. `docs/PROJECT_OVERVIEW.md` - Complete architecture and concepts
-2. `docs/DEVELOPER_HANDOFF.md` - Current state and next steps
-3. `docs/AI_AGENT_ONBOARDING.md` - AI agent briefing
-4. `QUICK_REFERENCE.md` - Commands and queries
+2. `docs/RUNBOOK.md` - **Operations playbook (START HERE for ops)**
+3. `docs/DATABASE_REFERENCE.md` - Schema and common queries
+4. `docs/KNOWN_ISSUES.md` - Bugs and their fixes
+5. `docs/PLAN_v3-4-3.md` - V3.4.3 implementation details
 
 ## What I Understand
 
 Ralph V3 is a machine learning-powered strategy discovery engine that:
-- Uses Thompson Sampling for strategy selection
-- Uses Bayesian Optimization for parameter search
+- Uses **Thompson Sampling** for strategy selection
+- Uses **Bayesian Optimization** for parameter search
+- Runs **5 parallel workers** via a coordinator process
+- Uses **tiered evaluation** (quick filter → robust → Apex)
 - Evaluates strategies against Apex Trader Funding Phase 1, 2, 3 requirements
-- Runs continuously at 3.5-4.0 backtests/second
-- Stores all results in PostgreSQL with 15 Apex-specific columns
+- Stores all results in PostgreSQL
 
-**Key Innovation:** Every strategy is tested against real Apex evaluation rules, ensuring winners are immediately deployable to funded accounts.
+**Key V3.4.3 Features:**
+- Parallel workers (5x throughput)
+- Tiered evaluation (3.5x compute savings)
+- Constrained parameter ranges (tp_ticks: 4-200, sl_ticks: 4-100)
+- 1,180+ winners/hour production rate
 
-## My Immediate Tasks
+## Architecture
 
-### Task 1: Deploy Apex Integration to VPS ⏳
-**Priority:** HIGH  
-**Time:** 10 minutes  
-**Reference:** `docs/DEVELOPER_HANDOFF.md` → "Step 2"
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    RALPH V3.4.3 PARALLEL                        │
+├─────────────────────────────────────────────────────────────────┤
+│                                                                 │
+│   ┌─────────────────────────────────────────────────────────┐   │
+│   │                     COORDINATOR                         │   │
+│   │   - Spawns/monitors 5 workers                           │   │
+│   │   - Handles graceful shutdown                           │   │
+│   └─────────────────────────────────────────────────────────┘   │
+│                              │                                  │
+│        ┌─────────┬───────────┼───────────┬─────────┐            │
+│        ▼         ▼           ▼           ▼         ▼            │
+│   ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐        │
+│   │Worker 1│ │Worker 2│ │Worker 3│ │Worker 4│ │Worker 5│        │
+│   │ Bandit │ │ Bandit │ │ Bandit │ │ Bandit │ │ Bandit │        │
+│   │Optimize│ │Optimize│ │Optimize│ │Optimize│ │Optimize│        │
+│   └────┬───┘ └────┬───┘ └────┬───┘ └────┬───┘ └────┬───┘        │
+│        └──────────┴──────────┼──────────┴──────────┘            │
+│                              ▼                                  │
+│                    ┌─────────────────┐                          │
+│                    │   PostgreSQL    │                          │
+│                    │  (pool_size=20) │                          │
+│                    └─────────────────┘                          │
+└─────────────────────────────────────────────────────────────────┘
+```
 
+## Key Commands
+
+### Start Engine
 ```bash
 ssh dora
-cd ~/live/ralph-trades-v3
-git pull  # Get latest code
-bash scripts/deploy_apex_integration.sh
+cd ~/live/ralph-trades-v3/engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
 ```
 
-**This will:**
-1. Backup database
-2. Run migration (add 15 Apex columns)
-3. Restart all services
-4. Verify Apex metrics are being saved
-
-**Verification:**
+### Stop Engine
 ```bash
-# Check logs for Apex evaluations
-ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log | grep apex"
-
-# Check database for Apex data
-ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT COUNT(*) FROM runs WHERE apex_best_pr IS NOT NULL;\""
+ssh dora "pkill -f coordinator"
 ```
 
-### Task 2: Begin V4 Dashboard Redesign 📊
-**Priority:** MEDIUM  
-**Time:** 1 week  
-**Reference:** `docs/DEVELOPER_HANDOFF.md` → "Phase 1: Dashboard Redesign"
+### View Logs
+```bash
+ssh dora "tail -f /tmp/ralph-coordinator.log"
+```
 
-**Goal:** Show Apex metrics instead of Sharpe metrics
+### Database Access
+```bash
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph"
+```
 
-**Subtasks:**
-1. Update main dashboard (`dashboard/src/app/page.tsx`)
-   - Replace "Pass Rate" with "Apex Phase 1/2/3 Pass Rates"
-   - Show contract size recommendations
+## CRITICAL: Workers Cache Data
 
-2. Update winners page (`dashboard/src/app/winners/page.tsx`)
-   - Show `apex_phase`, `apex_pass_rate`, `apex_contracts`
-   - Add filters for phase (1, 2, or 3)
+**Workers cache instruments and parameter schemas at startup.** After ANY change to:
+- `instruments` table (e.g., disabling an instrument)
+- `strategy_types.parameter_schema` (e.g., changing ranges)
 
-3. Update heatmap page (`dashboard/src/app/heatmap/page.tsx`)
-   - Create 3 separate heatmaps (one per phase)
-   - Use `apex_heatmap_phase1/2/3` views
+You MUST:
+1. Kill coordinator: `pkill -f coordinator`
+2. If schema change: `TRUNCATE optimizer_state`
+3. Restart coordinator
 
-4. Create new `/apex` page (`dashboard/src/app/apex/page.tsx`)
-   - Phase 1/2/3 leaderboards
-   - Contract size recommendations
+See `docs/RUNBOOK.md` for full procedures.
 
-## Questions I Have
+## Database Quick Reference
 
-1. Should I deploy Apex integration immediately, or wait for your approval?
-2. For the dashboard redesign, should I keep the old Sharpe-based views or completely replace them?
-3. Are there any specific Apex metrics you want prioritized in the dashboard?
+| Query | Command |
+|-------|---------|
+| Total runs | `SELECT COUNT(*) FROM runs;` |
+| Winners | `SELECT COUNT(*) FROM runs WHERE failure_reason IS NULL;` |
+| Failure breakdown | `SELECT failure_reason, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '10 min' GROUP BY 1 ORDER BY 2 DESC;` |
+| Active instruments | `SELECT id, active FROM instruments ORDER BY active DESC;` |
+
+See `docs/DATABASE_REFERENCE.md` for full schema and queries.
+
+## Known Issues
+
+1. **Currency futures disabled** - 6E, 6J, 6A, M6E have wrong tick dynamics for current params
+2. **Workers don't hot-reload** - Must restart after DB changes
+3. **numpy serialization** - Fixed in V3.4.3, but if you see it, pull latest code
+
+See `docs/KNOWN_ISSUES.md` for full list and fixes.
+
+## Key Files
+
+| File | Purpose |
+|------|---------|
+| `engine/src/coordinator.py` | Parallel worker coordinator |
+| `engine/src/main.py` | Main engine with RalphEngine class |
+| `engine/src/core/apex.py` | Apex phase simulation |
+| `engine/src/learning/bayesian.py` | Bayesian optimizer |
+| `engine/src/config.py` | Configuration and env vars |
+| `docs/RUNBOOK.md` | Operations playbook |
+| `docs/DATABASE_REFERENCE.md` | Schema reference |
+| `docs/KNOWN_ISSUES.md` | Bug tracker |
+
+## Current Metrics (as of 2026-01-25)
+
+| Metric | Value |
+|--------|-------|
+| Total Runs | 20,000+ |
+| Total Winners | 1,700+ |
+| Runs/hour | 3,500+ |
+| Winners/hour | 1,180+ |
+| CPU Utilization | 100% |
+| Active Workers | 5 |
+| Active Instruments | 13 |
+| No-trades Rate | ~29% |
 
 ## How I'll Proceed
 
-1. **First:** Deploy Apex integration to VPS and verify it's working
-2. **Then:** Start dashboard redesign, beginning with main dashboard page
-3. **Throughout:** Commit and push after every significant change
-4. **Finally:** Test thoroughly before marking tasks complete
+1. **First:** Run health check to verify system is running
+2. **If issues:** Check `docs/KNOWN_ISSUES.md` before debugging
+3. **For operations:** Use `docs/RUNBOOK.md` procedures
+4. **For DB queries:** Use `docs/DATABASE_REFERENCE.md`
+5. **After changes:** Commit, push, and update docs
 
-## Resources I'll Reference
+## VPS Credentials
 
-- **Documentation:** `docs/` folder (especially PROJECT_OVERVIEW.md and DEVELOPER_HANDOFF.md)
-- **Code:** `engine/src/core/apex.py` for Apex simulator logic
-- **Database:** `scripts/migrate_apex_columns.sql` for schema
-- **Queries:** `QUICK_REFERENCE.md` for common SQL queries
+| Field | Value |
+|-------|-------|
+| Host | dora (69.30.247.103) |
+| SSH | `ssh dora` |
+| DB Host | localhost:5432 |
+| DB Name | ralph |
+| DB User | ralph |
+| DB Password | ralph |
 
 ---
 
-**Ready to start. Please confirm I should proceed with Task 1 (Deploy Apex Integration).**
+**Ready to assist. What would you like me to work on?**

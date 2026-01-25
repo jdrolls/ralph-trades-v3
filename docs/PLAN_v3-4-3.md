@@ -1,8 +1,8 @@
 # Ralph Trades V3.4.3 - Parallel Performance Edition
 
-**Branch:** `feature/v3.4.3-parallel-performance`  
+**Branch:** `main` (merged from feature/v3.4.3-parallel-performance)  
 **Created:** 2026-01-24  
-**Status:** IN PROGRESS
+**Status:** COMPLETE - Deployed to production
 
 ---
 
@@ -382,15 +382,38 @@ All changes are additive; the original `main.py` entry point still works.
 | Wrong TP/SL values | Code used `params.get("tp")` but optimizer sends `tp_ticks` | Support both keys with fallback |
 | 89% no-trades rate | Schema allowed 0-3000 tick range (unrealistic) | Constrained to tp:4-200, sl:4-100 |
 | Low CPU usage | Running 2x `main.py` instead of coordinator | `python -m src.coordinator --workers 5` |
+| numpy int64 serialization | scikit-optimize returns numpy types, not JSON serializable | Added `convert_numpy_types()` wrapper |
+| Currency futures 100% fail | tp_ticks ranges wrong for FX tick dynamics | Disabled 6E, 6J, 6A, M6E |
 
-#### Final Metrics
+#### Final Metrics (2026-01-25)
 
 | Metric | Before | After | Target |
 |--------|--------|-------|--------|
 | Workers | 2 | 6 (coord+5) | 5 |
 | CPU | 63% | 100% | 80% |
-| No-trades rate | 89% | 38% | <20% |
-| Winners/hour | 0 | 270 | 36 |
+| No-trades rate | 89% | 29% | <20% |
+| Winners/hour | 0 | 1,180 | 36 |
+| Runs/hour | - | 3,560 | 1,800 |
+| Active instruments | 17 | 13 | - |
+
+---
+
+## Documentation Created (2026-01-25)
+
+Post-deployment retrospective identified documentation gaps. Created:
+
+| Document | Purpose |
+|----------|---------|
+| `docs/RUNBOOK.md` | Operations playbook for start/stop/monitor |
+| `docs/DATABASE_REFERENCE.md` | Schema and common queries |
+| `docs/KNOWN_ISSUES.md` | Bug tracker and fixes |
+| `AI_AGENT_PROMPT.md` | Updated for V3.4.3 context |
+
+These address ~45 minutes of friction in debugging sessions from:
+- Unknown database schema (required repeated `\d table`)
+- Worker caching behavior (discovered through trial and error)
+- Missing restart procedures after DB changes
+- Undocumented known issues
 
 ---
 

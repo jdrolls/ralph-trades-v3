@@ -1,0 +1,208 @@
+# Ralph Trades V3 - Known Issues
+
+**Version:** 3.4.3  
+**Last Updated:** 2026-01-25
+
+This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
+
+---
+
+## Fixed Issues
+
+### 1. numpy int64 JSON Serialization Error
+
+**Status:** FIXED in V3.4.3 (commit `21f1d34`)
+
+**Symptom:**
+```
+sqlalchemy.exc.PendingRollbackError: Object of type int64 is not JSON serializable
+```
+Coordinator crashes when saving optimizer states.
+
+**Root Cause:**
+scikit-optimize returns numpy types (`np.int64`, `np.float64`) in `best_params`. PostgreSQL JSONB column can't serialize numpy types.
+
+**Fix:**
+Added `convert_numpy_types()` wrapper before saving `best_params` in `main.py:934`.
+
+**If you see this:** Pull latest code and restart.
+
+---
+
+### 2. Tiered Evaluation Skipping save_run()
+
+**Status:** FIXED in V3.4.3 (commit `3125110`)
+
+**Symptom:**
+Runs with no trades aren't saved to database. Appears as if runs are happening but database count isn't increasing.
+
+**Root Cause:**
+In tiered evaluation, when `run_backtest()` returned empty (no trades), code hit `continue` statement before calling `save_run()`.
+
+**Fix:**
+Added `save_run()` with `passed=False` and `failure_reason="No trades generated"` before each `continue` in tiered evaluation sections.
+
+---
+
+### 3. Parameter Key Mismatch (tp vs tp_ticks)
+
+**Status:** FIXED in V3.4.3 (commit `ddaab29`)
+
+**Symptom:**
+Backtests always use default TP/SL values (40/20) regardless of optimizer suggestions.
+
+**Root Cause:**
+Code used `params.get("tp", 40)` but Bayesian optimizer sends `tp_ticks`. Keys didn't match.
+
+**Fix:**
+```python
+tp = int(params.get("tp_ticks", params.get("tp", 40)))
+sl = int(params.get("sl_ticks", params.get("sl", 20)))
+```
+
+---
+
+### 4. Parameter Schema Ranges Too Large
+
+**Status:** FIXED in V3.4.3 (commit `2e81378`)
+
+**Symptom:**
+89% of runs fail with "No trades generated". Optimizer suggests values like `tp_ticks: 1500`.
+
+**Root Cause:**
+Strategy schemas allowed `tp_ticks: max=3000` (750 points on ES = $37,500 move). Bayesian optimizer explored this unrealistic space, suggesting values that would never trigger.
+
+**Fix:**
+Updated all strategy_types:
+- `tp_ticks`: max 3000 → 200, min 0 → 4
+- `sl_ticks`: max 3000 → 100, min 0 → 4
+
+Also truncated `optimizer_state` to force fresh learning.
+
+---
+
+### 5. Workers Not Picking Up Database Changes
+
+**Status:** BY DESIGN - Documented
+
+**Symptom:**
+Changed `instruments.active = false` but disabled instruments still appear in runs.
+
+**Root Cause:**
+Workers cache instruments, strategies, and parameter schemas at startup for performance. They don't re-query on every run.
+
+**Fix:**
+After ANY change to `instruments` or `strategy_types` tables:
+1. Kill coordinator: `pkill -f coordinator`
+2. If schema change: `TRUNCATE optimizer_state`
+3. Restart: `python3 -m src.coordinator --workers 5`
+
+---
+
+## Current Issues
+
+### 1. Currency Futures 100% No-Trades Rate
+
+**Status:** WORKAROUND (disabled instruments)
+
+**Symptom:**
+6E, 6J, 6A, M6E instruments have 100% "No trades generated" failure rate.
+
+**Root Cause:**
+tp_ticks/sl_ticks ranges (4-200, 4-100) are calibrated for index futures tick sizes. Currency futures have very different tick dynamics:
+- ES: tick_size = 0.25, so 200 ticks = 50 points
+- 6E: tick_size = 0.00005, so 200 ticks = 0.01 (10 pips)
+
+200 ticks on 6E is too small for any meaningful TP target.
+
+**Workaround:**
+Disabled these instruments: `UPDATE instruments SET active = false WHERE id IN ('6E.v.0', '6J.v.0', '6A.v.0', 'M6E.v.0');`
+
+**Proper Fix (TODO):**
+Implement instrument-specific parameter ranges or convert to points instead of ticks.
+
+---
+
+### 2. High No-Trades Rate on Certain Combos
+
+**Status:** MONITORING
+
+**Symptom:**
+- donchian + ZN: ~90% no-trades
+- va + ZB/CL: ~60-70% no-trades
+
+**Root Cause:**
+Different instruments have different volatility patterns. Parameter ranges that work for ES/NQ don't work for bonds/commodities.
+
+**Potential Fixes:**
+1. Disable problematic instruments
+2. Create instrument-family-specific parameter ranges
+3. Let Bayesian optimizer learn (it will naturally avoid these)
+
+---
+
+### 3. No-Trades Rate Above 20% Target
+
+**Status:** ACCEPTABLE (29%)
+
+**Symptom:**
+Overall no-trades rate is 29%, above the 20% target.
+
+**Root Cause:**
+Combination of:
+- donchian strategy (56% no-trades)
+- va strategy on non-index instruments (47% no-trades)
+
+**Mitigation:**
+Winners per hour (1,180) exceeds target (36) by 32x, so this is acceptable. The Bayesian optimizer will learn to avoid unproductive parameter regions over time.
+
+---
+
+## Debugging Checklist
+
+When something goes wrong, check in order:
+
+1. **Are workers running?**
+   ```bash
+   ps aux | grep coordinator | grep -v grep
+   ```
+
+2. **Any errors in logs?**
+   ```bash
+   tail -100 /tmp/ralph-coordinator.log | grep -iE 'error|exception|fail'
+   ```
+
+3. **Is the database accessible?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
+   ```
+
+4. **Are runs being saved?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+     "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
+   ```
+
+5. **What's the failure distribution?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+     "SELECT failure_reason, COUNT(*) FROM runs 
+      WHERE run_timestamp > NOW() - INTERVAL '5 minutes' 
+      GROUP BY 1 ORDER BY 2 DESC;"
+   ```
+
+6. **Did you restart after DB changes?**
+   Workers cache instruments and schemas. Always restart after changes.
+
+---
+
+## Reporting New Issues
+
+When documenting a new issue, include:
+
+1. **Symptom:** What you observed
+2. **Root Cause:** Why it happened
+3. **Fix:** How to resolve it
+4. **Prevention:** How to avoid in future
+
+Add to this document and commit.

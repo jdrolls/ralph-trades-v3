@@ -1,0 +1,366 @@
+# Ralph Trades V3 - Operations Runbook
+
+**Version:** 3.4.3  
+**Last Updated:** 2026-01-25
+
+This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
+
+---
+
+## Quick Reference
+
+| Action | Command |
+|--------|---------|
+| SSH to VPS | `ssh dora` |
+| Check if running | `ps aux \| grep coordinator` |
+| Start engine | `python3 -m src.coordinator --workers 5` |
+| Stop engine | `pkill -f coordinator` |
+| View logs | `tail -f /tmp/ralph-coordinator.log` |
+| DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+---
+
+## Starting the Engine
+
+### Production Start (V3.4.3 Parallel Mode)
+
+```bash
+ssh dora
+cd ~/live/ralph-trades-v3/engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+```
+
+### Verify Start
+
+```bash
+# Check processes (should see 1 coordinator + 5 workers)
+ps aux | grep coordinator | grep -v grep
+
+# Check logs
+tail -20 /tmp/ralph-coordinator.log
+
+# Check run rate (wait 1 minute first)
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
+```
+
+---
+
+## Stopping the Engine
+
+### Graceful Stop
+
+```bash
+pkill -f coordinator
+```
+
+This sends SIGTERM to the coordinator, which:
+1. Stops accepting new work
+2. Waits for workers to finish current run
+3. Saves optimizer states to database
+4. Exits cleanly
+
+### Force Stop (if graceful fails)
+
+```bash
+pkill -9 -f coordinator
+pkill -9 -f 'src.main'
+```
+
+---
+
+## Restarting Workers
+
+**CRITICAL:** Workers cache instruments, strategies, and parameter schemas at startup. After ANY database change to these tables, you MUST restart:
+
+### After Changing `instruments` Table
+
+```bash
+# Example: Disable an instrument
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "UPDATE instruments SET active = false WHERE id = '6E.v.0';"
+
+# MUST RESTART - workers cache active instruments!
+pkill -f coordinator
+sleep 3
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+```
+
+### After Changing `strategy_types` Table
+
+```bash
+# Example: Update parameter schema
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "UPDATE strategy_types SET parameter_schema = ... WHERE id = 'orb';"
+
+# Clear optimizer state (old bounds are cached in Bayesian models)
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "TRUNCATE optimizer_state;"
+
+# MUST RESTART
+pkill -f coordinator
+# ... restart as above
+```
+
+### After Code Changes
+
+```bash
+# If you changed Python files, workers need restart
+scp local/file.py dora:~/live/ralph-trades-v3/engine/src/file.py
+# Or wait for Syncthing
+
+# Restart
+pkill -f coordinator
+# ... restart as above
+```
+
+---
+
+## Monitoring
+
+### Real-Time Stats
+
+```bash
+# Runs per minute
+watch -n 10 'PGPASSWORD="ralph" psql -h localhost -U ralph -d ralph -c \
+  "SELECT COUNT(*) as runs_last_min FROM runs WHERE run_timestamp > NOW() - INTERVAL '\''1 minute'\'';"'
+
+# Winners per hour
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT COUNT(*) as winners_last_hour FROM runs 
+   WHERE run_timestamp > NOW() - INTERVAL '1 hour' 
+   AND failure_reason IS NULL;"
+```
+
+### Failure Distribution
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT failure_reason, COUNT(*) FROM runs 
+   WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+   GROUP BY 1 ORDER BY 2 DESC LIMIT 10;"
+```
+
+### No-Trades Rate by Strategy
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT strategy_type_id, 
+          COUNT(*) as runs,
+          COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') as no_trades,
+          ROUND(100.0 * COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') / COUNT(*), 1) as pct
+   FROM runs 
+   WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+   GROUP BY 1 ORDER BY 4 DESC;"
+```
+
+### CPU and Memory
+
+```bash
+htop  # Interactive
+top -bn1 | head -15  # One-shot
+```
+
+### Database Connections
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT count(*) FROM pg_stat_activity WHERE datname = 'ralph';"
+```
+
+---
+
+## Common Issues
+
+### Issue: Workers Not Picking Up DB Changes
+
+**Symptom:** Changed `instruments.active` or `strategy_types.parameter_schema` but old values still used.
+
+**Cause:** Workers cache these at startup.
+
+**Fix:** Restart coordinator (see "Restarting Workers" above).
+
+### Issue: "No trades generated" Rate Too High
+
+**Symptom:** >30% of runs fail with "No trades generated"
+
+**Diagnostic:**
+```bash
+# Check which instruments are problematic
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT instrument_id, 
+          ROUND(100.0 * COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') / COUNT(*), 1) as no_trades_pct
+   FROM runs WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+   GROUP BY 1 ORDER BY 2 DESC;"
+```
+
+**Common Causes:**
+1. Currency futures (6E, 6J, etc.) have different tick dynamics - disable them
+2. Parameter schema ranges too wide - Bayesian explores unrealistic values
+3. Specific strategy+instrument combos don't work
+
+### Issue: Coordinator Crashes with JSON Serialization Error
+
+**Symptom:** Log shows `Object of type int64 is not JSON serializable`
+
+**Cause:** numpy types from scikit-optimize not converted before DB save.
+
+**Fix:** Fixed in V3.4.3 commit `21f1d34`. If you see this, pull latest code and restart.
+
+### Issue: Low Run Rate
+
+**Symptom:** <30 runs/minute with 5 workers
+
+**Diagnostic:**
+```bash
+# Check if workers are actually running
+ps aux | grep coordinator | wc -l  # Should be 6 (1 coord + 5 workers)
+
+# Check logs for errors
+tail -100 /tmp/ralph-coordinator.log | grep -i error
+```
+
+**Common Causes:**
+1. Only coordinator running, workers crashed - check logs
+2. Database contention - check `pg_stat_activity`
+3. Data loading bottleneck - first few minutes are slower
+
+---
+
+## Database Operations
+
+### Disable an Instrument
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "UPDATE instruments SET active = false WHERE id = 'INSTRUMENT_ID';"
+# THEN RESTART WORKERS
+```
+
+### Update Parameter Schema
+
+```bash
+# Example: Tighten tp_ticks range for orb strategy
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
+UPDATE strategy_types 
+SET parameter_schema = jsonb_set(
+  parameter_schema, 
+  '{tp_ticks}', 
+  '{\"max\": 100, \"min\": 8, \"type\": \"int\", \"description\": \"Take profit in ticks\"}'::jsonb
+)
+WHERE id = 'orb';"
+
+# Clear optimizer state so it learns new bounds
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_state;"
+
+# THEN RESTART WORKERS
+```
+
+### Check Active Instruments
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT id, symbol, active FROM instruments ORDER BY active DESC, id;"
+```
+
+### Check Parameter Schemas
+
+```bash
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT id, 
+          parameter_schema->'tp_ticks'->>'max' as tp_max,
+          parameter_schema->'sl_ticks'->>'max' as sl_max
+   FROM strategy_types;"
+```
+
+---
+
+## Deployment Checklist
+
+When deploying code changes:
+
+1. [ ] Commit and push locally
+2. [ ] Sync to VPS (Syncthing or `scp`)
+3. [ ] Stop coordinator: `pkill -f coordinator`
+4. [ ] If schema changes: run SQL migrations
+5. [ ] If schema changes: `TRUNCATE optimizer_state`
+6. [ ] Start coordinator: `python3 -m src.coordinator --workers 5`
+7. [ ] Verify: check logs, run rate, error rate
+
+---
+
+## Useful One-Liners
+
+```bash
+# Total runs all-time
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT COUNT(*) FROM runs;"
+
+# Total winners all-time
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT COUNT(*) FROM runs WHERE failure_reason IS NULL;"
+
+# Recent winners with details
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+  "SELECT strategy_type_id, instrument_id, sharpe_ratio, net_profit 
+   FROM runs WHERE failure_reason IS NULL 
+   ORDER BY run_timestamp DESC LIMIT 10;"
+
+# Check loaded instrument count in logs
+grep loaded_instruments /tmp/ralph-coordinator.log | tail -1
+
+# Check for any errors in last 100 log lines
+tail -100 /tmp/ralph-coordinator.log | grep -iE 'error|exception|fail'
+```
+
+---
+
+## Emergency Procedures
+
+### Complete System Reset
+
+If everything is broken:
+
+```bash
+# 1. Kill everything
+pkill -9 -f coordinator
+pkill -9 -f 'src.main'
+
+# 2. Clear optimizer state (fresh start)
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_state;"
+
+# 3. Verify database is healthy
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
+
+# 4. Start fresh
+cd ~/live/ralph-trades-v3/engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+```
+
+### Rollback to Single Worker Mode
+
+If parallel mode has issues:
+
+```bash
+pkill -f coordinator
+cd ~/live/ralph-trades-v3/engine
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.main
+```
+
+---
+
+## Environment Reference
+
+| Component | Value |
+|-----------|-------|
+| VPS IP | 69.30.247.103 |
+| VPS Hostname | dora |
+| Project Path | ~/live/ralph-trades-v3 |
+| Python venv | engine/.venv |
+| Log File | /tmp/ralph-coordinator.log |
+| DB Host | localhost:5432 |
+| DB Name | ralph |
+| DB User | ralph |
+| DB Password | ralph |

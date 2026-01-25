@@ -1,0 +1,356 @@
+# Ralph Trades V3 - Database Reference
+
+**Version:** 3.4.3  
+**Last Updated:** 2026-01-25
+
+Quick reference for database schema, common queries, and data patterns.
+
+---
+
+## Connection Details
+
+| Field | Value |
+|-------|-------|
+| Host | localhost (on VPS) |
+| Port | 5432 |
+| Database | ralph |
+| User | ralph |
+| Password | ralph |
+
+```bash
+# Connect
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph
+
+# One-liner query
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT ..."
+```
+
+---
+
+## Core Tables
+
+### `runs` - All backtest results
+
+The primary table. Every run (pass or fail) is recorded here.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | uuid | Primary key |
+| `strategy_type_id` | text | FK to strategy_types (e.g., 'orb', 'trend') |
+| `instrument_id` | text | FK to instruments (e.g., 'ES.v.0', 'MNQ.v.0') |
+| `parameters` | jsonb | Full parameter set including tp_ticks, sl_ticks |
+| `parameter_hash` | text | MD5 hash for deduplication |
+| `regime_id` | integer | FK to regimes |
+| `backtest_start` | date | Start of backtest period |
+| `backtest_end` | date | End of backtest period |
+| `run_timestamp` | timestamp | When the run was executed |
+| `net_profit` | real | Total profit in dollars |
+| `sharpe_ratio` | real | Risk-adjusted return |
+| `total_trades` | integer | Number of trades |
+| `win_rate` | real | Percentage of winning trades |
+| `profit_factor` | real | Gross profit / gross loss |
+| `max_drawdown` | real | Maximum drawdown in dollars |
+| `failure_reason` | text | **NULL = winner**, otherwise failure description |
+| `passed_filter` | boolean | Whether it passed all filters |
+| `apex_phase1_pr90` | real | Phase 1 pass rate at 90th percentile |
+| `apex_phase2_pr90` | real | Phase 2 pass rate |
+| `apex_phase3_pr365` | real | Phase 3 pass rate |
+| `apex_best_pr` | real | Best pass rate across all phases |
+| `apex_best_contracts` | integer | Optimal contract size |
+
+**Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
+
+### `instruments` - Tradable futures
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | text | Primary key (e.g., 'ES.v.0') |
+| `symbol` | text | Trading symbol (e.g., 'ES') |
+| `tick_size` | real | Minimum price movement |
+| `tick_value` | real | Dollar value per tick |
+| `point_value` | real | Dollar value per point |
+| `active` | boolean | **Workers filter by this at startup** |
+
+**CRITICAL:** Workers cache instruments at startup. After changing `active`, you MUST restart workers.
+
+### `strategy_types` - Strategy definitions
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | text | Primary key (e.g., 'orb', 'trend', 'va') |
+| `name` | text | Display name |
+| `parameter_schema` | jsonb | Defines valid parameter ranges |
+| `active` | boolean | Whether to include in discovery |
+
+**Parameter Schema Format:**
+```json
+{
+  "tp_ticks": {"min": 4, "max": 200, "type": "int", "description": "Take profit in ticks"},
+  "sl_ticks": {"min": 4, "max": 100, "type": "int", "description": "Stop loss in ticks"},
+  "window": {"min": 5, "max": 50, "type": "int", "description": "Lookback period"}
+}
+```
+
+**CRITICAL:** Workers cache parameter_schema at startup. After changes, truncate `optimizer_state` and restart.
+
+### `optimizer_state` - Bayesian optimizer persistence
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `strategy_type_id` | text | FK to strategy_types |
+| `instrument_id` | text | FK to instruments |
+| `regime_id` | integer | FK to regimes |
+| `model_pickle` | bytea | Serialized scikit-optimize model |
+| `observation_count` | integer | Number of observations |
+| `best_score` | real | Best score found |
+| `best_params` | jsonb | Best parameters found |
+| `exhausted` | boolean | Whether space is exhausted |
+
+**When to TRUNCATE:** After changing parameter_schema, the Bayesian models have stale bounds. Truncate to reset.
+
+### `regimes` - Market regime definitions
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `name` | text | Regime name (e.g., 'trending_up', 'ranging') |
+
+### `bandit_weights` - Thompson Sampling state
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `strategy_type_id` | text | FK to strategy_types |
+| `instrument_id` | text | FK to instruments |
+| `alpha` | real | Beta distribution alpha (successes + 1) |
+| `beta` | real | Beta distribution beta (failures + 1) |
+
+---
+
+## Common Queries
+
+### Health Check
+
+```sql
+-- Total runs
+SELECT COUNT(*) FROM runs;
+
+-- Total winners (failure_reason IS NULL)
+SELECT COUNT(*) FROM runs WHERE failure_reason IS NULL;
+
+-- Runs in last hour
+SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 hour';
+```
+
+### Failure Analysis
+
+```sql
+-- Failure distribution (last 10 min)
+SELECT failure_reason, COUNT(*) 
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+GROUP BY 1 ORDER BY 2 DESC 
+LIMIT 10;
+
+-- No-trades rate by strategy
+SELECT strategy_type_id, 
+       COUNT(*) as runs,
+       COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') as no_trades,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') / COUNT(*), 1) as pct
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+GROUP BY 1 ORDER BY 4 DESC;
+
+-- No-trades rate by instrument
+SELECT instrument_id, 
+       COUNT(*) as runs,
+       COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') as no_trades,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE failure_reason = 'No trades generated') / COUNT(*), 1) as pct
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '10 minutes' 
+GROUP BY 1 ORDER BY 4 DESC;
+```
+
+### Winner Analysis
+
+```sql
+-- Recent winners
+SELECT strategy_type_id, instrument_id, sharpe_ratio, net_profit, run_timestamp
+FROM runs 
+WHERE failure_reason IS NULL 
+ORDER BY run_timestamp DESC 
+LIMIT 10;
+
+-- Winners per hour
+SELECT COUNT(*) as winners_per_hour
+FROM runs 
+WHERE failure_reason IS NULL 
+  AND run_timestamp > NOW() - INTERVAL '1 hour';
+
+-- Best Apex pass rates
+SELECT strategy_type_id, instrument_id, apex_best_pr, apex_best_contracts
+FROM runs 
+WHERE failure_reason IS NULL AND apex_best_pr IS NOT NULL
+ORDER BY apex_best_pr DESC 
+LIMIT 10;
+```
+
+### Parameter Analysis
+
+```sql
+-- Check what tp_ticks values are being tried
+SELECT (parameters->>'tp_ticks')::int as tp_ticks, COUNT(*)
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '10 minutes'
+GROUP BY 1 ORDER BY 1;
+
+-- Check max sl_ticks being used
+SELECT MAX((parameters->>'sl_ticks')::int) as max_sl,
+       MAX((parameters->>'tp_ticks')::int) as max_tp
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '1 minute';
+
+-- Parameter ranges for winning runs
+SELECT 
+  MIN((parameters->>'tp_ticks')::int) as tp_min,
+  MAX((parameters->>'tp_ticks')::int) as tp_max,
+  MIN((parameters->>'sl_ticks')::int) as sl_min,
+  MAX((parameters->>'sl_ticks')::int) as sl_max
+FROM runs 
+WHERE failure_reason IS NULL 
+  AND run_timestamp > NOW() - INTERVAL '1 hour';
+```
+
+### Instrument Management
+
+```sql
+-- List all instruments with status
+SELECT id, symbol, active FROM instruments ORDER BY active DESC, id;
+
+-- Disable an instrument
+UPDATE instruments SET active = false WHERE id = '6E.v.0';
+
+-- Check tick sizes (important for parameter calibration)
+SELECT id, tick_size, tick_value, point_value FROM instruments WHERE active = true;
+```
+
+### Strategy Schema Management
+
+```sql
+-- View current parameter schemas
+SELECT id, 
+       parameter_schema->'tp_ticks'->>'max' as tp_max,
+       parameter_schema->'sl_ticks'->>'max' as sl_max
+FROM strategy_types;
+
+-- Update tp_ticks range
+UPDATE strategy_types 
+SET parameter_schema = jsonb_set(
+  parameter_schema, 
+  '{tp_ticks}', 
+  '{"max": 200, "min": 4, "type": "int", "description": "Take profit in ticks"}'::jsonb
+)
+WHERE id = 'orb';
+```
+
+### Optimizer State
+
+```sql
+-- Count optimizer states
+SELECT COUNT(*) FROM optimizer_state;
+
+-- Clear all optimizer states (forces fresh learning)
+TRUNCATE optimizer_state;
+
+-- Check observation counts
+SELECT strategy_type_id, instrument_id, observation_count, best_score
+FROM optimizer_state
+ORDER BY observation_count DESC
+LIMIT 10;
+```
+
+---
+
+## Data Patterns
+
+### Failure Reasons
+
+| Failure Reason | Meaning |
+|----------------|---------|
+| `NULL` | **Winner** - passed all filters |
+| `No trades generated` | Strategy didn't trigger any trades |
+| `Low Sharpe: X.XX` | Sharpe ratio below threshold |
+| `Negative Profit: $X` | Lost money |
+| `Few trades: N` | Not enough trades for statistical significance |
+| `Low PF: X.XX` | Profit factor below threshold |
+| `Low Apex PR: XX%` | Apex pass rate below threshold |
+
+### Instrument ID Format
+
+Format: `{SYMBOL}.v.0`
+
+| ID | Symbol | Asset Class |
+|----|--------|-------------|
+| ES.v.0 | ES | E-mini S&P 500 |
+| MES.v.0 | MES | Micro E-mini S&P |
+| NQ.v.0 | NQ | E-mini Nasdaq |
+| MNQ.v.0 | MNQ | Micro Nasdaq |
+| YM.v.0 | YM | E-mini Dow |
+| MYM.v.0 | MYM | Micro Dow |
+| GC.v.0 | GC | Gold |
+| MGC.v.0 | MGC | Micro Gold |
+| CL.v.0 | CL | Crude Oil |
+| MCL.v.0 | MCL | Micro Crude |
+| ZN.v.0 | ZN | 10-Year Treasury |
+| ZB.v.0 | ZB | 30-Year Treasury |
+| UB.v.0 | UB | Ultra Treasury |
+| 6E.v.0 | 6E | Euro FX (DISABLED) |
+| 6J.v.0 | 6J | Japanese Yen (DISABLED) |
+| 6A.v.0 | 6A | Australian Dollar (DISABLED) |
+| M6E.v.0 | M6E | Micro Euro (DISABLED) |
+
+### Strategy Types
+
+| ID | Name | Description |
+|----|------|-------------|
+| orb | Opening Range Breakout | Trades breakouts from first N minutes |
+| trend | Trend Following | Follows momentum with moving averages |
+| mr | Mean Reversion | Fades overextended moves |
+| va | Value Area | Trades around VPOC and value areas |
+| donchian | Donchian Channel | Channel breakout strategy |
+
+---
+
+## Indexes
+
+Key indexes for performance:
+
+```sql
+-- Runs table
+CREATE INDEX idx_runs_timestamp ON runs(run_timestamp);
+CREATE INDEX idx_runs_strategy_instrument ON runs(strategy_type_id, instrument_id);
+CREATE INDEX idx_runs_param_hash ON runs(parameter_hash);
+CREATE INDEX idx_runs_winners ON runs(failure_reason) WHERE failure_reason IS NULL;
+
+-- Instruments
+CREATE INDEX idx_instruments_active ON instruments(active) WHERE active = true;
+```
+
+---
+
+## Maintenance
+
+### Vacuum (run weekly)
+
+```sql
+VACUUM ANALYZE runs;
+VACUUM ANALYZE optimizer_state;
+```
+
+### Check table sizes
+
+```sql
+SELECT relname, pg_size_pretty(pg_total_relation_size(relid))
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC;
+```
