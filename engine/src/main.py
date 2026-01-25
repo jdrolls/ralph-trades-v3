@@ -952,10 +952,17 @@ class RalphEngine:
                         else None
                     )
 
+                    # Convert numpy types to Python types for database
+                    safe_best_score = (
+                        float(optimizer.best_score)
+                        if optimizer.best_score is not None
+                        else None
+                    )
+
                     if existing:
                         existing.model_pickle = state_bytes
                         existing.observation_count = optimizer.observation_count
-                        existing.best_score = optimizer.best_score
+                        existing.best_score = safe_best_score
                         existing.best_params = safe_best_params
                         existing.exhausted = optimizer.is_exhausted
                         existing.last_updated = datetime.now()
@@ -966,7 +973,7 @@ class RalphEngine:
                             regime_id=regime_id,
                             model_pickle=state_bytes,
                             observation_count=optimizer.observation_count,
-                            best_score=optimizer.best_score,
+                            best_score=safe_best_score,
                             best_params=safe_best_params,
                             exhausted=optimizer.is_exhausted,
                         )
