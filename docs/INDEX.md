@@ -1,6 +1,6 @@
 # Ralph Trades V3 Documentation Index
 
-**Version:** 3.4.5  
+**Version:** 3.4.6  
 **Last Updated:** 2026-01-25
 
 ---
@@ -41,7 +41,8 @@
 
 | Document | Purpose |
 |----------|---------|
-| [CHANGELOG_V3-4-5.md](CHANGELOG_V3-4-5.md) | **V3.4.5 - Enhanced histogram visualization** |
+| [CHANGELOG_V3-4-6.md](CHANGELOG_V3-4-6.md) | **V3.4.6 - Leaderboard avg days to pass** |
+| [CHANGELOG_V3-4-5.md](CHANGELOG_V3-4-5.md) | V3.4.5 - Enhanced histogram visualization |
 | [UPDATE_REPORT_V3.3.md](UPDATE_REPORT_V3.3.md) | V3.3 update report |
 
 ## Planning
