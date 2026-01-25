@@ -1,6 +1,6 @@
 # Ralph Trades V3 Documentation Index
 
-**Version:** 3.4.3  
+**Version:** 3.4.4  
 **Last Updated:** 2026-01-25
 
 ---

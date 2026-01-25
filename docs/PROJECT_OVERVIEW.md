@@ -1,8 +1,8 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.4.3 (Parallel Performance Edition)  
+**Version:** 3.4.4 (Dashboard Refinement Control)  
 **Status:** Production Ready  
-**Last Updated:** 2026-01-24
+**Last Updated:** 2026-01-25
 
 ---
 
@@ -14,7 +14,14 @@ Ralph V3 is a **self-learning strategy discovery engine** for futures trading th
 
 Unlike traditional backtesting systems that test strategies against generic metrics (Sharpe ratio, profit factor), Ralph V3 evaluates every strategy against **real Apex Trader Funding Phase 1, 2, and 3 requirements**, ensuring that discovered strategies are immediately deployable to funded accounts.
 
-### V3.4.3 Features
+### V3.4.4 Features (NEW)
+
+- **Dashboard Refinement Control:** Start/stop refinement from the UI
+- **Dynamic Worker Rebalancing:** Coordinator adjusts workers based on mode.json
+- **Mode File Monitoring:** Checks every 10 seconds for mode changes
+- **No SSH Required:** Full refinement control from dashboard
+
+### V3.4.3 Features (Inherited)
 
 - **Parallel Workers:** Multi-process execution (5 workers = 9x throughput)
 - **Tiered Evaluation:** Quick backtest first, robust only if promising (Sharpe > 0.5)

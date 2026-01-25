@@ -1,7 +1,8 @@
-# Winner Refinement Phase (V3.4.1)
+# Winner Refinement Phase (V3.4.4)
 
-**Version:** 3.4.1  
-**Created:** 2026-01-24
+**Version:** 3.4.4  
+**Created:** 2026-01-24  
+**Updated:** 2026-01-25
 
 ---
 
@@ -23,7 +24,45 @@ Discovery phase uses sparse grids (~80 combinations) to find promising strategie
 
 ---
 
-## How It Works
+## Dashboard Control (V3.4.4)
+
+The main dashboard now includes a **Robustness Validation** panel that allows you to:
+
+1. **Start Refinement Mode** - Reduces discovery workers to 2, adds 2 refinement workers
+2. **Stop Refinement Mode** - Returns to full discovery mode (5 workers)
+3. **Monitor Progress** - Shows pending/in-progress/completed counts with progress bar
+
+### How It Works
+
+1. Dashboard writes to `engine/state/mode.json` via API
+2. Coordinator monitors this file every 10 seconds
+3. Workers are dynamically spawned/terminated based on mode
+4. No manual SSH required
+
+### Mode File Format
+
+```json
+{
+  "mode": "refinement",
+  "discovery_workers": 2,
+  "refinement_workers": 2,
+  "started_at": "2026-01-25T14:12:49.149Z",
+  "last_update": "2026-01-25T14:12:49.149Z",
+  "requested_by": "dashboard"
+}
+```
+
+### API Endpoints (V3.4.4)
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/engine/mode` | GET | Get current mode (discovery/refinement) |
+| `/api/refinement/start` | POST | Switch to refinement mode |
+| `/api/refinement/stop` | POST | Return to discovery mode |
+
+---
+
+## How Refinement Works
 
 ### 1. Winner Triggers Refinement
 
