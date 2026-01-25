@@ -4,15 +4,15 @@
 
 > **Version:** 3.5 (Full Spectrum)  
 > **Updated:** 2026-01-25  
-> **Status:** Active Development
+> **Status:** COMPLETED - Production Ready
 
 ---
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.5 "Full Spectrum" - major upgrade in progress
-2. **Active Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - 4 parallel workstreams
-3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - complete documentation index
+1. **Current Version:** V3.5 "Full Spectrum" - **COMPLETED**
+2. **Version Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - Implementation details and history
+3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
 ---
 
@@ -54,10 +54,10 @@ ralph-trades-v3/
 
 | Workstream | Branch | Focus | Status |
 |------------|--------|-------|--------|
-| **Alpha** | `feature/3.5-alpha-engine` | Engine: tick fix, strategies, families | Active |
-| **Bravo** | `feature/3.5-bravo-scoring` | Phase scoring, trading calendar | Active |
-| **Charlie** | `feature/3.5-charlie-dashboard` | Dashboard: tooltips, About Ralph | Active |
-| **Delta** | `feature/3.5-delta-docs` | Documentation cleanup | Active |
+| **Alpha** | `feature/3.5-alpha-engine` | Engine: tick fix, strategies, families | **Merged** |
+| **Bravo** | `feature/3.5-bravo-scoring` | Phase scoring, trading calendar | **Merged** |
+| **Charlie** | `feature/3.5-charlie-dashboard` | Dashboard: tooltips, About Ralph | **Merged** |
+| **Delta** | `feature/3.5-delta-docs` | Documentation cleanup | **Merged** |
 
 ---
 

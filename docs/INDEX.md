@@ -1,82 +1,101 @@
-# Ralph Trades V3 Documentation Index
+# Ralph Trades V3.5 Documentation Index
 
-**Version:** 3.4.6  
+**Version:** 3.5 "Full Spectrum"  
 **Last Updated:** 2026-01-25
 
 ---
 
-## Operations (Start Here)
+## Quick Start
+
+| Document | Purpose |
+|----------|---------|
+| [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - start here** |
+| [../PLAN_v3-5.md](../PLAN_v3-5.md) | **Current version plan and status** |
+| [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## Operations
 
 | Document | Purpose |
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **Operations playbook - start/stop/monitor/troubleshoot** |
 | [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference and common queries |
-| [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and fixes |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
+| [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and workarounds |
+
+---
 
 ## Core Documentation
 
 | Document | Purpose |
 |----------|---------|
 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Architecture, components, data flow |
-| [QUICKSTART.md](QUICKSTART.md) | Getting started guide |
-
-## Feature Documentation
-
-| Document | Purpose |
-|----------|---------|
-| [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex Trader Funding integration |
-| [REFINEMENT.md](REFINEMENT.md) | Winner refinement phase (V3.4.1) |
-| [agents.md](agents.md) | AI agent system documentation |
-
-## Development
-
-| Document | Purpose |
-|----------|---------|
-| [EXTENDING.md](EXTENDING.md) | Adding new strategies |
+| [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex Trader Funding phase simulation |
+| [EXTENDING.md](EXTENDING.md) | Adding new strategies and instruments |
 | [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers |
-| [AI_AGENT_ONBOARDING.md](AI_AGENT_ONBOARDING.md) | AI agent context |
 
-## Changelogs
+---
 
-| Document | Purpose |
-|----------|---------|
-| [CHANGELOG_V3-4-6.md](CHANGELOG_V3-4-6.md) | **V3.4.6 - Leaderboard avg days to pass** |
-| [CHANGELOG_V3-4-5.md](CHANGELOG_V3-4-5.md) | V3.4.5 - Enhanced histogram visualization |
-| [UPDATE_REPORT_V3.3.md](UPDATE_REPORT_V3.3.md) | V3.3 update report |
-
-## Planning
+## Roadmap
 
 | Document | Purpose |
 |----------|---------|
-| [PLAN_V3-4-3.md](PLAN_V3-4-3.md) | V3.4.3 parallel performance plan |
-| [PLAN_V3-4.md](PLAN_V3-4.md) | V3.4 continuous scoring plan |
-| [PLAN_V3-4-1.md](PLAN_V3-4-1.md) | V3.4.1 refinement phase plan |
-| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements roadmap |
+| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements and ideas |
 
-## Deployment
-
-| Document | Purpose |
-|----------|---------|
-| [DEPLOYMENT_STATUS.md](DEPLOYMENT_STATUS.md) | Current deployment state |
+---
 
 ## Archive
 
-Historical documents that are no longer actively maintained:
+Historical documents organized by type:
 
+### Plans (Completed Versions)
+| Document | Version |
+|----------|---------|
+| [archive/plans/PLAN_V3-4.md](archive/plans/PLAN_V3-4.md) | V3.4 Continuous Scoring |
+| [archive/plans/PLAN_V3-4-1.md](archive/plans/PLAN_V3-4-1.md) | V3.4.1 Refinement Phase |
+| [archive/plans/PLAN_v3-4-2.md](archive/plans/PLAN_v3-4-2.md) | V3.4.2 Dashboard Redesign |
+| [archive/plans/PLAN_v3-4-3.md](archive/plans/PLAN_v3-4-3.md) | V3.4.3 Parallel Performance |
+| [archive/plans/PLAN_PHASE4.md](archive/plans/PLAN_PHASE4.md) | Phase 4 Original |
+
+### Reports (Session/Update Reports)
+| Document | Description |
+|----------|-------------|
+| [archive/reports/CHANGELOG_V3-4-5.md](archive/reports/CHANGELOG_V3-4-5.md) | V3.4.5 Histogram |
+| [archive/reports/CHANGELOG_V3-4-6.md](archive/reports/CHANGELOG_V3-4-6.md) | V3.4.6 Avg Days |
+| [archive/reports/UPDATE_REPORT_V3.3.md](archive/reports/UPDATE_REPORT_V3.3.md) | V3.3 Update |
+| [archive/reports/UPDATE_REPORT_V3.2.5.md](archive/reports/UPDATE_REPORT_V3.2.5.md) | V3.2.5 Update |
+
+### Legacy (Superseded Documents)
 | Document | Reason |
 |----------|--------|
-| [archive/UPDATE_REPORT_V3.2.md](archive/UPDATE_REPORT_V3.2.md) | Superseded by V3.3 |
-| [archive/UPDATE_REPORT_V3.2.1.md](archive/UPDATE_REPORT_V3.2.1.md) | Superseded |
-| [archive/UPDATE_REPORT_V3.2.2.md](archive/UPDATE_REPORT_V3.2.2.md) | Superseded |
-| [archive/UPDATE_REPORT_V3.2.3.md](archive/UPDATE_REPORT_V3.2.3.md) | Superseded |
-| [archive/UPDATE_REPORT_V3.2.4.md](archive/UPDATE_REPORT_V3.2.4.md) | Superseded |
-| [archive/UPDATE_REPORT_V3.2.5.md](archive/UPDATE_REPORT_V3.2.5.md) | Superseded |
-| [archive/PHASE4_REPORT.md](archive/PHASE4_REPORT.md) | Completed phase |
-| [archive/PLAN_PHASE4.md](archive/PLAN_PHASE4.md) | Completed phase |
-| [archive/AI_AGENT_STATUS_REPORT.md](archive/AI_AGENT_STATUS_REPORT.md) | Point-in-time snapshot |
-| [archive/SESSION_REPORT.md](archive/SESSION_REPORT.md) | Point-in-time snapshot |
-| [archive/ROBUSTNESS_UPGRADE.md](archive/ROBUSTNESS_UPGRADE.md) | Integrated into V3.3 |
+| [archive/legacy/AI_AGENT_ONBOARDING.md](archive/legacy/AI_AGENT_ONBOARDING.md) | Replaced by AGENTS.md |
+| [archive/legacy/DEPLOYMENT_STATUS.md](archive/legacy/DEPLOYMENT_STATUS.md) | Merged into RUNBOOK.md |
+| [archive/legacy/REFINEMENT.md](archive/legacy/REFINEMENT.md) | Integrated into V3.5 |
+| [archive/legacy/ROBUSTNESS_UPGRADE.md](archive/legacy/ROBUSTNESS_UPGRADE.md) | Completed |
+
+---
+
+## Directory Structure
+
+```
+docs/
+├── INDEX.md                 # This file
+├── QUICKSTART.md            # Getting started
+├── PROJECT_OVERVIEW.md      # Architecture
+├── RUNBOOK.md               # Operations
+├── DATABASE_REFERENCE.md    # Schema
+├── INFRASTRUCTURE.md        # VPS/Deployment
+├── APEX_INTEGRATION.md      # Apex phases
+├── EXTENDING.md             # Adding strategies
+├── DEVELOPER_HANDOFF.md     # Onboarding
+├── KNOWN_ISSUES.md          # Bugs
+├── V4_ROADMAP.md            # Future
+└── archive/
+    ├── plans/               # Completed version plans
+    ├── reports/             # Session/changelog reports
+    └── legacy/              # Superseded documents
+```
 
 ---
 
@@ -85,6 +104,9 @@ Historical documents that are no longer actively maintained:
 - **Dashboard:** http://69.30.247.103:3000
 - **API:** http://69.30.247.103:4000
 - **VPS:** `ssh dora`
+- **GitHub:** https://github.com/apexedgeagency/ralph-trades-v3
+
+---
 
 ## Document Standards
 
@@ -92,3 +114,4 @@ Historical documents that are no longer actively maintained:
 2. **Use clear headings** - Enable quick scanning
 3. **Include code examples** - Show, don't just tell
 4. **Archive, don't delete** - Historical context is valuable
+5. **One source of truth** - No duplicates between docs/ root and archive/
