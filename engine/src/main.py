@@ -1443,7 +1443,7 @@ class RalphEngine:
                 net_profit = result.get("net_profit", 0)
                 apex_score = result.get("apex_potential_score", 0)
 
-                # NEW CRITERIA: Pass if Apex pass rate > 30% in any phase AND profitable overall
+                # NEW CRITERIA: Pass if Apex pass rate >= 50% in any phase AND profitable overall
                 # Fallback to old criteria if Apex evaluation failed
                 if apex_best_pr is not None and apex_best_pr > 0:
                     # Enforce overall profitability
@@ -1451,7 +1451,7 @@ class RalphEngine:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
                     else:
-                        passed = apex_best_pr >= 0.30
+                        passed = apex_best_pr >= 0.50
                         failure_reason = (
                             None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
                         )
@@ -1733,13 +1733,21 @@ class RalphEngine:
                     analysis = optimizer.analyze_results(results, original_score)
 
                     # 6. Update winner with refinement results
-                    improvement_pct = analysis.improvement_pct
+                    improvement_pct = (
+                        float(analysis.improvement_pct)
+                        if analysis.improvement_pct is not None
+                        else 0.0
+                    )
 
                     with get_db() as db:
                         update_data = {
                             "refinement_status": "completed",
+                            "robustness_validated": True,
+                            "status": "validated",
                             "sensitivity_scores": analysis.sensitivity,
-                            "robustness_score": analysis.robustness_score,
+                            "robustness_score": float(analysis.robustness_score)
+                            if analysis.robustness_score is not None
+                            else 0.0,
                             "critical_params": analysis.critical_params,
                             "refined_improvement_pct": improvement_pct,
                         }

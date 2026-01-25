@@ -22,16 +22,16 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.0.0' }));
 
 app.get('/api/stats', async (c) => {
   // apex_winners now strictly counts rows in the winners table (passed DSR)
-  // V3.3 UPDATE: Filter stats to only include runs with apex_potential_score (New System)
+  // V3.5 UPDATE: Filter stats to only include V3.5 runs (with tradeable_days_in_backtest)
   const stats = await sql`
     SELECT 
-      (SELECT COUNT(*) FROM runs WHERE apex_potential_score IS NOT NULL) as total_runs,
-      (SELECT MAX(apex_phase1_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase1_pass_rate,
-      (SELECT MAX(apex_phase2_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase2_pass_rate,
-      (SELECT MAX(apex_phase3_pr365) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase3_pass_rate,
+      (SELECT COUNT(*) FROM runs WHERE tradeable_days_in_backtest IS NOT NULL) as total_runs,
+      (SELECT MAX(apex_phase1_pr90) FROM runs WHERE tradeable_days_in_backtest IS NOT NULL) as apex_phase1_pass_rate,
+      (SELECT MAX(apex_phase2_pr90) FROM runs WHERE tradeable_days_in_backtest IS NOT NULL) as apex_phase2_pass_rate,
+      (SELECT MAX(apex_phase3_pr365) FROM runs WHERE tradeable_days_in_backtest IS NOT NULL) as apex_phase3_pass_rate,
       (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
-      (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND apex_potential_score IS NOT NULL) as total_winners,
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND apex_potential_score IS NOT NULL) as runs_today
+      (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND tradeable_days_in_backtest IS NOT NULL) as total_winners,
+      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND tradeable_days_in_backtest IS NOT NULL) as runs_today
   `;
   return c.json(stats[0]);
 });
@@ -635,6 +635,8 @@ app.get('/api/leaderboard', async (c) => {
   const maxDrawdown = c.req.query('max_drawdown') ? parseFloat(c.req.query('max_drawdown')!) : null;
   const minProfitFactor = c.req.query('min_profit_factor') ? parseFloat(c.req.query('min_profit_factor')!) : null;
   const maxProfitFactor = c.req.query('max_profit_factor') ? parseFloat(c.req.query('max_profit_factor')!) : null;
+  const minAvgDays = c.req.query('min_avg_days') ? parseFloat(c.req.query('min_avg_days')!) : null;
+  const maxAvgDays = c.req.query('max_avg_days') ? parseFloat(c.req.query('max_avg_days')!) : null;
   
   // Whitelist valid sort columns to prevent SQL injection
   // Note: Column names must NOT have table prefixes (w., r.) because the 
@@ -669,10 +671,11 @@ app.get('/api/leaderboard', async (c) => {
   
   // Map profit period to avg_days extraction from raw_results JSONB
   // Phase 1 for 30d (Sprint), Phase 2 for 90d (PA Builder), Phase 3 for 365d (Income)
+  // Use COALESCE to return NULL instead of 0 when data is missing
   const avgDaysColumn: Record<string, string> = {
-    '30': "(r.raw_results->'apex'->'phase1'->>'avg_days')::float",
-    '90': "(r.raw_results->'apex'->'phase2'->>'avg_days')::float",
-    '365': "(r.raw_results->'apex'->'phase3'->>'avg_days')::float"
+    '30': "NULLIF((r.raw_results->'apex'->'phase1'->>'avg_days')::float, 0)",
+    '90': "NULLIF((r.raw_results->'apex'->'phase2'->>'avg_days')::float, 0)",
+    '365': "NULLIF((r.raw_results->'apex'->'phase3'->>'avg_days')::float, 0)"
   };
   const avgDaysExpr = avgDaysColumn[profitPeriod] || avgDaysColumn['90'];
   
@@ -691,7 +694,7 @@ app.get('/api/leaderboard', async (c) => {
           w.sharpe_ratio,
           w.apex_phase,
           w.apex_pass_rate,
-          w.status as refinement_status,
+          COALESCE(w.refinement_status, 'pending') as refinement_status,
           w.created_at,
           r.regime_id,
           r.profit_factor,
@@ -729,8 +732,11 @@ app.get('/api/leaderboard', async (c) => {
         ${maxProfitFactor !== null ? `AND r.profit_factor <= ${maxProfitFactor}` : ''}
       )
       SELECT * FROM leaderboard
-      ${minTradesPerDay !== null ? `WHERE trades_per_day >= ${minTradesPerDay}` : ''}
-      ${maxTradesPerDay !== null ? `${minTradesPerDay !== null ? 'AND' : 'WHERE'} trades_per_day <= ${maxTradesPerDay}` : ''}
+      WHERE 1=1
+      ${minTradesPerDay !== null ? `AND trades_per_day >= ${minTradesPerDay}` : ''}
+      ${maxTradesPerDay !== null ? `AND trades_per_day <= ${maxTradesPerDay}` : ''}
+      ${minAvgDays !== null ? `AND avg_days_to_pass >= ${minAvgDays}` : ''}
+      ${maxAvgDays !== null ? `AND avg_days_to_pass <= ${maxAvgDays}` : ''}
       ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `);
@@ -753,7 +759,8 @@ app.get('/api/leaderboard', async (c) => {
               AND r.backtest_end > r.backtest_start 
             THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
             ELSE NULL 
-          END as trades_per_day
+          END as trades_per_day,
+          ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
@@ -772,8 +779,11 @@ app.get('/api/leaderboard', async (c) => {
         ${maxProfitFactor !== null ? `AND r.profit_factor <= ${maxProfitFactor}` : ''}
       )
       SELECT COUNT(*) as count FROM leaderboard
-      ${minTradesPerDay !== null ? `WHERE trades_per_day >= ${minTradesPerDay}` : ''}
-      ${maxTradesPerDay !== null ? `${minTradesPerDay !== null ? 'AND' : 'WHERE'} trades_per_day <= ${maxTradesPerDay}` : ''}
+      WHERE 1=1
+      ${minTradesPerDay !== null ? `AND trades_per_day >= ${minTradesPerDay}` : ''}
+      ${maxTradesPerDay !== null ? `AND trades_per_day <= ${maxTradesPerDay}` : ''}
+      ${minAvgDays !== null ? `AND avg_days_to_pass >= ${minAvgDays}` : ''}
+      ${maxAvgDays !== null ? `AND avg_days_to_pass <= ${maxAvgDays}` : ''}
     `);
     const total = parseInt(countResult[0].count);
     

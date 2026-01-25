@@ -460,6 +460,103 @@ class ApexPhaseSimulator:
             "fee": 0.67,
             "slippage_ticks": 2,
         },
+        # V3.5: Additional instruments
+        # Currencies
+        "6C": {
+            "tick_value": 5.0,
+            "point_value": 100000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+        },
+        "M6A": {
+            "tick_value": 1.0,
+            "point_value": 10000.0,
+            "fee": 0.67,
+            "slippage_ticks": 2,
+        },
+        # Treasuries (Rates)
+        "ZB": {
+            "tick_value": 31.25,
+            "point_value": 1000.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        "UB": {
+            "tick_value": 31.25,
+            "point_value": 1000.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        "ZN": {
+            "tick_value": 15.625,
+            "point_value": 1000.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        "ZF": {
+            "tick_value": 7.8125,
+            "point_value": 1000.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        "ZT": {
+            "tick_value": 7.8125,
+            "point_value": 2000.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        "SR3": {
+            "tick_value": 6.25,
+            "point_value": 2500.0,
+            "fee": 1.57,
+            "slippage_ticks": 2,
+        },
+        # Energy
+        "QM": {
+            "tick_value": 12.5,
+            "point_value": 500.0,
+            "fee": 1.27,
+            "slippage_ticks": 2,
+        },
+        "MNG": {
+            "tick_value": 1.0,
+            "point_value": 100.0,
+            "fee": 0.67,
+            "slippage_ticks": 2,
+        },
+        "NG": {
+            "tick_value": 10.0,
+            "point_value": 10000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+            "micro_equivalent": "MNG",
+        },
+        # Metals
+        "PL": {
+            "tick_value": 5.0,
+            "point_value": 50.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+        },
+        "HG": {
+            "tick_value": 12.5,
+            "point_value": 25000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+        },
+        "SIL": {
+            "tick_value": 5.0,
+            "point_value": 1000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+        },
+        "SI": {
+            "tick_value": 25.0,
+            "point_value": 5000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+            "micro_equivalent": "SIL",
+        },
     }
 
     def __init__(

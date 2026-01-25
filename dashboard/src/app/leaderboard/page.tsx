@@ -22,6 +22,8 @@ interface AdvancedFilters {
   max_drawdown?: number;
   min_profit_factor?: number;
   max_profit_factor?: number;
+  min_avg_days?: number;
+  max_avg_days?: number;
 }
 
 function RangeInput({
@@ -449,6 +451,14 @@ export default function LeaderboardPage() {
             onMinChange={(v) => handleAdvancedFilterChange('min_profit_factor', v)}
             onMaxChange={(v) => handleAdvancedFilterChange('max_profit_factor', v)}
             step={0.1}
+          />
+          <RangeInput
+            label="Avg Days"
+            minValue={advancedFilters.min_avg_days}
+            maxValue={advancedFilters.max_avg_days}
+            onMinChange={(v) => handleAdvancedFilterChange('min_avg_days', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_avg_days', v)}
+            step={1}
           />
         </div>
       </div>
