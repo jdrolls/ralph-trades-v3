@@ -649,6 +649,7 @@ app.get('/api/leaderboard', async (c) => {
     'profit_factor': 'profit_factor',
     'max_drawdown': 'max_drawdown',
     'trades_per_day': 'trades_per_day',
+    'avg_days_to_pass': 'avg_days_to_pass',
     'name': 'name',
     'strategy_type_id': 'strategy_type_id',
     'instrument_id': 'instrument_id',
@@ -665,6 +666,15 @@ app.get('/api/leaderboard', async (c) => {
     '365': 'r.apex_phase1_pr365'
   };
   const profitColumn = profitPeriodColumn[profitPeriod] || 'r.apex_phase1_pr90';
+  
+  // Map profit period to avg_days extraction from raw_results JSONB
+  // Phase 1 for 30d (Sprint), Phase 2 for 90d (PA Builder), Phase 3 for 365d (Income)
+  const avgDaysColumn: Record<string, string> = {
+    '30': "(r.raw_results->'apex'->'phase1'->>'avg_days')::float",
+    '90': "(r.raw_results->'apex'->'phase2'->>'avg_days')::float",
+    '365': "(r.raw_results->'apex'->'phase3'->>'avg_days')::float"
+  };
+  const avgDaysExpr = avgDaysColumn[profitPeriod] || avgDaysColumn['90'];
   
   try {
     // Build the query with dynamic sorting using raw SQL for ORDER BY
@@ -699,7 +709,8 @@ app.get('/api/leaderboard', async (c) => {
           r.apex_potential_score as phase1_score,
           r.apex_potential_score * 0.9 as phase2_score,
           r.apex_potential_score * 0.8 as phase3_score,
-          ${profitColumn} as period_profit
+          ${profitColumn} as period_profit,
+          ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL

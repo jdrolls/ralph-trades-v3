@@ -139,6 +139,8 @@ export interface LeaderboardEntry extends Winner {
   total_trades: number | null;
   backtest_start: string | null;
   backtest_end: string | null;
+  // V3.4.6 avg days to pass for selected period
+  avg_days_to_pass: number | null;
 }
 
 export interface HeatmapCell {
