@@ -681,7 +681,7 @@ app.get('/api/leaderboard', async (c) => {
           w.sharpe_ratio,
           w.apex_phase,
           w.apex_pass_rate,
-          w.refinement_status,
+          w.status as refinement_status,
           w.created_at,
           r.regime_id,
           r.profit_factor,
