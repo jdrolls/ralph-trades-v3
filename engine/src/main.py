@@ -458,8 +458,9 @@ class RalphEngine:
                 signals["entry_short"] = mom < 0
 
             # 4. Run Backtest
-            tp = int(params.get("tp", 40))
-            sl = int(params.get("sl", 20))
+            # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)
+            tp = int(params.get("tp_ticks", params.get("tp", 40)))
+            sl = int(params.get("sl_ticks", params.get("sl", 20)))
 
             trades_df = bt.run(df, signals, tp_ticks=tp, sl_ticks=sl)
 
