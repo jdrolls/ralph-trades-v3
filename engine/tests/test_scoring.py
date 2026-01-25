@@ -50,13 +50,14 @@ class TestPhase1Scoring:
         assert score == 60.0
 
     def test_slow_completion_no_speed_bonus(self):
-        """Completion at 30+ days should get no speed bonus."""
+        """V3.5: Completion at 30+ days now gets NEGATIVE speed bonus (penalty)."""
         from src.core.apex import calculate_phase1_score
 
         result = {"phase1": {"pr90": 0.5, "avg_days": 35}}
         score = calculate_phase1_score(result)
-        # base = 40, speed = max(0, -5) = 0
-        assert score == 40.0
+        # V3.5: base = 40, speed = max(-10, -5) = -5
+        # Total = 40 + (-5) = 35
+        assert score == 35.0
 
     def test_typical_result(self):
         """Typical result: 60% pass rate, 20 days."""
