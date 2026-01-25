@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from src.config import get_settings
 from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
+from src.utils.trading_calendar import count_trading_days
 from src.learning import (
     ThompsonSampler,
     OptimizerCache,
@@ -706,6 +707,17 @@ class RalphEngine:
                 # V3.4.1: Refinement tracking
                 is_refinement=is_refinement,
                 refinement_parent_id=refinement_parent_id,
+                # V3.5: Tradeable days tracking
+                tradeable_days_in_backtest=int(
+                    clean_result.get("tradeable_days_in_backtest")
+                )
+                if clean_result.get("tradeable_days_in_backtest") is not None
+                else None,
+                trades_per_tradeable_day=float(
+                    clean_result.get("trades_per_tradeable_day")
+                )
+                if clean_result.get("trades_per_tradeable_day") is not None
+                else None,
             )
             db.add(run)
             db.flush()  # Get run ID
@@ -1323,11 +1335,39 @@ class RalphEngine:
                             "robust_apex_score", apex_results["potential_score"]
                         )
 
-                        # V3.4: Calculate per-phase scores
-                        phase_scores = calculate_all_phase_scores(apex_results)
+                        # V3.5: Calculate trades_per_tradeable_day
+                        trades_df = result["trades"]
+                        if not trades_df.empty and "CloseTime" in trades_df.columns:
+                            trade_dates = pd.to_datetime(trades_df["CloseTime"])
+                            backtest_start = trade_dates.min().date()
+                            backtest_end = trade_dates.max().date()
+                            tradeable_days = count_trading_days(
+                                backtest_start, backtest_end
+                            )
+                            total_trades = len(trades_df)
+                            trades_per_tradeable_day = (
+                                total_trades / tradeable_days
+                                if tradeable_days > 0
+                                else 0.0
+                            )
+                            result["tradeable_days_in_backtest"] = tradeable_days
+                            result["trades_per_tradeable_day"] = (
+                                trades_per_tradeable_day
+                            )
+                        else:
+                            trades_per_tradeable_day = 1.0
+                            result["tradeable_days_in_backtest"] = None
+                            result["trades_per_tradeable_day"] = None
+
+                        # V3.4/V3.5: Calculate per-phase scores with frequency awareness
+                        phase_scores = calculate_all_phase_scores(
+                            apex_results, trades_per_tradeable_day
+                        )
                         result["phase1_score"] = phase_scores["phase1"]
                         result["phase2_score"] = phase_scores["phase2"]
                         result["phase3_score"] = phase_scores["phase3"]
+                        # V3.5: Update apex_potential_score to use phase totals
+                        result["apex_potential_score"] = phase_scores["total"]
 
                         # V3.4: Calculate DSR confidence and optimization score
                         n_global_trials = self.get_global_trials()

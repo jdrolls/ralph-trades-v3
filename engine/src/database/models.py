@@ -155,6 +155,13 @@ class Run(Base):
     )
     is_refinement: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    # V3.5 Trading Calendar / Frequency Metrics
+    tradeable_days_in_backtest: Mapped[Optional[int]] = mapped_column(Integer)
+    trades_per_tradeable_day: Mapped[Optional[float]] = mapped_column(Float)
+    apex_phase1_tradeable_days: Mapped[Optional[float]] = mapped_column(Float)
+    apex_phase2_tradeable_days: Mapped[Optional[float]] = mapped_column(Float)
+    apex_phase3_tradeable_days: Mapped[Optional[float]] = mapped_column(Float)
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
     engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
