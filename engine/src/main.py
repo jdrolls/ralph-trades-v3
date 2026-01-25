@@ -927,11 +927,18 @@ class RalphEngine:
                         .first()
                     )
 
+                    # Convert numpy types to native Python for JSON serialization
+                    safe_best_params = (
+                        convert_numpy_types(optimizer.best_params)
+                        if optimizer.best_params
+                        else None
+                    )
+
                     if existing:
                         existing.model_pickle = state_bytes
                         existing.observation_count = optimizer.observation_count
                         existing.best_score = optimizer.best_score
-                        existing.best_params = optimizer.best_params
+                        existing.best_params = safe_best_params
                         existing.exhausted = optimizer.is_exhausted
                         existing.last_updated = datetime.now()
                     else:
@@ -942,7 +949,7 @@ class RalphEngine:
                             model_pickle=state_bytes,
                             observation_count=optimizer.observation_count,
                             best_score=optimizer.best_score,
-                            best_params=optimizer.best_params,
+                            best_params=safe_best_params,
                             exhausted=optimizer.is_exhausted,
                         )
                         db.add(new_state)
