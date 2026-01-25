@@ -876,23 +876,87 @@ app.get('/api/leaderboard/overall', async (c) => {
 // LEARNING ANALYTICS (V3.4.2)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Score distribution for histogram
+// Score distribution for histogram (V3.4.5 - Enhanced with percentages, time filters, median)
 app.get('/api/learning/score-distribution', async (c) => {
   // Use apex_potential_score for V3.3 compatibility
+  // V3.4.5: Added time filter support and percentage calculation
+  const timeFilter = c.req.query('period') || 'all'; // '7d', '30d', '90d', 'all'
+  
   try {
-    const distribution = await sql`
+    // Build time filter clause
+    let timeClause = '';
+    switch (timeFilter) {
+      case '7d':
+        timeClause = "AND run_timestamp > NOW() - INTERVAL '7 days'";
+        break;
+      case '30d':
+        timeClause = "AND run_timestamp > NOW() - INTERVAL '30 days'";
+        break;
+      case '90d':
+        timeClause = "AND run_timestamp > NOW() - INTERVAL '90 days'";
+        break;
+      default:
+        timeClause = '';
+    }
+
+    // Get distribution with percentages and total
+    const result = await sql.unsafe(`
+      WITH filtered_runs AS (
+        SELECT apex_potential_score
+        FROM runs
+        WHERE apex_potential_score IS NOT NULL ${timeClause}
+      ),
+      distribution AS (
+        SELECT 
+          floor(apex_potential_score / 10) * 10 as bucket,
+          count(*) as count
+        FROM filtered_runs
+        GROUP BY floor(apex_potential_score / 10) * 10
+      ),
+      totals AS (
+        SELECT 
+          SUM(count) as total_count,
+          AVG(apex_potential_score) as avg_score,
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) as median_score
+        FROM filtered_runs, distribution
+      )
       SELECT 
-        floor(apex_potential_score / 10) * 10 as bucket,
-        count(*) as count
-      FROM runs
-      WHERE apex_potential_score IS NOT NULL
-      GROUP BY floor(apex_potential_score / 10) * 10
-      ORDER BY bucket
-    `;
-    return c.json(distribution);
+        d.bucket,
+        d.count,
+        ROUND((d.count * 100.0 / NULLIF(t.total_count, 0))::numeric, 1) as percentage,
+        t.total_count,
+        ROUND(t.avg_score::numeric, 1) as avg_score,
+        ROUND(t.median_score::numeric, 1) as median_score
+      FROM distribution d
+      CROSS JOIN (
+        SELECT 
+          SUM(count) as total_count,
+          (SELECT AVG(apex_potential_score) FROM filtered_runs) as avg_score,
+          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) FROM filtered_runs) as median_score
+        FROM distribution
+      ) t
+      ORDER BY d.bucket
+    `);
+
+    // Extract metadata from first row (all rows have same totals)
+    const firstRow = result[0] || { total_count: 0, avg_score: 0, median_score: 0 };
+    
+    return c.json({
+      distribution: result.map((r: { bucket: number; count: number; percentage: number }) => ({
+        bucket: Number(r.bucket),
+        count: Number(r.count),
+        percentage: Number(r.percentage)
+      })),
+      metadata: {
+        total_count: Number(firstRow.total_count) || 0,
+        avg_score: Number(firstRow.avg_score) || 0,
+        median_score: Number(firstRow.median_score) || 0,
+        period: timeFilter
+      }
+    });
   } catch (error) {
     console.error('Score distribution error:', error);
-    return c.json([]);
+    return c.json({ distribution: [], metadata: { total_count: 0, avg_score: 0, median_score: 0, period: timeFilter } });
   }
 });
 
@@ -949,11 +1013,11 @@ app.get('/api/learning/activity', async (c) => {
   }
 });
 
-// Enhanced stats with score distribution
+// Enhanced stats with score distribution (V3.4.5 - Enhanced histogram with percentages)
 app.get('/api/stats/enhanced', async (c) => {
   // Use apex_potential_score for V3.3 compatibility (VPS has V3.4 with optimization_score)
   try {
-    const [stats, distribution, topPerformers] = await Promise.all([
+    const [stats, distribution, topPerformers, improvement] = await Promise.all([
       sql`
         SELECT 
           (SELECT COUNT(*) FROM runs WHERE apex_potential_score IS NOT NULL) as total_runs,
@@ -964,15 +1028,24 @@ app.get('/api/stats/enhanced', async (c) => {
           (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND apex_potential_score IS NOT NULL) as total_winners,
           (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND apex_potential_score IS NOT NULL) as runs_today,
           (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_score,
-          (SELECT MAX(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as max_score
+          (SELECT MAX(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as max_score,
+          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as median_score
       `,
+      // V3.4.5: Enhanced distribution with percentages (default to 30-day view for home page)
       sql`
+        WITH total AS (
+          SELECT COUNT(*) as cnt FROM runs 
+          WHERE apex_potential_score IS NOT NULL 
+            AND run_timestamp > NOW() - INTERVAL '30 days'
+        )
         SELECT 
           floor(apex_potential_score / 10) * 10 as bucket,
-          count(*) as count
-        FROM runs
+          count(*) as count,
+          ROUND((count(*) * 100.0 / NULLIF(t.cnt, 0))::numeric, 1) as percentage
+        FROM runs, total t
         WHERE apex_potential_score IS NOT NULL
-        GROUP BY floor(apex_potential_score / 10) * 10
+          AND run_timestamp > NOW() - INTERVAL '30 days'
+        GROUP BY floor(apex_potential_score / 10) * 10, t.cnt
         ORDER BY bucket
       `,
       sql`
@@ -987,12 +1060,34 @@ app.get('/api/stats/enhanced', async (c) => {
         WHERE r.apex_potential_score IS NOT NULL
         ORDER BY r.apex_potential_score DESC
         LIMIT 5
+      `,
+      // V3.4.5: Compare 30-day avg to all-time avg for improvement indicator
+      sql`
+        SELECT 
+          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
+          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_all_time
       `
     ]);
+
+    // Calculate improvement percentage
+    const avg30d = Number(improvement[0]?.avg_30d) || 0;
+    const avgAllTime = Number(improvement[0]?.avg_all_time) || 0;
+    const improvementPct = avgAllTime > 0 ? ((avg30d - avgAllTime) / avgAllTime * 100) : 0;
     
     return c.json({
       ...stats[0],
-      score_distribution: distribution,
+      score_distribution: distribution.map((r: { bucket: number; count: number; percentage: number }) => ({
+        bucket: Number(r.bucket),
+        count: Number(r.count),
+        percentage: Number(r.percentage) || 0
+      })),
+      score_metadata: {
+        median_score: Number(stats[0]?.median_score) || 0,
+        avg_30d: avg30d,
+        avg_all_time: avgAllTime,
+        improvement_pct: Math.round(improvementPct * 10) / 10,
+        period: '30d'
+      },
       top_performers: topPerformers
     });
   } catch (error) {
@@ -1004,7 +1099,7 @@ app.get('/api/stats/enhanced', async (c) => {
         (SELECT COUNT(*) FROM winners) as apex_winners,
         0 as runs_today
     `;
-    return c.json({ ...stats[0], score_distribution: [], top_performers: [] });
+    return c.json({ ...stats[0], score_distribution: [], score_metadata: null, top_performers: [] });
   }
 });
 

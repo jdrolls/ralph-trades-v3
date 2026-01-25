@@ -1,14 +1,20 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { api, BanditWeight, RegimePerformance } from '@/lib/api';
 import BanditHeatmap from '@/components/BanditHeatmap';
 import ScoreHistogram from '@/components/ScoreHistogram';
 
+// V3.4.5: Enhanced score distribution types
+interface ScoreDistributionData {
+  distribution: Array<{ bucket: number; count: number; percentage: number }>;
+  metadata: { total_count: number; avg_score: number; median_score: number; period: string };
+}
+
 export default function LearningPage() {
   const [bandits, setBandits] = useState<BanditWeight[]>([]);
   const [regimePerformance, setRegimePerformance] = useState<RegimePerformance[]>([]);
-  const [scoreDistribution, setScoreDistribution] = useState<Array<{ bucket: number; count: number }>>([]);
+  const [scoreData, setScoreData] = useState<ScoreDistributionData | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -18,20 +24,30 @@ export default function LearningPage() {
   async function loadData() {
     setLoading(true);
     try {
-      const [banditData, regimeData, scoreData] = await Promise.all([
+      const [banditData, regimeData, distData] = await Promise.all([
         api.bandits(),
         api.regimePerformance(),
         api.scoreDistribution(),
       ]);
       setBandits(banditData);
       setRegimePerformance(regimeData);
-      setScoreDistribution(scoreData);
+      setScoreData(distData);
     } catch (error) {
       console.error('Failed to load learning data:', error);
     } finally {
       setLoading(false);
     }
   }
+
+  // V3.4.5: Handle period change from histogram
+  const handlePeriodChange = useCallback(async (period: string) => {
+    try {
+      const distData = await api.scoreDistribution(period as '7d' | '30d' | '90d' | 'all');
+      setScoreData(distData);
+    } catch (error) {
+      console.error('Failed to load score distribution:', error);
+    }
+  }, []);
 
   // Group regime performance by strategy
   const strategyRegimeMap = regimePerformance.reduce((acc, item) => {
@@ -62,11 +78,23 @@ export default function LearningPage() {
         </p>
       </div>
 
-      {/* Score Distribution */}
+      {/* Score Distribution - V3.4.5 Enhanced */}
       <ScoreHistogram
-        data={scoreDistribution}
+        data={scoreData?.distribution || []}
+        metadata={scoreData?.metadata ? {
+          median_score: scoreData.metadata.median_score,
+          avg_30d: scoreData.metadata.avg_score,
+          avg_all_time: scoreData.metadata.avg_score,
+          improvement_pct: 0,
+          period: scoreData.metadata.period
+        } : undefined}
         title="Optimization Score Distribution"
         height={250}
+        showPercentage={true}
+        showTimeFilter={true}
+        showMedian={true}
+        showImprovement={false}
+        onPeriodChange={handlePeriodChange}
       />
 
       {/* Bandit Heatmap */}

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { api, EnhancedStats, ActivityItem } from '@/lib/api';
 import ScoreHistogram from '@/components/ScoreHistogram';
@@ -22,6 +22,33 @@ export default function Overview() {
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({ running: false });
   const [loading, setLoading] = useState(true);
+  const [histogramPeriod, setHistogramPeriod] = useState<'7d' | '30d' | '90d' | 'all'>('30d');
+
+  // V3.4.5: Fetch score distribution with selected period
+  const fetchDistribution = useCallback(async (period: '7d' | '30d' | '90d' | 'all') => {
+    try {
+      const result = await api.scoreDistribution(period);
+      setStats(prev => prev ? {
+        ...prev,
+        score_distribution: result.distribution,
+        score_metadata: {
+          median_score: result.metadata.median_score,
+          avg_30d: result.metadata.avg_score,
+          avg_all_time: prev.score_metadata?.avg_all_time || result.metadata.avg_score,
+          improvement_pct: prev.score_metadata?.improvement_pct || 0,
+          period: result.metadata.period
+        }
+      } : null);
+    } catch (error) {
+      console.error('Failed to fetch distribution:', error);
+    }
+  }, []);
+
+  const handlePeriodChange = useCallback((period: string) => {
+    const p = period as '7d' | '30d' | '90d' | 'all';
+    setHistogramPeriod(p);
+    fetchDistribution(p);
+  }, [fetchDistribution]);
 
   useEffect(() => {
     async function loadData() {
@@ -110,12 +137,18 @@ export default function Overview() {
 
       {/* Main Content */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-        {/* Score Distribution */}
+        {/* Score Distribution - V3.4.5 Enhanced */}
         <div className="lg:col-span-2">
           <ScoreHistogram 
             data={stats?.score_distribution || []} 
+            metadata={stats?.score_metadata}
             title="Optimization Score Distribution"
             height={280}
+            showPercentage={true}
+            showTimeFilter={true}
+            showMedian={true}
+            showImprovement={true}
+            onPeriodChange={handlePeriodChange}
           />
         </div>
 

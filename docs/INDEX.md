@@ -1,6 +1,6 @@
 # Ralph Trades V3 Documentation Index
 
-**Version:** 3.4.4  
+**Version:** 3.4.5  
 **Last Updated:** 2026-01-25
 
 ---
@@ -36,6 +36,13 @@
 | [EXTENDING.md](EXTENDING.md) | Adding new strategies |
 | [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers |
 | [AI_AGENT_ONBOARDING.md](AI_AGENT_ONBOARDING.md) | AI agent context |
+
+## Changelogs
+
+| Document | Purpose |
+|----------|---------|
+| [CHANGELOG_V3-4-5.md](CHANGELOG_V3-4-5.md) | **V3.4.5 - Enhanced histogram visualization** |
+| [UPDATE_REPORT_V3.3.md](UPDATE_REPORT_V3.3.md) | V3.3 update report |
 
 ## Planning
 
