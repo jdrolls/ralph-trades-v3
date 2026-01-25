@@ -637,20 +637,22 @@ app.get('/api/leaderboard', async (c) => {
   const maxProfitFactor = c.req.query('max_profit_factor') ? parseFloat(c.req.query('max_profit_factor')!) : null;
   
   // Whitelist valid sort columns to prevent SQL injection
+  // Note: Column names must NOT have table prefixes (w., r.) because the 
+  // ORDER BY operates on the CTE result, not the inner tables
   const validSortColumns: Record<string, string> = {
     'optimization_score': 'optimization_score',
     'phase1_score': 'phase1_score',
     'phase2_score': 'phase2_score', 
     'phase3_score': 'phase3_score',
     'net_profit': 'net_profit',
-    'apex_pass_rate': 'w.apex_pass_rate',
-    'profit_factor': 'r.profit_factor',
-    'max_drawdown': 'r.max_drawdown',
+    'apex_pass_rate': 'apex_pass_rate',
+    'profit_factor': 'profit_factor',
+    'max_drawdown': 'max_drawdown',
     'trades_per_day': 'trades_per_day',
-    'name': 'w.name',
-    'strategy_type_id': 'w.strategy_type_id',
-    'instrument_id': 'w.instrument_id',
-    'created_at': 'w.created_at'
+    'name': 'name',
+    'strategy_type_id': 'strategy_type_id',
+    'instrument_id': 'instrument_id',
+    'created_at': 'created_at'
   };
   
   const sortColumn = validSortColumns[sort] || 'optimization_score';

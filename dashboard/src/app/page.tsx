@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { api, EnhancedStats, ActivityItem } from '@/lib/api';
 import ScoreHistogram from '@/components/ScoreHistogram';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
+import RefinementControl from '@/components/RefinementControl';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -103,6 +104,9 @@ export default function Overview() {
           subValue="Apex Validated"
         />
       </div>
+
+      {/* Refinement Control Panel */}
+      <RefinementControl />
 
       {/* Main Content */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
