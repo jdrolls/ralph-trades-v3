@@ -230,6 +230,176 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT colum
 | Data Cache | `~/vault/Trading/data/cache/` |
 | API | `~/live/ralph-trades-v3/api/` |
 | Dashboard | `~/live/ralph-trades-v3/dashboard/` |
+| Deploy Scripts | `~/live/ralph-trades-v3/scripts/` |
+
+---
+
+## 9. Component-Specific Deployment
+
+**IMPORTANT:** The dashboard uses Next.js which requires a production build. Dev mode caches aggressively and won't reflect code changes without a rebuild.
+
+### Dashboard-Only Deployment
+
+Use when you've only changed dashboard code (React components, pages, styles):
+
+```bash
+# Option 1: Use the deploy script
+rsync -avz --exclude 'node_modules' --exclude '.next' \
+  ~/live/ralph-trades-v3/dashboard/ dora:~/live/ralph-trades-v3/dashboard/
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh"
+
+# Option 2: Manual steps
+ssh dora "cd ~/live/ralph-trades-v3/dashboard && \
+  fuser -k 3000/tcp 2>/dev/null || true && \
+  pkill -f 'next-server' || true && \
+  ~/.bun/bin/bun run build && \
+  nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &"
+```
+
+### API-Only Deployment
+
+Use when you've only changed API code:
+
+```bash
+rsync -avz --exclude 'node_modules' \
+  ~/live/ralph-trades-v3/api/ dora:~/live/ralph-trades-v3/api/
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy-api.sh"
+```
+
+### Engine-Only Restart
+
+Use when you've changed Python engine code:
+
+```bash
+rsync -avz --exclude '.venv' --exclude '__pycache__' \
+  ~/live/ralph-trades-v3/engine/ dora:~/live/ralph-trades-v3/engine/
+ssh dora "pkill -f 'python3 -m src.main' || true && \
+  cd ~/live/ralph-trades-v3/engine && \
+  source .venv/bin/activate && \
+  nohup python3 -m src.main >> engine.log 2>&1 &"
+```
+
+### Full Restart (All Services)
+
+Use for major changes or when unsure:
+
+```bash
+rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' \
+  ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
+ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+```
+
+---
+
+## 10. Git Workflow
+
+### Branch Naming
+
+| Type | Pattern | Example |
+|------|---------|---------|
+| Bug fix | `fix/short-description` | `fix/leaderboard-pass-rate` |
+| Feature | `feature/short-description` | `feature/phase3-mini-cycles` |
+| Refactor | `refactor/short-description` | `refactor/apex-simulator` |
+
+### Standard Workflow
+
+```bash
+# 1. Create branch from main
+git checkout main && git pull
+git checkout -b fix/short-description
+
+# 2. Make changes, test locally
+cd dashboard && bun run dev  # Test dashboard changes
+cd api && bun run dev        # Test API changes
+cd engine && python -m src.main  # Test engine changes
+
+# 3. Commit with descriptive message
+git add -A
+git commit -m "fix: multiply pass rate by 100 for percentage display"
+
+# 4. Deploy and verify on VPS
+# (Use component-specific deployment from section 9)
+
+# 5. Push and create PR
+git push -u origin fix/short-description
+gh pr create --fill  # Or create via GitHub UI
+
+# 6. After merge, clean up
+git checkout main && git pull
+git branch -d fix/short-description
+```
+
+### Commit Message Format
+
+```
+type: short description
+
+- Detail 1
+- Detail 2
+```
+
+Types: `fix`, `feature`, `refactor`, `docs`, `chore`, `test`
+
+---
+
+## 11. Process Management
+
+### Check Running Processes
+
+```bash
+# All Ralph processes
+ssh dora "ps aux | grep -E '(python3 -m src.main|bun run|next)' | grep -v grep"
+
+# Check specific ports
+ssh dora "lsof -i :3000"  # Dashboard
+ssh dora "lsof -i :4000"  # API
+```
+
+### Kill Stale Processes
+
+```bash
+# Dashboard (Next.js)
+ssh dora "pkill -f 'next-server' || true; fuser -k 3000/tcp 2>/dev/null || true"
+
+# API (Bun/Hono)
+ssh dora "pkill -f 'bun run src/index.ts' || true; fuser -k 4000/tcp 2>/dev/null || true"
+
+# Engine (Python)
+ssh dora "pkill -f 'python3 -m src.main' || true"
+```
+
+### View Logs
+
+```bash
+ssh dora "tail -50 /tmp/ralph-dashboard.log"  # Dashboard
+ssh dora "tail -50 /tmp/ralph-api.log"        # API
+ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log"  # Engine
+```
+
+---
+
+## 12. Next.js Caching Gotchas
+
+**Critical:** Next.js has aggressive caching that can cause deployed changes to not appear.
+
+| Mode | Command | Caching | Use For |
+|------|---------|---------|---------|
+| Dev | `bun run dev` | Heavy caching, hot reload | Local development only |
+| Production | `bun run build && bun run start` | Compiled output | VPS deployment |
+
+**Common Issues:**
+
+1. **Changes not appearing after deploy**
+   - Cause: Old `next-server` process still running
+   - Fix: `fuser -k 3000/tcp` before starting
+
+2. **Build not picking up changes**
+   - Cause: `.next` folder cached
+   - Fix: `rm -rf .next && bun run build`
+
+3. **Dev mode on VPS**
+   - Never use `bun run dev` in production
+   - Always use `bun run build && bun run start`
 
 ---
 **End of Context.**

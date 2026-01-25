@@ -201,11 +201,14 @@ export default function LeaderboardPage() {
       key: 'apex_pass_rate',
       label: 'Pass Rate',
       align: 'right',
-      render: (value) => (
-        <span className={`font-mono ${Number(value) >= 70 ? 'text-ralph-success' : Number(value) >= 50 ? 'text-ralph-warning' : 'text-ralph-error'}`}>
-          {value !== null && value !== undefined ? `${Number(value).toFixed(0)}%` : '-'}
-        </span>
-      ),
+      render: (value) => {
+        const pct = Number(value) * 100;
+        return (
+          <span className={`font-mono ${pct >= 70 ? 'text-ralph-success' : pct >= 50 ? 'text-ralph-warning' : 'text-ralph-error'}`}>
+            {value !== null && value !== undefined ? `${pct.toFixed(0)}%` : '-'}
+          </span>
+        );
+      },
     },
     {
       key: 'phase1_score',
@@ -244,6 +247,16 @@ export default function LeaderboardPage() {
       render: (value) => (
         <span className={`font-mono ${Number(value) >= 2 ? 'text-ralph-success' : Number(value) >= 1.5 ? 'text-ralph-warning' : 'text-ralph-muted'}`}>
           {value !== null && value !== undefined ? Number(value).toFixed(2) : '-'}
+        </span>
+      ),
+    },
+    {
+      key: 'avg_days_to_pass',
+      label: `Avg Days (${profitPeriod}d)`,
+      align: 'right',
+      render: (value) => (
+        <span className={`font-mono ${Number(value) <= 10 ? 'text-ralph-success' : Number(value) <= 20 ? 'text-ralph-warning' : 'text-ralph-muted'}`}>
+          {value !== null && value !== undefined ? Number(value).toFixed(1) : '-'}
         </span>
       ),
     },

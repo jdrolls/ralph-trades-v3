@@ -8,6 +8,9 @@ echo "Stopping all services..."
 pkill -f 'python3 -m src.main' || true
 pkill -f 'bun run src/index.ts' || true  
 pkill -f 'next dev' || true
+pkill -f 'next-server' || true
+fuser -k 3000/tcp 2>/dev/null || true
+fuser -k 4000/tcp 2>/dev/null || true
 
 sleep 2
 
@@ -22,8 +25,10 @@ sleep 2
 
 echo "Starting Dashboard..."
 cd ~/live/ralph-trades-v3/dashboard
+echo "Building dashboard (production)..."
+~/.bun/bin/bun run build
 NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' \
-  nohup ~/.bun/bin/bun run dev > /tmp/ralph-dashboard.log 2>&1 &
+  nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
 DASH_PID=$!
 echo "Dashboard started (PID: $DASH_PID)"
 

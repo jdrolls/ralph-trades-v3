@@ -31,16 +31,19 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 
 ### 2. Infrastructure (VPS)
 
-The system runs on a VPS using Systemd user services.
+The system runs on a VPS using **nohup background processes** (not systemd).
 
 ```bash
-# Manage Services
-systemctl --user status ralph-dashboard
-systemctl --user status ralph-api
+# Check Running Services
+ssh dora "ps aux | grep -E '(python3 -m src.main|bun run|next)' | grep -v grep"
 
-# Check Logs
-journalctl --user -u ralph-api -f
-journalctl --user -u ralph-dashboard -f
+# View Logs
+ssh dora "tail -50 /tmp/ralph-dashboard.log"  # Dashboard
+ssh dora "tail -50 /tmp/ralph-api.log"        # API
+ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log"  # Engine
+
+# Restart All Services
+ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
 ```
 
 ### 3. Local Development
@@ -81,7 +84,7 @@ python -m src.main
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
 │  │   BRAIN     │    │   ENGINE    │    │      ORACLE         │  │
 │  │ (PostgreSQL)│◄──►│  (Python)   │◄──►│  - Regime Detector  │  │
-│  │             │    │ systemd svc │    │  - Thompson Sampler │  │
+│  │             │    │  nohup svc  │    │  - Thompson Sampler │  │
 │  │ Port: 5432  │    │             │    │  - Bayesian Opt     │  │
 │  └─────────────┘    └──────┬──────┘    │  - Apex Simulator   │  │
 │                            │           └─────────────────────┘  │
