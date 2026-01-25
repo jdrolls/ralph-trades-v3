@@ -39,7 +39,15 @@ export interface Stats {
 export interface EnhancedStats extends Stats {
   avg_score?: number;
   max_score?: number;
-  score_distribution: Array<{ bucket: number; count: number }>;
+  // V3.4.5: Enhanced score distribution with percentages
+  score_distribution: Array<{ bucket: number; count: number; percentage?: number }>;
+  score_metadata?: {
+    median_score: number;
+    avg_30d: number;
+    avg_all_time: number;
+    improvement_pct: number;
+    period: string;
+  };
   top_performers: Array<{
     id: string;
     strategy_type_id: string;
@@ -276,8 +284,12 @@ export const api = {
   leaderboardOverall: (limit = 25, offset = 0) => 
     fetchAPI<{ runs: Run[] } & PaginatedResponse<Run>>(`/api/leaderboard/overall?limit=${limit}&offset=${offset}`),
   
-  // V3.4.2 Learning endpoints
-  scoreDistribution: () => fetchAPI<Array<{ bucket: number; count: number }>>('/api/learning/score-distribution'),
+  // V3.4.2 Learning endpoints (V3.4.5: Enhanced with time filter support)
+  scoreDistribution: (period?: '7d' | '30d' | '90d' | 'all') => 
+    fetchAPI<{
+      distribution: Array<{ bucket: number; count: number; percentage: number }>;
+      metadata: { total_count: number; avg_score: number; median_score: number; period: string };
+    }>(`/api/learning/score-distribution${period ? `?period=${period}` : ''}`),
   regimePerformance: () => fetchAPI<RegimePerformance[]>('/api/learning/regime-performance'),
   activity: (limit = 20) => fetchAPI<ActivityItem[]>(`/api/learning/activity?limit=${limit}`),
   
