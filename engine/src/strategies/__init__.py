@@ -46,12 +46,10 @@ from .trend import TrendCrossoverStrategy
 from .mr import MeanReversionStrategy
 from .donchian import DonchianBreakoutStrategy
 from .va import ValueAreaStrategy
-
-# These will be added in A3
-# from .keltner import KeltnerChannelStrategy
-# from .bb_squeeze import BollingerSqueezeStrategy
-# from .stoch_pop import StochasticPopStrategy
-# from .session_mom import SessionMomentumStrategy
+from .keltner import KeltnerChannelStrategy
+from .bb_squeeze import BollingerSqueezeStrategy
+from .stoch_pop import StochasticPopStrategy
+from .session_mom import SessionMomentumStrategy
 
 STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "orb": ORBStrategy(),
@@ -59,11 +57,10 @@ STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "mr": MeanReversionStrategy(),
     "donchian": DonchianBreakoutStrategy(),
     "va": ValueAreaStrategy(),
-    # Added in A3:
-    # "keltner": KeltnerChannelStrategy(),
-    # "bb_squeeze": BollingerSqueezeStrategy(),
-    # "stoch_pop": StochasticPopStrategy(),
-    # "session_mom": SessionMomentumStrategy(),
+    "keltner": KeltnerChannelStrategy(),
+    "bb_squeeze": BollingerSqueezeStrategy(),
+    "stoch_pop": StochasticPopStrategy(),
+    "session_mom": SessionMomentumStrategy(),
 }
 
 

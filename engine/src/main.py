@@ -49,6 +49,7 @@ from src.core.apex import (
     calculate_all_phase_scores,
     calculate_optimization_target,
     PhaseWeights,
+    ApexPhaseSimulator,
 )
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
@@ -360,27 +361,32 @@ class RalphEngine:
             return {}
 
         # 2. Initialize Backtester (if not cached)
-        # We need instrument config (tick size, etc) which is usually in the instrument dict or a separate config
-        # For now, we use defaults or try to infer from symbol
-
-        # Simple inference for config
-        config = {
-            "tick_size": 0.25,
-            "point_value": 20.0 if "NQ" in instrument["symbol"] else 50.0,
-            "fee": 4.0,
-        }
-
-        # Override with Apex defaults if known (using ApexPhaseSimulator's config would be better,
-        # but for now we hardcode NQ/MNQ/ES/MES common values)
+        # Get instrument config from ApexPhaseSimulator (authoritative source)
         sym = instrument["symbol"]
-        if "MNQ" in sym:
-            config = {"tick_size": 0.25, "point_value": 2.0, "fee": 1.0}
-        elif "NQ" in sym:
-            config = {"tick_size": 0.25, "point_value": 20.0, "fee": 4.0}
-        elif "MES" in sym:
-            config = {"tick_size": 0.25, "point_value": 5.0, "fee": 1.0}
-        elif "ES" in sym:
-            config = {"tick_size": 0.25, "point_value": 50.0, "fee": 4.0}
+        base_symbol = sym.split(".")[0]  # Handle symbols like "ES.v.0" -> "ES"
+
+        # Get config from ApexPhaseSimulator's INSTRUMENT_CONFIG
+        apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
+
+        if apex_cfg:
+            config = {
+                "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
+                "point_value": apex_cfg["point_value"],
+                "fee": apex_cfg["fee"],
+            }
+            log.debug(
+                "instrument_config_loaded",
+                symbol=base_symbol,
+                tick_size=config["tick_size"],
+                point_value=config["point_value"],
+            )
+        else:
+            log.warning(
+                "unknown_instrument_using_defaults",
+                symbol=base_symbol,
+                message="Using ES defaults - results may be inaccurate",
+            )
+            config = {"tick_size": 0.25, "point_value": 50.0, "fee": 1.55}
 
         bt = VectorizedBacktester(config)
 

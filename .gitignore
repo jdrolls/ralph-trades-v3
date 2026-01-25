@@ -116,3 +116,4 @@ data/
 # Documentation builds
 docs/_build/
 site/
+engine/.venv-local/

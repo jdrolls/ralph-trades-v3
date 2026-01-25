@@ -1,0 +1,183 @@
+# Ralph Trades V3.5 - AI Agent Entry Point
+
+**AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
+
+> **Version:** 3.5 (Full Spectrum)  
+> **Updated:** 2026-01-25  
+> **Status:** Active Development
+
+---
+
+## Quick Start (Read This First)
+
+1. **Current Version:** V3.5 "Full Spectrum" - major upgrade in progress
+2. **Active Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - 4 parallel workstreams
+3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - complete documentation index
+
+---
+
+## What is Ralph Trades?
+
+Ralph is a **self-learning strategy discovery engine** for futures trading. It:
+
+1. **Discovers** profitable trading strategies via Thompson Sampling + Bayesian Optimization
+2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
+3. **Exports** winning strategies as NinjaTrader C# code for live trading
+
+### V3.5 New Capabilities
+
+- **9 Strategy Types:** ORB, Trend, Mean Reversion, Donchian, Value Area + 4 new (Keltner, BB Squeeze, Stochastic Pop, Session Momentum)
+- **5 Instrument Families:** Indices, Metals, Energy, Currencies, Rates
+- **Family-Aware Bandit:** Two-level Thompson Sampling (family → instrument)
+- **Trading Calendar:** Accurate tradeable days for phase scoring
+- **Auto-Robustness:** Automatic mode switching based on winner queue
+
+---
+
+## Architecture Overview
+
+```
+ralph-trades-v3/
+├── engine/              # Python 3.12 - Strategy discovery + backtesting
+│   ├── src/main.py      # Coordinator & main loop
+│   ├── src/core/apex.py # Apex Phase Simulator
+│   └── src/strategies/  # V3.5: Modular strategy registry
+├── api/                 # TypeScript (Bun + Hono) - REST API
+├── dashboard/           # TypeScript (Next.js 14) - Real-time UI
+├── scripts/             # Deployment & migration scripts
+└── docs/                # All documentation (see INDEX.md)
+```
+
+---
+
+## Current Workstreams (V3.5)
+
+| Workstream | Branch | Focus | Status |
+|------------|--------|-------|--------|
+| **Alpha** | `feature/3.5-alpha-engine` | Engine: tick fix, strategies, families | Active |
+| **Bravo** | `feature/3.5-bravo-scoring` | Phase scoring, trading calendar | Active |
+| **Charlie** | `feature/3.5-charlie-dashboard` | Dashboard: tooltips, About Ralph | Active |
+| **Delta** | `feature/3.5-delta-docs` | Documentation cleanup | Active |
+
+---
+
+## Key Files for AI Agents
+
+| Purpose | File | Notes |
+|---------|------|-------|
+| This entry point | `AGENTS.md` | Start here |
+| Current plan | `PLAN_v3-5.md` | V3.5 implementation details |
+| Doc index | `docs/INDEX.md` | Navigation hub |
+| Quick start | `docs/QUICKSTART.md` | Setup instructions |
+| Operations | `docs/RUNBOOK.md` | VPS management |
+| Database | `docs/DATABASE_REFERENCE.md` | Schema reference |
+| Apex rules | `docs/APEX_INTEGRATION.md` | Phase 1/2/3 logic |
+
+---
+
+## Infrastructure
+
+| Component | Location | Port |
+|-----------|----------|------|
+| Engine | VPS: `~/live/ralph-trades-v3/engine/` | N/A |
+| API | VPS: `~/live/ralph-trades-v3/api/` | 4000 |
+| Dashboard | VPS: `~/live/ralph-trades-v3/dashboard/` | 3000 |
+| PostgreSQL | VPS: localhost | 5432 |
+| Data Cache | VPS: `~/vault/Trading/data/cache/` | N/A |
+
+**SSH Access:** `ssh dora` (configured in ~/.ssh/config)  
+**DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`
+
+---
+
+## Critical Context
+
+### Apex Trader Funding Phases
+
+| Phase | Goal | Rules |
+|-------|------|-------|
+| **Phase 1 (Sprint)** | $3k profit fast | No min days, no consistency rule |
+| **Phase 2 (PA Builder)** | $3k in 8+ days | 30% consistency rule applies |
+| **Phase 3 (Income)** | 365-day survival | $800 mini-cycles, consistency rule |
+
+### Key Decisions
+
+- **DSR (Deflated Sharpe):** ENABLED globally to prevent false discoveries
+- **Robustness First:** Prioritize parameter plateaus over peaks
+- **Real Data Only:** DataBento 1-min bars, no synthetic data
+
+---
+
+## Common Tasks
+
+### Check Engine Status
+```bash
+ssh dora "cd ~/live/ralph-trades-v3 && cat engine/state/status.json | jq"
+```
+
+### View Recent Winners
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name, strategy_type_id, apex_potential_score FROM winners ORDER BY created_at DESC LIMIT 5;\""
+```
+
+### Deploy Changes
+```bash
+# Full sync + restart
+rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' \
+  ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
+ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+```
+
+---
+
+## Documentation Map
+
+```
+docs/
+├── INDEX.md              # Start here for navigation
+├── QUICKSTART.md         # Local dev setup
+├── APEX_INTEGRATION.md   # Phase simulation details
+├── DATABASE_REFERENCE.md # Schema & migrations
+├── INFRASTRUCTURE.md     # VPS setup
+├── RUNBOOK.md            # Operations guide
+├── DEVELOPER_HANDOFF.md  # Onboarding
+├── EXTENDING.md          # Adding strategies
+├── KNOWN_ISSUES.md       # Current bugs
+├── V4_ROADMAP.md         # Future plans
+└── archive/              # Historical docs
+    ├── plans/            # Old version plans
+    ├── reports/          # Update reports
+    └── legacy/           # Superseded docs
+```
+
+---
+
+## Git Workflow
+
+### Branch Naming
+- `fix/short-description` - Bug fixes
+- `feature/short-description` - New features  
+- `refactor/short-description` - Code improvements
+
+### Commit Format
+```
+type: [TASK#] short description
+
+- Detail 1
+- Detail 2
+```
+
+Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`
+
+---
+
+## Need More Context?
+
+1. **Implementation details:** Read `PLAN_v3-5.md`
+2. **Database schema:** Read `docs/DATABASE_REFERENCE.md`
+3. **Deployment:** Read `docs/RUNBOOK.md`
+4. **Adding strategies:** Read `docs/EXTENDING.md`
+
+---
+
+**End of AGENTS.md** - For detailed docs, see [`docs/INDEX.md`](./docs/INDEX.md)

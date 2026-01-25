@@ -1,0 +1,8 @@
+{
+  "mode": "refinement",
+  "discovery_workers": 2,
+  "refinement_workers": 2,
+  "started_at": "2026-01-25T14:12:49.149Z",
+  "last_update": "2026-01-25T14:12:49.149Z",
+  "requested_by": "dashboard"
+}
