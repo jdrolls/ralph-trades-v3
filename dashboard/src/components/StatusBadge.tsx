@@ -1,6 +1,6 @@
 'use client';
 
-export type RefinementStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | null | undefined;
+export type RefinementStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'discovered' | null | undefined;
 
 interface StatusBadgeProps {
   status: RefinementStatus;
@@ -32,12 +32,19 @@ const STATUS_CONFIG: Record<
     className: 'bg-gray-900/30 text-gray-400 border-gray-700/50',
     icon: '⊘',
   },
+  discovered: {
+    label: 'Discovered',
+    className: 'bg-purple-900/30 text-purple-400 border-purple-700/50',
+    icon: '🔍',
+  },
 };
 
 export default function StatusBadge({ status, improvement, size = 'sm' }: StatusBadgeProps) {
   if (!status) return null;
 
-  const config = STATUS_CONFIG[status];
+  const config = STATUS_CONFIG[status as keyof typeof STATUS_CONFIG];
+  if (!config) return null; // Fallback for unknown status values
+  
   const sizeClasses = size === 'sm' ? 'text-xs px-2 py-0.5' : 'text-sm px-3 py-1';
 
   return (
