@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 
 export interface Column<T> {
   key: keyof T | string;
@@ -29,6 +29,7 @@ interface DataTableProps<T extends { id: string }> {
   emptyMessage?: string;
   sortable?: boolean;
   defaultSort?: { key: string; order: 'asc' | 'desc' };
+  onSort?: (key: string) => void; // Server-side sorting callback
 }
 
 function getNestedValue<T>(obj: T, path: string): unknown {
@@ -52,13 +53,22 @@ export default function DataTable<T extends { id: string }>({
   emptyMessage = 'No data available',
   sortable = true,
   defaultSort,
+  onSort,
 }: DataTableProps<T>) {
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' } | null>(
     defaultSort || null
   );
 
+  // Update sortConfig when defaultSort changes (for server-side sorting)
+  useEffect(() => {
+    if (defaultSort) {
+      setSortConfig(defaultSort);
+    }
+  }, [defaultSort?.key, defaultSort?.order]);
+
+  // Only do client-side sorting if onSort is not provided
   const sortedData = useMemo(() => {
-    if (!sortConfig || !sortable) return data;
+    if (!sortConfig || !sortable || onSort) return data;
 
     return [...data].sort((a, b) => {
       const aVal = getNestedValue(a, sortConfig.key);
@@ -77,10 +87,18 @@ export default function DataTable<T extends { id: string }>({
         ? aStr.localeCompare(bStr)
         : bStr.localeCompare(aStr);
     });
-  }, [data, sortConfig, sortable]);
+  }, [data, sortConfig, sortable, onSort]);
 
   const handleSort = (key: string) => {
     if (!sortable) return;
+    
+    // If onSort is provided, use server-side sorting
+    if (onSort) {
+      onSort(key);
+      return;
+    }
+    
+    // Otherwise, use client-side sorting
     setSortConfig((prev) => {
       if (prev?.key === key) {
         return { key, order: prev.order === 'asc' ? 'desc' : 'asc' };

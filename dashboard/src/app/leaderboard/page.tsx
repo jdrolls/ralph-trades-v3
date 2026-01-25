@@ -1,13 +1,76 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, Winner } from '@/lib/api';
+import { api, LeaderboardEntry } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
-import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
+type ProfitPeriod = '30' | '90' | '365';
+
+interface AdvancedFilters {
+  min_pass_rate?: number;
+  max_pass_rate?: number;
+  min_trades_per_day?: number;
+  max_trades_per_day?: number;
+  min_score?: number;
+  max_score?: number;
+  min_profit?: number;
+  max_profit?: number;
+  min_drawdown?: number;
+  max_drawdown?: number;
+  min_profit_factor?: number;
+  max_profit_factor?: number;
+}
+
+function RangeInput({
+  label,
+  minValue,
+  maxValue,
+  onMinChange,
+  onMaxChange,
+  minPlaceholder = 'Min',
+  maxPlaceholder = 'Max',
+  prefix = '',
+  step = 1,
+}: {
+  label: string;
+  minValue?: number;
+  maxValue?: number;
+  onMinChange: (val?: number) => void;
+  onMaxChange: (val?: number) => void;
+  minPlaceholder?: string;
+  maxPlaceholder?: string;
+  prefix?: string;
+  step?: number;
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="text-xs text-ralph-muted uppercase tracking-wide">{label}</label>
+      <div className="flex gap-1 items-center">
+        {prefix && <span className="text-ralph-muted text-sm">{prefix}</span>}
+        <input
+          type="number"
+          value={minValue ?? ''}
+          onChange={(e) => onMinChange(e.target.value ? parseFloat(e.target.value) : undefined)}
+          placeholder={minPlaceholder}
+          step={step}
+          className="w-20 bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+        />
+        <span className="text-ralph-muted">-</span>
+        <input
+          type="number"
+          value={maxValue ?? ''}
+          onChange={(e) => onMaxChange(e.target.value ? parseFloat(e.target.value) : undefined)}
+          placeholder={maxPlaceholder}
+          step={step}
+          className="w-20 bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+        />
+      </div>
+    </div>
+  );
+}
 
 export default function LeaderboardPage() {
   const router = useRouter();
@@ -19,6 +82,12 @@ export default function LeaderboardPage() {
   const [strategies, setStrategies] = useState<Array<{ id: string; name: string }>>([]);
   const [instruments, setInstruments] = useState<Array<{ id: string; symbol: string }>>([]);
   const [filters, setFilters] = useState({ strategy: '', instrument: '' });
+  const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
+  const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
+  const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
+    key: 'optimization_score',
+    order: 'desc',
+  });
   const pageSize = 25;
 
   useEffect(() => {
@@ -28,11 +97,7 @@ export default function LeaderboardPage() {
     });
   }, []);
 
-  useEffect(() => {
-    loadData();
-  }, [activeTab, page, filters]);
-
-  async function loadData() {
+  const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const result = await api.leaderboard({
@@ -41,8 +106,10 @@ export default function LeaderboardPage() {
         phase: activeTab === 'all' ? undefined : activeTab,
         strategy: filters.strategy || undefined,
         instrument: filters.instrument || undefined,
-        sort: 'optimization_score',
-        order: 'desc',
+        sort: sortConfig.key,
+        order: sortConfig.order,
+        profit_period: profitPeriod,
+        ...advancedFilters,
       });
       setWinners(result.winners);
       setTotal(result.pagination.total);
@@ -51,7 +118,36 @@ export default function LeaderboardPage() {
     } finally {
       setLoading(false);
     }
-  }
+  }, [activeTab, page, filters, advancedFilters, sortConfig, profitPeriod]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const handleSort = (key: string) => {
+    setSortConfig((prev) => {
+      if (prev.key === key) {
+        return { key, order: prev.order === 'asc' ? 'desc' : 'asc' };
+      }
+      return { key, order: 'desc' };
+    });
+    setPage(1); // Reset to first page on sort
+  };
+
+  const handleAdvancedFilterChange = <K extends keyof AdvancedFilters>(
+    key: K,
+    value: AdvancedFilters[K]
+  ) => {
+    setAdvancedFilters((prev) => ({ ...prev, [key]: value }));
+    setPage(1);
+  };
+
+  const clearAdvancedFilters = () => {
+    setAdvancedFilters({});
+    setPage(1);
+  };
+
+  const hasAdvancedFilters = Object.values(advancedFilters).some((v) => v !== undefined);
 
   const columns: Column<LeaderboardEntry>[] = [
     {
@@ -69,10 +165,19 @@ export default function LeaderboardPage() {
       },
     },
     {
+      key: 'name',
+      label: 'Name',
+      render: (value, row) => (
+        <span className="font-medium text-ralph-text">
+          {value ? String(value) : row.strategy_type_id}
+        </span>
+      ),
+    },
+    {
       key: 'strategy_type_id',
       label: 'Strategy',
       render: (value) => (
-        <span className="font-medium text-ralph-text">{String(value)}</span>
+        <span className="text-ralph-muted">{String(value)}</span>
       ),
     },
     {
@@ -89,6 +194,16 @@ export default function LeaderboardPage() {
       render: (value) => (
         <span className="font-mono text-ralph-accent font-bold">
           {Number(value)?.toFixed(1) || '-'}
+        </span>
+      ),
+    },
+    {
+      key: 'apex_pass_rate',
+      label: 'Pass Rate',
+      align: 'right',
+      render: (value) => (
+        <span className={`font-mono ${Number(value) >= 70 ? 'text-ralph-success' : Number(value) >= 50 ? 'text-ralph-warning' : 'text-ralph-error'}`}>
+          {value !== null && value !== undefined ? `${Number(value).toFixed(0)}%` : '-'}
         </span>
       ),
     },
@@ -123,20 +238,38 @@ export default function LeaderboardPage() {
       ),
     },
     {
-      key: 'apex_phase',
-      label: 'Phase',
-      align: 'center',
-      render: (_, row) => (
-        <PhaseIndicatorsCompact
-          phase1={(row.apex_phase ?? 0) >= 1}
-          phase2={(row.apex_phase ?? 0) >= 2}
-          phase3={(row.apex_phase ?? 0) >= 3}
-        />
+      key: 'profit_factor',
+      label: 'PF',
+      align: 'right',
+      render: (value) => (
+        <span className={`font-mono ${Number(value) >= 2 ? 'text-ralph-success' : Number(value) >= 1.5 ? 'text-ralph-warning' : 'text-ralph-muted'}`}>
+          {value !== null && value !== undefined ? Number(value).toFixed(2) : '-'}
+        </span>
+      ),
+    },
+    {
+      key: 'trades_per_day',
+      label: 'Trades/Day',
+      align: 'right',
+      render: (value) => (
+        <span className="font-mono text-ralph-muted">
+          {value !== null && value !== undefined ? Number(value).toFixed(1) : '-'}
+        </span>
+      ),
+    },
+    {
+      key: 'max_drawdown',
+      label: 'Max DD',
+      align: 'right',
+      render: (value) => (
+        <span className="font-mono text-ralph-error">
+          {value !== null && value !== undefined ? `$${Math.abs(Number(value)).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : '-'}
+        </span>
       ),
     },
     {
       key: 'net_profit',
-      label: 'Profit',
+      label: `Profit (${profitPeriod}d)`,
       align: 'right',
       render: (value) => (
         <span className={`font-mono ${Number(value) >= 0 ? 'text-ralph-success' : 'text-ralph-error'}`}>
@@ -168,8 +301,8 @@ export default function LeaderboardPage() {
         </p>
       </div>
 
-      {/* Tabs */}
-      <div className="flex items-center gap-4">
+      {/* Tabs and Basic Filters */}
+      <div className="flex items-center gap-4 flex-wrap">
         <div className="flex bg-ralph-bg rounded-lg p-1">
           {tabs.map((tab) => (
             <button
@@ -189,8 +322,8 @@ export default function LeaderboardPage() {
           ))}
         </div>
 
-        {/* Filters */}
-        <div className="flex gap-2 ml-auto">
+        {/* Basic Filters */}
+        <div className="flex gap-2 ml-auto flex-wrap">
           <select
             value={filters.strategy}
             onChange={(e) => {
@@ -222,6 +355,88 @@ export default function LeaderboardPage() {
               </option>
             ))}
           </select>
+
+          <select
+            value={profitPeriod}
+            onChange={(e) => {
+              setProfitPeriod(e.target.value as ProfitPeriod);
+              setPage(1);
+            }}
+            className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+          >
+            <option value="30">30-Day Profit</option>
+            <option value="90">90-Day Profit</option>
+            <option value="365">365-Day Profit</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Advanced Filters */}
+      <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-semibold text-ralph-text">Advanced Filters</h3>
+          {hasAdvancedFilters && (
+            <button
+              onClick={clearAdvancedFilters}
+              className="text-xs text-ralph-accent hover:text-ralph-text"
+            >
+              Clear All
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+          <RangeInput
+            label="Pass Rate %"
+            minValue={advancedFilters.min_pass_rate}
+            maxValue={advancedFilters.max_pass_rate}
+            onMinChange={(v) => handleAdvancedFilterChange('min_pass_rate', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_pass_rate', v)}
+            minPlaceholder="0"
+            maxPlaceholder="100"
+            step={5}
+          />
+          <RangeInput
+            label="Score"
+            minValue={advancedFilters.min_score}
+            maxValue={advancedFilters.max_score}
+            onMinChange={(v) => handleAdvancedFilterChange('min_score', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_score', v)}
+            step={10}
+          />
+          <RangeInput
+            label="Profit"
+            minValue={advancedFilters.min_profit}
+            maxValue={advancedFilters.max_profit}
+            onMinChange={(v) => handleAdvancedFilterChange('min_profit', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_profit', v)}
+            prefix="$"
+            step={1000}
+          />
+          <RangeInput
+            label="Trades/Day"
+            minValue={advancedFilters.min_trades_per_day}
+            maxValue={advancedFilters.max_trades_per_day}
+            onMinChange={(v) => handleAdvancedFilterChange('min_trades_per_day', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_trades_per_day', v)}
+            step={0.5}
+          />
+          <RangeInput
+            label="Max Drawdown"
+            minValue={advancedFilters.min_drawdown}
+            maxValue={advancedFilters.max_drawdown}
+            onMinChange={(v) => handleAdvancedFilterChange('min_drawdown', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_drawdown', v)}
+            prefix="$"
+            step={500}
+          />
+          <RangeInput
+            label="Profit Factor"
+            minValue={advancedFilters.min_profit_factor}
+            maxValue={advancedFilters.max_profit_factor}
+            onMinChange={(v) => handleAdvancedFilterChange('min_profit_factor', v)}
+            onMaxChange={(v) => handleAdvancedFilterChange('max_profit_factor', v)}
+            step={0.1}
+          />
         </div>
       </div>
 
@@ -230,6 +445,9 @@ export default function LeaderboardPage() {
         data={winners}
         columns={columns}
         loading={loading}
+        sortable={true}
+        defaultSort={sortConfig}
+        onSort={handleSort}
         pagination={{
           total,
           page,

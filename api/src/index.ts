@@ -608,57 +608,160 @@ app.get('/api/refinement/stats', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// LEADERBOARD (V3.4.2)
+// LEADERBOARD (V3.4.3)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Unified leaderboard with phase scores
+// Unified leaderboard with phase scores, server-side sorting, and advanced filters
 app.get('/api/leaderboard', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
+  const sort = c.req.query('sort') || 'optimization_score';
+  const order = c.req.query('order') || 'desc';
+  const profitPeriod = c.req.query('profit_period') || '90'; // 30, 90, or 365
   
-  // Use apex_potential_score for V3.3 compatibility
+  // Advanced filters (min/max ranges)
+  const minPassRate = c.req.query('min_pass_rate') ? parseFloat(c.req.query('min_pass_rate')!) : null;
+  const maxPassRate = c.req.query('max_pass_rate') ? parseFloat(c.req.query('max_pass_rate')!) : null;
+  const minTradesPerDay = c.req.query('min_trades_per_day') ? parseFloat(c.req.query('min_trades_per_day')!) : null;
+  const maxTradesPerDay = c.req.query('max_trades_per_day') ? parseFloat(c.req.query('max_trades_per_day')!) : null;
+  const minScore = c.req.query('min_score') ? parseFloat(c.req.query('min_score')!) : null;
+  const maxScore = c.req.query('max_score') ? parseFloat(c.req.query('max_score')!) : null;
+  const minProfit = c.req.query('min_profit') ? parseFloat(c.req.query('min_profit')!) : null;
+  const maxProfit = c.req.query('max_profit') ? parseFloat(c.req.query('max_profit')!) : null;
+  const minDrawdown = c.req.query('min_drawdown') ? parseFloat(c.req.query('min_drawdown')!) : null;
+  const maxDrawdown = c.req.query('max_drawdown') ? parseFloat(c.req.query('max_drawdown')!) : null;
+  const minProfitFactor = c.req.query('min_profit_factor') ? parseFloat(c.req.query('min_profit_factor')!) : null;
+  const maxProfitFactor = c.req.query('max_profit_factor') ? parseFloat(c.req.query('max_profit_factor')!) : null;
+  
+  // Whitelist valid sort columns to prevent SQL injection
+  const validSortColumns: Record<string, string> = {
+    'optimization_score': 'optimization_score',
+    'phase1_score': 'phase1_score',
+    'phase2_score': 'phase2_score', 
+    'phase3_score': 'phase3_score',
+    'net_profit': 'net_profit',
+    'apex_pass_rate': 'w.apex_pass_rate',
+    'profit_factor': 'r.profit_factor',
+    'max_drawdown': 'r.max_drawdown',
+    'trades_per_day': 'trades_per_day',
+    'name': 'w.name',
+    'strategy_type_id': 'w.strategy_type_id',
+    'instrument_id': 'w.instrument_id',
+    'created_at': 'w.created_at'
+  };
+  
+  const sortColumn = validSortColumns[sort] || 'optimization_score';
+  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
+  
+  // Map profit period to column
+  const profitPeriodColumn: Record<string, string> = {
+    '30': 'r.apex_phase1_pr30',
+    '90': 'r.apex_phase1_pr90',
+    '365': 'r.apex_phase1_pr365'
+  };
+  const profitColumn = profitPeriodColumn[profitPeriod] || 'r.apex_phase1_pr90';
+  
   try {
-    const winners = await sql`
-      SELECT 
-        w.id,
-        w.run_id,
-        w.strategy_type_id,
-        w.instrument_id,
-        w.name,
-        w.net_profit,
-        w.sharpe_ratio,
-        w.apex_phase,
-        w.apex_pass_rate,
-        w.refinement_status,
-        w.created_at,
-        r.regime_id,
-        r.apex_potential_score as optimization_score,
-        r.apex_potential_score as phase1_score,
-        r.apex_potential_score * 0.9 as phase2_score,
-        r.apex_potential_score * 0.8 as phase3_score
-      FROM winners w
-      JOIN runs r ON r.id = w.run_id
-      WHERE r.apex_potential_score IS NOT NULL
-      ${strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``}
-      ${instrument ? sql`AND w.instrument_id = ${instrument}` : sql``}
-      ${phase && phase !== 'all' ? sql`AND w.apex_phase >= ${parseInt(phase)}` : sql``}
-      ORDER BY r.apex_potential_score DESC NULLS LAST
+    // Build the query with dynamic sorting using raw SQL for ORDER BY
+    // We use a CTE to compute derived columns, then sort
+    const winners = await sql.unsafe(`
+      WITH leaderboard AS (
+        SELECT 
+          w.id,
+          w.run_id,
+          w.strategy_type_id,
+          w.instrument_id,
+          w.name,
+          w.net_profit,
+          w.sharpe_ratio,
+          w.apex_phase,
+          w.apex_pass_rate,
+          w.refinement_status,
+          w.created_at,
+          r.regime_id,
+          r.profit_factor,
+          r.max_drawdown,
+          r.total_trades,
+          r.backtest_start,
+          r.backtest_end,
+          CASE 
+            WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
+              AND r.backtest_end > r.backtest_start 
+            THEN r.total_trades::float / NULLIF(EXTRACT(EPOCH FROM (r.backtest_end - r.backtest_start)) / 86400, 0)
+            ELSE NULL 
+          END as trades_per_day,
+          r.apex_potential_score as optimization_score,
+          r.apex_potential_score as phase1_score,
+          r.apex_potential_score * 0.9 as phase2_score,
+          r.apex_potential_score * 0.8 as phase3_score,
+          ${profitColumn} as period_profit
+        FROM winners w
+        JOIN runs r ON r.id = w.run_id
+        WHERE r.apex_potential_score IS NOT NULL
+        ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+        ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+        ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
+        ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
+        ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
+        ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
+        ${maxScore !== null ? `AND r.apex_potential_score <= ${maxScore}` : ''}
+        ${minProfit !== null ? `AND w.net_profit >= ${minProfit}` : ''}
+        ${maxProfit !== null ? `AND w.net_profit <= ${maxProfit}` : ''}
+        ${minDrawdown !== null ? `AND r.max_drawdown >= ${minDrawdown}` : ''}
+        ${maxDrawdown !== null ? `AND r.max_drawdown <= ${maxDrawdown}` : ''}
+        ${minProfitFactor !== null ? `AND r.profit_factor >= ${minProfitFactor}` : ''}
+        ${maxProfitFactor !== null ? `AND r.profit_factor <= ${maxProfitFactor}` : ''}
+      )
+      SELECT * FROM leaderboard
+      ${minTradesPerDay !== null ? `WHERE trades_per_day >= ${minTradesPerDay}` : ''}
+      ${maxTradesPerDay !== null ? `${minTradesPerDay !== null ? 'AND' : 'WHERE'} trades_per_day <= ${maxTradesPerDay}` : ''}
+      ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
-    `;
+    `);
     
-    // Get total count
-    const countResult = await sql`
-      SELECT COUNT(*) as count 
-      FROM winners w
-      JOIN runs r ON r.id = w.run_id
-      WHERE r.apex_potential_score IS NOT NULL
-      ${strategy ? sql`AND w.strategy_type_id = ${strategy}` : sql``}
-      ${instrument ? sql`AND w.instrument_id = ${instrument}` : sql``}
-      ${phase && phase !== 'all' ? sql`AND w.apex_phase >= ${parseInt(phase)}` : sql``}
-    `;
+    // Get total count with same filters
+    const countResult = await sql.unsafe(`
+      WITH leaderboard AS (
+        SELECT 
+          w.id,
+          w.apex_pass_rate,
+          r.apex_potential_score,
+          w.net_profit,
+          r.max_drawdown,
+          r.profit_factor,
+          r.total_trades,
+          r.backtest_start,
+          r.backtest_end,
+          CASE 
+            WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
+              AND r.backtest_end > r.backtest_start 
+            THEN r.total_trades::float / NULLIF(EXTRACT(EPOCH FROM (r.backtest_end - r.backtest_start)) / 86400, 0)
+            ELSE NULL 
+          END as trades_per_day
+        FROM winners w
+        JOIN runs r ON r.id = w.run_id
+        WHERE r.apex_potential_score IS NOT NULL
+        ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+        ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+        ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
+        ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
+        ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
+        ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
+        ${maxScore !== null ? `AND r.apex_potential_score <= ${maxScore}` : ''}
+        ${minProfit !== null ? `AND w.net_profit >= ${minProfit}` : ''}
+        ${maxProfit !== null ? `AND w.net_profit <= ${maxProfit}` : ''}
+        ${minDrawdown !== null ? `AND r.max_drawdown >= ${minDrawdown}` : ''}
+        ${maxDrawdown !== null ? `AND r.max_drawdown <= ${maxDrawdown}` : ''}
+        ${minProfitFactor !== null ? `AND r.profit_factor >= ${minProfitFactor}` : ''}
+        ${maxProfitFactor !== null ? `AND r.profit_factor <= ${maxProfitFactor}` : ''}
+      )
+      SELECT COUNT(*) as count FROM leaderboard
+      ${minTradesPerDay !== null ? `WHERE trades_per_day >= ${minTradesPerDay}` : ''}
+      ${maxTradesPerDay !== null ? `${minTradesPerDay !== null ? 'AND' : 'WHERE'} trades_per_day <= ${maxTradesPerDay}` : ''}
+    `);
     const total = parseInt(countResult[0].count);
     
     return c.json({
@@ -900,6 +1003,99 @@ app.get('/api/stats/enhanced', async (c) => {
         0 as runs_today
     `;
     return c.json({ ...stats[0], score_distribution: [], top_performers: [] });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// REFINEMENT MODE CONTROL (V3.4.4)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Get current engine mode (discovery vs refinement)
+app.get('/api/engine/mode', async (c) => {
+  try {
+    const modeFile = Bun.file('../engine/state/mode.json');
+    if (await modeFile.exists()) {
+      const mode = await modeFile.json();
+      return c.json(mode);
+    }
+    // Default mode
+    return c.json({ 
+      mode: 'discovery', 
+      discovery_workers: 5, 
+      refinement_workers: 0,
+      last_update: null 
+    });
+  } catch (e) {
+    return c.json({ 
+      mode: 'discovery', 
+      discovery_workers: 5, 
+      refinement_workers: 0,
+      error: String(e) 
+    });
+  }
+});
+
+// Start refinement mode (reduces discovery workers, adds refinement workers)
+app.post('/api/refinement/start', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const discoveryWorkers = body.discovery_workers ?? 2;  // Default: keep 2 discovery
+    const refinementWorkers = body.refinement_workers ?? 2; // Default: 2 refinement
+    
+    const modeData = {
+      mode: 'refinement',
+      discovery_workers: discoveryWorkers,
+      refinement_workers: refinementWorkers,
+      started_at: new Date().toISOString(),
+      last_update: new Date().toISOString(),
+      requested_by: 'dashboard'
+    };
+    
+    await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
+    
+    // Get queue stats
+    const stats = await sql`
+      SELECT 
+        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'pending') as pending,
+        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress') as in_progress,
+        (SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed') as completed
+    `;
+    
+    return c.json({ 
+      success: true, 
+      message: 'Refinement mode started. Coordinator will adjust workers on next cycle.',
+      mode: modeData,
+      queue: stats[0]
+    });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
+  }
+});
+
+// Stop refinement mode (return to full discovery)
+app.post('/api/refinement/stop', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const discoveryWorkers = body.discovery_workers ?? 5;  // Default: back to 5
+    
+    const modeData = {
+      mode: 'discovery',
+      discovery_workers: discoveryWorkers,
+      refinement_workers: 0,
+      stopped_at: new Date().toISOString(),
+      last_update: new Date().toISOString(),
+      requested_by: 'dashboard'
+    };
+    
+    await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
+    
+    return c.json({ 
+      success: true, 
+      message: 'Discovery mode resumed. Coordinator will adjust workers on next cycle.',
+      mode: modeData
+    });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
   }
 });
 

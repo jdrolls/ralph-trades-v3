@@ -123,6 +123,14 @@ export interface LeaderboardEntry extends Winner {
   phase1_score: number;
   phase2_score: number;
   phase3_score: number;
+  // V3.4.3 new columns
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  trades_per_day: number | null;
+  period_profit: number | null;
+  total_trades: number | null;
+  backtest_start: string | null;
+  backtest_end: string | null;
 }
 
 export interface HeatmapCell {
@@ -193,6 +201,20 @@ export interface LeaderboardParams {
   phase?: string;
   sort?: string;
   order?: 'asc' | 'desc';
+  // V3.4.3 new params
+  profit_period?: '30' | '90' | '365';
+  min_pass_rate?: number;
+  max_pass_rate?: number;
+  min_trades_per_day?: number;
+  max_trades_per_day?: number;
+  min_score?: number;
+  max_score?: number;
+  min_profit?: number;
+  max_profit?: number;
+  min_drawdown?: number;
+  max_drawdown?: number;
+  min_profit_factor?: number;
+  max_profit_factor?: number;
 }
 
 // API Functions
@@ -226,6 +248,20 @@ export const api = {
     if (params?.phase) searchParams.set('phase', params.phase);
     if (params?.sort) searchParams.set('sort', params.sort);
     if (params?.order) searchParams.set('order', params.order);
+    // V3.4.3 new params
+    if (params?.profit_period) searchParams.set('profit_period', params.profit_period);
+    if (params?.min_pass_rate !== undefined) searchParams.set('min_pass_rate', String(params.min_pass_rate));
+    if (params?.max_pass_rate !== undefined) searchParams.set('max_pass_rate', String(params.max_pass_rate));
+    if (params?.min_trades_per_day !== undefined) searchParams.set('min_trades_per_day', String(params.min_trades_per_day));
+    if (params?.max_trades_per_day !== undefined) searchParams.set('max_trades_per_day', String(params.max_trades_per_day));
+    if (params?.min_score !== undefined) searchParams.set('min_score', String(params.min_score));
+    if (params?.max_score !== undefined) searchParams.set('max_score', String(params.max_score));
+    if (params?.min_profit !== undefined) searchParams.set('min_profit', String(params.min_profit));
+    if (params?.max_profit !== undefined) searchParams.set('max_profit', String(params.max_profit));
+    if (params?.min_drawdown !== undefined) searchParams.set('min_drawdown', String(params.min_drawdown));
+    if (params?.max_drawdown !== undefined) searchParams.set('max_drawdown', String(params.max_drawdown));
+    if (params?.min_profit_factor !== undefined) searchParams.set('min_profit_factor', String(params.min_profit_factor));
+    if (params?.max_profit_factor !== undefined) searchParams.set('max_profit_factor', String(params.max_profit_factor));
     return fetchAPI<{ winners: LeaderboardEntry[] } & PaginatedResponse<LeaderboardEntry>>(
       `/api/leaderboard?${searchParams}`
     );
@@ -293,4 +329,35 @@ export const api = {
     avg_improvement: number;
     avg_robustness: number;
   }>('/api/refinement/stats'),
+
+  // V3.4.4 Refinement Mode Control
+  getEngineMode: () => fetchAPI<{
+    mode: 'discovery' | 'refinement';
+    discovery_workers: number;
+    refinement_workers: number;
+    last_update: string | null;
+    started_at?: string;
+    stopped_at?: string;
+  }>('/api/engine/mode'),
+  
+  startRefinement: (options?: { discovery_workers?: number; refinement_workers?: number }) => 
+    fetchAPI<{
+      success: boolean;
+      message: string;
+      mode: { mode: string; discovery_workers: number; refinement_workers: number };
+      queue: { pending: number; in_progress: number; completed: number };
+    }>('/api/refinement/start', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    }),
+  
+  stopRefinement: (options?: { discovery_workers?: number }) => 
+    fetchAPI<{
+      success: boolean;
+      message: string;
+      mode: { mode: string; discovery_workers: number; refinement_workers: number };
+    }>('/api/refinement/stop', {
+      method: 'POST',
+      body: JSON.stringify(options || {}),
+    }),
 };
