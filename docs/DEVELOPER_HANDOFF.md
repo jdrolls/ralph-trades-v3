@@ -93,6 +93,34 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 
 ---
 
+## Feature-to-File Map
+
+Quick reference for tracing features through the stack:
+
+| Feature | Frontend | API Endpoint | API Lines | Database |
+|---------|----------|--------------|-----------|----------|
+| **Leaderboard** | `dashboard/src/app/leaderboard/page.tsx` | `GET /api/leaderboard` | 525-724 | `winners` + `runs` |
+| **Heatmap** | `dashboard/src/app/heatmap/page.tsx` | `GET /api/heatmap/*` | 228-291 | `heatmap_data` view |
+| **Winners List** | `dashboard/src/app/winners/page.tsx` | `GET /api/winners` | 297-341 | `winners` table |
+| **Winner Details** | `dashboard/src/app/explorer/[id]/page.tsx` | `GET /api/winners/:id` | 343-358 | `winners` + `runs` |
+| **Refinement** | `dashboard/src/app/explorer/[id]/page.tsx` | `POST /api/winners/:id/refine` | 410-431 | `winners.refinement_status` |
+| **Refinement Queue** | `dashboard/src/components/RefinementPanel.tsx` | `GET /api/refinement/queue` | 485-503 | `winners` table |
+| **Engine Control** | `dashboard/src/components/EngineControl.tsx` | `GET/POST /api/engine/*` | 62-107 | `engine/state/*.json` |
+| **Engine Mode** | `dashboard/src/components/EngineControl.tsx` | `GET/POST /api/engine/mode` | 1052-1138 | `engine/state/mode.json` |
+| **Stats Overview** | `dashboard/src/app/page.tsx` | `GET /api/stats` | 23-37 | `runs` + `winners` |
+| **Enhanced Stats** | `dashboard/src/app/page.tsx` | `GET /api/stats/enhanced` | 958-1045 | `runs` + `winners` |
+| **Score Distribution** | `dashboard/src/components/ScoreHistogram.tsx` | `GET /api/learning/score-distribution` | 821-902 | `runs` table |
+| **Regime Performance** | `dashboard/src/app/regimes/page.tsx` | `GET /api/learning/regime-performance` | 905-928 | `runs` + `regimes` |
+| **Bandits** | `dashboard/src/app/bandits/page.tsx` | `GET /api/bandits` | 173-194 | `bandit_weights` |
+| **Regimes** | `dashboard/src/app/regimes/page.tsx` | `GET /api/regimes/*` | 200-222 | `regimes` + `regime_history` |
+| **Apex Phases** | `dashboard/src/app/apex/page.tsx` | `GET /api/apex/phase*` | 364-403 | `winners` + `runs` |
+| **Instruments** | Various filters | `GET /api/instruments` | 1144-1151 | `instruments` table |
+| **Strategies** | Various filters | `GET /api/strategies` | 1153-1160 | `strategy_types` table |
+
+**Note:** API Lines refer to `api/src/index.ts`. See `docs/API_REFERENCE.md` for full endpoint documentation.
+
+---
+
 ## Development Workflow
 
 ### 1. Make Changes Locally

@@ -168,12 +168,52 @@ ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTG
 
 ---
 
+## Local Testing Commands
+
+Before deploying changes, test locally:
+
+### API Testing
+```bash
+# Start API locally (requires DATABASE_URL)
+cd api
+DATABASE_URL='postgresql://ralph:ralph@69.30.247.103:5432/ralph' bun run src/index.ts
+
+# In another terminal, test endpoints
+curl -s 'http://localhost:4000/health' | jq
+curl -s 'http://localhost:4000/api/stats' | jq
+curl -s 'http://localhost:4000/api/leaderboard?limit=3' | jq '.winners[0]'
+```
+
+### Dashboard Testing
+```bash
+# Start dashboard locally
+cd dashboard
+bun run dev
+
+# Open http://localhost:3000 in browser
+# Test: Leaderboard loads, filters work, no console errors
+```
+
+### TypeScript Type Checking
+```bash
+cd api && bun run tsc --noEmit
+cd dashboard && bun run tsc --noEmit
+```
+
+### Quick Validation Checklist
+1. API `/health` returns `{"status":"ok"}`
+2. `/api/leaderboard` returns winners (not empty)
+3. Dashboard leaderboard shows data
+4. No TypeScript errors
+
+---
+
 ## Key Documentation
 
 - `docs/INDEX.md` - **Documentation index (start here)**
-- `docs/PROJECT_OVERVIEW.md` - Full architecture
-- `docs/PLAN_V3-4-3.md` - V3.4.3 parallel performance plan
-- `docs/PLAN_V3-4-1.md` - V3.4.1 refinement phase plan
+- `docs/API_REFERENCE.md` - Full API endpoint documentation
+- `docs/OPERATIONS.md` - Process management, deployment
+- `docs/WINNER_MODEL.md` - Winner field definitions
 - `docs/APEX_INTEGRATION.md` - Apex evaluation details
 - `docs/INFRASTRUCTURE.md` - VPS and deployment
 - `docs/V4_ROADMAP.md` - Future enhancements

@@ -21,6 +21,7 @@
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **Operations playbook - start/stop/monitor/troubleshoot** |
 | [OPERATIONS.md](OPERATIONS.md) | **Process management, deployment, common issues** |
+| [API_REFERENCE.md](API_REFERENCE.md) | **Full API endpoint documentation with params** |
 | [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference and common queries |
 | [WINNER_MODEL.md](WINNER_MODEL.md) | **Winner field definitions (status vs refinement_status!)** |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
@@ -86,7 +87,10 @@ docs/
 ├── QUICKSTART.md            # Getting started
 ├── PROJECT_OVERVIEW.md      # Architecture
 ├── RUNBOOK.md               # Operations
+├── OPERATIONS.md            # Process management
+├── API_REFERENCE.md         # Full API documentation
 ├── DATABASE_REFERENCE.md    # Schema
+├── WINNER_MODEL.md          # Winner field definitions
 ├── INFRASTRUCTURE.md        # VPS/Deployment
 ├── APEX_INTEGRATION.md      # Apex phases
 ├── EXTENDING.md             # Adding strategies

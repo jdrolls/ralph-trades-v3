@@ -57,13 +57,41 @@ tail -100 /tmp/ralph-coordinator.log | grep -E 'error|exception|failed'
 
 After making code changes:
 
-1. [ ] Sync files to VPS: `rsync -avz ... dora:~/live/ralph-trades-v3/`
-2. [ ] Clear Python cache on VPS
-3. [ ] Kill ALL coordinator workers (not just main process)
-4. [ ] Restart coordinator
-5. [ ] Restart API if API code changed
-6. [ ] Verify with test query
-7. [ ] Check logs for errors
+### Pre-Deploy (Local Testing)
+
+1. [ ] **API changes**: Run API locally and test affected endpoints
+   ```bash
+   cd api
+   DATABASE_URL='postgresql://ralph:ralph@69.30.247.103:5432/ralph' bun run src/index.ts
+   # Test: curl 'http://localhost:4000/api/leaderboard?limit=3' | jq
+   ```
+
+2. [ ] **Dashboard changes**: Run dashboard locally
+   ```bash
+   cd dashboard && bun run dev
+   # Test: Open http://localhost:3000, verify changes work
+   ```
+
+3. [ ] **TypeScript**: No type errors
+   ```bash
+   cd api && bun run tsc --noEmit
+   cd dashboard && bun run tsc --noEmit
+   ```
+
+4. [ ] **Python changes**: Run Python syntax check
+   ```bash
+   cd engine && python3 -m py_compile src/main.py src/coordinator.py
+   ```
+
+### Deploy Steps
+
+5. [ ] Sync files to VPS: `rsync -avz ... dora:~/live/ralph-trades-v3/`
+6. [ ] Clear Python cache on VPS
+7. [ ] Kill ALL coordinator workers (not just main process)
+8. [ ] Restart coordinator
+9. [ ] Restart API if API code changed
+10. [ ] Verify with test query
+11. [ ] Check logs for errors
 
 ---
 
