@@ -888,6 +888,9 @@ class RalphEngine:
                 deflated_sharpe=dsr_result.deflated_sharpe,
                 apex_phase=apex_best_phase,
                 apex_pr=apex_best_pr,
+                profit_factor=result.get("profit_factor"),
+                tpd=result.get("trades_per_tradeable_day"),
+                apex_score=result.get("apex_potential_score"),
             )
 
     def update_bandit_in_db(

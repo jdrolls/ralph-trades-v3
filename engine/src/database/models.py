@@ -275,6 +275,9 @@ class Winner(Base):
     refined_improvement_pct: Mapped[Optional[float]] = mapped_column(Float)
     robustness_score: Mapped[Optional[float]] = mapped_column(Float)
     critical_params: Mapped[Optional[list]] = mapped_column(ARRAY(String))
+    robustness_validated: Mapped[bool] = mapped_column(Boolean, default=False)
+    robustness_queued_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    robustness_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
     ninja_script: Mapped[Optional[str]] = mapped_column(Text)
 
