@@ -114,100 +114,10 @@ app.get('/api/export/report/:id', async (c) => {
   const id = c.req.param('id');
   const winners = await sql`
     SELECT w.*, r.parameters, r.net_profit, r.win_rate, r.profit_factor, r.max_drawdown, r.total_trades
-    FROM winners w
-    JOIN runs r ON r.id = w.run_id
-    WHERE w.id = ${id}
-  `;
-  
-  if (winners.length === 0) return c.text('Winner not found', 404);
-  const winner = winners[0];
-  
-  const proc = Bun.spawn([
-    'python3', 
-    '../engine/src/tools/generate_report.py',
-    '--data', JSON.stringify(winner)
-  ], {
-    cwd: '../engine'
-  });
-  
-  const output = await new Response(proc.stdout).text();
-  
-  return new Response(output, {
-    headers: {
-      'Content-Type': 'text/markdown',
-      'Content-Disposition': `attachment; filename="${winner.name || 'Strategy'}.md"`,
-    },
-  });
-});
-
-app.get('/api/export/ninjascript/:id', async (c) => {
-  const id = c.req.param('id');
-  const winners = await sql`
-    SELECT w.*, r.parameters 
-    FROM winners w
-    JOIN runs r ON r.id = w.run_id
-    WHERE w.id = ${id}
-  `;
-  
-  if (winners.length === 0) return c.text('Winner not found', 404);
-  const winner = winners[0];
-  
-  const proc = Bun.spawn([
-    'python3', 
-    '../engine/src/tools/generate_ninjascript.py',
-    '--name', `Ralph_${winner.strategy_type_id}_${winner.id.substring(0,8)}`,
-    '--type', winner.strategy_type_id,
-    '--params', JSON.stringify(winner.parameters)
-  ], {
-    cwd: '../engine'
-  });
-  
-  const output = await new Response(proc.stdout).text();
-  const error = await new Response(proc.stderr).text();
-  
-  if (error && !output) {
-      return c.text(`Error generating script: ${error}`, 500);
-  }
-  
-  return new Response(output, {
-    headers: {
-      'Content-Type': 'text/plain',
-      'Content-Disposition': `attachment; filename="Ralph_${winner.strategy_type_id}_${winner.id.substring(0,8)}.cs"`,
-    },
-  });
-});
-
-// ═══════════════════════════════════════════════════════════════════════════
-// RUNS
-// ═══════════════════════════════════════════════════════════════════════════
-
-app.get('/api/runs', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '50');
-  const offset = parseInt(c.req.query('offset') || '0');
-  const strategy = c.req.query('strategy');
-  const instrument = c.req.query('instrument');
-  const passed = c.req.query('passed');
-  
-  // V3.3: Select apex_potential_score and filter out legacy runs
-  let query = sql`
-    SELECT 
-      r.id,
-      r.strategy_type_id,
-      r.instrument_id,
-      r.parameters,
-      r.regime_id,
-      r.net_profit,
-      r.sharpe_ratio,
-      r.total_trades,
-      r.win_rate,
-      r.profit_factor,
-      r.passed_filter,
-      r.failure_reason,
-      r.run_timestamp,
-      r.execution_time_ms,
-      r.apex_potential_score
-    FROM runs r
-    WHERE r.apex_potential_score IS NOT NULL
+        FROM winners w
+        JOIN runs r ON r.id = w.run_id
+        WHERE r.apex_potential_score IS NOT NULL
+          AND w.status != 'disqualified'
   `;
   
   if (strategy) {
@@ -704,12 +614,14 @@ app.get('/api/leaderboard', async (c) => {
           r.total_trades,
           r.backtest_start,
           r.backtest_end,
-          CASE 
-            WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
-              AND r.backtest_end > r.backtest_start 
-            THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
-            ELSE NULL 
-          END as trades_per_day,
+          COALESCE(w.trades_per_tradeable_day, 
+            CASE 
+              WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
+                AND r.backtest_end > r.backtest_start 
+              THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
+              ELSE NULL 
+            END
+          ) as trades_per_day,
           r.apex_potential_score as optimization_score,
           r.apex_potential_score as phase1_score,
           r.apex_potential_score * 0.9 as phase2_score,
@@ -757,16 +669,19 @@ app.get('/api/leaderboard', async (c) => {
           r.total_trades,
           r.backtest_start,
           r.backtest_end,
-          CASE 
-            WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
-              AND r.backtest_end > r.backtest_start 
-            THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
-            ELSE NULL 
-          END as trades_per_day,
+          COALESCE(w.trades_per_tradeable_day,
+            CASE 
+              WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 
+                AND r.backtest_end > r.backtest_start 
+              THEN r.total_trades::float / NULLIF(r.backtest_end - r.backtest_start, 0)
+              ELSE NULL 
+            END
+          ) as trades_per_day,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
+          AND w.status != 'disqualified'
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
