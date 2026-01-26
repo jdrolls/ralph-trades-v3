@@ -315,12 +315,28 @@ export default function ExplorerDetailPage() {
                 warning={(winner.total_trades ?? 0) < 100 ? 'Low sample size' : undefined}
               />
               <MetricRow
-                label="Avg Days to Pass"
-                value={winner.apex_avg_days}
+                label="P1 Avg Days"
+                value={winner.apex_phase1_avg_days}
                 format="number"
-                decimals={0}
+                decimals={1}
                 suffix="days"
-                tooltip={METRIC_TOOLTIPS.avg_days_to_pass?.description}
+                tooltip="Average days to pass Phase 1 ($3k profit, no min days)"
+              />
+              <MetricRow
+                label="P2 Avg Days"
+                value={winner.apex_phase2_avg_days}
+                format="number"
+                decimals={1}
+                suffix="days"
+                tooltip="Average days to pass Phase 2 ($3k profit, 8+ days, 30% consistency)"
+              />
+              <MetricRow
+                label="P3 Avg Days"
+                value={winner.apex_phase3_avg_days}
+                format="number"
+                decimals={1}
+                suffix="days"
+                tooltip="Average days to complete Phase 3 (365-day income simulation)"
               />
               <MetricRow
                 label="Contracts"
