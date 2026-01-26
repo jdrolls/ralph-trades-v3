@@ -631,6 +631,7 @@ app.get('/api/leaderboard', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
+          AND w.status != 'disqualified'
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
