@@ -126,12 +126,12 @@ export interface Winner {
   apex_phase3_pr365?: number;
   
   // V3.5.1 Enhanced metrics for strategy detail page
-  profit_factor?: number;
-  max_drawdown?: number;
-  total_trades?: number;
-  win_rate?: number;
-  backtest_start?: string;
-  backtest_end?: string;
+  profit_factor?: number | null;
+  max_drawdown?: number | null;
+  total_trades?: number | null;
+  win_rate?: number | null;
+  backtest_start?: string | null;
+  backtest_end?: string | null;
   strategy_name?: string;
   parameter_schema?: Record<string, { min: number; max: number; type: string; description?: string }>;
   instrument_symbol?: string;

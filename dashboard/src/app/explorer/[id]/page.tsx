@@ -10,7 +10,7 @@ import SensitivityBars, { SensitivityIndicator } from '@/components/SensitivityB
 import AboutStrategy from '@/components/AboutStrategy';
 import TrustBanner from '@/components/TrustBanner';
 import ActionRecommendations from '@/components/ActionRecommendations';
-import Tooltip from '@/components/Tooltip';
+import { SimpleTooltip } from '@/components/Tooltip';
 import { METRIC_TOOLTIPS } from '@/lib/tooltips';
 
 interface RefinementData {
@@ -401,9 +401,9 @@ function MetricRow({
       <span className="text-sm text-ralph-muted flex items-center gap-1">
         {label}
         {tooltip && (
-          <Tooltip content={tooltip}>
+          <SimpleTooltip content={tooltip}>
             <span className="text-xs text-ralph-muted/50 cursor-help">ⓘ</span>
-          </Tooltip>
+          </SimpleTooltip>
         )}
       </span>
       <div className="flex items-center gap-2">
