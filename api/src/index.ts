@@ -617,6 +617,7 @@ app.get('/api/leaderboard', async (c) => {
   const offset = parseInt(c.req.query('offset') || '0');
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
+  const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
   const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
