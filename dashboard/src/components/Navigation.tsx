@@ -45,12 +45,13 @@ export default function Navigation() {
     }
   };
 
-  // V3.4.2: New 4-page navigation structure
+  // V3.5.1: 5-page navigation structure with About page
   const navLinks = [
     { name: 'Overview', href: '/' },
     { name: 'Leaderboard', href: '/leaderboard' },
     { name: 'Learning', href: '/learning' },
     { name: 'Explorer', href: '/explorer' },
+    { name: 'About', href: '/about' },
   ];
 
   return (
