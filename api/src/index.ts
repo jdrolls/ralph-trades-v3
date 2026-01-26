@@ -617,7 +617,7 @@ app.get('/api/leaderboard', async (c) => {
   const offset = parseInt(c.req.query('offset') || '0');
   const strategy = c.req.query('strategy');
   const instrument = c.req.query('instrument');
-  const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
+  const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
   const profitPeriod = c.req.query('profit_period') || '90'; // 30, 90, or 365
@@ -655,7 +655,8 @@ app.get('/api/leaderboard', async (c) => {
     'name': 'name',
     'strategy_type_id': 'strategy_type_id',
     'instrument_id': 'instrument_id',
-    'created_at': 'created_at'
+    'created_at': 'created_at',
+    'refinement_status': 'refinement_status'
   };
   
   const sortColumn = validSortColumns[sort] || 'optimization_score';
@@ -719,6 +720,7 @@ app.get('/api/leaderboard', async (c) => {
         WHERE r.apex_potential_score IS NOT NULL
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+        ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
@@ -766,6 +768,7 @@ app.get('/api/leaderboard', async (c) => {
         WHERE r.apex_potential_score IS NOT NULL
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+        ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}

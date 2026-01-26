@@ -258,6 +258,11 @@ class Winner(Base):
     apex_pass_rate: Mapped[Optional[float]] = mapped_column(Float)
     apex_contracts: Mapped[Optional[float]] = mapped_column(Float)
     apex_avg_days: Mapped[Optional[float]] = mapped_column(Float)
+    apex_potential_score: Mapped[Optional[float]] = mapped_column(Float)
+
+    # V3.5.1: Winner qualification metrics
+    profit_factor: Mapped[Optional[float]] = mapped_column(Float)
+    trades_per_tradeable_day: Mapped[Optional[float]] = mapped_column(Float)
 
     status: Mapped[str] = mapped_column(String, default="discovered")
 

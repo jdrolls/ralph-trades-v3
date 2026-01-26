@@ -83,7 +83,7 @@ export default function LeaderboardPage() {
   const [total, setTotal] = useState(0);
   const [strategies, setStrategies] = useState<Array<{ id: string; name: string }>>([]);
   const [instruments, setInstruments] = useState<Array<{ id: string; symbol: string }>>([]);
-  const [filters, setFilters] = useState({ strategy: '', instrument: '' });
+  const [filters, setFilters] = useState({ strategy: '', instrument: '', status: '' });
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
   const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
@@ -108,6 +108,7 @@ export default function LeaderboardPage() {
         phase: activeTab === 'all' ? undefined : activeTab,
         strategy: filters.strategy || undefined,
         instrument: filters.instrument || undefined,
+        status: filters.status || undefined,
         sort: sortConfig.key,
         order: sortConfig.order,
         profit_period: profitPeriod,
@@ -372,16 +373,17 @@ export default function LeaderboardPage() {
           </select>
 
           <select
-            value={profitPeriod}
+            value={filters.status}
             onChange={(e) => {
-              setProfitPeriod(e.target.value as ProfitPeriod);
+              setFilters((f) => ({ ...f, status: e.target.value }));
               setPage(1);
             }}
             className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
           >
-            <option value="30">30-Day Profit</option>
-            <option value="90">90-Day Profit</option>
-            <option value="365">365-Day Profit</option>
+            <option value="">All Statuses</option>
+            <option value="pending">Pending</option>
+            <option value="in_progress">Refining</option>
+            <option value="completed">Refined</option>
           </select>
         </div>
       </div>

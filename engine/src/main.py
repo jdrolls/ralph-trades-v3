@@ -870,6 +870,12 @@ class RalphEngine:
                 apex_pass_rate=float(apex_best_pr) if apex_best_pr else None,
                 apex_contracts=float(apex_contracts) if apex_contracts else None,
                 apex_avg_days=float(apex_avg_days) if apex_avg_days else None,
+                apex_potential_score=float(result.get("apex_potential_score", 0)),
+                # V3.5.1: Winner qualification metrics
+                profit_factor=float(result.get("profit_factor", 0)),
+                trades_per_tradeable_day=float(
+                    result.get("trades_per_tradeable_day", 0)
+                ),
             )
             db.add(winner)
             db.commit()
@@ -1442,14 +1448,22 @@ class RalphEngine:
                 apex_best_pr = result.get("apex_best_pr", 0)
                 net_profit = result.get("net_profit", 0)
                 apex_score = result.get("apex_potential_score", 0)
+                trades_per_day = result.get("trades_per_tradeable_day", 0)
 
-                # NEW CRITERIA: Pass if Apex pass rate >= 50% in any phase AND profitable overall
+                # V3.5.1 CRITERIA: Apex pass rate >= 50% AND profitable AND
+                # profit_factor > 1.2 AND trades_per_day > 0.5
                 # Fallback to old criteria if Apex evaluation failed
                 if apex_best_pr is not None and apex_best_pr > 0:
                     # Enforce overall profitability
                     if net_profit <= 0:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
+                    elif profit_factor < self.settings.winner_min_profit_factor:
+                        passed = False
+                        failure_reason = f"Low PF: {profit_factor:.2f} (min {self.settings.winner_min_profit_factor})"
+                    elif trades_per_day < self.settings.winner_min_trades_per_day:
+                        passed = False
+                        failure_reason = f"Low TPD: {trades_per_day:.2f} (min {self.settings.winner_min_trades_per_day})"
                     else:
                         passed = apex_best_pr >= 0.50
                         failure_reason = (
@@ -1577,9 +1591,13 @@ class RalphEngine:
         self.load_from_database()
 
         while not shutdown_requested:
-            # 1. Fetch pending winners
+            # 1. Fetch pending winners - V3.5.1: Order by highest score first
             with get_db() as db:
-                query = db.query(Winner).filter(Winner.refinement_status == "pending")
+                query = (
+                    db.query(Winner)
+                    .filter(Winner.refinement_status == "pending")
+                    .order_by(Winner.apex_potential_score.desc().nulls_last())
+                )
                 if single:
                     pending_winners = [query.first()]
                     if not pending_winners[0]:

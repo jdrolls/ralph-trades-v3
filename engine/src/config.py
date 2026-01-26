@@ -36,6 +36,10 @@ class Settings(BaseSettings):
     engine_min_sharpe: float = Field(default=1.5)
     engine_min_profit_factor: float = Field(default=1.5)
 
+    # V3.5.1: Winner qualification thresholds
+    winner_min_profit_factor: float = Field(default=1.2)
+    winner_min_trades_per_day: float = Field(default=0.5)
+
     # V3.4.3: Parallel performance settings
     ralph_workers: int = Field(default=5, description="Number of parallel workers")
     ralph_tiered_eval: bool = Field(

@@ -208,6 +208,7 @@ export interface LeaderboardParams {
   offset?: number;
   strategy?: string;
   instrument?: string;
+  status?: string;
   phase?: string;
   sort?: string;
   order?: 'asc' | 'desc';
@@ -255,6 +256,7 @@ export const api = {
     if (params?.offset) searchParams.set('offset', String(params.offset));
     if (params?.strategy) searchParams.set('strategy', params.strategy);
     if (params?.instrument) searchParams.set('instrument', params.instrument);
+    if (params?.status) searchParams.set('status', params.status);
     if (params?.phase) searchParams.set('phase', params.phase);
     if (params?.sort) searchParams.set('sort', params.sort);
     if (params?.order) searchParams.set('order', params.order);
