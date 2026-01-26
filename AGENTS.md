@@ -129,11 +129,47 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name,
 
 ### Deploy Changes
 ```bash
-# Full sync + restart
-rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' \
+# Full sync + deploy (recommended)
+rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' \
   ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
-ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+
+# Deploy specific service
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh api"
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh dashboard"
+
+# Check status only
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
 ```
+
+---
+
+## Pre-Session Checklist (AI Agents)
+
+Before starting work, verify:
+
+```bash
+# 1. Git status clean?
+git status  # Should show "nothing to commit" or known changes
+
+# 2. Correct branch?
+git branch --show-current  # Should be 'main' or your feature branch
+
+# 3. VPS services running?
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
+
+# 4. Recent commits context?
+git log --oneline -5  # Understand recent changes
+```
+
+### Common VPS Issues
+
+| Issue | Fix |
+|-------|-----|
+| `bun: command not found` | Use `scripts/deploy.sh` (handles PATH) |
+| `Port 4000 in use` | `ssh dora "pkill -f 'bun.*api'"` then redeploy |
+| Dashboard shows old content | Rebuild: `ssh dora "bash scripts/deploy.sh dashboard"` |
+| API returns 404 | Check route prefix: `/api/winners` not `/winners` |
 
 ---
 

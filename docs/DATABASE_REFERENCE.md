@@ -321,6 +321,86 @@ Format: `{SYMBOL}.v.0`
 
 ---
 
+## Data Relationships & Gotchas
+
+> **CRITICAL:** This section documents non-obvious relationships that have caused bugs. Read before making dashboard/API changes.
+
+### Phase Scores: Where Do They Come From?
+
+The `winners` table has `phase1_score`, `phase2_score`, `phase3_score` columns but **these are often NULL**. The actual phase data lives in two places:
+
+| Data | Location | Format |
+|------|----------|--------|
+| Pass rates | `runs.apex_phase1_pr90`, `apex_phase2_pr90`, `apex_phase3_pr365` | Decimal (0-1) |
+| Avg days | `runs.raw_results->'apex'->'phase1'->>'avg_days'` | JSONB number |
+| Contracts | `winners.apex_contracts` | Integer |
+
+**To get phase scores for display (0-100%):**
+```sql
+SELECT 
+    w.id,
+    w.name,
+    r.apex_phase1_pr90 * 100 as phase1_score,
+    r.apex_phase2_pr90 * 100 as phase2_score,
+    r.apex_phase3_pr365 * 100 as phase3_score
+FROM winners w
+JOIN runs r ON w.run_id = r.id;
+```
+
+### apex_avg_days: What Does It Store?
+
+`winners.apex_avg_days` stores the **Phase 3 (365-day)** average days to pass, NOT a generic average across phases.
+
+| Column | Meaning | Typical Range |
+|--------|---------|---------------|
+| `apex_avg_days` | Phase 3 avg days (legacy) | 50-150 days |
+| `raw_results->'apex'->'phase1'->>'avg_days'` | Phase 1 avg days | 3-15 days |
+| `raw_results->'apex'->'phase2'->>'avg_days'` | Phase 2 avg days | 15-40 days |
+| `raw_results->'apex'->'phase3'->>'avg_days'` | Phase 3 avg days | 50-150 days |
+
+**Why leaderboard shows different values:** The leaderboard's period selector (30D/90D/365D) changes which phase's avg_days is displayed. The API dynamically selects `phase1.avg_days` for 30D, `phase2.avg_days` for 90D, etc.
+
+### Multiple Winners with Same Name
+
+Strategy names can repeat across different parameter sets, instruments, or refinement iterations. To get the "best" version:
+
+```sql
+-- Get highest-scoring version of a strategy
+SELECT * FROM winners 
+WHERE name = 'Phantom Sorcerer' 
+ORDER BY apex_potential_score DESC 
+LIMIT 1;
+
+-- Count how many versions exist
+SELECT name, COUNT(*) as versions 
+FROM winners 
+GROUP BY name 
+HAVING COUNT(*) > 1 
+ORDER BY versions DESC;
+```
+
+### raw_results JSONB Structure
+
+The `runs.raw_results` column contains the full backtest output. Key paths:
+
+```sql
+-- Apex simulation results
+raw_results->'apex'->'phase1'->>'pass_rate'
+raw_results->'apex'->'phase1'->>'avg_days'
+raw_results->'apex'->'phase2'->>'pass_rate'
+raw_results->'apex'->'phase2'->>'avg_days'
+raw_results->'apex'->'phase3'->>'pass_rate'
+raw_results->'apex'->'phase3'->>'avg_days'
+
+-- Trade statistics
+raw_results->'trades'  -- Array of individual trades
+raw_results->'stats'->'profit_factor'
+raw_results->'stats'->'max_drawdown'
+raw_results->'stats'->'win_rate'
+```
+
+---
+
 ## Indexes
 
 Key indexes for performance:
