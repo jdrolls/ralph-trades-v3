@@ -1,6 +1,6 @@
 # Ralph Trades V3 - API Reference
 
-**Version:** 3.5  
+**Version:** 3.5.1  
 **Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
 **Last Updated:** 2026-01-25
 
@@ -20,11 +20,12 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 2. [Engine Control](#engine-control)
 3. [Leaderboard](#leaderboard) (Primary endpoint)
 4. [Winners](#winners)
-5. [Refinement](#refinement)
-6. [Heatmap](#heatmap)
-7. [Apex Phases](#apex-phases)
-8. [Learning Analytics](#learning-analytics)
-9. [Reference Data](#reference-data)
+5. [Exports](#exports) (V3.5.1 - NEW)
+6. [Refinement](#refinement)
+7. [Heatmap](#heatmap)
+8. [Apex Phases](#apex-phases)
+9. [Learning Analytics](#learning-analytics)
+10. [Reference Data](#reference-data)
 
 ---
 
@@ -260,7 +261,132 @@ List all winners with optional status filter.
 ---
 
 ### GET /api/winners/:id
-Get single winner by ID with parameters and raw_results.
+Get single winner by ID with enriched data for the strategy detail page.
+
+**V3.5.1 Enhancement:** Now returns additional metrics for the enhanced strategy page.
+
+**Response includes:**
+```json
+{
+  "id": "uuid",
+  "name": "Phantom Sorcerer",
+  "strategy_type_id": "donchian",
+  "instrument_id": "SI.v.0",
+  
+  // Phase scores (computed from runs table)
+  "phase1_score": 100,
+  "phase2_score": 75,
+  "phase3_score": 28.57,
+  "optimization_score": 129.64,
+  
+  // Performance metrics
+  "net_profit": 5431.44,
+  "sharpe_ratio": 5.99,
+  "deflated_sharpe": 1.2,
+  "profit_factor": 1.19,
+  "win_rate": 0.65,
+  "total_trades": 40,
+  "max_drawdown": -13932.01,
+  
+  // Strategy context
+  "strategy_name": "Donchian Breakout",
+  "parameter_schema": { "period": { "min": 10, "max": 55 }, ... },
+  
+  // Instrument context
+  "instrument_symbol": "SI",
+  "instrument_family": "metals",
+  "tick_size": 0.005,
+  "tick_value": 25.0,
+  
+  // Phase details
+  "apex_phase1_avg_days": 1,
+  "apex_phase2_avg_days": 15,
+  "apex_phase3_avg_days": null
+}
+```
+
+---
+
+## Exports
+
+**V3.5.1 - NEW:** Export endpoints for strategy reports and NinjaScript code.
+
+### GET /api/export/report/:id
+Export comprehensive strategy report as downloadable JSON.
+
+**Response:** JSON file download with Content-Disposition header.
+
+**Report structure:**
+```json
+{
+  "id": "uuid",
+  "name": "Phantom Sorcerer",
+  "strategy_type": "donchian",
+  "instrument": "SI",
+  "parameters": { "period": 20, "tp_ticks": 60, "sl_ticks": 30 },
+  "performance": {
+    "net_profit": 5431.44,
+    "sharpe_ratio": 5.99,
+    "profit_factor": 1.19,
+    ...
+  },
+  "apex": {
+    "potential_score": 129.64,
+    "phase1": { "pass_rate_90d": 1.0, "avg_days": 1 },
+    "phase2": { "pass_rate_90d": 0.25, "avg_days": 15 },
+    "phase3": { "pass_rate_365d": 0.29, "avg_days": null }
+  },
+  "validation": {
+    "dsr_confidence": 0.95,
+    "robustness_score": 0.84
+  },
+  "export_metadata": {
+    "exported_at": "2026-01-25T12:00:00Z",
+    "ralph_version": "3.5.1"
+  }
+}
+```
+
+---
+
+### GET /api/export/ninjascript/:id
+Generate NinjaTrader C# strategy code.
+
+**Response:** C# file download with Content-Disposition header.
+
+**Supported strategy types:**
+- `donchian` - Donchian Channel Breakout
+- `trend` - EMA Crossover
+- `mr` - RSI Mean Reversion  
+- `orb` - Opening Range Breakout (template)
+- `keltner` - Keltner Channel Breakout
+
+**Generated code includes:**
+- Proper NinjaScript structure
+- Strategy-specific signal logic
+- Configurable parameters (tp_ticks, sl_ticks, period)
+- SetProfitTarget/SetStopLoss configuration
+
+**Example:**
+```bash
+curl -O 'http://localhost:4000/api/export/ninjascript/890aae5d-8fd6-42f7-a51b-a00cc632099e'
+# Downloads: StealthWolf.cs
+```
+
+---
+
+### GET /api/trades/:runId
+Download trade history as CSV.
+
+**V3.5.1 Enhancement:** Now tries multiple file locations and can generate from raw_results.
+
+**Behavior:**
+1. Checks `engine/data/trades/{runId}.csv`
+2. Checks `engine/trades/{runId}.csv`
+3. Falls back to extracting from `raw_results` JSONB
+4. Returns helpful error if unavailable
+
+**Response:** CSV file download or error JSON.
 
 ---
 
@@ -428,5 +554,5 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "SELECT status, COUNT(*)
 
 ---
 
-**Version:** 3.5  
+**Version:** 3.5.1  
 **Last Updated:** 2026-01-25

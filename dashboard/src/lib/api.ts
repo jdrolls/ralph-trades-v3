@@ -124,6 +124,23 @@ export interface Winner {
   apex_phase3_pr30?: number;
   apex_phase3_pr90?: number;
   apex_phase3_pr365?: number;
+  
+  // V3.5.1 Enhanced metrics for strategy detail page
+  profit_factor?: number;
+  max_drawdown?: number;
+  total_trades?: number;
+  win_rate?: number;
+  backtest_start?: string;
+  backtest_end?: string;
+  strategy_name?: string;
+  parameter_schema?: Record<string, { min: number; max: number; type: string; description?: string }>;
+  instrument_symbol?: string;
+  instrument_family?: string;
+  tick_size?: number;
+  tick_value?: number;
+  apex_phase1_avg_days?: number;
+  apex_phase2_avg_days?: number;
+  apex_phase3_avg_days?: number;
 }
 
 export interface LeaderboardEntry extends Winner {

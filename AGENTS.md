@@ -1,8 +1,8 @@
-# Ralph Trades V3.5 - AI Agent Entry Point
+# Ralph Trades V3.5.1 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.5 (Full Spectrum)  
+> **Version:** 3.5.1 (Strategy Page Improvements)  
 > **Updated:** 2026-01-25  
 > **Status:** COMPLETED - Production Ready
 
@@ -10,7 +10,7 @@
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.5 "Full Spectrum" - **COMPLETED**
+1. **Current Version:** V3.5.1 "Strategy Page Improvements" - **COMPLETED**
 2. **Version Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - Implementation details and history
 3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
@@ -24,7 +24,14 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
 3. **Exports** winning strategies as NinjaTrader C# code for live trading
 
-### V3.5 New Capabilities
+### V3.5.1 New Features (Strategy Page)
+
+- **Enhanced Strategy Detail Page:** Trust banner, action recommendations, about strategy sections
+- **Fixed Phase Scores:** Now correctly computed from runs table
+- **Export Endpoints:** NinjaScript C# code generation, JSON reports, trades CSV
+- **Collapsible Sections:** Strategy, instrument, parameters, Apex phase breakdown
+
+### V3.5 Capabilities
 
 - **9 Strategy Types:** ORB, Trend, Mean Reversion, Donchian, Value Area + 4 new (Keltner, BB Squeeze, Stochastic Pop, Session Momentum)
 - **5 Instrument Families:** Indices, Metals, Energy, Currencies, Rates

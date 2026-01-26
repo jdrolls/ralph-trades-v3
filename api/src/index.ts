@@ -38,22 +38,74 @@ app.get('/api/stats', async (c) => {
 
 app.get('/api/trades/:runId', async (c) => {
   const runId = c.req.param('runId');
-  const filePath = `../engine/data/trades/${runId}.csv`; // Correct path relative to API
+  
+  // Try multiple possible locations for trades file
+  const possiblePaths = [
+    `../engine/data/trades/${runId}.csv`,
+    `../engine/trades/${runId}.csv`,
+    `../data/trades/${runId}.csv`,
+  ];
+  
+  for (const filePath of possiblePaths) {
+    try {
+      const file = Bun.file(filePath);
+      if (await file.exists()) {
+        return new Response(file, {
+          headers: {
+            'Content-Type': 'text/csv',
+            'Content-Disposition': `attachment; filename="trades_${runId}.csv"`,
+          },
+        });
+      }
+    } catch (e) {
+      // Try next path
+    }
+  }
+  
+  // If no file found, generate trades from raw_results if available
   try {
-    const file = Bun.file(filePath);
-    if (await file.exists()) {
-      return new Response(file, {
+    const runs = await sql`
+      SELECT raw_results FROM runs WHERE id = ${runId}
+    `;
+    
+    if (runs.length > 0 && runs[0].raw_results?.trades) {
+      const trades = runs[0].raw_results.trades;
+      const csv = generateTradesCSV(trades);
+      return new Response(csv, {
         headers: {
           'Content-Type': 'text/csv',
           'Content-Disposition': `attachment; filename="trades_${runId}.csv"`,
         },
       });
     }
-    return c.text('Trades not found', 404);
   } catch (e) {
-    return c.text('Error reading trades', 500);
+    console.error('Error generating trades CSV:', e);
   }
+  
+  return c.json({ 
+    error: 'Trades not available', 
+    message: 'Trade data is not stored for this run. Try exporting the report instead.' 
+  }, 404);
 });
+
+// Helper: Generate CSV from trades array
+function generateTradesCSV(trades: Array<Record<string, unknown>>): string {
+  if (!trades || trades.length === 0) {
+    return 'No trades available';
+  }
+  
+  const headers = Object.keys(trades[0]);
+  const rows = trades.map(trade => 
+    headers.map(h => {
+      const val = trade[h];
+      if (val === null || val === undefined) return '';
+      if (typeof val === 'string' && val.includes(',')) return `"${val}"`;
+      return String(val);
+    }).join(',')
+  );
+  
+  return [headers.join(','), ...rows].join('\n');
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ENGINE CONTROL
@@ -107,50 +159,325 @@ app.post('/api/engine/stop', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
-// EXPORTS
+// EXPORTS (V3.5.1 - Fixed and enhanced)
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Export strategy report as JSON
 app.get('/api/export/report/:id', async (c) => {
   const id = c.req.param('id');
+  
   const winners = await sql`
-    SELECT w.*, r.parameters, r.net_profit, r.win_rate, r.profit_factor, r.max_drawdown, r.total_trades
-        FROM winners w
-        JOIN runs r ON r.id = w.run_id
-        WHERE r.apex_potential_score IS NOT NULL
-          AND w.status != 'disqualified'
+    SELECT 
+      w.*,
+      r.parameters,
+      r.net_profit,
+      r.win_rate,
+      r.profit_factor,
+      r.max_drawdown,
+      r.total_trades,
+      r.sharpe_ratio,
+      r.backtest_start,
+      r.backtest_end,
+      r.apex_phase1_pr90,
+      r.apex_phase2_pr90,
+      r.apex_phase3_pr365,
+      r.apex_potential_score,
+      r.raw_results
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.id = ${id}
   `;
   
-  if (strategy) {
-    query = sql`${query} AND r.strategy_type_id = ${strategy}`;
-  }
-  if (instrument) {
-    query = sql`${query} AND r.instrument_id = ${instrument}`;
-  }
-  if (passed !== undefined) {
-    query = sql`${query} AND r.passed_filter = ${passed === 'true'}`;
+  if (winners.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
   }
   
-  // Sort by Newest first, but also prioritize high scores? 
-  // For the main feed, Newest is best. For leaderboard, Score is best.
-  // Let's keep runs chronological but filter out the old trash.
-  query = sql`${query} ORDER BY r.run_timestamp DESC LIMIT ${limit} OFFSET ${offset}`;
+  const row = winners[0];
+  const apex = row.raw_results?.apex || {};
   
-  const runs = await query;
-  
-  // Get total count (New System only)
-  const countResult = await sql`SELECT COUNT(*) as count FROM runs WHERE apex_potential_score IS NOT NULL`;
-  const total = parseInt(countResult[0].count);
-  
-  return c.json({
-    runs,
-    pagination: {
-      limit,
-      offset,
-      total,
-      hasMore: offset + runs.length < total
+  const report = {
+    // Strategy Identity
+    id: row.id,
+    name: row.name,
+    strategy_type: row.strategy_type_id,
+    instrument: row.instrument_id.replace('.v.0', ''),
+    created_at: row.created_at,
+    
+    // Parameters
+    parameters: row.parameters,
+    
+    // Performance Metrics
+    performance: {
+      net_profit: row.net_profit,
+      sharpe_ratio: row.sharpe_ratio,
+      deflated_sharpe: row.deflated_sharpe,
+      profit_factor: row.profit_factor,
+      win_rate: row.win_rate,
+      total_trades: row.total_trades,
+      max_drawdown: row.max_drawdown,
+    },
+    
+    // Apex Phase Results
+    apex: {
+      potential_score: row.apex_potential_score,
+      best_phase: row.apex_phase,
+      best_pass_rate: row.apex_pass_rate,
+      recommended_contracts: row.apex_contracts,
+      avg_days_to_pass: row.apex_avg_days,
+      phase1: {
+        pass_rate_90d: row.apex_phase1_pr90,
+        avg_days: apex.phase1?.avg_days ?? null,
+      },
+      phase2: {
+        pass_rate_90d: row.apex_phase2_pr90,
+        avg_days: apex.phase2?.avg_days ?? null,
+      },
+      phase3: {
+        pass_rate_365d: row.apex_phase3_pr365,
+        avg_days: apex.phase3?.avg_days ?? null,
+      },
+    },
+    
+    // Backtest Period
+    backtest: {
+      start: row.backtest_start,
+      end: row.backtest_end,
+    },
+    
+    // Validation Metrics
+    validation: {
+      dsr_confidence: row.dsr_confidence,
+      trials_at_discovery: row.trials_at_discovery,
+      robustness_score: row.robustness_score,
+      refinement_status: row.refinement_status,
+    },
+    
+    // Export Metadata
+    export_metadata: {
+      exported_at: new Date().toISOString(),
+      ralph_version: '3.5.1',
     }
+  };
+  
+  // Return as downloadable JSON
+  return new Response(JSON.stringify(report, null, 2), {
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Disposition': `attachment; filename="${row.name || row.id}_report.json"`,
+    },
   });
 });
+
+// Export NinjaScript C# strategy code
+app.get('/api/export/ninjascript/:id', async (c) => {
+  const id = c.req.param('id');
+  
+  const winners = await sql`
+    SELECT 
+      w.*,
+      r.parameters,
+      st.parameter_schema
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    JOIN strategy_types st ON st.id = w.strategy_type_id
+    WHERE w.id = ${id}
+  `;
+  
+  if (winners.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  
+  const row = winners[0];
+  const params = row.parameters || {};
+  const strategyName = (row.name || `Ralph_${row.strategy_type_id}`).replace(/[^a-zA-Z0-9]/g, '');
+  const instrument = row.instrument_id.replace('.v.0', '');
+  
+  // Generate NinjaScript C# code based on strategy type
+  const ninjaScript = generateNinjaScript(
+    strategyName,
+    row.strategy_type_id,
+    instrument,
+    params,
+    row.apex_contracts || 1
+  );
+  
+  return new Response(ninjaScript, {
+    headers: {
+      'Content-Type': 'text/plain',
+      'Content-Disposition': `attachment; filename="${strategyName}.cs"`,
+    },
+  });
+});
+
+// Helper: Generate NinjaScript code
+function generateNinjaScript(
+  name: string,
+  strategyType: string,
+  instrument: string,
+  params: Record<string, unknown>,
+  contracts: number
+): string {
+  const tpTicks = params.tp_ticks || 40;
+  const slTicks = params.sl_ticks || 20;
+  const period = params.period || params.window || params.orb_minutes || 20;
+  
+  return `#region Using declarations
+using System;
+using NinjaTrader.Cbi;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.NinjaScript.Strategies;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+    /// <summary>
+    /// Ralph Trades V3.5 - Auto-Generated Strategy
+    /// Strategy: ${strategyType}
+    /// Instrument: ${instrument}
+    /// Generated: ${new Date().toISOString()}
+    /// 
+    /// IMPORTANT: This is a template. Review and test before live trading.
+    /// </summary>
+    public class ${name} : Strategy
+    {
+        #region Variables
+        private int tpTicks = ${tpTicks};
+        private int slTicks = ${slTicks};
+        private int period = ${period};
+        private int contracts = ${contracts};
+        #endregion
+        
+        protected override void OnStateChange()
+        {
+            if (State == State.SetDefaults)
+            {
+                Description = "Ralph Trades ${strategyType} strategy on ${instrument}";
+                Name = "${name}";
+                Calculate = Calculate.OnBarClose;
+                EntriesPerDirection = 1;
+                EntryHandling = EntryHandling.AllEntries;
+                IsExitOnSessionCloseStrategy = true;
+                ExitOnSessionCloseSeconds = 30;
+                IsFillLimitOnTouch = false;
+                MaximumBarsLookBack = MaximumBarsLookBack.TwoHundredFiftySix;
+                OrderFillResolution = OrderFillResolution.Standard;
+                Slippage = 2;
+                StartBehavior = StartBehavior.WaitUntilFlat;
+                TimeInForce = TimeInForce.Gtc;
+                TraceOrders = false;
+                RealtimeErrorHandling = RealtimeErrorHandling.StopCancelClose;
+                StopTargetHandling = StopTargetHandling.PerEntryExecution;
+                BarsRequiredToTrade = period + 5;
+                
+                // Set profit target and stop loss
+                SetProfitTarget(CalculationMode.Ticks, tpTicks);
+                SetStopLoss(CalculationMode.Ticks, slTicks);
+            }
+        }
+        
+        protected override void OnBarUpdate()
+        {
+            if (CurrentBars[0] < BarsRequiredToTrade)
+                return;
+            
+            // TODO: Implement ${strategyType} signal logic
+            // This is a template - add your entry conditions below
+            
+${getStrategyLogic(strategyType, period)}
+        }
+        
+        #region Properties
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Take Profit (Ticks)", Order=1, GroupName="Parameters")]
+        public int TpTicks
+        { get { return tpTicks; } set { tpTicks = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Stop Loss (Ticks)", Order=2, GroupName="Parameters")]
+        public int SlTicks
+        { get { return slTicks; } set { slTicks = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Period", Order=3, GroupName="Parameters")]
+        public int Period
+        { get { return period; } set { period = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Contracts", Order=4, GroupName="Parameters")]
+        public int Contracts
+        { get { return contracts; } set { contracts = Math.Max(1, value); } }
+        #endregion
+    }
+}
+`;
+}
+
+// Helper: Get strategy-specific logic template
+function getStrategyLogic(strategyType: string, period: number): string {
+  switch (strategyType) {
+    case 'donchian':
+      return `            // Donchian Channel Breakout
+            double upperChannel = MAX(High, period)[1];
+            double lowerChannel = MIN(Low, period)[1];
+            
+            if (Close[0] > upperChannel && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(contracts, "Long");
+            else if (Close[0] < lowerChannel && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(contracts, "Short");`;
+                
+    case 'trend':
+      return `            // Trend Crossover (EMA)
+            double fastEMA = EMA(Close, ${Math.floor(period / 2)})[0];
+            double slowEMA = EMA(Close, ${period})[0];
+            double prevFastEMA = EMA(Close, ${Math.floor(period / 2)})[1];
+            double prevSlowEMA = EMA(Close, ${period})[1];
+            
+            if (prevFastEMA <= prevSlowEMA && fastEMA > slowEMA && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(contracts, "Long");
+            else if (prevFastEMA >= prevSlowEMA && fastEMA < slowEMA && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(contracts, "Short");`;
+                
+    case 'mr':
+      return `            // Mean Reversion (RSI)
+            double rsi = RSI(Close, ${period}, 3)[0];
+            
+            if (rsi < 30 && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(contracts, "Long");
+            else if (rsi > 70 && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(contracts, "Short");`;
+                
+    case 'orb':
+      return `            // Opening Range Breakout
+            // Note: Requires session time logic - this is a simplified template
+            if (Bars.IsFirstBarOfSession)
+            {
+                // Store opening range high/low
+            }
+            
+            // TODO: Implement full ORB logic with session handling
+            // Entry on breakout above/below opening range`;
+                
+    case 'keltner':
+      return `            // Keltner Channel Breakout
+            double ema = EMA(Close, ${period})[0];
+            double atr = ATR(${period})[0];
+            double upper = ema + (2.0 * atr);
+            double lower = ema - (2.0 * atr);
+            
+            if (Close[0] > upper && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(contracts, "Long");
+            else if (Close[0] < lower && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(contracts, "Short");`;
+                
+    default:
+      return `            // Generic entry logic - customize for ${strategyType}
+            // Add your signal conditions here`;
+  }
+}
 
 app.get('/api/runs/:id', async (c) => {
   const id = c.req.param('id');
@@ -343,10 +670,37 @@ app.get('/api/winners', async (c) => {
 app.get('/api/winners/:id', async (c) => {
   const id = c.req.param('id');
   
+  // V3.5.1: Enhanced query with all metrics needed for strategy detail page
   const winners = await sql`
-    SELECT w.*, r.parameters, r.raw_results
+    SELECT 
+      w.*,
+      r.parameters,
+      r.raw_results,
+      r.net_profit,
+      r.sharpe_ratio as run_sharpe,
+      r.profit_factor,
+      r.max_drawdown,
+      r.total_trades,
+      r.win_rate,
+      r.backtest_start,
+      r.backtest_end,
+      r.apex_phase1_pr90,
+      r.apex_phase2_pr90,
+      r.apex_phase3_pr365,
+      r.apex_potential_score as run_apex_score,
+      r.regime_id,
+      reg.name as regime_name,
+      st.parameter_schema,
+      st.name as strategy_name,
+      i.symbol as instrument_symbol,
+      i.tick_size,
+      i.tick_value,
+      i.family
     FROM winners w
     JOIN runs r ON r.id = w.run_id
+    LEFT JOIN regimes reg ON reg.id = r.regime_id
+    LEFT JOIN strategy_types st ON st.id = w.strategy_type_id
+    LEFT JOIN instruments i ON i.id = w.instrument_id
     WHERE w.id = ${id}
   `;
   
@@ -354,7 +708,44 @@ app.get('/api/winners/:id', async (c) => {
     return c.json({ error: 'Winner not found' }, 404);
   }
   
-  return c.json(winners[0]);
+  const row = winners[0];
+  const apex = row.raw_results?.apex || {};
+  
+  // V3.5.1: Return enriched winner data with computed phase scores
+  return c.json({
+    ...row,
+    // Override net_profit from runs if winner's is null
+    net_profit: row.net_profit,
+    // Compute phase scores as percentages (0-100) from runs table
+    phase1_score: row.phase1_score ?? (row.apex_phase1_pr90 ? row.apex_phase1_pr90 * 100 : null),
+    phase2_score: row.phase2_score ?? (row.apex_phase2_pr90 ? row.apex_phase2_pr90 * 100 : null),
+    phase3_score: row.phase3_score ?? (row.apex_phase3_pr365 ? row.apex_phase3_pr365 * 100 : null),
+    optimization_score: row.optimization_score ?? row.run_apex_score ?? row.apex_potential_score,
+    // Additional metrics from runs
+    profit_factor: row.profit_factor,
+    max_drawdown: row.max_drawdown,
+    total_trades: row.total_trades,
+    win_rate: row.win_rate,
+    // Backtest period
+    backtest_start: row.backtest_start,
+    backtest_end: row.backtest_end,
+    // Strategy context
+    strategy_name: row.strategy_name,
+    parameter_schema: row.parameter_schema,
+    // Instrument context  
+    instrument_symbol: row.instrument_symbol,
+    instrument_family: row.family,
+    tick_size: row.tick_size,
+    tick_value: row.tick_value,
+    // Regime context
+    regime_name: row.regime_name,
+    // Extended Apex metrics from raw_results
+    apex_phase1_avg_days: apex.phase1?.avg_days ?? null,
+    apex_phase2_avg_days: apex.phase2?.avg_days ?? null,
+    apex_phase3_avg_days: apex.phase3?.avg_days ?? null,
+    // Remove large raw object to save bandwidth
+    raw_results: undefined,
+  });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

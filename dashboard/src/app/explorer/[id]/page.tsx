@@ -7,6 +7,11 @@ import { api, Winner, Run } from '@/lib/api';
 import PhaseIndicators from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
 import SensitivityBars, { SensitivityIndicator } from '@/components/SensitivityBars';
+import AboutStrategy from '@/components/AboutStrategy';
+import TrustBanner from '@/components/TrustBanner';
+import ActionRecommendations from '@/components/ActionRecommendations';
+import Tooltip from '@/components/Tooltip';
+import { METRIC_TOOLTIPS } from '@/lib/tooltips';
 
 interface RefinementData {
   refinement_status: string;
@@ -15,6 +20,8 @@ interface RefinementData {
   refined_improvement_pct: number;
   refinement_runs: Run[];
 }
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
 
 export default function ExplorerDetailPage() {
   const params = useParams();
@@ -81,11 +88,12 @@ export default function ExplorerDetailPage() {
   }
 
   const canRefine = !winner.refinement_status || winner.refinement_status === 'skipped';
+  const symbol = winner.instrument_symbol || winner.instrument_id.replace('.v.0', '');
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
           <button
             onClick={() => router.back()}
@@ -95,10 +103,15 @@ export default function ExplorerDetailPage() {
           </button>
           <div>
             <h1 className="text-2xl font-bold text-ralph-text">
-              {winner.name || `${winner.strategy_type_id}-${winner.instrument_id.replace('.v.0', '')}`}
+              {winner.name || `${winner.strategy_type_id}-${symbol}`}
             </h1>
             <p className="text-ralph-muted text-sm">
-              {winner.strategy_type_id} on {winner.instrument_id.replace('.v.0', '')}
+              {winner.strategy_name || winner.strategy_type_id} on {symbol}
+              {winner.instrument_family && (
+                <span className="ml-2 text-xs px-2 py-0.5 bg-ralph-bg rounded">
+                  {winner.instrument_family}
+                </span>
+              )}
             </p>
           </div>
         </div>
@@ -122,219 +135,284 @@ export default function ExplorerDetailPage() {
         </div>
       </div>
 
-      {/* Score Summary */}
-      <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-8">
-            <div>
-              <div className="text-xs text-ralph-muted uppercase tracking-wide">Score</div>
-              <div className="text-3xl font-bold text-ralph-accent font-mono">
+      {/* Trust Banner - Phase 3 */}
+      <TrustBanner winner={winner} />
+
+      {/* Hero Score Card - Redesigned for Phase 4 */}
+      <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
+        <div className="flex flex-col lg:flex-row lg:items-center gap-6">
+          {/* Score with context */}
+          <div className="flex items-center gap-6">
+            <div className="text-center">
+              <div className="text-4xl font-bold text-ralph-accent font-mono">
                 {winner.optimization_score?.toFixed(1) || winner.apex_potential_score?.toFixed(1) || '-'}
               </div>
+              <div className="text-xs text-ralph-muted uppercase tracking-wide mt-1">
+                Apex Score
+              </div>
+              <div className="text-xs text-ralph-muted mt-1">
+                Range: 0-300
+              </div>
             </div>
-            <div className="h-12 w-px bg-ralph-border" />
-            <PhaseIndicators
-              phase1={(winner.apex_phase ?? 0) >= 1}
-              phase2={(winner.apex_phase ?? 0) >= 2}
-              phase3={(winner.apex_phase ?? 0) >= 3}
-              showLabels
-              size="lg"
-            />
-            {winner.refined_improvement_pct && winner.refined_improvement_pct > 0 && (
-              <>
-                <div className="h-12 w-px bg-ralph-border" />
-                <div>
-                  <div className="text-xs text-ralph-muted uppercase tracking-wide">Refined</div>
-                  <div className="text-xl font-bold text-green-400 font-mono">
-                    +{winner.refined_improvement_pct.toFixed(1)}%
-                  </div>
-                </div>
-              </>
-            )}
+            
+            <div className="h-16 w-px bg-ralph-border hidden lg:block" />
           </div>
-          {refinement?.robustness_score !== undefined && (
-            <SensitivityIndicator robustness={refinement.robustness_score} />
-          )}
-        </div>
-      </div>
 
-      {/* Main Content Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Parameters */}
-        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-ralph-text mb-4">Parameters</h3>
-          <div className="space-y-2">
-            {winner.parameters && Object.entries(winner.parameters).map(([key, value]) => (
-              <div key={key} className="flex justify-between py-1 border-b border-ralph-border/30">
-                <span className="text-sm text-ralph-muted font-mono">{key}</span>
-                <span className="text-sm text-ralph-text font-mono">{String(value)}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Phase Scores */}
-        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-ralph-text mb-4">Phase Scores</h3>
-          <div className="space-y-4">
-            <div>
-              <div className="flex justify-between text-sm mb-1">
-                <span className="text-ralph-muted">Phase 1 (Sprint)</span>
-                <span className="text-blue-400 font-mono">
-                  {winner.phase1_score?.toFixed(1) || '-'}
-                </span>
-              </div>
-              <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
+          {/* Phase Progress Bars */}
+          <div className="flex-1 space-y-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-ralph-muted w-20">Phase 1</span>
+              <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-blue-500 transition-all"
+                  className="h-full bg-blue-500 transition-all duration-500"
                   style={{ width: `${Math.min(winner.phase1_score || 0, 100)}%` }}
                 />
               </div>
+              <span className="text-xs text-blue-400 font-mono w-12 text-right">
+                {winner.phase1_score?.toFixed(0) ?? '-'}%
+              </span>
             </div>
-            <div>
-              <div className="flex justify-between text-sm mb-1">
-                <span className="text-ralph-muted">Phase 2 (PA)</span>
-                <span className="text-green-400 font-mono">
-                  {winner.phase2_score?.toFixed(1) || '-'}
-                </span>
-              </div>
-              <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-ralph-muted w-20">Phase 2</span>
+              <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-green-500 transition-all"
+                  className="h-full bg-green-500 transition-all duration-500"
                   style={{ width: `${Math.min(winner.phase2_score || 0, 100)}%` }}
                 />
               </div>
+              <span className="text-xs text-green-400 font-mono w-12 text-right">
+                {winner.phase2_score?.toFixed(0) ?? '-'}%
+              </span>
             </div>
-            <div>
-              <div className="flex justify-between text-sm mb-1">
-                <span className="text-ralph-muted">Phase 3 (Income)</span>
-                <span className="text-purple-400 font-mono">
-                  {winner.phase3_score?.toFixed(1) || '-'}
-                </span>
-              </div>
-              <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-ralph-muted w-20">Phase 3</span>
+              <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-purple-500 transition-all"
+                  className="h-full bg-purple-500 transition-all duration-500"
                   style={{ width: `${Math.min(winner.phase3_score || 0, 100)}%` }}
                 />
               </div>
+              <span className="text-xs text-purple-400 font-mono w-12 text-right">
+                {winner.phase3_score?.toFixed(0) ?? '-'}%
+              </span>
             </div>
-            <div>
-              <div className="flex justify-between text-sm mb-1">
-                <span className="text-ralph-muted">Optimization</span>
-                <span className="text-ralph-accent font-mono font-bold">
-                  {winner.optimization_score?.toFixed(1) || '-'}
-                </span>
-              </div>
-              <div className="h-2 bg-gray-800 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-ralph-accent transition-all"
-                  style={{ width: `${Math.min(winner.optimization_score || 0, 100)}%` }}
-                />
-              </div>
-            </div>
+          </div>
+
+          {/* Phase Indicators & Robustness */}
+          <div className="flex flex-col items-end gap-2">
+            <PhaseIndicators
+              phase1={(winner.phase1_score ?? 0) >= 50}
+              phase2={(winner.phase2_score ?? 0) >= 50}
+              phase3={(winner.phase3_score ?? 0) >= 50}
+              showLabels
+              size="lg"
+            />
+            {(refinement?.robustness_score !== undefined || winner.robustness_score !== undefined) && (
+              <SensitivityIndicator robustness={refinement?.robustness_score ?? winner.robustness_score ?? 0} />
+            )}
           </div>
         </div>
 
-        {/* Performance Metrics */}
-        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-ralph-text mb-4">Performance Metrics</h3>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <div className="text-xs text-ralph-muted">Net Profit</div>
-              <div className={`text-xl font-bold font-mono ${winner.net_profit >= 0 ? 'text-ralph-success' : 'text-ralph-error'}`}>
-                ${winner.net_profit?.toLocaleString(undefined, { maximumFractionDigits: 0 }) || '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Sharpe Ratio</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.sharpe_ratio?.toFixed(2) || '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Deflated Sharpe</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.deflated_sharpe?.toFixed(2) || '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Pass Rate</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.apex_pass_rate ? `${(winner.apex_pass_rate * 100).toFixed(0)}%` : '-'}
-              </div>
-            </div>
+        {/* Refined improvement */}
+        {winner.refined_improvement_pct && winner.refined_improvement_pct > 0 && (
+          <div className="mt-4 pt-4 border-t border-ralph-border/30 flex items-center gap-2">
+            <span className="text-xs text-ralph-muted">Refinement improved score by</span>
+            <span className="text-green-400 font-bold font-mono">
+              +{winner.refined_improvement_pct.toFixed(1)}%
+            </span>
           </div>
-        </div>
-
-        {/* Risk Metrics */}
-        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-ralph-text mb-4">Risk Metrics</h3>
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <div className="text-xs text-ralph-muted">DSR Confidence</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.dsr_confidence ? `${(winner.dsr_confidence * 100).toFixed(0)}%` : '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Trials at Discovery</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.trials_at_discovery || '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Avg Days to Pass</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.apex_avg_days || '-'}
-              </div>
-            </div>
-            <div>
-              <div className="text-xs text-ralph-muted">Contracts</div>
-              <div className="text-xl font-bold text-ralph-text font-mono">
-                {winner.apex_contracts || '-'}
-              </div>
-            </div>
-          </div>
-        </div>
+        )}
       </div>
 
-      {/* Sensitivity Analysis */}
-      {refinement?.sensitivity_scores && Object.keys(refinement.sensitivity_scores).length > 0 && (
-        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-          <h3 className="text-sm font-semibold text-ralph-text mb-4">
-            Sensitivity Analysis
-            {refinement.robustness_score && (
-              <span className="ml-2 text-xs font-normal text-ralph-muted">
-                Robustness: {(refinement.robustness_score * 100).toFixed(0)}%
-              </span>
-            )}
-          </h3>
-          <SensitivityBars data={refinement.sensitivity_scores} threshold={0.5} />
-        </div>
-      )}
+      {/* Main Content Grid - Responsive */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Left Column - About Strategy (spans 2 cols on lg) */}
+        <div className="lg:col-span-2 space-y-6">
+          {/* About Strategy - Phase 2 */}
+          <AboutStrategy winner={winner} />
 
-      {/* Export Actions */}
-      <div className="flex gap-3">
-        <a
-          href={`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/export/ninjascript/${id}`}
-          className="px-4 py-2 bg-ralph-bg border border-ralph-border rounded-lg text-sm hover:bg-ralph-card transition-colors"
-        >
-          Export NinjaScript
-        </a>
-        <a
-          href={`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/export/report/${id}`}
-          className="px-4 py-2 bg-ralph-bg border border-ralph-border rounded-lg text-sm hover:bg-ralph-card transition-colors"
-        >
-          Export Report
-        </a>
-        {winner.run_id && (
-          <a
-            href={`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/trades/${winner.run_id}`}
-            className="px-4 py-2 bg-ralph-bg border border-ralph-border rounded-lg text-sm hover:bg-ralph-card transition-colors"
-          >
-            Download Trades CSV
-          </a>
+          {/* Sensitivity Analysis */}
+          {refinement?.sensitivity_scores && Object.keys(refinement.sensitivity_scores).length > 0 && (
+            <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+              <h3 className="text-sm font-semibold text-ralph-text mb-4">
+                Sensitivity Analysis
+                {refinement.robustness_score && (
+                  <span className="ml-2 text-xs font-normal text-ralph-muted">
+                    Robustness: {(refinement.robustness_score * 100).toFixed(0)}%
+                  </span>
+                )}
+              </h3>
+              <SensitivityBars data={refinement.sensitivity_scores} threshold={0.5} />
+            </div>
+          )}
+        </div>
+
+        {/* Right Column - Metrics & Actions */}
+        <div className="space-y-6">
+          {/* Performance Metrics - Enhanced */}
+          <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+            <h3 className="text-sm font-semibold text-ralph-text mb-4">Performance Metrics</h3>
+            <div className="space-y-3">
+              <MetricRow
+                label="Net Profit"
+                value={winner.net_profit}
+                format="currency"
+                positive={winner.net_profit >= 0}
+                tooltip={METRIC_TOOLTIPS.net_profit?.description}
+              />
+              <MetricRow
+                label="Sharpe Ratio"
+                value={winner.sharpe_ratio}
+                format="number"
+                decimals={2}
+                tooltip={METRIC_TOOLTIPS.sharpe_ratio?.description}
+              />
+              <MetricRow
+                label="Deflated Sharpe"
+                value={winner.deflated_sharpe}
+                format="number"
+                decimals={2}
+                tooltip={METRIC_TOOLTIPS.sharpe_ratio?.description}
+              />
+              <MetricRow
+                label="Profit Factor"
+                value={winner.profit_factor}
+                format="number"
+                decimals={2}
+                tooltip={METRIC_TOOLTIPS.profit_factor?.description}
+              />
+              <MetricRow
+                label="Win Rate"
+                value={winner.win_rate}
+                format="percent"
+                tooltip={METRIC_TOOLTIPS.win_rate?.description}
+              />
+              <MetricRow
+                label="Pass Rate"
+                value={winner.apex_pass_rate}
+                format="percent"
+                suffix={winner.trials_at_discovery ? `(N=${winner.trials_at_discovery})` : undefined}
+                tooltip={METRIC_TOOLTIPS.apex_pass_rate?.description}
+              />
+            </div>
+          </div>
+
+          {/* Risk Metrics - Enhanced */}
+          <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+            <h3 className="text-sm font-semibold text-ralph-text mb-4">Risk Metrics</h3>
+            <div className="space-y-3">
+              <MetricRow
+                label="Max Drawdown"
+                value={winner.max_drawdown}
+                format="currency"
+                positive={false}
+                tooltip={METRIC_TOOLTIPS.max_drawdown?.description}
+              />
+              <MetricRow
+                label="Total Trades"
+                value={winner.total_trades}
+                format="integer"
+                warning={(winner.total_trades ?? 0) < 100 ? 'Low sample size' : undefined}
+              />
+              <MetricRow
+                label="Avg Days to Pass"
+                value={winner.apex_avg_days}
+                format="number"
+                decimals={0}
+                suffix="days"
+                tooltip={METRIC_TOOLTIPS.avg_days_to_pass?.description}
+              />
+              <MetricRow
+                label="Contracts"
+                value={winner.apex_contracts}
+                format="number"
+                decimals={1}
+              />
+              <MetricRow
+                label="DSR Confidence"
+                value={winner.dsr_confidence}
+                format="percent"
+              />
+            </div>
+          </div>
+
+          {/* Backtest Period */}
+          {(winner.backtest_start || winner.backtest_end) && (
+            <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+              <h3 className="text-sm font-semibold text-ralph-text mb-3">Backtest Period</h3>
+              <div className="text-sm text-ralph-muted">
+                {winner.backtest_start && new Date(winner.backtest_start).toLocaleDateString()}
+                {' → '}
+                {winner.backtest_end && new Date(winner.backtest_end).toLocaleDateString()}
+              </div>
+            </div>
+          )}
+
+          {/* Action Recommendations - Phase 4 */}
+          <ActionRecommendations winner={winner} apiUrl={API_URL} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Helper component for metric rows
+function MetricRow({
+  label,
+  value,
+  format,
+  decimals = 2,
+  positive,
+  suffix,
+  tooltip,
+  warning,
+}: {
+  label: string;
+  value: number | null | undefined;
+  format: 'currency' | 'percent' | 'number' | 'integer';
+  decimals?: number;
+  positive?: boolean;
+  suffix?: string;
+  tooltip?: string;
+  warning?: string;
+}) {
+  const formatValue = () => {
+    if (value === null || value === undefined) return '-';
+    
+    switch (format) {
+      case 'currency':
+        return `$${value.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+      case 'percent':
+        return `${(value * 100).toFixed(0)}%`;
+      case 'integer':
+        return value.toLocaleString(undefined, { maximumFractionDigits: 0 });
+      case 'number':
+      default:
+        return value.toFixed(decimals);
+    }
+  };
+
+  const valueColor = positive === true ? 'text-ralph-success' 
+    : positive === false ? 'text-ralph-error'
+    : 'text-ralph-text';
+
+  return (
+    <div className="flex justify-between items-center py-1 border-b border-ralph-border/20 last:border-0">
+      <span className="text-sm text-ralph-muted flex items-center gap-1">
+        {label}
+        {tooltip && (
+          <Tooltip content={tooltip}>
+            <span className="text-xs text-ralph-muted/50 cursor-help">ⓘ</span>
+          </Tooltip>
+        )}
+      </span>
+      <div className="flex items-center gap-2">
+        <span className={`text-sm font-mono ${valueColor}`}>
+          {formatValue()}
+          {suffix && <span className="text-ralph-muted ml-1">{suffix}</span>}
+        </span>
+        {warning && (
+          <span className="text-xs text-yellow-400" title={warning}>⚠</span>
         )}
       </div>
     </div>

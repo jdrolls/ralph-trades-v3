@@ -1,6 +1,6 @@
 # Ralph Trades V3.5 Documentation Index
 
-**Version:** 3.5 "Full Spectrum"  
+**Version:** 3.5.1 "Full Spectrum"  
 **Last Updated:** 2026-01-25
 
 ---
@@ -26,6 +26,14 @@
 | [WINNER_MODEL.md](WINNER_MODEL.md) | **Winner field definitions (status vs refinement_status!)** |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and workarounds |
+
+---
+
+## Dashboard
+
+| Document | Purpose |
+|----------|---------|
+| [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | **Strategy detail page documentation (V3.5.1)** |
 
 ---
 
