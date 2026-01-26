@@ -20,7 +20,9 @@
 | Document | Purpose |
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **Operations playbook - start/stop/monitor/troubleshoot** |
+| [OPERATIONS.md](OPERATIONS.md) | **Process management, deployment, common issues** |
 | [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference and common queries |
+| [WINNER_MODEL.md](WINNER_MODEL.md) | **Winner field definitions (status vs refinement_status!)** |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and workarounds |
 
