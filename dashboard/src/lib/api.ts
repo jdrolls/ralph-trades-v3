@@ -220,6 +220,66 @@ export interface PaginatedResponse<T> {
   };
 }
 
+// V3.6 Category Leaderboard Types
+export interface Category {
+  strategy_type_id: string;
+  instrument_id: string;
+  timeframe: string;
+  category_key: string;
+  variant_count: number;
+  refined_count: number;
+  best_score: number;
+  avg_score: number;
+  // Phase-specific scores
+  phase1_score: number | null;
+  phase1_pass_rate: number | null;
+  phase1_avg_days: number | null;
+  phase2_score: number | null;
+  phase2_pass_rate: number | null;
+  phase2_avg_days: number | null;
+  phase3_score: number | null;
+  phase3_pass_rate: number | null;
+  phase3_avg_days: number | null;
+  // Parameter ranges
+  parameter_ranges: Record<string, { min: number | null; max: number | null; avg: number | null }>;
+  first_discovered: string;
+  last_discovered: string;
+  best_winner_id: string;
+  best_winner_name: string;
+  best_winner_params: Record<string, unknown>;
+  apex_pass_rate: number | null;
+  apex_phase: number | null;
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  refinement_status: string;
+  confidence_tier: 'emerging' | 'validated' | 'confident' | 'converged';
+}
+
+export interface CategoryVariant {
+  id: string;
+  name: string;
+  parameters: Record<string, unknown>;
+  apex_potential_score: number;
+  apex_pass_rate: number | null;
+  apex_phase: number | null;
+  refinement_status: string;
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  created_at: string;
+}
+
+export interface CategoryParams {
+  limit?: number;
+  offset?: number;
+  strategy?: string;
+  instrument?: string;
+  min_variants?: number;
+  min_score?: number;
+  sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days';
+  order?: 'asc' | 'desc';
+  phase?: 'combined' | '1' | '2' | '3';
+}
+
 export interface LeaderboardParams {
   limit?: number;
   offset?: number;
@@ -362,6 +422,28 @@ export const api = {
     avg_improvement: number;
     avg_robustness: number;
   }>('/api/refinement/stats'),
+
+  // V3.6 Category Leaderboard
+  categories: (params?: CategoryParams) => {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.offset) searchParams.set('offset', String(params.offset));
+    if (params?.strategy) searchParams.set('strategy', params.strategy);
+    if (params?.instrument) searchParams.set('instrument', params.instrument);
+    if (params?.min_variants) searchParams.set('min_variants', String(params.min_variants));
+    if (params?.min_score) searchParams.set('min_score', String(params.min_score));
+    if (params?.sort) searchParams.set('sort', params.sort);
+    if (params?.order) searchParams.set('order', params.order);
+    if (params?.phase) searchParams.set('phase', params.phase);
+    return fetchAPI<{ categories: Category[] } & PaginatedResponse<Category>>(
+      `/api/categories?${searchParams}`
+    );
+  },
+  
+  categoryVariants: (strategy: string, instrument: string, timeframe: string, limit = 50) =>
+    fetchAPI<{ variants: CategoryVariant[] }>(
+      `/api/categories/${encodeURIComponent(strategy)}/${encodeURIComponent(instrument)}/${encodeURIComponent(timeframe)}/variants?limit=${limit}`
+    ),
 
   // V3.4.4 Refinement Mode Control
   getEngineMode: () => fetchAPI<{

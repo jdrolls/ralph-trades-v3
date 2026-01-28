@@ -1,8 +1,8 @@
 # Ralph Trades V3 - API Reference
 
-**Version:** 3.5.1  
+**Version:** 3.6  
 **Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
-**Last Updated:** 2026-01-25
+**Last Updated:** 2026-01-27
 
 ---
 
@@ -19,13 +19,14 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 1. [Health & Stats](#health--stats)
 2. [Engine Control](#engine-control)
 3. [Leaderboard](#leaderboard) (Primary endpoint)
-4. [Winners](#winners)
-5. [Exports](#exports) (V3.5.1 - NEW)
-6. [Refinement](#refinement)
-7. [Heatmap](#heatmap)
-8. [Apex Phases](#apex-phases)
-9. [Learning Analytics](#learning-analytics)
-10. [Reference Data](#reference-data)
+4. [Category Leaderboard](#category-leaderboard) (V3.6 - NEW)
+5. [Winners](#winners)
+6. [Exports](#exports) (V3.5.1 - NEW)
+7. [Refinement](#refinement)
+8. [Heatmap](#heatmap)
+9. [Apex Phases](#apex-phases)
+10. [Learning Analytics](#learning-analytics)
+11. [Reference Data](#reference-data)
 
 ---
 
@@ -246,6 +247,141 @@ Phase-specific leaderboards using database views.
 
 ---
 
+## Category Leaderboard
+
+**V3.6 - NEW:** Group strategies by (strategy_type, instrument, timeframe) to reduce clutter from near-identical parameter variants.
+
+### GET /api/categories
+Get strategy categories with aggregated metrics.
+
+**Query Parameters:**
+
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `limit` | int | 25 | Results per page |
+| `offset` | int | 0 | Pagination offset |
+| `strategy` | string | - | Filter by strategy_type_id |
+| `instrument` | string | - | Filter by instrument_id |
+| `min_variants` | int | - | Minimum variant count |
+| `min_score` | float | - | Minimum score threshold |
+| `sort` | string | score | Sort column (see below) |
+| `order` | string | desc | Sort order (asc, desc) |
+| `phase` | string | combined | Phase filter (combined, 1, 2, 3) |
+
+**Valid Sort Columns:**
+- `score` - Best score for selected phase
+- `variants` - Number of parameter variants
+- `newest` - Most recently discovered
+- `name` - Strategy/instrument name
+- `pass_rate` - Phase-specific pass rate
+- `avg_days` - Phase-specific average days to pass
+
+**Response:**
+```json
+{
+  "categories": [
+    {
+      "category_key": "donchian|SIL.v.0|15",
+      "strategy_type_id": "donchian",
+      "instrument_id": "SIL.v.0",
+      "timeframe": "15",
+      "variant_count": 121,
+      "best_score": 187.2,
+      "best_winner_id": "uuid",
+      "best_winner_name": "Stealth Wolf",
+      "phase1_score": 100.0,
+      "phase1_pass_rate": 100.0,
+      "phase1_avg_days": 1.9,
+      "phase2_score": 75.0,
+      "phase2_pass_rate": 75.0,
+      "phase2_avg_days": 8.5,
+      "phase3_score": 28.5,
+      "phase3_pass_rate": 28.5,
+      "phase3_avg_days": 45.2,
+      "confidence_tier": "converged",
+      "parameter_ranges": {
+        "period": { "min": 10, "max": 55, "avg": 32, "best": 20 },
+        "tp_ticks": { "min": 20, "max": 100, "avg": 60, "best": 60 }
+      },
+      "first_discovered": "2026-01-15T10:00:00Z",
+      "last_discovered": "2026-01-27T14:30:00Z"
+    }
+  ],
+  "pagination": {
+    "limit": 25,
+    "offset": 0,
+    "total": 45,
+    "page": 1,
+    "totalPages": 2,
+    "hasMore": true
+  }
+}
+```
+
+**Confidence Tiers:**
+| Tier | Variant Count | Description |
+|------|---------------|-------------|
+| emerging | 1-2 | Early discovery, needs more exploration |
+| validated | 3-4 | Some consistency observed |
+| confident | 5-9 | Strong pattern, reliable |
+| converged | 10+ | Highly explored, stable performance |
+
+**Example Requests:**
+```bash
+# Top categories by Phase 1 score
+curl 'http://localhost:4000/api/categories?phase=1&sort=score'
+
+# Categories with >10 variants, sorted by pass rate
+curl 'http://localhost:4000/api/categories?min_variants=10&sort=pass_rate'
+
+# Fastest strategies (lowest avg days to pass Phase 1)
+curl 'http://localhost:4000/api/categories?phase=1&sort=avg_days&order=asc'
+```
+
+---
+
+### GET /api/categories/:strategy/:instrument/:timeframe/variants
+Get all variants within a specific category.
+
+**Path Parameters:**
+| Param | Type | Description |
+|-------|------|-------------|
+| `strategy` | string | Strategy type ID (e.g., "donchian") |
+| `instrument` | string | Instrument ID (e.g., "SIL.v.0") |
+| `timeframe` | string | Bar size (e.g., "15") |
+
+**Query Parameters:**
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `limit` | int | 50 | Maximum variants to return |
+
+**Response:**
+```json
+{
+  "variants": [
+    {
+      "id": "uuid",
+      "name": "Stealth Wolf",
+      "parameters": { "period": 20, "tp_ticks": 60, "sl_ticks": 30 },
+      "apex_pass_rate": 1.0,
+      "apex_phase": 1,
+      "refinement_status": "pending",
+      "apex_potential_score": 187.2,
+      "profit_factor": 2.1,
+      "max_drawdown": -1500,
+      "created_at": "2026-01-25T10:30:00Z"
+    }
+  ]
+}
+```
+
+**Example:**
+```bash
+curl 'http://localhost:4000/api/categories/donchian/SIL.v.0/15/variants'
+```
+
+---
+
 ## Winners
 
 ### GET /api/winners
@@ -350,22 +486,48 @@ Export comprehensive strategy report as downloadable JSON.
 ---
 
 ### GET /api/export/ninjascript/:id
-Generate NinjaTrader C# strategy code.
+Generate NinjaTrader 8 C# strategy code.
 
 **Response:** C# file download with Content-Disposition header.
 
-**Supported strategy types:**
-- `donchian` - Donchian Channel Breakout
-- `trend` - EMA Crossover
-- `mr` - RSI Mean Reversion  
-- `orb` - Opening Range Breakout (template)
-- `keltner` - Keltner Channel Breakout
+**Supported strategy types (8 total):**
+| Strategy | Logic |
+|----------|-------|
+| `donchian` | Donchian Channel Breakout (MAX/MIN) |
+| `trend` | EMA Crossover (fast/slow) |
+| `mr` | RSI Mean Reversion |
+| `orb` | Opening Range Breakout (template) |
+| `keltner` | Keltner Channel Breakout (EMA + ATR) |
+| `bb_squeeze` | Bollinger Band Squeeze Release |
+| `stochastic_pop` | Stochastic Pop (oversold/overbought) |
+| `session_momentum` | Session High/Low + Momentum |
 
 **Generated code includes:**
-- Proper NinjaScript structure
+- Complete NinjaScript structure with 20 required using declarations
 - Strategy-specific signal logic
-- Configurable parameters (tp_ticks, sl_ticks, period)
-- SetProfitTarget/SetStopLoss configuration
+- Configurable parameters (TpTicks, SlTicks, Period, Contracts)
+- SetProfitTarget/SetStopLoss in State.Configure (best practice)
+- **Apex Guardrails:** Daily loss limit, drawdown alerts, auto-exit on limit breach
+
+**Apex Guardrails (V3.5.2):**
+```csharp
+[NinjaScriptProperty]
+[Range(0, int.MaxValue)]
+[Display(Name="Apex Daily Loss Limit ($)", Order=5, GroupName="Apex Rules")]
+public int ApexDailyLossLimit { get; set; }  // Default: $1000
+
+[NinjaScriptProperty]
+[Display(Name="Apex Drawdown Alert", Order=6, GroupName="Apex Rules")]
+public bool ApexDrawdownAlert { get; set; }  // Default: true
+```
+
+**Source:** `api/src/index.ts` - `generateNinjaScript()` function (lines 312-480)
+
+**Testing Workflow:**
+1. Export from dashboard or API
+2. Save .cs file to NinjaTrader strategies folder
+3. Open NinjaScript Editor → Compile
+4. Apply to chart or Strategy Analyzer
 
 **Example:**
 ```bash

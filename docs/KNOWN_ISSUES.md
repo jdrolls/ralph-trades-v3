@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Known Issues
 
-**Version:** 3.4.3  
-**Last Updated:** 2026-01-25
+**Version:** 3.5.2  
+**Last Updated:** 2026-01-26
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
 
@@ -9,7 +9,51 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
-### 1. numpy int64 JSON Serialization Error
+### 1. NinjaScript Export Compilation Errors (V3.5.2)
+
+**Status:** FIXED in V3.5.2 (2026-01-26)
+
+**Symptom:**
+```
+CS0246: The type or namespace name 'RangeAttribute' could not be found
+CS0246: The type or namespace name 'DisplayAttribute' could not be found
+```
+Exported .cs files fail to compile in NinjaTrader.
+
+**Root Cause:**
+NinjaScript generator (`api/src/index.ts`) was missing required using declarations. The `[Range]` and `[Display]` attributes require `System.ComponentModel.DataAnnotations`.
+
+**Fix:**
+- Added 20 required using declarations to `generateNinjaScript()` function
+- Added `System.ComponentModel.DataAnnotations` (critical)
+- Added `NinjaTrader.NinjaScript.Indicators` for EMA, RSI, etc.
+- Moved SetProfitTarget/SetStopLoss to State.Configure (best practice)
+- Added Apex guardrails (daily loss limit, drawdown alert)
+
+**If you see this:** Pull latest API code and redeploy.
+
+---
+
+### 2. Dual NinjaScript Generators (V3.5.2)
+
+**Status:** FIXED - Python generator archived
+
+**Symptom:**
+Two generators existed with different bugs:
+- `api/src/index.ts` - TypeScript (in production, missing usings)
+- `engine/src/tools/generate_ninjascript.py` - Python (unused, different bugs)
+
+**Root Cause:**
+Python generator was a prototype that was superseded by TypeScript API endpoint. Never cleaned up.
+
+**Fix:**
+- Archived Python generator to `engine/src/tools/archive/generate_ninjascript.py.deprecated`
+- TypeScript is now the single source of truth
+- All NinjaScript generation goes through `/api/export/ninjascript/:id`
+
+---
+
+### 3. numpy int64 JSON Serialization Error
 
 **Status:** FIXED in V3.4.3 (commit `21f1d34`)
 

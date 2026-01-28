@@ -1,6 +1,9 @@
 #!/bin/bash
 # Ralph Trades V3 - One-command deployment
-# Usage: ./scripts/deploy.sh [api|dashboard|all]
+# Usage: ./scripts/deploy.sh [api|dashboard|all|status] [-f|--force]
+#
+# Options:
+#   -f, --force   Force rebuild dashboard even if no src changes detected
 #
 # This script handles:
 # - PATH setup for bun (avoids "command not found")
@@ -13,7 +16,8 @@
 set -e
 
 # Ensure bun is in PATH (critical for SSH sessions)
-export PATH="$HOME/.bun/bin:$PATH"
+# The administrator user has bun in /home/administrator/.bun/bin
+export PATH="/home/administrator/.bun/bin:$HOME/.bun/bin:$PATH"
 
 # Project root
 PROJECT_DIR="$HOME/live/ralph-trades-v3"
@@ -24,6 +28,14 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
+
+# Check for force flag
+FORCE_BUILD=0
+for arg in "$@"; do
+    if [ "$arg" = "-f" ] || [ "$arg" = "--force" ]; then
+        FORCE_BUILD=1
+    fi
+done
 
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
@@ -71,8 +83,12 @@ deploy_dashboard() {
     
     cd "$PROJECT_DIR/dashboard"
     
-    # Check if build is needed (src files newer than .next)
-    if [ ! -d ".next" ] || [ -n "$(find src -newer .next -type f 2>/dev/null | head -1)" ]; then
+    # Check if build is needed (src files newer than .next) or force flag
+    if [ "$FORCE_BUILD" = "1" ]; then
+        log_info "Force rebuild requested..."
+        rm -rf .next
+        bun run build
+    elif [ ! -d ".next" ] || [ -n "$(find src -newer .next -type f 2>/dev/null | head -1)" ]; then
         log_info "Building dashboard (this takes ~2 min)..."
         bun run build
     else

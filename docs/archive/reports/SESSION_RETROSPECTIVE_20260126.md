@@ -1,18 +1,61 @@
-# Session Retrospective: V3.5.1 Strategy Page Improvements
+# Session Retrospective: V3.5.2 NinjaScript Generator Fix
 
 **Date:** 2026-01-26  
-**Session Duration:** ~2 hours  
-**Outcome:** SUCCESS - All features deployed and merged
+**Session Duration:** ~3 hours (combined V3.5.1 + V3.5.2 sessions)  
+**Outcome:** SUCCESS - NinjaScript compilation errors fixed, deployed to production
 
 ---
 
 ## Executive Summary
 
-This document analyzes friction points encountered during the V3.5.1 development session to identify documentation gaps, tooling issues, and process improvements for future AI agents and developers.
+This document analyzes friction points encountered during both V3.5.1 (Strategy Page) and V3.5.2 (NinjaScript Fix) development sessions to identify documentation gaps, tooling issues, and process improvements for future AI agents and developers.
 
 ---
 
-## Issues Encountered
+## V3.5.2 Session: NinjaScript Generator Fix
+
+### Issue Encountered
+
+**Problem:** Exported NinjaScript files failed to compile in NinjaTrader with errors:
+```
+CS0246: The type or namespace name 'RangeAttribute' could not be found
+CS0246: The type or namespace name 'DisplayAttribute' could not be found
+```
+
+### Root Cause Analysis
+
+| Issue | Discovery Time | Could Have Been Prevented By |
+|-------|----------------|------------------------------|
+| NinjaScript generator location not documented | 5 min | Document generator location in API_REFERENCE.md |
+| Two generators existed (Python + TypeScript) | 10 min | Document single source of truth |
+| Required using declarations not listed | 15 min | Include NinjaTrader template in docs |
+| Syncthing test folder not documented | 5 min | Document testing workflow |
+| Strategy types in STRATEGY_PAGE.md outdated | 2 min | Keep docs in sync with code |
+
+### Actions Taken
+
+1. **Fixed TypeScript generator** - Added 20 required using declarations
+2. **Ported Apex guardrails** from Python generator
+3. **Archived Python generator** - Single source of truth now
+4. **Tested in NinjaTrader** - Compilation successful
+5. **Updated documentation:**
+   - API_REFERENCE.md - Complete NinjaScript section
+   - EXTENDING.md - Added NinjaScript extension guide
+   - KNOWN_ISSUES.md - Documented the fix
+   - STRATEGY_PAGE.md - Updated strategy count
+   - AGENTS.md - Bumped to V3.5.2
+
+### New Documentation Added
+
+**EXTENDING.md now includes:**
+- How to add NinjaScript logic for new strategies
+- Available NinjaTrader indicators
+- Required using declarations
+- Testing workflow with Syncthing
+
+---
+
+## V3.5.1 Session: Strategy Page Improvements
 
 ### 1. VPS Deployment Friction (HIGH PRIORITY)
 

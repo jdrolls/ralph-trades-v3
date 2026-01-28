@@ -1,7 +1,7 @@
 # Strategy Page Documentation
 
-**Version:** 3.5.1  
-**Last Updated:** 2026-01-25  
+**Version:** 3.5.2  
+**Last Updated:** 2026-01-26  
 **Status:** DEPLOYED
 
 Documentation for the individual strategy detail pages in the Ralph Trades dashboard.
@@ -167,12 +167,20 @@ Generates NinjaTrader C# strategy code.
 - Configurable parameters
 - Proper NinjaScript structure
 
-**Supported strategies:**
+**Supported strategies (8 with full logic):**
 - donchian (Donchian Channel Breakout)
 - trend (EMA Crossover)
 - mr (RSI Mean Reversion)
-- orb (Opening Range Breakout)
+- orb (Opening Range Breakout - template)
 - keltner (Keltner Channel)
+- bb_squeeze (Bollinger Band Squeeze)
+- stochastic_pop (Stochastic Pop)
+- session_momentum (Session High/Low + Momentum)
+
+**V3.5.2 Enhancements:**
+- All required using declarations (20 namespaces)
+- Apex guardrails (daily loss limit, drawdown alert)
+- SetProfitTarget/SetStopLoss in State.Configure
 
 ### GET /api/export/report/:id
 

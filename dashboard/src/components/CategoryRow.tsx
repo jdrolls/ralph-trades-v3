@@ -1,0 +1,186 @@
+'use client';
+
+import { Category } from '@/lib/api';
+import VariantHeatIndicator from './VariantHeatIndicator';
+
+const STRATEGY_ICONS: Record<string, string> = {
+  donchian: '🎯',
+  trend: '📈',
+  mr: '🔄',
+  orb: '🌅',
+  va: '📊',
+  keltner: '📉',
+  bb_squeeze: '💥',
+  stochastic_pop: '⚡',
+  session_momentum: '🚀',
+};
+
+type PhaseFilter = 'combined' | '1' | '2' | '3';
+
+interface CategoryRowProps {
+  category: Category;
+  rank: number;
+  isExpanded: boolean;
+  onToggle: () => void;
+  phase: PhaseFilter;
+}
+
+// Get phase-specific values from category
+function getPhaseMetrics(category: Category, phase: PhaseFilter) {
+  switch (phase) {
+    case '1':
+      return {
+        score: category.phase1_score,
+        passRate: category.phase1_pass_rate,
+        avgDays: category.phase1_avg_days,
+      };
+    case '2':
+      return {
+        score: category.phase2_score,
+        passRate: category.phase2_pass_rate,
+        avgDays: category.phase2_avg_days,
+      };
+    case '3':
+      return {
+        score: category.phase3_score,
+        passRate: category.phase3_pass_rate,
+        avgDays: category.phase3_avg_days,
+      };
+    default:
+      return {
+        score: category.best_score,
+        passRate: category.phase1_pass_rate, // Default to P1 pass rate for combined
+        avgDays: category.phase1_avg_days,
+      };
+  }
+}
+
+// Color coding for pass rate
+function getPassRateColor(rate: number | null): string {
+  if (rate === null) return 'text-zinc-500';
+  if (rate >= 70) return 'text-green-400';
+  if (rate >= 40) return 'text-yellow-400';
+  return 'text-red-400';
+}
+
+// Color coding for avg days (context-dependent on phase)
+function getAvgDaysColor(days: number | null, phase: PhaseFilter): string {
+  if (days === null) return 'text-zinc-500';
+  
+  // Phase-specific thresholds
+  const thresholds = {
+    '1': { good: 5, ok: 10 },      // Phase 1: Sprint - faster is better
+    '2': { good: 12, ok: 20 },     // Phase 2: 8+ days required
+    '3': { good: 30, ok: 60 },     // Phase 3: Long-term
+    'combined': { good: 8, ok: 15 },
+  };
+  
+  const { good, ok } = thresholds[phase];
+  if (days <= good) return 'text-green-400';
+  if (days <= ok) return 'text-yellow-400';
+  return 'text-red-400';
+}
+
+export default function CategoryRow({ category, rank, isExpanded, onToggle, phase }: CategoryRowProps) {
+  const icon = STRATEGY_ICONS[category.strategy_type_id] || '📊';
+  const instrument = category.instrument_id.replace('.v.0', '');
+  const isConverged = category.confidence_tier === 'converged';
+  
+  const metrics = getPhaseMetrics(category, phase);
+  const score = Number(metrics.score);
+  const passRate = metrics.passRate !== null ? Number(metrics.passRate) : null;
+  const avgDays = metrics.avgDays !== null ? Number(metrics.avgDays) : null;
+  
+  return (
+    <tr
+      className={`border-b border-zinc-800/50 cursor-pointer transition-colors hover:bg-zinc-800/30 ${
+        isConverged ? 'bg-teal-950/10' : ''
+      } ${isExpanded ? 'bg-zinc-800/40' : ''}`}
+      onClick={onToggle}
+    >
+      {/* Left accent border for converged */}
+      <td className={`w-1 p-0 ${isConverged ? 'bg-teal-500' : ''}`} />
+      
+      {/* Rank */}
+      <td className="px-3 py-3 w-12">
+        <span className="text-zinc-500 font-mono text-sm">{rank}</span>
+      </td>
+      
+      {/* Category name */}
+      <td className="px-3 py-3">
+        <div className="flex items-center gap-2">
+          <span className="text-lg" title={category.strategy_type_id}>{icon}</span>
+          <span className="font-medium text-zinc-200 capitalize">{category.strategy_type_id}</span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-zinc-300 font-medium">{instrument}</span>
+          <span className="text-zinc-600">·</span>
+          <span className="text-zinc-500 text-sm">{category.timeframe}m</span>
+        </div>
+      </td>
+      
+      {/* Best strategy name - hidden on smaller screens */}
+      <td className="px-3 py-3 hidden xl:table-cell">
+        <span className="font-mono text-zinc-400 text-sm truncate max-w-[140px] block">
+          {category.best_winner_name || 'Unnamed'}
+        </span>
+      </td>
+      
+      {/* Score with mini progress bar */}
+      <td className="px-3 py-3 text-right">
+        <div className="flex items-center justify-end gap-2">
+          <span className="font-bold text-lg text-teal-400 tabular-nums">
+            {!isNaN(score) ? score.toFixed(1) : '–'}
+          </span>
+          <div className="w-10 h-1.5 bg-zinc-700 rounded-full overflow-hidden hidden sm:block">
+            <div
+              className="h-full bg-gradient-to-r from-teal-600 to-teal-400"
+              style={{ width: `${Math.min(score || 0, 100)}%` }}
+            />
+          </div>
+        </div>
+      </td>
+      
+      {/* Pass Rate with mini bar */}
+      <td className="px-3 py-3 text-right">
+        <div className="flex items-center justify-end gap-2">
+          <div className="w-12 h-1.5 bg-zinc-700 rounded-full overflow-hidden hidden sm:block">
+            <div
+              className={`h-full ${passRate !== null && passRate >= 70 ? 'bg-green-500' : passRate !== null && passRate >= 40 ? 'bg-yellow-500' : 'bg-red-500'}`}
+              style={{ width: `${Math.min(passRate || 0, 100)}%` }}
+            />
+          </div>
+          <span className={`font-mono text-sm tabular-nums ${getPassRateColor(passRate)}`}>
+            {passRate !== null ? `${passRate.toFixed(0)}%` : '–'}
+          </span>
+        </div>
+      </td>
+      
+      {/* Avg Days */}
+      <td className="px-3 py-3 text-right">
+        <span className={`font-mono text-sm tabular-nums ${getAvgDaysColor(avgDays, phase)}`}>
+          {avgDays !== null ? `${avgDays.toFixed(1)}d` : '–'}
+        </span>
+      </td>
+      
+      {/* Variant count with heat indicator */}
+      <td className="px-3 py-3">
+        <VariantHeatIndicator 
+          count={Number(category.variant_count)} 
+          tier={category.confidence_tier} 
+        />
+      </td>
+      
+      {/* Expand chevron */}
+      <td className="px-3 py-3 w-10">
+        <svg 
+          className={`w-5 h-5 text-zinc-500 transition-transform ${isExpanded ? 'rotate-180' : ''}`}
+          fill="none" 
+          stroke="currentColor" 
+          viewBox="0 0 24 24"
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+        </svg>
+      </td>
+    </tr>
+  );
+}

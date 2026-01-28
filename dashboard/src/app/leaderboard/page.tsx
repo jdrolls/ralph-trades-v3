@@ -2,12 +2,15 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry } from '@/lib/api';
+import { api, LeaderboardEntry, Category } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
+import CategoryLeaderboard from '@/components/CategoryLeaderboard';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
+type ViewMode = 'category' | 'individual';
+type CategoryPhase = 'combined' | '1' | '2' | '3';
 
 interface AdvancedFilters {
   min_pass_rate?: number;
@@ -76,7 +79,19 @@ function RangeInput({
 
 export default function LeaderboardPage() {
   const router = useRouter();
+  
+  // View mode state
+  const [viewMode, setViewMode] = useState<ViewMode>('category');
+  
+  // Individual view state
   const [winners, setWinners] = useState<LeaderboardEntry[]>([]);
+  
+  // Category view state
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
+  const [categoryPhase, setCategoryPhase] = useState<CategoryPhase>('combined');
+  
+  // Shared state
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<PhaseTab>('all');
   const [page, setPage] = useState(1);
@@ -99,33 +114,66 @@ export default function LeaderboardPage() {
     });
   }, []);
 
+  // Load data based on view mode
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const result = await api.leaderboard({
-        limit: pageSize,
-        offset: (page - 1) * pageSize,
-        phase: activeTab === 'all' ? undefined : activeTab,
-        strategy: filters.strategy || undefined,
-        instrument: filters.instrument || undefined,
-        status: filters.status || undefined,
-        sort: sortConfig.key,
-        order: sortConfig.order,
-        profit_period: profitPeriod,
-        ...advancedFilters,
-      });
-      setWinners(result.winners);
-      setTotal(result.pagination.total);
+      if (viewMode === 'category') {
+        // Map sort key for category view
+        const categorySortMap: Record<string, 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days'> = {
+          'optimization_score': 'score',
+          'variant_count': 'variants',
+          'last_discovered': 'newest',
+          'strategy_type_id': 'name',
+          'pass_rate': 'pass_rate',
+          'avg_days': 'avg_days',
+        };
+        
+        const result = await api.categories({
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+          strategy: filters.strategy || undefined,
+          instrument: filters.instrument || undefined,
+          sort: categorySortMap[sortConfig.key] || 'score',
+          order: sortConfig.order,
+          min_score: advancedFilters.min_score,
+          phase: categoryPhase,
+        });
+        setCategories(result.categories);
+        setTotal(result.pagination.total);
+      } else {
+        // Individual view - existing logic
+        const result = await api.leaderboard({
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+          phase: activeTab === 'all' ? undefined : activeTab,
+          strategy: filters.strategy || undefined,
+          instrument: filters.instrument || undefined,
+          status: filters.status || undefined,
+          sort: sortConfig.key,
+          order: sortConfig.order,
+          profit_period: profitPeriod,
+          ...advancedFilters,
+        });
+        setWinners(result.winners);
+        setTotal(result.pagination.total);
+      }
     } catch (error) {
       console.error('Failed to load leaderboard:', error);
     } finally {
       setLoading(false);
     }
-  }, [activeTab, page, filters, advancedFilters, sortConfig, profitPeriod]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  // Reset page when view mode changes
+  useEffect(() => {
+    setPage(1);
+    setExpandedCategory(null);
+  }, [viewMode]);
 
   const handleSort = (key: string) => {
     setSortConfig((prev) => {
@@ -134,7 +182,7 @@ export default function LeaderboardPage() {
       }
       return { key, order: 'desc' };
     });
-    setPage(1); // Reset to first page on sort
+    setPage(1);
   };
 
   const handleAdvancedFilterChange = <K extends keyof AdvancedFilters>(
@@ -308,35 +356,102 @@ export default function LeaderboardPage() {
     { id: '3', label: 'Phase 3' },
   ];
 
+  const categoryPhaseTabs: { id: CategoryPhase; label: string; tooltip: string }[] = [
+    { id: 'combined', label: 'Combined', tooltip: 'Combined score across all phases' },
+    { id: '1', label: 'P1', tooltip: 'Phase 1 (Sprint): $3k profit, no min days' },
+    { id: '2', label: 'P2', tooltip: 'Phase 2 (PA Builder): $3k profit in 8+ days' },
+    { id: '3', label: 'P3', tooltip: 'Phase 3 (Income): 365-day survival' },
+  ];
+
+  const totalPages = Math.ceil(total / pageSize);
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold text-ralph-text">Leaderboard</h1>
-        <p className="text-ralph-muted mt-1">
-          Unified strategy ranking by optimization score
-        </p>
+      <div className="flex items-center justify-between flex-wrap gap-4">
+        <div>
+          <h1 className="text-2xl font-bold text-ralph-text">Leaderboard</h1>
+          <p className="text-ralph-muted mt-1">
+            {viewMode === 'category' 
+              ? 'Strategy categories grouped by type, instrument & timeframe'
+              : 'Individual strategy ranking by optimization score'
+            }
+          </p>
+        </div>
+        
+        {/* View Mode Toggle */}
+        <div className="flex bg-ralph-bg rounded-lg p-1 border border-ralph-border">
+          <button
+            onClick={() => setViewMode('category')}
+            className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
+              viewMode === 'category'
+                ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
+                : 'text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
+            </svg>
+            Categories
+          </button>
+          <button
+            onClick={() => setViewMode('individual')}
+            className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
+              viewMode === 'individual'
+                ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
+                : 'text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 10h16M4 14h16M4 18h16" />
+            </svg>
+            Individual
+          </button>
+        </div>
       </div>
 
       {/* Tabs and Basic Filters */}
       <div className="flex items-center gap-4 flex-wrap">
-        <div className="flex bg-ralph-bg rounded-lg p-1">
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => {
-                setActiveTab(tab.id);
-                setPage(1);
-              }}
-              className={`px-4 py-2 text-sm rounded-md transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-ralph-card text-ralph-accent font-medium'
-                  : 'text-ralph-muted hover:text-ralph-text'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        {/* Phase tabs - show for both views with appropriate options */}
+        {viewMode === 'category' ? (
+          <div className="flex bg-ralph-bg rounded-lg p-1">
+            {categoryPhaseTabs.map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => {
+                  setCategoryPhase(tab.id);
+                  setPage(1);
+                }}
+                title={tab.tooltip}
+                className={`px-4 py-2 text-sm rounded-md transition-colors ${
+                  categoryPhase === tab.id
+                    ? 'bg-ralph-card text-ralph-accent font-medium'
+                    : 'text-ralph-muted hover:text-ralph-text'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="flex bg-ralph-bg rounded-lg p-1">
+            {tabs.map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setPage(1);
+                }}
+                className={`px-4 py-2 text-sm rounded-md transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-ralph-card text-ralph-accent font-medium'
+                    : 'text-ralph-muted hover:text-ralph-text'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Basic Filters */}
         <div className="flex gap-2 ml-auto flex-wrap">
@@ -372,116 +487,164 @@ export default function LeaderboardPage() {
             ))}
           </select>
 
-          <select
-            value={filters.status}
-            onChange={(e) => {
-              setFilters((f) => ({ ...f, status: e.target.value }));
-              setPage(1);
-            }}
-            className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
-          >
-            <option value="">All Statuses</option>
-            <option value="pending">Pending</option>
-            <option value="in_progress">Refining</option>
-            <option value="completed">Refined</option>
-          </select>
-        </div>
-      </div>
-
-      {/* Advanced Filters */}
-      <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
-        <div className="flex items-center justify-between mb-3">
-          <h3 className="text-sm font-semibold text-ralph-text">Advanced Filters</h3>
-          {hasAdvancedFilters && (
-            <button
-              onClick={clearAdvancedFilters}
-              className="text-xs text-ralph-accent hover:text-ralph-text"
+          {viewMode === 'individual' && (
+            <select
+              value={filters.status}
+              onChange={(e) => {
+                setFilters((f) => ({ ...f, status: e.target.value }));
+                setPage(1);
+              }}
+              className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
             >
-              Clear All
-            </button>
+              <option value="">All Statuses</option>
+              <option value="pending">Pending</option>
+              <option value="in_progress">Refining</option>
+              <option value="completed">Refined</option>
+            </select>
           )}
         </div>
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
-          <RangeInput
-            label="Pass Rate %"
-            minValue={advancedFilters.min_pass_rate}
-            maxValue={advancedFilters.max_pass_rate}
-            onMinChange={(v) => handleAdvancedFilterChange('min_pass_rate', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_pass_rate', v)}
-            minPlaceholder="0"
-            maxPlaceholder="100"
-            step={5}
-          />
-          <RangeInput
-            label="Score"
-            minValue={advancedFilters.min_score}
-            maxValue={advancedFilters.max_score}
-            onMinChange={(v) => handleAdvancedFilterChange('min_score', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_score', v)}
-            step={10}
-          />
-          <RangeInput
-            label="Profit"
-            minValue={advancedFilters.min_profit}
-            maxValue={advancedFilters.max_profit}
-            onMinChange={(v) => handleAdvancedFilterChange('min_profit', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_profit', v)}
-            prefix="$"
-            step={1000}
-          />
-          <RangeInput
-            label="Trades/Day"
-            minValue={advancedFilters.min_trades_per_day}
-            maxValue={advancedFilters.max_trades_per_day}
-            onMinChange={(v) => handleAdvancedFilterChange('min_trades_per_day', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_trades_per_day', v)}
-            step={0.5}
-          />
-          <RangeInput
-            label="Max Drawdown"
-            minValue={advancedFilters.min_drawdown}
-            maxValue={advancedFilters.max_drawdown}
-            onMinChange={(v) => handleAdvancedFilterChange('min_drawdown', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_drawdown', v)}
-            prefix="$"
-            step={500}
-          />
-          <RangeInput
-            label="Profit Factor"
-            minValue={advancedFilters.min_profit_factor}
-            maxValue={advancedFilters.max_profit_factor}
-            onMinChange={(v) => handleAdvancedFilterChange('min_profit_factor', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_profit_factor', v)}
-            step={0.1}
-          />
-          <RangeInput
-            label="Avg Days"
-            minValue={advancedFilters.min_avg_days}
-            maxValue={advancedFilters.max_avg_days}
-            onMinChange={(v) => handleAdvancedFilterChange('min_avg_days', v)}
-            onMaxChange={(v) => handleAdvancedFilterChange('max_avg_days', v)}
-            step={1}
-          />
-        </div>
       </div>
 
-      {/* Table */}
-      <DataTable
-        data={winners}
-        columns={columns}
-        loading={loading}
-        sortable={true}
-        defaultSort={sortConfig}
-        onSort={handleSort}
-        pagination={{
-          total,
-          page,
-          pageSize,
-        }}
-        onPageChange={setPage}
-        onRowClick={(row) => router.push(`/explorer/${row.id}`)}
-        emptyMessage="No strategies found matching your criteria"
-      />
+      {/* Advanced Filters - only for individual view */}
+      {viewMode === 'individual' && (
+        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-ralph-text">Advanced Filters</h3>
+            {hasAdvancedFilters && (
+              <button
+                onClick={clearAdvancedFilters}
+                className="text-xs text-ralph-accent hover:text-ralph-text"
+              >
+                Clear All
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
+            <RangeInput
+              label="Pass Rate %"
+              minValue={advancedFilters.min_pass_rate}
+              maxValue={advancedFilters.max_pass_rate}
+              onMinChange={(v) => handleAdvancedFilterChange('min_pass_rate', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_pass_rate', v)}
+              minPlaceholder="0"
+              maxPlaceholder="100"
+              step={5}
+            />
+            <RangeInput
+              label="Score"
+              minValue={advancedFilters.min_score}
+              maxValue={advancedFilters.max_score}
+              onMinChange={(v) => handleAdvancedFilterChange('min_score', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_score', v)}
+              step={10}
+            />
+            <RangeInput
+              label="Profit"
+              minValue={advancedFilters.min_profit}
+              maxValue={advancedFilters.max_profit}
+              onMinChange={(v) => handleAdvancedFilterChange('min_profit', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_profit', v)}
+              prefix="$"
+              step={1000}
+            />
+            <RangeInput
+              label="Trades/Day"
+              minValue={advancedFilters.min_trades_per_day}
+              maxValue={advancedFilters.max_trades_per_day}
+              onMinChange={(v) => handleAdvancedFilterChange('min_trades_per_day', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_trades_per_day', v)}
+              step={0.5}
+            />
+            <RangeInput
+              label="Max Drawdown"
+              minValue={advancedFilters.min_drawdown}
+              maxValue={advancedFilters.max_drawdown}
+              onMinChange={(v) => handleAdvancedFilterChange('min_drawdown', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_drawdown', v)}
+              prefix="$"
+              step={500}
+            />
+            <RangeInput
+              label="Profit Factor"
+              minValue={advancedFilters.min_profit_factor}
+              maxValue={advancedFilters.max_profit_factor}
+              onMinChange={(v) => handleAdvancedFilterChange('min_profit_factor', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_profit_factor', v)}
+              step={0.1}
+            />
+            <RangeInput
+              label="Avg Days"
+              minValue={advancedFilters.min_avg_days}
+              maxValue={advancedFilters.max_avg_days}
+              onMinChange={(v) => handleAdvancedFilterChange('min_avg_days', v)}
+              onMaxChange={(v) => handleAdvancedFilterChange('max_avg_days', v)}
+              step={1}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Table / Category View */}
+      {viewMode === 'category' ? (
+        <>
+          <CategoryLeaderboard
+            categories={categories}
+            loading={loading}
+            expandedKey={expandedCategory}
+            onToggle={(key) => setExpandedCategory(expandedCategory === key ? null : key)}
+            page={page}
+            pageSize={pageSize}
+            phase={categoryPhase}
+            sortConfig={sortConfig}
+            onSort={handleSort}
+          />
+          
+          {/* Pagination for categories */}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-3 bg-ralph-card border border-ralph-border rounded-lg">
+              <div className="text-sm text-ralph-muted">
+                Showing {(page - 1) * pageSize + 1} - {Math.min(page * pageSize, total)} of {total} categories
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setPage(page - 1)}
+                  disabled={page <= 1}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Previous
+                </button>
+                <span className="text-sm text-ralph-muted">
+                  Page {page} of {totalPages}
+                </span>
+                <button
+                  onClick={() => setPage(page + 1)}
+                  disabled={page >= totalPages}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <DataTable
+          data={winners}
+          columns={columns}
+          loading={loading}
+          sortable={true}
+          defaultSort={sortConfig}
+          onSort={handleSort}
+          pagination={{
+            total,
+            page,
+            pageSize,
+          }}
+          onPageChange={setPage}
+          onRowClick={(row) => router.push(`/explorer/${row.id}`)}
+          emptyMessage="No strategies found matching your criteria"
+        />
+      )}
     </div>
   );
 }

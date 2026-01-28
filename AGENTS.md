@@ -1,16 +1,16 @@
-# Ralph Trades V3.5.1 - AI Agent Entry Point
+# Ralph Trades V3.6 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.5.1 (Strategy Page Improvements)  
-> **Updated:** 2026-01-25  
-> **Status:** COMPLETED - Production Ready
+> **Version:** 3.6 (Category Leaderboard)  
+> **Updated:** 2026-01-27  
+> **Status:** ACTIVE - Production Ready
 
 ---
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.5.1 "Strategy Page Improvements" - **COMPLETED**
+1. **Current Version:** V3.6 "Category Leaderboard" - **ACTIVE**
 2. **Version Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - Implementation details and history
 3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
@@ -24,12 +24,23 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
 3. **Exports** winning strategies as NinjaTrader C# code for live trading
 
-### V3.5.1 New Features (Strategy Page)
+### V3.6 New Features (Category Leaderboard)
 
-- **Enhanced Strategy Detail Page:** Trust banner, action recommendations, about strategy sections
-- **Fixed Phase Scores:** Now correctly computed from runs table
-- **Export Endpoints:** NinjaScript C# code generation, JSON reports, trades CSV
-- **Collapsible Sections:** Strategy, instrument, parameters, Apex phase breakdown
+- **Category View:** Groups strategies by (type, instrument, timeframe) to reduce clutter
+- **Phase Toggle:** Combined/P1/P2/P3 affects which score/pass rate/avg days displayed
+- **Sortable Columns:** Click Score, Pass Rate, Avg Days, Variants to sort
+- **Confidence Tiers:** Heat bars show variant count (emerging → converged)
+- **Expandable Rows:** Click to see parameter ranges and all variants
+
+### Previous Version Features
+
+### Previous Version Features
+
+- **Fixed NinjaScript Compilation:** All exports now compile in NinjaTrader 8
+- **Complete Using Declarations:** 20 required namespaces including DataAnnotations
+- **Apex Guardrails:** Daily loss limit and drawdown alert in generated strategies
+- **8 Strategy Types with Logic:** donchian, trend, mr, orb, keltner, bb_squeeze, stochastic_pop, session_momentum
+- **Single Generator:** Archived Python generator, TypeScript is now the only source
 
 ### V3.5 Capabilities
 

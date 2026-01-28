@@ -320,12 +320,31 @@ function generateNinjaScript(
   const tpTicks = params.tp_ticks || 40;
   const slTicks = params.sl_ticks || 20;
   const period = params.period || params.window || params.orb_minutes || 20;
+  // Sanitize name to valid C# identifier
+  const safeName = name.replace(/[^a-zA-Z0-9_]/g, '');
   
   return `#region Using declarations
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Xml.Serialization;
 using NinjaTrader.Cbi;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.Gui.SuperDom;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.Data;
 using NinjaTrader.NinjaScript;
-using NinjaTrader.NinjaScript.Strategies;
+using NinjaTrader.Core.FloatingPoint;
+using NinjaTrader.NinjaScript.Indicators;
+using NinjaTrader.NinjaScript.DrawingTools;
 #endregion
 
 namespace NinjaTrader.NinjaScript.Strategies
@@ -338,13 +357,19 @@ namespace NinjaTrader.NinjaScript.Strategies
     /// 
     /// IMPORTANT: This is a template. Review and test before live trading.
     /// </summary>
-    public class ${name} : Strategy
+    public class ${safeName} : Strategy
     {
         #region Variables
         private int tpTicks = ${tpTicks};
         private int slTicks = ${slTicks};
         private int period = ${period};
         private int contracts = ${contracts};
+        
+        // Apex Guardrail Variables
+        private double sessionStartEquity = 0;
+        private double dailyPnL = 0;
+        private int apexDailyLossLimit = 1000;
+        private bool apexDrawdownAlert = true;
         #endregion
         
         protected override void OnStateChange()
@@ -352,7 +377,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (State == State.SetDefaults)
             {
                 Description = "Ralph Trades ${strategyType} strategy on ${instrument}";
-                Name = "${name}";
+                Name = "${safeName}";
                 Calculate = Calculate.OnBarClose;
                 EntriesPerDirection = 1;
                 EntryHandling = EntryHandling.AllEntries;
@@ -367,21 +392,45 @@ namespace NinjaTrader.NinjaScript.Strategies
                 TraceOrders = false;
                 RealtimeErrorHandling = RealtimeErrorHandling.StopCancelClose;
                 StopTargetHandling = StopTargetHandling.PerEntryExecution;
-                BarsRequiredToTrade = period + 5;
-                
-                // Set profit target and stop loss
-                SetProfitTarget(CalculationMode.Ticks, tpTicks);
-                SetStopLoss(CalculationMode.Ticks, slTicks);
+                BarsRequiredToTrade = ${Number(period) + 5};
+            }
+            else if (State == State.Configure)
+            {
+                // Set profit target and stop loss (best practice: in Configure, not SetDefaults)
+                SetProfitTarget(CalculationMode.Ticks, TpTicks);
+                SetStopLoss(CalculationMode.Ticks, SlTicks);
+            }
+            else if (State == State.DataLoaded)
+            {
+                // Initialize Apex guardrails
+                sessionStartEquity = Account.Get(AccountItem.CashValue, Currency.UsDollar);
+                dailyPnL = 0;
             }
         }
         
         protected override void OnBarUpdate()
         {
-            if (CurrentBars[0] < BarsRequiredToTrade)
+            if (CurrentBar < BarsRequiredToTrade)
                 return;
             
-            // TODO: Implement ${strategyType} signal logic
-            // This is a template - add your entry conditions below
+            // Apex Daily Loss Limit Check
+            if (ApexDailyLossLimit > 0)
+            {
+                double currentEquity = Account.Get(AccountItem.CashValue, Currency.UsDollar);
+                dailyPnL = currentEquity - sessionStartEquity;
+                
+                if (dailyPnL <= -ApexDailyLossLimit)
+                {
+                    if (Position.MarketPosition != MarketPosition.Flat)
+                    {
+                        if (Position.MarketPosition == MarketPosition.Long)
+                            ExitLong("Apex Loss Limit");
+                        else if (Position.MarketPosition == MarketPosition.Short)
+                            ExitShort("Apex Loss Limit");
+                    }
+                    return; // Stop trading for the day
+                }
+            }
             
 ${getStrategyLogic(strategyType, period)}
         }
@@ -410,6 +459,17 @@ ${getStrategyLogic(strategyType, period)}
         [Display(Name="Contracts", Order=4, GroupName="Parameters")]
         public int Contracts
         { get { return contracts; } set { contracts = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(0, int.MaxValue)]
+        [Display(Name="Apex Daily Loss Limit ($)", Order=5, GroupName="Apex Rules")]
+        public int ApexDailyLossLimit
+        { get { return apexDailyLossLimit; } set { apexDailyLossLimit = Math.Max(0, value); } }
+        
+        [NinjaScriptProperty]
+        [Display(Name="Apex Drawdown Alert", Order=6, GroupName="Apex Rules")]
+        public bool ApexDrawdownAlert
+        { get { return apexDrawdownAlert; } set { apexDrawdownAlert = value; } }
         #endregion
     }
 }
@@ -421,34 +481,35 @@ function getStrategyLogic(strategyType: string, period: number): string {
   switch (strategyType) {
     case 'donchian':
       return `            // Donchian Channel Breakout
-            double upperChannel = MAX(High, period)[1];
-            double lowerChannel = MIN(Low, period)[1];
+            double upperChannel = MAX(High, Period)[1];
+            double lowerChannel = MIN(Low, Period)[1];
             
             if (Close[0] > upperChannel && Position.MarketPosition == MarketPosition.Flat)
-                EnterLong(contracts, "Long");
+                EnterLong(Contracts, "Long");
             else if (Close[0] < lowerChannel && Position.MarketPosition == MarketPosition.Flat)
-                EnterShort(contracts, "Short");`;
+                EnterShort(Contracts, "Short");`;
                 
     case 'trend':
       return `            // Trend Crossover (EMA)
-            double fastEMA = EMA(Close, ${Math.floor(period / 2)})[0];
-            double slowEMA = EMA(Close, ${period})[0];
-            double prevFastEMA = EMA(Close, ${Math.floor(period / 2)})[1];
-            double prevSlowEMA = EMA(Close, ${period})[1];
+            int fastPeriod = Math.Max(1, Period / 2);
+            double fastEMA = EMA(Close, fastPeriod)[0];
+            double slowEMA = EMA(Close, Period)[0];
+            double prevFastEMA = EMA(Close, fastPeriod)[1];
+            double prevSlowEMA = EMA(Close, Period)[1];
             
             if (prevFastEMA <= prevSlowEMA && fastEMA > slowEMA && Position.MarketPosition == MarketPosition.Flat)
-                EnterLong(contracts, "Long");
+                EnterLong(Contracts, "Long");
             else if (prevFastEMA >= prevSlowEMA && fastEMA < slowEMA && Position.MarketPosition == MarketPosition.Flat)
-                EnterShort(contracts, "Short");`;
+                EnterShort(Contracts, "Short");`;
                 
     case 'mr':
       return `            // Mean Reversion (RSI)
-            double rsi = RSI(Close, ${period}, 3)[0];
+            double rsi = RSI(Close, Period, 3)[0];
             
             if (rsi < 30 && Position.MarketPosition == MarketPosition.Flat)
-                EnterLong(contracts, "Long");
+                EnterLong(Contracts, "Long");
             else if (rsi > 70 && Position.MarketPosition == MarketPosition.Flat)
-                EnterShort(contracts, "Short");`;
+                EnterShort(Contracts, "Short");`;
                 
     case 'orb':
       return `            // Opening Range Breakout
@@ -463,15 +524,57 @@ function getStrategyLogic(strategyType: string, period: number): string {
                 
     case 'keltner':
       return `            // Keltner Channel Breakout
-            double ema = EMA(Close, ${period})[0];
-            double atr = ATR(${period})[0];
+            double ema = EMA(Close, Period)[0];
+            double atr = ATR(Period)[0];
             double upper = ema + (2.0 * atr);
             double lower = ema - (2.0 * atr);
             
             if (Close[0] > upper && Position.MarketPosition == MarketPosition.Flat)
-                EnterLong(contracts, "Long");
+                EnterLong(Contracts, "Long");
             else if (Close[0] < lower && Position.MarketPosition == MarketPosition.Flat)
-                EnterShort(contracts, "Short");`;
+                EnterShort(Contracts, "Short");`;
+    
+    case 'bb_squeeze':
+      return `            // Bollinger Band Squeeze
+            double bbUpper = Bollinger(Close, 2, Period).Upper[0];
+            double bbLower = Bollinger(Close, 2, Period).Lower[0];
+            double kcUpper = KeltnerChannel(Period, 1.5).Upper[0];
+            double kcLower = KeltnerChannel(Period, 1.5).Lower[0];
+            
+            bool inSqueeze = bbLower > kcLower && bbUpper < kcUpper;
+            bool squeezeReleased = bbLower <= kcLower || bbUpper >= kcUpper;
+            
+            if (squeezeReleased && Close[0] > Close[1] && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (squeezeReleased && Close[0] < Close[1] && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+    
+    case 'stochastic_pop':
+      return `            // Stochastic Pop
+            double stochK = Stochastics(7, 3, 3).K[0];
+            double stochD = Stochastics(7, 3, 3).D[0];
+            double prevStochK = Stochastics(7, 3, 3).K[1];
+            
+            if (prevStochK < 20 && stochK > 20 && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (prevStochK > 80 && stochK < 80 && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+    
+    case 'session_momentum':
+      return `            // Session Momentum
+            if (Bars.IsFirstBarOfSession)
+            {
+                // Reset session tracking
+            }
+            
+            double sessionHigh = CurrentDayOHL().CurrentHigh[0];
+            double sessionLow = CurrentDayOHL().CurrentLow[0];
+            double momentum = Close[0] - Close[Period];
+            
+            if (momentum > 0 && Close[0] > sessionHigh && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (momentum < 0 && Close[0] < sessionLow && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
                 
     default:
       return `            // Generic entry logic - customize for ${strategyType}
@@ -1202,6 +1305,123 @@ app.get('/api/leaderboard/overall', async (c) => {
       hasMore: offset + runs.length < parseInt(countResult[0].count)
     }
   });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CATEGORY LEADERBOARD (V3.6)
+// Groups strategies by (strategy_type, instrument, timeframe)
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Get all categories with aggregated data
+app.get('/api/categories', async (c) => {
+  const limit = parseInt(c.req.query('limit') || '25');
+  const offset = parseInt(c.req.query('offset') || '0');
+  const strategy = c.req.query('strategy');
+  const instrument = c.req.query('instrument');
+  const minVariants = c.req.query('min_variants') ? parseInt(c.req.query('min_variants')!) : null;
+  const minScore = c.req.query('min_score') ? parseFloat(c.req.query('min_score')!) : null;
+  const sort = c.req.query('sort') || 'score';
+  const order = c.req.query('order') || 'desc';
+  const phase = c.req.query('phase') || 'combined'; // 'combined', '1', '2', '3'
+  
+  // Map sort param to column based on phase
+  const phaseScoreMap: Record<string, string> = {
+    'combined': 'best_score',
+    '1': 'phase1_score',
+    '2': 'phase2_score',
+    '3': 'phase3_score'
+  };
+  
+  const sortMap: Record<string, string> = {
+    'score': phaseScoreMap[phase] || 'best_score',
+    'variants': 'variant_count',
+    'newest': 'last_discovered',
+    'name': 'strategy_type_id',
+    'pass_rate': phase === '1' ? 'phase1_pass_rate' : phase === '2' ? 'phase2_pass_rate' : phase === '3' ? 'phase3_pass_rate' : 'phase1_pass_rate',
+    'avg_days': phase === '1' ? 'phase1_avg_days' : phase === '2' ? 'phase2_avg_days' : phase === '3' ? 'phase3_avg_days' : 'phase1_avg_days'
+  };
+  
+  const sortColumn = sortMap[sort] || phaseScoreMap[phase] || 'best_score';
+  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
+  
+  try {
+    const categories = await sql.unsafe(`
+      SELECT * FROM category_leaderboard
+      WHERE 1=1
+      ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+      ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+      ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
+      ${minScore ? `AND best_score >= ${minScore}` : ''}
+      ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
+      LIMIT ${limit} OFFSET ${offset}
+    `);
+    
+    const countResult = await sql.unsafe(`
+      SELECT COUNT(*) as count FROM category_leaderboard
+      WHERE 1=1
+      ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+      ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+      ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
+      ${minScore ? `AND best_score >= ${minScore}` : ''}
+    `);
+    
+    const total = parseInt(countResult[0].count);
+    
+    return c.json({
+      categories,
+      pagination: {
+        limit,
+        offset,
+        total,
+        page: Math.floor(offset / limit) + 1,
+        totalPages: Math.ceil(total / limit),
+        hasMore: offset + categories.length < total
+      }
+    });
+  } catch (error) {
+    console.error('Categories error:', error);
+    return c.json({ 
+      categories: [], 
+      pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false },
+      error: 'Category view may not exist yet. Run migrate_category_leaderboard.sql'
+    });
+  }
+});
+
+// Get all variants within a specific category
+app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) => {
+  const { strategy, instrument, timeframe } = c.req.param();
+  const limit = parseInt(c.req.query('limit') || '50');
+  
+  try {
+    const variants = await sql`
+      SELECT 
+        w.id,
+        w.name,
+        w.parameters,
+        w.apex_pass_rate,
+        w.apex_phase,
+        COALESCE(w.refinement_status, 'pending') as refinement_status,
+        w.created_at,
+        r.apex_potential_score,
+        r.profit_factor,
+        r.max_drawdown
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      WHERE w.strategy_type_id = ${strategy}
+        AND w.instrument_id = ${instrument}
+        AND COALESCE(w.parameters->>'bar_size', w.parameters->>'timeframe', '15') = ${timeframe}
+        AND w.status != 'disqualified'
+        AND r.apex_potential_score IS NOT NULL
+      ORDER BY r.apex_potential_score DESC
+      LIMIT ${limit}
+    `;
+    
+    return c.json({ variants });
+  } catch (error) {
+    console.error('Category variants error:', error);
+    return c.json({ variants: [], error: String(error) });
+  }
 });
 
 // ═══════════════════════════════════════════════════════════════════════════

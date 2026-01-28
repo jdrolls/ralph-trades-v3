@@ -1,9 +1,9 @@
 # Extending Ralph Trades V3
 
-**Version:** 1.0.0  
-**Created:** 2026-01-21
+**Version:** 3.5.2  
+**Last Updated:** 2026-01-26
 
-This document explains how to extend the Ralph Trades V3 system with new instruments, strategy types, and market regimes.
+This document explains how to extend the Ralph Trades V3 system with new instruments, strategy types, market regimes, and NinjaScript exports.
 
 ---
 
@@ -11,8 +11,9 @@ This document explains how to extend the Ralph Trades V3 system with new instrum
 
 1. [Adding a New Instrument](#adding-a-new-instrument)
 2. [Adding a New Strategy Type](#adding-a-new-strategy-type)
-3. [Adding a New Regime](#adding-a-new-regime)
-4. [Adding a New Research Source](#adding-a-new-research-source)
+3. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
+4. [Adding a New Regime](#adding-a-new-regime)
+5. [Adding a New Research Source](#adding-a-new-research-source)
 
 ---
 
@@ -247,6 +248,118 @@ The optimizer will automatically build its parameter space from the `parameter_s
 - [ ] Backtest runs successfully with default parameters
 - [ ] Bayesian optimizer can suggest parameters
 - [ ] Dashboard shows strategy in heatmap rows
+
+---
+
+## Adding NinjaScript Logic for a Strategy
+
+When you add a new strategy type in Python, you must also add corresponding NinjaScript (C#) logic so exported strategies compile in NinjaTrader.
+
+### Location
+
+**File:** `api/src/index.ts`  
+**Function:** `getStrategyLogic(strategyType: string, period: number): string`  
+**Lines:** ~500-600
+
+### Step 1: Add Case to Switch Statement
+
+```typescript
+// In api/src/index.ts, function getStrategyLogic()
+
+case 'your_new_strategy':
+  return `            // Your Strategy Description
+            double indicator = SomeIndicator(Period)[0];
+            
+            if (indicator > threshold && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (indicator < threshold && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+```
+
+### Step 2: Use Properties Not Private Fields
+
+**Correct:** Use `Period`, `Contracts` (public properties)  
+**Wrong:** Use `period`, `contracts` (private fields)
+
+The properties are exposed in the NinjaScript UI and can be changed by users.
+
+### Step 3: Available Indicators
+
+NinjaTrader provides these built-in indicators (no additional imports needed):
+
+| Indicator | Usage |
+|-----------|-------|
+| `EMA(Close, period)` | Exponential Moving Average |
+| `SMA(Close, period)` | Simple Moving Average |
+| `RSI(Close, period, smooth)` | Relative Strength Index |
+| `ATR(period)` | Average True Range |
+| `Bollinger(Close, stdDev, period)` | Bollinger Bands (.Upper, .Middle, .Lower) |
+| `Stochastics(periodK, periodD, smooth)` | Stochastic Oscillator (.K, .D) |
+| `MACD(fast, slow, smooth)` | MACD (.Default, .Avg, .Diff) |
+| `MAX(High, period)` | Highest High |
+| `MIN(Low, period)` | Lowest Low |
+| `KeltnerChannel(period, offsetMultiplier)` | Keltner Channel (.Upper, .Middle, .Lower) |
+
+### Step 4: Test in NinjaTrader
+
+1. Export a strategy with the new type from the dashboard
+2. Save to NinjaTrader strategies folder (synced via Syncthing)
+3. Compile in NinjaScript Editor
+4. Fix any errors, update TypeScript, redeploy
+
+### Example: Adding Bollinger Bounce Strategy
+
+```typescript
+case 'bollinger_bounce':
+  return `            // Bollinger Bounce - Mean Reversion at Bands
+            double upper = Bollinger(Close, 2, Period).Upper[0];
+            double lower = Bollinger(Close, 2, Period).Lower[0];
+            double middle = Bollinger(Close, 2, Period).Middle[0];
+            
+            // Long when price touches lower band
+            if (Close[0] <= lower && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            // Short when price touches upper band
+            else if (Close[0] >= upper && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+```
+
+### Required Using Declarations
+
+The generator automatically includes all required using declarations. If you need additional namespaces, add them to the `generateNinjaScript()` function's template (around line 324).
+
+Current declarations:
+```csharp
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;  // Required for [Range], [Display]
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Xml.Serialization;
+using NinjaTrader.Cbi;
+using NinjaTrader.Gui;
+using NinjaTrader.Gui.Chart;
+using NinjaTrader.Gui.SuperDom;
+using NinjaTrader.Gui.Tools;
+using NinjaTrader.Data;
+using NinjaTrader.NinjaScript;
+using NinjaTrader.Core.FloatingPoint;
+using NinjaTrader.NinjaScript.Indicators;  // Required for EMA, RSI, etc.
+using NinjaTrader.NinjaScript.DrawingTools;
+```
+
+### Verification Checklist
+
+- [ ] Strategy case added to `getStrategyLogic()` switch
+- [ ] Uses `Period`, `Contracts` properties (not private fields)
+- [ ] Compiles in NinjaTrader without errors
+- [ ] Logic matches Python backtester implementation
+- [ ] API deployed and tested
 
 ---
 

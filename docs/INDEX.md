@@ -1,7 +1,7 @@
-# Ralph Trades V3.5 Documentation Index
+# Ralph Trades V3.6 Documentation Index
 
-**Version:** 3.5.1 "Full Spectrum"  
-**Last Updated:** 2026-01-25
+**Version:** 3.6 "Category Leaderboard"  
+**Last Updated:** 2026-01-27
 
 ---
 
@@ -34,6 +34,15 @@
 | Document | Purpose |
 |----------|---------|
 | [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | **Strategy detail page documentation (V3.5.1)** |
+
+### V3.6 Features
+
+| Feature | Description |
+|---------|-------------|
+| **Category Leaderboard** | Group strategies by (type, instrument, timeframe) with sortable columns |
+| **Phase Toggle** | Combined/P1/P2/P3 segmented control affects displayed metrics |
+| **Confidence Tiers** | Heat bars show variant count: emerging/validated/confident/converged |
+| **Sortable Columns** | Click Score, Pass Rate, Avg Days, or Variants to sort |
 
 ---
 
