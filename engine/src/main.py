@@ -613,9 +613,32 @@ class RalphEngine:
         # Convert numpy types to Python types for JSON serialization
         clean_params = convert_numpy_types(params)
 
-        # Remove trades DataFrame from result before serialization (too large for raw_results)
+        # Convert trades DataFrame to list of dicts for JSON storage
+        trades_for_db = None
+        if "trades" in result:
+            trades_df = result.get("trades")
+            if (
+                trades_df is not None
+                and hasattr(trades_df, "to_dict")
+                and len(trades_df) > 0
+            ):
+                # Convert timestamps to ISO strings for JSON serialization
+                trades_list = trades_df.to_dict(orient="records")
+                for trade in trades_list:
+                    for key, val in trade.items():
+                        if hasattr(val, "isoformat"):  # pd.Timestamp
+                            trade[key] = val.isoformat()
+                        elif hasattr(val, "item"):  # numpy scalar
+                            trade[key] = val.item()
+                trades_for_db = trades_list
+
+        # Remove trades DataFrame from result before serialization (stored separately)
         result_for_db = {k: v for k, v in result.items() if k != "trades"}
         clean_result = convert_numpy_types(result_for_db)
+
+        # Add trades to raw_results if available
+        if trades_for_db:
+            clean_result["trades"] = trades_for_db
 
         # Extract Apex metrics if available
         apex_data = clean_result.get("apex")

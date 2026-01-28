@@ -309,6 +309,74 @@ app.get('/api/export/ninjascript/:id', async (c) => {
   });
 });
 
+// Export trades CSV for a winner (looks up run_id from winner)
+app.get('/api/export/trades/:id', async (c) => {
+  const id = c.req.param('id');
+  
+  // Get the winner's run_id and name
+  const winners = await sql`
+    SELECT w.run_id, w.name, w.id
+    FROM winners w
+    WHERE w.id = ${id}
+  `;
+  
+  if (winners.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  
+  const winner = winners[0];
+  const runId = winner.run_id;
+  const strategyName = (winner.name || winner.id).replace(/[^a-zA-Z0-9]/g, '');
+  
+  // Try multiple possible locations for trades file
+  const possiblePaths = [
+    `../engine/data/trades/${runId}.csv`,
+    `../engine/trades/${runId}.csv`,
+    `../data/trades/${runId}.csv`,
+  ];
+  
+  for (const filePath of possiblePaths) {
+    try {
+      const file = Bun.file(filePath);
+      if (await file.exists()) {
+        return new Response(file, {
+          headers: {
+            'Content-Type': 'text/csv',
+            'Content-Disposition': `attachment; filename="${strategyName}_trades.csv"`,
+          },
+        });
+      }
+    } catch (e) {
+      // Try next path
+    }
+  }
+  
+  // If no file found, generate trades from raw_results if available
+  try {
+    const runs = await sql`
+      SELECT raw_results FROM runs WHERE id = ${runId}
+    `;
+    
+    if (runs.length > 0 && runs[0].raw_results?.trades) {
+      const trades = runs[0].raw_results.trades;
+      const csv = generateTradesCSV(trades);
+      return new Response(csv, {
+        headers: {
+          'Content-Type': 'text/csv',
+          'Content-Disposition': `attachment; filename="${strategyName}_trades.csv"`,
+        },
+      });
+    }
+  } catch (e) {
+    console.error('Error generating trades CSV:', e);
+  }
+  
+  return c.json({ 
+    error: 'Trades not available', 
+    message: 'Trade data is not stored for this strategy. The engine may not have saved individual trades for this backtest run.' 
+  }, 404);
+});
+
 // Helper: Generate NinjaScript code
 function generateNinjaScript(
   name: string,
@@ -1410,7 +1478,7 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
       JOIN runs r ON r.id = w.run_id
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
-        AND COALESCE(w.parameters->>'bar_size', w.parameters->>'timeframe', '15') = ${timeframe}
+        AND COALESCE(w.parameters->>'bar_size', w.parameters->>'timeframe', '1') = ${timeframe}
         AND w.status != 'disqualified'
         AND r.apex_potential_score IS NOT NULL
       ORDER BY r.apex_potential_score DESC

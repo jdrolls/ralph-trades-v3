@@ -500,7 +500,10 @@ class ApexPhaseSimulator:
             "slippage_ticks": 2,
         },
         "ZT": {
-            "tick_value": 7.8125,
+            # ZT (2-Year T-Note): 1/4 of 1/32 = 1/128 point = $15.625 per tick
+            # point_value = $2000 (contract multiplier)
+            # tick_size = 1/128 = 0.0078125 (in price terms)
+            "tick_value": 15.625,
             "point_value": 2000.0,
             "fee": 1.57,
             "slippage_ticks": 2,

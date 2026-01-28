@@ -3,19 +3,73 @@ Vectorized Backtester for Ralph Trades V3.
 
 A lightweight, high-performance backtest engine using NumPy/Pandas.
 Optimized for speed in the discovery loop.
+
+V3.6 UPDATE: Added mandatory 4:59 PM ET session close per Apex Trader Funding rules.
+All trades MUST be closed by 4:59 PM ET - no overnight holds permitted.
+
+V3.6.1 FIX: Properly converts UTC timestamps to Eastern Time for session close checks.
+Data is stored in UTC, so we must convert before comparing to ET session close times.
 """
 
 import pandas as pd
 import numpy as np
 import structlog
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, Set
+from datetime import time
+import pytz
 
 log = structlog.get_logger()
+
+# Eastern timezone for session close checks
+EASTERN_TZ = pytz.timezone("America/New_York")
+
+# Apex Trader Funding session close time
+# All trades must be closed by 4:59 PM ET
+SESSION_CLOSE_HOUR = 16  # 4 PM
+SESSION_CLOSE_MINUTE = 59  # :59
+
+# Holiday early close times (hour, minute) - ET
+# These are CME early closes where markets close before 4:59 PM
+HOLIDAY_EARLY_CLOSES: Dict[str, Tuple[int, int]] = {
+    # Format: "YYYY-MM-DD": (hour, minute)
+    # 2025 Early Closes
+    "2025-01-20": (13, 0),  # MLK Day Eve (if applicable)
+    "2025-05-23": (13, 0),  # Friday before Memorial Day
+    "2025-07-03": (13, 0),  # July 3rd
+    "2025-11-26": (13, 0),  # Day before Thanksgiving
+    "2025-12-24": (13, 0),  # Christmas Eve
+    "2025-12-31": (13, 0),  # New Year's Eve
+    # 2026 Early Closes
+    "2026-01-19": (13, 0),  # MLK Day Eve
+    "2026-05-22": (13, 0),  # Friday before Memorial Day
+    "2026-07-02": (13, 0),  # Day before July 4th (observed)
+    "2026-11-25": (13, 0),  # Day before Thanksgiving
+    "2026-12-24": (13, 0),  # Christmas Eve
+    "2026-12-31": (13, 0),  # New Year's Eve
+}
+
+
+def get_session_close_time(bar_date: str) -> Tuple[int, int]:
+    """
+    Get the session close time for a given date.
+
+    Args:
+        bar_date: Date string in YYYY-MM-DD format
+
+    Returns:
+        Tuple of (hour, minute) for session close in ET
+    """
+    if bar_date in HOLIDAY_EARLY_CLOSES:
+        return HOLIDAY_EARLY_CLOSES[bar_date]
+    return (SESSION_CLOSE_HOUR, SESSION_CLOSE_MINUTE)
 
 
 class VectorizedBacktester:
     """
     Fast vectorized backtester for strategy discovery.
+
+    V3.6: Enforces Apex Trader Funding session close rules.
+    All positions must be closed by 4:59 PM ET (or earlier on holidays).
     """
 
     def __init__(self, instrument_config: Dict[str, Any]):
@@ -35,6 +89,8 @@ class VectorizedBacktester:
     ) -> pd.DataFrame:
         """
         Execute trades based on signals.
+
+        V3.6: Enforces 4:59 PM ET session close per Apex rules.
 
         Args:
             data: DataFrame with Open, High, Low, Close (1m bars)
@@ -81,10 +137,39 @@ class VectorizedBacktester:
         entry_price = 0.0
         entry_idx = 0
 
-        # Simple loop is often faster than complex vectorization for path-dependent logic (like TP/SL hits)
-        # Numba could make this 100x faster, but Python loop is okay for 1m bars (500k rows max)
+        # Pre-calculate session close bars for each date
+        # This is a cache: date_str -> list of bar indices at or after session close
+        session_close_cache: Dict[str, int] = {}
 
         while i < n - 1:  # Stop one bar early to allow exit check
+            bar_time = pd.Timestamp(times[i])
+
+            # V3.6.1: Convert UTC timestamp to Eastern Time for session close check
+            # Data is stored in UTC, session close is 4:59 PM ET
+            if bar_time.tzinfo is None:
+                # If no timezone, assume UTC (DataBento data)
+                bar_time_utc = bar_time.tz_localize("UTC")
+            else:
+                bar_time_utc = bar_time.tz_convert("UTC")
+
+            bar_time_et = bar_time_utc.tz_convert(EASTERN_TZ)
+            bar_date_str = bar_time_et.strftime("%Y-%m-%d")
+            bar_hour = bar_time_et.hour
+            bar_minute = bar_time_et.minute
+
+            # Get session close time for this date
+            close_hour, close_minute = get_session_close_time(bar_date_str)
+
+            # Check if this bar is at or after session close
+            is_session_close = (bar_hour > close_hour) or (
+                bar_hour == close_hour and bar_minute >= close_minute
+            )
+
+            # Skip entry signals after session close time
+            if is_session_close and position == 0:
+                i += 1
+                continue
+
             # Skip until signal if flat
             if position == 0:
                 if entry_long[i]:
@@ -117,6 +202,7 @@ class VectorizedBacktester:
 
             current_high = highs[i]
             current_low = lows[i]
+            current_close = closes[i]
 
             # 1. Check Stops/Targets
             exit_price = 0.0
@@ -142,8 +228,14 @@ class VectorizedBacktester:
                     exit_reason = "TP"
                     # Approximate MAE for winning trade
                     mae = max(0.0, entry_price - current_low)
-
-                # Check Time-based exit or Signal exit (optional, implemented simple TP/SL first)
+                # V3.6: Check Session Close (APEX RULE - 4:59 PM ET)
+                elif is_session_close:
+                    # Must exit at session close - use close price with slippage
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    exit_price = current_close * (1 - impact)  # Market order to exit
+                    exit_reason = "SESSION_CLOSE"
+                    mae = max(0.0, entry_price - current_low)
 
             elif position == -1:
                 stop_price = entry_price + sl_dist
@@ -163,6 +255,14 @@ class VectorizedBacktester:
                     exit_price = target_price
                     exit_reason = "TP"
                     mae = max(0.0, current_high - entry_price)
+                # V3.6: Check Session Close (APEX RULE - 4:59 PM ET)
+                elif is_session_close:
+                    # Must exit at session close - use close price with slippage
+                    vol = volatility[i]
+                    impact = self.eta * vol
+                    exit_price = current_close * (1 + impact)  # Market order to cover
+                    exit_reason = "SESSION_CLOSE"
+                    mae = max(0.0, current_high - entry_price)
 
             # Process Exit
             if exit_price != 0.0:
@@ -175,7 +275,12 @@ class VectorizedBacktester:
 
                 trades.append(
                     {
-                        "CloseTime": pd.Timestamp(times[i]),  # Exit on this bar
+                        "EntryTime": pd.Timestamp(times[entry_idx]),  # Entry bar time
+                        "ExitTime": pd.Timestamp(times[i]),  # Exit on this bar
+                        "Direction": "Long" if position == 1 else "Short",
+                        "EntryPrice": entry_price,
+                        "ExitPrice": exit_price,
+                        "ExitReason": exit_reason,
                         "Profit": pnl_dollar,
                         "MAE": mae * self.point_value,
                         "Duration": i - entry_idx,
@@ -187,7 +292,50 @@ class VectorizedBacktester:
 
             i += 1
 
-        return pd.DataFrame(trades)
+        # V3.6: Handle any position still open at end of data
+        # This shouldn't happen in production since we enforce session close,
+        # but handle edge case where data ends mid-session
+        if position != 0:
+            i = n - 1
+            current_close = closes[i]
+            vol = volatility[i]
+            impact = self.eta * vol
+
+            if position == 1:
+                exit_price = current_close * (1 - impact)
+                mae = max(0.0, entry_price - lows[i])
+            else:
+                exit_price = current_close * (1 + impact)
+                mae = max(0.0, highs[i] - entry_price)
+
+            pnl_points = (
+                (exit_price - entry_price)
+                if position == 1
+                else (entry_price - exit_price)
+            )
+            pnl_dollar = (pnl_points * self.point_value) - self.fee
+
+            trades.append(
+                {
+                    "EntryTime": pd.Timestamp(times[entry_idx]),
+                    "ExitTime": pd.Timestamp(times[i]),
+                    "Direction": "Long" if position == 1 else "Short",
+                    "EntryPrice": entry_price,
+                    "ExitPrice": exit_price,
+                    "ExitReason": "DATA_END",
+                    "Profit": pnl_dollar,
+                    "MAE": mae * self.point_value,
+                    "Duration": i - entry_idx,
+                }
+            )
+
+        df = pd.DataFrame(trades)
+
+        # Add CloseTime alias for Apex simulator compatibility
+        if not df.empty and "ExitTime" in df.columns:
+            df["CloseTime"] = df["ExitTime"]
+
+        return df
 
 
 # Numba Optimized Version (Optional - for V4.1)

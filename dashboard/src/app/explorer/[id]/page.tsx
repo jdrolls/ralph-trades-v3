@@ -365,7 +365,7 @@ export default function ExplorerDetailPage() {
           )}
 
           {/* Action Recommendations - Phase 4 */}
-          <ActionRecommendations winner={winner} apiUrl={API_URL} />
+          <ActionRecommendations winner={winner} apiUrl={API_URL} onRefineSuccess={loadData} />
         </div>
       </div>
     </div>

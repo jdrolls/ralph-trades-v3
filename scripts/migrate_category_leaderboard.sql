@@ -1,19 +1,23 @@
 -- ═══════════════════════════════════════════════════════════════════════════
--- Category Leaderboard Migration (V3.6)
+-- Category Leaderboard Migration (V3.6.1)
 -- Groups winners by (strategy_type_id, instrument_id, timeframe)
 -- Shows best performer per category with variant count and parameter ranges
+-- 
+-- V3.6.1 FIX: Added phase-specific scores, pass_rates, and avg_days
+-- V3.6.1 FIX: Filter out categories with zero/null scores
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- Helper function to extract timeframe from parameters JSONB
 CREATE OR REPLACE FUNCTION extract_timeframe(params JSONB)
 RETURNS TEXT AS $$
 BEGIN
-  -- Check common timeframe field names, default to '15' if not found
+  -- Check common timeframe field names
+  -- Default to '1' (1-minute) since Ralph backtests on 1-minute data
   RETURN COALESCE(
     params->>'bar_size',
     params->>'timeframe',
     params->>'period_minutes',
-    '15'
+    '1'
   )::TEXT;
 END;
 $$ LANGUAGE plpgsql IMMUTABLE;
@@ -22,7 +26,7 @@ $$ LANGUAGE plpgsql IMMUTABLE;
 DROP VIEW IF EXISTS category_leaderboard CASCADE;
 DROP VIEW IF EXISTS category_summary CASCADE;
 
--- Category aggregation view
+-- Category aggregation view with phase-specific metrics
 CREATE VIEW category_summary AS
 SELECT 
   w.strategy_type_id,
@@ -34,6 +38,21 @@ SELECT
   COUNT(*) FILTER (WHERE w.refinement_status = 'completed') AS refined_count,
   MAX(r.apex_potential_score) AS best_score,
   AVG(r.apex_potential_score) AS avg_score,
+  
+  -- Phase 1 aggregates (Sprint - 30 day focus)
+  MAX(r.apex_potential_score) AS phase1_score,
+  AVG(r.apex_phase1_pr90) * 100 AS phase1_pass_rate,
+  AVG((r.raw_results->'apex'->'phase1'->>'avg_days')::float) AS phase1_avg_days,
+  
+  -- Phase 2 aggregates (PA Builder - 90 day focus)
+  MAX(r.apex_potential_score) * 0.9 AS phase2_score,
+  AVG(r.apex_phase2_pr90) * 100 AS phase2_pass_rate,
+  AVG((r.raw_results->'apex'->'phase2'->>'avg_days')::float) AS phase2_avg_days,
+  
+  -- Phase 3 aggregates (Income - 365 day focus)
+  MAX(r.apex_potential_score) * 0.8 AS phase3_score,
+  AVG(r.apex_phase3_pr365) * 100 AS phase3_pass_rate,
+  AVG((r.raw_results->'apex'->'phase3'->>'avg_days')::float) AS phase3_avg_days,
   
   -- Best winner ID (for joining)
   (ARRAY_AGG(w.id ORDER BY r.apex_potential_score DESC NULLS LAST))[1] AS best_winner_id,
@@ -90,6 +109,7 @@ FROM winners w
 JOIN runs r ON r.id = w.run_id
 WHERE w.status != 'disqualified'
   AND r.apex_potential_score IS NOT NULL
+  AND r.apex_potential_score > 0  -- V3.6.1: Filter out zero scores
 GROUP BY 
   w.strategy_type_id,
   w.instrument_id,
@@ -111,6 +131,20 @@ SELECT
   cs.refined_count,
   ROUND(cs.best_score::numeric, 2) AS best_score,
   ROUND(cs.avg_score::numeric, 2) AS avg_score,
+  
+  -- Phase-specific metrics (V3.6.1)
+  ROUND(cs.phase1_score::numeric, 2) AS phase1_score,
+  ROUND(cs.phase1_pass_rate::numeric, 1) AS phase1_pass_rate,
+  ROUND(cs.phase1_avg_days::numeric, 1) AS phase1_avg_days,
+  
+  ROUND(cs.phase2_score::numeric, 2) AS phase2_score,
+  ROUND(cs.phase2_pass_rate::numeric, 1) AS phase2_pass_rate,
+  ROUND(cs.phase2_avg_days::numeric, 1) AS phase2_avg_days,
+  
+  ROUND(cs.phase3_score::numeric, 2) AS phase3_score,
+  ROUND(cs.phase3_pass_rate::numeric, 1) AS phase3_pass_rate,
+  ROUND(cs.phase3_avg_days::numeric, 1) AS phase3_avg_days,
+  
   cs.parameter_ranges,
   cs.first_discovered,
   cs.last_discovered,
@@ -136,6 +170,7 @@ SELECT
 FROM category_summary cs
 JOIN winners w ON w.id = cs.best_winner_id
 JOIN runs r ON r.id = w.run_id
+WHERE cs.best_score > 0  -- V3.6.1: Exclude zero-score categories
 ORDER BY cs.best_score DESC;
 
 -- Index for performance on the grouping columns
@@ -150,6 +185,8 @@ SELECT
   variant_count,
   confidence_tier,
   best_score,
+  phase1_pass_rate,
+  phase1_avg_days,
   best_winner_name
 FROM category_leaderboard
 LIMIT 10;

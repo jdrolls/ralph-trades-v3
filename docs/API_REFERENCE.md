@@ -251,6 +251,8 @@ Phase-specific leaderboards using database views.
 
 **V3.6 - NEW:** Group strategies by (strategy_type, instrument, timeframe) to reduce clutter from near-identical parameter variants.
 
+**IMPORTANT:** Ralph backtests on **1-minute bars**. The timeframe column shows `1` (1-minute) for all strategies. When running in NinjaTrader, use 1-minute charts.
+
 ### GET /api/categories
 Get strategy categories with aggregated metrics.
 
@@ -533,6 +535,31 @@ public bool ApexDrawdownAlert { get; set; }  // Default: true
 ```bash
 curl -O 'http://localhost:4000/api/export/ninjascript/890aae5d-8fd6-42f7-a51b-a00cc632099e'
 # Downloads: StealthWolf.cs
+```
+
+---
+
+### GET /api/export/trades/:id
+Export backtest trades as CSV for comparison with NinjaTrader.
+
+**Response:** CSV file download with trade-by-trade details.
+
+**CSV columns:** Varies based on backtest output, typically includes:
+- `entry_time`, `exit_time`
+- `direction` (long/short)
+- `entry_price`, `exit_price`
+- `pnl`, `cumulative_pnl`
+
+**Behavior:**
+1. Looks up the winner's `run_id`
+2. Checks for pre-saved CSV files in engine directories
+3. Falls back to extracting from `raw_results->trades` JSONB
+4. Returns 404 with helpful message if trades unavailable
+
+**Example:**
+```bash
+curl -O 'http://localhost:4000/api/export/trades/890aae5d-8fd6-42f7-a51b-a00cc632099e'
+# Downloads: StealthWolf_trades.csv
 ```
 
 ---

@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.4.3  
-**Last Updated:** 2026-01-25
+**Version:** 3.6.1  
+**Last Updated:** 2026-01-28
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
 
@@ -13,10 +13,62 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 |--------|---------|
 | SSH to VPS | `ssh dora` |
 | Check if running | `ps aux \| grep coordinator` |
-| Start engine | `python3 -m src.coordinator --workers 5` |
-| Stop engine | `pkill -f coordinator` |
-| View logs | `tail -f /tmp/ralph-coordinator.log` |
+| Start engine (production) | `python3 -m src.coordinator --workers 4` |
+| Stop engine | `pkill -f coordinator && pkill -f 'src.main'` |
+| View logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+---
+
+## CRITICAL: main.py vs coordinator
+
+**ALWAYS use the coordinator for production.** The engine has TWO entry points with different behaviors:
+
+| Entry Point | Command | Behavior |
+|-------------|---------|----------|
+| **Coordinator** (production) | `python -m src.coordinator` | Reads `mode.json`, spawns discovery AND refinement workers |
+| **Main.py** (debug only) | `python src/main.py` | Discovery only, ignores `mode.json` |
+
+### When to use each:
+
+- **Coordinator:** Normal operation, refinement mode, parallel workers
+- **Main.py:** Single-worker debugging, or with `--refine` flag for dedicated refinement
+
+### Common mistake:
+Starting with `python src/main.py` will run discovery only. The dashboard may show "Refinement Mode" with pending winners, but NO refinement will happen because main.py ignores `mode.json`.
+
+---
+
+## Mode Configuration (Refinement vs Discovery)
+
+The coordinator reads `engine/state/mode.json` to determine worker allocation:
+
+```json
+{
+  "mode": "refinement",
+  "discovery_workers": 2,
+  "refinement_workers": 2
+}
+```
+
+### Mode Options:
+
+| Mode | Discovery | Refinement | Use Case |
+|------|-----------|------------|----------|
+| `discovery` | All workers | 0 | Initial exploration |
+| `refinement` | 2 | N-2 | Validating pending winners |
+
+### Switching Modes:
+
+The dashboard can update `mode.json`. The coordinator checks this file every 10 seconds and adjusts workers automatically - no restart required.
+
+### Manual Mode Change:
+
+```bash
+# Set refinement mode with 2 discovery, 2 refinement workers
+echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' > \
+  ~/live/ralph-trades-v3/engine/state/mode.json
+```
 
 ---
 

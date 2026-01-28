@@ -5,6 +5,8 @@ import { useRouter } from 'next/navigation';
 import { Category, CategoryVariant, api } from '@/lib/api';
 import ParameterRangeBar from './ParameterRangeBar';
 
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+
 interface CategoryExpandedProps {
   category: Category;
 }
@@ -158,7 +160,7 @@ export default function CategoryExpanded({ category }: CategoryExpandedProps) {
             <button
               onClick={(e) => {
                 e.stopPropagation();
-                window.open(`/api/winners/${category.best_winner_id}/export`, '_blank');
+                window.open(`${API_URL}/api/export/ninjascript/${category.best_winner_id}`, '_blank');
               }}
               className="flex items-center gap-2 px-4 py-2 bg-zinc-700 hover:bg-zinc-600 rounded-md text-sm text-zinc-200 transition-colors"
             >
