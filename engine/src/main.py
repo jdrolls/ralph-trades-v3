@@ -1531,12 +1531,39 @@ class RalphEngine:
 
                 optimizer.record(params, optimization_score)
 
-                # Bandit rewards based on passing criteria (which now uses Apex)
+                # V3.6.2: Phase-Weighted Bandit Success
+                # Only reward strategies that are viable for P2 OR P3, not just P1
+                # This prevents the bandit from converging on P1-only strategies
+                apex_data = result.get("apex")
+                if apex_data and passed:
+                    p1_pr = apex_data.get("phase1", {}).get("pr90", 0) or 0
+                    p2_pr = apex_data.get("phase2", {}).get("pr90", 0) or 0
+                    p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
+
+                    # Require P1 >= 50% AND (P2 >= 40% OR P3 >= 40%)
+                    # This ensures we don't just find P1-only winners
+                    p1_viable = p1_pr >= 0.50
+                    p2_viable = p2_pr >= 0.40
+                    p3_viable = p3_pr >= 0.40
+
+                    bandit_success = p1_viable and (p2_viable or p3_viable)
+
+                    log.debug(
+                        "bandit_phase_check",
+                        p1_pr=round(p1_pr, 2),
+                        p2_pr=round(p2_pr, 2),
+                        p3_pr=round(p3_pr, 2),
+                        bandit_success=bandit_success,
+                    )
+                else:
+                    # No apex data or didn't pass basic filters - use passed boolean
+                    bandit_success = passed
+
                 self.bandit.update(
-                    strategy_type_id, instrument["id"], regime_id, passed
+                    strategy_type_id, instrument["id"], regime_id, bandit_success
                 )
                 self.update_bandit_in_db(
-                    strategy_type_id, instrument["id"], regime_id, passed
+                    strategy_type_id, instrument["id"], regime_id, bandit_success
                 )
 
                 self.runs_this_session += 1
@@ -1552,22 +1579,59 @@ class RalphEngine:
                 # 11b. Increment global trials for DSR
                 self.increment_global_trials()
 
-                # 12. Validate winners with DSR (DISABLED for V3.2.4)
-                # DSR is too strict for Apex evaluations. We trust the Apex Simulator.
-                if passed:
-                    # n_trials = self.count_trials(
-                    #     strategy_type_id, instrument["id"], regime_id
-                    # )
-                    # min_sharpe = quick_hurdle(n_trials)
+                # 12. V3.6.2: Save winners only if they're viable for P2 or P3
+                # This prevents saving P1-only winners that will never work in PA/Income
+                apex_data = result.get("apex")
+                if passed and apex_data:
+                    p1_pr = apex_data.get("phase1", {}).get("pr90", 0) or 0
+                    p2_pr = apex_data.get("phase2", {}).get("pr90", 0) or 0
+                    p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
 
-                    # if sharpe > min_sharpe:
+                    # V3.6.2: Winner must pass P1 AND (P2 OR P3)
+                    p1_viable = p1_pr >= 0.50
+                    p2_viable = p2_pr >= 0.40
+                    p3_viable = p3_pr >= 0.40
+
+                    is_apex_viable = p1_viable and (p2_viable or p3_viable)
+
+                    if is_apex_viable:
+                        self.save_winner(
+                            run_id=run_id,
+                            strategy_type=strategy_type,
+                            instrument=instrument,
+                            params=params,
+                            result=result,
+                            n_trials=self.get_global_trials(),
+                        )
+                        self.winners_this_session += 1
+                        log.info(
+                            "WINNER_FOUND",
+                            strategy=strategy_type_id,
+                            instrument=instrument["id"],
+                            sharpe=sharpe,
+                            p1_pr=round(p1_pr, 2),
+                            p2_pr=round(p2_pr, 2),
+                            p3_pr=round(p3_pr, 2),
+                        )
+                    else:
+                        log.debug(
+                            "winner_rejected_p2p3",
+                            strategy=strategy_type_id,
+                            instrument=instrument["id"],
+                            p1_pr=round(p1_pr, 2),
+                            p2_pr=round(p2_pr, 2),
+                            p3_pr=round(p3_pr, 2),
+                            reason="P1 ok but P2/P3 < 40%",
+                        )
+                elif passed:
+                    # Fallback for non-apex evaluation (shouldn't happen normally)
                     self.save_winner(
                         run_id=run_id,
                         strategy_type=strategy_type,
                         instrument=instrument,
                         params=params,
                         result=result,
-                        n_trials=self.get_global_trials(),  # Use Global Count
+                        n_trials=self.get_global_trials(),
                     )
                     self.winners_this_session += 1
                     log.info(
@@ -1575,7 +1639,6 @@ class RalphEngine:
                         strategy=strategy_type_id,
                         instrument=instrument["id"],
                         sharpe=sharpe,
-                        # hurdle=min_sharpe,
                     )
 
                 # 13. Pace - V3.4.3: Reduced sleep for higher throughput
