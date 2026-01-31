@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Database Reference
 
-**Version:** 3.4.3  
-**Last Updated:** 2026-01-25
+**Version:** 3.6.2  
+**Last Updated:** 2026-01-30
 
 Quick reference for database schema, common queries, and data patterns.
 
@@ -401,6 +401,39 @@ raw_results->'stats'->'win_rate'
 
 ---
 
+## Views
+
+### `category_leaderboard` - V3.6 Category View
+
+Groups winners by (strategy_type_id, instrument_id, timeframe) to reduce clutter from near-identical parameter variants. This is the primary data source for the `/api/categories` endpoint.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `category_key` | text | Unique key: `strategy_type_id|instrument_id|timeframe` |
+| `variant_count` | int | Number of winners in this category |
+| `best_score` | numeric | Highest `apex_potential_score` in category |
+| `phase1_score` | numeric | Phase 1 score (same as best_score) |
+| `phase1_pass_rate` | numeric | AVG of `runs.apex_phase1_pr90 * 100` |
+| `phase1_avg_days` | numeric | AVG of `raw_results->'apex'->'phase1'->>'avg_days'` |
+| `phase2_score` | numeric | `best_score * 0.9` |
+| `phase2_pass_rate` | numeric | AVG of `runs.apex_phase2_pr90 * 100` |
+| `phase2_avg_days` | numeric | AVG of `raw_results->'apex'->'phase2'->>'avg_days'` |
+| `phase3_score` | numeric | `best_score * 0.8` |
+| `phase3_pass_rate` | numeric | AVG of `runs.apex_phase3_pr365 * 100` |
+| `phase3_avg_days` | numeric | AVG of `raw_results->'apex'->'phase3'->>'avg_days'` |
+| `confidence_tier` | text | 'emerging' (1-2), 'validated' (3-4), 'confident' (5-9), 'converged' (10+) |
+
+**CRITICAL:** The frontend (`dashboard/src/lib/api.ts` `Category` interface) expects all 9 phase-specific fields. If any are missing from the SQL view, the dashboard will show "NaN%" and "NaNd".
+
+**Migration file:** `scripts/migrate_category_leaderboard.sql`
+
+**To recreate:**
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_category_leaderboard.sql"
+```
+
+---
+
 ## Indexes
 
 Key indexes for performance:
@@ -433,4 +466,48 @@ VACUUM ANALYZE optimizer_state;
 SELECT relname, pg_size_pretty(pg_total_relation_size(relid))
 FROM pg_catalog.pg_statio_user_tables
 ORDER BY pg_total_relation_size(relid) DESC;
+```
+
+---
+
+## Backup Tables
+
+These tables are created by operational procedures (see RUNBOOK.md):
+
+| Table | Purpose | Created By |
+|-------|---------|------------|
+| `bandit_weights_backup_YYYYMMDD` | Pre-reset bandit state | Bandit reset procedure |
+| `instruments_active_backup` | Original instrument active states | Instrument restriction procedure |
+
+### List backup tables
+
+```sql
+SELECT tablename FROM pg_tables 
+WHERE schemaname = 'public' 
+AND tablename LIKE '%backup%'
+ORDER BY tablename;
+```
+
+### Restore from backup
+
+```sql
+-- Restore bandit weights
+UPDATE bandit_weights bw 
+SET alpha = b.alpha, beta = b.beta, total_trials = b.total_trials, total_wins = b.total_wins
+FROM bandit_weights_backup_20260131 b 
+WHERE bw.id = b.id;
+
+-- Restore instrument active states  
+UPDATE instruments i 
+SET active = b.active 
+FROM instruments_active_backup b 
+WHERE i.id = b.id;
+```
+
+### Drop old backup tables
+
+```sql
+-- After confirming no longer needed
+DROP TABLE IF EXISTS bandit_weights_backup_20260131;
+DROP TABLE IF EXISTS instruments_active_backup;
 ```

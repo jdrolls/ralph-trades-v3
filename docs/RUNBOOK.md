@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.6.1  
-**Last Updated:** 2026-01-28
+**Version:** 3.6.2  
+**Last Updated:** 2026-01-30
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
 
@@ -317,6 +317,50 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "SELECT id, symbol, active FROM instruments ORDER BY active DESC, id;"
 ```
 
+### Restrict to Specific Instruments (Temporary)
+
+When you only have data for certain instruments, temporarily disable the others:
+
+```bash
+# 1. Backup current active state
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+CREATE TABLE IF NOT EXISTS instruments_active_backup AS SELECT id, symbol, active FROM instruments;\""
+
+# 2. Deactivate all, then activate only the ones with data
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+UPDATE instruments SET active = FALSE;
+UPDATE instruments SET active = TRUE WHERE symbol IN ('NQ', 'MNQ', 'ES', 'MES', 'YM', 'MYM', 'RTY');\""
+
+# 3. Verify
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+SELECT id, symbol FROM instruments WHERE active = TRUE ORDER BY symbol;\""
+
+# 4. RESTART ENGINE (workers cache instruments at startup)
+ssh dora "pkill -9 -f 'python.*src' && sleep 2"
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+```
+
+### Restore All Instruments
+
+When you have data for all instruments again:
+
+```bash
+# Option 1: Restore from backup table
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+UPDATE instruments i SET active = b.active FROM instruments_active_backup b WHERE i.id = b.id;\""
+
+# Option 2: Activate all
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+UPDATE instruments SET active = TRUE;\""
+
+# RESTART ENGINE
+ssh dora "pkill -9 -f 'python.*src' && sleep 2"
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+```
+
+**Current Restriction (as of 2026-01-30):**
+Only index futures are active: NQ, MNQ, ES, MES, YM, MYM, RTY. Restore when data is available for other instruments.
+
 ### Check Parameter Schemas
 
 ```bash
@@ -368,6 +412,57 @@ tail -100 /tmp/ralph-coordinator.log | grep -iE 'error|exception|fail'
 ---
 
 ## Emergency Procedures
+
+### Reset Thompson Sampling Bandit (Restore Exploration)
+
+If the bandit has over-converged on one strategy/instrument (all winners are the same type):
+
+```bash
+# 1. Stop engine
+ssh dora "pkill -9 -f 'python.*src'"
+
+# 2. Check current bandit state (look for high alpha values)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+SELECT strategy_type_id, instrument_id, alpha, beta, total_trials 
+FROM bandit_weights ORDER BY alpha DESC LIMIT 10;\""
+
+# 3. Backup and reset to uniform priors
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+CREATE TABLE IF NOT EXISTS bandit_weights_backup_\$(date +%Y%m%d) AS SELECT * FROM bandit_weights;
+UPDATE bandit_weights SET alpha = 1.0, beta = 1.0, total_trials = 0, total_wins = 0;\""
+
+# 4. Mark winners as validated (prevents auto-refinement triggering)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+UPDATE winners SET robustness_validated = TRUE WHERE robustness_validated = FALSE;\""
+
+# 5. Set discovery mode
+ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
+{
+  \"mode\": \"discovery\",
+  \"discovery_workers\": 4,
+  \"refinement_workers\": 0,
+  \"auto_robustness\": false
+}
+EOF"
+
+# 6. Restart
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+
+# 7. Verify diversity (wait 60 seconds, then check)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+SELECT strategy_type_id, COUNT(DISTINCT instrument_id) as instruments, SUM(total_trials) as trials
+FROM bandit_weights WHERE total_trials > 0 GROUP BY strategy_type_id ORDER BY trials DESC;\""
+```
+
+**When to reset:**
+- Leaderboard shows 90%+ winners are same strategy type
+- Only 1-3 instruments being tested despite many active
+- You want to explore new strategy/instrument combinations
+
+**Backup tables:**
+- `bandit_weights_backup_YYYYMMDD` - Created automatically by reset procedure
+
+---
 
 ### Complete System Reset
 

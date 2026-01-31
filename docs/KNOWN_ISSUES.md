@@ -1,13 +1,106 @@
 # Ralph Trades V3 - Known Issues
 
-**Version:** 3.5.2  
-**Last Updated:** 2026-01-26
+**Version:** 3.6.2  
+**Last Updated:** 2026-01-30
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
 
 ---
 
 ## Fixed Issues
+
+### 0. Thompson Sampling Bandit Over-Convergence (V3.6.2)
+
+**Status:** FIXED in V3.6.2 (2026-01-30)
+
+**Symptom:**
+- Leaderboard shows all winners are the same strategy type (e.g., 100% Mean Reversion)
+- Only 1-3 instruments being tested despite 20+ available
+- Engine appears to be "stuck" on one strategy/instrument combination
+
+**Root Cause:**
+Thompson Sampling naturally converges on winning arms. When one strategy type (e.g., `mr` on Silver) finds early success, its Beta distribution's `alpha` parameter grows rapidly (e.g., `alpha=110, beta=54`), making it overwhelmingly likely to be sampled. Other strategies with `alpha=1` never get tested.
+
+This is "exploitation" working as designed, but without sufficient "exploration" to discover other winning strategies.
+
+**Diagnostic:**
+```bash
+# Check bandit weight distribution
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+SELECT strategy_type_id, instrument_id, alpha, beta, total_trials, total_wins 
+FROM bandit_weights ORDER BY alpha DESC LIMIT 10;\""
+
+# If one arm has alpha >> 10 while others have alpha=1, bandit has over-converged
+```
+
+**Fix:**
+Reset bandit weights to uniform priors:
+```bash
+# 1. Stop engine
+ssh dora "pkill -9 -f 'python.*src'"
+
+# 2. Backup and reset bandit weights
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+CREATE TABLE IF NOT EXISTS bandit_weights_backup_\$(date +%Y%m%d) AS SELECT * FROM bandit_weights;
+UPDATE bandit_weights SET alpha = 1.0, beta = 1.0, total_trials = 0, total_wins = 0, last_updated = NOW();\""
+
+# 3. Mark pending winners as validated (prevents auto-refinement mode)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+UPDATE winners SET robustness_validated = TRUE WHERE robustness_validated = FALSE;\""
+
+# 4. Set discovery mode with auto_robustness disabled temporarily
+ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
+{
+  \"mode\": \"discovery\",
+  \"discovery_workers\": 4,
+  \"refinement_workers\": 0,
+  \"auto_robustness\": false
+}
+EOF"
+
+# 5. Restart engine
+ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+```
+
+**Prevention:**
+Consider implementing:
+1. Periodic decay of bandit weights (`decay_all(factor=0.95)`)
+2. Epsilon-greedy overlay (10% random arm selection)
+3. Upper Confidence Bound (UCB) instead of pure Thompson Sampling
+
+**Backup Tables Created:**
+- `bandit_weights_backup_20260131` - Pre-reset bandit state
+
+---
+
+### 0. Category Leaderboard NaN Values (V3.6.1)
+
+**Status:** FIXED in V3.6.1 (2026-01-28)
+
+**Symptom:**
+- Pass Rate column showing "NaN%"
+- Avg Days column showing "NaNd"
+- Zero-score strategies appearing in leaderboard
+
+**Root Cause:**
+The `category_leaderboard` SQL view was missing 9 phase-specific columns that the frontend expected:
+- `phase1_score`, `phase2_score`, `phase3_score`
+- `phase1_pass_rate`, `phase2_pass_rate`, `phase3_pass_rate`
+- `phase1_avg_days`, `phase2_avg_days`, `phase3_avg_days`
+
+The frontend (`CategoryRow.tsx`) called `getPhaseMetrics()` which accessed these undefined fields, resulting in `Number(undefined)` = NaN.
+
+**Fix:**
+- Updated `scripts/migrate_category_leaderboard.sql` to compute all 9 phase fields
+- Added `WHERE best_score > 0` to filter zero-score categories
+- Re-ran migration on VPS
+
+**If you see this:** Run the migration:
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_category_leaderboard.sql"
+```
+
+---
 
 ### 1. NinjaScript Export Compilation Errors (V3.5.2)
 
