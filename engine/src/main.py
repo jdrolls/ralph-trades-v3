@@ -1482,8 +1482,13 @@ class RalphEngine:
                         dsr_conf = get_dsr_confidence(n_global_trials, sharpe_for_dsr)
                         result["dsr_confidence"] = dsr_conf
 
-                        # Use default equal weights (can be configured later)
-                        weights = PhaseWeights()
+                        # V3.8.1: Use configurable phase weights from environment
+                        weights = PhaseWeights(
+                            phase1=self.settings.ralph_phase1_weight,
+                            phase2=self.settings.ralph_phase2_weight,
+                            phase3=self.settings.ralph_phase3_weight,
+                        )
+                        weights.normalize()  # Ensure they sum to 1.0
                         result["optimization_score"] = calculate_optimization_target(
                             phase_scores, weights, dsr_conf
                         )

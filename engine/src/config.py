@@ -64,6 +64,19 @@ class Settings(BaseSettings):
         default="1m,5m,15m", description="Comma-separated list of timeframes to explore"
     )
 
+    # V3.8.1: Phase weight configuration
+    # Weights control optimization priority. Higher weight = more emphasis on that phase.
+    # Example: To prioritize Phase 2, set RALPH_PHASE2_WEIGHT=0.6
+    ralph_phase1_weight: float = Field(
+        default=0.33, description="Phase 1 (Sprint) weight in optimization score"
+    )
+    ralph_phase2_weight: float = Field(
+        default=0.33, description="Phase 2 (PA Builder) weight in optimization score"
+    )
+    ralph_phase3_weight: float = Field(
+        default=0.34, description="Phase 3 (Income) weight in optimization score"
+    )
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

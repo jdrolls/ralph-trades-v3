@@ -1,8 +1,8 @@
-# Ralph Trades V3.8.0 - AI Agent Entry Point
+# Ralph Trades V3.8.1 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.8.0 (Timeframe Exploration)  
+> **Version:** 3.8.1 (Timeframe Exploration + Phase Weights)  
 > **Updated:** 2026-01-31  
 > **Status:** ACTIVE - Production Ready
 
@@ -10,7 +10,7 @@
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.8.0 "Timeframe Exploration" - **ACTIVE**
+1. **Current Version:** V3.8.1 "Timeframe Exploration + Phase Weights" - **ACTIVE**
 2. **Version Plan:** [`PLAN_v3-8.md`](./PLAN_v3-8.md) - V3.8 implementation details
 3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
@@ -26,7 +26,31 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 ---
 
-## V3.8.0 New Features (Timeframe Exploration)
+## V3.8.1 New Features (Phase Weight Configuration)
+
+### Configurable Phase Prioritization
+Most winning strategies are good in Phase 1 but not Phase 2 or 3. V3.8.1 adds environment variables to prioritize specific phases:
+
+```env
+# Default (equal weights)
+RALPH_PHASE1_WEIGHT=0.33
+RALPH_PHASE2_WEIGHT=0.33
+RALPH_PHASE3_WEIGHT=0.34
+
+# Prioritize Phase 2 (PA Builder)
+RALPH_PHASE1_WEIGHT=0.2
+RALPH_PHASE2_WEIGHT=0.6
+RALPH_PHASE3_WEIGHT=0.2
+```
+
+### Dashboard Fix
+- **Fixed:** NaN% and NaNd in leaderboard Pass Rate and Avg Days columns
+- **Fixed:** P1/P2/P3 tabs now show filtered results correctly
+- **Migration:** `scripts/migrate_v3-8-1_fix_category_view.sql`
+
+---
+
+## V3.8.0 Features (Timeframe Exploration)
 
 ### Timeframe as Bayesian Hyperparameter
 - **Automatic exploration:** Engine discovers optimal timeframes (1m, 5m, 15m) per strategy
@@ -260,7 +284,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.8.0** | 2026-01-31 | Timeframe exploration |
+| **V3.8.1** | 2026-01-31 | Phase weight config, dashboard fixes |
+| V3.8.0 | 2026-01-31 | Timeframe exploration |
 | V3.7.0 | 2026-01-31 | Multi-timeframe support |
 | V3.6.1 | 2026-01-28 | Category leaderboard fix |
 | V3.6.0 | 2026-01-27 | Category leaderboard |
