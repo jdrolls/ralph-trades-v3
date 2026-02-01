@@ -46,6 +46,46 @@ ssh dora "pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 2; cd ~/live/ralph-tr
 
 ---
 
+## Configuration Caching Behavior
+
+**CRITICAL:** Workers cache configuration at startup. Changes to `config.py` or environment variables require a FULL restart of the engine.
+
+### What Gets Cached at Startup
+
+| Item | Location | Restart Required? |
+|------|----------|-------------------|
+| `winner_min_profit_factor` | `config.py` | **Yes** |
+| `engine_min_sharpe` | `config.py` | **Yes** |
+| Phase weights | `config.py` | **Yes** |
+| Exploration settings | `config.py` | **Yes** |
+| Instruments list | Database | **Yes** |
+| Strategy definitions | Database | **Yes** |
+| Parameter schemas | Database | **Yes** + TRUNCATE `optimizer_state` |
+
+### Verifying Config is Active
+
+After a restart, check if the new config is in use:
+
+```bash
+# Check config value in Python
+ssh dora "cd ~/live/ralph-trades-v3/engine && .venv/bin/python3 -c 'from src.config import get_settings; s = get_settings(); print(f\"winner_min_profit_factor = {s.winner_min_profit_factor}\")'"
+
+# Check failure reasons in recent runs (should NOT show old thresholds)
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT failure_reason, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '5 minutes' GROUP BY failure_reason LIMIT 10;\""
+```
+
+### Common Mistake
+
+If you see old threshold values in failure reasons (e.g., `min 1.2` after changing to 1.05), the old config is still cached. Full restart required:
+
+```bash
+pkill -9 -f 'src.coordinator' && sleep 2 && \
+cd ~/live/ralph-trades-v3/engine && \
+nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+```
+
+---
+
 ## V3.11.x Deployment Notes (Exploration Rebalancing)
 
 V3.11.0 uses systemd for all services. This ensures auto-restart on crash and boot.

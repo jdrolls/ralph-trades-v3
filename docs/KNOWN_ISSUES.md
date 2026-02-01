@@ -7,6 +7,51 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
+### Profit Factor Threshold Too Restrictive (V3.11.2)
+
+**Status:** FIXED in V3.11.2 (2026-02-01)
+
+**Symptom:**
+- High-scoring strategies with excellent Apex phase pass rates (94% P1, 90% P2, 74% P3) not being saved as winners
+- Runs show `failure_reason = 'Low PF: 1.10 (min 1.2)'`
+- Total winners stuck at 104 despite 19k+ runs
+
+**Root Cause:**
+The `winner_min_profit_factor = 1.2` filter was too restrictive. For Apex trading, phase pass rates are more predictive of success than raw profit factor. A strategy with PF=1.10 but 90%+ phase pass rates is actually excellent.
+
+**Fix (V3.11.2):**
+- Lowered `winner_min_profit_factor` from 1.2 to 1.05 in `engine/src/config.py`
+- Created backfill migration `scripts/migrate_v3-11-2_backfill_winners.sql` to promote qualifying runs from history
+
+**Monitoring:**
+```sql
+-- Check for runs blocked by PF filter
+SELECT failure_reason, COUNT(*) 
+FROM runs 
+WHERE failure_reason LIKE '%Low PF%'
+GROUP BY failure_reason 
+ORDER BY COUNT(*) DESC;
+
+-- Check if high-scoring runs are passing
+SELECT strategy_type_id, instrument_id, 
+       ROUND(apex_potential_score::numeric, 1) as score,
+       ROUND(profit_factor::numeric, 2) as pf,
+       failure_reason
+FROM runs 
+WHERE apex_potential_score > 100
+ORDER BY apex_potential_score DESC LIMIT 10;
+```
+
+**Key Learning:**
+Config changes require full engine restart. Workers cache settings at startup. Use:
+```bash
+pkill -9 -f 'src.coordinator' && sleep 2 && \
+cd ~/live/ralph-trades-v3/engine && \
+nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+```
+
+---
+
 ### Strategy Diversity Bias (V3.11.0)
 
 **Status:** BEING ADDRESSED in V3.11.0 (2026-02-01)

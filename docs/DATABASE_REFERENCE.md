@@ -60,6 +60,12 @@ The primary table. Every run (pass or fail) is recorded here.
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
+**IMPORTANT: Column naming differs between tables:**
+- `runs` table uses `run_timestamp` for when the run executed
+- `winners` table uses `created_at` for when the winner was saved
+
+When writing queries, check which table you're querying:
+
 ### `instruments` - Tradable futures
 
 | Column | Type | Description |
@@ -284,6 +290,31 @@ ORDER BY observation_count DESC
 LIMIT 10;
 ```
 
+### Backfilling Winners from Historical Runs
+
+When filter criteria change (e.g., lowering `winner_min_profit_factor`), you can retroactively promote qualifying runs to winners. See `scripts/migrate_v3-11-2_backfill_winners.sql` for a complete example.
+
+**Pattern:**
+```sql
+-- Find qualifying runs that aren't already winners
+INSERT INTO winners (run_id, strategy_type_id, instrument_id, ...)
+SELECT r.id, r.strategy_type_id, r.instrument_id, ...
+FROM runs r
+WHERE 
+    -- New criteria
+    r.profit_factor >= 1.05  -- was 1.20
+    AND r.net_profit > 0
+    AND r.apex_phase1_pr90 >= 0.50
+    AND (r.apex_phase2_pr90 >= 0.40 OR r.apex_phase3_pr365 >= 0.40)
+    -- Not already a winner
+    AND NOT EXISTS (
+        SELECT 1 FROM winners w 
+        WHERE w.strategy_type_id = r.strategy_type_id 
+        AND w.instrument_id = r.instrument_id
+        AND ABS(w.net_profit - r.net_profit) < r.net_profit * 0.001
+    );
+```
+
 ---
 
 ## Data Patterns
@@ -326,13 +357,20 @@ Format: `{SYMBOL}.v.0`
 
 ### Strategy Types
 
-| ID | Name | Description |
-|----|------|-------------|
-| orb | Opening Range Breakout | Trades breakouts from first N minutes |
-| trend | Trend Following | Follows momentum with moving averages |
-| mr | Mean Reversion | Fades overextended moves |
-| va | Value Area | Trades around VPOC and value areas |
-| donchian | Donchian Channel | Channel breakout strategy |
+| ID | Name | Category | Description |
+|----|------|----------|-------------|
+| orb | Opening Range Breakout | breakout | Trades breakouts from first N minutes |
+| trend | Trend Following | trend_following | Follows momentum with moving averages |
+| trend_mtf | Multi-TF Trend | trend_following | EMA crossover with 15m trend confirmation (V3.7) |
+| mr | Mean Reversion | mean_reversion | Fades overextended moves using RSI/Z-Score |
+| va | Value Area | mean_reversion | Trades around rolling mean ± std dev |
+| donchian | Donchian Channel | breakout | Channel breakout strategy |
+| keltner | Keltner Channel | volatility | EMA ± ATR channel breakout (V3.5) |
+| bb_squeeze | Bollinger Squeeze | volatility | BB inside Keltner squeeze release (V3.5) |
+| stoch_pop | Stochastic Pop | momentum | Stochastic crossover from oversold/overbought (V3.5) |
+| session_mom | Session Momentum | time_based | Asian/London session momentum (V3.5) |
+
+**Note:** NinjaScript generator uses `stochastic_pop` but engine uses `stoch_pop`. Handle this mismatch in exports.
 
 ---
 
