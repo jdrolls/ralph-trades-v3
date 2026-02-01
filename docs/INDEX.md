@@ -1,6 +1,6 @@
-# Ralph Trades V3.8 Documentation Index
+# Ralph Trades V3.8.1 Documentation Index
 
-**Version:** 3.8.0 "Timeframe Exploration"  
+**Version:** 3.8.1 "Timeframe Exploration + Phase Weights"  
 **Last Updated:** 2026-01-31
 
 ---
@@ -10,12 +10,24 @@
 | Document | Purpose |
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
-| [../PLAN_v3-8.md](../PLAN_v3-8.md) | **Current version implementation plan** |
+| [../PLAN_v3-8.md](../PLAN_v3-8.md) | V3.8 implementation plan |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
 
 ---
 
-## V3.8 Features (Timeframe Exploration)
+## V3.8.1 Features (Phase Weight Configuration)
+
+**NEW:** Configurable phase weights for optimization prioritization. Most strategies excel at Phase 1 but struggle with Phase 2/3. Now you can focus discovery on specific phases.
+
+| Feature | Description |
+|---------|-------------|
+| **Phase Weight Environment Variables** | `RALPH_PHASE1/2/3_WEIGHT` to prioritize phases |
+| **Dashboard Fixes** | Fixed NaN% in pass rates, empty P1/P2/P3 tabs, variants dropdown |
+| **Migration** | `scripts/migrate_v3-8-1_fix_category_view.sql` |
+
+---
+
+## V3.8.0 Features (Timeframe Exploration)
 
 **NEW:** Timeframe is now a Bayesian hyperparameter. The engine automatically discovers optimal base timeframes (1m, 5m, 15m) for each strategy-instrument combination.
 
@@ -53,7 +65,6 @@
 | Document | Purpose |
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **Operations playbook** - start/stop/monitor/troubleshoot |
-| [OPERATIONS.md](OPERATIONS.md) | Process management and deployment |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup, Cloudflare tunnel, services |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker with fixes and workarounds |
 
@@ -147,7 +158,6 @@ docs/
 ├── QUICKSTART.md            # Getting started guide
 ├── PROJECT_OVERVIEW.md      # Full architecture
 ├── RUNBOOK.md               # Operations playbook
-├── OPERATIONS.md            # Process management
 ├── API_REFERENCE.md         # API documentation
 ├── DATABASE_REFERENCE.md    # Schema reference
 ├── WINNER_MODEL.md          # Winner field definitions

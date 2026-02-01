@@ -2,8 +2,8 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.2.0-blue.svg)](CHANGELOG.md)
-[![Status](https://img.shields.io/badge/status-production-green.svg)](docs/DEPLOYMENT_STATUS.md)
+[![Version](https://img.shields.io/badge/version-3.8.1-blue.svg)](CHANGELOG.md)
+[![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
 ---
@@ -16,75 +16,74 @@ Ralph V3 is a **machine learning-powered strategy discovery engine** that automa
 
 Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
 
-### Performance
+### Current Capabilities (V3.8.1)
 
-- **3.5-4.0 backtests/second**
-- **5-10% win rate** (Apex filter - stricter than generic Sharpe)
-- **1,500+ winners found** (all Apex-validated)
-- **Runs continuously 24/7**
+- **10 Strategies** (including 1 multi-timeframe)
+- **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **7 Timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m - all derived from 1m)
+- **~30 backtests/second** with 5 parallel workers
+- **Configurable phase weights** for Phase 1/2/3 prioritization
+
+---
 
 ## Quick Start
 
-### 1. Developer / AI Agent Context
+### For AI Agents / New Developers
 
-**See [docs/agents.md](docs/agents.md) for complete architectural details, deployment guides, and system context.**
+**Start with [AGENTS.md](AGENTS.md)** - The authoritative entry point with complete context.
 
-### 2. Infrastructure (VPS)
+### Documentation
 
-The system runs on a VPS using **nohup background processes** (not systemd).
+| Document | Purpose |
+|----------|---------|
+| [AGENTS.md](AGENTS.md) | **AI Agent entry point** - Start here |
+| [docs/INDEX.md](docs/INDEX.md) | Documentation navigation hub |
+| [docs/RUNBOOK.md](docs/RUNBOOK.md) | Operations playbook |
+| [docs/EXTENDING.md](docs/EXTENDING.md) | Adding strategies & instruments |
+
+### VPS Access
 
 ```bash
-# Check Running Services
-ssh dora "ps aux | grep -E '(python3 -m src.main|bun run|next)' | grep -v grep"
+# Check service status
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
 
-# View Logs
-ssh dora "tail -50 /tmp/ralph-dashboard.log"  # Dashboard
-ssh dora "tail -50 /tmp/ralph-api.log"        # API
-ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log"  # Engine
+# View logs
+ssh dora "tail -100 /tmp/api.log"
+ssh dora "tail -100 /tmp/dashboard.log"
 
-# Restart All Services
-ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+# Restart all services
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
 ```
 
-### 3. Local Development
+### Local Development
 
-**Database:**
 ```bash
+# Database
 docker-compose up -d postgres
+
+# API (port 4000)
+cd api && bun install && bun run dev
+
+# Dashboard (port 3000)
+cd dashboard && bun install && bun run dev
+
+# Engine
+cd engine && source .venv/bin/activate && python -m src.main
 ```
 
-**API:**
-```bash
-cd api
-bun install
-bun run dev
-```
-
-**Dashboard:**
-```bash
-cd dashboard
-bun install
-bun run dev
-```
-
-**Engine:**
-```bash
-cd engine
-# Ensure .venv is active
-python -m src.main
-```
+---
 
 ## Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3.2                           │
+│                     RALPH TRADES V3.8.1                          │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
 │  │   BRAIN     │    │   ENGINE    │    │      ORACLE         │  │
 │  │ (PostgreSQL)│◄──►│  (Python)   │◄──►│  - Regime Detector  │  │
-│  │             │    │  nohup svc  │    │  - Thompson Sampler │  │
+│  │             │    │  5 workers  │    │  - Thompson Sampler │  │
 │  │ Port: 5432  │    │             │    │  - Bayesian Opt     │  │
 │  └─────────────┘    └──────┬──────┘    │  - Apex Simulator   │  │
 │                            │           └─────────────────────┘  │
@@ -104,6 +103,24 @@ python -m src.main
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+---
+
+## Version History
+
+| Version | Date | Focus |
+|---------|------|-------|
+| **V3.8.1** | 2026-01-31 | Phase weight configuration, dashboard fixes |
+| V3.8.0 | 2026-01-31 | Timeframe as Bayesian hyperparameter |
+| V3.7.0 | 2026-01-31 | Multi-timeframe support |
+| V3.6.x | 2026-01-27 | Category leaderboard |
+| V3.5.x | 2026-01-25 | 9 strategies, 5 instrument families |
+| V3.4.x | 2026-01-24 | Continuous scoring, parallel workers |
+| V3.3.0 | 2026-01-23 | Robustness upgrade |
+
+See [CHANGELOG.md](CHANGELOG.md) for full history.
+
+---
+
 ## Key Components
 
 ### Learning System
@@ -111,44 +128,36 @@ python -m src.main
 | Component | Purpose |
 |-----------|---------|
 | **Regime Detection** | K-Means clustering classifies market into 4 states |
-| **Thompson Sampling** | Multi-armed bandit selects which strategy to test |
+| **Thompson Sampling** | Multi-armed bandit selects strategy+instrument |
 | **Bayesian Optimization** | Gaussian Process suggests optimal parameters |
-| **Apex Simulator** | Validates against Phase 1 (Sprint), 2 (PA), 3 (Income) rules |
+| **Apex Simulator** | Validates against Phase 1, 2, 3 rules |
+| **Deflated Sharpe Ratio** | Statistical validation for multiple testing |
 
-### Database Tables
+### Database
 
 | Table | Purpose |
 |-------|---------|
-| `runs` | Every backtest ever executed |
+| `runs` | Every backtest executed |
+| `winners` | Strategies passing validation |
 | `bandit_weights` | Thompson Sampling state |
 | `optimizer_state` | Bayesian optimizer checkpoints |
-| `regime_history` | Daily regime classifications |
-| `winners` | Strategies that passed all filters |
+| `category_leaderboard` | Grouped strategy view |
 
-## API Endpoints
+---
+
+## API Highlights
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | GET | `/api/stats` | Dashboard summary |
-| GET | `/api/engine/status` | Check if engine is running |
-| POST | `/api/engine/start` | Start engine loop |
-| POST | `/api/engine/stop` | Stop engine loop |
+| GET | `/api/leaderboard` | Full leaderboard with filters |
+| GET | `/api/categories` | Category-grouped view |
+| GET | `/api/winners/:id` | Strategy details |
 | GET | `/api/export/ninjascript/:id` | Generate .cs strategy file |
-| GET | `/api/apex/phase[1-3]` | Phase-specific leaderboards |
 
-## Extending
+See [docs/API_REFERENCE.md](docs/API_REFERENCE.md) for complete API documentation.
 
-See `docs/EXTENDING.md` for guides on adding:
-
-- New instruments
-- New strategy types
-- New regimes
-- New research sources
-
-## Documentation
-
-- `docs/agents.md` - **Master Context File** (Start Here)
-- `docs/APEX_INTEGRATION.md` - Apex Logic Details
+---
 
 ## License
 
