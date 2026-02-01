@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Known Issues
 
-**Version:** 3.8.0  
+**Version:** 3.8.1  
 **Last Updated:** 2026-01-31
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
@@ -8,6 +8,69 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 ---
 
 ## Fixed Issues
+
+### 0. V3.8.1 Engine Bugs - Strategy Lookup & Timeframe Preservation (V3.8.1)
+
+**Status:** FIXED in V3.8.1 (2026-01-31, commit `567e511`)
+
+**Symptoms:**
+1. Engine loop errors: `KeyError: 'Opening Range Breakout'` (or other full strategy names)
+2. Optimizer fails to record timeframe: `TypeError: unhashable type: 'NoneType'`
+3. Corrupted optimizer states with `base_timeframe: null` or `base_timeframe: undefined`
+
+**Root Causes:**
+
+1. **Strategy lookup bug:** `main.py` line 362 used `strategy_type["name"]` (full name like "Opening Range Breakout") to look up strategy in `STRATEGY_REGISTRY`, but registry uses short IDs (like "orb").
+
+2. **Timeframe preservation bug:** After extracting `base_timeframe` from params via `pop()`, the value was lost and not available for `optimizer.record()`.
+
+3. **Corrupted optimizer states:** 279 optimizer states had invalid `base_timeframe` values (None, undefined, or invalid strings) from earlier runs.
+
+**Fix:**
+```python
+# 1. Use strategy_type_id instead of name
+strategy_type_id = strategy_type["id"]  # "orb", not "Opening Range Breakout"
+strat = STRATEGY_REGISTRY.get(strategy_type_id.lower())
+
+# 2. Preserve timeframe after extraction
+base_timeframe = params.pop("base_timeframe", "1m")
+params["base_timeframe"] = base_timeframe  # Put it back!
+
+# 3. Validate timeframe before use
+if not base_timeframe or not isinstance(base_timeframe, str) or base_timeframe not in valid_timeframes:
+    base_timeframe = "1m"  # Safe fallback
+```
+
+**Database Cleanup (if needed):**
+```sql
+-- Clear corrupted optimizer states
+UPDATE optimizer_state SET best_params = NULL, observations = '[]', version = 0
+WHERE best_params::text LIKE '%"base_timeframe": null%' 
+   OR best_params::text LIKE '%"base_timeframe": "undefined"%';
+```
+
+**Prevention:**
+- Always use `strategy_type["id"]` for registry lookups
+- When using `pop()` to extract values needed later, put them back
+- Validate all values from optimizer state before use
+
+---
+
+### 0. Category Leaderboard Phase Tabs NaN Display (V3.8.1)
+
+**Status:** FIXED in V3.8.1 (2026-01-31)
+
+**Symptom:**
+- P1/P2/P3 tabs show NaN% for Pass Rate and NaNd for Avg Days
+- Combined tab works correctly
+
+**Root Cause:**
+The `category_leaderboard` SQL view computed `phase{N}_pass_rate` and `phase{N}_avg_days` correctly, but the API endpoint for phase-specific queries was using a different code path that didn't handle the view correctly.
+
+**Fix:**
+Migration script: `scripts/migrate_v3-8-1_fix_category_view.sql`
+
+---
 
 ### 0. Thompson Sampling Bandit Over-Convergence (V3.6.2)
 

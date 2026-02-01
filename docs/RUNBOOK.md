@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.8.0  
+**Version:** 3.8.1  
 **Last Updated:** 2026-01-31
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
@@ -74,13 +74,20 @@ echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' >
 
 ## Starting the Engine
 
-### Production Start (V3.4.3 Parallel Mode)
+### Production Start (V3.8.1 with Phase Weights)
 
 ```bash
 ssh dora
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
+
+# Standard start (equal phase weights)
 POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+
+# With Phase 2 priority (recommended for Apex PA Builder focus)
+POSTGRES_PASSWORD='ralph' RALPH_TIMEFRAME_EXPLORATION=true \
+  RALPH_PHASE1_WEIGHT=0.2 RALPH_PHASE2_WEIGHT=0.6 RALPH_PHASE3_WEIGHT=0.2 \
+  nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
 ```
 
 ### Verify Start
@@ -369,6 +376,29 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
           parameter_schema->'tp_ticks'->>'max' as tp_max,
           parameter_schema->'sl_ticks'->>'max' as sl_max
    FROM strategy_types;"
+```
+
+### Clear Corrupted Optimizer States (V3.8.1)
+
+If the engine is throwing errors about invalid timeframes or parameters:
+
+```bash
+# Check for corrupted optimizer states
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
+SELECT COUNT(*) as corrupted_count FROM optimizer_state 
+WHERE best_params::text LIKE '%\"base_timeframe\": null%' 
+   OR best_params::text LIKE '%\"base_timeframe\": \"undefined\"%';"
+
+# Clear corrupted entries (preserves valid states)
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "
+UPDATE optimizer_state SET best_params = NULL, observations = '[]', version = 0
+WHERE best_params::text LIKE '%\"base_timeframe\": null%' 
+   OR best_params::text LIKE '%\"base_timeframe\": \"undefined\"%';"
+
+# Nuclear option: clear ALL optimizer states (forces fresh learning)
+PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_state;"
+
+# THEN RESTART WORKERS
 ```
 
 ---

@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.8.0 (Timeframe Exploration)  
+**Version:** 3.8.1 (Timeframe Exploration + Phase Weights)  
 **Status:** Production Ready  
 **Last Updated:** 2026-01-31
 
@@ -18,7 +18,23 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.8.0 - Timeframe Exploration (Current)
+### V3.8.1 - Phase Weight Configuration (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Phase Weight Config** | Environment variables to prioritize Phase 1, 2, or 3 optimization |
+| **Dashboard Fixes** | Fixed NaN% in category leaderboard phase tabs |
+| **Engine Bug Fixes** | Fixed strategy lookup (ID vs name) and timeframe preservation bugs |
+| **Data Caching** | In-memory data caching to reduce disk reads |
+
+**Environment Variables:**
+```env
+RALPH_PHASE1_WEIGHT=0.2   # De-prioritize Phase 1
+RALPH_PHASE2_WEIGHT=0.6   # Prioritize Phase 2 (PA Builder)
+RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
+```
+
+### V3.8.0 - Timeframe Exploration (Inherited)
 
 | Feature | Description |
 |---------|-------------|

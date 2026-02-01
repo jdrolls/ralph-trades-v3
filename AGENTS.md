@@ -305,7 +305,6 @@ docs/
 ├── DATABASE_REFERENCE.md # Schema & migrations
 ├── INFRASTRUCTURE.md     # VPS setup
 ├── RUNBOOK.md            # Operations guide
-├── OPERATIONS.md         # Process management
 ├── API_REFERENCE.md      # Full API docs
 ├── KNOWN_ISSUES.md       # Current bugs
 ├── V4_ROADMAP.md         # Future plans

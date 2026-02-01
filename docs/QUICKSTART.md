@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.8.0 (Timeframe Exploration)  
+**Version:** 3.8.1 (Timeframe Exploration)  
 **Last Updated:** 2026-01-31
 
 ---

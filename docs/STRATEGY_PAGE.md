@@ -1,6 +1,6 @@
 # Strategy Page Documentation
 
-**Version:** 3.8.0  
+**Version:** 3.8.1  
 **Last Updated:** 2026-01-31  
 **Status:** DEPLOYED
 
