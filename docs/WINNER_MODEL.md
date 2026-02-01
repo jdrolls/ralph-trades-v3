@@ -1,5 +1,8 @@
 # Winner Model - Field Reference
 
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31
+
 ## Status Fields (IMPORTANT: Two Different Fields!)
 
 ### `status` (Winner qualification status)
@@ -87,14 +90,34 @@ When adding new columns to the database:
 4. [ ] Update this document
 5. [ ] Restart coordinator (to reload ORM)
 
-**Current schema columns** (as of V3.5.1):
+**Current schema columns** (as of V3.8.0):
 - id, run_id, name, strategy_type_id, instrument_id, parameters
 - net_profit, sharpe_ratio, deflated_sharpe, trials_at_discovery
 - apex_phase, apex_pass_rate, apex_contracts, apex_avg_days, apex_potential_score
 - profit_factor, trades_per_tradeable_day
+- **base_timeframe** (V3.8), **required_timeframes** (V3.8)
 - status, refinement_status, refined_run_id, refined_improvement_pct
 - robustness_score, robustness_validated, robustness_queued_at, robustness_completed_at
 - critical_params, sensitivity_scores
 - ninja_script
 - notified_telegram, notified_sheets, sheets_row_id
 - created_at, validated_at, deployed_at
+
+---
+
+## V3.8 Timeframe Fields
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `base_timeframe` | varchar(10) | Primary timeframe used (1m, 5m, 15m) |
+| `required_timeframes` | text[] | Array of all timeframes (e.g., ['1m'] or ['1m', '15m']) |
+
+**Usage in queries:**
+```sql
+-- Winners by timeframe
+SELECT base_timeframe, COUNT(*) FROM winners GROUP BY base_timeframe;
+
+-- Multi-TF strategies
+SELECT name, required_timeframes FROM winners 
+WHERE array_length(required_timeframes, 1) > 1;
+```

@@ -1,7 +1,7 @@
 # Strategy Page Documentation
 
-**Version:** 3.5.2  
-**Last Updated:** 2026-01-26  
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31  
 **Status:** DEPLOYED
 
 Documentation for the individual strategy detail pages in the Ralph Trades dashboard.
@@ -25,6 +25,7 @@ The strategy detail page (`/explorer/[id]`) provides comprehensive information a
 - Strategy name (e.g., "Phantom Sorcerer")
 - Strategy type + instrument (e.g., "donchian on SIL")
 - Instrument family badge
+- **Timeframe badge (V3.8)** - Shows base_timeframe or multi-TF badge (e.g., "5m" or "1m+15m")
 - Refinement status badge
 - Refine button
 

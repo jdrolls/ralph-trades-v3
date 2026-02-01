@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Known Issues
 
-**Version:** 3.6.2  
-**Last Updated:** 2026-01-30
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
 

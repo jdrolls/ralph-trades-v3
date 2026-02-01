@@ -1,6 +1,6 @@
-# Ralph Trades V3.7 Documentation Index
+# Ralph Trades V3.8 Documentation Index
 
-**Version:** 3.7 "Multi-Timeframe"  
+**Version:** 3.8.0 "Timeframe Exploration"  
 **Last Updated:** 2026-01-31
 
 ---
@@ -9,72 +9,107 @@
 
 | Document | Purpose |
 |----------|---------|
-| [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - start here** |
-| [../PLAN_v3-7.md](../PLAN_v3-7.md) | **Current version plan and status** |
+| [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
+| [../PLAN_v3-8.md](../PLAN_v3-8.md) | **Current version implementation plan** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
 
 ---
 
-## V3.7 Features (Multi-Timeframe)
+## V3.8 Features (Timeframe Exploration)
+
+**NEW:** Timeframe is now a Bayesian hyperparameter. The engine automatically discovers optimal base timeframes (1m, 5m, 15m) for each strategy-instrument combination.
+
+| Feature | Description |
+|---------|-------------|
+| **Timeframe as Hyperparameter** | Bayesian optimizer includes `base_timeframe` as categorical variable |
+| **Automatic Discovery** | Engine explores 1m, 5m, 15m timeframes during optimization |
+| **Database Storage** | `base_timeframe` and `required_timeframes` columns on runs/winners |
+| **Dashboard Visibility** | TF column in leaderboard, badges on explorer cards and detail pages |
+| **Config Control** | `RALPH_TIMEFRAME_EXPLORATION=true/false` to enable/disable |
+
+---
+
+## V3.7 Features (Multi-Timeframe - Inherited)
 
 | Feature | Description |
 |---------|-------------|
 | **On-the-fly Resampling** | 1m data aggregated to 2m, 5m, 10m, 15m, 30m, 60m at runtime |
 | **Zero Storage Overhead** | Single source of truth (1m bars), no duplicate data |
 | **Strategy Timeframe Declaration** | Strategies declare `required_timeframes = ["1m", "15m"]` |
-| **Backward Compatible** | All 9 existing strategies work unchanged |
-| **New Strategy: trend_mtf** | EMA crossover with 15-minute trend confirmation |
 | **10 Total Strategies** | orb, trend, trend_mtf, mr, donchian, va, keltner, bb_squeeze, stoch_pop, session_mom |
 
 ---
 
-## Operations
+## Documentation by Topic
 
+### Getting Started
 | Document | Purpose |
 |----------|---------|
-| [RUNBOOK.md](RUNBOOK.md) | **Operations playbook - start/stop/monitor/troubleshoot** |
-| [OPERATIONS.md](OPERATIONS.md) | **Process management, deployment, common issues** |
-| [API_REFERENCE.md](API_REFERENCE.md) | **Full API endpoint documentation with params** |
-| [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference and common queries |
-| [WINNER_MODEL.md](WINNER_MODEL.md) | **Winner field definitions (status vs refinement_status!)** |
-| [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup and deployment |
-| [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker and workarounds |
+| [QUICKSTART.md](QUICKSTART.md) | Local development setup, first run |
+| [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers joining |
+| [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Full architecture and components |
 
----
-
-## Dashboard
-
+### Operations
 | Document | Purpose |
 |----------|---------|
-| [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | **Strategy detail page documentation** |
+| [RUNBOOK.md](RUNBOOK.md) | **Operations playbook** - start/stop/monitor/troubleshoot |
+| [OPERATIONS.md](OPERATIONS.md) | Process management and deployment |
+| [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup, Cloudflare tunnel, services |
+| [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker with fixes and workarounds |
 
-### V3.6 Features (Inherited)
-
-| Feature | Description |
-|---------|-------------|
-| **Category Leaderboard** | Group strategies by (type, instrument, timeframe) with sortable columns |
-| **Phase Toggle** | Combined/P1/P2/P3 segmented control affects displayed metrics |
-| **Confidence Tiers** | Heat bars show variant count: emerging/validated/confident/converged |
-| **Sortable Columns** | Click Score, Pass Rate, Avg Days, or Variants to sort |
-
----
-
-## Core Documentation
-
+### Development
 | Document | Purpose |
 |----------|---------|
-| [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Architecture, components, data flow |
-| [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex Trader Funding phase simulation |
-| [EXTENDING.md](EXTENDING.md) | **Adding new strategies (includes multi-timeframe guide)** |
-| [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers |
+| [EXTENDING.md](EXTENDING.md) | **Adding strategies** - includes single-TF, multi-TF, and timeframe exploration |
+| [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference, common queries, views |
+| [API_REFERENCE.md](API_REFERENCE.md) | Full API endpoint documentation |
+| [WINNER_MODEL.md](WINNER_MODEL.md) | Winner field definitions (status vs refinement_status) |
 
----
+### Dashboard
+| Document | Purpose |
+|----------|---------|
+| [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | Strategy detail page documentation |
 
-## Roadmap
+### Apex Integration
+| Document | Purpose |
+|----------|---------|
+| [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex phase simulation, scoring, rules |
 
+### Future
 | Document | Purpose |
 |----------|---------|
 | [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements and ideas |
+
+---
+
+## Strategy Registry (10 Strategies)
+
+| Strategy | Category | Timeframes | Description |
+|----------|----------|------------|-------------|
+| `orb` | breakout | 1m* | Opening Range Breakout |
+| `trend` | trend_following | 1m* | EMA Crossover |
+| `trend_mtf` | trend_following | 1m, 15m | EMA with 15m trend confirmation |
+| `mr` | mean_reversion | 1m* | RSI/Z-Score Mean Reversion |
+| `donchian` | breakout | 1m* | Donchian Channel Breakout |
+| `va` | mean_reversion | 1m* | Value Area Reversion |
+| `keltner` | volatility | 1m* | Keltner Channel Breakout |
+| `bb_squeeze` | volatility | 1m* | Bollinger Squeeze Breakout |
+| `stoch_pop` | momentum | 1m* | Stochastic Pop |
+| `session_mom` | time_based | 1m* | Asian/London Session Momentum |
+
+*With V3.8 timeframe exploration enabled, Bayesian optimizer may test these strategies on 5m or 15m instead.
+
+---
+
+## Quick Links
+
+| Resource | Location |
+|----------|----------|
+| **Dashboard** | http://69.30.247.103:3000 or https://ralph.rhds.dev |
+| **API** | http://69.30.247.103:4000 |
+| **VPS SSH** | `ssh dora` |
+| **GitHub** | https://github.com/apexedgeagency/ralph-trades-v3 |
+| **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
 
 ---
 
@@ -85,28 +120,22 @@ Historical documents organized by type:
 ### Plans (Completed Versions)
 | Document | Version |
 |----------|---------|
+| [../PLAN_v3-8.md](../PLAN_v3-8.md) | V3.8 Timeframe Exploration (CURRENT) |
+| [../PLAN_v3-7.md](../PLAN_v3-7.md) | V3.7 Multi-Timeframe |
 | [archive/plans/PLAN_v3-5.md](archive/plans/PLAN_v3-5.md) | V3.5 Full Spectrum |
 | [archive/plans/PLAN_V3-4.md](archive/plans/PLAN_V3-4.md) | V3.4 Continuous Scoring |
-| [archive/plans/PLAN_V3-4-1.md](archive/plans/PLAN_V3-4-1.md) | V3.4.1 Refinement Phase |
-| [archive/plans/PLAN_v3-4-2.md](archive/plans/PLAN_v3-4-2.md) | V3.4.2 Dashboard Redesign |
-| [archive/plans/PLAN_v3-4-3.md](archive/plans/PLAN_v3-4-3.md) | V3.4.3 Parallel Performance |
-| [archive/plans/PLAN_PHASE4.md](archive/plans/PLAN_PHASE4.md) | Phase 4 Original |
 
-### Reports (Session/Update Reports)
+### Reports
 | Document | Description |
 |----------|-------------|
 | [archive/reports/CHANGELOG_V3-4-5.md](archive/reports/CHANGELOG_V3-4-5.md) | V3.4.5 Histogram |
-| [archive/reports/CHANGELOG_V3-4-6.md](archive/reports/CHANGELOG_V3-4-6.md) | V3.4.6 Avg Days |
-| [archive/reports/UPDATE_REPORT_V3.3.md](archive/reports/UPDATE_REPORT_V3.3.md) | V3.3 Update |
-| [archive/reports/UPDATE_REPORT_V3.2.5.md](archive/reports/UPDATE_REPORT_V3.2.5.md) | V3.2.5 Update |
+| [archive/reports/SESSION_RETROSPECTIVE_20260126.md](archive/reports/SESSION_RETROSPECTIVE_20260126.md) | Session report |
 
-### Legacy (Superseded Documents)
+### Legacy (Superseded)
 | Document | Reason |
 |----------|--------|
 | [archive/legacy/AI_AGENT_ONBOARDING.md](archive/legacy/AI_AGENT_ONBOARDING.md) | Replaced by AGENTS.md |
 | [archive/legacy/DEPLOYMENT_STATUS.md](archive/legacy/DEPLOYMENT_STATUS.md) | Merged into RUNBOOK.md |
-| [archive/legacy/REFINEMENT.md](archive/legacy/REFINEMENT.md) | Integrated into V3.5 |
-| [archive/legacy/ROBUSTNESS_UPGRADE.md](archive/legacy/ROBUSTNESS_UPGRADE.md) | Completed |
 
 ---
 
@@ -114,34 +143,26 @@ Historical documents organized by type:
 
 ```
 docs/
-├── INDEX.md                 # This file
-├── QUICKSTART.md            # Getting started
-├── PROJECT_OVERVIEW.md      # Architecture
-├── RUNBOOK.md               # Operations
+├── INDEX.md                 # This file - documentation hub
+├── QUICKSTART.md            # Getting started guide
+├── PROJECT_OVERVIEW.md      # Full architecture
+├── RUNBOOK.md               # Operations playbook
 ├── OPERATIONS.md            # Process management
-├── API_REFERENCE.md         # Full API documentation
-├── DATABASE_REFERENCE.md    # Schema
+├── API_REFERENCE.md         # API documentation
+├── DATABASE_REFERENCE.md    # Schema reference
 ├── WINNER_MODEL.md          # Winner field definitions
 ├── INFRASTRUCTURE.md        # VPS/Deployment
 ├── APEX_INTEGRATION.md      # Apex phases
-├── EXTENDING.md             # Adding strategies (includes multi-TF)
+├── EXTENDING.md             # Adding strategies
 ├── DEVELOPER_HANDOFF.md     # Onboarding
-├── KNOWN_ISSUES.md          # Bugs
-├── V4_ROADMAP.md            # Future
+├── STRATEGY_PAGE.md         # Strategy detail page
+├── KNOWN_ISSUES.md          # Bugs and fixes
+├── V4_ROADMAP.md            # Future plans
 └── archive/
     ├── plans/               # Completed version plans
     ├── reports/             # Session/changelog reports
     └── legacy/              # Superseded documents
 ```
-
----
-
-## Quick Links
-
-- **Dashboard:** http://69.30.247.103:3000
-- **API:** http://69.30.247.103:4000
-- **VPS:** `ssh dora`
-- **GitHub:** https://github.com/apexedgeagency/ralph-trades-v3
 
 ---
 
@@ -151,4 +172,4 @@ docs/
 2. **Use clear headings** - Enable quick scanning
 3. **Include code examples** - Show, don't just tell
 4. **Archive, don't delete** - Historical context is valuable
-5. **One source of truth** - No duplicates between docs/ root and archive/
+5. **Version headers** - Every doc should have version and last-updated date

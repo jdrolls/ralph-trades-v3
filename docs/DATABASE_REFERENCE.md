@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Database Reference
 
-**Version:** 3.6.2  
-**Last Updated:** 2026-01-30
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31
 
 Quick reference for database schema, common queries, and data patterns.
 
@@ -57,6 +57,8 @@ The primary table. Every run (pass or fail) is recorded here.
 | `apex_phase3_pr365` | real | Phase 3 pass rate |
 | `apex_best_pr` | real | Best pass rate across all phases |
 | `apex_best_contracts` | integer | Optimal contract size |
+| `base_timeframe` | varchar(10) | **V3.8** Base timeframe used (1m, 5m, 15m) |
+| `required_timeframes` | text[] | **V3.8** Array of timeframes used by strategy |
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
@@ -80,6 +82,8 @@ The primary table. Every run (pass or fail) is recorded here.
 | `id` | text | Primary key (e.g., 'orb', 'trend', 'va') |
 | `name` | text | Display name |
 | `parameter_schema` | jsonb | Defines valid parameter ranges |
+| `category` | text | Strategy category (breakout, trend, etc.) |
+| `required_timeframes` | text[] | **V3.7** Default timeframes for strategy |
 | `active` | boolean | Whether to include in discovery |
 
 **Parameter Schema Format:**
@@ -193,6 +197,19 @@ FROM runs
 WHERE failure_reason IS NULL AND apex_best_pr IS NOT NULL
 ORDER BY apex_best_pr DESC 
 LIMIT 10;
+
+-- V3.8: Winners by timeframe
+SELECT base_timeframe, COUNT(*) as count
+FROM winners
+GROUP BY base_timeframe
+ORDER BY count DESC;
+
+-- V3.8: Best strategies per timeframe
+SELECT base_timeframe, strategy_type_id, 
+       MAX(apex_potential_score) as best_score
+FROM winners
+GROUP BY base_timeframe, strategy_type_id
+ORDER BY base_timeframe, best_score DESC;
 ```
 
 ### Parameter Analysis
@@ -405,7 +422,14 @@ raw_results->'stats'->'win_rate'
 
 ### `category_leaderboard` - V3.6 Category View
 
-Groups winners by (strategy_type_id, instrument_id, timeframe) to reduce clutter from near-identical parameter variants. This is the primary data source for the `/api/categories` endpoint.
+Groups winners by (strategy_type_id, instrument_id, base_timeframe) to reduce clutter from near-identical parameter variants. This is the primary data source for the `/api/categories` endpoint.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `category_key` | text | Unique key: `strategy_type_id\|instrument_id\|base_timeframe` |
+| `strategy_type_id` | text | Strategy type |
+| `instrument_id` | text | Instrument |
+| `base_timeframe` | text | **V3.8** Base timeframe (1m, 5m, 15m) |
 
 | Column | Type | Description |
 |--------|------|-------------|

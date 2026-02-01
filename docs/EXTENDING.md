@@ -1,6 +1,6 @@
 # Extending Ralph Trades V3
 
-**Version:** 3.7 (Multi-Timeframe)  
+**Version:** 3.8 (Timeframe Exploration)  
 **Last Updated:** 2026-01-31
 
 This document explains how to extend the Ralph Trades V3 system with new instruments, strategy types, market regimes, and NinjaScript exports.
@@ -10,11 +10,12 @@ This document explains how to extend the Ralph Trades V3 system with new instrum
 ## Table of Contents
 
 1. [Adding a New Strategy Type](#adding-a-new-strategy-type)
-2. [Adding a Multi-Timeframe Strategy](#adding-a-multi-timeframe-strategy) **(NEW in V3.7)**
-3. [Adding a New Instrument](#adding-a-new-instrument)
-4. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
-5. [Adding a New Regime](#adding-a-new-regime)
-6. [Adding a New Research Source](#adding-a-new-research-source)
+2. [Adding a Multi-Timeframe Strategy](#adding-a-multi-timeframe-strategy) **(V3.7)**
+3. [V3.8 Timeframe Exploration](#v38-timeframe-exploration) **(NEW)**
+4. [Adding a New Instrument](#adding-a-new-instrument)
+5. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
+6. [Adding a New Regime](#adding-a-new-regime)
+7. [Adding a New Research Source](#adding-a-new-research-source)
 
 ---
 
@@ -166,6 +167,8 @@ INSERT INTO strategy_types (
 ## Adding a Multi-Timeframe Strategy
 
 **NEW in V3.7:** Strategies can now use multiple timeframes derived from 1-minute data.
+
+**V3.8 Enhancement:** With timeframe exploration enabled, even single-TF strategies can be tested on different timeframes automatically. See [V3.8 Timeframe Exploration](#v38-timeframe-exploration).
 
 ### Available Timeframes
 
@@ -320,6 +323,76 @@ print(f"  Shorts: {signals['entry_short'].sum()}")
 ### Example: Reading from the trend_mtf Strategy
 
 See `engine/src/strategies/trend_mtf.py` for a complete working example of a multi-timeframe strategy.
+
+---
+
+## V3.8 Timeframe Exploration
+
+**NEW in V3.8:** Base timeframe is now a Bayesian hyperparameter. The engine automatically explores different timeframes (1m, 5m, 15m) for each strategy, even if the strategy only declares `required_timeframes = ["1m"]`.
+
+### How It Works
+
+1. **Bayesian optimizer** includes `base_timeframe` as a categorical hyperparameter
+2. **Engine** resamples 1m data to the suggested timeframe before running backtest
+3. **Results** include `base_timeframe` and `required_timeframes` in database
+4. **Dashboard** displays timeframe badges throughout the UI
+
+### Configuration
+
+```bash
+# Enable timeframe exploration (default: true)
+export RALPH_TIMEFRAME_EXPLORATION=true
+
+# Timeframes to explore (default: 1m,5m,15m)
+export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
+```
+
+### Impact on Strategies
+
+| Strategy Type | Behavior with TF Exploration |
+|---------------|------------------------------|
+| **Single-TF** (`required_timeframes = ["1m"]`) | Bayesian optimizer may suggest 5m or 15m instead |
+| **Multi-TF** (`required_timeframes = ["1m", "15m"]`) | Exploration is **disabled** - uses declared timeframes |
+
+### Database Fields
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `base_timeframe` | VARCHAR(10) | The primary timeframe used (1m, 5m, 15m) |
+| `required_timeframes` | TEXT[] | Array of all timeframes used by the strategy |
+
+### Creating a Timeframe-Aware Strategy
+
+If you want your strategy to behave differently on different timeframes, you can access the base timeframe:
+
+```python
+def generate_signals(self, data, params):
+    # data is keyed by timeframe
+    base_tf = list(data.keys())[0]  # e.g., "5m"
+    df = data[base_tf]
+    
+    # Adjust parameters based on timeframe
+    period_multiplier = {"1m": 1, "5m": 3, "15m": 5}.get(base_tf, 1)
+    adjusted_period = params["period"] * period_multiplier
+    
+    # Use adjusted_period in your indicator calculations
+    ...
+```
+
+### Disabling Timeframe Exploration
+
+For specific strategies that should only run on 1m, set environment variable:
+
+```bash
+export RALPH_TIMEFRAME_EXPLORATION=false
+```
+
+Or create a multi-TF strategy (even with just one timeframe) to lock it:
+
+```python
+class FixedTimeframeStrategy(BaseStrategy):
+    required_timeframes = ["1m"]  # With exploration disabled, this is respected
+```
 
 ---
 
@@ -744,6 +817,8 @@ If the new source has different content structure, update the extraction prompt:
 | Add Instrument | 1. INSERT into `instruments` 2. Verify DataBento mapping |
 | Add Regime | 1. INSERT into `regimes` 2. Update detector 3. Backfill history 4. Init bandit weights |
 | Add Research Source | 1. Create crawler 2. Register 3. Update prompts |
+| Enable TF Exploration (V3.8) | Set `RALPH_TIMEFRAME_EXPLORATION=true` (default) |
+| Disable TF Exploration (V3.8) | Set `RALPH_TIMEFRAME_EXPLORATION=false` |
 
 ---
 

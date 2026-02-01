@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.7.0 (Multi-Timeframe)  
+**Version:** 3.8.0 (Timeframe Exploration)  
 **Last Updated:** 2026-01-31
 
 ---
@@ -9,11 +9,11 @@
 
 Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
-1. **Discovers** promising strategies via sparse grid search
-2. **Refines** winners with dense ±30% local optimization
-3. **Learns** which strategies work in which market conditions
-4. **Validates** winners against Apex Trader Funding evaluation criteria
-5. **Analyzes** parameter sensitivity (robust vs fragile)
+1. **Discovers** promising strategies via Bayesian optimization
+2. **Explores** multiple timeframes (1m, 5m, 15m) automatically (V3.8)
+3. **Validates** winners against Apex Trader Funding evaluation criteria
+4. **Refines** winners with dense ±30% local optimization
+5. **Exports** to NinjaTrader C# code
 
 ---
 
@@ -23,10 +23,11 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Total Runs | 4,453 |
-| Apex Winners | 196 |
-| Engine CPU | ~350% (5 workers) |
-| Speed | ~30 runs/second (parallel) |
+| Version | V3.8.0 (Timeframe Exploration) |
+| Total Strategies | 10 |
+| Timeframes Explored | 1m, 5m, 15m |
+| Engine Workers | 4-5 parallel |
+| Speed | ~30 runs/second |
 
 ---
 
@@ -35,6 +36,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 | Service | URL |
 |---------|-----|
 | **Dashboard** | http://69.30.247.103:3000 |
+| **Dashboard (via Cloudflare)** | https://ralph.rhds.dev |
 | **API** | http://69.30.247.103:4000 |
 
 ---
@@ -61,18 +63,17 @@ ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph"
 -- Total runs
 SELECT COUNT(*) FROM runs;
 
--- Apex winners by score
-SELECT COUNT(*) FROM runs WHERE apex_potential_score >= 200;
+-- Winners by timeframe (V3.8)
+SELECT base_timeframe, COUNT(*) 
+FROM winners 
+GROUP BY base_timeframe;
 
 -- Top 10 by potential score
-SELECT strategy_type_id, instrument_id, apex_potential_score, apex_best_pr
+SELECT strategy_type_id, instrument_id, base_timeframe, apex_potential_score
 FROM runs 
 WHERE apex_potential_score IS NOT NULL
 ORDER BY apex_potential_score DESC 
 LIMIT 10;
-
--- Winners by strategy
-SELECT strategy_type_id, COUNT(*) FROM winners GROUP BY strategy_type_id;
 ```
 
 ---
@@ -94,6 +95,7 @@ The Multi-Armed Bandit decides which strategy type to test next:
 ### 3. Parameter Optimization (Bayesian)
 Gaussian Process models the performance surface:
 - Suggests parameters likely to beat current best
+- **V3.8:** Also suggests optimal base timeframe (1m, 5m, or 15m)
 - Avoids testing parameters near known failures
 
 ### 4. Apex Evaluation
@@ -108,12 +110,31 @@ Continuous score (0-300) combining all phase pass rates:
 apex_potential_score = phase1_pr90*100 + phase2_pr90*100 + phase3_pr365*100
 ```
 
-### 6. Winner Refinement (V3.4.1)
-High-scoring winners (score >= 60) trigger refinement:
-- Dense grid search ±30% around winning parameters
-- Tests 175-875 additional combinations per winner
-- Calculates sensitivity and robustness metrics
-- Identifies fragile vs robust strategies
+---
+
+## V3.8 Timeframe Exploration
+
+The engine now automatically explores different base timeframes:
+
+### How It Works
+1. Bayesian optimizer includes `base_timeframe` as a categorical hyperparameter
+2. Engine suggests parameters like `{period: 20, tp_ticks: 60, base_timeframe: "5m"}`
+3. Data loader resamples 1m data to the suggested timeframe
+4. Results include timeframe in database and API responses
+
+### Configuration
+```bash
+# Enable timeframe exploration (default: true)
+export RALPH_TIMEFRAME_EXPLORATION=true
+
+# Timeframes to explore (default: 1m,5m,15m)
+export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
+```
+
+### Dashboard Display
+- **Leaderboard:** TF column shows base timeframe or multi-TF badge
+- **Explorer:** TF badge on each winner card
+- **Strategy Detail:** TF badge in header
 
 ---
 
@@ -122,8 +143,9 @@ High-scoring winners (score >= 60) trigger refinement:
 | Page | URL | Description |
 |------|-----|-------------|
 | Dashboard | `/` | Overview, stats, recent runs |
-| Runs | `/runs` | Searchable table of all backtests |
-| Winners | `/winners` | Leaderboard of validated strategies |
+| Leaderboard | `/leaderboard` | Category and individual view with TF column |
+| Explorer | `/explorer` | Winner cards with TF badges |
+| Strategy Detail | `/explorer/[id]` | Full details including TF badge |
 | Heatmap | `/heatmap` | Strategy x Instrument matrix |
 | Regimes | `/regimes` | Market regime timeline |
 | Apex | `/apex` | Apex-specific leaderboards |
@@ -156,21 +178,21 @@ WHERE apex_potential_score IS NULL;
 ssh dora "tail -100 ~/live/ralph-trades-v3/engine/engine.log"
 ```
 
-**Restart (Parallel Mode - V3.4.3):**
+**Restart (Coordinator - Recommended):**
 ```bash
 ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &"
 ```
 
-**Restart (Single Worker - Legacy):**
+### Timeframe data not showing (V3.8)
+**Cause:** Migration not run
+**Fix:**
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &"
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_v3-8_timeframe.sql"
 ```
 
 ---
 
-## Local Testing Commands
-
-Before deploying changes, test locally:
+## Local Development
 
 ### API Testing
 ```bash
@@ -178,20 +200,16 @@ Before deploying changes, test locally:
 cd api
 DATABASE_URL='postgresql://ralph:ralph@69.30.247.103:5432/ralph' bun run src/index.ts
 
-# In another terminal, test endpoints
+# Test endpoints
 curl -s 'http://localhost:4000/health' | jq
-curl -s 'http://localhost:4000/api/stats' | jq
-curl -s 'http://localhost:4000/api/leaderboard?limit=3' | jq '.winners[0]'
+curl -s 'http://localhost:4000/api/leaderboard?limit=3' | jq '.winners[0] | {name, base_timeframe}'
 ```
 
 ### Dashboard Testing
 ```bash
-# Start dashboard locally
 cd dashboard
 bun run dev
-
-# Open http://localhost:3000 in browser
-# Test: Leaderboard loads, filters work, no console errors
+# Open http://localhost:3000
 ```
 
 ### TypeScript Type Checking
@@ -200,20 +218,17 @@ cd api && bun run tsc --noEmit
 cd dashboard && bun run tsc --noEmit
 ```
 
-### Quick Validation Checklist
-1. API `/health` returns `{"status":"ok"}`
-2. `/api/leaderboard` returns winners (not empty)
-3. Dashboard leaderboard shows data
-4. No TypeScript errors
-
 ---
 
 ## Key Documentation
 
-- `docs/INDEX.md` - **Documentation index (start here)**
-- `docs/API_REFERENCE.md` - Full API endpoint documentation
-- `docs/OPERATIONS.md` - Process management, deployment
-- `docs/WINNER_MODEL.md` - Winner field definitions
-- `docs/APEX_INTEGRATION.md` - Apex evaluation details
-- `docs/INFRASTRUCTURE.md` - VPS and deployment
-- `docs/V4_ROADMAP.md` - Future enhancements
+| Document | Purpose |
+|----------|---------|
+| `docs/INDEX.md` | **Documentation hub - start here** |
+| `docs/PROJECT_OVERVIEW.md` | Full architecture |
+| `docs/RUNBOOK.md` | Operations playbook |
+| `docs/API_REFERENCE.md` | API endpoints |
+| `docs/DATABASE_REFERENCE.md` | Schema reference |
+| `docs/EXTENDING.md` | Adding strategies (single-TF, multi-TF) |
+| `AGENTS.md` | AI agent entry point |
+| `PLAN_v3-8.md` | Current version plan |

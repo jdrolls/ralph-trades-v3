@@ -1,8 +1,8 @@
 # Ralph Trades V3 - API Reference
 
-**Version:** 3.6  
+**Version:** 3.8  
 **Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
-**Last Updated:** 2026-01-27
+**Last Updated:** 2026-01-31
 
 ---
 
@@ -19,9 +19,9 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 1. [Health & Stats](#health--stats)
 2. [Engine Control](#engine-control)
 3. [Leaderboard](#leaderboard) (Primary endpoint)
-4. [Category Leaderboard](#category-leaderboard) (V3.6 - NEW)
-5. [Winners](#winners)
-6. [Exports](#exports) (V3.5.1 - NEW)
+4. [Category Leaderboard](#category-leaderboard) (V3.6)
+5. [Winners](#winners) (V3.8: includes timeframe fields)
+6. [Exports](#exports) (V3.5.1)
 7. [Refinement](#refinement)
 8. [Heatmap](#heatmap)
 9. [Apex Phases](#apex-phases)
@@ -195,6 +195,8 @@ Get current engine mode (discovery vs refinement).
       "phase2_score": 166.5,
       "phase3_score": 148.0,
       "avg_days_to_pass": 12.5,
+      "base_timeframe": "5m",
+      "required_timeframes": ["5m"],
       "created_at": "2026-01-25T10:30:00Z"
     }
   ],
@@ -743,5 +745,5 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "SELECT status, COUNT(*)
 
 ---
 
-**Version:** 3.5.1  
-**Last Updated:** 2026-01-25
+**Version:** 3.8  
+**Last Updated:** 2026-01-31

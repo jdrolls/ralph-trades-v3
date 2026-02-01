@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Developer Handoff Guide
 
-**Date:** 2026-01-24  
-**Version:** 3.3.0 (Apex Edition)  
+**Date:** 2026-01-31  
+**Version:** 3.8.0 (Timeframe Exploration)  
 **Status:** Production Ready
 
 ---
@@ -15,37 +15,45 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 1. **Core ML Engine**
    - Thompson Sampling for strategy selection
    - Bayesian Optimization for parameter search
+   - **V3.8:** Timeframe exploration as Bayesian hyperparameter
    - Regime detection (4 market states)
    - Apex Phase Simulator (Phase 1, 2, 3)
-   - **Apex Potential Score (0-300)** - continuous optimization target
+   - Apex Potential Score (0-300) continuous optimization
    - Deflated Sharpe Ratio validation
    - Data Lake (Parquet storage)
 
-2. **Database Schema**
+2. **Multi-Timeframe Support (V3.7-3.8)**
+   - On-the-fly resampling (1m to 2m, 5m, 10m, 15m, 30m, 60m)
+   - 10 strategies (9 single-TF + 1 multi-TF)
+   - **V3.8:** Automatic timeframe exploration (1m, 5m, 15m)
+   - Dashboard timeframe display everywhere
+
+3. **Database Schema**
    - 12 tables with full ORM models
-   - 15+ Apex-specific columns including `apex_potential_score`
+   - 15+ Apex-specific columns
+   - **V3.8:** `base_timeframe`, `required_timeframes` columns
    - 4 views for heatmaps and leaderboards
 
-3. **REST API**
-   - 15+ endpoints (Bun + Hono)
-   - Stats, runs, winners, heatmap, regimes
-   - Engine control (start/stop)
+4. **REST API**
+   - 20+ endpoints (Bun + Hono)
+   - **V3.8:** All endpoints return timeframe fields
+   - NinjaScript export with Apex guardrails
 
-4. **Dashboard**
+5. **Dashboard**
    - Next.js 14 with TailwindCSS
+   - Category leaderboard with phase toggle
+   - **V3.8:** Timeframe badges throughout UI
    - Real-time stats and visualizations
-   - Production build deployed
 
-5. **Deployment**
+6. **Deployment**
    - VPS: dora (69.30.247.103)
-   - All services running
-   - Syncthing auto-sync from local
+   - Cloudflare Tunnel (https://ralph.rhds.dev)
+   - All services running 24/7
 
 ### What's NOT Complete
 
-1. **Real Backtest Engine** - Currently using mock data
-2. **Notifications** - No Telegram/email alerts yet
-3. **NinjaScript Generation** - Winners not auto-converted
+1. **Notifications** - No Telegram/email alerts yet
+2. **Advanced Learning** - Ensemble methods, RL (see V4_ROADMAP.md)
 
 ---
 
@@ -66,18 +74,8 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 | Password | ralph |
 
 **URLs:**
-- Dashboard: http://69.30.247.103:3000
+- Dashboard: http://69.30.247.103:3000 or https://ralph.rhds.dev
 - API: http://69.30.247.103:4000
-
----
-
-## Current Stats
-
-| Metric | Value |
-|--------|-------|
-| Total Runs | 4,453 |
-| Apex Winners | 196 |
-| Engine CPU | ~71% |
 
 ---
 
@@ -86,38 +84,41 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 | Purpose | File |
 |---------|------|
 | Main Loop | `engine/src/main.py` |
+| Coordinator | `engine/src/coordinator.py` |
+| Config (V3.8 TF settings) | `engine/src/config.py` |
+| Bayesian Optimizer (V3.8) | `engine/src/learning/optimizer.py` |
+| Data Loader (V3.7 MTF) | `engine/src/data/loader.py` |
 | Apex Simulator | `engine/src/core/apex.py` |
 | Database Models | `engine/src/database/models.py` |
 | API Routes | `api/src/index.ts` |
 | Dashboard Main | `dashboard/src/app/page.tsx` |
+| Leaderboard | `dashboard/src/app/leaderboard/page.tsx` |
+| Explorer | `dashboard/src/app/explorer/page.tsx` |
 
 ---
 
-## Feature-to-File Map
+## V3.8 Timeframe Exploration
 
-Quick reference for tracing features through the stack:
+### How It Works
+1. Bayesian optimizer includes `base_timeframe` as categorical hyperparameter
+2. Engine suggests parameters like `{period: 20, base_timeframe: "5m"}`
+3. Data loader resamples 1m data to suggested timeframe
+4. Results stored with `base_timeframe` and `required_timeframes`
 
-| Feature | Frontend | API Endpoint | API Lines | Database |
-|---------|----------|--------------|-----------|----------|
-| **Leaderboard** | `dashboard/src/app/leaderboard/page.tsx` | `GET /api/leaderboard` | 525-724 | `winners` + `runs` |
-| **Heatmap** | `dashboard/src/app/heatmap/page.tsx` | `GET /api/heatmap/*` | 228-291 | `heatmap_data` view |
-| **Winners List** | `dashboard/src/app/winners/page.tsx` | `GET /api/winners` | 297-341 | `winners` table |
-| **Winner Details** | `dashboard/src/app/explorer/[id]/page.tsx` | `GET /api/winners/:id` | 343-358 | `winners` + `runs` |
-| **Refinement** | `dashboard/src/app/explorer/[id]/page.tsx` | `POST /api/winners/:id/refine` | 410-431 | `winners.refinement_status` |
-| **Refinement Queue** | `dashboard/src/components/RefinementPanel.tsx` | `GET /api/refinement/queue` | 485-503 | `winners` table |
-| **Engine Control** | `dashboard/src/components/EngineControl.tsx` | `GET/POST /api/engine/*` | 62-107 | `engine/state/*.json` |
-| **Engine Mode** | `dashboard/src/components/EngineControl.tsx` | `GET/POST /api/engine/mode` | 1052-1138 | `engine/state/mode.json` |
-| **Stats Overview** | `dashboard/src/app/page.tsx` | `GET /api/stats` | 23-37 | `runs` + `winners` |
-| **Enhanced Stats** | `dashboard/src/app/page.tsx` | `GET /api/stats/enhanced` | 958-1045 | `runs` + `winners` |
-| **Score Distribution** | `dashboard/src/components/ScoreHistogram.tsx` | `GET /api/learning/score-distribution` | 821-902 | `runs` table |
-| **Regime Performance** | `dashboard/src/app/regimes/page.tsx` | `GET /api/learning/regime-performance` | 905-928 | `runs` + `regimes` |
-| **Bandits** | `dashboard/src/app/bandits/page.tsx` | `GET /api/bandits` | 173-194 | `bandit_weights` |
-| **Regimes** | `dashboard/src/app/regimes/page.tsx` | `GET /api/regimes/*` | 200-222 | `regimes` + `regime_history` |
-| **Apex Phases** | `dashboard/src/app/apex/page.tsx` | `GET /api/apex/phase*` | 364-403 | `winners` + `runs` |
-| **Instruments** | Various filters | `GET /api/instruments` | 1144-1151 | `instruments` table |
-| **Strategies** | Various filters | `GET /api/strategies` | 1153-1160 | `strategy_types` table |
+### Configuration
+```bash
+# Enable/disable (default: true)
+export RALPH_TIMEFRAME_EXPLORATION=true
 
-**Note:** API Lines refer to `api/src/index.ts`. See `docs/API_REFERENCE.md` for full endpoint documentation.
+# Timeframes to explore (default: 1m,5m,15m)
+export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
+```
+
+### Database Columns
+- `runs.base_timeframe` - VARCHAR(10)
+- `runs.required_timeframes` - TEXT[]
+- `winners.base_timeframe` - VARCHAR(10)
+- `winners.required_timeframes` - TEXT[]
 
 ---
 
@@ -132,27 +133,15 @@ cd ~/live/ralph-trades-v3
 ### 2. Syncthing Auto-Syncs
 Files sync automatically to VPS within seconds.
 
-### 3. Rebuild on VPS (if needed)
+### 3. Deploy Changes
 ```bash
-ssh dora
+# Full deployment
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
 
-# Dashboard (if frontend changed)
-cd ~/live/ralph-trades-v3/dashboard
-pkill -f 'next-server' || true
-rm -rf .next
-~/.bun/bin/bun run build
-nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
-
-# API (if backend changed)
-cd ~/live/ralph-trades-v3/api
-pkill -f 'bun run src/index.ts' || true
-nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &
-
-# Engine (if Python changed)
-cd ~/live/ralph-trades-v3/engine
-pkill -f 'python3 -m src.main' || true
-source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
+# Or individual services
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh engine"
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh api"
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh dashboard"
 ```
 
 ### 4. Commit and Push
@@ -169,7 +158,7 @@ git push
 ### Check System Status
 ```bash
 ssh dora
-ps aux | grep -E '(python3 -m src.main|bun run|next-server)' | grep -v grep
+ps aux | grep -E '(coordinator|bun run|next-server)' | grep -v grep
 ```
 
 ### View Logs
@@ -182,13 +171,9 @@ ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log"
 ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph"
 ```
 
-### View Recent Winners
+### View Winners by Timeframe (V3.8)
 ```sql
-SELECT strategy_type_id, instrument_id, apex_potential_score, apex_best_pr
-FROM runs 
-WHERE apex_potential_score >= 200
-ORDER BY apex_potential_score DESC
-LIMIT 10;
+SELECT base_timeframe, COUNT(*) FROM winners GROUP BY base_timeframe ORDER BY 2 DESC;
 ```
 
 ---
@@ -199,18 +184,18 @@ LIMIT 10;
 **Cause:** Stale .next build  
 **Fix:**
 ```bash
-cd dashboard && rm -rf .next && ~/.bun/bin/bun run build && ~/.bun/bin/bun run start
+ssh dora "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &"
 ```
 
 ### API Returns 0 Runs
 **Cause:** apex_potential_score is NULL  
+**Fix:** Backfill - see DATABASE_REFERENCE.md
+
+### Timeframe Data Missing (V3.8)
+**Cause:** Migration not run  
 **Fix:**
-```sql
-UPDATE runs SET apex_potential_score = 
-  COALESCE(apex_phase1_pr90, 0) * 100 + 
-  COALESCE(apex_phase2_pr90, 0) * 100 + 
-  COALESCE(apex_phase3_pr365, 0) * 100
-WHERE apex_potential_score IS NULL;
+```bash
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_v3-8_timeframe.sql"
 ```
 
 ### Bun Not Found in SSH
@@ -219,25 +204,22 @@ WHERE apex_potential_score IS NULL;
 
 ---
 
-## V4 Roadmap
+## Documentation Map
 
-1. **Notifications** - Telegram bot for winner alerts
-2. **Google Sheets** - Auto-populate leaderboard
-3. **DataBento** - Real historical data integration
-4. **NinjaScript** - Auto-generate trading code
-
-See `docs/V4_ROADMAP.md` for details.
-
----
-
-## Important Notes
-
-- **Always use production build** for dashboard (`bun run build && bun run start`)
-- **Use full bun path** on VPS (`~/.bun/bin/bun`)
-- **Database password** is `ralph` (not `ralph_v3_secret`)
-- **Syncthing handles sync** - no need for manual rsync usually
+| Document | Purpose |
+|----------|---------|
+| `AGENTS.md` | AI agent entry point |
+| `docs/INDEX.md` | Documentation hub |
+| `docs/QUICKSTART.md` | Getting started |
+| `docs/PROJECT_OVERVIEW.md` | Full architecture |
+| `docs/RUNBOOK.md` | Operations playbook |
+| `docs/API_REFERENCE.md` | API endpoints |
+| `docs/DATABASE_REFERENCE.md` | Schema reference |
+| `docs/EXTENDING.md` | Adding strategies |
+| `PLAN_v3-8.md` | Current version plan |
+| `PLAN_v3-7.md` | Previous version plan |
 
 ---
 
-**Version:** 3.3.0  
-**Last Updated:** 2026-01-24
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31

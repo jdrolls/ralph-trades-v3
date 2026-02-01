@@ -1,4 +1,4 @@
-# Ralph Trades V3.5 - Operations Guide
+# Ralph Trades V3.8 - Operations Guide
 
 ## Process Management
 

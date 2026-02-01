@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.6.2  
-**Last Updated:** 2026-01-30
+**Version:** 3.8.0  
+**Last Updated:** 2026-01-31
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
 
