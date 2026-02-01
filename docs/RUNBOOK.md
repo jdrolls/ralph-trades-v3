@@ -1,6 +1,6 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.8.2  
+**Version:** 3.9.0  
 **Last Updated:** 2026-02-01
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
@@ -15,8 +15,47 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | Check if running | `ps aux \| grep coordinator` |
 | Start engine (production) | `python3 -m src.coordinator --workers 6` |
 | Stop engine | `pkill -f coordinator && pkill -f 'src.main'` |
-| View logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
+| View logs | `tail -f ~/live/ralph-trades-v3/engine/coordinator.log` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+---
+
+## V3.9.0 Deployment Notes (Numba JIT)
+
+V3.9 introduces Numba JIT compilation for 40x faster backtests. Special deployment steps required:
+
+### First-Time V3.9 Deployment
+
+```bash
+ssh dora
+cd ~/live/ralph-trades-v3
+
+# 1. Stop engine
+pkill -f coordinator
+
+# 2. CRITICAL: Clear parquet caches to rebuild with session close flags
+rm -f engine/data/nt_exports/cache/*.parquet
+
+# 3. Start engine (first load will be slow - building caches)
+cd engine && source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
+
+# 4. Monitor cache building (takes ~5-10 minutes for all 25 instruments)
+tail -f coordinator.log | grep -E 'parquet_cache_saved|computing_session_close'
+```
+
+### Expected First-Run Behavior
+
+| Phase | Duration | Reason |
+|-------|----------|--------|
+| First load per instrument | ~12s | Computing session close flags |
+| Numba JIT compilation | ~1.4s | First run only, then cached |
+| Steady-state runs | ~0.5-2s | Most runs sub-second |
+| Apex simulation runs | ~3-10s | When strategy passes filters |
+
+### Cache Race Condition (Known Issue)
+
+Multiple workers may rebuild the same instrument cache simultaneously on first deploy. This wastes CPU but doesn't cause errors. Caches converge after ~10-15 minutes.
 
 ---
 
@@ -74,7 +113,7 @@ echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' >
 
 ## Starting the Engine
 
-### Production Start (V3.8.2 with Performance Optimizations)
+### Production Start (V3.9.0 with Numba JIT)
 
 ```bash
 ssh dora
@@ -82,12 +121,12 @@ cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
 
 # Standard start (6 workers - matches VPS cores)
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > /tmp/ralph-coordinator.log 2>&1 &
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
 
 # With Phase 2 priority (recommended for Apex PA Builder focus)
 POSTGRES_PASSWORD='ralph' RALPH_TIMEFRAME_EXPLORATION=true \
   RALPH_PHASE1_WEIGHT=0.2 RALPH_PHASE2_WEIGHT=0.6 RALPH_PHASE3_WEIGHT=0.2 \
-  nohup python3 -m src.coordinator --workers 6 > /tmp/ralph-coordinator.log 2>&1 &
+  nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
 ```
 
 ### Verify Start
@@ -96,12 +135,15 @@ POSTGRES_PASSWORD='ralph' RALPH_TIMEFRAME_EXPLORATION=true \
 # Check processes (should see 1 coordinator + 6 workers)
 ps aux | grep coordinator | grep -v grep
 
-# Check logs
-tail -20 /tmp/ralph-coordinator.log
+# Check logs (V3.9 uses coordinator.log, not engine.log)
+tail -20 ~/live/ralph-trades-v3/engine/coordinator.log
 
 # Check run rate (wait 1 minute first)
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
+  
+# V3.9 specific: Check run durations (should be <2s for most)
+grep 'run_completed' ~/live/ralph-trades-v3/engine/coordinator.log | tail -10
 ```
 
 ---
