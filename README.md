@@ -2,7 +2,7 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.10.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.11.2-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
@@ -16,7 +16,7 @@ Ralph V3 is a **machine learning-powered strategy discovery engine** that automa
 
 Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
 
-### Current Capabilities (V3.10.2)
+### Current Capabilities (V3.11.2)
 
 - **10 Strategies** (including 1 multi-timeframe)
 - **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
@@ -24,6 +24,7 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 - **~14 runs/minute** with 5 parallel workers (systemd managed)
 - **Numba JIT optimization** - 40x faster backtests, 10x faster indicators
 - **Apex early-exit** - Losing strategies filtered in <1s
+- **Exploration/Exploitation balance** - V3.11 prevents strategy type monopoly
 
 ---
 
@@ -77,7 +78,7 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3.10                          │
+│                     RALPH TRADES V3.11                          │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
@@ -109,11 +110,13 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.10.0** | 2026-02-01 | Triple Bottleneck Optimization (Numba indicators, Apex early-exit) |
+| **V3.11.2** | 2026-02-01 | Profit factor threshold fix (PF ≥ 1.05) |
+| V3.11.1 | 2026-02-01 | Refinement queue fix, balanced phase selection |
+| V3.11.0 | 2026-02-01 | Exploration/Exploitation rebalancing |
+| V3.10.2 | 2026-02-01 | Systemd services, worker optimization |
+| V3.10.0 | 2026-02-01 | Triple Bottleneck Optimization (Numba indicators, Apex early-exit) |
 | V3.9.0 | 2026-02-01 | Numba JIT backtest optimization (40x faster) |
-| V3.8.2 | 2026-02-01 | Performance optimization (parquet cache, vectorized TZ) |
-| V3.8.1 | 2026-01-31 | Phase weight configuration, dashboard fixes |
-| V3.8.0 | 2026-01-31 | Timeframe as Bayesian hyperparameter |
+| V3.8.x | 2026-01-31 | Timeframe exploration, phase weights |
 | V3.7.0 | 2026-01-31 | Multi-timeframe support |
 | V3.6.x | 2026-01-27 | Category leaderboard |
 | V3.5.x | 2026-01-25 | 9 strategies, 5 instrument families |

@@ -1,4 +1,4 @@
-# Ralph Trades V3.11.0 Documentation Index
+# Ralph Trades V3.11.2 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,30 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.11.2 Features (Profit Factor Threshold Fix)
+
+**NEW:** Lowered `winner_min_profit_factor` from 1.2 to 1.05 to allow high phase-pass-rate strategies.
+
+| Feature | Description |
+|---------|-------------|
+| **Lower PF Threshold** | Winners now require PF ≥ 1.05 (was 1.2) |
+| **Rationale** | Strategies with 94% P1, 90% P2, 74% P3 pass rates were blocked at PF=1.10 |
+| **Phase Pass Rates > PF** | For Apex trading, phase pass rates matter more than raw profit factor |
+
+---
+
+## V3.11.1 Features (Refinement Queue Fix)
+
+Fixes orphaned in_progress refinement items and adds balanced phase selection.
+
+| Feature | Description |
+|---------|-------------|
+| **Orphan Cleanup** | Refinement start/stop now resets stranded in_progress items |
+| **Balanced Queue** | Refinement now takes top 4 from each phase (P1, P2, P3) |
+| **API Version** | Health endpoint returns 3.11.1 |
 
 ---
 

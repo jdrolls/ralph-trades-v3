@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.11.0 (Exploration/Exploitation Rebalancing)
+**Version:** V3.11.2 (Profit Factor Threshold Fix)
 
 ---
 
@@ -17,7 +17,22 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.11.0 - Exploration/Exploitation Rebalancing (Current)
+### V3.11.2 - Profit Factor Threshold Fix (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Lower PF Threshold** | Winners now require PF ≥ 1.05 (was 1.2) |
+| **Rationale** | Strategies with excellent Apex phase pass rates (94% P1, 90% P2, 74% P3) were blocked at PF=1.10 |
+| **Phase Pass Rates > PF** | For Apex trading, phase pass rates matter more than raw profit factor |
+
+### V3.11.1 - Refinement Queue Fix (Inherited)
+
+| Feature | Description |
+|---------|-------------|
+| **Orphan Cleanup** | Refinement start/stop now resets stranded in_progress items |
+| **Balanced Queue** | Refinement takes top 4 from each phase (P1, P2, P3) |
+
+### V3.11.0 - Exploration/Exploitation Rebalancing (Inherited)
 
 | Feature | Description |
 |---------|-------------|
@@ -35,6 +50,7 @@ Unlike traditional backtesting systems that test strategies against generic metr
 | **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
 | **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex |
 | **~14 runs/minute** | With 5 workers (~864/hour) |
+| **Contract Sizes** | Reduced to 3 options: `[0.5, 1.0, 2.0]` |
 
 ### V3.9.0 - Numba JIT Optimization (Inherited)
 

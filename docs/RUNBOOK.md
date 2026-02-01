@@ -46,7 +46,7 @@ ssh dora "pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 2; cd ~/live/ralph-tr
 
 ---
 
-## V3.11.0 Deployment Notes (Exploration Rebalancing)
+## V3.11.x Deployment Notes (Exploration Rebalancing)
 
 V3.11.0 uses systemd for all services. This ensures auto-restart on crash and boot.
 

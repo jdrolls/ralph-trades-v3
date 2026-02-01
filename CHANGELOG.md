@@ -1,5 +1,71 @@
 # Ralph Trades V3 - Changelog
 
+## [3.11.2] - 2026-02-01 - Profit Factor Threshold Fix
+
+### Changed
+- **Lowered `winner_min_profit_factor`** from 1.2 to 1.05
+
+### Rationale
+High-scoring strategies with excellent Apex phase pass rates (94% P1, 90% P2, 74% P3) were being blocked because their profit factor was only 1.10. For Apex trading, phase pass rates matter more than raw profit factor - a strategy that consistently passes evaluations is more valuable than one with high PF that fails phases.
+
+---
+
+## [3.11.1] - 2026-02-01 - Refinement Queue Fix
+
+### Fixed
+- **Orphaned in_progress items** - Refinement stop now resets stranded items to pending
+- **Refinement start cleanup** - Resets stale in_progress items from previous crashes
+
+### Changed
+- **Balanced refinement queue** - Now takes top 4 from each phase (P1, P2, P3) instead of top 10 overall
+- API version bumped to 3.11.1
+
+### Files Changed
+- `api/src/index.ts` - Added cleanup in start/stop refinement endpoints
+- `engine/src/main.py` - Phase-balanced refinement queue selection
+
+---
+
+## [3.11.0] - 2026-02-01 - Exploration/Exploitation Rebalancing
+
+### 🎯 Major Feature: Strategy Diversity Fix
+Addresses 104/104 winners coming from a single strategy type (`mr`).
+
+### Root Cause Analysis
+| Issue | Effect |
+|-------|--------|
+| 1,000 independent arms | No information sharing across instruments |
+| No exploration floor | Early lucky strategies dominate forever |
+| EI acquisition function | Exploits known peaks, avoids exploration |
+| Additive phase scoring | Phase 1 gaming viable |
+| Binary success signal | 49% winner treated same as total failure |
+
+### Added Exploration Stack
+1. **Exploration Floor** - 200 trials minimum per strategy before TS dominates
+2. **Epsilon-Greedy** - 15% random exploration breaks feedback loops
+3. **UCB Acquisition** - κ=2.576 (99% CI) for Bayesian exploration
+4. **Phase Gate** - P2/P3 must achieve 30% for full score
+5. **Consistency Penalty** - Penalizes non-deployable strategies
+
+### Configuration
+```env
+RALPH_EXPLORATION_EPSILON=0.15
+RALPH_MIN_TRIALS_PER_STRATEGY=200
+RALPH_PHASE_GATE_THRESHOLD=0.30
+RALPH_CONSISTENCY_PENALTY_ENABLED=true
+RALPH_USE_UCB_ACQUISITION=true
+RALPH_UCB_KAPPA=2.576
+```
+
+### Files Changed
+- `engine/src/config.py` - 6 new exploration settings
+- `engine/src/learning/bandit.py` - Epsilon-greedy + HierarchicalThompsonSampler
+- `engine/src/learning/bayesian.py` - UCB/LCB acquisition function
+- `engine/src/core/apex.py` - Multiplicative phase gating
+- `engine/src/main.py` - Exploration floor logic
+
+---
+
 ## [3.10.2] - 2026-02-01 - Systemd Services
 
 ### Fixed
@@ -366,6 +432,6 @@ Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustnes
 
 ---
 
-**Current Version:** 3.10.0  
+**Current Version:** 3.11.2  
 **Status:** ✅ Live & Operational  
 **Date:** 2026-02-01

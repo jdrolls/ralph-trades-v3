@@ -21,7 +21,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.11.0 (Exploration/Exploitation Rebalancing) |
+| Version | V3.11.2 (Profit Factor Threshold Fix) |
 | Total Strategies | 10 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 5 parallel |
@@ -155,9 +155,14 @@ export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
 
 ### Dashboard shows "Loading..."
 **Cause:** JavaScript chunks returning 400 errors
-**Fix:** Rebuild dashboard:
+**Fix:** Rebuild dashboard via systemd:
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/dashboard && pkill -f 'next-server' && rm -rf .next && ~/.bun/bin/bun run build && nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &"
+ssh dora "systemctl --user restart ralph-dashboard"
+```
+
+Or manual rebuild:
+```bash
+ssh dora "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && systemctl --user restart ralph-dashboard"
 ```
 
 ### API returns 0 runs

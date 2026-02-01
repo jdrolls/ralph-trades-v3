@@ -1,8 +1,8 @@
-# Ralph Trades V3.11.1 - AI Agent Entry Point
+# Ralph Trades V3.11.2 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.11.1 (Profit Factor Threshold Fix)  
+> **Version:** 3.11.2 (Profit Factor Threshold Fix)  
 > **Updated:** 2026-02-01  
 > **Status:** DEPLOYED - Lowered PF filter to allow high phase-pass-rate strategies
 
@@ -436,7 +436,9 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.11.0** | 2026-02-01 | Exploration/Exploitation Rebalancing (fixes 104/104 mr bias) |
+| **V3.11.2** | 2026-02-01 | Profit Factor Threshold Fix (PF ≥ 1.05 for high phase-pass-rate strategies) |
+| V3.11.1 | 2026-02-01 | Refinement queue fix, balanced phase selection |
+| V3.11.0 | 2026-02-01 | Exploration/Exploitation Rebalancing (fixes 104/104 mr bias) |
 | V3.10.0 | 2026-02-01 | Triple Bottleneck Optimization (Numba indicators, preloading, Apex early-exit) |
 | V3.9.0 | 2026-02-01 | Numba JIT backtest optimization |
 | V3.8.2 | 2026-02-01 | Performance optimization (parquet cache, vectorized TZ) |
