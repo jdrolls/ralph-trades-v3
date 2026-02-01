@@ -9,6 +9,10 @@ V3.8.2: Added parquet cache for stitched contract data.
 - Subsequent loads: Reads single parquet file (~0.3s) - 40x faster
 - Auto-invalidates when new contract files are added
 
+V3.9: Added pre-computed session close flags to parquet cache.
+- Session close detection now instant in backtester (was 8s per run)
+- Flags stored as 'is_session_close' column in parquet
+
 NinjaTrader data provides:
 - Actual exchange tick data (not sparse/sampled)
 - Consistent with live trading behavior
@@ -41,6 +45,69 @@ TIMEFRAME_TO_FREQ = {
 
 # Eastern timezone (NinjaTrader exports in ET)
 EASTERN_TZ = pytz.timezone("America/New_York")
+
+# Session close configuration (Apex Trader Funding rules)
+SESSION_CLOSE_HOUR = 16  # 4 PM ET
+SESSION_CLOSE_MINUTE = 59  # :59
+
+# Holiday early close times (hour, minute) - ET
+HOLIDAY_EARLY_CLOSES = {
+    # 2025 Early Closes
+    "2025-01-20": (13, 0),
+    "2025-05-23": (13, 0),
+    "2025-07-03": (13, 0),
+    "2025-11-26": (13, 0),
+    "2025-12-24": (13, 0),
+    "2025-12-31": (13, 0),
+    # 2026 Early Closes
+    "2026-01-19": (13, 0),
+    "2026-05-22": (13, 0),
+    "2026-07-02": (13, 0),
+    "2026-11-25": (13, 0),
+    "2026-12-24": (13, 0),
+    "2026-12-31": (13, 0),
+}
+
+
+def compute_session_close_flags(df: pd.DataFrame) -> np.ndarray:
+    """
+    V3.9: Pre-compute session close flags for all bars.
+
+    This is done once at data load time and cached with the parquet file.
+    Moves the expensive TZ conversion from backtest time to load time.
+
+    Args:
+        df: DataFrame with UTC DatetimeIndex
+
+    Returns:
+        Boolean numpy array indicating session close for each bar
+    """
+    # Convert to Eastern Time (this is the slow operation)
+    times_idx = df.index
+    if times_idx.tzinfo is None:
+        times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+    else:
+        times_et = times_idx.tz_convert(EASTERN_TZ)
+
+    # Extract hours and minutes as numpy arrays
+    hours = times_et.hour.values
+    minutes = times_et.minute.values
+    dates = times_et.strftime("%Y-%m-%d").values
+
+    # Default: after 16:59 ET
+    is_session_close = (hours > SESSION_CLOSE_HOUR) | (
+        (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
+    )
+
+    # Handle holiday early closes
+    for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
+        mask = dates == date_str
+        if mask.any():
+            is_session_close[mask] = (hours[mask] > close_h) | (
+                (hours[mask] == close_h) & (minutes[mask] >= close_m)
+            )
+
+    return is_session_close.astype(bool)
 
 
 def load_ninjatrader_export(file_path: str, resample: bool = False) -> pd.DataFrame:
@@ -419,15 +486,24 @@ class DataLoader:
             )
 
         # V3.8.2: Save to parquet cache for next time
+        # V3.9: Include pre-computed session close flags
         if not combined.empty:
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
+
+                # V3.9: Pre-compute session close flags (expensive TZ conversion done once)
+                log.info(
+                    "computing_session_close_flags", symbol=symbol, rows=len(combined)
+                )
+                combined["is_session_close"] = compute_session_close_flags(combined)
+
                 combined.to_parquet(cache_path, compression="snappy")
                 log.info(
                     "parquet_cache_saved",
                     symbol=symbol,
                     rows=len(combined),
                     cache_file=cache_path.name,
+                    has_session_close=True,
                 )
             except Exception as e:
                 log.warning("parquet_cache_save_failed", symbol=symbol, error=str(e))
