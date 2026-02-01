@@ -14,7 +14,7 @@ export default function Navigation() {
   useEffect(() => {
     const checkStatus = async () => {
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/engine/status`);
+        const res = await fetch('/api/engine/status');
         if (res.ok) {
           const data = await res.json();
           setEngineStatus(data);
@@ -33,7 +33,7 @@ export default function Navigation() {
     setToggling(true);
     const endpoint = engineStatus.running ? '/api/engine/stop' : '/api/engine/start';
     try {
-      await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}${endpoint}`, {
+      await fetch(endpoint, {
         method: 'POST',
       });
       // Optimistic update
@@ -61,7 +61,7 @@ export default function Navigation() {
           <div className="flex items-center space-x-8">
             <Link href="/" className="text-lg font-bold text-ralph-text flex items-center gap-2 hover:text-ralph-accent transition-colors">
               <span className="text-xl">🐕</span>
-              RALPH V3.5
+              RALPH V3.8
             </Link>
             <div className="flex space-x-1">
               {navLinks.map((link) => {
