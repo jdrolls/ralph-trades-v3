@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Session Momentum - Clock with directional arrow -->
+  <defs>
+    <filter id="sketchSM">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchSM)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Clock face -->
+    <circle cx="30" cy="30" r="20" stroke="#e5e7eb" stroke-width="2" fill="none"/>
+    <!-- Clock markers -->
+    <line x1="30" y1="12" x2="30" y2="15" stroke="#94a3b8" stroke-width="1.5"/>
+    <line x1="30" y1="45" x2="30" y2="48" stroke="#94a3b8" stroke-width="1.5"/>
+    <line x1="12" y1="30" x2="15" y2="30" stroke="#94a3b8" stroke-width="1.5"/>
+    <line x1="45" y1="30" x2="48" y2="30" stroke="#94a3b8" stroke-width="1.5"/>
+    <!-- Clock hands pointing to session time -->
+    <line x1="30" y1="30" x2="30" y2="18" stroke="#e5e7eb" stroke-width="2"/>
+    <line x1="30" y1="30" x2="40" y2="35" stroke="#e5e7eb" stroke-width="1.5"/>
+    <!-- Momentum arrow bursting from clock -->
+    <path d="M42 22 L52 12" stroke="#22d3ee" stroke-width="2.5"/>
+    <polygon points="55,10 48,12 50,19" fill="#22d3ee"/>
+    <!-- Speed lines -->
+    <line x1="38" y1="28" x2="44" y2="24" stroke="#22d3ee" stroke-width="1.5"/>
+    <line x1="40" y1="32" x2="46" y2="30" stroke="#22d3ee" stroke-width="1.5"/>
+    <!-- Center dot -->
+    <circle cx="30" cy="30" r="3" fill="#22d3ee"/>
+  </g>
+</svg>

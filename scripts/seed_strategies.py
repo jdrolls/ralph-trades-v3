@@ -26,35 +26,26 @@ STRATEGY_TYPES = {
         "description": "Trade breakouts from the opening range high/low",
         "category": "breakout",
         "parameter_schema": {
-            "orb_min": {
+            "range_period": {
                 "type": "int",
-                "min": 1,
-                "max": 180,  # Extended from 120 for longer ranges
-                "description": "Opening range duration in minutes",
-            },
-            "start_hour": {
-                "type": "int",
-                "min": 0,
-                "max": 23,
-                "default": 9,
-                "description": "Session start hour (ET)",
+                "min": 5,
+                "max": 60,
+                "default": 30,
+                "description": "Opening range period in bars",
             },
             "tp_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000 for refinement
-                "description": "Take profit in ticks (0 = exit on close)",
+                "min": 4,
+                "max": 200,
+                "default": 40,
+                "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000 for refinement
-                "description": "Stop loss in ticks (0 = exit on close)",
-            },
-            "exit_on_close": {
-                "type": "bool",
-                "default": False,
-                "description": "Exit at session close",
+                "min": 4,
+                "max": 100,
+                "default": 20,
+                "description": "Stop loss in ticks",
             },
         },
     },
@@ -63,34 +54,33 @@ STRATEGY_TYPES = {
         "description": "Moving average crossover trend following",
         "category": "trend",
         "parameter_schema": {
-            "fast": {
+            "fast_period": {
                 "type": "int",
-                "min": 3,  # Extended from 5 for faster MAs
-                "max": 150,  # Extended from 100 for refinement
+                "min": 3,
+                "max": 20,
+                "default": 9,
                 "description": "Fast MA period",
             },
-            "slow": {
+            "slow_period": {
                 "type": "int",
-                "min": 10,  # Extended from 20 for shorter ranges
-                "max": 400,  # Extended from 300 for refinement
+                "min": 10,
+                "max": 50,
+                "default": 21,
                 "description": "Slow MA period",
             },
             "tp_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000
+                "min": 4,
+                "max": 200,
+                "default": 40,
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000
+                "min": 4,
+                "max": 100,
+                "default": 20,
                 "description": "Stop loss in ticks",
-            },
-            "exit_on_close": {
-                "type": "bool",
-                "default": False,
-                "description": "Exit at session close",
             },
         },
     },
@@ -135,58 +125,61 @@ STRATEGY_TYPES = {
         "description": "Donchian channel breakout (Turtle Trading)",
         "category": "breakout",
         "parameter_schema": {
-            "window": {
+            "period": {
                 "type": "int",
-                "min": 3,  # Extended from 5 for shorter channels
-                "max": 250,  # Extended from 200 for refinement
+                "min": 10,
+                "max": 55,
+                "default": 20,
                 "description": "Channel lookback period",
             },
             "tp_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000
+                "min": 4,
+                "max": 200,
+                "default": 40,
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 3000,  # Extended from 2000
+                "min": 4,
+                "max": 100,
+                "default": 20,
                 "description": "Stop loss in ticks",
-            },
-            "exit_on_close": {
-                "type": "bool",
-                "default": False,
-                "description": "Exit at session close",
             },
         },
     },
     "va": {
         "name": "Value Area Reversion",
-        "description": "VWAP / Value Area deviation reversion",
+        "description": "Rolling mean +/- std deviation reversion strategy",
         "category": "reversion",
         "parameter_schema": {
-            "dist_ticks": {
+            "lookback": {
                 "type": "int",
-                "min": 10,  # Extended from 20 for tighter triggers
-                "max": 600,  # Extended from 500 for refinement
-                "description": "Distance from VA in ticks to trigger",
+                "min": 20,
+                "max": 100,
+                "default": 50,
+                "description": "Lookback period for rolling mean/std",
+            },
+            "std_mult": {
+                "type": "float",
+                "min": 1.0,
+                "max": 3.0,
+                "default": 2.0,
+                "description": "Standard deviation multiplier for bands",
             },
             "tp_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 600,  # Extended from 500
+                "min": 4,
+                "max": 200,
+                "default": 40,
                 "description": "Take profit in ticks",
             },
             "sl_ticks": {
                 "type": "int",
-                "min": 0,
-                "max": 600,  # Extended from 500
+                "min": 4,
+                "max": 100,
+                "default": 20,
                 "description": "Stop loss in ticks",
-            },
-            "exit_on_close": {
-                "type": "bool",
-                "default": False,
-                "description": "Exit at session close",
             },
         },
     },

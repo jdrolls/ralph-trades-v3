@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Keltner - Channel with ATR bands -->
+  <defs>
+    <filter id="sketchKelt">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchKelt)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- EMA center line -->
+    <path d="M10 30 Q20 28 30 30 Q40 32 50 30" stroke="#e5e7eb" stroke-width="2"/>
+    <!-- Upper band -->
+    <path d="M10 18 Q20 15 30 18 Q40 21 50 18" stroke="#22d3ee" stroke-width="1.5"/>
+    <!-- Lower band -->
+    <path d="M10 42 Q20 45 30 42 Q40 39 50 42" stroke="#22d3ee" stroke-width="1.5"/>
+    <!-- ATR indicators -->
+    <line x1="25" y1="20" x2="25" y2="40" stroke="#94a3b8" stroke-width="1" stroke-dasharray="2,2"/>
+    <text x="23" y="52" font-size="7" fill="#94a3b8" font-family="monospace">ATR</text>
+    <!-- Channel fill -->
+    <path d="M10 18 Q20 15 30 18 Q40 21 50 18 L50 42 Q40 39 30 42 Q20 45 10 42 Z" 
+          fill="#22d3ee" fill-opacity="0.1"/>
+  </g>
+</svg>

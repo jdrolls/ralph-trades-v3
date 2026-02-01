@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Donchian - Channel with price bouncing between -->
+  <defs>
+    <filter id="sketchDon">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchDon)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Upper channel -->
+    <path d="M10 15 Q20 12 30 15 Q40 18 50 15" stroke="#22d3ee" stroke-width="2"/>
+    <!-- Lower channel -->
+    <path d="M10 45 Q20 48 30 45 Q40 42 50 45" stroke="#22d3ee" stroke-width="2"/>
+    <!-- Price bouncing in channel -->
+    <path d="M12 40 L18 20 L25 42 L32 18 L40 40 L48 22" stroke="#e5e7eb" stroke-width="2" fill="none"/>
+    <!-- Breakout dots at channel touches -->
+    <circle cx="18" cy="18" r="2" fill="#22d3ee"/>
+    <circle cx="32" cy="17" r="2" fill="#22d3ee"/>
+    <circle cx="25" cy="44" r="2" fill="#22d3ee"/>
+  </g>
+</svg>

@@ -56,7 +56,7 @@ export default function Overview() {
         const results = await Promise.allSettled([
           api.statsEnhanced(),
           api.activity(10),
-          fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/engine/status`).then(r => r.json())
+          fetch('/api/engine/status').then(r => r.json())
         ]);
         
         if (results[0].status === 'fulfilled') setStats(results[0].value);

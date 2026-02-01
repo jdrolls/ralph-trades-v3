@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Trend - Wave with directional arrow -->
+  <defs>
+    <filter id="sketchTrend">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchTrend)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Trend wave going up -->
+    <path d="M10 45 Q20 40 25 35 Q30 30 35 32 Q40 34 45 25 Q48 20 50 15" 
+          stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+    <!-- Arrow head -->
+    <polygon points="52,12 46,18 52,20" fill="#22d3ee"/>
+    <!-- Support trend line -->
+    <line x1="10" y1="48" x2="50" y2="30" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3,2"/>
+  </g>
+</svg>

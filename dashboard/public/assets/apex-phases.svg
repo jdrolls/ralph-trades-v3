@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 200" fill="none">
+  <defs>
+    <filter id="sketch3">
+      <feTurbulence type="turbulence" baseFrequency="0.015" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.8" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <!-- Gradients for path -->
+    <linearGradient id="pathGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="50%" stop-color="#eab308"/>
+      <stop offset="100%" stop-color="#ef4444"/>
+    </linearGradient>
+  </defs>
+  
+  <g filter="url(#sketch3)" stroke-linecap="round" stroke-linejoin="round">
+    
+    <!-- The journey path -->
+    <path d="M80 140 Q150 140 200 130 Q300 110 350 100 Q450 85 500 70 Q580 50 620 60" 
+          stroke="url(#pathGrad)" stroke-width="4" fill="none" stroke-dasharray="8,4"/>
+    
+    <!-- Phase 1: Sprint - Green, easy -->
+    <g>
+      <!-- Circle background -->
+      <circle cx="100" cy="100" r="50" stroke="#22c55e" stroke-width="2.5" fill="none"/>
+      
+      <!-- Running figure icon -->
+      <circle cx="95" cy="75" r="8" stroke="#e5e7eb" stroke-width="2"/>
+      <path d="M95 83 L95 100 M95 90 L80 85 M95 90 L110 95" stroke="#e5e7eb" stroke-width="2"/>
+      <path d="M95 100 L80 120 M95 100 L110 115" stroke="#e5e7eb" stroke-width="2"/>
+      
+      <!-- Sprint lines -->
+      <line x1="60" y1="95" x2="70" y2="95" stroke="#22c55e" stroke-width="1.5"/>
+      <line x1="58" y1="100" x2="68" y2="100" stroke="#22c55e" stroke-width="1.5"/>
+      <line x1="60" y1="105" x2="70" y2="105" stroke="#22c55e" stroke-width="1.5"/>
+      
+      <text x="100" y="165" text-anchor="middle" fill="#22c55e" font-size="14" font-weight="bold" font-family="system-ui">PHASE 1</text>
+      <text x="100" y="182" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">Sprint</text>
+    </g>
+    
+    <!-- Connector arrow 1→2 -->
+    <path d="M155 100 Q200 95 230 90" stroke="#94a3b8" stroke-width="1.5" fill="none"/>
+    <polygon points="235,90 225,85 225,95" fill="#94a3b8"/>
+    
+    <!-- Phase 2: PA Builder - Yellow/amber, medium -->
+    <g>
+      <!-- Circle background -->
+      <circle cx="350" cy="80" r="50" stroke="#eab308" stroke-width="2.5" fill="none"/>
+      
+      <!-- Construction/building icon -->
+      <rect x="330" y="60" width="40" height="35" stroke="#e5e7eb" stroke-width="2" fill="none"/>
+      <line x1="330" y1="70" x2="370" y2="70" stroke="#e5e7eb" stroke-width="1.5"/>
+      <line x1="330" y1="80" x2="370" y2="80" stroke="#e5e7eb" stroke-width="1.5"/>
+      <!-- Crane -->
+      <line x1="355" y1="45" x2="355" y2="60" stroke="#eab308" stroke-width="2"/>
+      <line x1="355" y1="45" x2="375" y2="45" stroke="#eab308" stroke-width="2"/>
+      <line x1="375" y1="45" x2="375" y2="55" stroke="#eab308" stroke-width="1.5"/>
+      <!-- Brick pattern -->
+      <rect x="335" y="85" width="8" height="5" stroke="#94a3b8" stroke-width="1"/>
+      <rect x="345" y="85" width="8" height="5" stroke="#94a3b8" stroke-width="1"/>
+      <rect x="355" y="85" width="8" height="5" stroke="#94a3b8" stroke-width="1"/>
+      
+      <text x="350" y="145" text-anchor="middle" fill="#eab308" font-size="14" font-weight="bold" font-family="system-ui">PHASE 2</text>
+      <text x="350" y="162" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">PA Builder</text>
+    </g>
+    
+    <!-- Connector arrow 2→3 -->
+    <path d="M405 70 Q480 55 520 50" stroke="#94a3b8" stroke-width="1.5" fill="none"/>
+    <polygon points="525,50 515,45 515,55" fill="#94a3b8"/>
+    
+    <!-- Phase 3: Income - Red, challenging -->
+    <g>
+      <!-- Circle background -->
+      <circle cx="600" cy="60" r="50" stroke="#ef4444" stroke-width="2.5" fill="none"/>
+      
+      <!-- Mountain/marathon icon -->
+      <path d="M560 85 L580 50 L590 65 L610 35 L640 85" stroke="#e5e7eb" stroke-width="2.5" fill="none"/>
+      <!-- Flag at peak -->
+      <line x1="610" y1="35" x2="610" y2="20" stroke="#ef4444" stroke-width="2"/>
+      <path d="M610 20 L625 27 L610 34" fill="#ef4444"/>
+      <!-- Snow caps -->
+      <path d="M578 55 L580 50 L582 54" stroke="#e5e7eb" stroke-width="1"/>
+      <path d="M606 40 L610 35 L614 40" stroke="#e5e7eb" stroke-width="1"/>
+      
+      <text x="600" y="125" text-anchor="middle" fill="#ef4444" font-size="14" font-weight="bold" font-family="system-ui">PHASE 3</text>
+      <text x="600" y="142" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">Income</text>
+    </g>
+    
+    <!-- Difficulty indicators -->
+    <g fill="#e5e7eb" font-size="9" font-family="system-ui" opacity="0.7">
+      <text x="100" y="195" text-anchor="middle">$3K Fast</text>
+      <text x="350" y="175" text-anchor="middle">$3K + 8 Days</text>
+      <text x="600" y="155" text-anchor="middle">365 Days</text>
+    </g>
+    
+    <!-- Star ratings for difficulty -->
+    <g stroke="#94a3b8" stroke-width="1" fill="none">
+      <!-- 1 star for Phase 1 -->
+      <polygon points="100,135 103,141 110,141 105,145 107,152 100,148 93,152 95,145 90,141 97,141" fill="#22c55e"/>
+      
+      <!-- 2 stars for Phase 2 -->
+      <polygon points="340,110 343,116 350,116 345,120 347,127 340,123 333,127 335,120 330,116 337,116" fill="#eab308"/>
+      <polygon points="360,110 363,116 370,116 365,120 367,127 360,123 353,127 355,120 350,116 357,116" fill="#eab308"/>
+      
+      <!-- 3 stars for Phase 3 -->
+      <polygon points="580,90 583,96 590,96 585,100 587,107 580,103 573,107 575,100 570,96 577,96" fill="#ef4444"/>
+      <polygon points="600,90 603,96 610,96 605,100 607,107 600,103 593,107 595,100 590,96 597,96" fill="#ef4444"/>
+      <polygon points="620,90 623,96 630,96 625,100 627,107 620,103 613,107 615,100 610,96 617,96" fill="#ef4444"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" fill="none">
+  <defs>
+    <filter id="sketch2">
+      <feTurbulence type="turbulence" baseFrequency="0.015" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.8" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  
+  <g filter="url(#sketch2)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Central circle path (invisible, for reference) -->
+    
+    <!-- EXPLORE - Top (12 o'clock) -->
+    <g>
+      <circle cx="200" cy="80" r="45" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+      <!-- Magnifying glass icon -->
+      <circle cx="195" cy="75" r="15" stroke="#e5e7eb" stroke-width="2"/>
+      <line x1="206" y1="86" x2="218" y2="98" stroke="#e5e7eb" stroke-width="3"/>
+      <text x="200" y="115" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">EXPLORE</text>
+    </g>
+    
+    <!-- Arrow: EXPLORE → BACKTEST -->
+    <path d="M240 100 Q280 120 290 160" stroke="#94a3b8" stroke-width="2" fill="none"/>
+    <polygon points="295,165 285,160 290,150" fill="#94a3b8"/>
+    
+    <!-- BACKTEST - Right (3 o'clock) -->
+    <g>
+      <circle cx="320" cy="200" r="45" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+      <!-- Clock/history icon -->
+      <circle cx="320" cy="195" r="16" stroke="#e5e7eb" stroke-width="2"/>
+      <line x1="320" y1="195" x2="320" y2="185" stroke="#e5e7eb" stroke-width="2"/>
+      <line x1="320" y1="195" x2="328" y2="200" stroke="#e5e7eb" stroke-width="2"/>
+      <!-- Rewind arrow -->
+      <path d="M308 205 L302 195 L308 185" stroke="#e5e7eb" stroke-width="1.5" fill="none"/>
+      <text x="320" y="235" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">BACKTEST</text>
+    </g>
+    
+    <!-- Arrow: BACKTEST → VALIDATE -->
+    <path d="M290 245 Q270 290 230 310" stroke="#94a3b8" stroke-width="2" fill="none"/>
+    <polygon points="225,315 235,310 230,300" fill="#94a3b8"/>
+    
+    <!-- VALIDATE - Bottom (6 o'clock) -->
+    <g>
+      <circle cx="200" cy="320" r="45" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+      <!-- Checkmark icon -->
+      <path d="M180 315 L195 330 L220 300" stroke="#e5e7eb" stroke-width="3" fill="none"/>
+      <text x="200" y="355" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">VALIDATE</text>
+    </g>
+    
+    <!-- Arrow: VALIDATE → LEARN -->
+    <path d="M160 300 Q120 280 105 245" stroke="#94a3b8" stroke-width="2" fill="none"/>
+    <polygon points="100,240 110,245 115,235" fill="#94a3b8"/>
+    
+    <!-- LEARN - Left (9 o'clock) -->
+    <g>
+      <circle cx="80" cy="200" r="45" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+      <!-- Brain/lightbulb icon -->
+      <path d="M70 185 Q80 175 90 185 Q100 175 95 190 Q100 200 90 205 Q95 215 80 215 Q65 215 70 205 Q60 200 65 190 Q60 175 70 185" stroke="#e5e7eb" stroke-width="2" fill="none"/>
+      <!-- Lightbulb rays -->
+      <line x1="65" y1="178" x2="60" y2="170" stroke="#22d3ee" stroke-width="1.5"/>
+      <line x1="95" y1="178" x2="100" y2="170" stroke="#22d3ee" stroke-width="1.5"/>
+      <text x="80" y="235" text-anchor="middle" fill="#e5e7eb" font-size="11" font-family="system-ui">LEARN</text>
+    </g>
+    
+    <!-- Arrow: LEARN → EXPLORE (completing the loop) -->
+    <path d="M110 155 Q130 120 160 100" stroke="#94a3b8" stroke-width="2" fill="none"/>
+    <polygon points="165,95 155,100 160,110" fill="#94a3b8"/>
+    
+    <!-- Center: Ralph paw print -->
+    <g stroke="#22d3ee" stroke-width="1.5" fill="#22d3ee" opacity="0.6">
+      <ellipse cx="200" cy="190" rx="12" ry="15"/>
+      <circle cx="182" cy="175" r="6"/>
+      <circle cx="218" cy="175" r="6"/>
+      <circle cx="175" cy="190" r="5"/>
+      <circle cx="225" cy="190" r="5"/>
+    </g>
+    
+    <!-- Small sparkles -->
+    <g stroke="#22d3ee" stroke-width="1">
+      <path d="M250 80 L250 70 M245 75 L255 75"/>
+      <path d="M355 200 L355 190 M350 195 L360 195"/>
+      <path d="M250 330 L250 340 M245 335 L255 335"/>
+      <path d="M45 200 L45 190 M40 195 L50 195"/>
+    </g>
+  </g>
+</svg>

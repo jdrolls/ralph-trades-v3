@@ -5,7 +5,8 @@ import { useRouter } from 'next/navigation';
 import { Category, CategoryVariant, api } from '@/lib/api';
 import ParameterRangeBar from './ParameterRangeBar';
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+// Use relative URLs - Next.js rewrites proxy /api/* to the Hono API server
+const API_URL = '';
 
 interface CategoryExpandedProps {
   category: Category;

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- BB Squeeze - Compression spring ready to pop -->
+  <defs>
+    <filter id="sketchBB">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchBB)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Compressed spring/bands -->
+    <path d="M10 25 Q15 22 20 28 Q25 22 28 28" stroke="#e5e7eb" stroke-width="1.5" fill="none"/>
+    <path d="M10 35 Q15 38 20 32 Q25 38 28 32" stroke="#e5e7eb" stroke-width="1.5" fill="none"/>
+    <!-- Squeeze zone (narrow) -->
+    <rect x="28" y="26" width="8" height="8" stroke="#22d3ee" stroke-width="2" fill="#22d3ee" fill-opacity="0.2"/>
+    <!-- Expansion/pop -->
+    <path d="M36 27 L42 15 L48 12" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+    <path d="M36 33 L42 45 L48 48" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+    <!-- Pop arrows -->
+    <polygon points="50,10 44,14 48,18" fill="#22d3ee"/>
+    <polygon points="50,50 44,46 48,42" fill="#22d3ee"/>
+    <!-- Energy dots -->
+    <circle cx="32" cy="30" r="2" fill="#22d3ee"/>
+  </g>
+</svg>

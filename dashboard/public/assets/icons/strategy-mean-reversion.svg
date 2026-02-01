@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Mean Reversion - Rubber band/boomerang snapping back -->
+  <defs>
+    <filter id="sketchMR">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchMR)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Mean line -->
+    <line x1="10" y1="30" x2="50" y2="30" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="3,2"/>
+    <!-- Price stretched away -->
+    <path d="M15 30 Q20 15 30 12" stroke="#e5e7eb" stroke-width="2" fill="none"/>
+    <!-- Snap back arrow -->
+    <path d="M30 12 Q35 20 35 28" stroke="#22d3ee" stroke-width="2.5" fill="none"/>
+    <polygon points="35,30 31,24 39,24" fill="#22d3ee"/>
+    <!-- Stretched rubber band visualization -->
+    <path d="M25 42 Q30 48 35 42" stroke="#22d3ee" stroke-width="1.5" fill="none"/>
+    <circle cx="25" cy="42" r="3" stroke="#e5e7eb" stroke-width="1.5" fill="none"/>
+    <circle cx="35" cy="42" r="3" stroke="#e5e7eb" stroke-width="1.5" fill="none"/>
+  </g>
+</svg>

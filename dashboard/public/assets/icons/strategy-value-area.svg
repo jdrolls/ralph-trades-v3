@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 60 60" fill="none">
+  <!-- Value Area - Bell curve with highlighted zone -->
+  <defs>
+    <filter id="sketchVA">
+      <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="2" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="0.5" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+  <g filter="url(#sketchVA)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Bell curve -->
+    <path d="M8 50 Q15 48 20 40 Q25 25 30 15 Q35 25 40 40 Q45 48 52 50" 
+          stroke="#e5e7eb" stroke-width="2" fill="none"/>
+    <!-- Value area shading (middle 70%) -->
+    <path d="M20 40 Q25 25 30 15 Q35 25 40 40 L40 50 L20 50 Z" 
+          stroke="#22d3ee" stroke-width="1.5" fill="#22d3ee" fill-opacity="0.2"/>
+    <!-- VAH/VAL markers -->
+    <line x1="20" y1="40" x2="20" y2="52" stroke="#22d3ee" stroke-width="1.5"/>
+    <line x1="40" y1="40" x2="40" y2="52" stroke="#22d3ee" stroke-width="1.5"/>
+    <!-- POC line -->
+    <line x1="30" y1="15" x2="30" y2="52" stroke="#22d3ee" stroke-width="1.5" stroke-dasharray="2,2"/>
+  </g>
+</svg>
