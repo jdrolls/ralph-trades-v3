@@ -11,6 +11,12 @@ RALPH_PHASE2_WEIGHT=0.6   # PA Builder (prioritized)
 RALPH_PHASE3_WEIGHT=0.2   # Income (sustainable)
 ```
 
+### 🐛 Engine Bug Fixes
+- **Fixed:** Strategy lookup using full name ("Opening Range Breakout") instead of ID ("orb")
+- **Fixed:** Timeframe not preserved after `pop()` - optimizer.record() received None
+- **Fixed:** 279 corrupted optimizer states with invalid `base_timeframe` values cleared
+- **Added:** In-memory data caching in DataLoader to reduce disk I/O
+
 ### 🐛 Dashboard Fixes
 - **Fixed:** NaN% and NaNd in leaderboard Pass Rate and Avg Days columns
 - **Fixed:** P1/P2/P3 tabs now show filtered results correctly
@@ -18,8 +24,9 @@ RALPH_PHASE3_WEIGHT=0.2   # Income (sustainable)
 - **Root Cause:** V3.8 migration replaced `category_leaderboard` view with simplified version missing phase columns
 
 ### 📁 Files Changed
+- `engine/src/main.py` - Strategy ID lookup fix, timeframe validation/preservation
+- `engine/src/data/loader.py` - Added `_data_cache` for in-memory caching
 - `engine/src/config.py` - Added `RALPH_PHASE1/2/3_WEIGHT` env vars
-- `engine/src/main.py` - Uses configurable PhaseWeights
 - `api/src/index.ts` - Fixed variants endpoint to use `base_timeframe` column
 - `scripts/migrate_v3-8-1_fix_category_view.sql` - Restored full category view
 

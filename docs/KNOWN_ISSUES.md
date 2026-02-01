@@ -406,3 +406,16 @@ When documenting a new issue, include:
 4. **Prevention:** How to avoid in future
 
 Add to this document and commit.
+
+---
+
+## When Fixing Bugs
+
+**IMPORTANT:** When you fix a bug, immediately:
+
+1. Add it to the **Fixed Issues** section above (most recent first)
+2. Update `CHANGELOG.md` with the fix
+3. Bump version in `docs/INDEX.md` and `AGENTS.md` if doing a release
+4. Commit both docs and code changes together
+
+This prevents knowledge loss and helps future debugging.
