@@ -1,8 +1,8 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.8.1 (Timeframe Exploration + Phase Weights)  
+**Version:** 3.8.2 (Performance Optimization)  
 **Status:** Production Ready  
-**Last Updated:** 2026-01-31
+**Last Updated:** 2026-02-01
 
 ---
 
@@ -18,7 +18,17 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.8.1 - Phase Weight Configuration (Current)
+### V3.8.2 - Performance Optimization (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Parquet Cache** | 40x faster data loading (~12s → ~0.3s per instrument) |
+| **Vectorized TZ** | Session close detection moved from O(n) per-bar to O(n) one-time |
+| **In-Memory Cache** | DataLoader caches loaded data between runs |
+| **6 Workers** | Increased from 5 to 6 parallel workers (matching VPS cores) |
+| **~80s/run** | Average execution time including full Apex evaluation |
+
+### V3.8.1 - Phase Weight Configuration (Inherited)
 
 | Feature | Description |
 |---------|-------------|
@@ -124,9 +134,9 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - **V3.7:** Multi-timeframe data loading and resampling
 
 **Performance:**
-- **Single worker:** 3.5-4.5 backtests/second
-- **5 parallel workers:** ~30 backtests/second (9x throughput)
-- 150-200ms per backtest (including Apex simulation)
+- **6 parallel workers:** ~2.6 runs/minute throughput
+- **~80 seconds per run** (including full Apex simulation with multiple contract sizes)
+- **Data loading:** ~0.3s per instrument (from parquet cache, 40x faster than CSV)
 - Runs continuously 24/7
 
 **Tech Stack:**

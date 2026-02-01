@@ -14,8 +14,7 @@ Data is stored in UTC, so we must convert before comparing to ET session close t
 import pandas as pd
 import numpy as np
 import structlog
-from typing import Dict, Any, Tuple, Set
-from datetime import time
+from typing import Dict, Any, Tuple
 import pytz
 
 log = structlog.get_logger()
@@ -137,33 +136,35 @@ class VectorizedBacktester:
         entry_price = 0.0
         entry_idx = 0
 
-        # Pre-calculate session close bars for each date
-        # This is a cache: date_str -> list of bar indices at or after session close
-        session_close_cache: Dict[str, int] = {}
+        # V3.8.2: Pre-compute session close flags VECTORIZED (huge speedup!)
+        # Convert entire datetime index to Eastern Time once, then compute flags
+        times_idx = pd.DatetimeIndex(times)
+        if times_idx.tzinfo is None:
+            times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+        else:
+            times_et = times_idx.tz_convert(EASTERN_TZ)
+
+        # Extract hours and minutes as numpy arrays
+        hours = times_et.hour.values
+        minutes = times_et.minute.values
+        dates = times_et.strftime("%Y-%m-%d").values
+
+        # Pre-compute session close flags for each bar
+        # Default: after 16:59 ET
+        is_session_close_arr = (hours > SESSION_CLOSE_HOUR) | (
+            (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
+        )
+
+        # Handle holiday early closes
+        for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
+            mask = dates == date_str
+            if mask.any():
+                is_session_close_arr[mask] = (hours[mask] > close_h) | (
+                    (hours[mask] == close_h) & (minutes[mask] >= close_m)
+                )
 
         while i < n - 1:  # Stop one bar early to allow exit check
-            bar_time = pd.Timestamp(times[i])
-
-            # V3.6.1: Convert UTC timestamp to Eastern Time for session close check
-            # Data is stored in UTC, session close is 4:59 PM ET
-            if bar_time.tzinfo is None:
-                # If no timezone, assume UTC (DataBento data)
-                bar_time_utc = bar_time.tz_localize("UTC")
-            else:
-                bar_time_utc = bar_time.tz_convert("UTC")
-
-            bar_time_et = bar_time_utc.tz_convert(EASTERN_TZ)
-            bar_date_str = bar_time_et.strftime("%Y-%m-%d")
-            bar_hour = bar_time_et.hour
-            bar_minute = bar_time_et.minute
-
-            # Get session close time for this date
-            close_hour, close_minute = get_session_close_time(bar_date_str)
-
-            # Check if this bar is at or after session close
-            is_session_close = (bar_hour > close_hour) or (
-                bar_hour == close_hour and bar_minute >= close_minute
-            )
+            is_session_close = is_session_close_arr[i]
 
             # Skip entry signals after session close time
             if is_session_close and position == 0:

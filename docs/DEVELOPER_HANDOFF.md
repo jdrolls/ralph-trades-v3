@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Developer Handoff Guide
 
-**Date:** 2026-01-31  
-**Version:** 3.8.0 (Timeframe Exploration)  
+**Date:** 2026-02-01  
+**Version:** 3.8.2 (Performance Optimization)  
 **Status:** Production Ready
 
 ---
@@ -21,12 +21,14 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
    - Apex Potential Score (0-300) continuous optimization
    - Deflated Sharpe Ratio validation
    - Data Lake (Parquet storage)
+   - **V3.8.2:** Parquet cache for 40x faster data loading
 
 2. **Multi-Timeframe Support (V3.7-3.8)**
    - On-the-fly resampling (1m to 2m, 5m, 10m, 15m, 30m, 60m)
    - 10 strategies (9 single-TF + 1 multi-TF)
    - **V3.8:** Automatic timeframe exploration (1m, 5m, 15m)
    - Dashboard timeframe display everywhere
+   - **V3.8.2:** Vectorized session close detection (~45% faster)
 
 3. **Database Schema**
    - 12 tables with full ORM models
@@ -221,5 +223,5 @@ ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph
 
 ---
 
-**Version:** 3.8.0  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2  
+**Last Updated:** 2026-02-01

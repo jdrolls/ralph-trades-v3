@@ -1,8 +1,8 @@
 # Ralph V3 - Apex Integration
 
 **Status:** DEPLOYED  
-**Version:** 3.8.1  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2  
+**Last Updated:** 2026-02-01
 
 ---
 
@@ -159,11 +159,11 @@ WHERE apex_potential_score IS NULL;
 
 ## Performance Impact
 
-| Metric | Without Apex | With Apex |
-|--------|--------------|-----------|
-| Backtests/second | ~5.0 | ~4.0 |
-| Time per backtest | ~100ms | ~200ms |
-| Apex overhead | 0ms | ~100ms |
+| Metric | V3.8.2 Performance |
+|--------|-------------------|
+| Full run with Apex | ~80 seconds |
+| Runs per minute | ~2.6 (6 workers) |
+| Data loading | ~0.3s (parquet cache) |
 
 The Apex simulator is highly optimized with Numba JIT compilation.
 

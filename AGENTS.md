@@ -1,16 +1,16 @@
-# Ralph Trades V3.8.1 - AI Agent Entry Point
+# Ralph Trades V3.8.2 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.8.1 (Timeframe Exploration + Phase Weights)  
-> **Updated:** 2026-01-31  
+> **Version:** 3.8.2 (Performance Optimization)  
+> **Updated:** 2026-02-01  
 > **Status:** ACTIVE - Production Ready
 
 ---
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.8.1 "Timeframe Exploration + Phase Weights" - **ACTIVE**
+1. **Current Version:** V3.8.2 "Performance Optimization" - **ACTIVE**
 2. **Version Plan:** [`PLAN_v3-8.md`](./PLAN_v3-8.md) - V3.8 implementation details
 3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
@@ -26,7 +26,30 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 ---
 
-## V3.8.1 New Features (Phase Weight Configuration)
+## V3.8.2 New Features (Performance Optimization)
+
+### 40x Faster Data Loading
+Parquet cache converts NinjaTrader CSV exports to parquet on first load:
+- Before: ~12s per instrument load
+- After: ~0.3s from cache
+- Cache location: `engine/data/nt_exports/cache/*.parquet`
+
+### Vectorized Session Close Detection
+Pre-compute session close flags once instead of per-bar:
+- Moved from O(n) per-bar to O(n) one-time vectorized operation
+- ~45% reduction in average execution time
+
+### In-Memory Data Caching
+`DataLoader._data_cache` holds loaded data between runs, reducing disk I/O.
+
+### Updated Throughput
+- **Actual throughput:** ~2.6 runs/minute with 6 workers
+- **Avg execution time:** ~80s per full run (including Apex evaluation)
+- **Workers:** Increased from 5 to 6 (matching VPS cores)
+
+---
+
+## V3.8.1 Features (Phase Weight Configuration)
 
 ### Configurable Phase Prioritization
 Most winning strategies are good in Phase 1 but not Phase 2 or 3. V3.8.1 adds environment variables to prioritize specific phases:
@@ -284,7 +307,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.8.1** | 2026-01-31 | Phase weight config, dashboard fixes |
+| **V3.8.2** | 2026-02-01 | Performance optimization (parquet cache, vectorized TZ) |
+| V3.8.1 | 2026-01-31 | Phase weight config, dashboard fixes |
 | V3.8.0 | 2026-01-31 | Timeframe exploration |
 | V3.7.0 | 2026-01-31 | Multi-timeframe support |
 | V3.6.1 | 2026-01-28 | Category leaderboard fix |

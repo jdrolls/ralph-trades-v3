@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.8.1  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2  
+**Last Updated:** 2026-02-01
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
 
@@ -13,7 +13,7 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 |--------|---------|
 | SSH to VPS | `ssh dora` |
 | Check if running | `ps aux \| grep coordinator` |
-| Start engine (production) | `python3 -m src.coordinator --workers 4` |
+| Start engine (production) | `python3 -m src.coordinator --workers 6` |
 | Stop engine | `pkill -f coordinator && pkill -f 'src.main'` |
 | View logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
@@ -74,26 +74,26 @@ echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' >
 
 ## Starting the Engine
 
-### Production Start (V3.8.1 with Phase Weights)
+### Production Start (V3.8.2 with Performance Optimizations)
 
 ```bash
 ssh dora
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
 
-# Standard start (equal phase weights)
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+# Standard start (6 workers - matches VPS cores)
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > /tmp/ralph-coordinator.log 2>&1 &
 
 # With Phase 2 priority (recommended for Apex PA Builder focus)
 POSTGRES_PASSWORD='ralph' RALPH_TIMEFRAME_EXPLORATION=true \
   RALPH_PHASE1_WEIGHT=0.2 RALPH_PHASE2_WEIGHT=0.6 RALPH_PHASE3_WEIGHT=0.2 \
-  nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+  nohup python3 -m src.coordinator --workers 6 > /tmp/ralph-coordinator.log 2>&1 &
 ```
 
 ### Verify Start
 
 ```bash
-# Check processes (should see 1 coordinator + 5 workers)
+# Check processes (should see 1 coordinator + 6 workers)
 ps aux | grep coordinator | grep -v grep
 
 # Check logs

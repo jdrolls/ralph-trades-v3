@@ -14,7 +14,7 @@ app.use('*', cors());
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', version: '3.8.1' }));
+app.get('/health', (c) => c.json({ status: 'ok', version: '3.8.2' }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STATS

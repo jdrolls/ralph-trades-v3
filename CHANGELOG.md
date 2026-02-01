@@ -1,5 +1,37 @@
 # Ralph Trades V3 - Changelog
 
+## [3.8.2] - 2026-02-01 - Performance Optimization
+
+### ⚡ Major Performance Improvements
+Comprehensive optimization pass reducing average execution time by ~45%.
+
+| Optimization | Before | After | Improvement |
+|--------------|--------|-------|-------------|
+| Data loading (parquet cache) | ~12s | ~0.3s | **40x faster** |
+| Session close checks | O(n) per-bar | O(n) one-time | Vectorized |
+| Memory usage | Reload per run | In-memory cache | Reduced I/O |
+
+### Added
+- **Parquet cache** in `engine/src/data/loader.py` - Converts NT exports to parquet on first load
+- **In-memory data cache** - `DataLoader._data_cache` holds loaded data between runs
+- **Vectorized TZ conversion** in `engine/src/backtest/vectorized.py` - Pre-computes session close flags
+
+### Changed
+- **Coordinator workers** - Increased from 5 to 6 workers (matching VPS cores)
+- **systemd service** - Updated `scripts/ralph-engine.service` for 6 workers
+
+### Performance Results
+- Avg execution time: ~130s → ~80s per full run (including Apex evaluation)
+- Throughput: ~2.6 runs/minute with 6 parallel workers
+- Data loading: 40x faster after initial cache build
+
+### 📁 Files Changed
+- `engine/src/data/loader.py` - Parquet cache + in-memory caching
+- `engine/src/backtest/vectorized.py` - Vectorized session close detection
+- `scripts/ralph-engine.service` - 6 workers via systemd
+
+---
+
 ## [3.8.1] - 2026-01-31 - Phase Weight Configuration
 
 ### ⚙️ Configurable Phase Prioritization
@@ -209,6 +241,6 @@ Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustnes
 
 ---
 
-**Current Version:** 3.8.1  
+**Current Version:** 3.8.2  
 **Status:** ✅ Live & Operational  
-**Date:** 2026-01-31
+**Date:** 2026-02-01

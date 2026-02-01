@@ -1,7 +1,7 @@
 # Winner Model - Field Reference
 
-**Version:** 3.8.1  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2  
+**Last Updated:** 2026-02-01
 
 ## Status Fields (IMPORTANT: Two Different Fields!)
 

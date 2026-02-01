@@ -1,7 +1,7 @@
-# Ralph Trades V3.8.1 Documentation Index
+# Ralph Trades V3.8.2 Documentation Index
 
-**Version:** 3.8.1 "Timeframe Exploration + Phase Weights"  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2 "Performance Optimization"  
+**Last Updated:** 2026-02-01
 
 ---
 
@@ -12,6 +12,20 @@
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [../PLAN_v3-8.md](../PLAN_v3-8.md) | V3.8 implementation plan |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.8.2 Features (Performance Optimization)
+
+**NEW:** Major performance improvements reducing average execution time by ~45%.
+
+| Feature | Description |
+|---------|-------------|
+| **Parquet Cache** | 40x faster data loading (~12s → ~0.3s per instrument) |
+| **Vectorized TZ** | Session close detection O(n) per-bar → O(n) one-time |
+| **In-Memory Cache** | DataLoader caches loaded data between runs |
+| **6 Workers** | Increased from 5 to 6 parallel workers |
+| **~80s/run** | Average execution time including Apex evaluation |
 
 ---
 

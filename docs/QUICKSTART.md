@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.8.1 (Timeframe Exploration)  
-**Last Updated:** 2026-01-31
+**Version:** 3.8.2 (Performance Optimization)  
+**Last Updated:** 2026-02-01
 
 ---
 
@@ -23,11 +23,12 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.8.0 (Timeframe Exploration) |
+| Version | V3.8.2 (Performance Optimization) |
 | Total Strategies | 10 |
 | Timeframes Explored | 1m, 5m, 15m |
-| Engine Workers | 4-5 parallel |
-| Speed | ~30 runs/second |
+| Engine Workers | 6 parallel |
+| Throughput | ~2.6 runs/minute (~80s per full run) |
+| Data Loading | ~0.3s (40x faster via parquet cache) |
 
 ---
 

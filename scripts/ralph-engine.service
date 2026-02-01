@@ -13,8 +13,9 @@ Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
 
-# Use the virtual environment's Python
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.main
+# V3.8.2: Use coordinator for parallel workers (6 cores = 6 workers)
+# The coordinator spawns worker processes that each run backtests
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 6
 
 # Restart policy - auto-restart on crash
 Restart=always
@@ -24,9 +25,9 @@ RestartSec=10
 StandardOutput=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 StandardError=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 
-# Resource limits
+# Resource limits - coordinator needs more memory for 6 workers
 Nice=5
-MemoryMax=4G
+MemoryMax=8G
 
 [Install]
 WantedBy=multi-user.target

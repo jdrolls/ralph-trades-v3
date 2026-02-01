@@ -1,7 +1,7 @@
 # Strategy Page Documentation
 
-**Version:** 3.8.1  
-**Last Updated:** 2026-01-31  
+**Version:** 3.8.2  
+**Last Updated:** 2026-02-01  
 **Status:** DEPLOYED
 
 Documentation for the individual strategy detail pages in the Ralph Trades dashboard.
@@ -168,15 +168,17 @@ Generates NinjaTrader C# strategy code.
 - Configurable parameters
 - Proper NinjaScript structure
 
-**Supported strategies (8 with full logic):**
+**Supported strategies (10 with full logic):**
 - donchian (Donchian Channel Breakout)
 - trend (EMA Crossover)
+- trend_mtf (EMA with MTF confirmation)
 - mr (RSI Mean Reversion)
-- orb (Opening Range Breakout - template)
+- orb (Opening Range Breakout)
 - keltner (Keltner Channel)
 - bb_squeeze (Bollinger Band Squeeze)
 - stochastic_pop (Stochastic Pop)
 - session_momentum (Session High/Low + Momentum)
+- va (Value Area Reversion)
 
 **V3.5.2 Enhancements:**
 - All required using declarations (20 namespaces)
