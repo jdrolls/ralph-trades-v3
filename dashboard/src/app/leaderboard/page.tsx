@@ -239,6 +239,22 @@ export default function LeaderboardPage() {
       ),
     },
     {
+      key: 'base_timeframe',
+      label: 'TF',
+      render: (value, row) => {
+        const tf = row.required_timeframes?.length > 1 
+          ? row.required_timeframes.join('+') 
+          : String(value || '1m');
+        return (
+          <span className={`font-mono text-xs px-1.5 py-0.5 rounded ${
+            tf.includes('+') ? 'bg-purple-500/20 text-purple-400' : 'bg-ralph-bg text-ralph-muted'
+          }`}>
+            {tf}
+          </span>
+        );
+      },
+    },
+    {
       key: 'optimization_score',
       label: 'Score',
       align: 'right',

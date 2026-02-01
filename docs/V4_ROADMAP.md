@@ -1,8 +1,21 @@
 # Ralph Trades V4 - Future Enhancements
 
-**Version:** 1.0.0  
+**Version:** 1.1.0  
 **Created:** 2026-01-21  
+**Updated:** 2026-01-31  
 **Status:** PLANNED - Not yet implemented
+
+---
+
+## Completed from Original Roadmap
+
+The following items from the original V4 roadmap have been implemented:
+
+| Feature | Completed In | Notes |
+|---------|--------------|-------|
+| **Multi-timeframe analysis** | V3.7.0 | On-the-fly resampling, 7 timeframes (1m-60m) |
+
+---
 
 ---
 

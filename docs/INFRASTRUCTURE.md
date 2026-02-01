@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.4.3 - January 2026)**
+**Current Architecture (V3.6.1 - January 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -48,18 +48,18 @@ cd api
 ~/.bun/bin/bun run src/index.ts   # Start API (port 4000)
 ```
 
-**Engine (Single Worker - Legacy):**
+**Engine (Single Worker - Legacy, discovery only):**
 ```bash
 cd engine
 source .venv/bin/activate
 POSTGRES_PASSWORD='ralph' python3 -m src.main
 ```
 
-**Engine (Parallel Workers - V3.4.3 Recommended):**
+**Engine (Coordinator - Recommended, auto-refinement):**
 ```bash
 cd engine
 source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 4
 ```
 
 ### Background Processes (Production)
@@ -72,11 +72,11 @@ nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &
 # API
 nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &
 
-# Engine (Single Worker - Legacy)
+# Engine (Single Worker - Legacy, discovery only)
 POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
 
-# Engine (Parallel Workers - V3.4.3 Recommended)
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &
+# Engine (Coordinator - Recommended, auto-refinement)
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 4 > engine.log 2>&1 &
 ```
 
 ### Database Management
@@ -111,11 +111,81 @@ rm -rf .next                    # Clear old build
 Running `bun run dev` in production causes 400 errors on JS chunks.
 
 ### Environment Variables
-Dashboard requires `NEXT_PUBLIC_API_URL` at BUILD time:
+
+**V3.6.1 Update:** Dashboard now uses relative URLs with Next.js rewrites. The `NEXT_PUBLIC_API_URL` environment variable is no longer needed for production.
+
+For local development without rewrites:
 ```bash
-# Set in dashboard/.env.local
-NEXT_PUBLIC_API_URL=http://69.30.247.103:4000
+# Set in dashboard/.env.local (local dev only)
+NEXT_PUBLIC_API_URL=http://localhost:4000
 ```
+
+In production, API calls go through Next.js rewrites (`/api/*` → `localhost:4000/api/*`).
+
+## Cloudflare Tunnel (External Access)
+
+The dashboard is exposed to the internet via Cloudflare Tunnel, not direct port exposure.
+
+**Public URL:** `https://ralph.rhds.dev`
+
+### How It Works
+
+```
+Internet → Cloudflare → cloudflared (VPS) → localhost:3000 (Dashboard)
+                                          ↓
+                          Next.js rewrites → localhost:4000 (API)
+```
+
+1. **Cloudflare Tunnel** routes `ralph.rhds.dev` to VPS port 3000 (Dashboard only)
+2. **Next.js rewrites** proxy `/api/*` requests to localhost:4000 (Hono API)
+3. **API runs internally** on port 4000, never exposed to internet directly
+
+### Configuration Files
+
+**Cloudflare Tunnel Config** (`~/.cloudflared/config.yml` on VPS):
+```yaml
+tunnel: 9a77d8e7-7451-4fe7-b5b3-ac9cea95d93e
+credentials-file: /home/administrator/.cloudflared/9a77d8e7-7451-4fe7-b5b3-ac9cea95d93e.json
+ingress:
+  - hostname: ralph.rhds.dev
+    service: http://localhost:3000
+  - service: http_status:404
+```
+
+**Next.js Rewrites** (`dashboard/next.config.js`):
+```javascript
+async rewrites() {
+  return [
+    {
+      source: '/api/:path*',
+      destination: 'http://localhost:4000/api/:path*',
+    },
+  ]
+}
+```
+
+### Managing the Tunnel
+
+```bash
+# Check tunnel status
+ssh dora "systemctl status cloudflared"
+
+# Restart tunnel
+ssh dora "sudo systemctl restart cloudflared"
+
+# View tunnel logs
+ssh dora "journalctl -u cloudflared -f"
+```
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| Dashboard shows "Engine Stopped" | API not running or Next.js not rebuilt | Rebuild dashboard, restart API |
+| 404 on `/api/*` routes | Next.js running in dev mode or old build | Run `bun run build` then `bun run start` |
+| Site unreachable | Cloudflared service down | `sudo systemctl restart cloudflared` |
+
+---
 
 ## "Gotchas" to Avoid
 

@@ -1,7 +1,8 @@
 """Stochastic Pop Momentum Strategy."""
 
 import pandas as pd
-from . import BaseStrategy
+from typing import Dict, Union
+from . import BaseStrategy, extract_df
 
 
 class StochasticPopStrategy(BaseStrategy):
@@ -27,8 +28,12 @@ class StochasticPopStrategy(BaseStrategy):
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
 
-    def generate_signals(self, df: pd.DataFrame, params: dict) -> pd.DataFrame:
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
         """Generate stochastic pop momentum signals."""
+        df = extract_df(data, "1m")
+
         close = df["Close"]
         high = df["High"]
         low = df["Low"]

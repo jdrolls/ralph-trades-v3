@@ -1,7 +1,7 @@
 # Extending Ralph Trades V3
 
-**Version:** 3.5.2  
-**Last Updated:** 2026-01-26
+**Version:** 3.7 (Multi-Timeframe)  
+**Last Updated:** 2026-01-31
 
 This document explains how to extend the Ralph Trades V3 system with new instruments, strategy types, market regimes, and NinjaScript exports.
 
@@ -9,11 +9,317 @@ This document explains how to extend the Ralph Trades V3 system with new instrum
 
 ## Table of Contents
 
-1. [Adding a New Instrument](#adding-a-new-instrument)
-2. [Adding a New Strategy Type](#adding-a-new-strategy-type)
-3. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
-4. [Adding a New Regime](#adding-a-new-regime)
-5. [Adding a New Research Source](#adding-a-new-research-source)
+1. [Adding a New Strategy Type](#adding-a-new-strategy-type)
+2. [Adding a Multi-Timeframe Strategy](#adding-a-multi-timeframe-strategy) **(NEW in V3.7)**
+3. [Adding a New Instrument](#adding-a-new-instrument)
+4. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
+5. [Adding a New Regime](#adding-a-new-regime)
+6. [Adding a New Research Source](#adding-a-new-research-source)
+
+---
+
+## Adding a New Strategy Type
+
+### Prerequisites
+
+Before adding a strategy type, you need:
+- Clear entry and exit logic
+- Defined parameter schema with valid ranges
+- Implementation in Python
+
+### Step 1: Create the Strategy File
+
+Create a new file in `engine/src/strategies/`:
+
+```python
+# engine/src/strategies/your_strategy.py
+
+from typing import Dict, Union
+import pandas as pd
+from . import BaseStrategy, extract_df
+
+class YourStrategy(BaseStrategy):
+    """Your strategy description."""
+    
+    name = "your_strategy"
+    category = "mean_reversion"  # breakout, trend_following, volatility, momentum, time_based
+    required_timeframes = ["1m"]  # Single timeframe for basic strategies
+    
+    parameter_schema = {
+        "rsi_length": {
+            "type": "int",
+            "min": 7,
+            "max": 21,
+            "default": 14,
+            "description": "RSI lookback period"
+        },
+        "oversold": {
+            "type": "int",
+            "min": 20,
+            "max": 35,
+            "default": 30,
+            "description": "Oversold threshold"
+        },
+        "overbought": {
+            "type": "int",
+            "min": 65,
+            "max": 80,
+            "default": 70,
+            "description": "Overbought threshold"
+        },
+        "tp_ticks": {
+            "type": "int",
+            "min": 50,
+            "max": 500,
+            "description": "Take profit in ticks"
+        },
+        "sl_ticks": {
+            "type": "int",
+            "min": 50,
+            "max": 500,
+            "description": "Stop loss in ticks"
+        }
+    }
+    
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
+        """
+        Generate trading signals.
+        
+        Args:
+            data: DataFrame (single TF) or dict of DataFrames (multi-TF)
+            params: Strategy parameters
+            
+        Returns:
+            DataFrame with entry_long, entry_short columns indexed on 1m bars
+        """
+        # Use extract_df for backward compatibility
+        df = extract_df(data)
+        
+        # Calculate indicators
+        delta = df['close'].diff()
+        gain = delta.where(delta > 0, 0).rolling(window=params['rsi_length']).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=params['rsi_length']).mean()
+        rs = gain / loss.replace(0, 1e-10)
+        rsi = 100 - (100 / (1 + rs))
+        
+        # Generate signals
+        entries_long = (rsi.shift(1) > params['oversold']) & (rsi <= params['oversold'])
+        entries_short = (rsi.shift(1) < params['overbought']) & (rsi >= params['overbought'])
+        
+        return pd.DataFrame({
+            'entry_long': entries_long,
+            'entry_short': entries_short,
+        }, index=df.index)
+```
+
+### Step 2: Register in Strategy Registry
+
+Update `engine/src/strategies/__init__.py`:
+
+```python
+from .your_strategy import YourStrategy
+
+STRATEGY_REGISTRY = {
+    # ... existing strategies
+    "your_strategy": YourStrategy(),
+}
+```
+
+### Step 3: Insert into Database
+
+```sql
+INSERT INTO strategy_types (
+    id,
+    name,
+    description,
+    category,
+    parameter_schema
+) VALUES (
+    'your_strategy',
+    'Your Strategy Name',
+    'Description of what the strategy does.',
+    'mean_reversion',
+    '{
+        "rsi_length": {"type": "int", "min": 7, "max": 21, "default": 14},
+        "oversold": {"type": "int", "min": 20, "max": 35, "default": 30},
+        "overbought": {"type": "int", "min": 65, "max": 80, "default": 70},
+        "tp_ticks": {"type": "int", "min": 50, "max": 500},
+        "sl_ticks": {"type": "int", "min": 50, "max": 500}
+    }'::jsonb
+);
+```
+
+### Verification Checklist
+
+- [ ] Strategy file created in `engine/src/strategies/`
+- [ ] Strategy registered in `STRATEGY_REGISTRY`
+- [ ] Strategy appears in `SELECT * FROM strategy_types`
+- [ ] `get_strategy('your_strategy')` returns the instance
+- [ ] Backtest runs successfully with default parameters
+- [ ] Bayesian optimizer can suggest parameters
+- [ ] Dashboard shows strategy in heatmap rows
+
+---
+
+## Adding a Multi-Timeframe Strategy
+
+**NEW in V3.7:** Strategies can now use multiple timeframes derived from 1-minute data.
+
+### Available Timeframes
+
+| Timeframe | Pandas Freq | Bar Count (NQ) |
+|-----------|-------------|----------------|
+| 1m | 1min | 755,750 |
+| 2m | 2min | 377,860 |
+| 5m | 5min | 151,954 |
+| 10m | 10min | 76,050 |
+| 15m | 15min | 51,131 |
+| 30m | 30min | 25,659 |
+| 60m | 60min | 13,297 |
+
+### Step 1: Create Multi-Timeframe Strategy
+
+```python
+# engine/src/strategies/your_mtf_strategy.py
+
+from typing import Dict, Union
+import pandas as pd
+from . import BaseStrategy
+
+class YourMTFStrategy(BaseStrategy):
+    """Multi-timeframe strategy with HTF trend filter."""
+    
+    name = "your_mtf"
+    category = "trend_following"
+    
+    # Declare required timeframes - CRITICAL for multi-TF strategies
+    required_timeframes = ["1m", "5m", "15m"]
+    
+    parameter_schema = {
+        "fast_period": {"type": "int", "min": 5, "max": 20, "default": 9},
+        "slow_period": {"type": "int", "min": 20, "max": 100, "default": 50},
+        "htf_trend_period": {"type": "int", "min": 10, "max": 50, "default": 20},
+        "tp_ticks": {"type": "int", "min": 50, "max": 500, "default": 200},
+        "sl_ticks": {"type": "int", "min": 50, "max": 500, "default": 100},
+    }
+    
+    def generate_signals(
+        self, data: Dict[str, pd.DataFrame], params: dict
+    ) -> pd.DataFrame:
+        """
+        Generate signals using multiple timeframes.
+        
+        Args:
+            data: Dict of DataFrames keyed by timeframe ("1m", "5m", "15m")
+            params: Strategy parameters
+            
+        Returns:
+            DataFrame indexed on 1m bars with entry_long, entry_short columns
+        """
+        # Extract each timeframe
+        df_1m = data["1m"]
+        df_5m = data["5m"]
+        df_15m = data["15m"]
+        
+        # Calculate 15m trend (higher timeframe filter)
+        htf_ema = df_15m["close"].ewm(span=params["htf_trend_period"], adjust=False).mean()
+        htf_trend = (df_15m["close"] > htf_ema).astype(int) - (df_15m["close"] < htf_ema).astype(int)
+        
+        # Upsample HTF trend to 1m index using forward-fill
+        htf_trend_1m = htf_trend.reindex(df_1m.index, method="ffill")
+        
+        # Calculate 5m momentum
+        df_5m_mom = df_5m["close"].pct_change(5)
+        mom_5m_1m = df_5m_mom.reindex(df_1m.index, method="ffill")
+        
+        # Calculate 1m signals
+        fast_ema = df_1m["close"].ewm(span=params["fast_period"], adjust=False).mean()
+        slow_ema = df_1m["close"].ewm(span=params["slow_period"], adjust=False).mean()
+        
+        # Generate entries: 1m crossover + HTF trend filter + 5m momentum
+        cross_up = (fast_ema > slow_ema) & (fast_ema.shift(1) <= slow_ema.shift(1))
+        cross_down = (fast_ema < slow_ema) & (fast_ema.shift(1) >= slow_ema.shift(1))
+        
+        entries_long = cross_up & (htf_trend_1m > 0) & (mom_5m_1m > 0)
+        entries_short = cross_down & (htf_trend_1m < 0) & (mom_5m_1m < 0)
+        
+        return pd.DataFrame({
+            "entry_long": entries_long.fillna(False),
+            "entry_short": entries_short.fillna(False),
+        }, index=df_1m.index)
+```
+
+### Step 2: Register the Strategy
+
+```python
+# In engine/src/strategies/__init__.py
+
+from .your_mtf import YourMTFStrategy
+
+STRATEGY_REGISTRY = {
+    # ... existing strategies
+    "your_mtf": YourMTFStrategy(),
+}
+```
+
+### Step 3: How the Data Loading Works
+
+When a strategy declares `required_timeframes`, the backtester automatically:
+
+1. Loads 1-minute data via `DataLoader.get_data()`
+2. Calls `DataLoader.get_multi_timeframe_data()` with the required timeframes
+3. Passes the resulting dict to `generate_signals()`
+
+```python
+# How the backtester calls your strategy (simplified)
+from src.data.loader import DataLoader
+from src.strategies import get_strategy
+
+loader = DataLoader()
+strategy = get_strategy("your_mtf")
+
+# Automatically loads required timeframes
+data = loader.get_multi_timeframe_data("NQ", strategy.required_timeframes)
+# data = {"1m": df_755k, "5m": df_151k, "15m": df_51k}
+
+signals = strategy.generate_signals(data, params)
+```
+
+### Step 4: Testing Your Multi-Timeframe Strategy
+
+```python
+# Quick test script
+from src.data.loader import DataLoader
+from src.strategies import get_strategy
+
+loader = DataLoader()
+strategy = get_strategy("your_mtf")
+
+# Load multi-TF data
+data = loader.get_multi_timeframe_data("NQ", strategy.required_timeframes)
+
+# Test with default params
+params = {k: v.get("default", v["min"]) for k, v in strategy.parameter_schema.items()}
+signals = strategy.generate_signals(data, params)
+
+print(f"Total signals: {signals['entry_long'].sum() + signals['entry_short'].sum()}")
+print(f"  Longs: {signals['entry_long'].sum()}")
+print(f"  Shorts: {signals['entry_short'].sum()}")
+```
+
+### Key Considerations for Multi-Timeframe Strategies
+
+1. **Always return 1m-indexed DataFrame** - The backtester expects signals on the 1m timeline
+2. **Use forward-fill for upsampling** - `reindex(df_1m.index, method="ffill")` carries the last known HTF value forward
+3. **Handle NaN values** - Higher timeframe data will have NaN at the start; use `.fillna(False)` for signals
+4. **Declare all required timeframes** - If you need it, declare it in `required_timeframes`
+5. **Performance** - Resampling is done on-the-fly, so keep the number of timeframes reasonable (2-4 is typical)
+
+### Example: Reading from the trend_mtf Strategy
+
+See `engine/src/strategies/trend_mtf.py` for a complete working example of a multi-timeframe strategy.
 
 ---
 
@@ -101,153 +407,6 @@ Ensure the DataBento client knows how to fetch data for this symbol. Update `ins
 - [ ] Dashboard shows instrument in dropdown
 - [ ] Backtest can fetch data for this instrument
 - [ ] Heatmap includes new instrument column
-
----
-
-## Adding a New Strategy Type
-
-### Prerequisites
-
-Before adding a strategy type, you need:
-- Clear entry and exit logic
-- Defined parameter schema with valid ranges
-- Implementation in Python
-
-### Step 1: Define Parameter Schema
-
-Create a JSON schema that defines what parameters can be tuned:
-
-```json
-{
-    "rsi_length": {
-        "type": "int",
-        "min": 7,
-        "max": 21,
-        "default": 14,
-        "description": "RSI lookback period"
-    },
-    "oversold": {
-        "type": "int",
-        "min": 20,
-        "max": 35,
-        "default": 30,
-        "description": "Oversold threshold"
-    },
-    "overbought": {
-        "type": "int",
-        "min": 65,
-        "max": 80,
-        "default": 70,
-        "description": "Overbought threshold"
-    },
-    "tp_ticks": {
-        "type": "int",
-        "min": 50,
-        "max": 500,
-        "description": "Take profit in ticks"
-    },
-    "sl_ticks": {
-        "type": "int",
-        "min": 50,
-        "max": 500,
-        "description": "Stop loss in ticks"
-    }
-}
-```
-
-### Step 2: Insert into Database
-
-```sql
-INSERT INTO strategy_types (
-    id,
-    name,
-    description,
-    category,
-    parameter_schema
-) VALUES (
-    'rsi_reversion',
-    'RSI Mean Reversion',
-    'Enter long when RSI oversold, short when overbought. Classic mean reversion.',
-    'reversion',
-    '{
-        "rsi_length": {"type": "int", "min": 7, "max": 21, "default": 14},
-        "oversold": {"type": "int", "min": 20, "max": 35, "default": 30},
-        "overbought": {"type": "int", "min": 65, "max": 80, "default": 70},
-        "tp_ticks": {"type": "int", "min": 50, "max": 500},
-        "sl_ticks": {"type": "int", "min": 50, "max": 500}
-    }'::jsonb
-);
-```
-
-### Step 3: Implement the Strategy in Python
-
-Create the strategy logic in `engine/src/core/strategies.py`:
-
-```python
-def rsi_reversion_signals(
-    data: pd.DataFrame,
-    rsi_length: int = 14,
-    oversold: int = 30,
-    overbought: int = 70,
-    **kwargs
-) -> pd.DataFrame:
-    """
-    RSI Mean Reversion Strategy.
-    
-    Entry:
-    - Long when RSI crosses below oversold level
-    - Short when RSI crosses above overbought level
-    
-    Exit:
-    - TP/SL based on tick parameters
-    """
-    rsi = ta.rsi(data['close'], length=rsi_length)
-    
-    entries_long = rsi.shift(1) > oversold
-    entries_long &= rsi <= oversold
-    
-    entries_short = rsi.shift(1) < overbought
-    entries_short &= rsi >= overbought
-    
-    return pd.DataFrame({
-        'entry_long': entries_long,
-        'entry_short': entries_short,
-    })
-```
-
-### Step 4: Register in Strategy Factory
-
-Update the strategy factory to recognize the new type:
-
-```python
-# engine/src/core/strategies.py
-
-STRATEGY_REGISTRY = {
-    'orb': orb_signals,
-    'trend': trend_crossover_signals,
-    'mr': mean_reversion_signals,
-    'donchian': donchian_breakout_signals,
-    'va': value_area_signals,
-    'rsi_reversion': rsi_reversion_signals,  # Add here
-}
-
-def get_strategy(strategy_type: str):
-    if strategy_type not in STRATEGY_REGISTRY:
-        raise ValueError(f"Unknown strategy type: {strategy_type}")
-    return STRATEGY_REGISTRY[strategy_type]
-```
-
-### Step 5: Initialize Bayesian Optimizer Space
-
-The optimizer will automatically build its parameter space from the `parameter_schema` in the database. No additional configuration needed.
-
-### Verification Checklist
-
-- [ ] Strategy appears in `SELECT * FROM strategy_types`
-- [ ] `get_strategy('rsi_reversion')` returns the function
-- [ ] Backtest runs successfully with default parameters
-- [ ] Bayesian optimizer can suggest parameters
-- [ ] Dashboard shows strategy in heatmap rows
 
 ---
 
@@ -580,8 +739,9 @@ If the new source has different content structure, update the extraction prompt:
 
 | Task | Key Steps |
 |------|-----------|
+| Add Single-TF Strategy | 1. Create file 2. Register in `__init__.py` 3. INSERT into `strategy_types` |
+| Add Multi-TF Strategy | 1. Create file with `required_timeframes` 2. Register 3. INSERT into DB |
 | Add Instrument | 1. INSERT into `instruments` 2. Verify DataBento mapping |
-| Add Strategy | 1. Define schema 2. INSERT into `strategy_types` 3. Implement in Python 4. Register in factory |
 | Add Regime | 1. INSERT into `regimes` 2. Update detector 3. Backfill history 4. Init bandit weights |
 | Add Research Source | 1. Create crawler 2. Register 3. Update prompts |
 
@@ -593,6 +753,11 @@ If the new source has different content structure, update the extraction prompt:
 - Check `strategy_types` table for the ID
 - Verify the strategy is registered in `STRATEGY_REGISTRY`
 - Check `active = TRUE` in database
+
+### Multi-timeframe data not loading
+- Verify `required_timeframes` is declared correctly
+- Check that all requested timeframes are in `VALID_TIMEFRAMES`
+- Ensure 1m data exists for the instrument
 
 ### Bandit not selecting new instrument
 - Initialize bandit weights manually (Step 3 in Add Instrument)

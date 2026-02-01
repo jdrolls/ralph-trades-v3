@@ -1,7 +1,8 @@
 """Mean Reversion Strategy - Supports both Z-Score and RSI variants."""
 
 import pandas as pd
-from . import BaseStrategy
+from typing import Dict, Union
+from . import BaseStrategy, extract_df
 
 
 class MeanReversionStrategy(BaseStrategy):
@@ -47,8 +48,12 @@ class MeanReversionStrategy(BaseStrategy):
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
 
-    def generate_signals(self, df: pd.DataFrame, params: dict) -> pd.DataFrame:
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
         """Generate mean reversion entry signals."""
+        df = extract_df(data, "1m")
+
         close = df["Close"]
         signals = pd.DataFrame(index=df.index)
         signals["entry_long"] = False

@@ -3,10 +3,12 @@ Ralph Trades V3 - Bayesian Optimization
 
 Uses Gaussian Processes to model the strategy performance surface
 and suggest optimal parameters to test next.
+
+V3.8: Added timeframe as a categorical hyperparameter for exploration.
 """
 
 import pickle
-from typing import Optional, Any
+from typing import Optional, Any, List
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -16,6 +18,10 @@ from skopt.space import Real, Integer, Categorical
 import structlog
 
 log = structlog.get_logger()
+
+# V3.8: Valid timeframes for exploration
+VALID_TIMEFRAMES = ["1m", "2m", "5m", "10m", "15m", "30m", "60m"]
+DEFAULT_EXPLORATION_TIMEFRAMES = ["1m", "5m", "15m"]
 
 
 @dataclass
@@ -35,6 +41,8 @@ class BayesianParamOptimizer:
 
     Uses scikit-optimize with Gaussian Process surrogate model
     and Expected Improvement acquisition function.
+
+    V3.8: Optionally includes base_timeframe as a categorical hyperparameter.
     """
 
     # Maximum observations before considering space exhausted
@@ -49,11 +57,17 @@ class BayesianParamOptimizer:
         instrument_id: str,
         regime_id: int,
         parameter_schema: dict,
+        enable_timeframe_exploration: bool = False,
+        exploration_timeframes: List[str] = None,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
         self.regime_id = regime_id
         self.parameter_schema = parameter_schema
+        self.enable_timeframe_exploration = enable_timeframe_exploration
+        self.exploration_timeframes = (
+            exploration_timeframes or DEFAULT_EXPLORATION_TIMEFRAMES
+        )
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -95,6 +109,14 @@ class BayesianParamOptimizer:
                 dimensions.append(
                     Categorical(categories=config["choices"], name=param_name)
                 )
+
+        # V3.8: Add base_timeframe as categorical hyperparameter
+        if self.enable_timeframe_exploration:
+            dimensions.append(
+                Categorical(
+                    categories=self.exploration_timeframes, name="base_timeframe"
+                )
+            )
 
         return dimensions
 
@@ -194,6 +216,9 @@ class BayesianParamOptimizer:
             "best_params": self.best_params,
             "no_improvement_count": self.no_improvement_count,
             "exhausted": self._exhausted,
+            # V3.8: Save timeframe exploration settings
+            "enable_timeframe_exploration": self.enable_timeframe_exploration,
+            "exploration_timeframes": self.exploration_timeframes,
         }
         return pickle.dumps(state)
 
@@ -206,12 +231,20 @@ class BayesianParamOptimizer:
         self.best_params = state["best_params"]
         self.no_improvement_count = state.get("no_improvement_count", 0)
         self._exhausted = state.get("exhausted", False)
+        # V3.8: Load timeframe exploration settings (with backwards compatibility)
+        self.enable_timeframe_exploration = state.get(
+            "enable_timeframe_exploration", False
+        )
+        self.exploration_timeframes = state.get(
+            "exploration_timeframes", DEFAULT_EXPLORATION_TIMEFRAMES
+        )
 
         log.info(
             "bayesian_loaded",
             strategy=self.strategy_type_id,
             instrument=self.instrument_id,
             observation_count=self.observation_count,
+            timeframe_exploration=self.enable_timeframe_exploration,
         )
 
 
@@ -219,10 +252,20 @@ class OptimizerCache:
     """
     Cache of Bayesian optimizers for each strategy/instrument/regime combo.
     Handles loading from database and creating new optimizers.
+
+    V3.8: Supports timeframe exploration configuration.
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        enable_timeframe_exploration: bool = False,
+        exploration_timeframes: List[str] = None,
+    ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
+        self.enable_timeframe_exploration = enable_timeframe_exploration
+        self.exploration_timeframes = (
+            exploration_timeframes or DEFAULT_EXPLORATION_TIMEFRAMES
+        )
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -257,6 +300,8 @@ class OptimizerCache:
             instrument_id=instrument_id,
             regime_id=regime_id,
             parameter_schema=parameter_schema,
+            enable_timeframe_exploration=self.enable_timeframe_exploration,
+            exploration_timeframes=self.exploration_timeframes,
         )
 
         if saved_state:

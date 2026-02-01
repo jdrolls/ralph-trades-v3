@@ -27,7 +27,8 @@ class Settings(BaseSettings):
     def async_database_url(self) -> str:
         return f"postgresql+asyncpg://{self.postgres_user}:{self.postgres_password}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
 
-    # DataBento
+    # DataBento (DEPRECATED - V3.6.2 uses NinjaTrader exports instead)
+    # Kept for backwards compatibility but no longer required
     databento_api_key: str = Field(default="")
 
     # Engine settings
@@ -53,6 +54,14 @@ class Settings(BaseSettings):
     )
     ralph_loop_sleep_ms: int = Field(
         default=10, description="Sleep between iterations (ms)"
+    )
+
+    # V3.8: Timeframe exploration
+    ralph_timeframe_exploration: bool = Field(
+        default=True, description="Enable timeframe as hyperparameter"
+    )
+    ralph_exploration_timeframes: str = Field(
+        default="1m,5m,15m", description="Comma-separated list of timeframes to explore"
     )
 
     # Notifications

@@ -53,6 +53,7 @@ from src.core.apex import (
 )
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
+from src.strategies import get_strategy, STRATEGY_REGISTRY
 from src.utils.namer import generate_name
 from src.database.connection import get_db
 from src.database.models import (
@@ -135,7 +136,14 @@ class RalphEngine:
     def __init__(self):
         self.settings = get_settings()
         self.bandit = ThompsonSampler()
-        self.optimizer_cache = OptimizerCache()
+
+        # V3.8: Initialize optimizer cache with timeframe exploration settings
+        exploration_tfs = self.settings.ralph_exploration_timeframes.split(",")
+        self.optimizer_cache = OptimizerCache(
+            enable_timeframe_exploration=self.settings.ralph_timeframe_exploration,
+            exploration_timeframes=exploration_tfs,
+        )
+
         self.regime_detector = create_default_detector()
         self.data_loader = DataLoader()
         # Cache for instrument configs (for backtester init)
@@ -346,9 +354,63 @@ class RalphEngine:
     def run_backtest(self, strategy_type: dict, instrument: dict, params: dict) -> dict:
         """
         Run a REAL vectorized backtest using historical data.
+
+        V3.7: Multi-timeframe support - loads additional timeframes if strategy requires them.
+        V3.8: base_timeframe can be a hyperparameter from Bayesian optimizer.
         """
-        # 1. Load Data
-        df = self.data_loader.get_data(instrument["symbol"])
+        st_name = strategy_type["name"].lower()
+
+        # Get strategy instance from registry
+        try:
+            strategy = get_strategy(st_name)
+        except ValueError:
+            log.warning("strategy_not_in_registry", name=st_name)
+            strategy = None
+
+        # V3.8: Extract base_timeframe from params (if present from Bayesian optimizer)
+        # Otherwise use strategy's required_timeframes[0] or default to "1m"
+        base_tf = params.pop("base_timeframe", None)
+        if base_tf is None:
+            if (
+                strategy
+                and hasattr(strategy, "required_timeframes")
+                and strategy.required_timeframes
+            ):
+                base_tf = strategy.required_timeframes[0]
+            else:
+                base_tf = "1m"
+
+        # Build the list of required timeframes
+        # For MTF strategies with HTF filters, we need base_tf + any additional higher timeframes
+        if strategy and hasattr(strategy, "required_timeframes"):
+            # If strategy declares specific timeframes, respect them but swap the base
+            strategy_tfs = strategy.required_timeframes
+            if len(strategy_tfs) > 1:
+                # Multi-TF strategy - keep the higher timeframes, swap the base
+                higher_tfs = [tf for tf in strategy_tfs if tf != strategy_tfs[0]]
+                timeframes = [base_tf] + higher_tfs
+            else:
+                timeframes = [base_tf]
+        else:
+            timeframes = [base_tf]
+
+        # Store timeframes for result tracking
+        result_timeframes = timeframes.copy()
+
+        # 1. Load Data (multi-timeframe if needed)
+        if len(timeframes) > 1 or base_tf != "1m":
+            # Multi-timeframe load - always need 1m for proper backtesting
+            all_tfs_needed = list(set(timeframes + ["1m"]))
+            data = self.data_loader.get_multi_timeframe_data(
+                instrument["symbol"], all_tfs_needed
+            )
+            # Use base_tf for signal generation, 1m for backtesting
+            df = data.get("1m", pd.DataFrame())
+        else:
+            # Single 1m timeframe (backward compatible)
+            df = self.data_loader.get_data(instrument["symbol"])
+            data = df  # Pass DataFrame directly for single-timeframe strategies
+
         if df.empty:
             log.warning("no_data_for_backtest", symbol=instrument["symbol"])
             # Blacklist this instrument for 1 hour
@@ -390,79 +452,14 @@ class RalphEngine:
 
         bt = VectorizedBacktester(config)
 
-        # 3. Generate Signals based on Strategy Type
-        # This is a temporary switch. Ideally, Strategy classes handle this.
-        signals = pd.DataFrame(index=df.index)
-        signals["entry_long"] = False
-        signals["entry_short"] = False
-
+        # 3. Generate Signals
         try:
-            # --- STRATEGY LOGIC ---
-            # Implement a few common types based on params
-            # We assume generic params like "period", "threshold" exist
-
-            # Helper to access dataframe columns safely
-            close = df["Close"]
-            high = df["High"]
-            low = df["Low"]
-
-            st_name = strategy_type["name"].lower()
-
-            if "orb" in st_name or "breakout" in st_name:
-                # Simple ORB Logic
-                # Params: range_period (bars)
-                period = int(params.get("range_period", 30))
-
-                # Calculate rolling high/low (simplified ORB)
-                rolling_high = high.rolling(period).max().shift(1)
-                rolling_low = low.rolling(period).min().shift(1)
-
-                signals["entry_long"] = close > rolling_high
-                signals["entry_short"] = close < rolling_low
-
-            elif "mean" in st_name or "rsi" in st_name:
-                # RSI Mean Reversion
-                # Params: rsi_period, rsi_upper, rsi_lower
-                period = int(params.get("rsi_period", 14))
-                upper = float(params.get("rsi_upper", 70))
-                lower = float(params.get("rsi_lower", 30))
-
-                # Calculate RSI (simple pandas implementation)
-                delta = close.diff()
-                gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-                loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-                rs = gain / loss
-                rsi = 100 - (100 / (1 + rs))
-
-                signals["entry_long"] = rsi < lower
-                signals["entry_short"] = rsi > upper
-
-            elif "trend" in st_name or "ema" in st_name:
-                # EMA Crossover
-                # Params: fast_period, slow_period
-                fast = int(params.get("fast_period", 9))
-                slow = int(params.get("slow_period", 21))
-
-                ema_fast = close.ewm(span=fast).mean()
-                ema_slow = close.ewm(span=slow).mean()
-
-                # Crossover logic
-                signals["entry_long"] = (ema_fast > ema_slow) & (
-                    ema_fast.shift(1) <= ema_slow.shift(1)
-                )
-                signals["entry_short"] = (ema_fast < ema_slow) & (
-                    ema_fast.shift(1) >= ema_slow.shift(1)
-                )
-
+            if strategy:
+                # V3.7: Use strategy registry with multi-timeframe support
+                signals = strategy.generate_signals(data, params)
             else:
-                # Random entry fallback (for testing pipeline only)
-                # In production, this should log an error or skip
-                # BUT since we just transitioned, we might have generic "New Strategy" types
-                # Let's default to a Momentum logic
-                mom_period = int(params.get("period", 10))
-                mom = close.diff(mom_period)
-                signals["entry_long"] = mom > 0
-                signals["entry_short"] = mom < 0
+                # Fallback: inline legacy logic for unregistered strategies
+                signals = self._generate_legacy_signals(df, st_name, params)
 
             # 4. Run Backtest
             # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)
@@ -509,11 +506,70 @@ class RalphEngine:
                     else 10.0
                 ),
                 "trades": trades_df,
+                # V3.8: Timeframe tracking
+                "base_timeframe": base_tf,
+                "required_timeframes": result_timeframes,
             }
 
         except Exception as e:
             log.error("backtest_failed", error=str(e), strategy=strategy_type["name"])
             return {}
+
+    def _generate_legacy_signals(
+        self, df: pd.DataFrame, st_name: str, params: dict
+    ) -> pd.DataFrame:
+        """
+        Legacy inline signal generation for backward compatibility.
+
+        Used when a strategy is not found in the registry.
+        """
+        signals = pd.DataFrame(index=df.index)
+        signals["entry_long"] = False
+        signals["entry_short"] = False
+
+        close = df["Close"]
+        high = df["High"]
+        low = df["Low"]
+
+        if "orb" in st_name or "breakout" in st_name:
+            period = int(params.get("range_period", 30))
+            rolling_high = high.rolling(period).max().shift(1)
+            rolling_low = low.rolling(period).min().shift(1)
+            signals["entry_long"] = close > rolling_high
+            signals["entry_short"] = close < rolling_low
+
+        elif "mean" in st_name or "rsi" in st_name:
+            period = int(params.get("rsi_period", 14))
+            upper = float(params.get("rsi_upper", 70))
+            lower = float(params.get("rsi_lower", 30))
+            delta = close.diff()
+            gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
+            loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
+            rs = gain / loss
+            rsi = 100 - (100 / (1 + rs))
+            signals["entry_long"] = rsi < lower
+            signals["entry_short"] = rsi > upper
+
+        elif "trend" in st_name or "ema" in st_name:
+            fast = int(params.get("fast_period", 9))
+            slow = int(params.get("slow_period", 21))
+            ema_fast = close.ewm(span=fast).mean()
+            ema_slow = close.ewm(span=slow).mean()
+            signals["entry_long"] = (ema_fast > ema_slow) & (
+                ema_fast.shift(1) <= ema_slow.shift(1)
+            )
+            signals["entry_short"] = (ema_fast < ema_slow) & (
+                ema_fast.shift(1) >= ema_slow.shift(1)
+            )
+
+        else:
+            # Momentum fallback
+            mom_period = int(params.get("period", 10))
+            mom = close.diff(mom_period)
+            signals["entry_long"] = mom > 0
+            signals["entry_short"] = mom < 0
+
+        return signals
 
     def run_robust_backtest(
         self, strategy_type: dict, instrument: dict, params: dict
@@ -747,6 +803,9 @@ class RalphEngine:
                 )
                 if clean_result.get("trades_per_tradeable_day") is not None
                 else None,
+                # V3.8: Timeframe tracking
+                base_timeframe=clean_result.get("base_timeframe", "1m"),
+                required_timeframes=clean_result.get("required_timeframes", ["1m"]),
             )
             db.add(run)
             db.flush()  # Get run ID
@@ -899,6 +958,9 @@ class RalphEngine:
                 trades_per_tradeable_day=float(
                     result.get("trades_per_tradeable_day", 0)
                 ),
+                # V3.8: Timeframe tracking
+                base_timeframe=result.get("base_timeframe", "1m"),
+                required_timeframes=result.get("required_timeframes", ["1m"]),
             )
             db.add(winner)
             db.commit()

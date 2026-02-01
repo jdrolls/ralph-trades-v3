@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.4.3  
-**Last Updated:** 2026-01-24
+**Version:** 3.7.0 (Multi-Timeframe)  
+**Last Updated:** 2026-01-31
 
 ---
 

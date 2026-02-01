@@ -1,17 +1,17 @@
-# Ralph Trades V3.6 - AI Agent Entry Point
+# Ralph Trades V3.8.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.6 (Category Leaderboard)  
-> **Updated:** 2026-01-27  
+> **Version:** 3.8.0 (Timeframe Exploration)  
+> **Updated:** 2026-01-31  
 > **Status:** ACTIVE - Production Ready
 
 ---
 
 ## Quick Start (Read This First)
 
-1. **Current Version:** V3.6 "Category Leaderboard" - **ACTIVE**
-2. **Version Plan:** [`PLAN_v3-5.md`](./PLAN_v3-5.md) - Implementation details and history
+1. **Current Version:** V3.8.0 "Timeframe Exploration" - **ACTIVE**
+2. **Version Plan:** [`PLAN_v3-8.md`](./PLAN_v3-8.md) - V3.8 implementation details
 3. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
 
 ---
@@ -24,31 +24,74 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
 3. **Exports** winning strategies as NinjaTrader C# code for live trading
 
-### V3.6 New Features (Category Leaderboard)
+---
 
-- **Category View:** Groups strategies by (type, instrument, timeframe) to reduce clutter
-- **Phase Toggle:** Combined/P1/P2/P3 affects which score/pass rate/avg days displayed
-- **Sortable Columns:** Click Score, Pass Rate, Avg Days, Variants to sort
-- **Confidence Tiers:** Heat bars show variant count (emerging → converged)
-- **Expandable Rows:** Click to see parameter ranges and all variants
+## V3.8.0 New Features (Timeframe Exploration)
 
-### Previous Version Features
+### Timeframe as Bayesian Hyperparameter
+- **Automatic exploration:** Engine discovers optimal timeframes (1m, 5m, 15m) per strategy
+- **Config control:** `RALPH_TIMEFRAME_EXPLORATION=true/false` to enable/disable
+- **Dashboard visibility:** TF displayed in leaderboard, explorer, and detail pages
+- **Database storage:** `base_timeframe` and `required_timeframes` columns added
 
-### Previous Version Features
+### Dashboard Enhancements
+- **Leaderboard:** TF column showing base timeframe or multi-TF badge
+- **Explorer cards:** TF badge on each winner card
+- **Strategy detail:** TF badge in header next to family badge
 
-- **Fixed NinjaScript Compilation:** All exports now compile in NinjaTrader 8
-- **Complete Using Declarations:** 20 required namespaces including DataAnnotations
-- **Apex Guardrails:** Daily loss limit and drawdown alert in generated strategies
-- **8 Strategy Types with Logic:** donchian, trend, mr, orb, keltner, bb_squeeze, stochastic_pop, session_momentum
-- **Single Generator:** Archived Python generator, TypeScript is now the only source
+### Technical Changes
+- `BayesianParamOptimizer` includes `base_timeframe` as categorical hyperparameter
+- `run_backtest()` respects optimizer-suggested timeframe
+- Database migration: `scripts/migrate_v3-8_timeframe.sql`
+- API endpoints return `base_timeframe` and `required_timeframes`
 
-### V3.5 Capabilities
+---
 
-- **9 Strategy Types:** ORB, Trend, Mean Reversion, Donchian, Value Area + 4 new (Keltner, BB Squeeze, Stochastic Pop, Session Momentum)
-- **5 Instrument Families:** Indices, Metals, Energy, Currencies, Rates
-- **Family-Aware Bandit:** Two-level Thompson Sampling (family → instrument)
-- **Trading Calendar:** Accurate tradeable days for phase scoring
-- **Auto-Robustness:** Automatic mode switching based on winner queue
+## V3.7.0 Features (Multi-Timeframe)
+
+### Multi-Timeframe Support
+- **On-the-fly resampling:** 1m data aggregated to 2m, 5m, 10m, 15m, 30m, 60m
+- **Zero storage overhead:** Single source of truth (1m bars), higher timeframes computed at runtime
+- **Strategy declaration:** Strategies declare `required_timeframes = ["1m", "15m"]`
+- **Backward compatible:** All 9 existing strategies work unchanged
+
+### New Strategy
+- **trend_mtf:** EMA crossover with 15-minute trend confirmation (example multi-timeframe strategy)
+
+### Technical Changes
+- `DataLoader.get_multi_timeframe_data()` - Loads and resamples to multiple timeframes
+- `resample_to_timeframe()` - OHLCV aggregation with proper Open/High/Low/Close/Volume handling
+- `BaseStrategy.required_timeframes` - Declares what timeframes a strategy needs
+- `extract_df()` helper - Backward-compatible data extraction
+
+---
+
+## Current Capabilities
+
+### Data
+- **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
+- **Data Source:** NinjaTrader exports (primary) with DataBento parquet fallback
+
+### Strategies (10 total)
+| Strategy | Type | Timeframes | Description |
+|----------|------|------------|-------------|
+| `orb` | breakout | 1m | Opening Range Breakout |
+| `trend` | trend_following | 1m | EMA Crossover |
+| `trend_mtf` | trend_following | 1m, 15m | **NEW** EMA with HTF confirmation |
+| `mr` | mean_reversion | 1m | RSI/Z-Score Mean Reversion |
+| `donchian` | breakout | 1m | Donchian Channel Breakout |
+| `va` | mean_reversion | 1m | Value Area Reversion |
+| `keltner` | volatility | 1m | Keltner Channel Breakout |
+| `bb_squeeze` | volatility | 1m | Bollinger Squeeze Breakout |
+| `stoch_pop` | momentum | 1m | Stochastic Pop |
+| `session_mom` | time_based | 1m | Asian/London Session Momentum |
+
+### Learning
+- **Thompson Sampling:** Family-aware strategy selection
+- **Bayesian Optimization:** Gaussian Process parameter search
+- **Regime Detection:** 4 market states (LowVol/HighVol × Ranging/Trending)
+- **Deflated Sharpe Ratio:** Multiple testing correction
 
 ---
 
@@ -56,26 +99,20 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 ```
 ralph-trades-v3/
-├── engine/              # Python 3.12 - Strategy discovery + backtesting
-│   ├── src/main.py      # Coordinator & main loop
-│   ├── src/core/apex.py # Apex Phase Simulator
-│   └── src/strategies/  # V3.5: Modular strategy registry
-├── api/                 # TypeScript (Bun + Hono) - REST API
-├── dashboard/           # TypeScript (Next.js 14) - Real-time UI
-├── scripts/             # Deployment & migration scripts
-└── docs/                # All documentation (see INDEX.md)
+├── engine/                    # Python 3.12 - Strategy discovery + backtesting
+│   ├── src/main.py            # Main discovery loop
+│   ├── src/coordinator.py     # Parallel worker management
+│   ├── src/core/apex.py       # Apex Phase Simulator
+│   ├── src/data/loader.py     # Multi-timeframe data loading (V3.7)
+│   └── src/strategies/        # Modular strategy registry (10 strategies)
+│       ├── __init__.py        # BaseStrategy + registry
+│       ├── trend.py           # Single-timeframe example
+│       └── trend_mtf.py       # Multi-timeframe example (V3.7)
+├── api/                       # TypeScript (Bun + Hono) - REST API
+├── dashboard/                 # TypeScript (Next.js 14) - Real-time UI
+├── scripts/                   # Deployment & migration scripts
+└── docs/                      # All documentation (see INDEX.md)
 ```
-
----
-
-## Current Workstreams (V3.5)
-
-| Workstream | Branch | Focus | Status |
-|------------|--------|-------|--------|
-| **Alpha** | `feature/3.5-alpha-engine` | Engine: tick fix, strategies, families | **Merged** |
-| **Bravo** | `feature/3.5-bravo-scoring` | Phase scoring, trading calendar | **Merged** |
-| **Charlie** | `feature/3.5-charlie-dashboard` | Dashboard: tooltips, About Ralph | **Merged** |
-| **Delta** | `feature/3.5-delta-docs` | Documentation cleanup | **Merged** |
 
 ---
 
@@ -84,12 +121,78 @@ ralph-trades-v3/
 | Purpose | File | Notes |
 |---------|------|-------|
 | This entry point | `AGENTS.md` | Start here |
-| Current plan | `PLAN_v3-5.md` | V3.5 implementation details |
+| V3.8 plan | `PLAN_v3-8.md` | Timeframe exploration implementation |
+| V3.7 plan | `PLAN_v3-7.md` | Multi-timeframe implementation |
 | Doc index | `docs/INDEX.md` | Navigation hub |
-| Quick start | `docs/QUICKSTART.md` | Setup instructions |
+| Add strategies | `docs/EXTENDING.md` | **Includes multi-timeframe guide** |
 | Operations | `docs/RUNBOOK.md` | VPS management |
 | Database | `docs/DATABASE_REFERENCE.md` | Schema reference |
-| Apex rules | `docs/APEX_INTEGRATION.md` | Phase 1/2/3 logic |
+
+---
+
+## Multi-Timeframe Development Guide
+
+### Creating a Multi-Timeframe Strategy
+
+```python
+# engine/src/strategies/your_mtf_strategy.py
+
+from typing import Dict, Union
+import pandas as pd
+from . import BaseStrategy
+
+class YourMTFStrategy(BaseStrategy):
+    name = "your_mtf"
+    category = "trend_following"
+    
+    # Declare required timeframes
+    required_timeframes = ["1m", "5m", "15m"]
+    
+    parameter_schema = {
+        "fast_period": {"type": "int", "min": 5, "max": 20, "default": 9},
+        # ...
+    }
+    
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
+        # Extract timeframes from data dict
+        df_1m = data["1m"]
+        df_5m = data["5m"]
+        df_15m = data["15m"]
+        
+        # Use higher timeframes for trend filter
+        # Generate signals on 1m index
+        # Return DataFrame indexed on 1m bars
+```
+
+### Register the Strategy
+
+```python
+# In engine/src/strategies/__init__.py
+
+from .your_mtf import YourMTFStrategy
+
+STRATEGY_REGISTRY = {
+    # ... existing strategies
+    "your_mtf": YourMTFStrategy(),
+}
+```
+
+### Using the Data Loader
+
+```python
+from src.data.loader import DataLoader
+
+loader = DataLoader()
+
+# Single timeframe (backward compatible)
+df = loader.get_data("NQ")
+
+# Multi-timeframe
+data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
+# Returns: {"1m": df_755k, "5m": df_151k, "15m": df_51k, "60m": df_13k}
+```
 
 ---
 
@@ -101,28 +204,22 @@ ralph-trades-v3/
 | API | VPS: `~/live/ralph-trades-v3/api/` | 4000 |
 | Dashboard | VPS: `~/live/ralph-trades-v3/dashboard/` | 3000 |
 | PostgreSQL | VPS: localhost | 5432 |
-| Data Cache | VPS: `~/vault/Trading/data/cache/` | N/A |
+| Data | VPS: `engine/data/nt_exports/` | N/A |
 
 **SSH Access:** `ssh dora` (configured in ~/.ssh/config)  
-**DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`
+**DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`  
+**Dashboard:** http://69.30.247.103:3000  
+**API:** http://69.30.247.103:4000
 
 ---
 
-## Critical Context
-
-### Apex Trader Funding Phases
+## Apex Trader Funding Phases
 
 | Phase | Goal | Rules |
 |-------|------|-------|
 | **Phase 1 (Sprint)** | $3k profit fast | No min days, no consistency rule |
 | **Phase 2 (PA Builder)** | $3k in 8+ days | 30% consistency rule applies |
 | **Phase 3 (Income)** | 365-day survival | $800 mini-cycles, consistency rule |
-
-### Key Decisions
-
-- **DSR (Deflated Sharpe):** ENABLED globally to prevent false discoveries
-- **Robustness First:** Prioritize parameter plateaus over peaks
-- **Real Data Only:** DataBento 1-min bars, no synthetic data
 
 ---
 
@@ -144,43 +241,30 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name,
 rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' \
   ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
 ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+```
 
-# Deploy specific service
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh api"
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh dashboard"
-
-# Check status only
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
+### Test Multi-Timeframe Locally
+```bash
+cd engine && .venv/bin/python3 -c "
+from src.data.loader import DataLoader
+loader = DataLoader()
+data = loader.get_multi_timeframe_data('NQ', ['1m', '5m', '15m'])
+for tf, df in data.items():
+    print(f'{tf}: {len(df)} bars')
+"
 ```
 
 ---
 
-## Pre-Session Checklist (AI Agents)
+## Version History
 
-Before starting work, verify:
-
-```bash
-# 1. Git status clean?
-git status  # Should show "nothing to commit" or known changes
-
-# 2. Correct branch?
-git branch --show-current  # Should be 'main' or your feature branch
-
-# 3. VPS services running?
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
-
-# 4. Recent commits context?
-git log --oneline -5  # Understand recent changes
-```
-
-### Common VPS Issues
-
-| Issue | Fix |
-|-------|-----|
-| `bun: command not found` | Use `scripts/deploy.sh` (handles PATH) |
-| `Port 4000 in use` | `ssh dora "pkill -f 'bun.*api'"` then redeploy |
-| Dashboard shows old content | Rebuild: `ssh dora "bash scripts/deploy.sh dashboard"` |
-| API returns 404 | Check route prefix: `/api/winners` not `/winners` |
+| Version | Date | Focus |
+|---------|------|-------|
+| **V3.8.0** | 2026-01-31 | Timeframe exploration |
+| V3.7.0 | 2026-01-31 | Multi-timeframe support |
+| V3.6.1 | 2026-01-28 | Category leaderboard fix |
+| V3.6.0 | 2026-01-27 | Category leaderboard |
+| V3.5.0 | 2026-01-25 | 9 strategies, 5 families |
 
 ---
 
@@ -190,47 +274,18 @@ git log --oneline -5  # Understand recent changes
 docs/
 ├── INDEX.md              # Start here for navigation
 ├── QUICKSTART.md         # Local dev setup
+├── EXTENDING.md          # Adding strategies (includes multi-TF)
+├── PROJECT_OVERVIEW.md   # Full architecture
 ├── APEX_INTEGRATION.md   # Phase simulation details
 ├── DATABASE_REFERENCE.md # Schema & migrations
 ├── INFRASTRUCTURE.md     # VPS setup
 ├── RUNBOOK.md            # Operations guide
-├── DEVELOPER_HANDOFF.md  # Onboarding
-├── EXTENDING.md          # Adding strategies
+├── OPERATIONS.md         # Process management
+├── API_REFERENCE.md      # Full API docs
 ├── KNOWN_ISSUES.md       # Current bugs
 ├── V4_ROADMAP.md         # Future plans
 └── archive/              # Historical docs
-    ├── plans/            # Old version plans
-    ├── reports/          # Update reports
-    └── legacy/           # Superseded docs
 ```
-
----
-
-## Git Workflow
-
-### Branch Naming
-- `fix/short-description` - Bug fixes
-- `feature/short-description` - New features  
-- `refactor/short-description` - Code improvements
-
-### Commit Format
-```
-type: [TASK#] short description
-
-- Detail 1
-- Detail 2
-```
-
-Types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`
-
----
-
-## Need More Context?
-
-1. **Implementation details:** Read `PLAN_v3-5.md`
-2. **Database schema:** Read `docs/DATABASE_REFERENCE.md`
-3. **Deployment:** Read `docs/RUNBOOK.md`
-4. **Adding strategies:** Read `docs/EXTENDING.md`
 
 ---
 

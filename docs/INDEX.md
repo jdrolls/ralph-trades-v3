@@ -1,7 +1,7 @@
-# Ralph Trades V3.6 Documentation Index
+# Ralph Trades V3.7 Documentation Index
 
-**Version:** 3.6 "Category Leaderboard"  
-**Last Updated:** 2026-01-27
+**Version:** 3.7 "Multi-Timeframe"  
+**Last Updated:** 2026-01-31
 
 ---
 
@@ -10,8 +10,21 @@
 | Document | Purpose |
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - start here** |
-| [../PLAN_v3-5.md](../PLAN_v3-5.md) | **Current version plan and status** |
+| [../PLAN_v3-7.md](../PLAN_v3-7.md) | **Current version plan and status** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.7 Features (Multi-Timeframe)
+
+| Feature | Description |
+|---------|-------------|
+| **On-the-fly Resampling** | 1m data aggregated to 2m, 5m, 10m, 15m, 30m, 60m at runtime |
+| **Zero Storage Overhead** | Single source of truth (1m bars), no duplicate data |
+| **Strategy Timeframe Declaration** | Strategies declare `required_timeframes = ["1m", "15m"]` |
+| **Backward Compatible** | All 9 existing strategies work unchanged |
+| **New Strategy: trend_mtf** | EMA crossover with 15-minute trend confirmation |
+| **10 Total Strategies** | orb, trend, trend_mtf, mr, donchian, va, keltner, bb_squeeze, stoch_pop, session_mom |
 
 ---
 
@@ -33,9 +46,9 @@
 
 | Document | Purpose |
 |----------|---------|
-| [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | **Strategy detail page documentation (V3.5.1)** |
+| [STRATEGY_PAGE.md](STRATEGY_PAGE.md) | **Strategy detail page documentation** |
 
-### V3.6 Features
+### V3.6 Features (Inherited)
 
 | Feature | Description |
 |---------|-------------|
@@ -52,7 +65,7 @@
 |----------|---------|
 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Architecture, components, data flow |
 | [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex Trader Funding phase simulation |
-| [EXTENDING.md](EXTENDING.md) | Adding new strategies and instruments |
+| [EXTENDING.md](EXTENDING.md) | **Adding new strategies (includes multi-timeframe guide)** |
 | [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers |
 
 ---
@@ -72,6 +85,7 @@ Historical documents organized by type:
 ### Plans (Completed Versions)
 | Document | Version |
 |----------|---------|
+| [archive/plans/PLAN_v3-5.md](archive/plans/PLAN_v3-5.md) | V3.5 Full Spectrum |
 | [archive/plans/PLAN_V3-4.md](archive/plans/PLAN_V3-4.md) | V3.4 Continuous Scoring |
 | [archive/plans/PLAN_V3-4-1.md](archive/plans/PLAN_V3-4-1.md) | V3.4.1 Refinement Phase |
 | [archive/plans/PLAN_v3-4-2.md](archive/plans/PLAN_v3-4-2.md) | V3.4.2 Dashboard Redesign |
@@ -110,7 +124,7 @@ docs/
 ├── WINNER_MODEL.md          # Winner field definitions
 ├── INFRASTRUCTURE.md        # VPS/Deployment
 ├── APEX_INTEGRATION.md      # Apex phases
-├── EXTENDING.md             # Adding strategies
+├── EXTENDING.md             # Adding strategies (includes multi-TF)
 ├── DEVELOPER_HANDOFF.md     # Onboarding
 ├── KNOWN_ISSUES.md          # Bugs
 ├── V4_ROADMAP.md            # Future

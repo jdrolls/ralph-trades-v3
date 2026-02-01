@@ -1,7 +1,8 @@
 """Bollinger Band Squeeze Breakout Strategy."""
 
 import pandas as pd
-from . import BaseStrategy
+from typing import Dict, Union
+from . import BaseStrategy, extract_df
 
 
 class BollingerSqueezeStrategy(BaseStrategy):
@@ -31,8 +32,12 @@ class BollingerSqueezeStrategy(BaseStrategy):
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
 
-    def generate_signals(self, df: pd.DataFrame, params: dict) -> pd.DataFrame:
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
         """Generate Bollinger squeeze breakout signals."""
+        df = extract_df(data, "1m")
+
         close = df["Close"]
 
         bb_period = int(params.get("bb_period", 20))

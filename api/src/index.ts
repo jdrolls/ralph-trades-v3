@@ -387,7 +387,28 @@ function generateNinjaScript(
 ): string {
   const tpTicks = params.tp_ticks || 40;
   const slTicks = params.sl_ticks || 20;
-  const period = params.period || params.window || params.orb_minutes || 20;
+  
+  // Strategy-specific parameter extraction with backward compatibility
+  // VA: lookback (new) or default 50
+  // Donchian: period (new) or window (old) or default 20
+  // Trend: fast_period/slow_period (new) or fast/slow (old)
+  // ORB: range_period (new) or orb_minutes (old) or default 30
+  let period: number;
+  if (strategyType === 'va') {
+    period = Number(params.lookback) || 50;  // VA default is 50
+  } else if (strategyType === 'orb') {
+    period = Number(params.range_period) || Number(params.orb_minutes) || 30;
+  } else {
+    period = Number(params.period) || Number(params.window) || 20;
+  }
+  
+  // VA-specific: std_mult for band width (default 2.0)
+  const stdMult = Number(params.std_mult) || 2.0;
+  
+  // Trend-specific: fast/slow periods
+  const fastPeriod = Number(params.fast_period) || Number(params.fast) || 9;
+  const slowPeriod = Number(params.slow_period) || Number(params.slow) || 21;
+  
   // Sanitize name to valid C# identifier
   const safeName = name.replace(/[^a-zA-Z0-9_]/g, '');
   
@@ -431,6 +452,9 @@ namespace NinjaTrader.NinjaScript.Strategies
         private int tpTicks = ${tpTicks};
         private int slTicks = ${slTicks};
         private int period = ${period};
+        private double stdMult = ${stdMult};
+        private int fastPeriod = ${fastPeriod};
+        private int slowPeriod = ${slowPeriod};
         private int contracts = ${contracts};
         
         // Apex Guardrail Variables
@@ -438,6 +462,9 @@ namespace NinjaTrader.NinjaScript.Strategies
         private double dailyPnL = 0;
         private int apexDailyLossLimit = 1000;
         private bool apexDrawdownAlert = true;
+        
+        // Re-entry cooldown (match Python backtest behavior)
+        private int lastExitBar = -1;
         #endregion
         
         protected override void OnStateChange()
@@ -464,7 +491,11 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Configure)
             {
-                // Set profit target and stop loss (best practice: in Configure, not SetDefaults)
+                // CRITICAL: Force 1-minute bars to match Python backtest
+                // Ralph uses 1-minute DataBento bars - this ensures parity
+                AddDataSeries(BarsPeriodType.Minute, 1);
+                
+                // Set profit target and stop loss
                 SetProfitTarget(CalculationMode.Ticks, TpTicks);
                 SetStopLoss(CalculationMode.Ticks, SlTicks);
             }
@@ -476,9 +507,29 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
         }
         
+        protected override void OnExecutionUpdate(Execution execution, string executionId, double price, int quantity, MarketPosition marketPosition, string orderId, DateTime time)
+        {
+            // Track exits for re-entry cooldown
+            if (execution.Order != null && (execution.Order.Name == "Stop loss" || execution.Order.Name == "Profit target"))
+            {
+                lastExitBar = CurrentBar;
+            }
+        }
+        
         protected override void OnBarUpdate()
         {
             if (CurrentBar < BarsRequiredToTrade)
+                return;
+            
+            // CRITICAL: Session filter - block entries at/after 4:59 PM ET
+            // Python allows entries from midnight to 4:58 PM ET (blocks bar_hour >= 16 && bar_minute >= 59)
+            int currentTime = ToTime(Time[0]);
+            if (currentTime >= 165900)
+                return;
+            
+            // CRITICAL: Re-entry cooldown - prevent same-bar re-entry after exit
+            // Python advances to next bar after exit before checking new signals
+            if (lastExitBar >= 0 && CurrentBar <= lastExitBar + 1)
                 return;
             
             // Apex Daily Loss Limit Check
@@ -523,14 +574,32 @@ ${getStrategyLogic(strategyType, period)}
         { get { return period; } set { period = Math.Max(1, value); } }
         
         [NinjaScriptProperty]
+        [Range(0.1, 5.0)]
+        [Display(Name="Std Multiplier", Order=4, GroupName="Parameters")]
+        public double StdMult
+        { get { return stdMult; } set { stdMult = Math.Max(0.1, value); } }
+        
+        [NinjaScriptProperty]
         [Range(1, int.MaxValue)]
-        [Display(Name="Contracts", Order=4, GroupName="Parameters")]
+        [Display(Name="Fast Period", Order=5, GroupName="Parameters")]
+        public int FastPeriod
+        { get { return fastPeriod; } set { fastPeriod = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Slow Period", Order=6, GroupName="Parameters")]
+        public int SlowPeriod
+        { get { return slowPeriod; } set { slowPeriod = Math.Max(1, value); } }
+        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="Contracts", Order=7, GroupName="Parameters")]
         public int Contracts
         { get { return contracts; } set { contracts = Math.Max(1, value); } }
         
         [NinjaScriptProperty]
         [Range(0, int.MaxValue)]
-        [Display(Name="Apex Daily Loss Limit ($)", Order=5, GroupName="Apex Rules")]
+        [Display(Name="Apex Daily Loss Limit ($)", Order=8, GroupName="Apex Rules")]
         public int ApexDailyLossLimit
         { get { return apexDailyLossLimit; } set { apexDailyLossLimit = Math.Max(0, value); } }
         
@@ -559,11 +628,11 @@ function getStrategyLogic(strategyType: string, period: number): string {
                 
     case 'trend':
       return `            // Trend Crossover (EMA)
-            int fastPeriod = Math.Max(1, Period / 2);
-            double fastEMA = EMA(Close, fastPeriod)[0];
-            double slowEMA = EMA(Close, Period)[0];
-            double prevFastEMA = EMA(Close, fastPeriod)[1];
-            double prevSlowEMA = EMA(Close, Period)[1];
+            // Using stored fast/slow periods from discovery
+            double fastEMA = EMA(Close, FastPeriod)[0];
+            double slowEMA = EMA(Close, SlowPeriod)[0];
+            double prevFastEMA = EMA(Close, FastPeriod)[1];
+            double prevSlowEMA = EMA(Close, SlowPeriod)[1];
             
             if (prevFastEMA <= prevSlowEMA && fastEMA > slowEMA && Position.MarketPosition == MarketPosition.Flat)
                 EnterLong(Contracts, "Long");
@@ -642,6 +711,35 @@ function getStrategyLogic(strategyType: string, period: number): string {
             if (momentum > 0 && Close[0] > sessionHigh && Position.MarketPosition == MarketPosition.Flat)
                 EnterLong(Contracts, "Long");
             else if (momentum < 0 && Close[0] < sessionLow && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+    
+    case 'va':
+      return `            // Value Area Reversion (matches Python va.py exactly)
+            // Uses rolling mean +/- std dev as simplified value area
+            double vaMid = SMA(Close, Period)[0];
+            double vaStd = StdDev(Close, Period)[0];
+            double vaHigh = vaMid + (StdMult * vaStd);
+            double vaLow = vaMid - (StdMult * vaStd);
+            
+            double prevClose = Close[1];
+            double prevVaMid = SMA(Close, Period)[1];
+            double prevVaStd = StdDev(Close, Period)[1];
+            double prevVaHigh = prevVaMid + (StdMult * prevVaStd);
+            double prevVaLow = prevVaMid - (StdMult * prevVaStd);
+            
+            // Entry conditions matching Python exactly:
+            // was_below = close.shift(1) < va_low.shift(1)  # Previous bar was below
+            // entry_long = was_below & (close >= va_low)     # Current bar reverted up
+            bool wasBelow = prevClose < prevVaLow;
+            bool wasAbove = prevClose > prevVaHigh;
+            bool revertedUp = Close[0] >= vaLow;
+            bool revertedDown = Close[0] <= vaHigh;
+            
+            // CRITICAL: Signal logic IS the state - it only fires on the transition bar.
+            // wasBelow checks PREVIOUS bar, naturally preventing re-entry.
+            if (wasBelow && revertedUp && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (wasAbove && revertedDown && Position.MarketPosition == MarketPosition.Flat)
                 EnterShort(Contracts, "Short");`;
                 
     default:
@@ -797,8 +895,11 @@ app.get('/api/winners', async (c) => {
   
   // Base query joins runs to get raw_results for detailed Apex metrics
   // V3.3: Added apex_potential_score
+  // V3.8: Added base_timeframe, required_timeframes
   let query = sql`
-    SELECT w.*, r.raw_results, r.apex_potential_score
+    SELECT w.*, r.raw_results, r.apex_potential_score,
+           COALESCE(w.base_timeframe, '1m') as base_timeframe,
+           COALESCE(w.required_timeframes, ARRAY['1m']) as required_timeframes
     FROM winners w
     JOIN runs r ON r.id = w.run_id
   `;
@@ -818,6 +919,9 @@ app.get('/api/winners', async (c) => {
       ...row,
       // Pass through score
       apex_potential_score: row.apex_potential_score,
+      // V3.8: Timeframe fields
+      base_timeframe: row.base_timeframe || '1m',
+      required_timeframes: row.required_timeframes || ['1m'],
       // Flatten Apex Phase 1
       apex_phase1_pr30: apex.phase1?.pr30 ?? null,
       apex_phase1_pr90: apex.phase1?.pr90 ?? null,
@@ -842,6 +946,7 @@ app.get('/api/winners/:id', async (c) => {
   const id = c.req.param('id');
   
   // V3.5.1: Enhanced query with all metrics needed for strategy detail page
+  // V3.8: Added base_timeframe, required_timeframes
   const winners = await sql`
     SELECT 
       w.*,
@@ -860,6 +965,8 @@ app.get('/api/winners/:id', async (c) => {
       r.apex_phase3_pr365,
       r.apex_potential_score as run_apex_score,
       r.regime_id,
+      COALESCE(w.base_timeframe, r.base_timeframe, '1m') as base_timeframe,
+      COALESCE(w.required_timeframes, r.required_timeframes, ARRAY['1m']) as required_timeframes,
       reg.name as regime_name,
       st.parameter_schema,
       st.name as strategy_name,
@@ -1156,6 +1263,7 @@ app.get('/api/leaderboard', async (c) => {
   try {
     // Build the query with dynamic sorting using raw SQL for ORDER BY
     // We use a CTE to compute derived columns, then sort
+    // V3.8: Added base_timeframe, required_timeframes
     const winners = await sql.unsafe(`
       WITH leaderboard AS (
         SELECT 
@@ -1176,6 +1284,8 @@ app.get('/api/leaderboard', async (c) => {
           r.total_trades,
           r.backtest_start,
           r.backtest_end,
+          COALESCE(w.base_timeframe, r.base_timeframe, '1m') as base_timeframe,
+          COALESCE(w.required_timeframes, r.required_timeframes, ARRAY['1m']) as required_timeframes,
           COALESCE(w.trades_per_tradeable_day, 
             CASE 
               WHEN r.backtest_end IS NOT NULL AND r.backtest_start IS NOT NULL 

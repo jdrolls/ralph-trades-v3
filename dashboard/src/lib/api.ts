@@ -2,7 +2,9 @@
  * Ralph Trades V3 - API Client
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+// Use relative URLs - Next.js rewrites proxy /api/* to the Hono API server
+// This works both locally (via rewrite to localhost:4000) and via Cloudflare tunnel
+const API_URL = '';
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${endpoint}`, {
@@ -141,6 +143,10 @@ export interface Winner {
   apex_phase1_avg_days?: number;
   apex_phase2_avg_days?: number;
   apex_phase3_avg_days?: number;
+  
+  // V3.8 Timeframe exploration
+  base_timeframe?: string;
+  required_timeframes?: string[];
 }
 
 export interface LeaderboardEntry extends Winner {
@@ -158,6 +164,9 @@ export interface LeaderboardEntry extends Winner {
   backtest_end: string | null;
   // V3.4.6 avg days to pass for selected period
   avg_days_to_pass: number | null;
+  // V3.8 Timeframe exploration
+  base_timeframe: string;
+  required_timeframes: string[];
 }
 
 export interface HeatmapCell {

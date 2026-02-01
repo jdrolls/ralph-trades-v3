@@ -1,7 +1,8 @@
 """Trend Crossover (EMA) Strategy."""
 
 import pandas as pd
-from . import BaseStrategy
+from typing import Dict, Union
+from . import BaseStrategy, extract_df
 
 
 class TrendCrossoverStrategy(BaseStrategy):
@@ -23,8 +24,12 @@ class TrendCrossoverStrategy(BaseStrategy):
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
 
-    def generate_signals(self, df: pd.DataFrame, params: dict) -> pd.DataFrame:
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
         """Generate EMA crossover entry signals."""
+        df = extract_df(data, "1m")
+
         close = df["Close"]
 
         fast = int(params.get("fast_period", 9))

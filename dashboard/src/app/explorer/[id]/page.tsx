@@ -21,7 +21,8 @@ interface RefinementData {
   refinement_runs: Run[];
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+// Use relative URLs - Next.js rewrites proxy /api/* to the Hono API server
+const API_URL = '';
 
 export default function ExplorerDetailPage() {
   const params = useParams();
@@ -112,6 +113,16 @@ export default function ExplorerDetailPage() {
                   {winner.instrument_family}
                 </span>
               )}
+              {/* V3.8: Timeframe badge */}
+              <span className={`ml-2 text-xs px-2 py-0.5 rounded font-mono ${
+                (winner.required_timeframes?.length ?? 0) > 1
+                  ? 'bg-purple-500/20 text-purple-400'
+                  : 'bg-ralph-bg text-ralph-muted'
+              }`}>
+                {(winner.required_timeframes?.length ?? 0) > 1
+                  ? winner.required_timeframes?.join('+')
+                  : winner.base_timeframe || '1m'}
+              </span>
             </p>
           </div>
         </div>

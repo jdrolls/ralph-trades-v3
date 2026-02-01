@@ -162,6 +162,10 @@ class Run(Base):
     apex_phase2_tradeable_days: Mapped[Optional[float]] = mapped_column(Float)
     apex_phase3_tradeable_days: Mapped[Optional[float]] = mapped_column(Float)
 
+    # V3.8 Timeframe Exploration
+    base_timeframe: Mapped[Optional[str]] = mapped_column(String(10), default="1m")
+    required_timeframes: Mapped[Optional[list]] = mapped_column(ARRAY(String))
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
     engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
@@ -263,6 +267,10 @@ class Winner(Base):
     # V3.5.1: Winner qualification metrics
     profit_factor: Mapped[Optional[float]] = mapped_column(Float)
     trades_per_tradeable_day: Mapped[Optional[float]] = mapped_column(Float)
+
+    # V3.8 Timeframe Exploration
+    base_timeframe: Mapped[Optional[str]] = mapped_column(String(10), default="1m")
+    required_timeframes: Mapped[Optional[list]] = mapped_column(ARRAY(String))
 
     status: Mapped[str] = mapped_column(String, default="discovered")
 

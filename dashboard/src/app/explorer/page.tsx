@@ -93,8 +93,18 @@ export default function ExplorerPage() {
                 <h3 className="text-sm font-semibold text-ralph-text group-hover:text-ralph-accent transition-colors">
                   {winner.name || `${winner.strategy_type_id}-${winner.instrument_id.replace('.v.0', '')}`}
                 </h3>
-                <p className="text-xs text-ralph-muted mt-0.5">
-                  {winner.strategy_type_id} on {winner.instrument_id.replace('.v.0', '')}
+                <p className="text-xs text-ralph-muted mt-0.5 flex items-center gap-2">
+                  <span>{winner.strategy_type_id} on {winner.instrument_id.replace('.v.0', '')}</span>
+                  {/* V3.8: Timeframe badge */}
+                  <span className={`font-mono px-1.5 py-0.5 rounded text-[10px] ${
+                    (winner.required_timeframes?.length ?? 0) > 1
+                      ? 'bg-purple-500/20 text-purple-400'
+                      : 'bg-ralph-bg text-ralph-muted'
+                  }`}>
+                    {(winner.required_timeframes?.length ?? 0) > 1
+                      ? winner.required_timeframes?.join('+')
+                      : winner.base_timeframe || '1m'}
+                  </span>
                 </p>
               </div>
               <PhaseIndicatorsCompact
