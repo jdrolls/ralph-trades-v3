@@ -220,32 +220,116 @@ def calculate_all_phase_scores(
     }
 
 
+def calculate_consistency_penalty(trades_df: pd.DataFrame) -> float:
+    """
+    V3.11: Calculate consistency penalty for Phase 1 strategies.
+
+    Estimates whether a strategy that passed Phase 1 can structurally pass Phase 2.
+    Strategies where any single day contributes >30% of profits will fail
+    Phase 2's consistency rule.
+
+    Args:
+        trades_df: DataFrame with CloseTime and Profit columns
+
+    Returns:
+        Penalty multiplier (0.3 to 1.0):
+        - 1.0: No penalty (consistent profit distribution)
+        - 0.3: Heavy penalty (single day dominates profits)
+    """
+    if trades_df is None or trades_df.empty:
+        return 1.0
+
+    if "CloseTime" not in trades_df.columns or "Profit" not in trades_df.columns:
+        return 1.0
+
+    # Group by date and sum profits
+    try:
+        trades_df = trades_df.copy()
+        trades_df["TradeDate"] = pd.to_datetime(trades_df["CloseTime"]).dt.date
+        daily_pnl = trades_df.groupby("TradeDate")["Profit"].sum()
+
+        total_profit = daily_pnl.sum()
+        if total_profit <= 0:
+            return 1.0  # No penalty for unprofitable strategies (they fail anyway)
+
+        # Find the maximum single-day contribution
+        max_day_pnl = daily_pnl.max()
+        max_day_pct = max_day_pnl / total_profit
+
+        # If max day > 30%, this strategy structurally fails Phase 2 consistency
+        if max_day_pct > 0.30:
+            # Penalty proportional to how bad the violation is
+            # 31% = mild penalty (0.95), 50% = moderate (0.6), 100% = severe (0.3)
+            penalty = max(0.3, 1.0 - (max_day_pct - 0.30) * 1.5)
+            return penalty
+        else:
+            return 1.0  # No penalty
+
+    except Exception:
+        return 1.0  # Default to no penalty on error
+
+
 def calculate_optimization_target(
     phase_scores: dict,
     weights: PhaseWeights,
     dsr_confidence: float = 1.0,
+    phase_gate_threshold: float = 0.30,
 ) -> float:
     """
     Calculate the single optimization target for Bayesian optimizer.
+
+    V3.11: Added multiplicative phase gating to prevent Phase 1 gaming.
+    Strategies that ace Phase 1 but fail Phase 2/3 get penalized.
 
     Args:
         phase_scores: Dict with phase1, phase2, phase3 scores (0-100)
         weights: PhaseWeights instance for user priorities
         dsr_confidence: DSR confidence multiplier (0.3-1.0)
+        phase_gate_threshold: Minimum Phase 2/3 pass rate for full score (default 30%)
 
     Returns:
-        Weighted, DSR-adjusted score (typically 0-100)
+        Weighted, DSR-adjusted, phase-gated score (typically 0-100)
     """
     weights.normalize()
 
-    raw_combined = (
-        phase_scores.get("phase1", 0) * weights.phase1
-        + phase_scores.get("phase2", 0) * weights.phase2
-        + phase_scores.get("phase3", 0) * weights.phase3
-    )
+    p1 = phase_scores.get("phase1", 0)
+    p2 = phase_scores.get("phase2", 0)
+    p3 = phase_scores.get("phase3", 0)
 
-    # Apply DSR confidence
-    return raw_combined * dsr_confidence
+    raw_combined = p1 * weights.phase1 + p2 * weights.phase2 + p3 * weights.phase3
+
+    # V3.11: Multiplicative Phase Gating
+    # A strategy cannot get a high score from Phase 1 alone
+    # It must demonstrate at least some viability in Phase 2 AND Phase 3
+    #
+    # Gate formula: If P2 or P3 < threshold, score is proportionally reduced
+    # This prevents strategies that ace P1 (100) but fail P2/P3 (20) from winning
+
+    gate_threshold = phase_gate_threshold * 100  # Convert to 0-100 scale
+
+    # Calculate gate multipliers (0.0 to 1.0)
+    # Below threshold: linearly ramp from 0 to 1
+    # Above threshold: full credit (1.0)
+    if p2 >= gate_threshold:
+        p2_gate = 1.0
+    elif p2 <= 0:
+        p2_gate = 0.0
+    else:
+        p2_gate = p2 / gate_threshold
+
+    if p3 >= gate_threshold:
+        p3_gate = 1.0
+    elif p3 <= 0:
+        p3_gate = 0.0
+    else:
+        p3_gate = p3 / gate_threshold
+
+    # Combined gate: both P2 and P3 must show viability
+    # Using geometric mean to penalize strategies weak in either phase
+    phase_gate = (p2_gate * p3_gate) ** 0.5
+
+    # Apply DSR confidence and phase gate
+    return raw_combined * dsr_confidence * phase_gate
 
 
 @njit
@@ -959,7 +1043,8 @@ class ApexPhaseSimulator:
 
         # Contract size options to test
         # V3.4.3: Reduced from 10 to 5 options for 2x faster Apex evaluation
-        contract_options = [0.2, 0.5, 1.0, 2.0, 5.0]
+        # V3.10: Further reduced to 3 options for 1.7x additional speedup
+        contract_options = [0.5, 1.0, 2.0]
 
         # Targets for scoring ratio
         phase_target = (
@@ -1102,3 +1187,125 @@ def evaluate_strategy_for_apex(
         "best_pr": best_pr,
         "potential_score": potential_score,
     }
+
+
+# ==============================================================================
+# V3.10: Early-Exit Apex Evaluation
+# ==============================================================================
+
+
+def quick_phase1_check(
+    trades_df: pd.DataFrame, instrument: str, base_contracts: float = 1.0
+) -> float:
+    """
+    V3.10: Ultra-fast Phase 1 viability check.
+
+    Uses simple heuristics to quickly estimate if a strategy has a chance
+    of passing Phase 1, without the expensive full simulation.
+
+    The key insight: Phase 1 requires ~$3k profit in any 30 trading days.
+    If the average daily PnL is clearly negative, the strategy will fail.
+
+    This is ~100x faster than full Apex evaluation.
+
+    Args:
+        trades_df: DataFrame with CloseTime, Profit columns
+        instrument: Instrument symbol (unused, kept for API compatibility)
+        base_contracts: Base contract size used in backtest (unused)
+
+    Returns:
+        Estimated Phase 1 pass rate (0.0 - 1.0)
+    """
+    if trades_df.empty or len(trades_df) < 10:
+        return 0.0
+
+    try:
+        profits = trades_df["Profit"].values
+
+        # Quick stats
+        total_profit = profits.sum()
+        avg_profit = profits.mean()
+        n_trades = len(profits)
+
+        # If overall losing, definitely fails
+        if total_profit <= 0:
+            return 0.0
+
+        # Estimate expected profit over 30 trading days
+        # Assume ~1-2 trades per day based on historical patterns
+        trades_per_day = max(1.0, n_trades / 252)  # Assume 252 trading days in backtest
+        expected_30d_profit = avg_profit * trades_per_day * 30
+
+        # Phase 1 target is $3000
+        # Estimate pass rate based on how close we are to target
+        target = 3000.0
+
+        if expected_30d_profit >= target * 1.5:
+            # Very likely to pass
+            return 0.8
+        elif expected_30d_profit >= target:
+            # Likely to pass
+            return 0.5
+        elif expected_30d_profit >= target * 0.5:
+            # Maybe could pass
+            return 0.2
+        else:
+            # Unlikely to pass
+            return 0.05
+
+    except Exception:
+        return 0.0
+
+
+def evaluate_strategy_for_apex_v310(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    base_contracts: float = 1.0,
+    early_exit_threshold: float = 0.10,
+) -> Dict[str, Any]:
+    """
+    V3.10: Optimized Apex evaluation with early exit.
+
+    This is the recommended evaluation function for V3.10+.
+    It includes:
+    1. Early exit for clearly failing strategies (saves 60-70% of time)
+    2. Reduced contract size options (3 vs 5)
+    3. Same result format as original for backward compatibility
+
+    Args:
+        trades_df: DataFrame with CloseTime, Profit, MAE columns
+        instrument: Instrument symbol
+        base_contracts: Base contract size used in backtest
+        early_exit_threshold: Skip full evaluation if Phase 1 PR < this (default 10%)
+
+    Returns:
+        Dict with phase1, phase2, phase3 results and best_phase info.
+        If early exit triggered, includes "early_exit": True
+    """
+    # Quick viability check
+    quick_pr = quick_phase1_check(trades_df, instrument, base_contracts)
+
+    if quick_pr < early_exit_threshold:
+        # Early exit - strategy is not viable
+        empty_phase = {
+            "contracts": 1.0,
+            "pr30": 0.0,
+            "pr90": quick_pr,  # Use the quick check result
+            "pr365": 0.0,
+            "avg_days": 0.0,
+            "score": 0.0,
+        }
+        return {
+            "phase1": empty_phase,
+            "phase2": empty_phase.copy(),
+            "phase3": empty_phase.copy(),
+            "best_phase": 1,
+            "best_pr": quick_pr,
+            "potential_score": 0.0,
+            "early_exit": True,
+        }
+
+    # Full evaluation (only for viable strategies)
+    result = evaluate_strategy_for_apex(trades_df, instrument, base_contracts)
+    result["early_exit"] = False
+    return result

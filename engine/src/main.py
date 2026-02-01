@@ -43,6 +43,7 @@ from src.learning import (
 )
 from src.core.apex import (
     evaluate_strategy_for_apex,
+    evaluate_strategy_for_apex_v310,
     calculate_phase1_score,
     calculate_phase2_score,
     calculate_phase3_score,
@@ -135,17 +136,31 @@ class RalphEngine:
 
     def __init__(self):
         self.settings = get_settings()
-        self.bandit = ThompsonSampler()
+
+        # V3.11: Use hierarchical bandit if configured (for transfer learning)
+        if self.settings.ralph_use_hierarchical_bandit:
+            from src.learning import HierarchicalThompsonSampler
+
+            self.bandit = HierarchicalThompsonSampler(
+                strategy_prior_weight=self.settings.ralph_hierarchical_prior_weight
+            )
+        else:
+            self.bandit = ThompsonSampler()
 
         # V3.8: Initialize optimizer cache with timeframe exploration settings
+        # V3.11: Added UCB acquisition function for more exploration
         exploration_tfs = self.settings.ralph_exploration_timeframes.split(",")
         self.optimizer_cache = OptimizerCache(
             enable_timeframe_exploration=self.settings.ralph_timeframe_exploration,
             exploration_timeframes=exploration_tfs,
+            use_ucb_acquisition=self.settings.ralph_use_ucb_acquisition,
+            ucb_kappa=self.settings.ralph_ucb_kappa,
         )
 
         self.regime_detector = create_default_detector()
-        self.data_loader = DataLoader()
+        # V3.10: Workers use preload=False - coordinator handles preloading before fork
+        # Workers inherit the pre-populated DataLoader._global_cache via COW
+        self.data_loader = DataLoader(preload=False)
         # Cache for instrument configs (for backtester init)
         self.instrument_configs = {}
 
@@ -334,6 +349,76 @@ class RalphEngine:
     def select_instrument(self) -> dict:
         """Select an instrument to test (no preference - goes where results are)."""
         return random.choice(self.instruments)
+
+    def _select_strategy_with_exploration_floor(
+        self,
+        available_strategies: list[str],
+        instrument_id: str,
+        regime_id: int,
+    ) -> str:
+        """
+        V3.11: Strategy selection with exploration floor.
+
+        Breaks the rich-get-richer feedback loop by:
+        1. Forcing exploration of under-explored strategies first
+        2. Using epsilon-greedy random selection
+        3. Then falling back to Thompson Sampling
+
+        Args:
+            available_strategies: List of strategy type IDs
+            instrument_id: Current instrument
+            regime_id: Current regime
+
+        Returns:
+            Selected strategy_type_id
+        """
+        settings = self.settings
+
+        # Step 1: Check which strategies are under-explored
+        min_trials = settings.ralph_min_trials_per_strategy
+        trial_counts = {}
+
+        for s_id in available_strategies:
+            # Count trials across ALL instruments/regimes for this strategy type
+            # This ensures we explore each strategy type sufficiently
+            trial_counts[s_id] = self._count_strategy_trials(s_id)
+
+        under_explored = [
+            s_id for s_id, count in trial_counts.items() if count < min_trials
+        ]
+
+        if under_explored:
+            # Force exploration of under-explored strategies
+            selected = random.choice(under_explored)
+            log.debug(
+                "exploration_floor_selected",
+                strategy=selected,
+                trials=trial_counts[selected],
+                min_required=min_trials,
+                under_explored_count=len(under_explored),
+            )
+            return selected
+
+        # Step 2: Use Thompson Sampling with epsilon-greedy exploration
+        return self.bandit.select_strategy(
+            instrument_id=instrument_id,
+            regime_id=regime_id,
+            available_strategies=available_strategies,
+            epsilon=settings.ralph_exploration_epsilon,
+        )
+
+    def _count_strategy_trials(self, strategy_type_id: str) -> int:
+        """
+        V3.11: Count total trials for a strategy type across ALL instruments and regimes.
+
+        This provides a global exploration floor, ensuring each strategy type
+        gets sufficient exploration before Thompson Sampling dominates.
+        """
+        with get_db() as db:
+            count = (
+                db.query(Run).filter(Run.strategy_type_id == strategy_type_id).count()
+            )
+        return count
 
     def check_duplicate(
         self, strategy_type_id: str, instrument_id: str, params: dict, regime_id: int
@@ -640,10 +725,11 @@ class RalphEngine:
         apex_scores = []
 
         # Helper to get score from result
+        # V3.10: Use optimized Apex evaluation with early exit
         def get_score(res, inst_id):
             if res and "trades" in res and not res["trades"].empty:
                 try:
-                    eval_res = evaluate_strategy_for_apex(res["trades"], inst_id)
+                    eval_res = evaluate_strategy_for_apex_v310(res["trades"], inst_id)
                     return eval_res.get("potential_score", 0.0)
                 except:
                     return 0.0
@@ -1192,11 +1278,10 @@ class RalphEngine:
                 # 2. Get current regime
                 regime_id = self.get_current_regime(instrument["id"])
 
-                # 3. Select strategy type (Thompson Sampling)
-                strategy_type_id = self.bandit.select_strategy(
-                    instrument_id=instrument["id"],
-                    regime_id=regime_id,
-                    available_strategies=strategy_type_ids,
+                # 3. Select strategy type (Thompson Sampling with V3.11 exploration)
+                # V3.11: Check for under-explored strategies first
+                strategy_type_id = self._select_strategy_with_exploration_floor(
+                    strategy_type_ids, instrument["id"], regime_id
                 )
                 strategy_type = next(
                     s for s in self.strategy_types if s["id"] == strategy_type_id
@@ -1441,7 +1526,8 @@ class RalphEngine:
                 # 8b. Run Apex evaluation
                 if "trades" in result and not result["trades"].empty:
                     try:
-                        apex_results = evaluate_strategy_for_apex(
+                        # V3.10: Use optimized Apex evaluation with early exit
+                        apex_results = evaluate_strategy_for_apex_v310(
                             trades_df=result["trades"],
                             instrument=instrument["id"],
                             base_contracts=1.0,
@@ -1504,9 +1590,25 @@ class RalphEngine:
                             phase3=self.settings.ralph_phase3_weight,
                         )
                         weights.normalize()  # Ensure they sum to 1.0
+
+                        # V3.11: Calculate optimization score with phase gating
                         result["optimization_score"] = calculate_optimization_target(
-                            phase_scores, weights, dsr_conf
+                            phase_scores,
+                            weights,
+                            dsr_conf,
+                            phase_gate_threshold=self.settings.ralph_phase_gate_threshold,
                         )
+
+                        # V3.11: Apply consistency penalty if enabled
+                        if self.settings.ralph_consistency_penalty_enabled:
+                            from src.core.apex import calculate_consistency_penalty
+
+                            consistency_penalty = calculate_consistency_penalty(
+                                result.get("trades")
+                            )
+                            result["consistency_penalty"] = consistency_penalty
+                            result["optimization_score"] *= consistency_penalty
+
                         result["phase_weights"] = {
                             "phase1": weights.phase1,
                             "phase2": weights.phase2,

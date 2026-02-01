@@ -1,4 +1,7 @@
-"""Session Momentum Strategy - Asian to London Transition."""
+"""Session Momentum Strategy - Asian to London Transition.
+
+V3.10: Maintains original pandas implementation (time-based, not compute-bound).
+"""
 
 import pandas as pd
 from typing import Dict, Union
@@ -12,6 +15,9 @@ class SessionMomentumStrategy(BaseStrategy):
     Exploits the Asian to London session transition.
     Calculates Asian session range, then trades breakouts in the first hour of London.
     Captures institutional flow at session open.
+
+    Note: This strategy is time-based rather than indicator-based,
+    so Numba optimization provides minimal benefit.
     """
 
     name = "session_mom"

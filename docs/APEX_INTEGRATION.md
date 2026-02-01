@@ -1,8 +1,6 @@
 # Ralph V3 - Apex Integration
 
 **Status:** DEPLOYED  
-**Version:** 3.8.2  
-**Last Updated:** 2026-02-01
 
 ---
 
@@ -159,13 +157,13 @@ WHERE apex_potential_score IS NULL;
 
 ## Performance Impact
 
-| Metric | V3.8.2 Performance |
-|--------|-------------------|
-| Full run with Apex | ~80 seconds |
-| Runs per minute | ~2.6 (6 workers) |
+| Metric | V3.10.2 Performance |
+|--------|---------------------|
+| Full run with Apex | ~15 seconds avg |
+| Runs per minute | ~14 (5 workers) |
 | Data loading | ~0.3s (parquet cache) |
 
-The Apex simulator is highly optimized with Numba JIT compilation.
+The Apex simulator is highly optimized with Numba JIT compilation and early-exit for losing strategies.
 
 ---
 
@@ -180,4 +178,4 @@ The Apex simulator is highly optimized with Numba JIT compilation.
 ---
 
 **Status:** DEPLOYED  
-**Current Stats:** 4,453 runs, 196 apex winners
+**Current Stats:** 15,000+ runs, 104+ apex winners (as of V3.10.2)

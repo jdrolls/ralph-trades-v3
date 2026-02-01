@@ -77,6 +77,41 @@ class Settings(BaseSettings):
         default=0.34, description="Phase 3 (Income) weight in optimization score"
     )
 
+    # V3.11: Exploration/Exploitation Balance
+    # These settings address the rich-get-richer exploitation bias
+    ralph_exploration_epsilon: float = Field(
+        default=0.15,
+        description="Epsilon-greedy exploration rate (0.15 = 15% random exploration)",
+    )
+    ralph_min_trials_per_strategy: int = Field(
+        default=200,
+        description="Minimum trials per strategy before Thompson Sampling dominates",
+    )
+    ralph_phase_gate_threshold: float = Field(
+        default=0.30,
+        description="Minimum Phase 2/3 pass rate for score gating (0.30 = 30%)",
+    )
+    ralph_consistency_penalty_enabled: bool = Field(
+        default=True,
+        description="Enable consistency penalty for Phase 1 strategies that can't pass Phase 2",
+    )
+    ralph_use_ucb_acquisition: bool = Field(
+        default=True,
+        description="Use UCB/LCB acquisition instead of EI for more exploration",
+    )
+    ralph_ucb_kappa: float = Field(
+        default=2.576,
+        description="UCB exploration parameter (higher = more exploration, 2.576 = 99% CI)",
+    )
+    ralph_use_hierarchical_bandit: bool = Field(
+        default=False,
+        description="Use HierarchicalThompsonSampler for transfer learning across instruments",
+    )
+    ralph_hierarchical_prior_weight: float = Field(
+        default=0.3,
+        description="Weight for strategy-level prior in hierarchical bandit (0-1)",
+    )
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

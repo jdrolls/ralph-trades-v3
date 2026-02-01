@@ -1,8 +1,17 @@
 """Multi-Timeframe Trend Strategy - EMA with Higher Timeframe Confirmation."""
 
 import pandas as pd
+import numpy as np
 from typing import Dict, Union
 from . import BaseStrategy
+
+# V3.10: Try to use Numba-accelerated EMA
+try:
+    from ..indicators.numba_lib import ema_numba
+
+    USE_NUMBA = True
+except ImportError:
+    USE_NUMBA = False
 
 
 class TrendMTFStrategy(BaseStrategy):
@@ -72,46 +81,68 @@ class TrendMTFStrategy(BaseStrategy):
         if df_1m.empty:
             return pd.DataFrame({"entry_long": [], "entry_short": []})
 
-        close_1m = df_1m["Close"]
+        close_1m = df_1m["Close"].values
+        n = len(close_1m)
 
         # Parameters
         fast = int(params.get("fast_period", 9))
         slow = int(params.get("slow_period", 21))
         htf_ema = int(params.get("htf_ema_period", 20))
 
-        # 1-minute signals: EMA crossover
-        ema_fast = close_1m.ewm(span=fast).mean()
-        ema_slow = close_1m.ewm(span=slow).mean()
+        # V3.10: Use Numba EMA if available
+        if USE_NUMBA:
+            ema_fast = ema_numba(close_1m, fast)
+            ema_slow = ema_numba(close_1m, slow)
+        else:
+            # Fallback to pandas
+            close_series = df_1m["Close"]
+            ema_fast = close_series.ewm(span=fast).mean().values
+            ema_slow = close_series.ewm(span=slow).mean().values
 
-        # Crossover detection
-        cross_long = (ema_fast > ema_slow) & (ema_fast.shift(1) <= ema_slow.shift(1))
-        cross_short = (ema_fast < ema_slow) & (ema_fast.shift(1) >= ema_slow.shift(1))
+        # Crossover detection (numpy operations)
+        entry_long = np.zeros(n, dtype=np.bool_)
+        entry_short = np.zeros(n, dtype=np.bool_)
 
-        # Initialize signals
-        signals = pd.DataFrame(index=df_1m.index)
+        for i in range(1, n):
+            # Long: fast crosses above slow
+            if ema_fast[i] > ema_slow[i] and ema_fast[i - 1] <= ema_slow[i - 1]:
+                entry_long[i] = True
+            # Short: fast crosses below slow
+            if ema_fast[i] < ema_slow[i] and ema_fast[i - 1] >= ema_slow[i - 1]:
+                entry_short[i] = True
 
+        # Apply HTF filter if available
         if not df_15m.empty:
-            # Calculate 15m trend filter
-            close_15m = df_15m["Close"]
-            ema_15m = close_15m.ewm(span=htf_ema).mean()
-            htf_bullish = close_15m > ema_15m
-            htf_bearish = close_15m < ema_15m
+            close_15m = df_15m["Close"].values
+
+            # Calculate 15m EMA
+            if USE_NUMBA:
+                ema_15m = ema_numba(close_15m, htf_ema)
+            else:
+                ema_15m = df_15m["Close"].ewm(span=htf_ema).mean().values
+
+            htf_bullish_15m = close_15m > ema_15m
+            htf_bearish_15m = close_15m < ema_15m
 
             # Align 15m filter to 1m index using forward fill
-            # This ensures each 1m bar gets the most recent 15m signal
-            htf_bullish_aligned = htf_bullish.reindex(df_1m.index, method="ffill")
-            htf_bearish_aligned = htf_bearish.reindex(df_1m.index, method="ffill")
+            htf_bullish = pd.Series(htf_bullish_15m, index=df_15m.index).reindex(
+                df_1m.index, method="ffill"
+            )
+            htf_bearish = pd.Series(htf_bearish_15m, index=df_15m.index).reindex(
+                df_1m.index, method="ffill"
+            )
 
             # Fill any remaining NaNs (start of data)
-            htf_bullish_aligned = htf_bullish_aligned.fillna(False)
-            htf_bearish_aligned = htf_bearish_aligned.fillna(False)
+            htf_bullish = htf_bullish.fillna(False).values
+            htf_bearish = htf_bearish.fillna(False).values
 
-            # Combine signals: 1m crossover + 15m trend confirmation
-            signals["entry_long"] = cross_long & htf_bullish_aligned
-            signals["entry_short"] = cross_short & htf_bearish_aligned
-        else:
-            # No higher timeframe data - use 1m signals only
-            signals["entry_long"] = cross_long
-            signals["entry_short"] = cross_short
+            # Apply HTF filter
+            entry_long = entry_long & htf_bullish
+            entry_short = entry_short & htf_bearish
+
+        # Create signals DataFrame
+        signals = pd.DataFrame(index=df_1m.index)
+        signals["entry_long"] = entry_long
+        signals["entry_short"] = entry_short
 
         return signals

@@ -1,7 +1,6 @@
 # Ralph Trades V3 - Developer Handoff Guide
 
 **Date:** 2026-02-01  
-**Version:** 3.8.2 (Performance Optimization)  
 **Status:** Production Ready
 
 ---
@@ -186,7 +185,9 @@ SELECT base_timeframe, COUNT(*) FROM winners GROUP BY base_timeframe ORDER BY 2 
 **Cause:** Stale .next build  
 **Fix:**
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && nohup ~/.bun/bin/bun run start > dashboard.log 2>&1 &"
+ssh dora "systemctl --user restart ralph-dashboard"
+# Or if that fails:
+ssh dora "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && systemctl --user restart ralph-dashboard"
 ```
 
 ### API Returns 0 Runs
@@ -223,5 +224,3 @@ ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph
 
 ---
 
-**Version:** 3.8.2  
-**Last Updated:** 2026-02-01

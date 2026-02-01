@@ -1,8 +1,6 @@
 # Ralph Trades V3 - API Reference
 
-**Version:** 3.8  
 **Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
-**Last Updated:** 2026-01-31
 
 ---
 
@@ -745,5 +743,3 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "SELECT status, COUNT(*)
 
 ---
 
-**Version:** 3.8  
-**Last Updated:** 2026-01-31

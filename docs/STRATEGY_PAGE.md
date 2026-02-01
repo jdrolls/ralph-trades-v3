@@ -1,7 +1,5 @@
 # Strategy Page Documentation
 
-**Version:** 3.8.2  
-**Last Updated:** 2026-02-01  
 **Status:** DEPLOYED
 
 Documentation for the individual strategy detail pages in the Ralph Trades dashboard.

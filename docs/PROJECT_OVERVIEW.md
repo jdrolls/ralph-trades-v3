@@ -1,8 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
-**Version:** 3.8.2 (Performance Optimization)  
 **Status:** Production Ready  
-**Last Updated:** 2026-02-01
+**Version:** V3.11.0 (Exploration/Exploitation Rebalancing)
 
 ---
 
@@ -18,14 +17,42 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.8.2 - Performance Optimization (Current)
+### V3.11.0 - Exploration/Exploitation Rebalancing (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Exploration Floor** | Min 200 trials per strategy before TS dominates |
+| **Epsilon-Greedy** | 15% random exploration to break feedback loops |
+| **UCB Acquisition** | Upper Confidence Bound for more Bayesian exploration |
+| **Phase Gating** | P2/P3 must hit 30% for full score |
+| **Consistency Penalty** | Penalizes single-day profit strategies |
+
+### V3.10.0 - Triple Bottleneck Optimization (Inherited)
+
+| Feature | Description |
+|---------|-------------|
+| **Numba Indicator Library** | All indicators JIT-compiled (10x faster signal generation) |
+| **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
+| **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex |
+| **~14 runs/minute** | With 5 workers (~864/hour) |
+
+### V3.9.0 - Numba JIT Optimization (Inherited)
+
+| Feature | Description |
+|---------|-------------|
+| **Numba JIT Backtest** | Core loop: 4.6s → ~0.11s per backtest (40x faster) |
+| **Signal Pre-filtering** | Skip 90-95% of bars when flat |
+| **Pre-computed Session Close** | Flags in parquet cache (8000ms → 26ms) |
+| **Batched Apex Simulation** | All starting dates in single Numba call |
+
+### V3.8.2 - Performance Optimization (Inherited)
 
 | Feature | Description |
 |---------|-------------|
 | **Parquet Cache** | 40x faster data loading (~12s → ~0.3s per instrument) |
 | **Vectorized TZ** | Session close detection moved from O(n) per-bar to O(n) one-time |
 | **In-Memory Cache** | DataLoader caches loaded data between runs |
-| **6 Workers** | Increased from 5 to 6 parallel workers (matching VPS cores) |
+| **5 Workers** | Reduced to 5 workers for memory stability (leaves ~6GB for API) |
 | **~80s/run** | Average execution time including full Apex evaluation |
 
 ### V3.8.1 - Phase Weight Configuration (Inherited)
@@ -134,7 +161,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - **V3.7:** Multi-timeframe data loading and resampling
 
 **Performance:**
-- **6 parallel workers:** ~2.6 runs/minute throughput
+- **5 parallel workers:** ~2.6 runs/minute throughput (via systemd service)
 - **~80 seconds per run** (including full Apex simulation with multiple contract sizes)
 - **Data loading:** ~0.3s per instrument (from parquet cache, 40x faster than CSV)
 - Runs continuously 24/7
@@ -409,18 +436,35 @@ ralph-trades-v3/
 | `RALPH_TIMEFRAME_EXPLORATION` | true | Enable TF as Bayesian hyperparameter (V3.8) |
 | `RALPH_EXPLORATION_TIMEFRAMES` | 1m,5m,15m | Timeframes to explore (V3.8) |
 
-### Running the Engine
+### Running the Engine (V3.10.2+)
 
-**Coordinator (Production - Recommended):**
+**Production uses systemd services** - NOT manual nohup commands.
+
+**Engine (system-level, requires sudo):**
 ```bash
-cd engine
-source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+# Status/control
+sudo systemctl status ralph-engine
+sudo systemctl restart ralph-engine
+journalctl -u ralph-engine -f  # View logs
+
+# Change worker count (BOTH places must match!)
+sudo sed -i 's/--workers [0-9]/--workers 5/g' /etc/systemd/system/ralph-engine.service
+sudo systemctl daemon-reload
+# Also update: engine/state/mode.json discovery_workers
+sudo systemctl restart ralph-engine
 ```
 
-**Single Worker (Debug only):**
+**API (user-level):**
 ```bash
-POSTGRES_PASSWORD='ralph' python3 -m src.main
+systemctl --user status ralph-api
+systemctl --user restart ralph-api
+journalctl --user -u ralph-api -f
+```
+
+**Local Development Only:**
+```bash
+cd engine && source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
 ```
 
 ### Deployment Commands
@@ -429,10 +473,9 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 # Full deployment
 ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
 
-# Individual services
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh engine"
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh api"
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh dashboard"
+# Individual services (deprecated - use systemctl)
+ssh dora "sudo systemctl restart ralph-engine"
+ssh dora "systemctl --user restart ralph-api"
 ```
 
 ---
@@ -466,6 +509,4 @@ ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh dashboard"
 
 ---
 
-**Version:** 3.8.0 (Timeframe Exploration)  
-**Last Updated:** 2026-01-31  
 **Status:** Production Ready

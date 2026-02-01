@@ -1,7 +1,5 @@
 # Ralph Trades V3 - Known Issues
 
-**Version:** 3.9.0  
-**Last Updated:** 2026-02-01
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
 
@@ -9,7 +7,106 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
-### 0. V3.9 Parquet Cache Race Condition (V3.9.0)
+### Strategy Diversity Bias (V3.11.0)
+
+**Status:** BEING ADDRESSED in V3.11.0 (2026-02-01)
+
+**Symptom:**
+- 104 of 104 winners (100%) are from `mr` (Mean Reversion) strategy type
+- Other 9 strategy types have sufficient trials (1,384-3,533 each) but zero winners
+
+**Root Cause:**
+Rich-get-richer feedback loop in Thompson Sampling combined with:
+1. No exploration floor (early lucky strategies dominate forever)
+2. Expected Improvement acquisition exploits known peaks
+3. Additive phase scoring allowed Phase 1 gaming
+4. No penalty for inconsistent profit distribution
+
+**Fix (V3.11.0):**
+- Exploration floor: 200 trials minimum per strategy
+- Epsilon-greedy: 15% random exploration
+- UCB acquisition instead of EI
+- Phase gating: P2/P3 must hit 30% for full score
+- Consistency penalty for single-day profit strategies
+
+**Monitoring:**
+```sql
+-- Check winner distribution
+SELECT strategy_type_id, COUNT(*) FROM winners 
+GROUP BY strategy_type_id ORDER BY COUNT(*) DESC;
+
+-- Check trial distribution
+SELECT strategy_type_id, COUNT(*) FROM runs 
+GROUP BY strategy_type_id ORDER BY COUNT(*) DESC;
+```
+
+---
+
+### 0. Dual systemd Service Conflict (V3.10.1)
+
+**Status:** FIXED in V3.10.1 (2026-02-01)
+
+**Original Symptom:**
+- Multiple coordinator processes running with different `--workers` counts
+- Memory usage spiraling (9GB+) causing API OOM kills
+- Dashboard showing zeroes because API was killed
+
+**Root Cause:**
+Two systemd services were both running the engine:
+1. **System-level** (`/etc/systemd/system/ralph-engine.service`) - `--workers 6`
+2. **User-level** (`~/.config/systemd/user/ralph-engine.service`) - `--workers 4`
+
+Both services would start on boot, creating duplicate coordinator processes.
+
+**Fix:**
+1. Disabled user-level service: `systemctl --user disable ralph-engine`
+2. Updated system-level service to use 5 workers (optimal for 11GB RAM)
+3. Synced `mode.json` to match systemd config
+
+**Prevention:**
+- Only use system-level `ralph-engine.service` for the engine
+- User-level services for API and Dashboard only
+- Always check both service levels when debugging process issues
+
+---
+
+### 1. V3.10 Data Preloading Multiprocessing Issue
+
+**Status:** FIXED in V3.10.1 (2026-02-01)
+
+**Original Symptom:**
+- SSH connection timeouts during engine startup
+- Workers crash with OOM (exitcode=-9)
+- Multiple "preloading_all_instruments" log entries
+- Errors: "can only join a child process"
+
+**Root Cause:**
+`DataLoader(preload=True)` was called in each worker's `RalphEngine.__init__()`. Since the coordinator forks 5 workers, each worker independently tried to preload all 26 instruments (~2-3GB each). This caused:
+1. Memory exhaustion (5 workers × 3GB = 15GB+ memory spike)
+2. Multiprocessing conflicts when workers try to access shared resources during preload
+
+**Fix:**
+Moved preloading to `coordinator.py` BEFORE spawning workers. Workers now inherit the pre-populated `DataLoader._global_cache` via fork's copy-on-write (COW) memory sharing.
+
+```python
+# coordinator.py main() - BEFORE WorkerCoordinator
+data_loader = DataLoader(preload=True)
+# Workers inherit cache via fork's copy-on-write
+```
+
+**Deployment:**
+```bash
+# On VPS (use systemd)
+sudo systemctl restart ralph-engine
+
+# Or manual (after syncing files):
+rsync -avz engine/src/ dora:~/live/ralph-trades-v3/engine/src/
+ssh dora "sudo systemctl restart ralph-engine"
+```
+
+---
+
+### 1. V3.9 Parquet Cache Race Condition (V3.9.0)
 
 **Status:** KNOWN - Self-resolving
 
@@ -25,12 +122,13 @@ Multiple workers load the same instrument simultaneously before any cache exists
 Wait ~15 minutes for all caches to build. Subsequent runs will use cached parquet files. If you want to avoid the race:
 
 ```bash
-# Start with 1 worker first to build caches
+# Start with 1 worker first to build caches (debug mode only)
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
 POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 1 &
 sleep 300  # Wait 5 minutes for caches
 pkill -f coordinator
-# Then restart with 6 workers
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
+# Then restart with 5 workers via systemd
+sudo systemctl start ralph-engine
 ```
 
 **Proper Fix (TODO):**

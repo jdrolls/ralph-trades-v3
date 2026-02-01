@@ -1,7 +1,7 @@
 """Ralph Trades V3 - Learning Package"""
 
 from .regime import RegimeDetector, RegimeFeatures, create_default_detector
-from .bandit import ThompsonSampler, BanditArm
+from .bandit import ThompsonSampler, BanditArm, HierarchicalThompsonSampler
 from .bayesian import BayesianParamOptimizer, OptimizerCache
 from .dsr import (
     deflated_sharpe_ratio,
@@ -29,6 +29,7 @@ __all__ = [
     "create_default_detector",
     "ThompsonSampler",
     "BanditArm",
+    "HierarchicalThompsonSampler",  # V3.11
     "BayesianParamOptimizer",
     "OptimizerCache",
     "deflated_sharpe_ratio",

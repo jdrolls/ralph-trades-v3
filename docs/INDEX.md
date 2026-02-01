@@ -1,7 +1,6 @@
-# Ralph Trades V3.9.0 Documentation Index
+# Ralph Trades V3.11.0 Documentation Index
 
-**Version:** 3.9.0 "Numba JIT Optimization"  
-**Last Updated:** 2026-02-01
+See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
 ---
 
@@ -14,17 +13,85 @@
 
 ---
 
+## V3.11.0 Features (Exploration/Exploitation Rebalancing)
+
+**NEW:** Fixes strategy diversity bias where 104/104 winners came from `mr` (Mean Reversion).
+
+| Feature | Description |
+|---------|-------------|
+| **Exploration Floor** | Minimum 200 trials per strategy before Thompson Sampling dominates |
+| **Epsilon-Greedy** | 15% random exploration to break rich-get-richer feedback loops |
+| **UCB Acquisition** | Upper Confidence Bound instead of Expected Improvement for more exploration |
+| **Phase Gating** | P2/P3 must hit 30% for full score (blocks P1-only winners) |
+| **Consistency Penalty** | Penalizes strategies where single day dominates profits |
+
+### V3.11 Configuration
+```bash
+# Environment variables (all have sensible defaults)
+RALPH_EXPLORATION_EPSILON=0.15
+RALPH_MIN_TRIALS_PER_STRATEGY=200
+RALPH_PHASE_GATE_THRESHOLD=0.30
+RALPH_CONSISTENCY_PENALTY_ENABLED=true
+RALPH_USE_UCB_ACQUISITION=true
+RALPH_UCB_KAPPA=2.576
+```
+
+---
+
+## V3.10.2 Features (Systemd Services)
+
+**NEW:** Production services now managed via systemd for auto-restart and boot persistence.
+
+| Feature | Description |
+|---------|-------------|
+| **System-level engine service** | `/etc/systemd/system/ralph-engine.service` |
+| **User-level API/Dashboard** | `~/.config/systemd/user/ralph-*.service` |
+| **5 Workers** | Optimal for 11GB RAM (~5.4GB used, ~6GB free) |
+| **Auto-restart** | Services restart on crash automatically |
+
+### V3.10.2 Key Commands
+```bash
+# Engine (system-level - requires sudo)
+sudo systemctl status ralph-engine
+sudo systemctl restart ralph-engine
+journalctl -u ralph-engine -f
+
+# API (user-level)
+systemctl --user status ralph-api
+systemctl --user restart ralph-api
+```
+
+---
+
+## V3.10.0 Features (Triple Bottleneck Optimization)
+
+**NEW:** Addresses three remaining bottlenecks after V3.9 Numba JIT optimization.
+
+| Feature | Description |
+|---------|-------------|
+| **Numba Indicator Library** | All indicators (EMA, RSI, ATR, etc.) now JIT-compiled |
+| **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
+| **Data Preloading** | Disabled due to multiprocessing conflict (see KNOWN_ISSUES) |
+| **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex (>10s) |
+| **~14 runs/minute** | With 5 workers (~864/hour) |
+
+### V3.10 Deployment Notes
+- **Preloading disabled:** Each worker tried to load 26 instruments causing OOM
+- **Clean restart required:** Use `pkill -f coordinator && sleep 3` before restart
+- **See:** [RUNBOOK.md](RUNBOOK.md) for V3.10 deployment procedure
+
+---
+
 ## V3.9.0 Features (Numba JIT Optimization)
 
 **NEW:** 40x faster backtests via Numba JIT compilation. Core backtest loop compiled to native machine code.
 
 | Feature | Description |
 |---------|-------------|
-| **Numba JIT Backtest** | Core loop: 4.6s → ~0.5s per backtest (40x faster) |
+| **Numba JIT Backtest** | Core loop: 4.6s → ~0.11s per backtest (40x faster) |
 | **Signal Pre-filtering** | Skip 90-95% of bars when flat |
 | **Pre-computed Session Close** | Flags stored in parquet cache (8000ms → 26ms) |
 | **Batched Apex Simulation** | All starting dates in single Numba call |
-| **~660 runs/hour** | With 6 workers (was ~160 runs/hour in V3.8) |
 
 ### V3.9 Deployment Notes
 - **Cache rebuild required:** Delete `engine/data/nt_exports/cache/*.parquet` after deploy
@@ -149,6 +216,8 @@ Historical documents organized by type:
 ### Plans (Completed Versions)
 | Document | Version |
 |----------|---------|
+| [archive/plans/PLAN_v3-11.md](archive/plans/PLAN_v3-11.md) | V3.11 Exploration/Exploitation Rebalancing |
+| [archive/plans/PLAN_v3-10.md](archive/plans/PLAN_v3-10.md) | V3.10 Triple Bottleneck Optimization |
 | [archive/plans/PLAN_v3-8.md](archive/plans/PLAN_v3-8.md) | V3.8 Timeframe Exploration |
 | [archive/plans/PLAN_v3-7.md](archive/plans/PLAN_v3-7.md) | V3.7 Multi-Timeframe |
 | [archive/plans/PLAN_v3-5.md](archive/plans/PLAN_v3-5.md) | V3.5 Full Spectrum |

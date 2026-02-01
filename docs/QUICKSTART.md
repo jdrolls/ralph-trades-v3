@@ -1,7 +1,5 @@
 # Ralph Trades V3 - Quick Start Guide
 
-**Version:** 3.8.2 (Performance Optimization)  
-**Last Updated:** 2026-02-01
 
 ---
 
@@ -23,12 +21,12 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.8.2 (Performance Optimization) |
+| Version | V3.11.0 (Exploration/Exploitation Rebalancing) |
 | Total Strategies | 10 |
 | Timeframes Explored | 1m, 5m, 15m |
-| Engine Workers | 6 parallel |
-| Throughput | ~2.6 runs/minute (~80s per full run) |
-| Data Loading | ~0.3s (40x faster via parquet cache) |
+| Engine Workers | 5 parallel |
+| Run Distribution | 41% fast (<1s), 24% medium, 35% full Apex |
+| Throughput | ~14 runs/minute (~864/hour) |
 
 ---
 
@@ -174,14 +172,19 @@ WHERE apex_potential_score IS NULL;
 ```
 
 ### Engine stopped
-**Check logs:**
+**Check status:**
 ```bash
-ssh dora "tail -100 ~/live/ralph-trades-v3/engine/engine.log"
+ssh dora "systemctl status ralph-engine"
 ```
 
-**Restart (Coordinator - Recommended):**
+**View logs:**
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &"
+ssh dora "journalctl -u ralph-engine -n 100"
+```
+
+**Restart (systemd - Recommended):**
+```bash
+ssh dora "sudo systemctl restart ralph-engine"
 ```
 
 ### Timeframe data not showing (V3.8)

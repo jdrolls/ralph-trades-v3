@@ -2,7 +2,7 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.8.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.10.2-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
@@ -16,14 +16,14 @@ Ralph V3 is a **machine learning-powered strategy discovery engine** that automa
 
 Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
 
-### Current Capabilities (V3.8.2)
+### Current Capabilities (V3.10.2)
 
 - **10 Strategies** (including 1 multi-timeframe)
 - **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
 - **7 Timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m - all derived from 1m)
-- **~2.6 runs/minute** with 6 parallel workers (~80s per full run including Apex evaluation)
-- **Configurable phase weights** for Phase 1/2/3 prioritization
-- **40x faster data loading** via parquet cache
+- **~14 runs/minute** with 5 parallel workers (systemd managed)
+- **Numba JIT optimization** - 40x faster backtests, 10x faster indicators
+- **Apex early-exit** - Losing strategies filtered in <1s
 
 ---
 
@@ -46,14 +46,13 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 
 ```bash
 # Check service status
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh status"
+ssh dora "systemctl status ralph-engine && systemctl --user status ralph-api"
 
 # View logs
-ssh dora "tail -100 /tmp/api.log"
-ssh dora "tail -100 /tmp/dashboard.log"
+ssh dora "journalctl -u ralph-engine -n 50"
 
-# Restart all services
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+# Restart engine
+ssh dora "sudo systemctl restart ralph-engine"
 ```
 
 ### Local Development
@@ -78,13 +77,13 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3.8.2                          │
+│                     RALPH TRADES V3.10                          │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
 │  │   BRAIN     │    │   ENGINE    │    │      ORACLE         │  │
 │  │ (PostgreSQL)│◄──►│  (Python)   │◄──►│  - Regime Detector  │  │
-│  │             │    │  6 workers  │    │  - Thompson Sampler │  │
+│  │             │    │  5 workers  │    │  - Thompson Sampler │  │
 │  │ Port: 5432  │    │             │    │  - Bayesian Opt     │  │
 │  └─────────────┘    └──────┬──────┘    │  - Apex Simulator   │  │
 │                            │           └─────────────────────┘  │
@@ -110,7 +109,9 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.8.2** | 2026-02-01 | Performance optimization (parquet cache, vectorized TZ) |
+| **V3.10.0** | 2026-02-01 | Triple Bottleneck Optimization (Numba indicators, Apex early-exit) |
+| V3.9.0 | 2026-02-01 | Numba JIT backtest optimization (40x faster) |
+| V3.8.2 | 2026-02-01 | Performance optimization (parquet cache, vectorized TZ) |
 | V3.8.1 | 2026-01-31 | Phase weight configuration, dashboard fixes |
 | V3.8.0 | 2026-01-31 | Timeframe as Bayesian hyperparameter |
 | V3.7.0 | 2026-01-31 | Multi-timeframe support |

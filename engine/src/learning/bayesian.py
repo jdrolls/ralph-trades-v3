@@ -59,6 +59,8 @@ class BayesianParamOptimizer:
         parameter_schema: dict,
         enable_timeframe_exploration: bool = False,
         exploration_timeframes: List[str] = None,
+        use_ucb_acquisition: bool = False,
+        ucb_kappa: float = 2.576,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -68,14 +70,23 @@ class BayesianParamOptimizer:
         self.exploration_timeframes = (
             exploration_timeframes or DEFAULT_EXPLORATION_TIMEFRAMES
         )
+        self.use_ucb_acquisition = use_ucb_acquisition
+        self.ucb_kappa = ucb_kappa
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
 
+        # V3.11: Use UCB/LCB for more exploration vs EI for exploitation
+        # LCB = Lower Confidence Bound (equivalent to UCB when minimizing)
+        # kappa controls exploration: higher = more exploration
+        # kappa=2.576 corresponds to 99% confidence interval
+        acq_func = "LCB" if use_ucb_acquisition else "EI"
+
         self.optimizer = Optimizer(
             dimensions=self.space,
             base_estimator="GP",
-            acq_func="EI",  # Expected Improvement
+            acq_func=acq_func,
+            acq_func_kwargs={"kappa": ucb_kappa} if use_ucb_acquisition else None,
             n_initial_points=10,
             random_state=42,
         )
@@ -254,18 +265,23 @@ class OptimizerCache:
     Handles loading from database and creating new optimizers.
 
     V3.8: Supports timeframe exploration configuration.
+    V3.11: Supports UCB acquisition function for more exploration.
     """
 
     def __init__(
         self,
         enable_timeframe_exploration: bool = False,
         exploration_timeframes: List[str] = None,
+        use_ucb_acquisition: bool = False,
+        ucb_kappa: float = 2.576,
     ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
         self.enable_timeframe_exploration = enable_timeframe_exploration
         self.exploration_timeframes = (
             exploration_timeframes or DEFAULT_EXPLORATION_TIMEFRAMES
         )
+        self.use_ucb_acquisition = use_ucb_acquisition
+        self.ucb_kappa = ucb_kappa
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -302,6 +318,8 @@ class OptimizerCache:
             parameter_schema=parameter_schema,
             enable_timeframe_exploration=self.enable_timeframe_exploration,
             exploration_timeframes=self.exploration_timeframes,
+            use_ucb_acquisition=self.use_ucb_acquisition,
+            ucb_kappa=self.ucb_kappa,
         )
 
         if saved_state:

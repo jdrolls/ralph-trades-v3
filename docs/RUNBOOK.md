@@ -1,7 +1,5 @@
 # Ralph Trades V3 - Operations Runbook
 
-**Version:** 3.9.0  
-**Last Updated:** 2026-02-01
 
 This runbook documents operational procedures for Ralph Trades V3. Use this as the primary reference for starting, stopping, monitoring, and troubleshooting the system.
 
@@ -12,11 +10,170 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | Action | Command |
 |--------|---------|
 | SSH to VPS | `ssh dora` |
-| Check if running | `ps aux \| grep coordinator` |
-| Start engine (production) | `python3 -m src.coordinator --workers 6` |
-| Stop engine | `pkill -f coordinator && pkill -f 'src.main'` |
-| View logs | `tail -f ~/live/ralph-trades-v3/engine/coordinator.log` |
+| Check if running | `ps aux \| grep coordinator \| grep -v grep` |
+| Start engine | See "Starting Engine" below |
+| Stop engine | `pkill -9 -f 'src.coordinator'` |
+| Restart engine | Stop then Start |
+| View engine logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
+| Check API | `systemctl --user status ralph-api` |
+| Start API | `systemctl --user start ralph-api` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+---
+
+## Starting Engine
+
+**Option 1: Interactive SSH (Recommended)**
+```bash
+ssh dora
+cd ~/live/ralph-trades-v3/engine
+pkill -9 -f 'src.coordinator'  # Stop if running
+nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+```
+
+**Option 2: Systemd (requires sudo password)**
+```bash
+ssh dora
+sudo systemctl restart ralph-engine
+```
+
+**Option 3: Remote non-interactive (for scripts/AI agents)**
+```bash
+ssh dora "pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 2; cd ~/live/ralph-trades-v3/engine && nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &"
+```
+
+**Note:** System-level systemd (`sudo systemctl`) requires password entry. For automated restarts without sudo access, use the nohup approach.
+
+---
+
+## V3.11.0 Deployment Notes (Exploration Rebalancing)
+
+V3.11.0 uses systemd for all services. This ensures auto-restart on crash and boot.
+
+**Note:** When restarting remotely without sudo access, use the nohup approach from "Starting Engine" above.
+
+### Service Architecture
+
+| Service | Type | Workers | Memory |
+|---------|------|---------|--------|
+| `ralph-engine.service` | system | 5 | ~6GB |
+| `ralph-api.service` | user | N/A | ~60MB |
+| `ralph-dashboard.service` | user | N/A | ~200MB |
+
+### Starting/Stopping Services
+
+```bash
+# Engine (system-level - requires sudo)
+sudo systemctl start ralph-engine
+sudo systemctl stop ralph-engine
+sudo systemctl restart ralph-engine
+systemctl status ralph-engine
+
+# API (user-level)
+systemctl --user start ralph-api
+systemctl --user stop ralph-api
+systemctl --user restart ralph-api
+
+# Dashboard (user-level)
+systemctl --user start ralph-dashboard
+```
+
+### Viewing Logs
+
+```bash
+# Engine logs
+journalctl -u ralph-engine -f
+
+# API logs
+journalctl --user -u ralph-api -f
+
+# Last 100 lines
+journalctl -u ralph-engine -n 100
+```
+
+### Changing Worker Count
+
+Worker count is in TWO places - both must match:
+
+```bash
+# 1. Update systemd service file
+sudo sed -i 's/--workers [0-9]/--workers 5/g' /etc/systemd/system/ralph-engine.service
+sudo systemctl daemon-reload
+
+# 2. Update mode.json (coordinator reads this every 10s)
+cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
+{
+  "mode": "discovery",
+  "discovery_workers": 5,
+  "refinement_workers": 0,
+  "auto_robustness": true
+}
+EOF
+
+# 3. Restart
+sudo systemctl restart ralph-engine
+```
+
+---
+
+## V3.10.0 Deployment Notes (Triple Bottleneck Optimization)
+
+V3.10 adds Numba indicator library, Apex early-exit, and prepares for data preloading.
+
+### Key Changes from V3.9
+
+| Feature | V3.9 | V3.10 | Notes |
+|---------|------|-------|-------|
+| Backtest loop | Numba JIT | Numba JIT | Unchanged |
+| Indicators | Pandas | Numba JIT | 3x faster signal generation |
+| Apex eval | Full always | Early-exit | <1s for losers, 35s for winners |
+| Data preloading | N/A | Disabled* | *See Known Issue below |
+
+### Clean Restart Procedure (CRITICAL)
+
+**V3.10.2+ uses systemd.** Always use this procedure:
+
+```bash
+ssh dora
+
+# 1. Stop the engine cleanly via systemd
+sudo systemctl stop ralph-engine
+sleep 3
+
+# 2. Verify nothing is running
+ps aux | grep -E 'coordinator|src.main' | grep -v grep
+
+# 3. Start fresh
+sudo systemctl start ralph-engine
+
+# 4. Verify workers started (should see 1 coord + 5 workers)
+sleep 5 && ps aux | grep coordinator | wc -l
+```
+
+**Legacy method (only for debugging outside systemd):**
+```bash
+pkill -f coordinator && pkill -f 'src.main'
+source .venv/bin/activate
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+```
+
+### Expected Run Times (V3.10)
+
+| Scenario | Duration | Description |
+|----------|----------|-------------|
+| Early exit (loser) | 400ms - 800ms | Phase 1 PR < 10%, skip full Apex |
+| Medium run | 4s - 12s | Passes Phase 1, runs full backtest |
+| Full Apex winner | 30s - 50s | Passes all phases, full evaluation |
+
+### V3.10 Known Issue: Preloading Disabled
+
+Data preloading (`DataLoader(preload=True)`) is currently disabled because it conflicts with multiprocessing:
+- Each worker tried to preload 26 instruments (~3GB each)
+- Caused OOM and process conflicts
+
+**Workaround:** Engine uses on-demand parquet cache loading (same as V3.9).
+
+**Future fix:** Move preloading to coordinator.py before spawning workers, or use shared memory.
 
 ---
 
@@ -30,21 +187,20 @@ V3.9 introduces Numba JIT compilation for 40x faster backtests. Special deployme
 ssh dora
 cd ~/live/ralph-trades-v3
 
-# 1. Stop engine
-pkill -f coordinator
+# 1. Stop engine via systemd
+sudo systemctl stop ralph-engine
 
 # 2. CRITICAL: Clear parquet caches to rebuild with session close flags
 rm -f engine/data/nt_exports/cache/*.parquet
 
 # 3. Start engine (first load will be slow - building caches)
-cd engine && source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
+sudo systemctl start ralph-engine
 
 # 4. Monitor cache building (takes ~5-10 minutes for all 25 instruments)
-tail -f coordinator.log | grep -E 'parquet_cache_saved|computing_session_close'
+journalctl -u ralph-engine -f | grep -E 'parquet_cache_saved|computing_session_close'
 ```
 
-### Expected First-Run Behavior
+### Expected First-Run Behavior (V3.9)
 
 | Phase | Duration | Reason |
 |-------|----------|--------|
@@ -113,47 +269,50 @@ echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' >
 
 ## Starting the Engine
 
-### Production Start (V3.9.0 with Numba JIT)
+### Production Start (V3.10.2 with systemd)
+
+**Use systemd for production.** Manual nohup is deprecated.
 
 ```bash
 ssh dora
+
+# Standard start (5 workers)
+sudo systemctl start ralph-engine
+
+# Check it's running
+systemctl status ralph-engine
+journalctl -u ralph-engine -f
+```
+
+**For local development/debugging only:**
+```bash
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
-
-# Standard start (6 workers - matches VPS cores)
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
-
-# With Phase 2 priority (recommended for Apex PA Builder focus)
-POSTGRES_PASSWORD='ralph' RALPH_TIMEFRAME_EXPLORATION=true \
-  RALPH_PHASE1_WEIGHT=0.2 RALPH_PHASE2_WEIGHT=0.6 RALPH_PHASE3_WEIGHT=0.2 \
-  nohup python3 -m src.coordinator --workers 6 > coordinator.log 2>&1 &
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
 ```
 
 ### Verify Start
 
 ```bash
-# Check processes (should see 1 coordinator + 6 workers)
+# Check processes (should see 1 coordinator + 5 workers)
 ps aux | grep coordinator | grep -v grep
 
-# Check logs (V3.9 uses coordinator.log, not engine.log)
-tail -20 ~/live/ralph-trades-v3/engine/coordinator.log
+# Check logs
+journalctl -u ralph-engine -n 50
 
 # Check run rate (wait 1 minute first)
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
-  
-# V3.9 specific: Check run durations (should be <2s for most)
-grep 'run_completed' ~/live/ralph-trades-v3/engine/coordinator.log | tail -10
 ```
 
 ---
 
 ## Stopping the Engine
 
-### Graceful Stop
+### Graceful Stop (Recommended)
 
 ```bash
-pkill -f coordinator
+sudo systemctl stop ralph-engine
 ```
 
 This sends SIGTERM to the coordinator, which:
@@ -165,6 +324,8 @@ This sends SIGTERM to the coordinator, which:
 ### Force Stop (if graceful fails)
 
 ```bash
+sudo systemctl kill ralph-engine
+# Or directly:
 pkill -9 -f coordinator
 pkill -9 -f 'src.main'
 ```
@@ -183,10 +344,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "UPDATE instruments SET active = false WHERE id = '6E.v.0';"
 
 # MUST RESTART - workers cache active instruments!
-pkill -f coordinator
-sleep 3
-cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > /tmp/ralph-coordinator.log 2>&1 &
+sudo systemctl restart ralph-engine
 ```
 
 ### After Changing `strategy_types` Table
@@ -201,20 +359,15 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "TRUNCATE optimizer_state;"
 
 # MUST RESTART
-pkill -f coordinator
-# ... restart as above
+sudo systemctl restart ralph-engine
 ```
 
 ### After Code Changes
 
 ```bash
 # If you changed Python files, workers need restart
-scp local/file.py dora:~/live/ralph-trades-v3/engine/src/file.py
-# Or wait for Syncthing
-
-# Restart
-pkill -f coordinator
-# ... restart as above
+# After syncing files:
+sudo systemctl restart ralph-engine
 ```
 
 ---
@@ -385,8 +538,7 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
 SELECT id, symbol FROM instruments WHERE active = TRUE ORDER BY symbol;\""
 
 # 4. RESTART ENGINE (workers cache instruments at startup)
-ssh dora "pkill -9 -f 'python.*src' && sleep 2"
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+ssh dora "sudo systemctl restart ralph-engine"
 ```
 
 ### Restore All Instruments
@@ -403,8 +555,7 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
 UPDATE instruments SET active = TRUE;\""
 
 # RESTART ENGINE
-ssh dora "pkill -9 -f 'python.*src' && sleep 2"
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+ssh dora "sudo systemctl restart ralph-engine"
 ```
 
 **Current Restriction (as of 2026-01-30):**
@@ -450,12 +601,12 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 When deploying code changes:
 
 1. [ ] Commit and push locally
-2. [ ] Sync to VPS (Syncthing or `scp`)
-3. [ ] Stop coordinator: `pkill -f coordinator`
+2. [ ] Sync to VPS (rsync or `scp`)
+3. [ ] Stop engine: `sudo systemctl stop ralph-engine`
 4. [ ] If schema changes: run SQL migrations
 5. [ ] If schema changes: `TRUNCATE optimizer_state`
-6. [ ] Start coordinator: `python3 -m src.coordinator --workers 5`
-7. [ ] Verify: check logs, run rate, error rate
+6. [ ] Start engine: `sudo systemctl start ralph-engine`
+7. [ ] Verify: `journalctl -u ralph-engine -f`, check run rate
 
 ---
 
@@ -474,11 +625,8 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
    FROM runs WHERE failure_reason IS NULL 
    ORDER BY run_timestamp DESC LIMIT 10;"
 
-# Check loaded instrument count in logs
-grep loaded_instruments /tmp/ralph-coordinator.log | tail -1
-
 # Check for any errors in last 100 log lines
-tail -100 /tmp/ralph-coordinator.log | grep -iE 'error|exception|fail'
+journalctl -u ralph-engine -n 100 | grep -iE 'error|exception|fail'
 ```
 
 ---
@@ -491,7 +639,7 @@ If the bandit has over-converged on one strategy/instrument (all winners are the
 
 ```bash
 # 1. Stop engine
-ssh dora "pkill -9 -f 'python.*src'"
+ssh dora "sudo systemctl stop ralph-engine"
 
 # 2. Check current bandit state (look for high alpha values)
 ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
@@ -511,14 +659,14 @@ UPDATE winners SET robustness_validated = TRUE WHERE robustness_validated = FALS
 ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
 {
   \"mode\": \"discovery\",
-  \"discovery_workers\": 4,
+  \"discovery_workers\": 5,
   \"refinement_workers\": 0,
   \"auto_robustness\": false
 }
 EOF"
 
 # 6. Restart
-ssh dora "cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate && nohup python -m src.coordinator --workers 4 > /tmp/ralph-coordinator.log 2>&1 &"
+ssh dora "sudo systemctl start ralph-engine"
 
 # 7. Verify diversity (wait 60 seconds, then check)
 ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
@@ -542,6 +690,7 @@ If everything is broken:
 
 ```bash
 # 1. Kill everything
+sudo systemctl stop ralph-engine
 pkill -9 -f coordinator
 pkill -9 -f 'src.main'
 
@@ -552,9 +701,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
 
 # 4. Start fresh
-cd ~/live/ralph-trades-v3/engine
-source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+sudo systemctl start ralph-engine
 ```
 
 ### Rollback to Single Worker Mode
@@ -562,7 +709,7 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
 If parallel mode has issues:
 
 ```bash
-pkill -f coordinator
+sudo systemctl stop ralph-engine
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
 POSTGRES_PASSWORD='ralph' python3 -m src.main

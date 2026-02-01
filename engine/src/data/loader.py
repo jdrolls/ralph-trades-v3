@@ -13,6 +13,11 @@ V3.9: Added pre-computed session close flags to parquet cache.
 - Session close detection now instant in backtester (was 8s per run)
 - Flags stored as 'is_session_close' column in parquet
 
+V3.10: Class-level singleton cache with optional preloading.
+- Zero-copy data access after first load (~0.001s vs ~0.3s)
+- Preload all instruments at startup for maximum throughput
+- Shared across all DataLoader instances in same process
+
 NinjaTrader data provides:
 - Actual exchange tick data (not sparse/sampled)
 - Consistent with live trading behavior
@@ -299,12 +304,22 @@ class DataLoader:
             - First load: ~12s (stitch all contracts, save parquet)
             - Subsequent loads: ~0.3s (read single parquet file)
             - Auto-invalidates when new contract files arrive
+
+    V3.10: Class-level singleton cache with preloading.
+           - Shared across all instances in same process
+           - Preload all instruments at startup for ~0.001s access
+           - ~300x faster than disk access per call
     """
 
-    def __init__(self, cache_dir: Optional[str] = None):
-        # V3.8.1: In-memory cache for loaded data
-        # Maps symbol -> DataFrame (1m data)
-        self._data_cache: Dict[str, pd.DataFrame] = {}
+    # V3.10: Class-level singleton cache (shared across all instances)
+    _global_cache: Dict[str, pd.DataFrame] = {}
+    _cache_initialized: bool = False
+    _cache_memory_mb: float = 0.0
+
+    def __init__(self, cache_dir: Optional[str] = None, preload: bool = False):
+        # V3.8.1: Instance-level cache (deprecated in V3.10, kept for compatibility)
+        # V3.10: Now uses class-level _global_cache instead
+        self._data_cache: Dict[str, pd.DataFrame] = DataLoader._global_cache
 
         # NT exports directory (primary source)
         # Path: engine/data/nt_exports (go up 3 levels from src/data/loader.py)
@@ -341,6 +356,71 @@ class DataLoader:
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
             except Exception as e:
                 log.warning("cache_dir_creation_failed", error=str(e))
+
+        # V3.10: Preload all instruments if requested
+        if preload and not DataLoader._cache_initialized:
+            self.preload_all_instruments()
+
+    def preload_all_instruments(self) -> None:
+        """
+        V3.10: Preload all available instruments into memory.
+
+        Call this at engine startup for maximum throughput.
+        After preloading, get_data() returns in ~0.001s (vs ~0.3s from disk).
+
+        Memory impact: ~100-200MB per instrument, ~2-3GB total for 25 instruments.
+        """
+        if DataLoader._cache_initialized:
+            log.info(
+                "cache_already_initialized", instruments=len(DataLoader._global_cache)
+            )
+            return
+
+        instruments = self.get_available_instruments()
+        log.info("preloading_all_instruments", count=len(instruments))
+
+        loaded_count = 0
+        total_rows = 0
+
+        for symbol in instruments:
+            if symbol not in DataLoader._global_cache:
+                df = self._load_from_nt_exports(symbol)
+                if not df.empty:
+                    DataLoader._global_cache[symbol] = df
+                    loaded_count += 1
+                    total_rows += len(df)
+
+        # Calculate memory usage
+        total_bytes = sum(
+            df.memory_usage(deep=True).sum() for df in DataLoader._global_cache.values()
+        )
+        DataLoader._cache_memory_mb = total_bytes / (1024 * 1024)
+        DataLoader._cache_initialized = True
+
+        log.info(
+            "preload_complete",
+            instruments=loaded_count,
+            total_rows=total_rows,
+            memory_mb=round(DataLoader._cache_memory_mb, 1),
+        )
+
+    @classmethod
+    def get_cache_stats(cls) -> Dict:
+        """Return cache statistics for monitoring."""
+        return {
+            "initialized": cls._cache_initialized,
+            "instruments_cached": len(cls._global_cache),
+            "memory_mb": round(cls._cache_memory_mb, 1),
+            "symbols": list(cls._global_cache.keys()),
+        }
+
+    @classmethod
+    def clear_cache(cls) -> None:
+        """Clear the global cache (useful for testing)."""
+        cls._global_cache.clear()
+        cls._cache_initialized = False
+        cls._cache_memory_mb = 0.0
+        log.info("cache_cleared")
 
     def get_available_instruments(self) -> List[str]:
         """Return list of instruments with NT data available."""

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-Ralph Trades V3.4.4 - Parallel Worker Coordinator with Dynamic Mode Switching
+Ralph Trades V3.10.0 - Parallel Worker Coordinator with Dynamic Mode Switching
 
 Spawns and manages multiple discovery and refinement workers using multiprocessing.
 Each worker runs an independent RalphEngine instance, sharing state
 through the PostgreSQL database.
+
+V3.10: Preloads all instrument data BEFORE spawning workers.
+       Workers inherit pre-populated cache via fork's copy-on-write (COW).
+       This avoids the memory spike of each worker loading independently.
 
 Supports dynamic mode switching via state/mode.json:
 - discovery: All workers run discovery loop (default)
@@ -33,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import get_settings
 from src.utils.logging import configure_logging
+from src.data.loader import DataLoader
 
 log = structlog.get_logger()
 
@@ -474,7 +479,7 @@ class WorkerCoordinator:
 def main():
     """Main entry point for the coordinator."""
     parser = argparse.ArgumentParser(
-        description="Ralph Trades V3.4.4 Parallel Worker Coordinator with Mode Switching"
+        description="Ralph Trades V3.10.0 Parallel Worker Coordinator with Mode Switching"
     )
     parser.add_argument(
         "--workers",
@@ -504,12 +509,27 @@ def main():
         n_workers = settings.ralph_workers
 
     log.info(
-        "ralph_coordinator_v3.4.4",
+        "ralph_coordinator_v3.10.0",
         workers=n_workers,
         tiered_eval=settings.ralph_tiered_eval,
         loop_sleep_ms=settings.ralph_loop_sleep_ms,
         mode_file=str(MODE_FILE),
     )
+
+    # V3.10: Preload all instruments BEFORE spawning workers
+    # This uses fork's copy-on-write (COW) to share memory across all workers
+    # Workers will inherit the pre-populated DataLoader._global_cache
+    log.info("preloading_data_before_fork", note="workers will inherit via COW")
+    try:
+        data_loader = DataLoader(preload=True)
+        cache_stats = DataLoader.get_cache_stats()
+        log.info(
+            "preload_complete_ready_to_fork",
+            instruments=cache_stats["instruments_cached"],
+            memory_mb=cache_stats["memory_mb"],
+        )
+    except Exception as e:
+        log.warning("preload_failed_continuing_without", error=str(e))
 
     coordinator = WorkerCoordinator(n_workers=n_workers)
 

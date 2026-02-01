@@ -1,7 +1,5 @@
 # Extending Ralph Trades V3
 
-**Version:** 3.8 (Timeframe Exploration)  
-**Last Updated:** 2026-01-31
 
 This document explains how to extend the Ralph Trades V3 system with new instruments, strategy types, market regimes, and NinjaScript exports.
 
@@ -11,11 +9,12 @@ This document explains how to extend the Ralph Trades V3 system with new instrum
 
 1. [Adding a New Strategy Type](#adding-a-new-strategy-type)
 2. [Adding a Multi-Timeframe Strategy](#adding-a-multi-timeframe-strategy) **(V3.7)**
-3. [V3.8 Timeframe Exploration](#v38-timeframe-exploration) **(NEW)**
-4. [Adding a New Instrument](#adding-a-new-instrument)
-5. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
-6. [Adding a New Regime](#adding-a-new-regime)
-7. [Adding a New Research Source](#adding-a-new-research-source)
+3. [V3.8 Timeframe Exploration](#v38-timeframe-exploration)
+4. [V3.10 Numba Indicators](#v310-numba-indicators) **(NEW)**
+5. [Adding a New Instrument](#adding-a-new-instrument)
+6. [Adding NinjaScript Logic for a Strategy](#adding-ninjascript-logic-for-a-strategy)
+7. [Adding a New Regime](#adding-a-new-regime)
+8. [Adding a New Research Source](#adding-a-new-research-source)
 
 ---
 
@@ -393,6 +392,156 @@ Or create a multi-TF strategy (even with just one timeframe) to lock it:
 class FixedTimeframeStrategy(BaseStrategy):
     required_timeframes = ["1m"]  # With exploration disabled, this is respected
 ```
+
+---
+
+## V3.10 Numba Indicators
+
+**NEW in V3.10:** All built-in indicators are now JIT-compiled with Numba for 10x faster signal generation. When writing new strategies, prefer using these Numba-accelerated indicators.
+
+### Available Numba Indicators
+
+The `engine/src/indicators/numba_lib.py` module provides these JIT-compiled functions:
+
+| Function | Description | Typical Speedup |
+|----------|-------------|-----------------|
+| `ema_numba(prices, period)` | Exponential Moving Average | 10-15x |
+| `sma_numba(prices, period)` | Simple Moving Average | 10-15x |
+| `rsi_numba(prices, period)` | Relative Strength Index | 10-15x |
+| `atr_numba(high, low, close, period)` | Average True Range | 10-15x |
+| `stochastic_numba(high, low, close, k_period, d_period)` | Stochastic Oscillator | 10-15x |
+| `bollinger_numba(prices, period, num_std)` | Bollinger Bands (upper, middle, lower) | 10-15x |
+| `donchian_numba(high, low, period)` | Donchian Channel (upper, lower) | 10-15x |
+| `keltner_numba(high, low, close, period, atr_mult)` | Keltner Channel (upper, middle, lower) | 10-15x |
+| `zscore_numba(prices, period)` | Z-Score | 10-15x |
+| `momentum_numba(prices, period)` | Price momentum | 10-15x |
+
+### Signal Generators
+
+For even faster signal generation, use the pre-built signal generators:
+
+| Function | Strategy Type | Returns |
+|----------|---------------|---------|
+| `generate_trend_signals_numba(...)` | EMA crossover | entry_long, entry_short arrays |
+| `generate_mr_signals_numba(...)` | Mean reversion (RSI + Z-Score) | entry_long, entry_short arrays |
+| `generate_orb_signals_numba(...)` | Opening Range Breakout | entry_long, entry_short arrays |
+| `generate_donchian_signals_numba(...)` | Donchian Channel | entry_long, entry_short arrays |
+| `generate_keltner_signals_numba(...)` | Keltner Channel | entry_long, entry_short arrays |
+| `generate_bb_squeeze_signals_numba(...)` | Bollinger Squeeze | entry_long, entry_short arrays |
+| `generate_stoch_pop_signals_numba(...)` | Stochastic Pop | entry_long, entry_short arrays |
+
+### Usage Pattern with Fallback
+
+All strategies should use the Numba path with a pandas fallback for compatibility:
+
+```python
+# engine/src/strategies/your_strategy.py
+
+from typing import Dict, Union
+import pandas as pd
+import numpy as np
+from . import BaseStrategy, extract_df
+
+# Import Numba indicators with fallback
+try:
+    from src.indicators.numba_lib import ema_numba, rsi_numba
+    HAS_NUMBA = True
+except ImportError:
+    HAS_NUMBA = False
+
+class YourStrategy(BaseStrategy):
+    name = "your_strategy"
+    category = "trend_following"
+    required_timeframes = ["1m"]
+    
+    parameter_schema = {
+        "ema_period": {"type": "int", "min": 10, "max": 50, "default": 20},
+        "rsi_period": {"type": "int", "min": 7, "max": 21, "default": 14},
+        "tp_ticks": {"type": "int", "min": 50, "max": 500, "default": 200},
+        "sl_ticks": {"type": "int", "min": 50, "max": 500, "default": 100},
+    }
+    
+    def generate_signals(
+        self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
+    ) -> pd.DataFrame:
+        df = extract_df(data)
+        
+        if HAS_NUMBA:
+            # Fast path: Numba JIT-compiled
+            close = df["Close"].values.astype(np.float64)
+            
+            ema = ema_numba(close, params["ema_period"])
+            rsi = rsi_numba(close, params["rsi_period"])
+            
+            # Generate signals using numpy operations
+            entry_long = (close > ema) & (rsi < 30)
+            entry_short = (close < ema) & (rsi > 70)
+            
+            return pd.DataFrame({
+                "entry_long": entry_long,
+                "entry_short": entry_short,
+            }, index=df.index)
+        
+        else:
+            # Fallback: Pure pandas (slower but works without Numba)
+            ema = df["Close"].ewm(span=params["ema_period"], adjust=False).mean()
+            
+            delta = df["Close"].diff()
+            gain = delta.where(delta > 0, 0).rolling(params["rsi_period"]).mean()
+            loss = (-delta.where(delta < 0, 0)).rolling(params["rsi_period"]).mean()
+            rs = gain / loss.replace(0, 1e-10)
+            rsi = 100 - (100 / (1 + rs))
+            
+            return pd.DataFrame({
+                "entry_long": (df["Close"] > ema) & (rsi < 30),
+                "entry_short": (df["Close"] < ema) & (rsi > 70),
+            }, index=df.index)
+```
+
+### Performance Comparison
+
+| Method | Time per 750k bars | Notes |
+|--------|-------------------|-------|
+| Pandas (iterative) | 300-500ms | Pure Python, no JIT |
+| Numba indicators | 30-50ms | First call includes JIT compile |
+| Numba signal generators | 20-30ms | Full pipeline JIT-compiled |
+
+### Best Practices
+
+1. **Always convert to `np.float64`** - Numba functions expect float64 numpy arrays
+2. **Handle NaN values** - Numba doesn't handle pandas NaN; use `np.nan` in output
+3. **Include fallback** - Not all environments have Numba installed
+4. **Use signal generators for common patterns** - They're already optimized
+5. **Test with small data first** - JIT compilation happens on first call
+
+### Adding a New Numba Indicator
+
+If you need a custom indicator, add it to `engine/src/indicators/numba_lib.py`:
+
+```python
+@jit(nopython=True, cache=True)
+def your_indicator_numba(
+    prices: np.ndarray, 
+    period: int
+) -> np.ndarray:
+    """Your indicator description."""
+    n = len(prices)
+    result = np.empty(n, dtype=np.float64)
+    result[:period] = np.nan
+    
+    for i in range(period, n):
+        # Your indicator logic here
+        result[i] = np.mean(prices[i-period:i])  # Example: SMA
+    
+    return result
+```
+
+Key requirements:
+- Use `@jit(nopython=True, cache=True)` decorator
+- Accept and return numpy arrays (not pandas)
+- Pre-allocate output array
+- Use `np.nan` for invalid values (not `None`)
+- Avoid Python objects inside the function (pure numpy operations only)
 
 ---
 

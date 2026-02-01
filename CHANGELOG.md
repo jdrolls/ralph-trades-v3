@@ -1,5 +1,130 @@
 # Ralph Trades V3 - Changelog
 
+## [3.10.2] - 2026-02-01 - Systemd Services
+
+### Fixed
+- **Dual systemd service conflict** - Disabled user-level engine service, using system-level only
+- **API OOM kills** - Reduced workers from 6 to 5, leaving ~6GB free for API and system
+- **Dashboard showing zeroes** - Root cause was API killed by OOM from memory pressure
+
+### Changed
+- Engine now runs via system-level systemd service (`/etc/systemd/system/ralph-engine.service`)
+- API runs via user-level systemd service (`~/.config/systemd/user/ralph-api.service`)
+- Worker count reduced from 6 to 5 (optimal for 11GB RAM)
+- mode.json synced with systemd service config
+
+### Documentation
+- Updated INFRASTRUCTURE.md with complete systemd section
+- Updated RUNBOOK.md Quick Reference to use systemctl commands
+- Added systemd service conflict to KNOWN_ISSUES.md
+- Updated all docs to reference 5 workers instead of 6
+
+### Memory Profile
+| Metric | Value |
+|--------|-------|
+| Workers | 5 |
+| Memory per worker | ~1.2GB |
+| Total engine memory | ~5.4GB |
+| Available memory | ~6GB |
+
+---
+
+## [3.10.1] - 2026-02-01 - Preloading Fix
+
+### Fixed
+- **Preloading now works with multiprocessing** - Moved preload from worker init to coordinator main() BEFORE spawning workers
+- Workers inherit pre-populated `DataLoader._global_cache` via fork's copy-on-write (COW) memory sharing
+- No more OOM issues or multiprocessing conflicts from redundant loading
+
+### Changed
+- `coordinator.py` - Calls `DataLoader(preload=True)` before `WorkerCoordinator.start()`
+- `main.py` - Workers use `preload=False` (cache already populated by coordinator)
+- Updated docs to V3.10.1
+
+### Expected Improvement
+With preloading enabled, data access drops from ~300ms (parquet read) to ~1ms (in-memory).
+Expected throughput increase: 2-3x over V3.10.0 baseline.
+
+---
+
+## [3.10.0] - 2026-02-01 - Triple Bottleneck Optimization
+
+### ⚡ Major Performance Improvements
+Addresses three remaining bottlenecks after V3.9 Numba JIT optimization.
+
+| Optimization | Before | After | Improvement |
+|--------------|--------|-------|-------------|
+| Signal Generation | 300-500ms (pandas) | 30-50ms (Numba) | 10x faster |
+| Apex Evaluation | 2-35s (all strategies) | <1s (losers) / 35s (winners) | 20-80x for losers |
+| Data Preloading | N/A | Disabled* | *Multiprocessing conflict |
+
+### Added
+- **Numba Indicator Library** (`engine/src/indicators/numba_lib.py`) - JIT-compiled EMA, SMA, RSI, ATR, Stochastic, Bollinger, Donchian, Keltner, Z-Score, Momentum
+- **Apex Early-Exit** (`engine/src/core/apex.py`) - `quick_phase1_check()` skips full eval for losing strategies
+- **Data Preloading** (`engine/src/data/loader.py`) - Class-level cache with `preload=True` option (currently disabled)
+
+### Changed
+- All 10 strategies migrated to use Numba indicators with pandas fallback
+- Reduced contract size options in Apex eval: `[0.5, 1.0, 2.0]` (was 5 options)
+- `evaluate_strategy_for_apex_v310()` replaces previous Apex evaluation
+
+### Known Issues
+- **Preloading disabled:** Each worker tried to preload 26 instruments (~3GB each), causing OOM and multiprocessing conflicts. Uses on-demand parquet cache instead.
+
+### Performance Results (Measured)
+| Metric | Value |
+|--------|-------|
+| Fast runs (<1s) | 41% |
+| Medium runs (1-10s) | 24% |
+| Full Apex runs (>10s) | 35% |
+| Average run time | ~15s |
+| Runs/minute (6 workers) | ~14 |
+| **Runs/hour (6 workers)** | **~864** |
+
+### 📁 Files Changed
+- `engine/src/indicators/numba_lib.py` (NEW)
+- `engine/src/indicators/__init__.py` (NEW)
+- `engine/src/core/apex.py` - Added v310 evaluation
+- `engine/src/data/loader.py` - Class cache + preload
+- `engine/src/main.py` - Uses v310 Apex eval
+- All strategy files - Numba indicator integration
+
+---
+
+## [3.9.0] - 2026-02-01 - Numba JIT Optimization
+
+### ⚡ Major Performance Improvements
+40x faster backtests via Numba JIT compilation.
+
+| Optimization | Before | After | Improvement |
+|--------------|--------|-------|-------------|
+| Backtest loop | ~4.6s (Python) | ~0.11s (Numba JIT) | 40x faster |
+| Session close detection | 8000ms (TZ per-bar) | 26ms (pre-computed) | 300x faster |
+| Apex simulation | Sequential | Batched Numba | 2x faster |
+
+### Added
+- **Numba JIT Backtest** (`engine/src/backtest/vectorized.py`) - `run_backtest_numba()` compiles core loop to native code
+- **Pre-computed Session Close** - Flags stored in parquet cache as `is_session_close` column
+- **Signal Pre-filtering** - When flat, jump directly to bars with signals (90-95% fewer iterations)
+- **Batched Apex Simulation** (`engine/src/core/apex.py`) - `run_sim_batch_numba()` for all starting dates
+
+### Changed
+- Cache invalidation: Delete `engine/data/nt_exports/cache/*.parquet` to rebuild with new columns
+
+### Performance Results
+| Metric | V3.8.2 | V3.9.0 |
+|--------|--------|--------|
+| Backtest time | ~4.6s | ~0.11s |
+| Full run (w/Apex) | ~80s | ~0.5s |
+| Runs/minute (1 worker) | ~0.75 | ~117 |
+
+### 📁 Files Changed
+- `engine/src/backtest/vectorized.py` - Added Numba JIT function
+- `engine/src/core/apex.py` - Batched Numba simulation
+- `engine/src/data/loader.py` - Pre-computes `is_session_close` in parquet cache
+
+---
+
 ## [3.8.2] - 2026-02-01 - Performance Optimization
 
 ### ⚡ Major Performance Improvements
@@ -241,6 +366,6 @@ Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustnes
 
 ---
 
-**Current Version:** 3.8.2  
+**Current Version:** 3.10.0  
 **Status:** ✅ Live & Operational  
 **Date:** 2026-02-01

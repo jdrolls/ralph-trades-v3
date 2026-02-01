@@ -1,7 +1,5 @@
 # Ralph Trades V3 - Database Reference
 
-**Version:** 3.8.1  
-**Last Updated:** 2026-01-31
 
 Quick reference for database schema, common queries, and data patterns.
 

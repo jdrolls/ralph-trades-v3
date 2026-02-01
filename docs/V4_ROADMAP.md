@@ -1,6 +1,5 @@
 # Ralph Trades V4 - Future Enhancements
 
-**Version:** 1.1.0  
 **Created:** 2026-01-21  
 **Updated:** 2026-01-31  
 **Status:** PLANNED - Not yet implemented
