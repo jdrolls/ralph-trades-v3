@@ -1588,7 +1588,7 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
       JOIN runs r ON r.id = w.run_id
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
-        AND COALESCE(w.parameters->>'bar_size', w.parameters->>'timeframe', '1') = ${timeframe}
+        AND COALESCE(w.base_timeframe, '1m') = ${timeframe}
         AND w.status != 'disqualified'
         AND r.apex_potential_score IS NOT NULL
       ORDER BY r.apex_potential_score DESC
