@@ -221,9 +221,15 @@ class DataLoader:
 
     V3.6.2: Uses NinjaTrader exports as primary data source.
     Falls back to parquet cache if NT data not available.
+
+    V3.8.1: Added in-memory caching to avoid repeated disk loads.
     """
 
     def __init__(self, cache_dir: Optional[str] = None):
+        # V3.8.1: In-memory cache for loaded data
+        # Maps symbol -> DataFrame (1m data)
+        self._data_cache: Dict[str, pd.DataFrame] = {}
+
         # NT exports directory (primary source)
         # Path: engine/data/nt_exports (go up 3 levels from src/data/loader.py)
         self.nt_exports_dir = (
@@ -279,6 +285,7 @@ class DataLoader:
         Load data for an instrument.
 
         V3.6.2: Prioritizes NinjaTrader exports over legacy parquet cache.
+        V3.8.1: Added in-memory caching for massive speedup.
 
         Args:
             instrument_id: Instrument symbol (e.g., "NQ", "ES", "SIL")
@@ -289,9 +296,18 @@ class DataLoader:
         # Normalize symbol (strip any suffix like .v.0)
         base_symbol = instrument_id.split(".")[0].upper()
 
+        # V3.8.1: Check in-memory cache first
+        if base_symbol in self._data_cache:
+            df = self._data_cache[base_symbol]
+            if resample:
+                df = resample_to_continuous(df)
+            return df
+
         # 1. Try NinjaTrader export (primary source)
         df = self._load_from_nt_exports(base_symbol)
         if not df.empty:
+            # Cache it for future use
+            self._data_cache[base_symbol] = df
             if resample:
                 df = resample_to_continuous(df)
             return df
@@ -303,6 +319,8 @@ class DataLoader:
         )
         df = self._load_from_parquet_cache(base_symbol)
         if not df.empty:
+            # Cache it for future use
+            self._data_cache[base_symbol] = df
             if resample:
                 df = resample_to_continuous(df)
             return df

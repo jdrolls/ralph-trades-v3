@@ -358,18 +358,29 @@ class RalphEngine:
         V3.7: Multi-timeframe support - loads additional timeframes if strategy requires them.
         V3.8: base_timeframe can be a hyperparameter from Bayesian optimizer.
         """
-        st_name = strategy_type["name"].lower()
+        # V3.8.1: Use strategy ID, not name - registry uses short IDs like "orb", not full names
+        st_id = strategy_type.get("id") or strategy_type.get("name", "").lower()
 
         # Get strategy instance from registry
         try:
-            strategy = get_strategy(st_name)
+            strategy = get_strategy(st_id)
         except ValueError:
-            log.warning("strategy_not_in_registry", name=st_name)
+            log.warning("strategy_not_in_registry", name=st_id)
             strategy = None
 
         # V3.8: Extract base_timeframe from params (if present from Bayesian optimizer)
         # Otherwise use strategy's required_timeframes[0] or default to "1m"
+        # V3.8.1: Validate that base_timeframe is a valid string timeframe
+        VALID_TIMEFRAMES = {"1m", "2m", "5m", "10m", "15m", "30m", "60m"}
         base_tf = params.pop("base_timeframe", None)
+
+        # Validate the timeframe is a valid string - corrupted optimizer states may have bad values
+        if base_tf is not None and (
+            not isinstance(base_tf, str) or base_tf not in VALID_TIMEFRAMES
+        ):
+            log.warning("invalid_base_timeframe", value=str(base_tf), using="1m")
+            base_tf = None  # Fall through to default logic
+
         if base_tf is None:
             if (
                 strategy
@@ -379,6 +390,10 @@ class RalphEngine:
                 base_tf = strategy.required_timeframes[0]
             else:
                 base_tf = "1m"
+
+        # V3.8.1: Put base_timeframe back into params so optimizer.record() can use it
+        # This is needed when timeframe exploration is enabled
+        params["base_timeframe"] = base_tf
 
         # Build the list of required timeframes
         # For MTF strategies with HTF filters, we need base_tf + any additional higher timeframes
@@ -459,7 +474,7 @@ class RalphEngine:
                 signals = strategy.generate_signals(data, params)
             else:
                 # Fallback: inline legacy logic for unregistered strategies
-                signals = self._generate_legacy_signals(df, st_name, params)
+                signals = self._generate_legacy_signals(df, st_id, params)
 
             # 4. Run Backtest
             # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)
@@ -516,7 +531,7 @@ class RalphEngine:
             return {}
 
     def _generate_legacy_signals(
-        self, df: pd.DataFrame, st_name: str, params: dict
+        self, df: pd.DataFrame, st_id: str, params: dict
     ) -> pd.DataFrame:
         """
         Legacy inline signal generation for backward compatibility.
@@ -531,14 +546,14 @@ class RalphEngine:
         high = df["High"]
         low = df["Low"]
 
-        if "orb" in st_name or "breakout" in st_name:
+        if "orb" in st_id or "breakout" in st_id:
             period = int(params.get("range_period", 30))
             rolling_high = high.rolling(period).max().shift(1)
             rolling_low = low.rolling(period).min().shift(1)
             signals["entry_long"] = close > rolling_high
             signals["entry_short"] = close < rolling_low
 
-        elif "mean" in st_name or "rsi" in st_name:
+        elif "mean" in st_id or "rsi" in st_id:
             period = int(params.get("rsi_period", 14))
             upper = float(params.get("rsi_upper", 70))
             lower = float(params.get("rsi_lower", 30))
@@ -550,7 +565,7 @@ class RalphEngine:
             signals["entry_long"] = rsi < lower
             signals["entry_short"] = rsi > upper
 
-        elif "trend" in st_name or "ema" in st_name:
+        elif "trend" in st_id or "ema" in st_id:
             fast = int(params.get("fast_period", 9))
             slow = int(params.get("slow_period", 21))
             ema_fast = close.ewm(span=fast).mean()
