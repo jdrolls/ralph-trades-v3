@@ -38,7 +38,9 @@ class Settings(BaseSettings):
     engine_min_profit_factor: float = Field(default=1.5)
 
     # V3.5.1: Winner qualification thresholds
-    winner_min_profit_factor: float = Field(default=1.2)
+    # V3.11.1: Lowered PF threshold from 1.2 to 1.05 to allow strategies with
+    # excellent Apex phase pass rates but marginally profitable backtests
+    winner_min_profit_factor: float = Field(default=1.05)
     winner_min_trades_per_day: float = Field(default=0.5)
 
     # V3.4.3: Parallel performance settings

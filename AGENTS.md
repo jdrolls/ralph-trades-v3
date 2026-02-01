@@ -1,10 +1,10 @@
-# Ralph Trades V3.11.0 - AI Agent Entry Point
+# Ralph Trades V3.11.1 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.11.0 (Exploration/Exploitation Rebalancing)  
+> **Version:** 3.11.1 (Profit Factor Threshold Fix)  
 > **Updated:** 2026-02-01  
-> **Status:** DEPLOYED - Addressing strategy diversity bias (104/104 winners from `mr` strategy)
+> **Status:** DEPLOYED - Lowered PF filter to allow high phase-pass-rate strategies
 
 ---
 
