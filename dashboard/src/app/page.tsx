@@ -53,13 +53,36 @@ export default function Overview() {
   useEffect(() => {
     async function loadData() {
       try {
+        // Fetch stats, activity, and engine status in parallel
+        // Use scoreDistribution with current period instead of statsEnhanced
+        // to respect the user's period selection
         const results = await Promise.allSettled([
           api.statsEnhanced(),
           api.activity(10),
-          fetch('/api/engine/status').then(r => r.json())
+          fetch('/api/engine/status').then(r => r.json()),
+          api.scoreDistribution(histogramPeriod)
         ]);
         
-        if (results[0].status === 'fulfilled') setStats(results[0].value);
+        if (results[0].status === 'fulfilled') {
+          const enhancedStats = results[0].value;
+          // If we also got distribution data for the selected period, use that instead
+          if (results[3].status === 'fulfilled') {
+            const distResult = results[3].value;
+            setStats({
+              ...enhancedStats,
+              score_distribution: distResult.distribution,
+              score_metadata: {
+                median_score: distResult.metadata.median_score,
+                avg_30d: distResult.metadata.avg_score,
+                avg_all_time: enhancedStats.score_metadata?.avg_all_time || distResult.metadata.avg_score,
+                improvement_pct: enhancedStats.score_metadata?.improvement_pct || 0,
+                period: distResult.metadata.period
+              }
+            });
+          } else {
+            setStats(enhancedStats);
+          }
+        }
         if (results[1].status === 'fulfilled') setActivity(results[1].value);
         if (results[2].status === 'fulfilled') setEngineStatus(results[2].value);
       } catch (error) {
@@ -73,7 +96,7 @@ export default function Overview() {
     // Refresh every 5 seconds for status updates
     const interval = setInterval(loadData, 5000);
     return () => clearInterval(interval);
-  }, []);
+  }, [histogramPeriod]);
 
   if (loading) {
     return (

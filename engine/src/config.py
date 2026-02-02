@@ -114,6 +114,16 @@ class Settings(BaseSettings):
         description="Weight for strategy-level prior in hierarchical bandit (0-1)",
     )
 
+    # V3.14: Fractional Contract Sizing
+    ralph_contract_size_exploration: bool = Field(
+        default=True,
+        description="Enable contract_size as Bayesian hyperparameter",
+    )
+    ralph_contract_sizes: str = Field(
+        default="0.1,0.2,0.5,1.0,2.0",
+        description="Comma-separated contract sizes to explore (0.1 = 1 micro)",
+    )
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

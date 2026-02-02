@@ -1,6 +1,7 @@
 # Ralph Trades V3 - API Reference
 
 **Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
+**Current Version:** 3.11.1
 
 ---
 
@@ -20,7 +21,7 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 4. [Category Leaderboard](#category-leaderboard) (V3.6)
 5. [Winners](#winners) (V3.8: includes timeframe fields)
 6. [Exports](#exports) (V3.5.1)
-7. [Refinement](#refinement)
+7. [Refinement](#refinement) (V3.11.1: adds orphan cleanup)
 8. [Heatmap](#heatmap)
 9. [Apex Phases](#apex-phases)
 10. [Learning Analytics](#learning-analytics)
@@ -35,7 +36,7 @@ Basic health check.
 
 **Response:**
 ```json
-{ "status": "ok", "version": "3.0.0" }
+{ "status": "ok", "version": "3.11.1" }
 ```
 
 ---

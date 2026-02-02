@@ -23,6 +23,10 @@ log = structlog.get_logger()
 VALID_TIMEFRAMES = ["1m", "2m", "5m", "10m", "15m", "30m", "60m"]
 DEFAULT_EXPLORATION_TIMEFRAMES = ["1m", "5m", "15m"]
 
+# V3.14: Valid contract sizes for exploration
+# 0.1 = 1 micro, 0.2 = 2 micros, 0.5 = 5 micros, 1.0 = 1 full, 2.0 = 2 full
+DEFAULT_CONTRACT_SIZES = [0.1, 0.2, 0.5, 1.0, 2.0]
+
 
 @dataclass
 class OptimizationResult:
@@ -61,6 +65,8 @@ class BayesianParamOptimizer:
         exploration_timeframes: List[str] = None,
         use_ucb_acquisition: bool = False,
         ucb_kappa: float = 2.576,
+        enable_contract_size_exploration: bool = False,
+        contract_sizes: List[float] = None,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -72,6 +78,9 @@ class BayesianParamOptimizer:
         )
         self.use_ucb_acquisition = use_ucb_acquisition
         self.ucb_kappa = ucb_kappa
+        # V3.14: Contract size exploration
+        self.enable_contract_size_exploration = enable_contract_size_exploration
+        self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -127,6 +136,12 @@ class BayesianParamOptimizer:
                 Categorical(
                     categories=self.exploration_timeframes, name="base_timeframe"
                 )
+            )
+
+        # V3.14: Add contract_size as categorical hyperparameter
+        if self.enable_contract_size_exploration:
+            dimensions.append(
+                Categorical(categories=self.contract_sizes, name="contract_size")
             )
 
         return dimensions
@@ -230,6 +245,9 @@ class BayesianParamOptimizer:
             # V3.8: Save timeframe exploration settings
             "enable_timeframe_exploration": self.enable_timeframe_exploration,
             "exploration_timeframes": self.exploration_timeframes,
+            # V3.14: Save contract size exploration settings
+            "enable_contract_size_exploration": self.enable_contract_size_exploration,
+            "contract_sizes": self.contract_sizes,
         }
         return pickle.dumps(state)
 
@@ -249,6 +267,11 @@ class BayesianParamOptimizer:
         self.exploration_timeframes = state.get(
             "exploration_timeframes", DEFAULT_EXPLORATION_TIMEFRAMES
         )
+        # V3.14: Load contract size exploration settings
+        self.enable_contract_size_exploration = state.get(
+            "enable_contract_size_exploration", False
+        )
+        self.contract_sizes = state.get("contract_sizes", DEFAULT_CONTRACT_SIZES)
 
         log.info(
             "bayesian_loaded",
@@ -266,6 +289,7 @@ class OptimizerCache:
 
     V3.8: Supports timeframe exploration configuration.
     V3.11: Supports UCB acquisition function for more exploration.
+    V3.14: Supports contract_size exploration for fractional contracts.
     """
 
     def __init__(
@@ -274,6 +298,8 @@ class OptimizerCache:
         exploration_timeframes: List[str] = None,
         use_ucb_acquisition: bool = False,
         ucb_kappa: float = 2.576,
+        enable_contract_size_exploration: bool = False,
+        contract_sizes: List[float] = None,
     ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
         self.enable_timeframe_exploration = enable_timeframe_exploration
@@ -282,6 +308,9 @@ class OptimizerCache:
         )
         self.use_ucb_acquisition = use_ucb_acquisition
         self.ucb_kappa = ucb_kappa
+        # V3.14: Contract size exploration
+        self.enable_contract_size_exploration = enable_contract_size_exploration
+        self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -320,6 +349,8 @@ class OptimizerCache:
             exploration_timeframes=self.exploration_timeframes,
             use_ucb_acquisition=self.use_ucb_acquisition,
             ucb_kappa=self.ucb_kappa,
+            enable_contract_size_exploration=self.enable_contract_size_exploration,
+            contract_sizes=self.contract_sizes,
         )
 
         if saved_state:

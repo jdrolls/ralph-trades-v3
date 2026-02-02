@@ -149,12 +149,18 @@ class RalphEngine:
 
         # V3.8: Initialize optimizer cache with timeframe exploration settings
         # V3.11: Added UCB acquisition function for more exploration
+        # V3.14: Added contract_size exploration
         exploration_tfs = self.settings.ralph_exploration_timeframes.split(",")
+        contract_sizes = [
+            float(x) for x in self.settings.ralph_contract_sizes.split(",")
+        ]
         self.optimizer_cache = OptimizerCache(
             enable_timeframe_exploration=self.settings.ralph_timeframe_exploration,
             exploration_timeframes=exploration_tfs,
             use_ucb_acquisition=self.settings.ralph_use_ucb_acquisition,
             ucb_kappa=self.settings.ralph_ucb_kappa,
+            enable_contract_size_exploration=self.settings.ralph_contract_size_exploration,
+            contract_sizes=contract_sizes,
         )
 
         self.regime_detector = create_default_detector()
@@ -907,6 +913,8 @@ class RalphEngine:
                 # V3.8: Timeframe tracking
                 base_timeframe=clean_result.get("base_timeframe", "1m"),
                 required_timeframes=clean_result.get("required_timeframes", ["1m"]),
+                # V3.14: Contract size tracking
+                contract_size=float(clean_params.get("contract_size", 1.0)),
             )
             db.add(run)
             db.flush()  # Get run ID
@@ -1062,6 +1070,8 @@ class RalphEngine:
                 # V3.8: Timeframe tracking
                 base_timeframe=result.get("base_timeframe", "1m"),
                 required_timeframes=result.get("required_timeframes", ["1m"]),
+                # V3.14: Contract size tracking
+                contract_size=float(clean_params.get("contract_size", 1.0)),
             )
             db.add(winner)
             db.commit()
@@ -1077,6 +1087,7 @@ class RalphEngine:
                 profit_factor=result.get("profit_factor"),
                 tpd=result.get("trades_per_tradeable_day"),
                 apex_score=result.get("apex_potential_score"),
+                contract_size=clean_params.get("contract_size", 1.0),
             )
 
     def update_bandit_in_db(

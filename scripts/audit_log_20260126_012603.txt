@@ -1,0 +1,925 @@
+Ralph V3.5.1 Winner Audit Log
+Run at: 2026-01-26T01:26:03.314920
+Criteria: PF > 1.2, TPD > 0.5
+
+e2e9719f-f4e6-44f6-bc98-0479d9c18dfd: Lunar Monk - TPD=0.35 < 0.5
+b9b5a73f-fda1-409e-850f-2272a3d73063: Iron Titan - TPD=0.09 < 0.5
+f218f00f-e031-47a5-8b1a-c7d7650189b8: Ultra Prophet - TPD=0.08 < 0.5
+9947ed8f-c6f6-44bf-bf45-b46c2dcedb39: Shadow Ninja - TPD=0.09 < 0.5
+b6239016-d7d2-4d55-88a9-d718518eab9f: Alpha Eagle - TPD=0.15 < 0.5
+3dae2381-ab9b-4735-acd0-c1ac09409b70: Hyper Condor - TPD=0.15 < 0.5
+79cdac95-4e41-4778-937a-da7810d226fa: Shadow Defender - TPD=0.22 < 0.5
+6f3d308d-c2eb-490d-b53a-4841d257ced1: Golden Knight - TPD=0.16 < 0.5
+cb856106-fe87-4b37-9345-610b3404f31e: Ultra Mage - TPD=0.15 < 0.5
+95d1184e-1037-41e9-9290-258d0ede55d2: Quantum Seer - TPD=0.25 < 0.5
+217e515e-b19d-48c5-a984-7fe489e96d76: Golden Warrior - TPD=0.15 < 0.5
+3bbe3cc0-bdc8-4783-8993-cd1038404ed1: Golden Ninja - PF=1.07 < 1.2, TPD=0.23 < 0.5
+29866955-bfd0-42d6-9618-76a319a914f6: Vortex Panther - TPD=0.30 < 0.5
+052ff2e2-eb53-4d0a-8256-cc826db682a5: Silent Seer - TPD=0.10 < 0.5
+8e6a13e5-d0df-4eae-a51c-db2071dafc57: Mega Eagle - TPD=0.09 < 0.5
+8c1ce2ec-eda8-49ec-a5d5-d8b3ab065541: Alpha Sentinel - TPD=0.30 < 0.5
+531006bd-f0f1-4c5b-b67f-207547902d93: Vortex Oracle - PF=1.05 < 1.2
+a75421cb-8429-4b05-80ac-7eae0fc6d696: Cosmic Prophet - TPD=0.09 < 0.5
+6801d367-8423-4bc1-a0a7-b2e2efcf58af: Solar Warrior - TPD=0.09 < 0.5
+ae0b3e08-2b26-4bb5-9f2a-497aeb01c1a2: Quantum Sorcerer - TPD=0.10 < 0.5
+0bf8f1a2-a8cf-4d3b-ae0c-4e5bb2fedb42: Spirit Monk - TPD=0.11 < 0.5
+9ef86fa3-71c1-4cc8-af77-e73025edaa32: Quantum Knight - TPD=0.09 < 0.5
+d72f9889-04e5-4f73-a65e-adb561066381: Shadow Sentinel - TPD=0.29 < 0.5
+c5bf8628-87aa-4eae-9a14-58cb51f82569: Quantum Hawk - PF=1.07 < 1.2
+3065364c-1185-4ba5-a28f-9d4ea5259d4d: Neon Wolf - TPD=0.09 < 0.5
+e41fdb25-0d13-4bae-8d9e-9264d160c8d5: Spirit Panther - PF=1.01 < 1.2
+a67eef3f-5c66-4008-88f4-f0be4d27a388: Omega Phoenix - TPD=0.07 < 0.5
+e5fe3e93-835f-4fe4-8778-e32cdc896534: Ghost Phoenix - TPD=0.30 < 0.5
+9b004a97-4a33-4769-b37e-74f51c4326e9: Elite Wizard - TPD=0.06 < 0.5
+34d69c7f-7b4e-4555-9ae7-0ae5542211f1: Ghost Viper - TPD=0.23 < 0.5
+e9ad9607-0c17-452d-b0be-eba81d705eb4: Quantum Titan - TPD=0.26 < 0.5
+6ed4c808-89c1-4c6c-9115-2d0d4a32a1cf: Lightning Avenger - TPD=0.31 < 0.5
+7e598f43-13ab-432c-9b09-a71f301865b4: Azure Mage - TPD=0.07 < 0.5
+d7b85256-870c-422c-ab55-eb59bb960bcf: Lunar Avenger - TPD=0.08 < 0.5
+eaddee33-5efa-4baa-a7a8-c480d08f1780: Mega Ranger - TPD=0.08 < 0.5
+589d03b1-eeff-4e4b-bb81-54ef4b164456: Cyber Giant - TPD=0.27 < 0.5
+8d2235fa-f8b6-4241-8b42-b160844c163e: Elite Giant - TPD=0.07 < 0.5
+a00d5738-b2dc-4613-9cd1-48bc8783c6bf: Stealth Knight - PF=1.06 < 1.2
+6be7a3c0-e5aa-4d63-b553-99aea9b3d8de: Turbo Prophet - TPD=0.10 < 0.5
+c9550206-056c-4d2e-98fe-9d939c6c760c: Iron Knight - TPD=0.13 < 0.5
+b160b62f-468f-4a83-87e3-3e35c13f8937: Cyber Monk - TPD=0.13 < 0.5
+f369cfca-5bb1-40f5-8f07-8ee8c8a70ce2: Thunder Widow - TPD=0.12 < 0.5
+5af8855c-1b7a-47b3-b942-433138401a94: Azure Mage - TPD=0.32 < 0.5
+e287de30-399b-4fe1-88f8-c0714d29d932: Lightning Sentinel - TPD=0.13 < 0.5
+bb790591-d0e1-40ca-bb77-df81a297739c: Neon Avenger - PF=1.00 < 1.2
+fb4b986d-e019-4bcf-a06d-8a9147fcc3ad: Neon Sentinel - PF=1.12 < 1.2
+f42eb1e8-e818-4532-b9dd-b19e176b3953: Shadow Flash - TPD=0.12 < 0.5
+7fb9e05d-c080-4c20-b2ad-30a76c564eda: Azure Avenger - TPD=0.13 < 0.5
+15895f80-add0-4174-b939-92e4f7f4fb20: Solar Sentinel - PF=1.04 < 1.2
+c655e680-bbf4-464f-9243-d7cf7dbd613d: Turbo Flash - TPD=0.06 < 0.5
+71366494-a75a-4235-8cba-5b03bf7845eb: Turbo Storm - TPD=0.29 < 0.5
+33f62fbd-b6fa-411a-8f66-4d516ec5035c: Scarlet Wolf - TPD=0.29 < 0.5
+1a63c3c8-b658-4f1e-bbc1-e2f1ec6f732f: Prime Falcon - PF=1.18 < 1.2, TPD=0.07 < 0.5
+0eb8abf1-3fe9-48ac-bf02-8441cd1b11a9: Ghost Prophet - TPD=0.32 < 0.5
+159f2118-a77c-4bb9-9f09-89de215d881f: Phantom Guardian - PF=1.18 < 1.2, TPD=0.07 < 0.5
+d4217837-3742-4a91-9449-b7a741c9ee9c: Rapid Widow - TPD=0.30 < 0.5
+a236f057-b49b-469e-bc51-2469849a8289: Shadow Ranger - TPD=0.43 < 0.5
+7f7676f6-09b2-4059-98a9-2e96d9d759f5: Stealth Seer - TPD=0.07 < 0.5
+d3286626-46a7-4a9a-af2b-6719af49a0df: Thunder Samurai - TPD=0.26 < 0.5
+49fff2b9-c4f5-46a5-be5f-fef372d8993f: Quantum Wizard - TPD=0.06 < 0.5
+94fa99a0-e2ae-4fe7-9c50-6d8bd0b61693: Lightning Widow - TPD=0.06 < 0.5
+1739d49f-58a8-4815-b4eb-b5acc6727e2e: Thunder Mage - PF=1.19 < 1.2
+0f5c50ac-ddae-40ba-a358-2c69385db0e3: Quantum Flash - PF=1.02 < 1.2
+e6d6a7f6-9e9c-4a69-ba0c-0dbdfd7afe6a: Silent Wolf - TPD=0.07 < 0.5
+66b7491f-d079-4c02-bbd4-915e97db97fa: Cosmic Warrior - PF=1.13 < 1.2, TPD=0.11 < 0.5
+f1a16f44-191c-4696-8a52-a731e51f3668: Lunar Panther - PF=1.11 < 1.2
+1152e803-515f-4d75-838f-24c972cebb52: Dark Avenger - TPD=0.30 < 0.5
+c8582ee1-47c2-43c8-96c6-02c2137a3405: Phantom Phoenix - TPD=0.46 < 0.5
+020fc744-0548-48fe-ac4a-927233e94084: Shadow Storm - PF=1.10 < 1.2
+79796a03-678b-4fd4-9ddf-c2dd636e456a: Golden Ninja - PF=1.02 < 1.2
+36137f54-f2ae-41d9-8f76-3bd64aa4ec99: Thunder Mage - PF=1.13 < 1.2
+16fd646a-789a-4639-a894-f8aaca9eb764: Cosmic Wolf - TPD=0.29 < 0.5
+da8a1d9b-168b-4e01-97bb-80e4f20c20d0: Spirit Defender - TPD=0.07 < 0.5
+ec1b7f83-de21-41cc-bd53-36be8a0779b6: Lunar Giant - PF=1.09 < 1.2, TPD=0.24 < 0.5
+19067523-4b2a-41f2-80b8-10947c84f81d: Hyper Condor - TPD=0.31 < 0.5
+1c250e20-3b81-4bb5-b70f-5a1f75d26a2b: Stealth Monk - PF=1.17 < 1.2, TPD=0.27 < 0.5
+6eb90a27-ed7d-47c2-a71e-91e62ed8f6f4: Turbo Knight - TPD=0.15 < 0.5
+1aa48479-e5ae-41ed-a227-5a4b38d3fedd: Silent Wolf - TPD=0.06 < 0.5
+2ffb259e-106d-4b66-aa58-52a122c3cf2e: Solar Guardian - PF=1.01 < 1.2
+8a074dfc-c3e7-465b-aa18-696c34dab24b: Rapid Warrior - TPD=0.29 < 0.5
+1760e9ea-0f7c-452b-a056-304675afd203: Stealth Phoenix - PF=1.12 < 1.2
+30aba486-9c72-4f13-a41c-d821df3d2529: Scarlet Sorcerer - PF=1.12 < 1.2, TPD=0.11 < 0.5
+89cbd06f-56aa-4ae7-acf6-41a2363be366: Cosmic Knight - PF=1.03 < 1.2
+900b8475-d29f-4612-896e-d4350f91c34d: Scarlet Warrior - TPD=0.29 < 0.5
+6f0aadd1-3cf1-4de6-8fb0-f0af8d84baf4: Dark Widow - PF=1.13 < 1.2, TPD=0.39 < 0.5
+596e8b96-ca17-4b52-b3ed-3b36f6250a24: Turbo Panther - TPD=0.12 < 0.5
+013fd420-aafd-47dd-bc79-4f8bf6bff3d5: Ghost Titan - TPD=0.27 < 0.5
+be6973f1-9ac4-43d6-bfcb-465f007ab02b: Spirit Knight - TPD=0.18 < 0.5
+57cd3ff1-36ce-4521-b67b-f43b1b7db2a6: Scarlet Oracle - PF=1.08 < 1.2
+19d6b4a1-5db8-4588-895f-dc4960c2fc55: Neon Wizard - PF=1.10 < 1.2
+427e347c-8a51-424d-8c56-652aeaaaa5f2: Cosmic Titan - PF=1.16 < 1.2, TPD=0.36 < 0.5
+2f54027c-8d8d-43f8-9e8a-0e30ef5f3221: Spirit Mage - TPD=0.17 < 0.5
+68b7b545-b466-4dd1-87be-41f1746e136e: Mega Phoenix - PF=1.17 < 1.2, TPD=0.26 < 0.5
+a753b6b4-4e04-46c2-80e1-fae2a0fca09b: Phantom Viper - TPD=0.31 < 0.5
+c65abcfb-dbf4-43c7-951c-e10dc08e2048: Shadow Avenger - TPD=0.11 < 0.5
+043ee1eb-0c9f-4d3f-be9f-ab922da3c3aa: Iron Tiger - TPD=0.06 < 0.5
+deaeeafd-b7f6-4b56-8b23-12252e9d028f: Spirit Ranger - TPD=0.09 < 0.5
+6f14dd7c-7db9-4c1a-af03-4c200b220abe: Quantum Falcon - PF=1.16 < 1.2
+4c7ee8c1-48a9-49ec-a3a3-91239312c7bf: Spirit Widow - TPD=0.35 < 0.5
+0bfb0639-33a7-44d7-8775-df48041dd6a9: Phantom Sorcerer - PF=1.15 < 1.2, TPD=0.11 < 0.5
+da5aa280-fbed-465f-9998-558387f6e941: Neon Eagle - TPD=0.48 < 0.5
+ef155f3b-3647-4eaf-a612-d181b7a46ad1: Ghost Guardian - PF=1.05 < 1.2, TPD=0.49 < 0.5
+ccbcea31-5059-45c5-8420-825393d4f408: Mega Widow - PF=1.02 < 1.2
+06931220-ba26-4088-8bce-81e982aa7fdd: Azure Sentinel - PF=1.15 < 1.2, TPD=0.39 < 0.5
+02531789-5da3-4f84-af51-9473bba8918e: Solar Dragon - TPD=0.23 < 0.5
+bf99653e-1072-4f13-882b-b848f97d0b95: Stealth Seer - TPD=0.31 < 0.5
+79d574d7-5d09-4e49-9901-cc4997070b98: Golden Viper - TPD=0.47 < 0.5
+c8348114-7d6c-4db4-b71c-bff33c769ca1: Cosmic Prophet - PF=1.04 < 1.2
+328ace36-277e-464e-8888-464436c83536: Lunar Eagle - TPD=0.33 < 0.5
+65c700e2-2e8b-4bed-a3f4-d564512b6d89: Silent Flash - PF=1.15 < 1.2, TPD=0.07 < 0.5
+995d71ec-9267-415b-b94f-692c94074b67: Lunar Avenger - PF=1.08 < 1.2, TPD=0.43 < 0.5
+4ac60287-a2aa-42a2-a517-fe51ad46a9f5: Crimson Oracle - TPD=0.47 < 0.5
+34fd553d-c0a1-4cd0-9807-9e6617b91e07: Prime Guardian - TPD=0.11 < 0.5
+46737169-af44-4f7a-ac20-028f794ddc5a: Shadow Viper - TPD=0.38 < 0.5
+0294574e-176d-43bb-80c5-3fef49eb4db4: Solar Guardian - PF=1.15 < 1.2
+6754bcde-d1b4-4ca4-8537-bceb222fb51c: Thunder Seer - PF=1.17 < 1.2
+fb56a0cf-40c1-47ac-a18c-5331b5a10e63: Iron Defender - TPD=0.08 < 0.5
+0b96f298-9ed1-458d-ba49-5bb8bf609282: Ghost Tiger - PF=1.20 < 1.2, TPD=0.27 < 0.5
+0f79abf1-cc65-4c20-b62a-97bef55f1c10: Rapid Falcon - TPD=0.44 < 0.5
+a15e35d0-a7dd-400a-b0ad-6973dd8e8db1: Dark Wizard - TPD=0.09 < 0.5
+bad4f0b5-e197-482d-b1f9-5bb50ea8c5c4: Lightning Wizard - TPD=0.37 < 0.5
+51d6b0b6-6061-458e-a552-5c7c64a463cb: Lightning Flash - TPD=0.23 < 0.5
+5a7f79b3-b6e5-4f48-98bd-3376550f3b6b: Alpha Titan - PF=1.17 < 1.2
+1355efc1-87eb-43dd-ae10-e7070112928c: Iron Monk - TPD=0.46 < 0.5
+25942882-a6fd-4feb-88c7-b66a3503982b: Lightning Sentinel - PF=1.20 < 1.2
+9e9813ba-1aa4-4618-bca5-fc45635a8313: Iron Condor - TPD=0.11 < 0.5
+d83cb0f0-5575-4edb-98fb-1d280c172012: Stealth Ninja - TPD=0.48 < 0.5
+ae476f74-fd4f-438f-a9ca-b77d606f9a72: Electric Eagle - TPD=0.12 < 0.5
+7655f2f7-3c33-4061-aefa-aa3303c0af4d: Prime Giant - TPD=0.36 < 0.5
+df996ba0-da00-4134-8fcd-babe8ace5850: Scarlet Eagle - PF=1.10 < 1.2
+4a98567a-adba-4f99-8b00-75d0afa088c7: Azure Tiger - PF=1.17 < 1.2
+02984baa-06bc-4a4b-bb4f-39c1c14454dc: Electric Condor - TPD=0.08 < 0.5
+eecd358d-e3bb-4913-89fb-29843094b3c4: Cosmic Ranger - PF=1.17 < 1.2
+2a1d2ee6-638e-46f1-9fe7-ecb15264fa72: Electric Guardian - TPD=0.15 < 0.5
+7165371f-2fc2-4d4b-963a-9119baf72f80: Cyber Viper - TPD=0.25 < 0.5
+3d8a14b6-092e-4a46-bc7e-74260663ef15: Lunar Phoenix - TPD=0.09 < 0.5
+758ff153-44a2-4698-9d51-7d3c9c448770: Turbo Phoenix - TPD=0.45 < 0.5
+41419163-3e4c-4d64-81df-2ce8adc59c93: Scarlet Prophet - PF=1.06 < 1.2
+65d8d2eb-eaef-491e-a907-14cb70a29658: Spirit Giant - PF=1.06 < 1.2
+7af649f3-5ed6-4533-a48f-9ebe33b3c8a8: Omega Mage - TPD=0.29 < 0.5
+663d0ebf-6a0c-44e4-afc2-71238de3b194: Hyper Sentinel - TPD=0.10 < 0.5
+8f52c4f6-5dd7-4810-88b0-6e41475a0410: Spirit Monk - TPD=0.41 < 0.5
+6b82f991-2522-4042-9352-7ec2e771e58b: Cyber Viper - PF=1.15 < 1.2
+f92d0e72-f7df-47af-9aef-65ad9235b0ef: Ultra Wolf - TPD=0.10 < 0.5
+5e866869-e9c3-43cc-8cf0-45801597ba45: Crimson Sentinel - TPD=0.19 < 0.5
+768e1802-0208-4b94-8f1b-373a0439cc95: Ultra Prophet - TPD=0.42 < 0.5
+0656a9ea-88b3-4e73-b4b2-90c984dc879b: Mega Monk - PF=1.05 < 1.2
+1de55850-3327-47fe-98c9-92c063cfc781: Stealth Hawk - TPD=0.48 < 0.5
+d9890140-e91c-4809-a7dc-4c04d4e61ba8: Vortex Guardian - TPD=0.23 < 0.5
+fc61e6a7-8be5-411d-b21a-015891e33adf: Ghost Hawk - TPD=0.48 < 0.5
+1e3b8699-33c7-4839-855b-58ef98048d30: Stealth Tiger - PF=1.01 < 1.2
+e92d7c8a-90c9-4269-be38-ce5619844cf7: Hyper Oracle - TPD=0.05 < 0.5
+220f91cc-feb3-4a25-874b-d615fd94a732: Dark Samurai - TPD=0.29 < 0.5
+911105fa-35a8-4442-b5f2-73afc8524093: Electric Tiger - TPD=0.07 < 0.5
+9313b534-2b63-45fa-85f0-56aef1ba8834: Elite Defender - PF=1.06 < 1.2
+ca13882a-b2db-4f21-8544-dfc5e7dedcdc: Thunder Tiger - PF=1.07 < 1.2, TPD=0.25 < 0.5
+78488244-cbc5-43ee-9bc9-1ee062f9dd15: Cyber Viper - TPD=0.12 < 0.5
+377117ff-89cf-4eab-9aaf-5ea89ff924da: Golden Storm - PF=1.01 < 1.2
+5e5650b0-898b-47e5-b735-a21da5b63ed6: Spirit Condor - TPD=0.07 < 0.5
+09779892-ff09-4645-8072-9d86c60c4beb: Turbo Ninja - PF=1.09 < 1.2
+702dc08a-2228-44f5-8b89-87e8ab0c59e8: Cosmic Wizard - PF=1.14 < 1.2
+72d11ea3-b24b-4bad-b474-a9796ed034f5: Neon Mage - PF=1.03 < 1.2
+501ff857-8bae-4888-bc9c-52252225ddc5: Ghost Wolf - TPD=0.31 < 0.5
+afb95579-d408-4ad7-b4c5-1e44f27563c5: Prime Panther - TPD=0.31 < 0.5
+7555780b-6755-40b4-87c7-2595341cdf8a: Thunder Titan - TPD=0.25 < 0.5
+de6b850b-f4cf-45bf-94a3-091f1476b420: Ghost Seer - TPD=0.07 < 0.5
+2a7e2469-2134-48d9-ade4-1f22e10238f6: Solar Titan - TPD=0.31 < 0.5
+16b608b0-f58d-48da-99b8-3ef9652ca4f5: Omega Widow - PF=1.17 < 1.2
+26766c1b-5b8c-4dee-9686-b50711ac9747: Ghost Titan - TPD=0.32 < 0.5
+5f73a480-1c7d-472b-bc63-5bf22f7388ca: Lightning Defender - TPD=0.07 < 0.5
+5ed50d5f-7478-4ebe-a6eb-1da94611e242: Crimson Hawk - PF=1.03 < 1.2
+1479c336-fb9f-4c0d-be5a-aef15134d841: Lunar Oracle - TPD=0.31 < 0.5
+a6a81ac7-6dbd-4e7b-9926-66dafc2677fe: Quantum Defender - PF=1.00 < 1.2
+34010794-5665-4b57-812a-370fc1c9cfb7: Ultra Sorcerer - TPD=0.22 < 0.5
+6eac389b-446a-49e4-a9ba-87ea1ffa6650: Quantum Giant - PF=1.12 < 1.2, TPD=0.07 < 0.5
+da8210d3-3c7d-4a8d-a1e6-c857ad0bc4dc: Crimson Condor - TPD=0.06 < 0.5
+4ed9bd47-d798-41d0-aeed-9ca21208ffb5: Electric Dragon - TPD=0.29 < 0.5
+dd37c1d4-083d-45b0-9618-c86575691c59: Thunder Hawk - TPD=0.29 < 0.5
+529cb71b-7042-4e0f-8064-5edea2c48352: Hyper Panther - PF=1.08 < 1.2
+85ac0331-11a7-46e4-a1f7-c615d1148b30: Elite Wizard - TPD=0.48 < 0.5
+388a8d79-480e-47e8-b074-758291b96ee3: Vortex Tiger - TPD=0.12 < 0.5
+03cdb749-abed-423a-866c-ac440d08175c: Electric Tiger - TPD=0.10 < 0.5
+4d62f2ce-d9a1-4758-94c4-c134782c1724: Lightning Samurai - TPD=0.29 < 0.5
+c121c90c-2204-4884-a43f-61c28cb40be5: Cosmic Prophet - PF=1.18 < 1.2, TPD=0.21 < 0.5
+5b319917-b1f7-4f49-93cc-eb8df13e9594: Lightning Falcon - PF=1.03 < 1.2, TPD=0.28 < 0.5
+b0a6647f-c519-4dc0-a4fa-f454657c4d4a: Phantom Flash - TPD=0.06 < 0.5
+bb9606d7-1247-4eed-b439-7b5c1c296b07: Mega Avenger - PF=1.10 < 1.2
+ca150730-21a0-487d-bc82-cc2a14fcf4ef: Dark Condor - TPD=0.47 < 0.5
+f9ac4ed3-643a-407f-b4b6-e102a6e9ddfd: Prime Knight - PF=1.14 < 1.2, TPD=0.30 < 0.5
+94f68943-9531-4532-b81e-ef4aea0f3255: Thunder Avenger - TPD=0.14 < 0.5
+7b3ecc9c-7cde-496b-a823-577ebee70918: Shadow Storm - PF=1.03 < 1.2
+63ea054a-99f0-44fa-8528-1a3595791a5b: Golden Prophet - TPD=0.25 < 0.5
+9c263364-ec15-4b29-ad63-ba293381a573: Stealth Monk - TPD=0.17 < 0.5
+d525d66d-9d38-48a9-96e3-fdc01104e38e: Omega Phoenix - TPD=0.22 < 0.5
+7d4f5c4c-2924-4ec2-aded-7c6a4c36ad58: Neon Phoenix - TPD=0.07 < 0.5
+2efecd65-fd72-481b-b739-1fbd24e332d7: Rapid Sorcerer - PF=1.02 < 1.2
+229e9cd6-2816-4f37-86d5-d1939d23f993: Dark Storm - PF=1.19 < 1.2
+80055bc3-88f4-4151-8c05-1110280a3893: Omega Storm - TPD=0.30 < 0.5
+6633e013-bf26-4171-9da5-7739c2907329: Crimson Falcon - TPD=0.47 < 0.5
+03751c63-d1bd-4465-880a-3cd7e368b587: Dark Hawk - TPD=0.28 < 0.5
+b64de912-d810-4e5c-8a3b-ab5d750bd55d: Cosmic Mage - TPD=0.30 < 0.5
+93878a9e-4dc6-44c5-9049-1250b8f10936: Dark Hawk - PF=1.14 < 1.2, TPD=0.24 < 0.5
+40eeb971-19ad-4c4b-bf32-3c06ce8743f8: Shadow Seer - PF=1.18 < 1.2, TPD=0.25 < 0.5
+55c91641-306a-497b-8e36-63b2c15c69d5: Spirit Samurai - TPD=0.26 < 0.5
+2f3964d9-28ad-4068-bf6c-4d50f3d9639a: Cyber Viper - TPD=0.30 < 0.5
+d30a6c34-3934-40d0-b6d8-4c566551a80f: Hyper Phoenix - PF=1.03 < 1.2
+0ca63e75-5bd0-45a5-a0cf-18a541497595: Stealth Hawk - TPD=0.23 < 0.5
+a4450f0f-4a33-4a5f-9ad5-9c8ba9b6c7b0: Electric Falcon - TPD=0.27 < 0.5
+b369ec60-a1b1-447f-b77d-74408953d150: Silent Widow - TPD=0.30 < 0.5
+5661da88-d1ff-4052-b664-f7d4da6078d6: Electric Warrior - TPD=0.31 < 0.5
+272eef65-1e6d-470c-98f7-14dfcb40098a: Iron Warrior - TPD=0.11 < 0.5
+11978e7e-88fa-45f1-9095-e99a4b923a6d: Cyber Mage - PF=1.16 < 1.2, TPD=0.22 < 0.5
+958a56c7-a1ba-4c9e-8a6c-0f2e890d72b8: Phantom Phoenix - TPD=0.27 < 0.5
+b29105f4-a5e3-4629-a04d-e4c08a9fc149: Elite Sorcerer - TPD=0.32 < 0.5
+d887a12c-7e02-4f74-a46c-74398a5a69a7: Lightning Wizard - PF=1.15 < 1.2, TPD=0.26 < 0.5
+7ca11bdd-dacf-4986-aed3-2ae0abc92c1a: Golden Wolf - TPD=0.11 < 0.5
+b4353322-d0e7-4e32-9c83-45cd17e33ffe: Vortex Ninja - TPD=0.10 < 0.5
+106c16da-4dad-455d-9d4d-a8a931603c02: Quantum Oracle - TPD=0.31 < 0.5
+0eddc205-14b1-44c6-a92a-6275a515be71: Neon Prophet - PF=1.01 < 1.2
+b93e376b-3d63-4a2d-9347-6fc943b2bbdc: Shadow Dragon - TPD=0.31 < 0.5
+64a7022a-7eca-4e91-8e49-ed9d0f0efc59: Shadow Eagle - TPD=0.27 < 0.5
+5980e18a-92c7-4b89-846b-0621a6c8ec76: Scarlet Flash - TPD=0.22 < 0.5
+1060041b-f574-4c6a-ba3c-a0c69d13506f: Crimson Viper - TPD=0.30 < 0.5
+ba2b0633-eaa1-4486-a8aa-fb706e52368d: Lunar Widow - PF=1.01 < 1.2
+e15f180f-e8d0-49a6-b2c2-f5b7671ed192: Prime Warrior - TPD=0.48 < 0.5
+e9344ba7-320d-4527-b161-9c167b502b71: Turbo Widow - TPD=0.26 < 0.5
+bab853e4-4747-4001-85e1-4e6517a6e4f4: Golden Flash - TPD=0.30 < 0.5
+8183b0c8-c395-4c14-93f9-0fd51068b1df: Ultra Knight - PF=1.19 < 1.2, TPD=0.10 < 0.5
+b8774311-259a-4576-992c-ce2c53a538b2: Silent Ranger - PF=1.14 < 1.2
+e4a157f9-55d8-4ac0-9621-01da54595af4: Iron Sentinel - TPD=0.27 < 0.5
+714005ab-9bae-4e40-b85f-6c9ca36d4371: Cyber Hawk - PF=1.18 < 1.2
+08e7f4ab-ffc0-4181-99b1-d0f6a2ca8701: Rapid Guardian - PF=1.18 < 1.2
+55bfee1f-777c-4208-aab6-e2870fabfc8a: Lunar Widow - TPD=0.11 < 0.5
+7012e9b1-ba6e-4708-b7de-97b341f645c0: Dark Widow - TPD=0.49 < 0.5
+ee8b003c-fc11-4675-9736-01b0bdb44ede: Phantom Sorcerer - TPD=0.27 < 0.5
+8a676469-8ac4-4a23-9b8b-b389f18c6f37: Cosmic Avenger - TPD=0.27 < 0.5
+a0b4f95e-aa51-4987-acef-5ee9f78aba12: Mega Storm - PF=1.03 < 1.2
+c6f7e8c2-54a0-4f6c-aad0-a0bffdd7736a: Omega Tiger - PF=1.01 < 1.2
+46d1af99-2bed-4c2c-841c-00654878b7c5: Hyper Sentinel - TPD=0.28 < 0.5
+3cb33491-e4eb-4687-a200-d4a46a694a79: Rapid Panther - TPD=0.29 < 0.5
+582c2006-909e-41a2-81fe-54da2e606070: Rapid Condor - TPD=0.30 < 0.5
+6b314370-0a44-4948-91ca-5ba628d0d1d5: Electric Viper - PF=1.01 < 1.2
+eb6c858a-12f2-4108-833f-f323c176b22e: Azure Giant - PF=1.13 < 1.2, TPD=0.17 < 0.5
+ea07fae6-e7de-44d8-b80b-589efcc0649a: Ghost Hawk - TPD=0.23 < 0.5
+9d1c486c-b389-4ae2-9b0e-46f48d0ca908: Electric Wolf - PF=1.01 < 1.2
+51e35c59-ed8d-40b4-b0e2-137d8f3f4ba0: Mega Eagle - TPD=0.24 < 0.5
+f634812a-499e-4d43-b4d8-f3ea47062568: Solar Oracle - TPD=0.09 < 0.5
+f4c33fb7-c73e-4a16-8a8f-975e4e3c0876: Golden Mage - PF=1.03 < 1.2
+56d65565-184f-423b-a547-ceecc99ed5ae: Elite Viper - TPD=0.11 < 0.5
+f61b9a26-5321-4e15-b233-cbbbb67b8e6e: Rapid Oracle - TPD=0.30 < 0.5
+8d7a1a06-3e93-4539-ad0b-aa2c4fca5f1e: Prime Defender - TPD=0.16 < 0.5
+c3c8780a-d656-413b-99e9-08f647d36ef7: Silent Warrior - PF=1.02 < 1.2
+63669ad5-b177-45a2-9c35-324bcf4b4e5b: Vortex Oracle - TPD=0.18 < 0.5
+12e54dc0-e857-43eb-9403-2e60973361a7: Dark Falcon - PF=1.02 < 1.2, TPD=0.28 < 0.5
+9cf3b3cc-b0fb-49c4-9146-59a8f8e6f770: Shadow Storm - TPD=0.32 < 0.5
+207b11f8-d5f0-40dd-a694-eb0a0701899c: Shadow Samurai - TPD=0.22 < 0.5
+a41e890c-17e4-4e95-9f4c-2935123bea2c: Alpha Mage - PF=1.06 < 1.2
+47ce2064-dc4c-4f38-ba78-bba8d066448a: Cyber Flash - TPD=0.25 < 0.5
+d86030be-d4e5-4382-9d7d-5570e703c091: Turbo Samurai - PF=1.09 < 1.2, TPD=0.15 < 0.5
+f1e33fa5-66fe-4a25-837b-a3f05df16fe9: Dark Wolf - PF=1.18 < 1.2, TPD=0.46 < 0.5
+c09418fe-01ca-4ae3-9e22-50fe1b1eb689: Thunder Viper - TPD=0.30 < 0.5
+cba1c542-6860-47b7-a23b-2aedc81accc4: Cyber Monk - TPD=0.19 < 0.5
+e6eccdc4-023a-4efb-b368-3d8bbe9584f5: Neon Prophet - PF=1.14 < 1.2
+38f539a7-a702-499f-962d-be8b7d57e24f: Crimson Condor - TPD=0.44 < 0.5
+3b1ff677-2ccd-420f-8338-4167381f5f4d: Shadow Flash - TPD=0.21 < 0.5
+e76e32f2-8eb0-412f-be05-fa4c7a3b9891: Iron Dragon - PF=1.12 < 1.2, TPD=0.47 < 0.5
+c6508133-e46d-4b12-9af1-c8f187b875a7: Dark Hawk - PF=1.01 < 1.2
+43fd7792-f721-47b6-8af6-867663de9191: Cosmic Tiger - TPD=0.41 < 0.5
+fdcc8439-508c-49b3-afc2-bb6516bf34a3: Phantom Mage - PF=1.10 < 1.2, TPD=0.28 < 0.5
+a7dfd77c-d316-453b-9089-4ace04f8a92e: Dark Prophet - PF=1.19 < 1.2, TPD=0.18 < 0.5
+09e507e2-469a-4313-abfb-0220d3f1e45c: Stealth Warrior - TPD=0.13 < 0.5
+f34590d6-ce4f-40c4-b062-d653a3fd855e: Electric Giant - TPD=0.30 < 0.5
+f3d530b5-af3b-431f-b5f1-e051a0894303: Lunar Giant - TPD=0.16 < 0.5
+4566b7c6-47be-4b5c-a0ad-0fe3b95c53c1: Hyper Avenger - TPD=0.11 < 0.5
+ba2c894c-9d1f-4a9b-bd44-db4b88c497b9: Crimson Viper - PF=1.11 < 1.2
+4a3d7981-7452-4275-96a0-53339372e531: Elite Wizard - TPD=0.23 < 0.5
+5e9db99d-9c02-4362-93db-5911a96403d7: Iron Seer - TPD=0.22 < 0.5
+30c6eb5a-2a6a-47c7-874a-5983dd975224: Mega Warrior - PF=1.04 < 1.2, TPD=0.29 < 0.5
+1362a834-4952-41e8-a8f9-c8e2c310a98d: Azure Sorcerer - PF=1.03 < 1.2
+15384e0a-c563-4fe3-b047-58afbed8a5e3: Cosmic Dragon - TPD=0.16 < 0.5
+127a67bc-2530-4f99-830a-657b8772683c: Stealth Seer - PF=1.17 < 1.2
+5efe0eb5-d7f5-41ec-a61a-20f1fdfc7510: Electric Condor - PF=1.09 < 1.2, TPD=0.25 < 0.5
+f50ee2d4-31fb-4c23-bd57-0db80c34af4e: Lunar Tiger - TPD=0.23 < 0.5
+718c8c75-b657-4e9c-9e8f-649e8f7953b2: Alpha Titan - TPD=0.31 < 0.5
+4f6e59cc-e0a0-4cf8-a7f4-f4dfbd231711: Spirit Avenger - TPD=0.19 < 0.5
+fcb51f42-c204-4bde-bc74-e801810f982b: Quantum Prophet - TPD=0.22 < 0.5
+e1dcb6b5-06ad-4257-9344-2a4474588ef0: Turbo Dragon - TPD=0.29 < 0.5
+ad0c28de-696d-45ee-a5d4-165aa4919bc6: Silent Knight - PF=1.13 < 1.2, TPD=0.24 < 0.5
+97284ad9-e4c2-48d5-9942-5f0311e20091: Turbo Seer - PF=1.01 < 1.2
+53e2db62-86f3-4011-adea-9a89bfdc2ff4: Turbo Wizard - PF=1.05 < 1.2, TPD=0.10 < 0.5
+c187a225-2777-4bdd-9625-012334bd522e: Shadow Wolf - TPD=0.18 < 0.5
+86465d0d-a717-4523-8a28-f2287a9ea548: Crimson Wizard - TPD=0.30 < 0.5
+f57edff8-f471-4edf-a5c5-6cd3ac0e17c6: Lunar Warrior - PF=1.00 < 1.2
+b9d32643-e6e1-46a4-a748-f34c59b6387b: Turbo Dragon - TPD=0.16 < 0.5
+cd0d0392-f88b-4e36-8b1c-520e3241397a: Lightning Prophet - TPD=0.25 < 0.5
+ba5a26c7-0302-4d07-bb45-0364ece04c09: Azure Defender - TPD=0.19 < 0.5
+52f54a2a-255d-411b-a75c-b265f1270383: Alpha Seer - PF=1.02 < 1.2
+81bc1d14-d1c8-4377-92ab-51317ba83a42: Cosmic Ranger - PF=1.09 < 1.2, TPD=0.20 < 0.5
+12c204ea-f1fa-4d43-ad81-a1432f6ec014: Thunder Falcon - PF=1.00 < 1.2
+b035bb8c-6f1e-42c7-8c80-214a63cb3125: Ghost Guardian - PF=1.12 < 1.2, TPD=0.17 < 0.5
+26a6a5b3-d09b-48d0-a27f-570bc0dd717b: Phantom Defender - PF=1.18 < 1.2, TPD=0.15 < 0.5
+8086188a-bda2-41a1-a8a9-dd8ac094566c: Quantum Ranger - PF=1.01 < 1.2
+a6143da2-95bf-4c27-9ed1-0e99cc6b6758: Elite Sentinel - TPD=0.30 < 0.5
+3638823b-bebd-40d8-b5b2-aeb26aa16b50: Spirit Eagle - PF=1.03 < 1.2, TPD=0.18 < 0.5
+2f6c7015-8fe8-4918-b650-028a8578a3ce: Ultra Prophet - TPD=0.20 < 0.5
+bd0d3027-a455-477d-85a7-6df63085d0fb: Azure Storm - TPD=0.30 < 0.5
+cba65d79-3424-4bf0-9ae3-90baa243339a: Stealth Mage - TPD=0.16 < 0.5
+36a55a85-c100-472a-a6e8-6423b3e2d0e8: Turbo Panther - TPD=0.32 < 0.5
+e5b21a91-6163-40ed-8743-39d7c816db44: Elite Dragon - TPD=0.20 < 0.5
+0c25be39-4515-4676-a2ec-5ee58cbaeb9c: Golden Avenger - TPD=0.41 < 0.5
+dc19ade5-df8a-444f-a596-571eab6d2c93: Silent Storm - PF=1.04 < 1.2
+00ba7767-2a89-468a-9c97-815735c950a4: Elite Panther - PF=1.08 < 1.2, TPD=0.41 < 0.5
+9857c35b-890b-457b-b33b-711c1b4868a4: Electric Titan - TPD=0.44 < 0.5
+02762e03-7859-4125-98ac-a5218fcd2b7b: Rapid Tiger - TPD=0.11 < 0.5
+f451205f-252f-4c6c-80d9-fff0491a15f5: Ghost Wizard - TPD=0.15 < 0.5
+c1090d19-7ba1-4ca8-8e4b-795203086761: Cosmic Defender - TPD=0.32 < 0.5
+05012da9-1a15-4090-a661-0cbcef46d959: Solar Falcon - TPD=0.20 < 0.5
+3ab952e1-effa-4ebe-83a9-72565213b8f8: Iron Prophet - TPD=0.25 < 0.5
+c61a438f-a2fe-48a0-876a-a8b5e5b053e6: Azure Eagle - TPD=0.32 < 0.5
+b16fd4ca-eda2-418c-80df-a958ee59ca0c: Phantom Condor - PF=1.01 < 1.2, TPD=0.33 < 0.5
+dfc06973-fe96-4d8d-8bea-c98c2dd01067: Golden Tiger - PF=1.12 < 1.2, TPD=0.15 < 0.5
+416f2dd3-5b31-45c1-a692-04a21f019e67: Omega Samurai - TPD=0.16 < 0.5
+731fe7b4-7f6f-44cd-9a72-8f8d173b17d5: Ghost Storm - TPD=0.29 < 0.5
+272f65ba-81bb-47fa-8b1a-a6bd6675a5db: Quantum Samurai - TPD=0.17 < 0.5
+bea5e25d-56a9-4da6-91f9-6a5c5a7ad44b: Omega Guardian - TPD=0.40 < 0.5
+5ba04e7c-d02e-404e-aac5-b898bda166f8: Dark Samurai - TPD=0.31 < 0.5
+0dbc3767-728e-48e5-9d75-7316db68983a: Rapid Falcon - TPD=0.07 < 0.5
+747fbb56-8b59-465f-a057-b6aa5aeb1749: Scarlet Giant - TPD=0.30 < 0.5
+806cc512-5237-4076-96fe-b470756ce0fe: Shadow Prophet - TPD=0.30 < 0.5
+5377fb88-d619-42cf-a051-48137afa86f8: Mega Panther - PF=1.14 < 1.2, TPD=0.23 < 0.5
+ee25804c-43c9-4393-a151-782acbf9766e: Azure Oracle - TPD=0.29 < 0.5
+8a39f084-c87d-486b-a53f-72fb42c1b8b1: Azure Defender - PF=1.04 < 1.2
+822a0693-c174-4d9d-9e83-bfc75128f426: Vortex Falcon - PF=1.01 < 1.2
+10afc489-702d-489c-a793-8f153a4f3734: Electric Avenger - TPD=0.29 < 0.5
+e5e2721f-8d25-45cd-9853-846068664f5b: Elite Sorcerer - TPD=0.24 < 0.5
+4250c788-8ea1-4bc0-ad52-edb599c700b8: Hyper Knight - PF=1.01 < 1.2
+da08a3d0-a17d-47f5-abce-12b99054b201: Solar Mage - PF=1.20 < 1.2, TPD=0.16 < 0.5
+73893253-3062-4538-b5c9-92ebd9df1003: Spirit Wolf - PF=1.09 < 1.2, TPD=0.07 < 0.5
+d07135db-e18f-4e52-a4b2-f750cfa0401d: Silent Defender - TPD=0.20 < 0.5
+107b2a64-797a-4974-8ea3-f0d2b559db9b: Phantom Wizard - TPD=0.17 < 0.5
+f99d49a5-d007-45ff-9888-147f89a306b9: Turbo Titan - PF=1.03 < 1.2
+fe94150a-dc92-43c4-bfe8-21d81d65067a: Iron Sorcerer - PF=1.02 < 1.2
+cefd76da-fbcf-4b14-ba12-bc7d969b2af4: Thunder Sorcerer - TPD=0.13 < 0.5
+f3efa876-42c4-4b88-a405-0f02460c2bbd: Prime Falcon - TPD=0.18 < 0.5
+d33667de-ffab-4e0a-96d3-b067a878b587: Ghost Defender - TPD=0.13 < 0.5
+016021d7-b048-47b3-90f6-7112cad49a1a: Cosmic Viper - PF=1.16 < 1.2, TPD=0.23 < 0.5
+acee960e-a1a0-4e54-9525-6f463b070838: Omega Ninja - TPD=0.30 < 0.5
+1d848e9b-5ac8-48f9-98f4-19dbf1a336d9: Solar Prophet - TPD=0.28 < 0.5
+b4a7a21c-5586-4bfa-8ab0-0125cec471e7: Elite Warrior - TPD=0.24 < 0.5
+3eb9ecbe-9cb7-4b32-9f99-a8ba6225169d: Neon Falcon - TPD=0.14 < 0.5
+0a6a02ab-7750-48aa-8a7e-6a4415af0839: Crimson Viper - PF=1.10 < 1.2, TPD=0.25 < 0.5
+50b87b9d-fa11-49b5-8dcf-25143ae7ce71: Spirit Widow - TPD=0.24 < 0.5
+ba0815f7-c06d-47a3-af14-43e7831cf2c1: Scarlet Falcon - TPD=0.12 < 0.5
+39c8f96e-213b-48a5-a367-632fcbb826c3: Elite Giant - PF=1.14 < 1.2, TPD=0.10 < 0.5
+54835520-7e77-44b1-a5e8-e5849b198bb2: Hyper Falcon - TPD=0.30 < 0.5
+1bb02cdf-4c87-4ec3-8d61-68af6f01b721: Vortex Sorcerer - TPD=0.13 < 0.5
+44b837a1-f70d-40e9-a472-3f9720c5e3b0: Crimson Wolf - TPD=0.27 < 0.5
+3d85023f-d768-4fbc-a0e7-a511cb2a3e32: Neon Panther - TPD=0.17 < 0.5
+423d25b2-1401-4d34-a512-97929aa8534a: Rapid Viper - PF=1.07 < 1.2
+db74f243-0c27-41b3-b79f-58a45f3d75ec: Hyper Widow - TPD=0.20 < 0.5
+a51f6182-4bff-49e7-a3b7-da1680dad824: Elite Panther - TPD=0.14 < 0.5
+c68625fb-0d00-466c-8b1b-f1a134746586: Scarlet Sorcerer - PF=1.02 < 1.2
+652d528e-5cd0-42f2-b2ff-11d47cbbf21d: Quantum Titan - PF=1.18 < 1.2, TPD=0.26 < 0.5
+ca0832ec-72ea-4e39-a603-ae4da1d548f0: Ultra Viper - PF=1.04 < 1.2
+7b44d97f-763a-4698-802d-aee6278a5be1: Rapid Ninja - TPD=0.18 < 0.5
+867d8759-9fff-4625-9b28-a4dca7d473a5: Cyber Defender - PF=1.14 < 1.2, TPD=0.22 < 0.5
+69e916b8-fb14-45fe-8099-f5ad5ecb00d6: Iron Ninja - PF=1.04 < 1.2
+0edd8219-a2ac-473d-b539-448fbb0ce7ba: Hyper Flash - TPD=0.27 < 0.5
+9e7e9186-1b68-4a23-9cfe-a921149a0cda: Neon Eagle - PF=1.12 < 1.2, TPD=0.18 < 0.5
+5dbf2717-7aaa-4ad6-868e-d3fc2a590447: Alpha Condor - TPD=0.19 < 0.5
+ce5bbf9c-0b14-4411-8342-f7b036767b9f: Scarlet Hawk - TPD=0.30 < 0.5
+0997a2db-92d3-412e-8f98-095459572071: Cosmic Panther - TPD=0.13 < 0.5
+5379c9a4-1868-4970-bef4-0d36d6859eef: Scarlet Sorcerer - PF=1.05 < 1.2
+61eca6c6-a6a0-49c2-8903-1158585e7b24: Lunar Widow - PF=1.00 < 1.2
+b55dde65-ffdc-4a54-a85a-02ae93ba8048: Hyper Dragon - TPD=0.16 < 0.5
+445c0533-c5f7-4228-8ce9-5252fe74b74a: Lightning Sentinel - TPD=0.29 < 0.5
+e1ba35a3-4662-494a-8d02-05470df455e0: Shadow Monk - TPD=0.16 < 0.5
+43789ce5-5590-4c01-889b-778b064fb27f: Stealth Ranger - PF=1.01 < 1.2
+2697c150-b7c3-4a4e-bf1d-3c455ee63569: Lunar Flash - PF=1.03 < 1.2
+47f28fa6-2aca-4bc5-890d-7033b80ecfce: Lunar Guardian - PF=1.04 < 1.2, TPD=0.32 < 0.5
+acdc348b-2c9f-403e-81fa-da6267269db6: Rapid Widow - TPD=0.30 < 0.5
+0659dac5-f5bf-4a6f-b154-27cf31d963f7: Dark Knight - TPD=0.19 < 0.5
+533f05aa-0eb1-4a84-8f9b-3e27fcc6b823: Stealth Seer - PF=1.08 < 1.2
+018d4e1f-5d78-4875-9166-4ade7f96c5a9: Rapid Panther - PF=1.19 < 1.2, TPD=0.22 < 0.5
+44f2af72-0666-4141-80bf-8a31feb19e48: Spirit Monk - PF=1.04 < 1.2
+9caecfe1-f7af-44de-a9c0-87bf61e57002: Turbo Defender - PF=1.12 < 1.2
+100c2265-1ad8-4e85-bdc4-b515f4686faf: Cyber Widow - PF=1.03 < 1.2
+0ec78e2d-ba63-42c1-a424-5579a3609d60: Electric Mage - TPD=0.08 < 0.5
+503a7dc8-175e-477e-b1d7-634f27748400: Cyber Widow - TPD=0.18 < 0.5
+4d990182-4e42-4a95-8fa7-78913dc105ba: Turbo Storm - TPD=0.16 < 0.5
+fa8b427d-646f-4e7e-abed-d77e950b58cf: Crimson Samurai - PF=1.01 < 1.2
+1ee132c8-154f-4f58-ad7f-d824721dac8a: Solar Seer - TPD=0.20 < 0.5
+0c5b2bbe-a853-4274-9a4c-26620d728869: Stealth Storm - TPD=0.20 < 0.5
+4ae08cb4-2c3f-4df0-b558-b1309584130e: Azure Sentinel - PF=1.03 < 1.2
+0fe3cc00-1bd3-403e-90cc-124dfebae6d6: Hyper Widow - PF=1.16 < 1.2, TPD=0.14 < 0.5
+f5960a7d-cd48-4c98-a8f1-958297c8fae4: Scarlet Prophet - TPD=0.09 < 0.5
+7f2a3f50-8548-4f79-ac9d-ac5d4849f36b: Solar Defender - TPD=0.23 < 0.5
+eb79e073-ec65-4784-9a41-7263852091bb: Iron Knight - TPD=0.29 < 0.5
+6a802317-026d-4c90-8f8b-1d301d281419: Cosmic Eagle - TPD=0.26 < 0.5
+b6aa5f10-3a94-40e5-9145-b7ab3d62973a: Ultra Panther - PF=1.03 < 1.2
+241e46ed-44a0-41bd-9b3a-7d87573d8475: Solar Mage - PF=1.04 < 1.2, TPD=0.22 < 0.5
+67390656-aa86-46b1-bc8c-bf156aceca30: Phantom Flash - PF=1.13 < 1.2
+facf551a-5cc6-4ee7-95e0-960ab43bcdf0: Iron Seer - TPD=0.18 < 0.5
+63517758-b0a8-4ecd-85e2-95b602f6dbed: Azure Avenger - TPD=0.26 < 0.5
+09dc99fa-30b7-4ebe-9670-5490b5a4c5b3: Mega Wolf - TPD=0.14 < 0.5
+d5f0f883-5e2e-4d27-8b6a-f19339a39c73: Mega Prophet - PF=1.09 < 1.2
+12537b60-2bbb-4559-952f-4aca194a79ed: Lightning Storm - PF=1.16 < 1.2
+85e96388-022e-46d8-9edc-aa7cc497e638: Omega Ranger - TPD=0.30 < 0.5
+fc735098-698d-4081-979f-1fe2a1219481: Golden Phoenix - TPD=0.07 < 0.5
+e7cdba5b-4137-44e6-bc8f-893a4646b9da: Vortex Oracle - PF=1.03 < 1.2
+04d27feb-2c3a-4fdc-938e-34f8f66a78be: Rapid Tiger - TPD=0.16 < 0.5
+3e4c3f9f-9658-4c9e-86ec-3b2d7c807d6a: Spirit Defender - PF=1.01 < 1.2
+c5b1f2b1-b3e7-44d5-bb45-f00621386169: Lunar Phoenix - TPD=0.18 < 0.5
+ef3662e7-a1e4-4596-bdb2-a800fc6e611b: Quantum Phoenix - TPD=0.17 < 0.5
+63fd90c4-6f71-47a0-99f7-ee4f4cae3428: Prime Condor - PF=1.13 < 1.2, TPD=0.38 < 0.5
+76a4da84-df89-41ea-8542-5c99083bc83c: Lunar Guardian - TPD=0.29 < 0.5
+2a945971-6422-477a-949e-44dbab972e44: Golden Oracle - PF=1.13 < 1.2, TPD=0.35 < 0.5
+56f2b4bf-bea0-421a-af17-d2bd8188d434: Hyper Widow - TPD=0.16 < 0.5
+a50edc55-fd86-4463-8bc9-1e64d48d93b6: Elite Titan - PF=1.17 < 1.2
+68d1013e-4ac3-4f22-b5fe-9b9b13f22fc7: Crimson Oracle - TPD=0.16 < 0.5
+1b13b5c8-dc26-49d6-8c68-5285a1501c09: Turbo Warrior - TPD=0.30 < 0.5
+f30d13c2-ce37-433c-84ca-33d5132c8877: Elite Dragon - TPD=0.18 < 0.5
+d3a7b4e8-c7bf-4d77-8a55-b6b3d8839124: Ghost Viper - TPD=0.30 < 0.5
+aff68c0f-aafc-4a79-b865-dbbbb45f0186: Lightning Warrior - PF=1.02 < 1.2
+42719482-463c-4135-8f99-9d316e0b50ab: Cyber Storm - TPD=0.30 < 0.5
+25f318dc-f5f9-4333-a3df-9e5a9dce83b7: Stealth Sentinel - PF=1.19 < 1.2, TPD=0.18 < 0.5
+84173dad-0183-4479-a2ae-2d34425191ec: Thunder Widow - PF=1.13 < 1.2
+8d4584e7-67db-4a45-9d08-d216c7b5fe7a: Cyber Phoenix - TPD=0.20 < 0.5
+1ccd6c06-c965-45d1-b29b-d9ee5e785f3d: Vortex Panther - PF=1.01 < 1.2, TPD=0.22 < 0.5
+efa03bc9-7117-4c04-a2fe-59aa29e6a3ff: Vortex Wizard - PF=1.16 < 1.2
+3cfa07b8-e1fb-4622-a88f-36d7cf08921b: Neon Giant - PF=1.19 < 1.2
+c9519ea4-1935-4fa4-9ee7-f69e92c6418d: Golden Prophet - PF=1.01 < 1.2
+839e1b94-5cca-4253-9e28-f1f9ba910acd: Ultra Seer - TPD=0.28 < 0.5
+185b2e37-ef01-47a4-a41d-a25d809a406f: Thunder Warrior - TPD=0.30 < 0.5
+fd219acc-16aa-4cf9-889d-ba857cd69a3e: Scarlet Monk - PF=1.04 < 1.2
+44e641b4-465e-4078-9b78-9a1c7fc679c0: Thunder Oracle - TPD=0.07 < 0.5
+8529f67d-845c-4f0a-941c-25a2dc5be153: Prime Warrior - PF=1.01 < 1.2
+40962746-2ed0-4875-b0f6-873f3447b1be: Ghost Mage - TPD=0.07 < 0.5
+43a20890-4e93-42a9-ac6b-1d93a42606b9: Vortex Monk - TPD=0.12 < 0.5
+1b42ab6d-1879-4418-8d59-3acead60ef22: Phantom Sorcerer - TPD=0.34 < 0.5
+5ed27b3d-9f7d-4016-a536-1fac5721df04: Elite Wizard - PF=1.17 < 1.2, TPD=0.36 < 0.5
+3f6a410d-aff8-4995-849d-e9643b036604: Dark Hawk - PF=1.03 < 1.2
+4c069899-b4e1-4784-889a-5af9e31ab8a2: Scarlet Warrior - TPD=0.27 < 0.5
+48ef3ca1-39fd-4ad0-9bed-d209003fe67b: Solar Guardian - PF=1.01 < 1.2
+a6c44d67-da20-4746-bd8a-3920a870ec99: Mega Storm - TPD=0.31 < 0.5
+939ac705-7fed-4a45-820c-cd87d2dea36a: Vortex Storm - TPD=0.32 < 0.5
+20e9f8bd-2359-431b-bb29-09b85c585059: Cyber Defender - PF=1.04 < 1.2
+e4f3b42b-b576-48be-b4b7-5f1b37e0ed64: Lunar Monk - PF=1.16 < 1.2
+d64a97d1-4178-4168-89b9-b0a9706ee0f8: Elite Monk - TPD=0.12 < 0.5
+cde714a6-cf46-46df-9aa2-f5ab199544e6: Cosmic Oracle - PF=1.03 < 1.2
+a96e63d8-9df6-4386-a71e-d84374a88673: Lunar Sentinel - TPD=0.30 < 0.5
+beaad47e-1944-44ce-aa9b-cc2810848278: Golden Viper - TPD=0.19 < 0.5
+490de895-d4c2-4e70-8ef3-9888d7defa13: Quantum Dragon - TPD=0.39 < 0.5
+920c811b-d941-4ead-aa5b-c8c5da8c4a79: Shadow Sentinel - TPD=0.32 < 0.5
+71b22713-ba13-4506-b9b1-5eb7e07a6903: Crimson Warrior - TPD=0.12 < 0.5
+7d5f9a23-82e6-43ac-aab2-368fe7830f49: Omega Titan - TPD=0.16 < 0.5
+394d8af1-14f9-487b-9532-b5ab8664c58e: Lightning Warrior - PF=1.03 < 1.2
+1293af14-d6cf-4e9e-a3b2-4938e3d33a92: Vortex Ranger - PF=1.18 < 1.2, TPD=0.28 < 0.5
+94214327-db58-4156-af45-2f9527f1532a: Thunder Phoenix - TPD=0.43 < 0.5
+2979be72-0f92-4647-a12f-531f990a90d8: Lightning Phoenix - PF=1.15 < 1.2, TPD=0.37 < 0.5
+8e249258-c557-45b8-8080-082b748542dc: Electric Phoenix - TPD=0.30 < 0.5
+14557d18-457d-4273-ae1c-8539de3e3005: Hyper Defender - TPD=0.43 < 0.5
+947fd6dc-9b72-4d90-b600-7cea91226089: Hyper Wizard - TPD=0.27 < 0.5
+45a71803-00cc-4822-8da3-5297e688d3f6: Silent Hawk - PF=1.17 < 1.2, TPD=0.36 < 0.5
+4148e264-615d-42b7-8bd2-e54fac642135: Lunar Mage - PF=1.11 < 1.2, TPD=0.27 < 0.5
+45e317de-0543-4a97-8dbc-0cdfca96f5a4: Cosmic Hawk - PF=1.03 < 1.2
+5dff908d-b0a2-464f-8682-2b8367668173: Electric Warrior - PF=1.08 < 1.2, TPD=0.26 < 0.5
+c21b20a8-fb03-48a7-a576-e854a653de15: Elite Ranger - TPD=0.37 < 0.5
+619f1e93-bd01-4fb1-bd0e-d3ab0462f1d3: Dark Sorcerer - TPD=0.33 < 0.5
+b583d604-2641-4b5f-9b94-2de9d19f0529: Thunder Widow - TPD=0.24 < 0.5
+26985f7b-258c-4d1f-a5a5-e09d599028bf: Hyper Mage - TPD=0.32 < 0.5
+cc459a91-8b89-4ede-805c-038e63349cfb: Lunar Seer - TPD=0.17 < 0.5
+f5a321d8-115c-4e6a-9c01-cc5f7e857cff: Spirit Prophet - PF=1.18 < 1.2, TPD=0.31 < 0.5
+3a648091-09f7-4ebd-8aad-6200278db001: Ghost Titan - TPD=0.24 < 0.5
+3122c473-9e25-4a5b-822b-6502a346ece4: Dark Tiger - PF=1.13 < 1.2, TPD=0.25 < 0.5
+f39dc288-d5e0-4bcd-b793-abb4e1b5e652: Vortex Sorcerer - TPD=0.24 < 0.5
+a9c2b241-c034-4fcb-8e72-e97eed526641: Omega Warrior - TPD=0.27 < 0.5
+ef29b864-dc55-44f6-8a4b-98c3ee2d7707: Hyper Falcon - TPD=0.27 < 0.5
+57be8dc8-0a4a-4796-9eb4-d0e76005e06a: Iron Titan - TPD=0.25 < 0.5
+f9fb55d0-926b-4dcb-941a-2084b38ed2a3: Mega Ranger - TPD=0.31 < 0.5
+40e522f4-c1c2-4343-ba43-d85d0cf39715: Vortex Viper - PF=1.16 < 1.2, TPD=0.49 < 0.5
+2d0ca5c4-2c4c-46b9-8015-aa85ba0d5e2e: Electric Sentinel - TPD=0.27 < 0.5
+8e793801-f583-466d-848f-f1f7a8ce6ee4: Solar Prophet - TPD=0.26 < 0.5
+0d8744db-4ff4-42c9-9fbc-5f076e08caab: Cyber Hawk - PF=1.16 < 1.2
+62adec1d-5025-45b1-add2-dc1e20c79681: Cosmic Ninja - TPD=0.22 < 0.5
+5ddb60e6-8f60-4b24-a044-0c921e12c166: Elite Panther - TPD=0.16 < 0.5
+cb848107-243f-4ec1-88d0-e696f1027135: Silent Wizard - PF=1.13 < 1.2
+47110011-f0c5-4683-bfe0-d8deb83b8346: Stealth Eagle - TPD=0.27 < 0.5
+54c6911f-297b-400e-9262-c49f24e4687f: Mega Flash - TPD=0.24 < 0.5
+f4b00dbe-914e-4549-a6dc-20ec60fb8f85: Quantum Falcon - TPD=0.24 < 0.5
+c3dc4595-edd8-4400-861c-373d49590ca5: Shadow Mage - TPD=0.20 < 0.5
+2353bdee-2cf5-411b-a3f8-c2cdd8d5e9c0: Neon Monk - TPD=0.26 < 0.5
+11157cb1-4f4b-41dd-a006-4c2be7360a70: Mega Storm - TPD=0.27 < 0.5
+c59183fb-c3f4-49f5-b0b2-139f49d65f1f: Dark Panther - PF=1.07 < 1.2, TPD=0.40 < 0.5
+a8393f37-6d90-44ca-afc3-7fd147c95ed6: Lunar Titan - PF=1.13 < 1.2
+4424eca8-1fce-443b-9d1f-937b45688f5b: Shadow Flash - TPD=0.05 < 0.5
+b074ca13-edf6-462e-b640-c4c66e419f46: Thunder Storm - TPD=0.31 < 0.5
+658a0c34-927d-4844-a363-21ba6fbd4229: Shadow Phoenix - TPD=0.23 < 0.5
+c5513ba7-3246-41ad-bb4a-c249b8e9072a: Golden Avenger - TPD=0.09 < 0.5
+0a58be1d-41f9-498f-a891-f34cb401cb02: Hyper Condor - TPD=0.40 < 0.5
+bd825844-dcb9-435a-be2c-1724986ab769: Hyper Giant - PF=1.19 < 1.2
+4b4867b1-0a75-43ce-87c9-d916e03b4af4: Omega Ninja - TPD=0.19 < 0.5
+3160c6e3-1933-42dc-a7d6-793cb5c3702a: Spirit Samurai - TPD=0.47 < 0.5
+da056795-8ac2-47a7-95f5-33ff2e713876: Stealth Wizard - TPD=0.31 < 0.5
+cd0884e0-ed2a-435b-bdaa-33f04fe325d7: Cosmic Avenger - TPD=0.07 < 0.5
+81312fda-4c72-471c-992e-1ca63f5689fb: Rapid Wizard - TPD=0.18 < 0.5
+0ba0f93f-2f5a-4e74-ae9b-f196ae9abc82: Cyber Ranger - TPD=0.27 < 0.5
+4e413ab8-5821-43fb-94ca-cebc2b676f45: Cyber Seer - TPD=0.09 < 0.5
+5bf69fe9-165d-44b7-8e79-a11cbc81c55e: Shadow Falcon - TPD=0.16 < 0.5
+ddbb6157-fe92-4816-bf59-6ce2adca91a7: Prime Falcon - TPD=0.32 < 0.5
+3ef92035-b8e0-4d8a-87fc-869aa6a78fb5: Phantom Ninja - TPD=0.45 < 0.5
+793a90eb-6317-4b28-9e85-2cc52f4e8238: Elite Sorcerer - PF=1.02 < 1.2
+830d05c1-b7ea-4c75-9d30-662d36c14e11: Cyber Oracle - PF=1.19 < 1.2
+719e3223-c2eb-469d-afb4-829b06065a16: Quantum Viper - TPD=0.12 < 0.5
+cf75ef90-dc56-4638-a9fc-048ce2813931: Thunder Panther - TPD=0.27 < 0.5
+3588d123-d9ac-4add-baa1-e4c0fbc7a83a: Rapid Phoenix - TPD=0.45 < 0.5
+49f2d246-e19e-4eec-879c-c7204198e227: Phantom Condor - PF=1.14 < 1.2, TPD=0.35 < 0.5
+a6ad993e-4abd-419b-8619-6af825433b85: Electric Panther - PF=1.19 < 1.2, TPD=0.25 < 0.5
+ae1d8f4f-23bf-40a3-9447-73277f166e09: Crimson Giant - TPD=0.31 < 0.5
+0164566c-5618-4b6e-9420-ccf3f7126116: Omega Prophet - PF=1.02 < 1.2, TPD=0.07 < 0.5
+c045a66d-dd61-4c59-b0fb-51063c3f629f: Spirit Warrior - TPD=0.28 < 0.5
+cd137a1f-6f47-4528-946e-9924ba5d2765: Ultra Knight - TPD=0.27 < 0.5
+9e193846-3056-475a-af2f-d91419d2306f: Prime Panther - TPD=0.18 < 0.5
+6ffa1945-e976-441c-b73e-cddbe77c0192: Prime Seer - TPD=0.46 < 0.5
+e602fd88-f5ef-42bd-8051-254f39047107: Dark Titan - PF=1.14 < 1.2, TPD=0.21 < 0.5
+33d1efdc-a375-4b54-967d-d6a80ab97b69: Crimson Eagle - TPD=0.17 < 0.5
+b85b6aca-fbc1-4f6b-9cb6-7f1f88259a8b: Vortex Ninja - TPD=0.41 < 0.5
+12494a6b-c4dd-4812-a468-e54693f48b94: Hyper Samurai - TPD=0.34 < 0.5
+9b6b41f6-9c9b-42e3-a7ae-0c49e4595725: Cosmic Widow - TPD=0.45 < 0.5
+76600f04-c31d-4ba0-9d48-8860abd7d280: Vortex Avenger - PF=1.14 < 1.2, TPD=0.43 < 0.5
+843a2859-93c8-49cc-b2cf-2c8527509847: Ghost Eagle - TPD=0.16 < 0.5
+bddf26d4-0bfe-4bfa-9352-e71894d8d3e6: Hyper Falcon - TPD=0.06 < 0.5
+1ad87a9c-1965-4f5e-9400-435f9aba7bf3: Hyper Oracle - PF=1.14 < 1.2, TPD=0.21 < 0.5
+c2230a83-a608-43c3-a0ac-80979d98dad2: Shadow Flash - PF=1.02 < 1.2
+3076fbe0-131a-4ab6-8e25-b9b2170c68c6: Golden Defender - TPD=0.16 < 0.5
+3a61421f-72e8-4b28-a092-3ac2d68eadd8: Omega Hawk - TPD=0.13 < 0.5
+face9966-6123-4088-87ae-ffd4466b0929: Ultra Giant - TPD=0.14 < 0.5
+9e3f06a6-daa3-4255-ab2e-0af9653fcf1c: Quantum Oracle - TPD=0.32 < 0.5
+59472398-7046-42f5-9c76-9ce4cb7b8cd8: Crimson Tiger - TPD=0.29 < 0.5
+de4c3fb7-e669-4271-a431-c4aed54d8451: Vortex Tiger - TPD=0.30 < 0.5
+b9c70148-c02f-4a72-b8c6-2b52173c4e23: Quantum Prophet - TPD=0.34 < 0.5
+70c8a939-9cda-4225-ab64-56d5c9af9d79: Crimson Oracle - TPD=0.27 < 0.5
+4d81cda8-ebb6-4ad6-a7ac-f04c85e2432c: Neon Phoenix - TPD=0.23 < 0.5
+b88663f2-95c9-464b-8d88-7981cf449c93: Spirit Defender - TPD=0.19 < 0.5
+dfeb7f3b-22d6-4f4d-a397-448f0f6a09fb: Scarlet Tiger - TPD=0.30 < 0.5
+8a24686e-3d43-4f1c-b023-9c86f4f0eacf: Spirit Ninja - PF=1.08 < 1.2
+aece60c4-55f8-4279-8806-c3fcf465c397: Mega Eagle - TPD=0.30 < 0.5
+c84d0d4d-1307-4451-9014-0293542b8a18: Ultra Sorcerer - TPD=0.29 < 0.5
+1762f6a2-926d-4f22-aa2a-e1da3db6a245: Turbo Phoenix - TPD=0.27 < 0.5
+9ce2e82f-f53f-4130-a730-d32ec46fa281: Stealth Wolf - TPD=0.06 < 0.5
+585d1b39-367b-46ae-ae00-0fbd017f07a1: Silent Wolf - TPD=0.27 < 0.5
+1d07fbd1-5ff0-4471-8ebd-984fc5992b9a: Cyber Titan - PF=1.15 < 1.2, TPD=0.25 < 0.5
+2a236a50-4c39-4609-9b28-cc6da14105e0: Electric Panther - TPD=0.46 < 0.5
+b0a04342-fba1-4aa1-b286-16eeea9fbfdf: Iron Knight - TPD=0.07 < 0.5
+5a3d8968-e067-4d66-bf6c-3f5ef37cb340: Cosmic Guardian - TPD=0.20 < 0.5
+3469b613-f9fe-4275-adcf-4805bd5b191e: Elite Samurai - TPD=0.12 < 0.5
+7eab3d0e-6707-418d-a544-d762c237d1f0: Electric Avenger - TPD=0.23 < 0.5
+e86b073a-0c42-4984-84fa-0d973857082d: Electric Storm - PF=1.06 < 1.2, TPD=0.16 < 0.5
+087d8054-97c8-4798-8524-b9e0a9ff11d8: Phantom Viper - TPD=0.28 < 0.5
+2187c8b8-b6d6-4675-881a-26ca09072b39: Prime Samurai - TPD=0.28 < 0.5
+4821ca56-3fd5-4fbc-8fed-db204fc96a2f: Cosmic Warrior - PF=1.19 < 1.2, TPD=0.25 < 0.5
+8d3f7329-eb4a-4a92-ab78-cac2a81413b3: Dark Condor - TPD=0.37 < 0.5
+211e5d37-f562-4d82-95a9-2cddd2ed6ec3: Cyber Samurai - TPD=0.29 < 0.5
+e050c283-7712-438b-994d-db344ffe3180: Stealth Flash - PF=1.01 < 1.2
+4ce1555e-fc06-4818-8286-80e8a0ee4e95: Electric Condor - PF=1.11 < 1.2, TPD=0.29 < 0.5
+343124fd-dec7-4c0e-a51a-a3e0cca02a87: Omega Storm - PF=1.17 < 1.2, TPD=0.25 < 0.5
+27a95234-1595-46bb-ae93-082f6851b98a: Alpha Widow - PF=1.19 < 1.2
+c16ad502-b2d7-45ff-8b3d-b2453107d652: Omega Eagle - TPD=0.28 < 0.5
+2ac1724e-bde3-4f26-ad6a-b56ff75bea36: Quantum Wizard - TPD=0.29 < 0.5
+36562f6d-6803-460f-8212-857c24e9a605: Turbo Tiger - PF=1.10 < 1.2, TPD=0.24 < 0.5
+acbf8dd8-3b2b-4f19-8ea1-97fa652fb7b5: Scarlet Mage - TPD=0.28 < 0.5
+9c1045a2-354a-4447-9bd3-772f797707e4: Solar Sentinel - PF=1.10 < 1.2, TPD=0.09 < 0.5
+549bafa2-e2c5-421e-8d16-f0b42311d7eb: Phantom Falcon - TPD=0.30 < 0.5
+faa0ca95-331b-4b67-abef-faea53e90711: Lightning Falcon - TPD=0.24 < 0.5
+36c18a33-ad02-4bc1-9831-266a0a002730: Ghost Mage - PF=1.15 < 1.2, TPD=0.40 < 0.5
+abda938f-055f-4bea-942d-ab2b94991dc1: Mega Seer - TPD=0.15 < 0.5
+79589af8-a922-49f0-97b8-2437638721df: Lunar Wizard - TPD=0.29 < 0.5
+d6ccfc9f-8518-4b28-a781-aadc6b3ca9f0: Cyber Wolf - TPD=0.15 < 0.5
+e2aad5e2-5dae-4e09-8132-0ca8274e5efe: Vortex Seer - PF=1.19 < 1.2, TPD=0.25 < 0.5
+bdd1b450-1960-4487-bc4e-f97606c18e1a: Spirit Panther - TPD=0.47 < 0.5
+3749dc53-e9a5-4a51-a9a3-d2000566d277: Lunar Oracle - PF=1.10 < 1.2, TPD=0.48 < 0.5
+6ee4b748-aa29-4b20-9287-5b4d4b06b29c: Alpha Ninja - TPD=0.14 < 0.5
+1266bba2-e110-4268-aad8-44309ba2794d: Cyber Guardian - PF=1.12 < 1.2
+305e62a3-2654-4b51-8cba-f922aacdf7e3: Hyper Ninja - TPD=0.06 < 0.5
+f708c4d7-9410-4ba9-8dd3-a8a8a9fd1b78: Silent Phoenix - TPD=0.18 < 0.5
+3b682b1a-b7ae-4b53-920b-686ebd4f0235: Vortex Samurai - PF=1.19 < 1.2
+54eff96e-2c4d-40c3-919c-96fd0d1f65a1: Neon Sentinel - TPD=0.44 < 0.5
+41ec3f03-46fc-4d4b-b185-a1869ecfdd17: Prime Falcon - TPD=0.13 < 0.5
+71fe6ea9-f919-488b-bcc5-695b07461c78: Hyper Giant - TPD=0.08 < 0.5
+f73179b9-2b93-4154-8e6e-b13af75c726d: Shadow Widow - TPD=0.08 < 0.5
+642dd3e2-2350-48c4-b2ef-4b94b34aa426: Cosmic Guardian - TPD=0.28 < 0.5
+44aba5ce-3e1d-4307-bcd7-bfc59a048fba: Golden Ranger - TPD=0.20 < 0.5
+bc984e8b-78d3-41ba-b629-7517051f7d78: Ghost Ninja - TPD=0.15 < 0.5
+c1091460-8e7e-4abc-954b-8e7d5bef5a77: Stealth Warrior - PF=1.06 < 1.2
+1c83b17b-1305-4b02-a395-dc01c0957e15: Phantom Viper - PF=1.16 < 1.2
+fc176f8e-fff1-4253-a81b-dcc14af88e65: Cosmic Condor - TPD=0.06 < 0.5
+0b3b5371-a2a1-4840-9c3b-06567035a00d: Phantom Giant - TPD=0.06 < 0.5
+8f84e209-1c56-417a-8b58-a0bc77aeeb81: Quantum Eagle - TPD=0.09 < 0.5
+5ccf59b4-07a3-47ed-993b-d63a1ea43dc1: Turbo Flash - PF=1.03 < 1.2, TPD=0.10 < 0.5
+3adc1568-29b7-4d36-84d1-7d9b07abddbc: Phantom Titan - TPD=0.24 < 0.5
+582df04e-8a3a-4cc0-9a67-afaa80ca3ef8: Turbo Prophet - TPD=0.22 < 0.5
+6b5aec8f-5789-4008-9aed-fa3ee3631983: Azure Oracle - TPD=0.14 < 0.5
+1a43df0f-4ca8-4e68-b390-c7196fdc1d87: Spirit Sentinel - TPD=0.14 < 0.5
+306d86e0-8d37-4f13-a158-7f2cbddf1cd5: Hyper Knight - PF=1.14 < 1.2, TPD=0.26 < 0.5
+db0c2e63-141d-42ce-85e6-298a02e9cb88: Turbo Ninja - TPD=0.30 < 0.5
+7e3a8747-b1f3-496e-ab9e-5736a145becd: Shadow Wizard - TPD=0.24 < 0.5
+41f613f0-2097-44e3-bce6-ce2987ae637c: Ghost Avenger - TPD=0.09 < 0.5
+5476a9d0-fd77-4e4a-a28a-7d5f60c3c555: Lunar Tiger - TPD=0.18 < 0.5
+c0756bf9-0371-4c2a-889e-ee67cca96496: Golden Storm - PF=1.05 < 1.2, TPD=0.09 < 0.5
+74052d40-bf79-4a90-a9d0-3e0b082e857c: Lunar Wolf - TPD=0.13 < 0.5
+1043ca70-c58e-47d4-bccb-1db3d5cc3fa9: Vortex Sentinel - TPD=0.23 < 0.5
+9e61574b-2d77-4cfa-9d20-9ebbe35949e6: Lunar Phoenix - PF=1.02 < 1.2, TPD=0.06 < 0.5
+7b5fcc52-c28c-42c2-a9e5-6ebd13cb17de: Quantum Avenger - TPD=0.12 < 0.5
+f038eeae-87c6-4be5-b126-20bd467938f3: Rapid Avenger - TPD=0.23 < 0.5
+c70089d8-b1c0-4c8a-9352-9a7e3ea6df13: Solar Ranger - TPD=0.30 < 0.5
+142a5867-d0f5-498b-abd4-023c4d91e9a9: Elite Eagle - TPD=0.23 < 0.5
+76b26126-d9ba-4daa-951c-96cf9b053746: Mega Viper - PF=1.03 < 1.2
+047561ed-edd0-44f3-9256-33695d27e7b2: Prime Dragon - PF=1.01 < 1.2, TPD=0.29 < 0.5
+f350c7e4-4556-4b3c-9d08-1031dd9575cb: Azure Condor - PF=1.05 < 1.2
+336b21a1-b3a1-4a1f-848f-edc79887222d: Vortex Phoenix - PF=1.01 < 1.2, TPD=0.15 < 0.5
+69a7fc95-eed5-4bf0-865c-ae15635f6583: Cosmic Sentinel - PF=1.02 < 1.2
+ff2669f6-4e52-47cb-9cf9-49849d8f3276: Cosmic Avenger - TPD=0.23 < 0.5
+69bfb81b-03bd-4127-8803-8d8ed3b76338: Vortex Ninja - PF=1.03 < 1.2
+a06de2f6-ac90-472a-85f5-182dbb5909a7: Prime Tiger - TPD=0.16 < 0.5
+be90adb0-0766-4326-8863-d74f594834af: Turbo Ninja - PF=1.04 < 1.2, TPD=0.06 < 0.5
+2933c8ed-7e38-456d-bde5-57a5816077b9: Elite Viper - TPD=0.16 < 0.5
+0acfdd16-181d-4f3b-8f26-e2b35b1f87eb: Neon Ranger - TPD=0.21 < 0.5
+f0c69037-edad-47c5-9837-e6be88ae9948: Lightning Storm - TPD=0.20 < 0.5
+31fd34fb-518d-4d6e-ad8b-09d8183eac59: Spirit Dragon - TPD=0.12 < 0.5
+22768c4d-0cf9-47e3-9298-67a69b978814: Lightning Ninja - TPD=0.14 < 0.5
+90e572fb-9a36-46e9-b3a2-ad2263b99c45: Lightning Avenger - TPD=0.18 < 0.5
+7a2ef0e6-435e-4bc1-86da-0d571fb0a3f8: Iron Titan - PF=1.15 < 1.2, TPD=0.18 < 0.5
+56889c35-901b-4df8-b607-3e9380615298: Ghost Phoenix - TPD=0.16 < 0.5
+56d2d4c8-94e5-49e9-9ee5-cdd0b888ec1f: Ghost Ninja - TPD=0.15 < 0.5
+8a5751de-c3fe-4ef3-9689-f057b4f9307e: Silent Wolf - TPD=0.18 < 0.5
+1b24d497-aab5-400e-80b8-8f3e09be5f05: Cyber Sentinel - TPD=0.20 < 0.5
+fff4353e-35aa-410b-8672-9f6f95a0d899: Dark Giant - TPD=0.19 < 0.5
+93659b3d-da31-437f-ac8a-a1060ae646f0: Lunar Hawk - PF=1.16 < 1.2, TPD=0.18 < 0.5
+faeece71-117a-4511-969f-4da6d87cc4c3: Ghost Tiger - PF=1.04 < 1.2, TPD=0.28 < 0.5
+0a3bc7f5-4922-47f7-9dae-61ba75a31ea8: Turbo Knight - PF=1.19 < 1.2
+b3e7f03b-3587-4e47-95eb-ac2bbe80a555: Rapid Eagle - TPD=0.17 < 0.5
+ebab5695-8dd0-4f5a-8f16-a23b4c17ac2c: Omega Mage - TPD=0.18 < 0.5
+97a5a0d4-28ab-4fcc-99b2-0be12f86b09d: Iron Phoenix - PF=1.04 < 1.2
+5baa472e-8f5b-4a13-b836-bcb4b5bcabbc: Scarlet Wizard - PF=1.04 < 1.2
+851ecafa-4cbc-46c2-9def-d359ec746840: Quantum Monk - TPD=0.15 < 0.5
+79afa731-cd71-4d43-b787-bf77f8ae5a65: Omega Seer - PF=1.20 < 1.2
+24aa828d-f1a8-4728-ac51-1bdf648752a9: Lightning Wizard - TPD=0.47 < 0.5
+96d081d2-19e0-4548-9c65-f7953a3380d9: Azure Warrior - TPD=0.18 < 0.5
+ff2a64b7-9296-49d7-9628-e16cd13a9ce7: Ultra Ninja - PF=1.03 < 1.2
+c50e8e97-314a-4d76-9884-c81c21edba39: Ultra Falcon - TPD=0.15 < 0.5
+0f2d5544-f7da-438c-9a98-de832b1399de: Cosmic Giant - PF=1.10 < 1.2, TPD=0.22 < 0.5
+9e302784-ffef-464f-83e5-505cd09d047a: Silent Giant - PF=1.16 < 1.2
+aec95a6a-8407-4f77-aaec-a8a7d20e71a6: Spirit Phoenix - TPD=0.45 < 0.5
+8e4a1ffc-c827-472c-a341-bcef28472eb0: Cosmic Knight - TPD=0.18 < 0.5
+77fe8fc4-d473-4fc3-b32f-eb528c102ebe: Scarlet Flash - TPD=0.14 < 0.5
+253ea10c-74de-4e2b-9f84-2358c1b78f94: Neon Samurai - TPD=0.16 < 0.5
+c11cdaaa-351a-4fbe-9eca-e8baee14b5df: Azure Sorcerer - PF=1.13 < 1.2, TPD=0.15 < 0.5
+c9d4aec9-e3a8-4ad8-ae56-7c73893ee24a: Silent Wizard - TPD=0.16 < 0.5
+52d0f46a-8389-4a75-a36e-150bdabc4dd0: Mega Ranger - TPD=0.06 < 0.5
+3f664fc6-e760-45da-9814-47553a34c133: Vortex Widow - PF=1.05 < 1.2
+430fddfd-993c-40f0-9aee-be6dc2a3e05c: Silent Ninja - PF=1.13 < 1.2, TPD=0.23 < 0.5
+ae411756-3f9c-43a2-93d9-a79a863821ba: Stealth Hawk - TPD=0.16 < 0.5
+4b609af1-cf00-4be7-8530-44fb3a366f03: Ultra Falcon - PF=1.14 < 1.2, TPD=0.14 < 0.5
+a87f0ff3-6365-41c5-8654-59d84eee6154: Phantom Condor - TPD=0.15 < 0.5
+84522650-2392-46dd-a325-2b2f867b80d2: Hyper Sentinel - TPD=0.32 < 0.5
+53d13a4f-1bc8-41e1-93af-1d6bf713212a: Cosmic Tiger - PF=1.01 < 1.2
+5ccb46fb-6b8c-45cd-8858-e9abd99bf902: Stealth Warrior - TPD=0.13 < 0.5
+16f7abf6-92ac-405e-a840-a438d68627d2: Cyber Ranger - TPD=0.22 < 0.5
+feef79a8-56f9-4045-beee-62740fa3aba3: Thunder Falcon - TPD=0.13 < 0.5
+32a71ec2-430e-4876-8143-e02e6bb7e7e2: Solar Panther - PF=1.19 < 1.2
+910a281c-736b-4758-ab78-d85f55ceb17b: Neon Wolf - PF=1.04 < 1.2, TPD=0.15 < 0.5
+6b306316-3037-4206-b2f4-17cd0681fd09: Thunder Hawk - TPD=0.17 < 0.5
+102d6cdf-c85f-4467-a63f-2636ec6a68db: Solar Ninja - PF=1.12 < 1.2
+fd4d122d-e3ca-48f9-926f-039b479cd436: Rapid Ninja - PF=1.01 < 1.2
+bfe99d66-4b48-43c4-a2e0-92a7c0e3c86a: Shadow Warrior - TPD=0.20 < 0.5
+674718c9-8d4f-464b-8186-271099fb713c: Elite Eagle - TPD=0.14 < 0.5
+0912d47b-ce88-4cef-9654-a76068915778: Shadow Widow - TPD=0.18 < 0.5
+059843aa-abcd-419a-8532-8566e22ed6db: Ghost Condor - PF=1.15 < 1.2
+3dd40561-a695-4679-b3c4-4115de2119a0: Cosmic Knight - TPD=0.18 < 0.5
+9bb3efe1-c40d-4f9d-a8ae-5b19d99e54ba: Crimson Defender - PF=1.04 < 1.2
+6ea1f9de-6351-4706-bd07-b7ee1f548ae6: Silent Flash - PF=1.14 < 1.2
+25911fb2-3fb0-4cdf-9b19-a51ddc591394: Omega Eagle - TPD=0.16 < 0.5
+be35ae51-9668-4fc6-8974-64488520ea13: Turbo Oracle - PF=1.15 < 1.2
+ee2c0705-ddbd-47a1-87de-58a83d1c28ac: Elite Phoenix - TPD=0.18 < 0.5
+c8de92d1-685c-4fbf-8995-2d273959ae4e: Cyber Guardian - TPD=0.25 < 0.5
+27703e02-738c-43d7-ac6e-f93f13c2b855: Shadow Falcon - TPD=0.13 < 0.5
+b3ee0c53-f10c-4e13-9487-22fdc9e860a9: Crimson Seer - PF=1.03 < 1.2
+2d8cdd4c-d3a1-4d0b-a8b4-4b853947ad25: Scarlet Defender - TPD=0.32 < 0.5
+60805c37-dd77-45ef-868f-8de547006e1c: Cyber Seer - PF=1.15 < 1.2
+20bc016f-5424-40fd-ae4a-96f40aeebbb5: Phantom Avenger - PF=1.16 < 1.2
+5e2effa6-b67e-438a-a4e8-0e2703f3709f: Solar Eagle - PF=1.14 < 1.2, TPD=0.25 < 0.5
+382a28b7-9ac3-41da-b8ba-a384b597b234: Cosmic Ninja - TPD=0.21 < 0.5
+811709f8-73c7-478f-a10c-aaa019751246: Ultra Knight - PF=1.08 < 1.2
+00072cde-12ca-4d35-a528-809db13e677b: Lightning Storm - PF=1.02 < 1.2
+862cc136-4db0-45d8-ba5b-e8e98610af4f: Iron Storm - PF=1.16 < 1.2
+b7402d21-eb03-4bce-9a1a-8737f75e2bf7: Mega Ranger - PF=1.17 < 1.2
+f72fb8f3-ac59-4b9c-9484-03ef4af4e296: Stealth Storm - TPD=0.18 < 0.5
+dda7defb-d711-49cd-ae3a-160bf1f4ef04: Thunder Panther - PF=1.13 < 1.2, TPD=0.14 < 0.5
+55abb949-46d1-4288-a329-d57ec932902f: Lunar Eagle - PF=1.09 < 1.2
+5a8a7bb2-ab5e-4589-8110-6a888eef53fc: Elite Giant - PF=1.17 < 1.2
+ede9f4a6-7500-417c-a307-215bb61523e8: Lunar Ranger - TPD=0.06 < 0.5
+227058a5-afeb-4bdd-ba4f-4b03f5c43b9a: Silent Sorcerer - PF=1.09 < 1.2, TPD=0.30 < 0.5
+1000a3d5-f589-459c-8413-9acbd64385f4: Ultra Wolf - TPD=0.10 < 0.5
+24fa4c79-261e-4ed9-bf1d-4061dcf82507: Mega Storm - TPD=0.06 < 0.5
+0c31b751-08fb-4c35-acaf-a81fddd94191: Solar Wizard - PF=1.07 < 1.2
+05ab0d0f-ddcf-4bce-9c51-113502cc51c1: Cyber Falcon - PF=1.13 < 1.2
+f339e833-3f33-4e17-b452-0f5ec9ae8aeb: Vortex Warrior - PF=1.00 < 1.2
+b0972799-abe3-4168-86db-49a410e07e07: Mega Sorcerer - TPD=0.45 < 0.5
+aa4c60d7-d0e1-4797-ba96-a072eb38dc45: Electric Wolf - TPD=0.05 < 0.5
+82eb0b8d-81ee-487a-bfe9-dd4d9a96a717: Cyber Seer - TPD=0.15 < 0.5
+c9a708a5-cec0-4d5b-a1a5-3ac6c8060ff6: Cosmic Oracle - PF=1.12 < 1.2
+afc54ce9-6810-4d48-9b49-43ea8ccbff51: Thunder Condor - TPD=0.33 < 0.5
+12c34f1f-cf90-4a9c-9d44-44da4b00143b: Neon Wizard - TPD=0.08 < 0.5
+3fd463b8-a273-4360-8a22-37fb871d5f2c: Lunar Samurai - PF=1.02 < 1.2
+ce679f7c-66dc-4814-9fa4-24c0ab1d7376: Ghost Dragon - PF=1.20 < 1.2, TPD=0.32 < 0.5
+35bcd329-fd69-45f3-9db2-94c7d29aa858: Rapid Tiger - TPD=0.18 < 0.5
+890aae5d-8fd6-42f7-a51b-a00cc632099e: Stealth Wolf - TPD=0.06 < 0.5
+3feb4dde-8fb3-4037-a9b7-4280f0d42ac7: Dark Falcon - TPD=0.14 < 0.5
+40340ea6-2ce8-499a-8d7c-cd8db63feeaf: Spirit Phoenix - TPD=0.15 < 0.5
+d6b88d6f-815c-4bf2-93e6-3d3b3db702bb: Turbo Ninja - PF=1.11 < 1.2
+67661abc-cd5a-4c17-b943-b8a546eb7149: Dark Sentinel - PF=1.03 < 1.2, TPD=0.29 < 0.5
+18da1cc2-03b3-4d49-ad2f-ea1ac17ba6e3: Lunar Ninja - PF=1.03 < 1.2
+fe0418c9-8a08-44aa-b18c-c9f5d9f41474: Golden Mage - TPD=0.06 < 0.5
+9e88323b-aa92-4a91-871f-0d2a03fcf8c1: Shadow Avenger - PF=1.07 < 1.2, TPD=0.31 < 0.5
+36ffb4c4-3a6c-4a47-93b5-97b2f76a4856: Rapid Tiger - TPD=0.08 < 0.5
+fdc0ab8d-4c17-4a05-9a47-94544b77a626: Solar Widow - TPD=0.16 < 0.5
+083d93bf-ed2e-408b-8616-296092570593: Solar Flash - TPD=0.18 < 0.5
+f6cf0bca-778d-48ff-9fc5-2c8dca984bfe: Cosmic Guardian - TPD=0.32 < 0.5
+d725d823-0f17-46c8-8b36-5bd2e6568db7: Omega Knight - PF=1.17 < 1.2
+48900a8f-d8f0-4fdb-bf0d-dc299894cf1c: Vortex Tiger - TPD=0.05 < 0.5
+a0d89832-9584-4643-8d62-b1de5b0a1232: Vortex Viper - PF=1.13 < 1.2
+03b094a0-d212-4d86-bab6-60369f7d5d6b: Thunder Seer - TPD=0.16 < 0.5
+e272e577-074f-4e58-b43d-15fcf72ba1c6: Vortex Titan - PF=1.17 < 1.2, TPD=0.30 < 0.5
+46056880-db38-410b-a00e-d849b9c3facf: Vortex Widow - PF=1.10 < 1.2
+3cd4c594-cc41-408b-bded-433cf27b43f6: Elite Viper - TPD=0.14 < 0.5
+92719773-478d-4e2c-8ae9-03d55115e3f7: Azure Tiger - TPD=0.46 < 0.5
+85c00d08-1a27-42e1-b1ff-c40e32b81bd1: Vortex Defender - PF=1.10 < 1.2, TPD=0.12 < 0.5
+f74ce72c-c3c2-4f02-aaa4-3b47373c5dc7: Spirit Avenger - TPD=0.43 < 0.5
+346cd794-784f-4902-9ec9-42e617e934c5: Scarlet Sorcerer - TPD=0.13 < 0.5
+e1d8e4dd-0e5b-40ed-aaa1-f62f04890f6e: Crimson Panther - TPD=0.18 < 0.5
+d35aaf9f-17b5-4cce-959d-dff21a4432bc: Alpha Flash - PF=1.12 < 1.2, TPD=0.30 < 0.5
+22532a41-dcbb-4cc9-8454-d1ed564f83f4: Lightning Monk - TPD=0.31 < 0.5
+a3fed053-1a0a-4fe1-847a-004f5ed4d948: Azure Sentinel - PF=1.20 < 1.2
+fa1a4a58-df70-434c-bd32-a9d079a199d6: Dark Widow - PF=1.12 < 1.2
+4aa40b06-674d-4956-a963-f01aeb589d6a: Neon Eagle - PF=1.20 < 1.2
+8e03ec82-4e4c-493a-8081-93647b597589: Neon Dragon - TPD=0.18 < 0.5
+7f644c4e-7e2c-4cd5-b52c-ca43b0e6dfd2: Azure Ranger - TPD=0.06 < 0.5
+57eecb63-6b27-4472-8ed3-fe1a1d6dd90d: Prime Storm - PF=1.09 < 1.2
+8bde4f2f-c339-4044-9f75-8dfb391d8401: Quantum Monk - PF=1.14 < 1.2
+af82b53d-4dd5-4e3f-ac17-5473044c2567: Golden Dragon - PF=1.09 < 1.2
+1921ce2f-8162-4195-8f52-ad35f0a15939: Dark Phoenix - PF=1.14 < 1.2
+d5e8dcbf-af85-4a61-b69c-db4b64582d00: Neon Samurai - PF=1.07 < 1.2, TPD=0.40 < 0.5
+c8ad01f7-c3cd-4593-9132-b64e350ff64d: Thunder Tiger - TPD=0.46 < 0.5
+0a364e03-a1b2-4763-9493-5bdbed13cad0: Vortex Samurai - PF=1.08 < 1.2
+b91f5a72-2265-4228-99b7-a6a32be145f7: Mega Flash - PF=1.01 < 1.2
+3930873b-cdb5-498a-b94c-e0aaae52dcdf: Lightning Ninja - PF=1.03 < 1.2
+da955e30-cd29-45d1-b021-d790865e225c: Alpha Sorcerer - TPD=0.46 < 0.5
+45f78b3d-88bd-444a-83cc-00a05aef2268: Golden Defender - PF=1.11 < 1.2, TPD=0.33 < 0.5
+a4d6007b-4dcc-4915-9542-edc8ae3b2176: Rapid Avenger - PF=1.05 < 1.2, TPD=0.09 < 0.5
+0fd6cb1a-d769-4293-8542-a97c41f3a07d: Lunar Storm - TPD=0.16 < 0.5
+504a62a8-b456-4c02-97cb-379a9a97f413: Hyper Eagle - PF=1.20 < 1.2, TPD=0.30 < 0.5
+b96ab648-87e6-452b-a034-e60112ddd5b8: Shadow Wolf - PF=1.04 < 1.2, TPD=0.29 < 0.5
+9d825b0a-8128-49b7-815d-51ad704fa190: Phantom Monk - TPD=0.20 < 0.5
+dcd6c6c5-df7e-4460-96a2-2098cd473a85: Stealth Falcon - TPD=0.20 < 0.5
+9863aa6c-5704-44d3-9016-1b37c2c4f450: Vortex Eagle - TPD=0.19 < 0.5
+83c6c672-134b-429a-af26-fd35401004e0: Electric Seer - PF=1.12 < 1.2
+87c5dea9-9df6-46be-b2b1-aea1595f29e9: Lunar Samurai - TPD=0.28 < 0.5
+cf9bdfc7-7837-40eb-bb8a-c9104d2e7f10: Ultra Defender - TPD=0.46 < 0.5
+196696ed-61e8-410c-8e69-2660e19421fb: Iron Phoenix - PF=1.12 < 1.2
+69ef8793-c184-47ed-a896-9a9ace52528e: Scarlet Monk - PF=1.02 < 1.2
+561b7db5-3aac-4324-afa4-df3e95b49958: Cyber Wolf - TPD=0.45 < 0.5
+903574aa-2898-45d1-82f3-9d4ca39febaf: Hyper Monk - PF=1.17 < 1.2, TPD=0.23 < 0.5
+5bf407ff-2425-4c7f-b2a3-12a8077017b5: Vortex Samurai - PF=1.00 < 1.2
+8e4ab57f-711e-4320-bbe2-8405ac24d49f: Alpha Hawk - TPD=0.18 < 0.5
+45c01469-17e3-4607-922c-a65811b09492: Hyper Monk - TPD=0.18 < 0.5
+799dd0f1-b112-43b1-904e-856e2dfa38b6: Shadow Mage - TPD=0.46 < 0.5
+90b9973c-746f-49d8-8fd3-9f45eb4e86e1: Stealth Sorcerer - TPD=0.32 < 0.5
+341882b5-f2a9-4480-8daf-5214dd62d731: Prime Viper - PF=1.13 < 1.2
+561942a3-e7fd-4a08-b68f-720550837c6c: Prime Panther - TPD=0.38 < 0.5
+8407be1a-6d8d-4f99-b47a-b7592fe2d104: Hyper Giant - TPD=0.14 < 0.5
+536411e6-44fe-4202-a883-1fbeb45c4054: Electric Storm - TPD=0.35 < 0.5
+6baf00d7-b1ef-4f33-9602-219ae5cf6e81: Lunar Storm - TPD=0.45 < 0.5
+7cc12a63-304a-472f-91ae-1a15c51ed5e7: Dark Eagle - TPD=0.16 < 0.5
+2bcfa25a-dc0c-49fb-b895-33253ccb02f2: Cyber Viper - PF=1.00 < 1.2, TPD=0.26 < 0.5
+be7115c6-2442-40cb-a8c7-ad50fb55059c: Turbo Widow - TPD=0.20 < 0.5
+99db3770-8b78-479a-89cb-138648eb546a: Azure Defender - PF=1.12 < 1.2
+6f709649-f713-4370-9ee7-9a5da11ca04a: Hyper Wizard - TPD=0.11 < 0.5
+03b1ec21-20ba-4f9f-af78-f768d15a34e7: Mega Storm - PF=1.02 < 1.2
+da42ae53-fb9c-4862-89b6-1e7d5f37511f: Ultra Oracle - TPD=0.27 < 0.5
+5d998d73-09d5-444f-b9b9-0bf11d503b53: Alpha Samurai - TPD=0.39 < 0.5
+01c89bac-0883-4575-858f-7927f617c856: Alpha Seer - TPD=0.11 < 0.5
+cd6190df-add8-4aa0-bb9f-03e9748cf063: Cosmic Ranger - TPD=0.15 < 0.5
+4a27adc2-1df8-41b7-b022-82e588c118ec: Spirit Tiger - PF=1.05 < 1.2
+1de06641-9c2e-4df3-8404-8fff18b90972: Silent Condor - TPD=0.07 < 0.5
+cf11ef71-898e-44ec-a25b-34dfacfe5511: Azure Flash - PF=1.02 < 1.2, TPD=0.27 < 0.5
+e202fd94-303b-4e51-9c6c-df979bfa73a2: Omega Samurai - PF=1.08 < 1.2, TPD=0.20 < 0.5
+03cba9d2-bffa-42ec-9d5c-f6ab9f76ce92: Omega Mage - PF=1.09 < 1.2, TPD=0.07 < 0.5
+0da67bc2-e3b7-45a0-ad9d-99394ca42280: Ghost Sentinel - TPD=0.30 < 0.5
+27767fa8-79ce-4ffe-b2cf-aa872851334e: Cosmic Wolf - TPD=0.06 < 0.5
+3db452fb-c61a-4fb4-86ec-534d226929ab: Solar Prophet - PF=1.13 < 1.2
+058d5680-6787-4048-87e6-59a484dab646: Dark Sentinel - TPD=0.22 < 0.5
+50500e11-23e3-473e-b1f3-a2cbfd7779bf: Solar Sentinel - PF=1.03 < 1.2
+dbf75edd-117f-4d4c-b7df-b97ce9d4d9c4: Alpha Sentinel - PF=1.06 < 1.2
+3f24eaa0-a5cb-4894-9629-c5abd2f35ac6: Crimson Eagle - PF=1.14 < 1.2
+da9c36c6-7bcf-472f-b5b0-72a27a770729: Lightning Giant - PF=1.04 < 1.2
+64e2be9a-5d08-48b7-a61c-1c9c96b90f66: Solar Mage - PF=1.02 < 1.2
+37936f78-b796-4baf-8ea6-b2bccad61a0d: Spirit Ranger - PF=1.03 < 1.2
+1c1f8aa2-00f4-4b44-bfb6-89938134abfd: Dark Dragon - PF=1.06 < 1.2
+e6b38d9d-088f-4885-8a64-0eac47fa4155: Cyber Viper - PF=1.16 < 1.2, TPD=0.31 < 0.5
+5a02762e-e04e-43ac-8390-0b4925207227: Golden Ranger - TPD=0.13 < 0.5
+7ca7d6fd-6cf0-4fdd-b1a4-fe0148053980: Neon Ninja - TPD=0.17 < 0.5
+55365518-2ad7-4ca0-bd81-46716bca6de3: Ghost Storm - PF=1.00 < 1.2
+c0038031-ea95-4d0d-bddf-389f28cd3d49: Dark Hawk - TPD=0.11 < 0.5
+e93a13ef-c271-49da-8246-b8fdc4e23f2d: Spirit Seer - PF=1.05 < 1.2, TPD=0.09 < 0.5
+2c4047ee-17cd-4a76-b679-55b440f55e5a: Ghost Seer - PF=1.16 < 1.2
+068245a5-e774-4838-9b69-a31aa51bd66f: Elite Wolf - TPD=0.14 < 0.5
+cda9204e-658d-42bb-9d85-d3fdcff91c2e: Hyper Falcon - TPD=0.34 < 0.5
+1b9799fc-e8fb-462a-8d20-887efba0ad8e: Quantum Wolf - PF=1.17 < 1.2
+c0c4feb2-edfe-437b-a8f8-afb713c0adca: Lunar Defender - TPD=0.25 < 0.5
+4a12f7f8-755b-452d-8fa6-8fbcff703575: Shadow Tiger - PF=1.11 < 1.2
+1fc198ae-d965-4ced-a072-656455c6c7ed: Ghost Seer - PF=1.00 < 1.2
+7e6017a2-739a-471a-9f32-24a5aeb2fe36: Mega Widow - TPD=0.15 < 0.5
+8712d456-1e6a-4c2f-af5f-7678d35e2849: Ghost Ninja - PF=1.09 < 1.2
+920c9b9c-ba11-4c8b-a4cb-b49e86515fe0: Ultra Guardian - PF=1.14 < 1.2
+bc7e6f29-993b-4c0d-b140-b0f05243234f: Vortex Panther - TPD=0.11 < 0.5
+ca9c0fa8-52a4-4b50-a171-e9bea0f1a77d: Hyper Samurai - TPD=0.15 < 0.5
+760703b4-0aa4-4ec6-9aa5-6a95b752252f: Cyber Hawk - PF=1.12 < 1.2
+3b61351d-3f17-43c2-a7e0-39e6f74bec02: Iron Hawk - PF=1.06 < 1.2, TPD=0.48 < 0.5
+92d068be-291b-4eb3-8c33-690bb1aa6e38: Stealth Sorcerer - PF=1.04 < 1.2
+d5af8200-cba7-4e99-8dee-c5ca6ac230fe: Prime Widow - PF=1.06 < 1.2
+1d713507-b9ac-4424-adbe-ad5c0d18a6c7: Thunder Ranger - PF=1.13 < 1.2, TPD=0.35 < 0.5
+e5bd8c87-55f9-4b35-bb01-ee4f7b9e2b94: Quantum Warrior - PF=1.15 < 1.2, TPD=0.21 < 0.5
+52593429-2afd-4283-8648-f55974acd389: Elite Prophet - TPD=0.21 < 0.5
+32ac9aaa-9b14-47d3-9f9e-58fb7778be78: Azure Sentinel - PF=1.12 < 1.2, TPD=0.42 < 0.5
+892d5aa4-2dfe-45b3-a314-ddbeea7bb805: Azure Phoenix - TPD=0.12 < 0.5
+6989fb32-583d-45c3-87b9-718793befa75: Omega Warrior - PF=1.03 < 1.2
+f5f72c1e-9ad8-4149-b041-191596eb427f: Elite Dragon - PF=1.18 < 1.2
+70a70a86-8a92-4058-9a3e-0ad69d5b7d0c: Solar Ninja - TPD=0.47 < 0.5
+7befa8df-82d6-4840-81c7-6e203ad2a262: Solar Knight - PF=1.19 < 1.2, TPD=0.23 < 0.5
+961678b1-97ba-4bf9-88e4-8b38c4e15ea9: Cyber Samurai - PF=1.12 < 1.2, TPD=0.30 < 0.5
+a9b89568-a6cb-48ca-a19b-038ebc12912e: Cosmic Warrior - TPD=0.12 < 0.5
+855db10e-a6cb-4d3c-ba28-7959716aff80: Stealth Giant - TPD=0.19 < 0.5
+c6b22a90-5632-4fbf-9603-be0f3b5458eb: Lightning Titan - PF=1.04 < 1.2
+601f2a7f-6603-4792-a856-14eb5259b31d: Neon Falcon - PF=1.03 < 1.2
+5b4fc59e-3f99-4fcb-9862-70e178b59171: Lunar Titan - PF=1.01 < 1.2, TPD=0.16 < 0.5
+6c2f813f-d629-48fb-b9e0-f4120fdc3337: Ghost Avenger - PF=1.17 < 1.2
+9f20428f-e8ec-4f34-9d8b-f51a32e5be64: Ultra Knight - PF=1.16 < 1.2, TPD=0.08 < 0.5
+d54789f1-e9bd-48db-90dd-2e373c9ab2c1: Crimson Eagle - TPD=0.15 < 0.5
+f74eb8cc-cb2c-4ab0-a799-a9d2f1764cf0: Lunar Storm - PF=1.10 < 1.2
+7c3048a2-f890-4314-a276-dcac36ecb662: Scarlet Knight - PF=1.18 < 1.2
+adec5f8a-81af-4846-95d4-89d0c04e164a: Scarlet Mage - PF=1.15 < 1.2
+66692295-d983-432c-b64f-9a6094c245d5: Phantom Ranger - TPD=0.31 < 0.5
+b24e2b5e-fe57-4054-bd8c-f895f50781c8: Prime Ranger - PF=1.20 < 1.2
+35878d2a-0942-422a-b492-4d3d4511a47d: Lunar Avenger - PF=1.19 < 1.2, TPD=0.28 < 0.5
+75127fc1-f0d5-4f39-bc45-5db02dc43422: Dark Sentinel - PF=1.02 < 1.2
+385ea125-76c6-4a1b-a1da-c82f6a798192: Thunder Giant - PF=1.02 < 1.2
+1e0f8408-8b4c-4978-b6e9-49b4d3f2ecf5: Crimson Sorcerer - PF=1.02 < 1.2
+c12db1ef-edc2-4e82-8787-2f3a15cd42e6: Golden Panther - TPD=0.27 < 0.5
+6a006a0f-4601-48e6-a4a3-67652a56dfb8: Omega Dragon - PF=1.15 < 1.2
+8b1fb84a-66fb-410e-8860-52633c9c279d: Prime Wolf - PF=1.05 < 1.2
+de56fbce-a9a9-4b86-9809-243512be4628: Shadow Wizard - PF=1.15 < 1.2
+066a7890-0934-4c38-b1de-3e3d5b26975a: Turbo Hawk - PF=1.15 < 1.2
+c9a9481c-2a39-4e03-a349-57236f214bce: Turbo Sorcerer - PF=1.10 < 1.2
+c9235bdc-24a6-4e04-9023-141eccb9b007: Ghost Ranger - PF=1.14 < 1.2, TPD=0.22 < 0.5
+f7d926b5-dab0-47bd-b24d-bac105a3b9b8: Mega Eagle - PF=1.08 < 1.2, TPD=0.35 < 0.5
+8e2d2047-f73d-44af-bf42-124be74829f2: Turbo Mage - PF=1.01 < 1.2
+d6da4ff0-cc48-4c6d-9c5b-9429724a4f27: Elite Ranger - PF=1.06 < 1.2
+e86cc868-5d84-4caf-9b4c-49add8cbad12: Lunar Widow - TPD=0.14 < 0.5
+0c4da2e0-6b2e-41e4-8793-0d485cbed793: Dark Sentinel - PF=1.20 < 1.2, TPD=0.26 < 0.5
+c6227156-4146-43c3-ac6c-41a9c2c97e79: Turbo Giant - PF=1.11 < 1.2
+36413f37-e53f-4167-ac89-b7a74bc0524a: Cosmic Flash - PF=1.11 < 1.2
+de06e8f5-8987-44a2-8ffb-de1ca5262873: Lunar Hawk - TPD=0.22 < 0.5
+85498307-c065-47a3-8a3c-e1875355b1c0: Shadow Ranger - PF=1.11 < 1.2
+932fe745-d499-49f5-a774-2f78dda0618a: Turbo Phoenix - PF=1.01 < 1.2
+20360013-284f-48c2-a566-a592df8e5d11: Alpha Guardian - TPD=0.08 < 0.5
+9abac5fe-3365-47b5-9b68-bca521878427: Azure Ninja - TPD=0.30 < 0.5
+5a886827-ed2d-4744-9696-d5cd0263f7ee: Solar Panther - PF=1.06 < 1.2, TPD=0.13 < 0.5
+7928f35a-4602-4c7d-b671-849a8ab13205: Dark Prophet - TPD=0.34 < 0.5
+2ea1dd7c-9873-4529-9e19-2732dff7c0b6: Vortex Ranger - TPD=0.25 < 0.5
+c5a15f18-0abe-4724-8b43-44f5b42af01a: Ghost Dragon - PF=1.19 < 1.2, TPD=0.25 < 0.5
+8037ee29-0bc1-4b43-8637-244bafa847fc: Elite Falcon - TPD=0.09 < 0.5
+57ece0e3-280b-4ce5-98c6-1d6d9435a0de: Cyber Viper - TPD=0.22 < 0.5
+30168750-ac52-4403-9806-7531d4451097: Lunar Wizard - PF=1.01 < 1.2
+eb4cbc26-9e44-4ea2-ae7e-2406e00d6ebf: Elite Widow - PF=1.11 < 1.2
+9f0ff254-1473-4265-8f89-d8c71fb4e8f8: Prime Oracle - PF=1.14 < 1.2
+c0ea26ca-2048-4cfc-8677-69c0aeb868e2: Crimson Hawk - PF=1.11 < 1.2, TPD=0.22 < 0.5
+649e997b-ae3d-400c-909f-b2eedbe75aa7: Prime Panther - PF=1.11 < 1.2
+80f9e5dc-d24b-490a-9e8b-949bbbb2751a: Turbo Tiger - TPD=0.09 < 0.5
+c06e6290-68e6-4443-a4d0-470c749f8fb8: Lightning Phoenix - PF=1.01 < 1.2
+6e884849-3684-4870-b708-76206adcc7b6: Vortex Widow - PF=1.18 < 1.2
+21ee2386-5ac8-4f09-a956-13de60cf82ba: Crimson Ninja - TPD=0.29 < 0.5
+fa718b5c-47c0-4989-8a41-d67dcee7d558: Solar Ranger - PF=1.20 < 1.2, TPD=0.27 < 0.5
+6449b003-edb8-42b9-8cb2-8bff6ad0f1d1: Spirit Storm - PF=1.20 < 1.2
+76706225-f1f8-4922-b381-caa0028d9878: Lightning Defender - PF=1.10 < 1.2
+044b387d-22b0-432f-8e57-c5f4d66dc736: Prime Monk - TPD=0.07 < 0.5
+fa910180-c25d-4505-b375-575d9a670307: Rapid Seer - PF=1.13 < 1.2
+0848627a-571f-4aee-9177-620e69349ffe: Alpha Widow - TPD=0.34 < 0.5
+919b354c-2b56-42e1-b098-5eb5ecde610a: Lightning Dragon - PF=1.03 < 1.2, TPD=0.11 < 0.5
+01708753-45fc-4758-bff6-12772c833683: Vortex Wolf - TPD=0.21 < 0.5
+82777eb0-5681-45d2-b31b-1a031cdafd32: Elite Sorcerer - TPD=0.11 < 0.5
+f8d1d4b4-4c2a-40f0-8156-0ce86cf0bc13: Rapid Ranger - TPD=0.07 < 0.5
+88e69290-9711-4a30-b610-39163837d2ef: Golden Oracle - PF=1.11 < 1.2
+f70f2411-2d3e-48bc-a367-b84f6f744746: Solar Titan - TPD=0.04 < 0.5
+c3edb6b0-0aff-4b02-95eb-bb2c9632c0ca: Neon Oracle - TPD=0.07 < 0.5
+ddc2dafe-b591-473d-9c2e-50e04ce28f23: Cosmic Flash - TPD=0.02 < 0.5
+3720593d-49b9-420c-87ea-8c746b275f15: Spirit Monk - TPD=0.02 < 0.5
+3749fc10-43a3-46ef-ae41-420bcb8970e7: Turbo Hawk - PF=1.08 < 1.2, TPD=0.13 < 0.5
+1ad2705c-d8b5-47a6-9b96-b39e7f2e2071: Quantum Eagle - TPD=0.07 < 0.5
+3ddbafdc-1cf5-48dd-b208-b180e995597e: Lightning Tiger - TPD=0.21 < 0.5
+8b08efb3-1c7c-420b-9b87-857f41cf0f05: Lightning Condor - TPD=0.38 < 0.5
+f73951f9-9c88-43a1-8ffe-d93f347746d1: Silent Condor - TPD=0.05 < 0.5
+8eebd9bf-5250-4a60-9252-5ca986a0437d: Cyber Condor - TPD=0.49 < 0.5
+e536944f-a250-44a9-87b3-67f3299fae55: Shadow Wolf - TPD=0.06 < 0.5
+aadf9f46-6f85-4e9c-a122-484925db8a2c: Azure Knight - TPD=0.09 < 0.5
+b3c5f274-d4eb-4e65-ba7e-bee574c2277f: Lightning Storm - TPD=0.07 < 0.5
+5f16a1b4-9732-4f87-b947-aecf3d826a30: Turbo Sentinel - TPD=0.00 < 0.5
+0055adde-5b26-40c3-ad56-2b4d0f50a3da: Cosmic Avenger - TPD=0.17 < 0.5
+aabc6bb7-20c9-4592-84ef-281ef54b291a: Cosmic Hawk - TPD=0.11 < 0.5
+a4c6a418-fcdb-4f85-a2dc-9e287c408724: Hyper Ranger - TPD=0.07 < 0.5
+77799eb0-3db4-45ae-a28f-5ee58fc6c1d2: Dark Dragon - TPD=0.37 < 0.5
+af1414e5-b0ef-4241-b784-39fb53af0c18: Spirit Giant - TPD=0.03 < 0.5

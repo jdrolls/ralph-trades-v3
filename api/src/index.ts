@@ -14,7 +14,7 @@ app.use('*', cors());
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', version: '3.8.2' }));
+app.get('/health', (c) => c.json({ status: 'ok', version: '3.11.1' }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STATS
@@ -1880,6 +1880,14 @@ app.post('/api/refinement/start', async (c) => {
     
     await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
     
+    // V3.11.1: Reset any stale in_progress items from previous crashes
+    // This ensures they'll be picked up fresh by the new refinement workers
+    await sql`
+      UPDATE winners 
+      SET refinement_status = 'pending'
+      WHERE refinement_status = 'in_progress'
+    `;
+    
     // Get queue stats
     const stats = await sql`
       SELECT 
@@ -1916,10 +1924,21 @@ app.post('/api/refinement/stop', async (c) => {
     
     await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
     
+    // V3.11.1: Reset orphaned in_progress items back to pending
+    // These were left stranded when refinement workers were terminated
+    const resetResult = await sql`
+      UPDATE winners 
+      SET refinement_status = 'pending'
+      WHERE refinement_status = 'in_progress'
+      RETURNING id
+    `;
+    const resetCount = resetResult.length;
+    
     return c.json({ 
       success: true, 
-      message: 'Discovery mode resumed. Coordinator will adjust workers on next cycle.',
-      mode: modeData
+      message: `Discovery mode resumed. ${resetCount > 0 ? `Reset ${resetCount} orphaned in_progress items.` : ''} Coordinator will adjust workers on next cycle.`,
+      mode: modeData,
+      reset_count: resetCount
     });
   } catch (e) {
     return c.json({ success: false, error: String(e) }, 500);

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, ReferenceLine } from 'recharts';
 
 /**
@@ -114,6 +114,13 @@ export default function ScoreHistogram({
   onPeriodChange,
 }: ScoreHistogramProps) {
   const [selectedPeriod, setSelectedPeriod] = useState(metadata?.period || '30d');
+  
+  // Sync selectedPeriod with metadata.period when it changes from parent
+  useEffect(() => {
+    if (metadata?.period && metadata.period !== selectedPeriod) {
+      setSelectedPeriod(metadata.period);
+    }
+  }, [metadata?.period]);
   
   // Ensure all buckets 0-100 exist
   const fullData = Array.from({ length: 11 }, (_, i) => {

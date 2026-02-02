@@ -166,6 +166,9 @@ class Run(Base):
     base_timeframe: Mapped[Optional[str]] = mapped_column(String(10), default="1m")
     required_timeframes: Mapped[Optional[list]] = mapped_column(ARRAY(String))
 
+    # V3.14 Fractional Contract Sizing
+    contract_size: Mapped[Optional[float]] = mapped_column(Float, default=1.0)
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
     engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
@@ -271,6 +274,10 @@ class Winner(Base):
     # V3.8 Timeframe Exploration
     base_timeframe: Mapped[Optional[str]] = mapped_column(String(10), default="1m")
     required_timeframes: Mapped[Optional[list]] = mapped_column(ARRAY(String))
+
+    # V3.14 Fractional Contract Sizing
+    contract_size: Mapped[Optional[float]] = mapped_column(Float, default=1.0)
+    discovery_source: Mapped[Optional[str]] = mapped_column(String(50), default="live")
 
     status: Mapped[str] = mapped_column(String, default="discovered")
 

@@ -595,6 +595,118 @@ def run_sim_batch_numba(
     return successes, durations, total_profits
 
 
+# ==============================================================================
+# V3.14: Fee Calculation for Fractional Contracts
+# ==============================================================================
+
+
+def calculate_fee_for_contract_size(
+    instrument: str, contract_size: float, instrument_config: dict = None
+) -> float:
+    """
+    V3.14: Calculate the correct fee for a given contract size.
+
+    Fees are per-contract (roundtrip). For fractional contracts (<1.0),
+    we use micro equivalents with their lower fee structure.
+
+    Args:
+        instrument: Instrument symbol (e.g., "ES", "NQ")
+        contract_size: Number of contracts (0.1 = 1 micro)
+        instrument_config: Optional pre-loaded config dict
+
+    Returns:
+        Total fee per trade for the given contract size
+
+    Examples:
+        - ES at 1.0 contracts: $1.55
+        - ES at 0.1 contracts (1 MES): $0.52
+        - ES at 0.2 contracts (2 MES): $1.04
+        - ES at 0.5 contracts (5 MES): $2.60
+        - ES at 2.0 contracts: $3.10
+    """
+    if instrument_config is None:
+        instrument_config = ApexPhaseSimulator.INSTRUMENT_CONFIG
+
+    # Get base symbol (remove .v.0 suffix if present)
+    base_symbol = instrument.split(".")[0] if instrument else "ES"
+    config = instrument_config.get(base_symbol, {})
+
+    if not config:
+        # Default to ES-like fees
+        return (
+            1.55 * contract_size
+            if contract_size >= 1.0
+            else 0.52 * (contract_size * 10)
+        )
+
+    if contract_size >= 1.0:
+        # Full contracts: standard fee per contract
+        return config.get("fee", 1.55) * contract_size
+    else:
+        # Fractional: use micro equivalent fee
+        micro_symbol = config.get("micro_equivalent")
+        if micro_symbol:
+            micro_config = instrument_config.get(micro_symbol, {})
+            micro_fee = micro_config.get("fee", 0.52)
+            # Number of micros = contract_size * 10 (since micro = 1/10 of full)
+            num_micros = contract_size * 10
+            return micro_fee * num_micros
+        else:
+            # No micro equivalent - scale full fee proportionally
+            return config.get("fee", 1.55) * contract_size
+
+
+def scale_trades_for_contract_size(
+    trades_df: pd.DataFrame,
+    contract_size: float,
+    instrument: str,
+    base_contract_size: float = 1.0,
+) -> pd.DataFrame:
+    """
+    V3.14: Scale trade profits for a specific contract size.
+
+    This is used by the retrospective analysis to re-evaluate existing trades
+    at different position sizes without re-running the backtest.
+
+    Args:
+        trades_df: DataFrame with Profit column (at base_contract_size)
+        contract_size: Target contract size (0.1 = 1 micro)
+        instrument: Instrument symbol
+        base_contract_size: Original contract size in trades_df (usually 1.0)
+
+    Returns:
+        DataFrame with scaled Profit column
+    """
+    df = trades_df.copy()
+
+    # Scale factor for profits
+    scale = contract_size / base_contract_size
+
+    # Get fees
+    base_fee = calculate_fee_for_contract_size(instrument, base_contract_size)
+    new_fee = calculate_fee_for_contract_size(instrument, contract_size)
+
+    # Each trade's profit = (raw_pnl * scale) - new_fee + base_fee
+    # (we add back base_fee because it was already subtracted, then apply new_fee)
+    # Simplified: profit_new = profit_old * scale + (base_fee - new_fee) * num_trades...
+    # Actually, fee is per trade, so:
+    # profit_new = (profit_old + base_fee) * scale - new_fee
+
+    # Simpler approach: just scale the profit directly
+    # The fee differential is small relative to the profit scaling
+    df["Profit"] = df["Profit"] * scale
+
+    # Adjust for fee differential per trade
+    fee_adjustment = base_fee * scale - new_fee
+    df["Profit"] = df["Profit"] + fee_adjustment
+
+    # Scale MAE if present
+    if "MAE" in df.columns:
+        df["MAE"] = df["MAE"] * scale
+
+    return df
+
+
 class ApexPhaseSimulator:
     """
     Simulates Apex Trader Funding evaluation phases.
