@@ -13,11 +13,41 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | Check if running | `ps aux \| grep coordinator \| grep -v grep` |
 | Start engine | See "Starting Engine" below |
 | Stop engine | `pkill -9 -f 'src.coordinator'` |
-| Restart engine | Stop then Start |
+| **Atomic Restart** | See "Atomic Restart" below |
 | View engine logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
 | Check API | `systemctl --user status ralph-api` |
 | Start API | `systemctl --user start ralph-api` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+### Atomic Restart (Recommended for AI Agents)
+
+Use this single command to kill all zombie processes and start fresh:
+
+```bash
+ssh dora "ps aux | grep 'src.coordinator' | grep -v grep | awk '{print \$2}' | xargs -r kill -9 2>/dev/null; sleep 3; cd ~/live/ralph-trades-v3/engine && nohup .venv/bin/python3 -m src.coordinator --workers 5 >> engine.log 2>&1 & sleep 5; ps aux | grep coordinator | grep -v grep | head -3"
+```
+
+### Post-Restart Verification Checklist
+
+After any restart, verify these items:
+
+```bash
+# 1. Check processes running (should see coordinator + workers)
+ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+# Expected: 6-7 (1 coordinator + 5 workers + possible forks)
+
+# 2. Check strategy count loaded
+ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep loaded_strategy_types"
+# Expected: loaded_strategy_types count=14 (or current count)
+
+# 3. Check runs are executing
+ssh dora "tail -20 ~/live/ralph-trades-v3/engine/engine.log | grep run_started"
+# Expected: Recent run_started entries
+
+# 4. Check for errors
+ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep -i error"
+# Expected: No critical errors
+```
 
 ---
 
@@ -82,6 +112,30 @@ If you see old threshold values in failure reasons (e.g., `min 1.2` after changi
 pkill -9 -f 'src.coordinator' && sleep 2 && \
 cd ~/live/ralph-trades-v3/engine && \
 nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+```
+
+---
+
+## Database Quick Reference (for Migrations)
+
+When writing SQL migrations, use the **actual column names** from the schema:
+
+| Table | Column | NOT this |
+|-------|--------|----------|
+| `strategy_types` | `parameter_schema` | ~~param_schema~~ |
+| `runs` | `run_timestamp` | ~~created_at~~ |
+| `winners` | `created_at` | ~~run_timestamp~~ |
+
+### Run a Migration
+
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_XXX.sql"
+```
+
+### Check Current Strategy Count
+
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(*) FROM strategy_types WHERE active = true'"
 ```
 
 ---

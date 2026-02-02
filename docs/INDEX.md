@@ -1,4 +1,4 @@
-# Ralph Trades V3.12.0 Documentation Index
+# Ralph Trades V3.13.0 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,24 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.13.0 Features (Scalping Suite for Phase 2/3)
+
+**NEW:** 5 high-frequency scalping strategies designed to pass the 30% consistency rule.
+
+| Strategy | Category | Trades/Day | Description |
+|----------|----------|------------|-------------|
+| `rsi_bounce` | mean_reversion | 20-40 | RSI extremes + ATR bands + rejection |
+| `vwap_bands` | mean_reversion | 10-20 | VWAP deviation + RSI confirmation |
+| `micro_scalp` | trend_following | 15-30 | EMA trend + RSI pullback |
+| `bb_fade` | mean_reversion | 15-25 | Bollinger Band touch fade |
+| `grid_scalp` | mean_reversion | 30-50+ | Range grid trading |
+
+**Also in V3.13:**
+- P2/P3 viability threshold lowered from 40% to 30%
+- Total strategies: 10 → 15
 
 ---
 
@@ -216,8 +234,9 @@ systemctl --user restart ralph-api
 
 ---
 
-## Strategy Registry (10 Strategies)
+## Strategy Registry (15 Strategies)
 
+### Original Strategies (10)
 | Strategy | Category | Timeframes | Description |
 |----------|----------|------------|-------------|
 | `orb` | breakout | 1m* | Opening Range Breakout |
@@ -230,6 +249,15 @@ systemctl --user restart ralph-api
 | `bb_squeeze` | volatility | 1m* | Bollinger Squeeze Breakout |
 | `stoch_pop` | momentum | 1m* | Stochastic Pop |
 | `session_mom` | time_based | 1m* | Asian/London Session Momentum |
+
+### V3.13 Scalping Suite (5) - For Phase 2/3 Consistency
+| Strategy | Category | Trades/Day | Description |
+|----------|----------|------------|-------------|
+| `rsi_bounce` | mean_reversion | 20-40 | RSI extremes + ATR bands + rejection |
+| `vwap_bands` | mean_reversion | 10-20 | VWAP deviation + RSI confirmation |
+| `micro_scalp` | trend_following | 15-30 | EMA trend + RSI pullback |
+| `bb_fade` | mean_reversion | 15-25 | Bollinger Band touch fade |
+| `grid_scalp` | mean_reversion | 30-50+ | Range grid trading |
 
 *With V3.8 timeframe exploration enabled, Bayesian optimizer may test these strategies on 5m or 15m instead.
 

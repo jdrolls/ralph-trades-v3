@@ -7,6 +7,41 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
+### Phase 2/3 Winners Too Rare - Strategies Not Consistency-Compliant (V3.13.0)
+
+**Status:** ADDRESSED in V3.13.0 (2026-02-01)
+
+**Symptom:**
+- Of 49 runs that passed basic filters in 24 hours, only 1 had P2 ≥ 40%
+- 83/105 winners came from `mr` on `SIL.v.0` - extreme concentration
+- Breakout strategies structurally cannot pass 30% consistency rule (single big day dominates)
+
+**Root Cause:**
+The 30% consistency rule in Apex Phases 2/3 requires no single day to exceed 30% of total profits. Breakout strategies (7 of 9 original strategies) produce large sporadic wins that violate this rule.
+
+**Fix (V3.13.0):**
+1. Lowered P2/P3 viability threshold from 40% to 30%
+2. Added 5 high-frequency "grinder" strategies with small targets:
+   - `rsi_bounce` (20-40 trades/day)
+   - `vwap_bands` (10-20 trades/day)
+   - `micro_scalp` (15-30 trades/day)
+   - `bb_fade` (15-25 trades/day)
+   - `grid_scalp` (30-50+ trades/day)
+
+**Monitoring:**
+```sql
+-- Check new strategy performance
+SELECT strategy_type_id, COUNT(*) as runs,
+       ROUND(AVG(apex_phase2_pr90)::numeric, 2) as avg_p2,
+       ROUND(AVG(apex_phase3_pr365)::numeric, 2) as avg_p3
+FROM runs 
+WHERE strategy_type_id IN ('rsi_bounce', 'vwap_bands', 'micro_scalp', 'bb_fade', 'grid_scalp')
+  AND run_timestamp > NOW() - INTERVAL '24 hours'
+GROUP BY strategy_type_id;
+```
+
+---
+
 ### Timeframe Exploration Broken - All Strategies Hardcoded to 1m (V3.12.0)
 
 **Status:** FIXED in V3.12.0 (2026-02-01)

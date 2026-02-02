@@ -116,6 +116,13 @@ from .bb_squeeze import BollingerSqueezeStrategy
 from .stoch_pop import StochasticPopStrategy
 from .session_mom import SessionMomentumStrategy
 
+# V3.13: Scalping strategies for Phase 2/3 consistency
+from .rsi_bounce import RSIBounceStrategy
+from .vwap_bands import VWAPBandsStrategy
+from .micro_scalp import MicroScalpStrategy
+from .bb_fade import BBFadeStrategy
+from .grid_scalp import GridScalpStrategy
+
 STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "orb": ORBStrategy(),
     "trend": TrendCrossoverStrategy(),
@@ -127,6 +134,12 @@ STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "bb_squeeze": BollingerSqueezeStrategy(),
     "stoch_pop": StochasticPopStrategy(),
     "session_mom": SessionMomentumStrategy(),
+    # V3.13: Scalping strategies for Phase 2/3 consistency
+    "rsi_bounce": RSIBounceStrategy(),
+    "vwap_bands": VWAPBandsStrategy(),
+    "micro_scalp": MicroScalpStrategy(),
+    "bb_fade": BBFadeStrategy(),
+    "grid_scalp": GridScalpStrategy(),
 }
 
 

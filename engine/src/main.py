@@ -1772,9 +1772,12 @@ class RalphEngine:
                     p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
 
                     # V3.6.2: Winner must pass P1 AND (P2 OR P3)
+                    # V3.13: Lowered P2/P3 threshold from 40% to 30% to allow
+                    # more scalping/grinder strategies through (they trade often
+                    # with small profits, which is better for consistency rules)
                     p1_viable = p1_pr >= 0.50
-                    p2_viable = p2_pr >= 0.40
-                    p3_viable = p3_pr >= 0.40
+                    p2_viable = p2_pr >= 0.30
+                    p3_viable = p3_pr >= 0.30
 
                     is_apex_viable = p1_viable and (p2_viable or p3_viable)
 
@@ -1864,20 +1867,54 @@ class RalphEngine:
         self.load_from_database()
 
         while not shutdown_requested:
-            # 1. Fetch pending winners - V3.5.1: Order by highest score first
+            # 1. Fetch pending winners - V3.11.1: Top 4 from each phase for balanced validation
             with get_db() as db:
-                query = (
-                    db.query(Winner)
-                    .filter(Winner.refinement_status == "pending")
-                    .order_by(Winner.apex_potential_score.desc().nulls_last())
-                )
                 if single:
+                    # Single mode: just get the best one
+                    query = (
+                        db.query(Winner)
+                        .filter(Winner.refinement_status == "pending")
+                        .order_by(Winner.apex_potential_score.desc().nulls_last())
+                    )
                     pending_winners = [query.first()]
                     if not pending_winners[0]:
                         log.info("no_pending_winners")
                         break
                 else:
-                    pending_winners = query.limit(10).all()
+                    # V3.11.1: Get top 4 from each phase for balanced refinement
+                    # This ensures Phase 2/3 winners get validated, not just Phase 1
+                    from sqlalchemy import text
+
+                    phase_balanced_query = text("""
+                        WITH ranked AS (
+                            SELECT *,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY apex_phase 
+                                    ORDER BY apex_potential_score DESC NULLS LAST
+                                ) as phase_rank
+                            FROM winners
+                            WHERE refinement_status = 'pending'
+                              AND apex_phase IS NOT NULL
+                        )
+                        SELECT * FROM ranked
+                        WHERE phase_rank <= 4
+                        ORDER BY apex_phase DESC, apex_potential_score DESC
+                    """)
+
+                    result = db.execute(phase_balanced_query)
+                    pending_winners = [
+                        db.query(Winner).get(row.id) for row in result.fetchall()
+                    ]
+
+                    # If no phase-tagged winners, fall back to score-based
+                    if not pending_winners:
+                        pending_winners = (
+                            db.query(Winner)
+                            .filter(Winner.refinement_status == "pending")
+                            .order_by(Winner.apex_potential_score.desc().nulls_last())
+                            .limit(12)
+                            .all()
+                        )
 
                 if not pending_winners or pending_winners[0] is None:
                     log.info("no_pending_winners, sleeping...")

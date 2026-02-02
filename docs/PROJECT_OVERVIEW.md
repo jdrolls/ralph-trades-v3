@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.11.2 (Profit Factor Threshold Fix)
+**Version:** V3.13.0 (Scalping Suite for Phase 2/3)
 
 ---
 
@@ -17,7 +17,25 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.11.2 - Profit Factor Threshold Fix (Current)
+### V3.13.0 - Scalping Suite (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **5 New Scalping Strategies** | High-frequency strategies for Phase 2/3 consistency |
+| **Lower P2/P3 Threshold** | Viability threshold reduced from 40% to 30% |
+| **Total Strategies** | 15 (was 10) |
+| **Target Trades/Day** | 10-50+ for new strategies |
+
+New Strategies: `rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scalp`
+
+### V3.12.0 - Timeframe Bug Fix (Inherited)
+
+| Feature | Description |
+|---------|-------------|
+| **Fixed Timeframe Handling** | All strategies now respect `base_timeframe` parameter |
+| **5m/15m Now Work** | Previously all strategies used 1m regardless of setting |
+
+### V3.11.2 - Profit Factor Threshold Fix (Inherited)
 
 | Feature | Description |
 |---------|-------------|

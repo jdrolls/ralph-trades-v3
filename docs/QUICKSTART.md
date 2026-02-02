@@ -21,8 +21,8 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.11.2 (Profit Factor Threshold Fix) |
-| Total Strategies | 10 |
+| Version | V3.13.0 (Scalping Suite) |
+| Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 5 parallel |
 | Run Distribution | 41% fast (<1s), 24% medium, 35% full Apex |

@@ -1,10 +1,10 @@
-# Ralph Trades V3.12.0 - AI Agent Entry Point
+# Ralph Trades V3.13.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.12.0 (Timeframe Bug Fix)  
+> **Version:** 3.13.0 (Scalping Suite)  
 > **Updated:** 2026-02-01  
-> **Status:** DEPLOYED - Fixed critical bug where all strategies ignored base_timeframe parameter
+> **Status:** DEPLOYED - 5 new scalping strategies for Phase 2/3 consistency compliance
 
 ---
 
@@ -248,12 +248,14 @@ RALPH_PHASE3_WEIGHT=0.2
 - **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
 - **Data Source:** NinjaTrader exports (primary) with DataBento parquet fallback
 
-### Strategies (10 total)
+### Strategies (15 total)
+
+#### Original Strategies (10)
 | Strategy | Type | Timeframes | Description |
 |----------|------|------------|-------------|
 | `orb` | breakout | 1m | Opening Range Breakout |
 | `trend` | trend_following | 1m | EMA Crossover |
-| `trend_mtf` | trend_following | 1m, 15m | **NEW** EMA with HTF confirmation |
+| `trend_mtf` | trend_following | 1m, 15m | EMA with HTF confirmation |
 | `mr` | mean_reversion | 1m | RSI/Z-Score Mean Reversion |
 | `donchian` | breakout | 1m | Donchian Channel Breakout |
 | `va` | mean_reversion | 1m | Value Area Reversion |
@@ -261,6 +263,15 @@ RALPH_PHASE3_WEIGHT=0.2
 | `bb_squeeze` | volatility | 1m | Bollinger Squeeze Breakout |
 | `stoch_pop` | momentum | 1m | Stochastic Pop |
 | `session_mom` | time_based | 1m | Asian/London Session Momentum |
+
+#### V3.13 Scalping Suite (5) - For Phase 2/3 Consistency
+| Strategy | Type | Trades/Day | Description |
+|----------|------|------------|-------------|
+| `rsi_bounce` | mean_reversion | 20-40 | RSI extremes + ATR bands + rejection |
+| `vwap_bands` | mean_reversion | 10-20 | VWAP deviation + RSI confirmation |
+| `micro_scalp` | trend_following | 15-30 | EMA trend + RSI pullback |
+| `bb_fade` | mean_reversion | 15-25 | Bollinger Band touch fade |
+| `grid_scalp` | mean_reversion | 30-50+ | Range grid trading |
 
 ### Learning
 - **Thompson Sampling:** Family-aware strategy selection
@@ -279,7 +290,7 @@ ralph-trades-v3/
 │   ├── src/coordinator.py     # Parallel worker management
 │   ├── src/core/apex.py       # Apex Phase Simulator
 │   ├── src/data/loader.py     # Multi-timeframe data loading (V3.7)
-│   └── src/strategies/        # Modular strategy registry (10 strategies)
+│   └── src/strategies/        # Modular strategy registry (15 strategies)
 │       ├── __init__.py        # BaseStrategy + registry
 │       ├── trend.py           # Single-timeframe example
 │       └── trend_mtf.py       # Multi-timeframe example (V3.7)
