@@ -45,7 +45,9 @@ class KeltnerChannelStrategy(BaseStrategy):
         self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
     ) -> pd.DataFrame:
         """Generate Keltner channel breakout signals."""
-        df = extract_df(data, "1m")
+        # V3.12: Use base_timeframe from params (set by Bayesian optimizer)
+        base_tf = params.get("base_timeframe", "1m")
+        df = extract_df(data, base_tf)
 
         ema_period = int(params.get("ema_period", 20))
         atr_period = int(params.get("atr_period", 14))

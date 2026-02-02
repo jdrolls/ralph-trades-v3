@@ -42,7 +42,9 @@ class TrendCrossoverStrategy(BaseStrategy):
         self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
     ) -> pd.DataFrame:
         """Generate EMA crossover entry signals."""
-        df = extract_df(data, "1m")
+        # V3.12: Use base_timeframe from params (set by Bayesian optimizer)
+        base_tf = params.get("base_timeframe", "1m")
+        df = extract_df(data, base_tf)
 
         fast = int(params.get("fast_period", 9))
         slow = int(params.get("slow_period", 21))

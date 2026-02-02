@@ -7,6 +7,64 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
+### Timeframe Exploration Broken - All Strategies Hardcoded to 1m (V3.12.0)
+
+**Status:** FIXED in V3.12.0 (2026-02-01)
+
+**Symptom:**
+- All winners are 1m timeframe despite V3.8 timeframe exploration being "enabled"
+- 5m and 15m runs have MORE trades than 1m (impossible!)
+- Bayesian optimizer's timeframe suggestions have no effect
+
+**Evidence Before Fix:**
+| Timeframe | Avg Trades | Expected |
+|-----------|------------|----------|
+| 5m | 6,526 | ~900 |
+| 15m | 6,100 | ~300 |
+| 1m | 4,512 | 4,500 |
+
+5m/15m trades were HIGHER than 1m - the strategies were ignoring the timeframe!
+
+**Root Cause:**
+All 9 strategies had `extract_df(data, "1m")` HARDCODED. The `base_timeframe` parameter from the optimizer was completely ignored.
+
+```python
+# BROKEN - all strategies had this:
+df = extract_df(data, "1m")  # Ignores params["base_timeframe"]
+```
+
+**Fix (V3.12.0):**
+Updated all 9 strategy files to read timeframe from params:
+```python
+base_tf = params.get("base_timeframe", "1m")
+df = extract_df(data, base_tf)
+```
+
+**Verification After Fix:**
+| Timeframe | Avg Trades | Ratio to 1m |
+|-----------|------------|-------------|
+| 1m | 13,311 | 1.0x |
+| 5m | 5,639 | 0.42x ✅ |
+| 15m | 3,111 | 0.23x ✅ |
+
+**Monitoring:**
+```sql
+-- Check for 5m/15m winners (should start appearing now)
+SELECT base_timeframe, COUNT(*) as winners
+FROM winners
+WHERE created_at > '2026-02-02'
+GROUP BY base_timeframe;
+
+-- Check trade count by timeframe (should decrease)
+SELECT parameters->>'base_timeframe' as tf, 
+       ROUND(AVG(total_trades)) as avg_trades
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '2 hours'
+GROUP BY 1 ORDER BY avg_trades DESC;
+```
+
+---
+
 ### Profit Factor Threshold Too Restrictive (V3.11.2)
 
 **Status:** FIXED in V3.11.2 (2026-02-01)

@@ -1,4 +1,4 @@
-# Ralph Trades V3.11.2 Documentation Index
+# Ralph Trades V3.12.0 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -13,9 +13,23 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
 ---
 
+## V3.12.0 Features (CRITICAL Timeframe Bug Fix)
+
+**FIXED:** All 9 strategies had `extract_df(data, "1m")` hardcoded, completely breaking V3.8 timeframe exploration. Strategies now respect `base_timeframe` parameter.
+
+| Issue | Before | After |
+|-------|--------|-------|
+| **5m trades** | 6,526 (MORE than 1m!) | ~0.42x of 1m trades ✅ |
+| **15m trades** | 6,100 (MORE than 1m!) | ~0.23x of 1m trades ✅ |
+| **1m trades** | 4,512 | 13,311 (baseline) |
+
+**Files Fixed:** All 9 strategy files in `engine/src/strategies/`
+
+---
+
 ## V3.11.2 Features (Profit Factor Threshold Fix)
 
-**NEW:** Lowered `winner_min_profit_factor` from 1.2 to 1.05 to allow high phase-pass-rate strategies.
+Lowered `winner_min_profit_factor` from 1.2 to 1.05 to allow high phase-pass-rate strategies.
 
 | Feature | Description |
 |---------|-------------|

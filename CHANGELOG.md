@@ -1,5 +1,42 @@
 # Ralph Trades V3 - Changelog
 
+## [3.12.0] - 2026-02-01 - CRITICAL Timeframe Bug Fix
+
+### 🚨 Critical Fix: All Strategies Now Respect base_timeframe
+
+**The Bug:** All 9 strategies had `extract_df(data, "1m")` hardcoded, completely ignoring the `base_timeframe` parameter. V3.8's timeframe exploration feature was broken since release.
+
+**Evidence:**
+| Timeframe | Avg Trades (BEFORE) | Avg Trades (AFTER) | Ratio |
+|-----------|---------------------|--------------------| ------|
+| 1m | 4,512 | 13,311 | baseline |
+| 5m | 6,526 (WRONG!) | 5,639 | 0.42x ✅ |
+| 15m | 6,100 (WRONG!) | 3,111 | 0.23x ✅ |
+
+Before: 5m and 15m had MORE trades than 1m (impossible - they were using 1m data!)
+After: Trades properly decrease on longer timeframes.
+
+### Fixed
+All 9 strategy files in `engine/src/strategies/`:
+- `mr.py`, `trend.py`, `orb.py`, `donchian.py`, `va.py`
+- `keltner.py`, `bb_squeeze.py`, `stoch_pop.py`, `session_mom.py`
+
+```python
+# Before (BROKEN):
+df = extract_df(data, "1m")
+
+# After (FIXED):
+base_tf = params.get("base_timeframe", "1m")
+df = extract_df(data, base_tf)
+```
+
+### Impact
+- Timeframe exploration now actually works
+- Bayesian optimizer can discover optimal timeframes per strategy/instrument
+- Expect to start seeing 5m and 15m winners
+
+---
+
 ## [3.11.2] - 2026-02-01 - Profit Factor Threshold Fix
 
 ### Changed

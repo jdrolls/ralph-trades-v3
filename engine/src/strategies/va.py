@@ -42,7 +42,9 @@ class ValueAreaStrategy(BaseStrategy):
         self, data: Union[pd.DataFrame, Dict[str, pd.DataFrame]], params: dict
     ) -> pd.DataFrame:
         """Generate value area reversion entry signals."""
-        df = extract_df(data, "1m")
+        # V3.12: Use base_timeframe from params (set by Bayesian optimizer)
+        base_tf = params.get("base_timeframe", "1m")
+        df = extract_df(data, base_tf)
 
         lookback = int(params.get("lookback", 50))
         std_mult = float(params.get("std_mult", 2.0))
