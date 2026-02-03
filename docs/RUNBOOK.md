@@ -150,7 +150,7 @@ V3.11.0 uses systemd for all services. This ensures auto-restart on crash and bo
 
 | Service | Type | Workers | Memory |
 |---------|------|---------|--------|
-| `ralph-engine.service` | system | 5 | ~6GB |
+| `ralph-engine.service` | system | 12 | ~18GB |
 | `ralph-api.service` | user | N/A | ~60MB |
 | `ralph-dashboard.service` | user | N/A | ~200MB |
 
@@ -815,8 +815,10 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 
 | Component | Value |
 |-----------|-------|
-| VPS IP | 69.30.247.103 |
+| VPS IP | 38.247.148.8 |
 | VPS Hostname | dora |
+| VPS Provider | DatabaseMart |
+| VPS Specs | 16 cores, 32GB RAM, 400GB SSD |
 | Project Path | ~/live/ralph-trades-v3 |
 | Python venv | engine/.venv |
 | Log File | engine/engine.log |
@@ -825,6 +827,17 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 | DB User | ralph |
 | DB Password | ralph |
 | Sudo Password | Ask Jonathan (stored in DORA memory) |
+| Tailscale IP | 100.82.174.29 |
+
+### Engine Configuration (V3.14+)
+
+| Setting | Value |
+|---------|-------|
+| Total Workers | 12 |
+| Discovery Workers | 10 |
+| Refinement Workers | 2 |
+| Memory Limit | 24 GB |
+| Throughput | ~400 runs/hour |
 
 ---
 

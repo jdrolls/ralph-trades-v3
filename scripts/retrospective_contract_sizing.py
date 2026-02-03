@@ -24,6 +24,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional
 import json
+from multiprocessing import Pool, cpu_count
+from functools import partial
 
 # Add engine/src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "engine"))
@@ -332,6 +334,63 @@ def create_winner_from_analysis(
         return str(winner.id)
 
 
+def process_single_run(
+    run: dict, dry_run: bool = False, verbose: bool = False
+) -> Optional[dict]:
+    """
+    Process a single run - designed to be called in parallel.
+    Returns result dict with winner info if found, None otherwise.
+    """
+    strategy = run["strategy_type_id"]
+    instrument = run["instrument_id"]
+
+    # Find parquet file
+    parquet_path = find_parquet_for_run(run["id"], run["run_timestamp"])
+    if not parquet_path:
+        return {"status": "no_parquet", "run": run}
+
+    # Load trades
+    try:
+        trades_df = pd.read_parquet(parquet_path)
+    except Exception as e:
+        return {"status": "error", "run": run, "error": str(e)}
+
+    if trades_df.empty:
+        return {"status": "empty", "run": run}
+
+    # Try each contract size
+    best_analysis = None
+    for contract_size in CONTRACT_SIZES_TO_TRY:
+        analysis = analyze_run_at_contract_size(
+            trades_df=trades_df,
+            instrument=instrument,
+            contract_size=contract_size,
+        )
+
+        if analysis["passes_criteria"]:
+            if (
+                best_analysis is None
+                or analysis["apex_potential_score"]
+                > best_analysis["apex_potential_score"]
+            ):
+                best_analysis = analysis
+
+    # Create winner if any size passes
+    if best_analysis:
+        winner_id = create_winner_from_analysis(run, best_analysis, dry_run=dry_run)
+        if winner_id:
+            return {
+                "status": "winner",
+                "run": run,
+                "analysis": best_analysis,
+                "winner_id": winner_id,
+                "strategy": strategy,
+                "instrument": instrument,
+            }
+
+    return {"status": "analyzed", "run": run}
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Retrospective contract sizing analysis for Ralph V3.14"
@@ -347,8 +406,17 @@ def main():
         "--min-drawdown", type=float, default=50000, help="Minimum drawdown to consider"
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
+    parser.add_argument(
+        "--workers",
+        "-w",
+        type=int,
+        default=None,
+        help="Number of parallel workers (default: CPU count)",
+    )
 
     args = parser.parse_args()
+
+    n_workers = args.workers or cpu_count()
 
     print("=" * 60)
     print("Ralph V3.14 Retrospective Contract Sizing Analysis")
@@ -357,6 +425,7 @@ def main():
     print(f"Min profit factor: {MIN_PROFIT_FACTOR}")
     print(f"Min phase pass rate: {MIN_PHASE_PASS_RATE * 100}%")
     print(f"Dry run: {args.dry_run}")
+    print(f"Workers: {n_workers}")
     print()
 
     # Get candidate runs
@@ -378,72 +447,43 @@ def main():
         "by_contract_size": {cs: 0 for cs in CONTRACT_SIZES_TO_TRY},
     }
 
-    for i, run in enumerate(runs):
-        strategy = run["strategy_type_id"]
-        instrument = run["instrument_id"]
+    # Process in parallel
+    print(f"Processing with {n_workers} workers...")
+    worker_fn = partial(process_single_run, dry_run=args.dry_run, verbose=args.verbose)
 
-        if args.verbose or (i + 1) % 100 == 0:
-            print(
-                f"[{i + 1}/{len(runs)}] Analyzing {strategy}/{instrument} (DD: ${run['max_drawdown']:,.0f}, PF: {run['profit_factor']:.2f})"
-            )
+    with Pool(processes=n_workers) as pool:
+        results = []
+        for i, result in enumerate(pool.imap_unordered(worker_fn, runs, chunksize=10)):
+            if result is None:
+                continue
 
-        # Find parquet file
-        parquet_path = find_parquet_for_run(run["id"], run["run_timestamp"])
-        if not parquet_path:
-            stats["no_parquet"] += 1
-            if args.verbose:
-                print(f"    No parquet file found")
-            continue
+            status = result.get("status")
 
-        # Load trades
-        try:
-            trades_df = pd.read_parquet(parquet_path)
-        except Exception as e:
-            print(f"    Error loading parquet: {e}")
-            continue
+            if status == "no_parquet":
+                stats["no_parquet"] += 1
+            elif status == "analyzed" or status == "winner":
+                stats["analyzed"] += 1
 
-        if trades_df.empty:
-            continue
-
-        stats["analyzed"] += 1
-
-        # Try each contract size
-        best_analysis = None
-        for contract_size in CONTRACT_SIZES_TO_TRY:
-            analysis = analyze_run_at_contract_size(
-                trades_df=trades_df,
-                instrument=instrument,
-                contract_size=contract_size,
-            )
-
-            if args.verbose:
-                print(
-                    f"    {contract_size}x: DD=${analysis['max_drawdown']:,.0f}, PF={analysis['profit_factor']:.2f}, PR={analysis['apex_best_pr'] * 100 if analysis['apex_best_pr'] else 0:.0f}%, Pass={analysis['passes_criteria']}"
-                )
-
-            if analysis["passes_criteria"]:
-                if (
-                    best_analysis is None
-                    or analysis["apex_potential_score"]
-                    > best_analysis["apex_potential_score"]
-                ):
-                    best_analysis = analysis
-
-        # Create winner if any size passes
-        if best_analysis:
-            winner_id = create_winner_from_analysis(
-                run, best_analysis, dry_run=args.dry_run
-            )
-            if winner_id:
+            if status == "winner":
                 stats["winners_created"] += 1
-                stats["by_contract_size"][best_analysis["contract_size"]] += 1
+                analysis = result["analysis"]
+                strategy = result["strategy"]
+                instrument = result["instrument"]
+
+                stats["by_contract_size"][analysis["contract_size"]] += 1
 
                 if strategy not in stats["by_strategy"]:
                     stats["by_strategy"][strategy] = 0
                 stats["by_strategy"][strategy] += 1
 
                 print(
-                    f"    ✓ WINNER at {best_analysis['contract_size']}x: {strategy}/{instrument} (PF={best_analysis['profit_factor']:.2f}, PR={best_analysis['apex_best_pr'] * 100:.0f}%)"
+                    f"    ✓ WINNER at {analysis['contract_size']}x: {strategy}/{instrument} (PF={analysis['profit_factor']:.2f}, PR={analysis['apex_best_pr'] * 100:.0f}%)"
+                )
+
+            # Progress update every 100 runs
+            if (i + 1) % 100 == 0:
+                print(
+                    f"[{i + 1}/{len(runs)}] Analyzed: {stats['analyzed']}, Winners: {stats['winners_created']}"
                 )
 
     # Print summary

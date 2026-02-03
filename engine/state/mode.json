@@ -1,8 +1,7 @@
 {
   "mode": "refinement",
   "discovery_workers": 2,
-  "refinement_workers": 2,
-  "started_at": "2026-02-02T12:21:42.600Z",
-  "last_update": "2026-02-02T12:21:42.600Z",
-  "requested_by": "dashboard"
+  "refinement_workers": 10,
+  "auto_robustness": true,
+  "updated_at": "2026-02-03T14:19:21.713669"
 }
