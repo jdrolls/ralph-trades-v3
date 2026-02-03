@@ -10,7 +10,7 @@ import CategoryLeaderboard from '@/components/CategoryLeaderboard';
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
 type ViewMode = 'category' | 'individual';
-type CategoryPhase = 'combined' | '1' | '2' | '3';
+type CategoryPhase = '1' | '2' | '3'; // V3.14.3: Removed 'combined'
 
 interface AdvancedFilters {
   min_pass_rate?: number;
@@ -89,7 +89,7 @@ export default function LeaderboardPage() {
   // Category view state
   const [categories, setCategories] = useState<Category[]>([]);
   const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
-  const [categoryPhase, setCategoryPhase] = useState<CategoryPhase>('combined');
+  const [categoryPhase, setCategoryPhase] = useState<CategoryPhase>('1'); // V3.14.3: Default to P1
   
   // Shared state
   const [loading, setLoading] = useState(true);
@@ -372,11 +372,11 @@ export default function LeaderboardPage() {
     { id: '3', label: 'Phase 3' },
   ];
 
+  // V3.14.3: Removed "Combined" - users always want phase-specific strategies
   const categoryPhaseTabs: { id: CategoryPhase; label: string; tooltip: string }[] = [
-    { id: 'combined', label: 'Combined', tooltip: 'Combined score across all phases' },
-    { id: '1', label: 'P1', tooltip: 'Phase 1 (Sprint): $3k profit, no min days' },
-    { id: '2', label: 'P2', tooltip: 'Phase 2 (PA Builder): $3k profit in 8+ days' },
-    { id: '3', label: 'P3', tooltip: 'Phase 3 (Income): 365-day survival' },
+    { id: '1', label: 'P1 Sprint', tooltip: 'Phase 1 (Sprint): $3k profit, no min days - fastest path to funded' },
+    { id: '2', label: 'P2 PA Builder', tooltip: 'Phase 2 (PA Builder): $3k profit in 8+ days - consistency required' },
+    { id: '3', label: 'P3 Income', tooltip: 'Phase 3 (Income): 365-day survival - long-term income generation' },
   ];
 
   const totalPages = Math.ceil(total / pageSize);

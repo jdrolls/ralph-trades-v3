@@ -107,6 +107,8 @@ class WorkerCoordinator:
         self.current_mode = mode_config.get("mode", "discovery")
         self.target_discovery = mode_config.get("discovery_workers", self.n_workers)
         self.target_refinement = mode_config.get("refinement_workers", 0)
+        # V3.14.3: Read auto_robustness from mode file to respect manual override
+        self.auto_robustness = mode_config.get("auto_robustness", True)
 
         log.info(
             "coordinator_starting",
@@ -212,6 +214,9 @@ class WorkerCoordinator:
         new_mode = mode_config.get("mode", "discovery")
         new_discovery = mode_config.get("discovery_workers", self.n_workers)
         new_refinement = mode_config.get("refinement_workers", 0)
+
+        # V3.14.3: Read auto_robustness from mode file to respect manual override
+        self.auto_robustness = mode_config.get("auto_robustness", True)
 
         # Check if anything changed
         if (

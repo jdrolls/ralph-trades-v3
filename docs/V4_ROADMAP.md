@@ -52,7 +52,7 @@ Parameters:
 - tp_ticks: 400
 - sl_ticks: 200
 
-View: http://69.30.247.103:3000/winners
+View: http://38.247.148.8:3000/winners
 ```
 
 **Configuration:**

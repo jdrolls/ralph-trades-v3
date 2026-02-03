@@ -1,6 +1,6 @@
 # Ralph Trades V3 - API Reference
 
-**Base URL:** `http://localhost:4000` (VPS) or `http://69.30.247.103:4000` (External)  
+**Base URL:** `http://localhost:4000` (VPS) or `http://38.247.148.8:4000` (External)  
 **Current Version:** 3.11.1
 
 ---

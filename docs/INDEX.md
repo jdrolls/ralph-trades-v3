@@ -1,4 +1,4 @@
-# Ralph Trades V3.13.0 Documentation Index
+# Ralph Trades V3.14.3 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,37 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.14.3 Features (Bandit & Optimizer Fixes)
+
+**FIXED:** Two critical bugs preventing proper Thompson Sampling learning.
+
+| Issue | Fix |
+|-------|-----|
+| **Optimizer dimension mismatch** | Old pickled optimizer states had incompatible parameter schemas. Solution: `TRUNCATE optimizer_state` after schema changes |
+| **Bandit success criteria mismatch** | Bandit used AND logic, winners used OR logic. Now aligned: `p1>=70% OR p2>=30% OR p3>=30%` |
+
+**Also in V3.14.3:**
+- Strategy distribution now balanced across all 15 types
+- Bandit weights recording correctly
+- Zero dimension errors in engine logs
+
+**See:** [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for full root cause analysis.
+
+---
+
+## V3.14.0 Features (Fractional Contract Sizing)
+
+**NEW:** Contract size is now a Bayesian hyperparameter, enabling diverse strategies to pass Apex drawdown limits.
+
+| Contract Size | Interpretation | DD Reduction |
+|---------------|----------------|--------------|
+| 0.1 | 1 micro | 10x |
+| 0.5 | 5 micros | 2x |
+| 1.0 | 1 full | 1x |
+| 2.0 | 2 full | 0.5x |
 
 ---
 
@@ -267,8 +298,8 @@ systemctl --user restart ralph-api
 
 | Resource | Location |
 |----------|----------|
-| **Dashboard** | http://69.30.247.103:3000 or https://ralph.rhds.dev |
-| **API** | http://69.30.247.103:4000 |
+| **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
+| **API** | http://38.247.148.8:4000 |
 | **VPS SSH** | `ssh dora` |
 | **GitHub** | https://github.com/apexedgeagency/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |

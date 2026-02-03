@@ -47,7 +47,7 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
    - Real-time stats and visualizations
 
 6. **Deployment**
-   - VPS: dora (69.30.247.103)
+   - VPS: dora (38.247.148.8)
    - Cloudflare Tunnel (https://ralph.rhds.dev)
    - All services running 24/7
 
@@ -62,7 +62,7 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 
 | Field | Value |
 |-------|-------|
-| Host | dora (69.30.247.103) |
+| Host | dora (38.247.148.8) |
 | User | administrator |
 | SSH | `ssh dora` |
 
@@ -75,8 +75,8 @@ Ralph V3 is a **production-ready** self-learning strategy discovery engine with 
 | Password | ralph |
 
 **URLs:**
-- Dashboard: http://69.30.247.103:3000 or https://ralph.rhds.dev
-- API: http://69.30.247.103:4000
+- Dashboard: http://38.247.148.8:3000 or https://ralph.rhds.dev
+- API: http://38.247.148.8:4000
 
 ---
 

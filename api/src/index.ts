@@ -1522,6 +1522,16 @@ app.get('/api/categories', async (c) => {
   const sortColumn = sortMap[sort] || phaseScoreMap[phase] || 'best_score';
   const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
   
+  // V3.14.3: Filter by phase pass rate when phase tab selected
+  // Only show categories that actually PASS the selected phase (>= 30%)
+  const phasePassRateFilter: Record<string, string> = {
+    '1': 'AND phase1_pass_rate >= 30',
+    '2': 'AND phase2_pass_rate >= 30',
+    '3': 'AND phase3_pass_rate >= 30',
+    'combined': '', // No filter for combined view
+  };
+  const passRateFilter = phasePassRateFilter[phase] || '';
+  
   try {
     const categories = await sql.unsafe(`
       SELECT * FROM category_leaderboard
@@ -1530,6 +1540,7 @@ app.get('/api/categories', async (c) => {
       ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
       ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
       ${minScore ? `AND best_score >= ${minScore}` : ''}
+      ${passRateFilter}
       ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `);
@@ -1541,6 +1552,7 @@ app.get('/api/categories', async (c) => {
       ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
       ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
       ${minScore ? `AND best_score >= ${minScore}` : ''}
+      ${passRateFilter}
     `);
     
     const total = parseInt(countResult[0].count);
@@ -1913,10 +1925,12 @@ app.post('/api/refinement/stop', async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const discoveryWorkers = body.discovery_workers ?? 5;  // Default: back to 5
     
+    // V3.14.3: Set auto_robustness: false to prevent engine from overriding manual stop
     const modeData = {
       mode: 'discovery',
       discovery_workers: discoveryWorkers,
       refinement_workers: 0,
+      auto_robustness: false,  // Disable auto-switching when manually stopped
       stopped_at: new Date().toISOString(),
       last_update: new Date().toISOString(),
       requested_by: 'dashboard'

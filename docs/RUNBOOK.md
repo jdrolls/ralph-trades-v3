@@ -53,7 +53,12 @@ ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep -i error"
 
 ## Starting Engine
 
-**Option 1: Interactive SSH (Recommended)**
+**Option 1: User-level Systemd (Recommended)**
+```bash
+ssh dora "systemctl --user restart ralph-engine"
+```
+
+**Option 2: Interactive SSH (Manual)**
 ```bash
 ssh dora
 cd ~/live/ralph-trades-v3/engine
@@ -61,18 +66,75 @@ pkill -9 -f 'src.coordinator'  # Stop if running
 nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
 ```
 
-**Option 2: Systemd (requires sudo password)**
+**Option 3: System-level Systemd (requires sudo password)**
 ```bash
 ssh dora
 sudo systemctl restart ralph-engine
 ```
 
-**Option 3: Remote non-interactive (for scripts/AI agents)**
+**Note:** User-level systemd (`systemctl --user`) does NOT require a password and is preferred for AI agents.
+
+---
+
+## Stopping Engine
+
 ```bash
-ssh dora "pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 2; cd ~/live/ralph-trades-v3/engine && nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &"
+ssh dora "systemctl --user stop ralph-engine"
 ```
 
-**Note:** System-level systemd (`sudo systemctl`) requires password entry. For automated restarts without sudo access, use the nohup approach.
+---
+
+## Checking Engine Health
+
+```bash
+# Check if running
+ssh dora "systemctl --user status ralph-engine | head -10"
+
+# Check logs (recent)
+ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | tail -30"
+
+# Check for errors
+ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'error\|exception' | head -10"
+
+# Check run completion rate
+ssh dora "journalctl --user -u ralph-engine --since '1 minute ago' | grep 'run_completed' | wc -l"
+```
+
+---
+
+## Common Troubleshooting
+
+### "Dimensions of point ... and space ... do not match"
+
+**Cause:** Stale optimizer states with old parameter schemas.
+
+**Fix:**
+```bash
+ssh dora "systemctl --user stop ralph-engine && \
+  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
+  systemctl --user start ralph-engine"
+```
+
+### Bandit Weights Not Recording (0 rows)
+
+**Check:** `SELECT COUNT(*) FROM bandit_weights;`
+
+**Possible causes:**
+1. Dimension mismatch errors preventing runs from completing (see above)
+2. Bandit success criteria not matching any runs (check thresholds in main.py)
+
+### Strategy Distribution Heavily Skewed
+
+**Check:**
+```sql
+SELECT strategy_type_id, COUNT(*) as runs
+FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 hour'
+GROUP BY strategy_type_id ORDER BY runs DESC;
+```
+
+If one strategy has >50% of runs:
+1. Check bandit weights: `SELECT * FROM bandit_weights ORDER BY total_wins DESC;`
+2. If heavily skewed, consider: `TRUNCATE bandit_weights;`
 
 ---
 

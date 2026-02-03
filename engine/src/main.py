@@ -1736,19 +1736,21 @@ class RalphEngine:
                 # V3.6.2: Phase-Weighted Bandit Success
                 # Only reward strategies that are viable for P2 OR P3, not just P1
                 # This prevents the bandit from converging on P1-only strategies
+                # V3.14.3: FIXED - Align bandit success with winner viability (OR logic)
                 apex_data = result.get("apex")
                 if apex_data and passed:
                     p1_pr = apex_data.get("phase1", {}).get("pr90", 0) or 0
                     p2_pr = apex_data.get("phase2", {}).get("pr90", 0) or 0
                     p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
 
-                    # Require P1 >= 50% AND (P2 >= 40% OR P3 >= 40%)
-                    # This ensures we don't just find P1-only winners
-                    p1_viable = p1_pr >= 0.50
-                    p2_viable = p2_pr >= 0.40
-                    p3_viable = p3_pr >= 0.40
+                    # V3.14.3: Match the winner viability criteria exactly
+                    # A run is a "success" if it would qualify as a winner
+                    p1_viable = p1_pr >= 0.70  # Raised to match winner criteria
+                    p2_viable = p2_pr >= 0.30  # Lowered to match winner criteria
+                    p3_viable = p3_pr >= 0.30  # Lowered to match winner criteria
 
-                    bandit_success = p1_viable and (p2_viable or p3_viable)
+                    # V3.14.3: Changed from AND to OR logic to match winner viability
+                    bandit_success = p1_viable or p2_viable or p3_viable
 
                     log.debug(
                         "bandit_phase_check",

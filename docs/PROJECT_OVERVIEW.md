@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.13.0 (Scalping Suite for Phase 2/3)
+**Version:** V3.14.3 (Bandit & Optimizer Fixes)
 
 ---
 
@@ -256,7 +256,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - Recharts (visualization)
 
 #### 4. Database (PostgreSQL)
-**Location:** VPS (dora - 69.30.247.103)
+**Location:** VPS (dora - 38.247.148.8)
 
 **Schema:**
 - 12 tables (runs, winners, instruments, strategies, etc.)
@@ -518,8 +518,8 @@ ssh dora "systemctl --user restart ralph-api"
 
 | Resource | Location |
 |----------|----------|
-| **Dashboard** | http://69.30.247.103:3000 or https://ralph.rhds.dev |
-| **API** | http://69.30.247.103:4000 |
+| **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
+| **API** | http://38.247.148.8:4000 |
 | **VPS SSH** | `ssh dora` |
 | **GitHub** | https://github.com/apexedgeagency/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
@@ -529,7 +529,7 @@ ssh dora "systemctl --user restart ralph-api"
 ## Troubleshooting
 
 ### Dashboard shows "Loading..."
-1. Check API is running: `curl http://69.30.247.103:4000/api/stats`
+1. Check API is running: `curl http://38.247.148.8:4000/api/stats`
 2. Rebuild dashboard if needed: `bun run build && bun run start`
 
 ### API returns 0 runs

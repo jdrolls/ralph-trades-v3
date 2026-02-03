@@ -4,7 +4,7 @@ import { Category } from '@/lib/api';
 import CategoryRow from './CategoryRow';
 import CategoryExpanded from './CategoryExpanded';
 
-type PhaseFilter = 'combined' | '1' | '2' | '3';
+type PhaseFilter = '1' | '2' | '3'; // V3.14.3: Removed 'combined'
 
 interface SortConfig {
   key: string;
@@ -23,11 +23,11 @@ interface CategoryLeaderboardProps {
   onSort?: (key: string) => void;
 }
 
+// V3.14.3: More descriptive phase labels
 const PHASE_LABELS: Record<PhaseFilter, string> = {
-  combined: 'Combined',
-  '1': 'Phase 1',
-  '2': 'Phase 2',
-  '3': 'Phase 3',
+  '1': 'P1 Sprint',
+  '2': 'P2 PA Builder',
+  '3': 'P3 Income',
 };
 
 // Sort indicator component
@@ -159,7 +159,7 @@ export default function CategoryLeaderboard({
                 onSort={onSort}
                 align="right"
                 tooltip={`Score for ${PHASE_LABELS[phase]}`}
-                phaseLabel={phase !== 'combined' ? PHASE_LABELS[phase] : undefined}
+                phaseLabel={PHASE_LABELS[phase]}
               />
               <SortableHeader
                 label="Pass Rate"

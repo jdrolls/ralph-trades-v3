@@ -2,7 +2,7 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.11.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.14.3-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
@@ -16,12 +16,12 @@ Ralph V3 is a **machine learning-powered strategy discovery engine** that automa
 
 Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
 
-### Current Capabilities (V3.11.2)
+### Current Capabilities (V3.14.3)
 
-- **10 Strategies** (including 1 multi-timeframe)
+- **15 Strategies** (including 5 scalping strategies for Phase 2/3)
 - **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
 - **7 Timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m - all derived from 1m)
-- **~14 runs/minute** with 5 parallel workers (systemd managed)
+- **~14 runs/minute** with 12 parallel workers (systemd managed)
 - **Numba JIT optimization** - 40x faster backtests, 10x faster indicators
 - **Apex early-exit** - Losing strategies filtered in <1s
 - **Exploration/Exploitation balance** - V3.11 prevents strategy type monopoly

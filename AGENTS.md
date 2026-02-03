@@ -1,10 +1,10 @@
-# Ralph Trades V3.14.0 - AI Agent Entry Point
+# Ralph Trades V3.14.3 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.14.0 (Fractional Contract Sizing)  
+> **Version:** 3.14.3 (Bandit & Optimizer Fixes)  
 > **Updated:** 2026-02-03  
-> **Status:** DEPLOYED - Contract size exploration for strategy diversity
+> **Status:** DEPLOYED - Bandit learning correctly, optimizer states clean
 
 ---
 
@@ -449,8 +449,8 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 
 **SSH Access:** `ssh dora` (configured in ~/.ssh/config)  
 **DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`  
-**Dashboard:** http://69.30.247.103:3000  
-**API:** http://69.30.247.103:4000
+**Dashboard:** http://38.247.148.8:3000  
+**API:** http://38.247.148.8:4000
 
 ---
 
@@ -501,7 +501,10 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.12.0** | 2026-02-01 | **Timeframe Bug Fix** - All 9 strategies now respect base_timeframe parameter |
+| **V3.14.3** | 2026-02-03 | **Bandit & Optimizer Fixes** - Fixed dimension mismatch errors, aligned bandit success criteria |
+| V3.14.0 | 2026-02-03 | Fractional Contract Sizing - contract_size as Bayesian hyperparameter |
+| V3.13.0 | 2026-02-02 | Scalping Suite - 5 high-frequency strategies for P2/P3 consistency |
+| V3.12.0 | 2026-02-01 | Timeframe Bug Fix - All 9 strategies now respect base_timeframe parameter |
 | V3.11.2 | 2026-02-01 | Profit Factor Threshold Fix (PF ≥ 1.05 for high phase-pass-rate strategies) |
 | V3.11.1 | 2026-02-01 | Refinement queue fix, balanced phase selection |
 | V3.11.0 | 2026-02-01 | Exploration/Exploitation Rebalancing (fixes 104/104 mr bias) |

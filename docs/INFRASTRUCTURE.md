@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.11.2 - February 2026)**
+**Current Architecture (V3.14.3 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -13,7 +13,7 @@ This document clarifies the distinction between the **Local Development Environm
 - **Execution:** Do **not** run the engine here for production. Use VPS.
 
 ### 2. Production VPS (`dora`)
-- **IP:** 69.30.247.103
+- **IP:** 38.247.148.8
 - **Path:** `/home/administrator/live/ralph-trades-v3`
 - **Purpose:** Running the Engine, API, Dashboard, and Database
 - **Database:** Native PostgreSQL 16 (not Docker)

@@ -128,10 +128,19 @@ When writing queries, check which table you're querying:
 
 | Column | Type | Description |
 |--------|------|-------------|
+| `id` | serial | Primary key |
 | `strategy_type_id` | text | FK to strategy_types |
 | `instrument_id` | text | FK to instruments |
+| `regime_id` | integer | FK to regimes |
 | `alpha` | real | Beta distribution alpha (successes + 1) |
 | `beta` | real | Beta distribution beta (failures + 1) |
+| `total_trials` | integer | Total runs for this combo |
+| `total_wins` | integer | Runs that met bandit success criteria |
+| `last_updated` | timestamp | Last update time |
+
+**Key insight:** If `total_trials` is 0 for all strategies, bandit is not recording. Check for dimension mismatch errors.
+
+**When to TRUNCATE:** After fixing bandit success criteria bugs, truncate to reset learning from scratch.
 
 ---
 
@@ -148,6 +157,11 @@ SELECT COUNT(*) FROM runs WHERE failure_reason IS NULL;
 
 -- Runs in last hour
 SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 hour';
+
+-- Bandit learning status (should have rows with trials > 0)
+SELECT strategy_type_id, SUM(total_wins) as wins, SUM(total_trials) as trials
+FROM bandit_weights
+GROUP BY strategy_type_id ORDER BY trials DESC;
 ```
 
 ### Failure Analysis

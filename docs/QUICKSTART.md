@@ -17,14 +17,14 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 ## Current Status
 
-**OPERATIONAL** on VPS (69.30.247.103)
+**OPERATIONAL** on VPS (38.247.148.8)
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.13.0 (Scalping Suite) |
+| Version | V3.14.3 (Bandit & Optimizer Fixes) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
-| Engine Workers | 5 parallel |
+| Engine Workers | 12 parallel |
 | Run Distribution | 41% fast (<1s), 24% medium, 35% full Apex |
 | Throughput | ~14 runs/minute (~864/hour) |
 
@@ -34,9 +34,9 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Service | URL |
 |---------|-----|
-| **Dashboard** | http://69.30.247.103:3000 |
+| **Dashboard** | http://38.247.148.8:3000 |
 | **Dashboard (via Cloudflare)** | https://ralph.rhds.dev |
-| **API** | http://69.30.247.103:4000 |
+| **API** | http://38.247.148.8:4000 |
 
 ---
 
@@ -207,7 +207,7 @@ ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph
 ```bash
 # Start API locally (requires DATABASE_URL)
 cd api
-DATABASE_URL='postgresql://ralph:ralph@69.30.247.103:5432/ralph' bun run src/index.ts
+DATABASE_URL='postgresql://ralph:ralph@38.247.148.8:5432/ralph' bun run src/index.ts
 
 # Test endpoints
 curl -s 'http://localhost:4000/health' | jq

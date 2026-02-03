@@ -15,7 +15,7 @@ const STRATEGY_ICONS: Record<string, string> = {
   session_momentum: '🚀',
 };
 
-type PhaseFilter = 'combined' | '1' | '2' | '3';
+type PhaseFilter = '1' | '2' | '3'; // V3.14.3: Removed 'combined'
 
 interface CategoryRowProps {
   category: Category;
@@ -25,7 +25,7 @@ interface CategoryRowProps {
   phase: PhaseFilter;
 }
 
-// Get phase-specific values from category
+// Get phase-specific values from category - V3.14.3: Always phase-specific
 function getPhaseMetrics(category: Category, phase: PhaseFilter) {
   switch (phase) {
     case '1':
@@ -47,9 +47,10 @@ function getPhaseMetrics(category: Category, phase: PhaseFilter) {
         avgDays: category.phase3_avg_days,
       };
     default:
+      // Default to P1 if somehow invalid phase passed
       return {
-        score: category.best_score,
-        passRate: category.phase1_pass_rate, // Default to P1 pass rate for combined
+        score: category.phase1_score,
+        passRate: category.phase1_pass_rate,
         avgDays: category.phase1_avg_days,
       };
   }
@@ -63,16 +64,15 @@ function getPassRateColor(rate: number | null): string {
   return 'text-red-400';
 }
 
-// Color coding for avg days (context-dependent on phase)
+// Color coding for avg days (context-dependent on phase) - V3.14.3
 function getAvgDaysColor(days: number | null, phase: PhaseFilter): string {
   if (days === null) return 'text-zinc-500';
   
   // Phase-specific thresholds
-  const thresholds = {
+  const thresholds: Record<PhaseFilter, { good: number; ok: number }> = {
     '1': { good: 5, ok: 10 },      // Phase 1: Sprint - faster is better
     '2': { good: 12, ok: 20 },     // Phase 2: 8+ days required
     '3': { good: 30, ok: 60 },     // Phase 3: Long-term
-    'combined': { good: 8, ok: 15 },
   };
   
   const { good, ok } = thresholds[phase];

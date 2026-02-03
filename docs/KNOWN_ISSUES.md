@@ -7,6 +7,94 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
+### Optimizer Dimension Mismatch After Parameter Schema Changes (V3.14.3)
+
+**Status:** FIXED in V3.14.3 (2026-02-03)
+
+**Symptom:**
+- ~50% of runs fail with "Dimensions of point ... and space ... do not match"
+- `loop_error` entries in engine logs
+- Bandit weights table stays at 0 rows (no learning happening)
+
+**Root Cause:**
+When parameter schemas change (V3.8 added `base_timeframe`, V3.14 added `contract_size`), the pickled optimizer states in `optimizer_state` table contain stale scikit-optimize models with incompatible parameter space dimensions.
+
+**Fix:**
+```bash
+# Stop engine, clear stale optimizer states, restart
+ssh dora "systemctl --user stop ralph-engine && \
+  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
+  systemctl --user start ralph-engine"
+```
+
+**Prevention:**
+After ANY changes to strategy parameter schemas, you MUST:
+1. Truncate `optimizer_state` table
+2. Restart engine
+
+**Verification:**
+```bash
+# Check for dimension errors (should be 0)
+ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
+
+# Check optimizer states loaded (should be 0 right after truncate)
+ssh dora "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
+```
+
+---
+
+### Bandit Success Criteria Mismatch (V3.14.3)
+
+**Status:** FIXED in V3.14.3 (2026-02-03)
+
+**Symptom:**
+- `mr` strategy gets 75%+ of all runs despite V3.11 exploration features
+- Bandit weights show 104 wins for `mr`, 0-1 for all others
+- After 32k+ runs, strategy distribution still heavily skewed
+
+**Root Cause:**
+Thompson Sampling bandit used **AND** logic for success:
+```python
+# OLD (wrong) - main.py line 1751
+bandit_success = p1_viable and (p2_viable or p3_viable)
+# Where: p1_viable = pr >= 0.50, p2/p3_viable = pr >= 0.40
+```
+
+But winner viability (V3.14.2) uses **OR** logic:
+```python
+# Winner criteria
+is_apex_viable = p1_viable or p2_viable or p3_viable
+# Where: p1_viable = pr >= 0.70, p2/p3_viable = pr >= 0.30
+```
+
+Only `mr` consistently hit BOTH criteria, so it accumulated wins while others stayed at 0.
+
+**Fix:**
+Aligned bandit success with winner viability (OR logic, same thresholds):
+```python
+# NEW (correct)
+p1_viable = p1_pr >= 0.70
+p2_viable = p2_pr >= 0.30
+p3_viable = p3_pr >= 0.30
+bandit_success = p1_viable or p2_viable or p3_viable
+```
+
+After code fix, reset bandit weights:
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
+```
+
+**Monitoring:**
+```sql
+-- Check strategy distribution in bandit (should be more even)
+SELECT strategy_type_id, SUM(total_wins) as wins, SUM(total_trials) as trials,
+       ROUND(100.0 * SUM(total_wins) / NULLIF(SUM(total_trials), 0), 1) as win_pct
+FROM bandit_weights
+GROUP BY strategy_type_id ORDER BY trials DESC;
+```
+
+---
+
 ### Phase 2/3 Winners Too Rare - Strategies Not Consistency-Compliant (V3.13.0)
 
 **Status:** ADDRESSED in V3.13.0 (2026-02-01)
