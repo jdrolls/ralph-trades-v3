@@ -1,10 +1,10 @@
-# Ralph Trades V3.13.0 - AI Agent Entry Point
+# Ralph Trades V3.14.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.13.0 (Scalping Suite)  
-> **Updated:** 2026-02-01  
-> **Status:** DEPLOYED - 5 new scalping strategies for Phase 2/3 consistency compliance
+> **Version:** 3.14.0 (Fractional Contract Sizing)  
+> **Updated:** 2026-02-03  
+> **Status:** DEPLOYED - Contract size exploration for strategy diversity
 
 ---
 
@@ -22,6 +22,60 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 1. **Discovers** profitable trading strategies via Thompson Sampling + Bayesian Optimization
 2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
 3. **Exports** winning strategies as NinjaTrader C# code for live trading
+
+---
+
+## V3.14.0 New Features (Fractional Contract Sizing)
+
+V3.14 addresses strategy diversity by adding contract size as a Bayesian hyperparameter.
+
+### The Problem
+
+- 104/106 winners from `mr` (mean reversion) - 98% concentration
+- Other strategies have massive drawdowns ($350K-$417K)
+- Apex max drawdown is $2,500 - instant failure for high-DD strategies
+
+### The Solution
+
+Trade smaller contract sizes (micros) to reduce drawdowns proportionally:
+
+| Contract Size | Interpretation | Fee/Trade | DD Reduction |
+|---------------|----------------|-----------|--------------|
+| 0.1 | 1 micro | $0.52 | 10x |
+| 0.2 | 2 micros | $1.04 | 5x |
+| 0.5 | 5 micros | $2.60 | 2x |
+| 1.0 | 1 full | $1.55 | 1x |
+| 2.0 | 2 full | $3.10 | 0.5x |
+
+### Configuration
+
+```env
+# V3.14: Contract Size Exploration
+RALPH_CONTRACT_SIZE_EXPLORATION=true
+RALPH_CONTRACT_SIZES=0.1,0.2,0.5,1.0,2.0
+```
+
+### Technical Changes
+
+| File | Change |
+|------|--------|
+| `engine/src/config.py` | `ralph_contract_size_exploration`, `ralph_contract_sizes` |
+| `engine/src/learning/bayesian.py` | `contract_size` as categorical hyperparameter |
+| `engine/src/core/apex.py` | `calculate_fee_for_contract_size()`, `scale_trades_for_contract_size()` |
+| `engine/src/database/models.py` | `contract_size` column on runs/winners |
+| `scripts/migrate_v3-14_contract_size.sql` | DB migration |
+| `scripts/retrospective_contract_sizing.py` | Parallel analysis of existing runs |
+
+### Retrospective Analysis Results
+
+Found 20 new diverse winners from existing runs at fractional sizes:
+
+| Strategy | Count | Avg Contract Size |
+|----------|-------|-------------------|
+| mr | 8 | 0.43 |
+| donchian | 5 | 0.50 |
+| trend | 4 | 0.43 |
+| orb | 3 | 0.50 |
 
 ---
 

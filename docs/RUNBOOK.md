@@ -819,8 +819,140 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 | VPS Hostname | dora |
 | Project Path | ~/live/ralph-trades-v3 |
 | Python venv | engine/.venv |
-| Log File | /tmp/ralph-coordinator.log |
+| Log File | engine/engine.log |
 | DB Host | localhost:5432 |
 | DB Name | ralph |
 | DB User | ralph |
 | DB Password | ralph |
+| Sudo Password | Ask Jonathan (stored in DORA memory) |
+
+---
+
+## Systemd Service Management
+
+The engine runs as a systemd service with `Restart=always`. This means:
+- Killing processes manually will cause them to respawn in 10 seconds
+- Must use `systemctl stop` to properly stop the engine
+- Must use `systemctl disable` to prevent auto-start on boot
+
+### Properly Stopping the Engine
+
+```bash
+# Stop AND prevent restart (for maintenance/upgrades)
+echo 'PASSWORD' | sudo -S systemctl stop ralph-engine
+echo 'PASSWORD' | sudo -S systemctl disable ralph-engine
+
+# Just stop (will restart on reboot)
+echo 'PASSWORD' | sudo -S systemctl stop ralph-engine
+```
+
+### Re-enabling After Maintenance
+
+```bash
+echo 'PASSWORD' | sudo -S systemctl enable ralph-engine
+echo 'PASSWORD' | sudo -S systemctl start ralph-engine
+```
+
+### Service File Location
+
+`/etc/systemd/system/ralph-engine.service`
+
+Key settings:
+- `Restart=always` - Auto-restart on crash
+- `RestartSec=10` - Wait 10s before restart
+- `MemoryMax=7G` - Memory limit
+- `Nice=5` - Lower priority than system processes
+
+---
+
+## Database Backup & Restore
+
+### Database Size Reference
+
+| Table | Typical Size | Notes |
+|-------|--------------|-------|
+| runs | 15 GB | Largest table, all run history |
+| optimizer_state | 40 MB | Bayesian optimizer states |
+| winners | 400 KB | Winning strategies |
+| Total DB | ~15 GB | Mostly the runs table |
+
+### Backup Procedure
+
+```bash
+# Full backup (takes 30-50 minutes, outputs ~12GB compressed)
+ssh dora "mkdir -p ~/live/backups && PGPASSWORD=ralph pg_dump -h localhost -U ralph ralph | gzip > ~/live/backups/ralph_backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+
+# Check backup progress
+ssh dora "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
+```
+
+**Note:** The backup will sync to Mac/Jarvis via Syncthing automatically (~/live/backups is synced).
+
+### Restore Procedure
+
+```bash
+# Stop engine first
+sudo systemctl stop ralph-engine
+
+# Restore (will take 30+ minutes)
+ssh dora "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSWORD=ralph psql -h localhost -U ralph ralph"
+
+# Restart engine
+sudo systemctl start ralph-engine
+```
+
+---
+
+## V3.14.0 Deployment Notes (Fractional Contract Sizing)
+
+V3.14 adds contract size as a Bayesian hyperparameter to improve strategy diversity.
+
+### The Problem Solved
+
+104/106 winners were from `mr` (mean reversion). Other strategies had massive drawdowns ($350K-$417K) exceeding Apex's $2,500 limit.
+
+### The Solution
+
+Trade smaller contract sizes (0.1-2.0 contracts):
+- 0.1 contracts = 1 micro = $0.52 fee/trade
+- 0.5 contracts = 5 micros = $2.60 fee/trade
+- 1.0 contracts = 1 full = $1.55 fee/trade
+
+### Configuration
+
+```env
+# V3.14: Contract Size Exploration
+RALPH_CONTRACT_SIZE_EXPLORATION=true
+RALPH_CONTRACT_SIZES=0.1,0.2,0.5,1.0,2.0
+```
+
+### Database Migration
+
+```bash
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f scripts/migrate_v3-14_contract_size.sql
+```
+
+### Retrospective Analysis Script
+
+Analyzes existing high-drawdown runs at smaller contract sizes:
+
+```bash
+cd ~/live/ralph-trades-v3/engine
+source .venv/bin/activate
+
+# Dry run first
+python ../scripts/retrospective_contract_sizing.py --dry-run --limit 100
+
+# Full run with parallel workers
+python ../scripts/retrospective_contract_sizing.py --limit 5000 --workers 5
+```
+
+### Results from V3.14 Retrospective
+
+| Strategy | Winners Found |
+|----------|---------------|
+| mr | 8 |
+| donchian | 5 |
+| trend | 4 |
+| orb | 3 |
+| **Total** | **20** |
