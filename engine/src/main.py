@@ -1793,11 +1793,13 @@ class RalphEngine:
                     # V3.13: Lowered P2/P3 threshold from 40% to 30% to allow
                     # more scalping/grinder strategies through (they trade often
                     # with small profits, which is better for consistency rules)
-                    p1_viable = p1_pr >= 0.50
+                    # V3.14.2: Changed to P1 OR P2 OR P3, raised P1 threshold to 70%
+                    # This allows phase-specialized strategies while filtering weak P1-only
+                    p1_viable = p1_pr >= 0.70  # Raised from 50% to reduce P1-only flood
                     p2_viable = p2_pr >= 0.30
                     p3_viable = p3_pr >= 0.30
 
-                    is_apex_viable = p1_viable and (p2_viable or p3_viable)
+                    is_apex_viable = p1_viable or p2_viable or p3_viable
 
                     if is_apex_viable:
                         self.save_winner(
