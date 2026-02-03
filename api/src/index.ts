@@ -767,23 +767,26 @@ app.get('/api/runs/:id', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 app.get('/api/bandits', async (c) => {
+  // V3.14.4: Aggregate across regimes for heatmap display
+  // Each strategy-instrument pair should show combined stats
   const bandits = await sql`
     SELECT 
       b.strategy_type_id,
       b.instrument_id,
-      b.regime_id,
-      b.alpha,
-      b.beta,
-      b.total_trials,
-      b.total_wins,
-      b.total_wins::numeric / NULLIF(b.total_trials, 0) * 100 as win_rate,
-      b.last_updated,
-      r.name as regime_name
+      SUM(b.alpha) as alpha,
+      SUM(b.beta) as beta,
+      SUM(b.total_trials) as total_trials,
+      SUM(b.total_wins) as total_wins,
+      CASE 
+        WHEN SUM(b.total_trials) > 0 
+        THEN SUM(b.total_wins)::numeric / SUM(b.total_trials) * 100 
+        ELSE 0 
+      END as win_rate,
+      MAX(b.last_updated) as last_updated
     FROM bandit_weights b
-    LEFT JOIN regimes r ON r.id = b.regime_id
     WHERE b.total_trials > 0
-    ORDER BY b.total_wins DESC
-    LIMIT 100
+    GROUP BY b.strategy_type_id, b.instrument_id
+    ORDER BY total_wins DESC, total_trials DESC
   `;
   
   return c.json(bandits);

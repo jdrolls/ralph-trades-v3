@@ -89,6 +89,10 @@ class Settings(BaseSettings):
         default=200,
         description="Minimum trials per strategy before Thompson Sampling dominates",
     )
+    ralph_min_trials_per_pair: int = Field(
+        default=25,
+        description="V3.14.4: Minimum trials per strategy-instrument pair before TS (ensures coverage)",
+    )
     ralph_phase_gate_threshold: float = Field(
         default=0.30,
         description="Minimum Phase 2/3 pass rate for score gating (0.30 = 30%)",

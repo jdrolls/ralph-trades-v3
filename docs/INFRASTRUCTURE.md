@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.14.3 - February 2026)**
+**Current Architecture (V3.14.4 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -68,60 +68,56 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 4
 
 #### systemd Services
 
-| Service | Level | File | Port |
-|---------|-------|------|------|
-| `ralph-engine.service` | **system** | `/etc/systemd/system/ralph-engine.service` | N/A |
-| `ralph-api.service` | user | `~/.config/systemd/user/ralph-api.service` | 4000 |
-| `ralph-dashboard.service` | user | `~/.config/systemd/user/ralph-dashboard.service` | 3000 |
+> **⚠️ V3.14.4 UPDATE:** All Ralph services now use **user-level** systemd only!
+> The system-level `ralph-engine.service` at `/etc/systemd/system/` is **DISABLED**.
+> Using it causes duplicate processes. See KNOWN_ISSUES.md for details.
 
-**Note:** The engine uses a **system-level** service (requires sudo), while API/Dashboard use user-level services.
+| Service | Level | File | Port | Workers |
+|---------|-------|------|------|---------|
+| `ralph-engine.service` | **user** | `~/.config/systemd/user/ralph-engine.service` | N/A | 16 |
+| `ralph-api.service` | user | `~/.config/systemd/user/ralph-api.service` | 4000 | - |
+| `ralph-dashboard.service` | user | `~/.config/systemd/user/ralph-dashboard.service` | 3000 | - |
+
+**All services use `systemctl --user` (no sudo required).**
 
 #### Managing Services
 
 ```bash
-# Engine (system-level - requires sudo)
-sudo systemctl status ralph-engine
-sudo systemctl restart ralph-engine
-sudo systemctl stop ralph-engine
-journalctl -u ralph-engine -f  # View logs
+# Engine
+systemctl --user status ralph-engine
+systemctl --user restart ralph-engine
+systemctl --user stop ralph-engine
+journalctl --user -u ralph-engine -f  # View logs
 
-# API/Dashboard (user-level)
+# API
 systemctl --user status ralph-api
 systemctl --user restart ralph-api
-systemctl --user stop ralph-api
-journalctl --user -u ralph-api -f  # View logs
+journalctl --user -u ralph-api -f
+
+# Dashboard
+systemctl --user status ralph-dashboard
+systemctl --user restart ralph-dashboard
+journalctl --user -u ralph-dashboard -f
 ```
 
 #### Changing Worker Count
 
-The engine worker count is configured in TWO places (both must match):
+The engine worker count is configured in the user-level systemd service:
 
-1. **systemd service file** (`/etc/systemd/system/ralph-engine.service`):
-   ```bash
-   sudo sed -i 's/--workers [0-9]/--workers 5/g' /etc/systemd/system/ralph-engine.service
-   sudo systemctl daemon-reload
-   sudo systemctl restart ralph-engine
-   ```
+```bash
+# Edit the service file
+nano ~/.config/systemd/user/ralph-engine.service
+# Change: --workers 16 to desired count
 
-2. **mode.json** (`engine/state/mode.json`):
-   ```bash
-   cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
-   {
-     "mode": "discovery",
-     "discovery_workers": 5,
-     "refinement_workers": 0,
-     "auto_robustness": true
-   }
-   EOF
-   ```
+# Reload and restart
+systemctl --user daemon-reload
+systemctl --user restart ralph-engine
+```
 
-The coordinator reads mode.json every 10 seconds and adjusts workers dynamically.
-
-#### Current Configuration (V3.10.1)
-
-- **Workers:** 5 (optimal for 11GB RAM - leaves ~6GB free for API/system)
-- **Memory per worker:** ~1.2GB
-- **Total engine memory:** ~6GB
+**Current Configuration (V3.14.4):**
+- **Workers:** 16 (optimal for 32GB RAM VPS)
+- **Memory per worker:** ~0.5GB
+- **Total engine memory:** ~8GB
 
 ### Legacy Background Processes (NOT recommended)
 

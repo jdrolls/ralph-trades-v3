@@ -43,6 +43,53 @@ ssh dora "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'load
 
 ---
 
+### Understanding Thompson Sampler vs Winners Table (V3.14.4 - NEW)
+
+**Status:** BY DESIGN - Documented for clarity
+
+**Symptom:**
+- Dashboard shows 9 strategies with winners in the Winners table
+- Thompson Sampler heatmap only shows 3 strategies with non-zero weights
+- User confusion: "Why don't all my winners show up in the heatmap?"
+
+**Explanation:**
+The Thompson Sampler (`bandit_weights` table) and Winners table track **different things**:
+
+| Table | Tracks | Purpose |
+|-------|--------|---------|
+| `winners` | All-time winning strategies | Historical record |
+| `bandit_weights` | Wins since last reset | Future strategy selection |
+
+When the bandit is reset (via `TRUNCATE bandit_weights`), the Thompson Sampler starts fresh with uniform priors. Historical winners don't affect future selection because:
+
+1. Old winners may have been found with biased exploration
+2. A clean slate allows fair evaluation of all strategies
+3. The learning algorithm needs fresh data to adapt to any code changes
+
+**When Bandits Get Reset:**
+- After fixing bandit success criteria (V3.14.3)
+- After exploration/exploitation rebalancing changes (V3.11)
+- When strategy parameter schemas change significantly
+- Manual reset via `TRUNCATE bandit_weights`
+
+**Checking Reset History:**
+```sql
+-- Find when bandit was last reset (first entry after truncate)
+SELECT MIN(last_updated) as reset_time FROM bandit_weights;
+
+-- Compare winners before/after
+SELECT 
+    CASE WHEN created_at > (SELECT MIN(last_updated) FROM bandit_weights)
+         THEN 'After reset' ELSE 'Before reset' END as period,
+    strategy_type_id, COUNT(*) as winners
+FROM winners
+GROUP BY 1, 2 ORDER BY 1, 3 DESC;
+```
+
+**This is Normal:** After a reset, the heatmap will be mostly 0% until new winners are discovered. This typically takes a few hours of running.
+
+---
+
 ### Bandit Success Criteria Mismatch (V3.14.3)
 
 **Status:** FIXED in V3.14.3 (2026-02-03)
@@ -268,31 +315,45 @@ GROUP BY strategy_type_id ORDER BY COUNT(*) DESC;
 
 ---
 
-### 0. Dual systemd Service Conflict (V3.10.1)
+### 0. Dual systemd Service Conflict (V3.14.4 - UPDATED)
 
-**Status:** FIXED in V3.10.1 (2026-02-01)
+**Status:** FIXED - System-level service DISABLED
 
 **Original Symptom:**
 - Multiple coordinator processes running with different `--workers` counts
-- Memory usage spiraling (9GB+) causing API OOM kills
-- Dashboard showing zeroes because API was killed
+- 34 processes instead of 17
+- Memory usage spiraling, API OOM kills
 
 **Root Cause:**
 Two systemd services were both running the engine:
-1. **System-level** (`/etc/systemd/system/ralph-engine.service`) - `--workers 6`
-2. **User-level** (`~/.config/systemd/user/ralph-engine.service`) - `--workers 4`
+1. **System-level** (`/etc/systemd/system/ralph-engine.service`) - `--workers 12`, `Restart=always`
+2. **User-level** (`~/.config/systemd/user/ralph-engine.service`) - `--workers 16`
 
-Both services would start on boot, creating duplicate coordinator processes.
+The system-level service had `Restart=always`, so killing workers caused instant respawn.
 
-**Fix:**
-1. Disabled user-level service: `systemctl --user disable ralph-engine`
-2. Updated system-level service to use 5 workers (optimal for 11GB RAM)
-3. Synced `mode.json` to match systemd config
+**Fix (V3.14.4):**
+Disabled the **system-level** service (not user-level as previously documented):
+```bash
+sudo systemctl stop ralph-engine
+sudo systemctl disable ralph-engine
+```
+
+**Current State:**
+- **User-level only:** `systemctl --user restart ralph-engine` (16 workers)
+- **System-level:** DISABLED and should stay that way
+
+**Detection:**
+```bash
+# Check for duplicate processes
+ps aux | grep 'src.coordinator' | grep -v grep | wc -l
+# Should be 17. If 30+, check:
+sudo systemctl status ralph-engine
+```
 
 **Prevention:**
-- Only use system-level `ralph-engine.service` for the engine
-- User-level services for API and Dashboard only
-- Always check both service levels when debugging process issues
+- ALWAYS use `systemctl --user` for ralph-engine
+- NEVER use `sudo systemctl` for ralph-engine
+- See RUNBOOK.md "Starting Engine" for correct procedure
 
 ---
 

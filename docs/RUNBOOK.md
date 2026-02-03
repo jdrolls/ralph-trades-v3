@@ -24,8 +24,10 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 Use this single command to kill all zombie processes and start fresh:
 
 ```bash
-ssh dora "ps aux | grep 'src.coordinator' | grep -v grep | awk '{print \$2}' | xargs -r kill -9 2>/dev/null; sleep 3; cd ~/live/ralph-trades-v3/engine && nohup .venv/bin/python3 -m src.coordinator --workers 5 >> engine.log 2>&1 & sleep 5; ps aux | grep coordinator | grep -v grep | head -3"
+ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine && sleep 5 && ps aux | grep coordinator | grep -v grep | wc -l"
 ```
+
+Expected output: `17` (1 coordinator + 16 workers)
 
 ### Post-Restart Verification Checklist
 
@@ -34,7 +36,7 @@ After any restart, verify these items:
 ```bash
 # 1. Check processes running (should see coordinator + workers)
 ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
-# Expected: 6-7 (1 coordinator + 5 workers + possible forks)
+# Expected: 17 (1 coordinator + 16 workers)
 
 # 2. Check strategy count loaded
 ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep loaded_strategy_types"
@@ -47,32 +49,40 @@ ssh dora "tail -20 ~/live/ralph-trades-v3/engine/engine.log | grep run_started"
 # 4. Check for errors
 ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep -i error"
 # Expected: No critical errors
+
+# 5. Check for duplicate services (CRITICAL - prevents zombie issue)
+ssh dora "sudo systemctl status ralph-engine 2>/dev/null | head -3 || echo 'System service not found (good)'"
+# Expected: "System service not found" OR "inactive (dead)"
 ```
 
 ---
 
 ## Starting Engine
 
-**Option 1: User-level Systemd (Recommended)**
+**User-level Systemd (Standard Method)**
 ```bash
 ssh dora "systemctl --user restart ralph-engine"
 ```
 
-**Option 2: Interactive SSH (Manual)**
+**Manual Fallback (if systemd fails)**
 ```bash
 ssh dora
 cd ~/live/ralph-trades-v3/engine
 pkill -9 -f 'src.coordinator'  # Stop if running
-nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
 ```
 
-**Option 3: System-level Systemd (requires sudo password)**
-```bash
-ssh dora
-sudo systemctl restart ralph-engine
-```
+> **⚠️ WARNING: NEVER use system-level systemd (`sudo systemctl`) for ralph-engine!**
+> 
+> A system-level service exists at `/etc/systemd/system/ralph-engine.service` but is **DISABLED**.
+> Using it creates duplicate processes that consume double memory and cause zombie workers.
+> 
+> **Always use:** `systemctl --user` (no sudo)
+> 
+> If you see 30+ processes instead of 17, check: `sudo systemctl status ralph-engine`
+> If it's running, disable it: `sudo systemctl stop ralph-engine && sudo systemctl disable ralph-engine`
 
-**Note:** User-level systemd (`systemctl --user`) does NOT require a password and is preferred for AI agents.
+**Note:** User-level systemd does NOT require a password and is preferred for AI agents. Current config: 16 workers.
 
 ---
 

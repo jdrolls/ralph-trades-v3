@@ -161,6 +161,41 @@ INSERT INTO strategy_types (
 - [ ] Bayesian optimizer can suggest parameters
 - [ ] Dashboard shows strategy in heatmap rows
 
+### Automatic Exploration (V3.14.4)
+
+**Important:** When you add a new strategy, the engine automatically prioritizes exploring it.
+
+The per-pair exploration floor (default: 25 trials per strategy-instrument pair) ensures:
+1. New strategies start with 0 trials on all instruments
+2. The engine prioritizes running new strategy-instrument pairs until each has 25 trials
+3. Only after all pairs reach 25 trials does Thompson Sampling take over
+
+**What this means for you:**
+- No manual intervention needed after adding a strategy
+- The engine will automatically run ~625 trials (25 instruments × 25 trials) before TS kicks in
+- At ~18 runs/min, expect ~35 minutes of exploration for the new strategy
+- During this time, the new strategy gets fair coverage across all instruments
+
+**To monitor exploration progress:**
+```sql
+-- Check new strategy's pair coverage
+SELECT instrument_id, COUNT(*) as runs
+FROM runs
+WHERE strategy_type_id = 'your_strategy'
+GROUP BY instrument_id
+ORDER BY runs ASC;
+
+-- Check how many pairs are under 25 trials
+SELECT COUNT(*) as pairs_under_25
+FROM (
+    SELECT strategy_type_id, instrument_id, COUNT(*) as runs
+    FROM runs
+    WHERE strategy_type_id = 'your_strategy'
+    GROUP BY strategy_type_id, instrument_id
+) p
+WHERE runs < 25;
+```
+
 ---
 
 ## Adding a Multi-Timeframe Strategy
@@ -629,6 +664,41 @@ Ensure the DataBento client knows how to fetch data for this symbol. Update `ins
 - [ ] Dashboard shows instrument in dropdown
 - [ ] Backtest can fetch data for this instrument
 - [ ] Heatmap includes new instrument column
+
+### Automatic Exploration (V3.14.4)
+
+**Important:** When you add a new instrument, the engine automatically prioritizes exploring it.
+
+The per-pair exploration floor (default: 25 trials per strategy-instrument pair) ensures:
+1. New instruments start with 0 trials for all strategies
+2. The engine prioritizes running new strategy-instrument pairs until each has 25 trials
+3. Only after all pairs reach 25 trials does Thompson Sampling take over
+
+**What this means for you:**
+- No manual intervention needed after adding an instrument
+- The engine will automatically run ~350 trials (14 strategies × 25 trials) before TS kicks in
+- At ~18 runs/min, expect ~20 minutes of exploration for the new instrument
+- During this time, all strategies get fair coverage on the new instrument
+
+**To monitor exploration progress:**
+```sql
+-- Check new instrument's pair coverage
+SELECT strategy_type_id, COUNT(*) as runs
+FROM runs
+WHERE instrument_id = 'YOUR_INSTRUMENT.v.0'
+GROUP BY strategy_type_id
+ORDER BY runs ASC;
+
+-- Check how many pairs are under 25 trials
+SELECT COUNT(*) as pairs_under_25
+FROM (
+    SELECT strategy_type_id, instrument_id, COUNT(*) as runs
+    FROM runs
+    WHERE instrument_id = 'YOUR_INSTRUMENT.v.0'
+    GROUP BY strategy_type_id, instrument_id
+) p
+WHERE runs < 25;
+```
 
 ---
 

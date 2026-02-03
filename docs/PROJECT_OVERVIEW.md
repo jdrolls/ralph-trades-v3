@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.14.3 (Bandit & Optimizer Fixes)
+**Version:** V3.14.4 (Per-Pair Exploration Floor)
 
 ---
 

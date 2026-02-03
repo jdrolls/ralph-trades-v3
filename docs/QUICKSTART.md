@@ -21,12 +21,12 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.14.3 (Bandit & Optimizer Fixes) |
+| Version | V3.14.4 (Per-Pair Exploration Floor) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
-| Engine Workers | 12 parallel |
+| Engine Workers | 16 parallel |
 | Run Distribution | 41% fast (<1s), 24% medium, 35% full Apex |
-| Throughput | ~14 runs/minute (~864/hour) |
+| Throughput | ~18 runs/minute (~1,080/hour) |
 
 ---
 
@@ -179,18 +179,20 @@ WHERE apex_potential_score IS NULL;
 ### Engine stopped
 **Check status:**
 ```bash
-ssh dora "systemctl status ralph-engine"
+ssh dora "systemctl --user status ralph-engine"
 ```
 
 **View logs:**
 ```bash
-ssh dora "journalctl -u ralph-engine -n 100"
+ssh dora "journalctl --user -u ralph-engine -n 100"
 ```
 
-**Restart (systemd - Recommended):**
+**Restart (user-level systemd):**
 ```bash
-ssh dora "sudo systemctl restart ralph-engine"
+ssh dora "systemctl --user restart ralph-engine"
 ```
+
+> **⚠️ Never use `sudo systemctl` for ralph-engine!** See KNOWN_ISSUES.md for why.
 
 ### Timeframe data not showing (V3.8)
 **Cause:** Migration not run

@@ -1,4 +1,4 @@
-# Ralph Trades V3.14.3 Documentation Index
+# Ralph Trades V3.14.4 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,23 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.14.4 Features (Per-Pair Exploration Floor)
+
+**NEW:** Exploration now ensures every strategy-instrument pair gets 25 trials before Thompson Sampling takes over.
+
+| Feature | Description |
+|---------|-------------|
+| **Per-pair minimum** | 25 trials per strategy × instrument pair (was 200 global per strategy) |
+| **Auto-exploration** | New strategies/instruments automatically prioritized |
+| **Better coverage** | 14 strategies × 25 instruments = 350 pairs, each fully explored |
+
+**Also in V3.14.4:**
+- Fixed duplicate systemd service causing zombie workers
+- Updated RUNBOOK.md: user-level systemd only, 16 workers
+- Added Thompson Sampler vs Winners explanation to KNOWN_ISSUES.md
 
 ---
 

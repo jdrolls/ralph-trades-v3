@@ -1,10 +1,10 @@
-# Ralph Trades V3.14.3 - AI Agent Entry Point
+# Ralph Trades V3.14.4 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.14.3 (Bandit & Optimizer Fixes)  
+> **Version:** 3.14.4 (Per-Pair Exploration Floor)  
 > **Updated:** 2026-02-03  
-> **Status:** DEPLOYED - Bandit learning correctly, optimizer states clean
+> **Status:** DEPLOYED - Per-pair exploration ensures thorough coverage
 
 ---
 
@@ -501,7 +501,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.14.3** | 2026-02-03 | **Bandit & Optimizer Fixes** - Fixed dimension mismatch errors, aligned bandit success criteria |
+| **V3.14.4** | 2026-02-03 | **Per-Pair Exploration Floor** - 25 trials per strategy-instrument pair before Thompson Sampling |
+| V3.14.3 | 2026-02-03 | Bandit & Optimizer Fixes - Fixed dimension mismatch errors, aligned bandit success criteria |
 | V3.14.0 | 2026-02-03 | Fractional Contract Sizing - contract_size as Bayesian hyperparameter |
 | V3.13.0 | 2026-02-02 | Scalping Suite - 5 high-frequency strategies for P2/P3 consistency |
 | V3.12.0 | 2026-02-01 | Timeframe Bug Fix - All 9 strategies now respect base_timeframe parameter |

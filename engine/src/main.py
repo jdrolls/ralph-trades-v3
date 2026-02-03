@@ -363,12 +363,14 @@ class RalphEngine:
         regime_id: int,
     ) -> str:
         """
-        V3.11: Strategy selection with exploration floor.
+        V3.14.4: Strategy selection with per-pair exploration floor.
 
-        Breaks the rich-get-richer feedback loop by:
-        1. Forcing exploration of under-explored strategies first
-        2. Using epsilon-greedy random selection
-        3. Then falling back to Thompson Sampling
+        Ensures every strategy-instrument pair gets sufficient trials before
+        Thompson Sampling can deprioritize it. This prevents "lucky starvation"
+        where a profitable combination is never discovered due to random chance.
+
+        The per-pair minimum (default 25) implicitly satisfies the global minimum
+        (25 pairs × 25 instruments = 625 trials per strategy > 200 global minimum).
 
         Args:
             available_strategies: List of strategy type IDs
@@ -379,33 +381,33 @@ class RalphEngine:
             Selected strategy_type_id
         """
         settings = self.settings
+        min_per_pair = settings.ralph_min_trials_per_pair
 
-        # Step 1: Check which strategies are under-explored
-        min_trials = settings.ralph_min_trials_per_strategy
-        trial_counts = {}
+        # Step 1: Find strategies under-explored FOR THIS INSTRUMENT
+        under_explored = []
+        pair_counts = {}
 
         for s_id in available_strategies:
-            # Count trials across ALL instruments/regimes for this strategy type
-            # This ensures we explore each strategy type sufficiently
-            trial_counts[s_id] = self._count_strategy_trials(s_id)
-
-        under_explored = [
-            s_id for s_id, count in trial_counts.items() if count < min_trials
-        ]
+            count = self._count_pair_trials(s_id, instrument_id)
+            pair_counts[s_id] = count
+            if count < min_per_pair:
+                under_explored.append(s_id)
 
         if under_explored:
-            # Force exploration of under-explored strategies
+            # Force exploration of under-explored pairs for this instrument
             selected = random.choice(under_explored)
             log.debug(
-                "exploration_floor_selected",
+                "pair_exploration_selected",
                 strategy=selected,
-                trials=trial_counts[selected],
-                min_required=min_trials,
+                instrument=instrument_id,
+                pair_trials=pair_counts[selected],
+                min_required=min_per_pair,
                 under_explored_count=len(under_explored),
             )
             return selected
 
-        # Step 2: Use Thompson Sampling with epsilon-greedy exploration
+        # Step 2: All pairs for this instrument have sufficient coverage
+        # Use Thompson Sampling with epsilon-greedy exploration
         return self.bandit.select_strategy(
             instrument_id=instrument_id,
             regime_id=regime_id,
@@ -419,10 +421,32 @@ class RalphEngine:
 
         This provides a global exploration floor, ensuring each strategy type
         gets sufficient exploration before Thompson Sampling dominates.
+
+        Note: With V3.14.4 per-pair minimum of 25, this is largely superseded
+        (25 pairs × 25 instruments = 625 > 200 global minimum).
         """
         with get_db() as db:
             count = (
                 db.query(Run).filter(Run.strategy_type_id == strategy_type_id).count()
+            )
+        return count
+
+    def _count_pair_trials(self, strategy_type_id: str, instrument_id: str) -> int:
+        """
+        V3.14.4: Count trials for a specific strategy-instrument pair.
+
+        Ensures every pair gets sufficient exploration before Thompson Sampling
+        can deprioritize it. This prevents "lucky starvation" where a profitable
+        strategy-instrument combination is never tested due to random chance.
+        """
+        with get_db() as db:
+            count = (
+                db.query(Run)
+                .filter(
+                    Run.strategy_type_id == strategy_type_id,
+                    Run.instrument_id == instrument_id,
+                )
+                .count()
             )
         return count
 
