@@ -1650,6 +1650,10 @@ class RalphEngine:
                         result["optimization_score"] = 0.0
                         result["dsr_confidence"] = 1.0
                         result["phase_weights"] = None
+                        # V3.14.1: Ensure tradeable_days is set even on exception
+                        if "tradeable_days_in_backtest" not in result:
+                            result["tradeable_days_in_backtest"] = 0
+                            result["trades_per_tradeable_day"] = 0.0
                 else:
                     result["apex"] = None
                     result["apex_best_phase"] = None
@@ -1661,6 +1665,9 @@ class RalphEngine:
                     result["optimization_score"] = 0.0
                     result["dsr_confidence"] = 1.0
                     result["phase_weights"] = None
+                    # V3.14.1: Ensure tradeable_days is set for no-trades case
+                    result["tradeable_days_in_backtest"] = 0
+                    result["trades_per_tradeable_day"] = 0.0
 
                 # 9. Evaluate - NEW: Use Apex pass rate as primary filter
                 sharpe = result.get("sharpe_ratio", 0)
