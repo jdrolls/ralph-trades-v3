@@ -1745,18 +1745,18 @@ app.get('/api/learning/activity', async (c) => {
 
 // Enhanced stats with score distribution (V3.4.5 - Enhanced histogram with percentages)
 app.get('/api/stats/enhanced', async (c) => {
-  // Use apex_potential_score for V3.3 compatibility (VPS has V3.4 with optimization_score)
+  // V3.14.1: Removed apex_potential_score filter - show all runs
   try {
     const [stats, distribution, topPerformers, improvement] = await Promise.all([
       sql`
         SELECT 
-          (SELECT COUNT(*) FROM runs WHERE apex_potential_score IS NOT NULL) as total_runs,
-          (SELECT MAX(apex_phase1_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase1_pass_rate,
-          (SELECT MAX(apex_phase2_pr90) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase2_pass_rate,
-          (SELECT MAX(apex_phase3_pr365) FROM runs WHERE apex_potential_score IS NOT NULL) as apex_phase3_pass_rate,
+          (SELECT COUNT(*) FROM runs) as total_runs,
+          (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
+          (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
+          (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
           (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
-          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND apex_potential_score IS NOT NULL) as total_winners,
-          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND apex_potential_score IS NOT NULL) as runs_today,
+          (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
+          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
           (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_score,
           (SELECT MAX(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as max_score,
           (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as median_score
