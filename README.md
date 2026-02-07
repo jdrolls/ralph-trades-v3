@@ -84,7 +84,7 @@ cd engine && source .venv/bin/activate && python -m src.main
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
 │  │   BRAIN     │    │   ENGINE    │    │      ORACLE         │  │
 │  │ (PostgreSQL)│◄──►│  (Python)   │◄──►│  - Regime Detector  │  │
-│  │             │    │  5 workers  │    │  - Thompson Sampler │  │
+│  │             │    │  16 workers │    │  - Thompson Sampler │  │
 │  │ Port: 5432  │    │             │    │  - Bayesian Opt     │  │
 │  └─────────────┘    └──────┬──────┘    │  - Apex Simulator   │  │
 │                            │           └─────────────────────┘  │

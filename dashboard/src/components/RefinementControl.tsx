@@ -52,10 +52,8 @@ export default function RefinementControl() {
     setActionLoading(true);
     setMessage(null);
     try {
-      const result = await api.startRefinement({
-        discovery_workers: 2,
-        refinement_workers: 2,
-      });
+      // Let the API use its defaults (4 discovery + 12 refinement = 16 total)
+      const result = await api.startRefinement({});
       if (result.success) {
         setMessage({ type: 'success', text: 'Refinement mode started. Workers adjusting...' });
         await loadData();
@@ -73,9 +71,8 @@ export default function RefinementControl() {
     setActionLoading(true);
     setMessage(null);
     try {
-      const result = await api.stopRefinement({
-        discovery_workers: 5,
-      });
+      // Let the API use its default (16 discovery workers)
+      const result = await api.stopRefinement({});
       if (result.success) {
         setMessage({ type: 'success', text: 'Discovery mode resumed. Workers adjusting...' });
         await loadData();
@@ -204,7 +201,7 @@ export default function RefinementControl() {
       <div className="mt-4 text-xs text-ralph-muted">
         <p>
           <strong>Refinement mode</strong> validates pending winners by testing parameter sensitivity.
-          Discovery workers are reduced to 2 to free CPU for refinement.
+          Discovery workers are reduced to 4 to free CPU for refinement.
         </p>
       </div>
     </div>

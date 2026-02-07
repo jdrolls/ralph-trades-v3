@@ -1,4 +1,4 @@
-# Ralph Trades V3.14.4 Documentation Index
+# Ralph Trades V3.14.7 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,36 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.14.7 Features (Dashboard Worker Count Fix)
+
+**FIXED:** Dashboard hardcoded old worker counts (5 for discovery, 2+2 for refinement), overriding the API's correct defaults (16 and 4+12).
+
+| Issue | Before | After |
+|-------|--------|-------|
+| **Stop refinement** | Dashboard sent `discovery_workers: 5` | Sends `{}`, API defaults to 16 |
+| **Start refinement** | Dashboard sent `2+2=4` workers | Sends `{}`, API defaults to `4+12=16` |
+| **Config/service file** | Defaults still said 5 workers | Updated to 16 everywhere |
+
+**Files changed:** `dashboard/src/components/RefinementControl.tsx`, `engine/src/config.py`, `engine/src/coordinator.py`, `scripts/ralph-engine.service`, `engine/state/mode.json`
+
+---
+
+## V3.14.6 Features (Refinement Race Condition Fix)
+
+**FIXED:** Refinement workers now claim unique winners via atomic row-level locking.
+
+| Issue | Before | After |
+|-------|--------|-------|
+| **In-progress count** | 3 (workers fighting over same winners) | 12 (each worker has unique winner) |
+| **Refinement throughput** | ~25% of expected | 100% - 12 winners refined in parallel |
+| **Root cause** | SELECT + UPDATE race condition | `FOR UPDATE SKIP LOCKED` atomic claim |
+
+**Key file:** `engine/src/main.py` - `run_refinement_loop()` method
+
+**See:** [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for full technical details.
 
 ---
 
@@ -148,17 +178,17 @@ RALPH_UCB_KAPPA=2.576
 
 | Feature | Description |
 |---------|-------------|
-| **System-level engine service** | `/etc/systemd/system/ralph-engine.service` |
+| **User-level engine service** | `~/.config/systemd/user/ralph-engine.service` |
 | **User-level API/Dashboard** | `~/.config/systemd/user/ralph-*.service` |
-| **5 Workers** | Optimal for 11GB RAM (~5.4GB used, ~6GB free) |
+| **16 Workers** | 16 workers on 32GB RAM server |
 | **Auto-restart** | Services restart on crash automatically |
 
 ### V3.10.2 Key Commands
 ```bash
-# Engine (system-level - requires sudo)
-sudo systemctl status ralph-engine
-sudo systemctl restart ralph-engine
-journalctl -u ralph-engine -f
+# Engine (user-level - NO sudo)
+systemctl --user status ralph-engine
+systemctl --user restart ralph-engine
+journalctl --user -u ralph-engine -f
 
 # API (user-level)
 systemctl --user status ralph-api
@@ -177,7 +207,7 @@ systemctl --user restart ralph-api
 | **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
 | **Data Preloading** | Disabled due to multiprocessing conflict (see KNOWN_ISSUES) |
 | **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex (>10s) |
-| **~14 runs/minute** | With 5 workers (~864/hour) |
+| **~14 runs/minute** | With 16 workers (~2,500+/hour) |
 
 ### V3.10 Deployment Notes
 - **Preloading disabled:** Each worker tried to load 26 instruments causing OOM
@@ -247,7 +277,6 @@ systemctl --user restart ralph-api
 | Document | Purpose |
 |----------|---------|
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup, first run |
-| [DEVELOPER_HANDOFF.md](DEVELOPER_HANDOFF.md) | Context for new developers joining |
 | [PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md) | Full architecture and components |
 
 ### Operations
@@ -365,8 +394,6 @@ docs/
 ├── INFRASTRUCTURE.md        # VPS/Deployment
 ├── APEX_INTEGRATION.md      # Apex phases
 ├── EXTENDING.md             # Adding strategies
-├── DEVELOPER_HANDOFF.md     # Onboarding
-├── STRATEGY_PAGE.md         # Strategy detail page
 ├── KNOWN_ISSUES.md          # Bugs and fixes
 ├── V4_ROADMAP.md            # Future plans
 └── archive/

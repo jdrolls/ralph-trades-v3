@@ -57,6 +57,7 @@ The primary table. Every run (pass or fail) is recorded here.
 | `apex_best_contracts` | integer | Optimal contract size |
 | `base_timeframe` | varchar(10) | **V3.8** Base timeframe used (1m, 5m, 15m) |
 | `required_timeframes` | text[] | **V3.8** Array of timeframes used by strategy |
+| `contract_size` | real | **V3.14** Contract size multiplier (0.1=1 micro, 1.0=1 full) |
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
@@ -383,6 +384,18 @@ Format: `{SYMBOL}.v.0`
 | bb_squeeze | Bollinger Squeeze | volatility | BB inside Keltner squeeze release (V3.5) |
 | stoch_pop | Stochastic Pop | momentum | Stochastic crossover from oversold/overbought (V3.5) |
 | session_mom | Session Momentum | time_based | Asian/London session momentum (V3.5) |
+
+#### V3.13 Scalping Suite (5 strategies)
+
+| ID | Name | Category | Description |
+|----|------|----------|-------------|
+| rsi_bounce | RSI Bounce | mean_reversion | RSI extremes + ATR bands + rejection candle (V3.13) |
+| vwap_bands | VWAP Bands | mean_reversion | VWAP deviation bands + RSI confirmation (V3.13) |
+| micro_scalp | Micro Scalp | trend_following | EMA trend + RSI pullback entry (V3.13) |
+| bb_fade | Bollinger Fade | mean_reversion | Bollinger Band touch fade (V3.13) |
+| grid_scalp | Grid Scalp | mean_reversion | Range grid trading (V3.13) |
+
+**Total: 15 strategies** (10 original + 5 scalping)
 
 **Note:** NinjaScript generator uses `stochastic_pop` but engine uses `stoch_pop`. Handle this mismatch in exports.
 

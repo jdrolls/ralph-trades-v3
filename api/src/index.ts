@@ -14,7 +14,7 @@ app.use('*', cors());
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', version: '3.11.1' }));
+app.get('/health', (c) => c.json({ status: 'ok', version: '3.14.7' }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STATS
@@ -255,7 +255,7 @@ app.get('/api/export/report/:id', async (c) => {
     // Export Metadata
     export_metadata: {
       exported_at: new Date().toISOString(),
-      ralph_version: '3.5.1',
+      ralph_version: '3.14.7',
     }
   };
   
@@ -439,7 +439,7 @@ using NinjaTrader.NinjaScript.DrawingTools;
 namespace NinjaTrader.NinjaScript.Strategies
 {
     /// <summary>
-    /// Ralph Trades V3.5 - Auto-Generated Strategy
+    /// Ralph Trades V3.14 - Auto-Generated Strategy
     /// Strategy: ${strategyType}
     /// Instrument: ${instrument}
     /// Generated: ${new Date().toISOString()}
@@ -1863,14 +1863,14 @@ app.get('/api/engine/mode', async (c) => {
     // Default mode
     return c.json({ 
       mode: 'discovery', 
-      discovery_workers: 5, 
+      discovery_workers: 16, 
       refinement_workers: 0,
       last_update: null 
     });
   } catch (e) {
     return c.json({ 
       mode: 'discovery', 
-      discovery_workers: 5, 
+      discovery_workers: 16, 
       refinement_workers: 0,
       error: String(e) 
     });
@@ -1881,8 +1881,8 @@ app.get('/api/engine/mode', async (c) => {
 app.post('/api/refinement/start', async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
-    const discoveryWorkers = body.discovery_workers ?? 2;  // Default: keep 2 discovery
-    const refinementWorkers = body.refinement_workers ?? 2; // Default: 2 refinement
+    const discoveryWorkers = body.discovery_workers ?? 4;  // Default: keep 4 discovery
+    const refinementWorkers = body.refinement_workers ?? 12; // Default: 12 refinement (16 total)
     
     const modeData = {
       mode: 'refinement',
@@ -1926,7 +1926,7 @@ app.post('/api/refinement/start', async (c) => {
 app.post('/api/refinement/stop', async (c) => {
   try {
     const body = await c.req.json().catch(() => ({}));
-    const discoveryWorkers = body.discovery_workers ?? 5;  // Default: back to 5
+    const discoveryWorkers = body.discovery_workers ?? 16;  // Default: back to 16
     
     // V3.14.3: Set auto_robustness: false to prevent engine from overriding manual stop
     const modeData = {

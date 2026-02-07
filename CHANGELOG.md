@@ -1,5 +1,89 @@
 # Ralph Trades V3 - Changelog
 
+## [3.14.7] - 2026-02-07 - Dashboard Worker Count Fix
+
+### Fixed
+- **Dashboard sends `{}` to API** - `RefinementControl.tsx` was hardcoding old worker counts (`discovery_workers: 5` for stop, `2+2` for start), bypassing API defaults. Now sends empty body so API defaults apply.
+- **Info text corrected** - "reduced to 2" changed to "reduced to 4" in refinement controls
+
+### Changed
+- `engine/src/config.py` - Default `ralph_workers` from 5 to 16
+- `engine/src/coordinator.py` - Default `n_workers` from 5 to 16
+- `scripts/ralph-engine.service` - `--workers 16`, `MemoryMax=20G`
+- `engine/state/mode.json` - `discovery_workers` from 5 to 16
+
+### Documentation
+- Updated 30+ stale references across 10 files (worker counts, systemd commands)
+
+---
+
+## [3.14.6] - 2026-02-05 - Refinement Race Condition Fix
+
+### Fixed
+- **Atomic winner claiming** - Refinement workers now use `FOR UPDATE SKIP LOCKED` to claim unique winners
+- **12 parallel refinements** - All 12 refinement workers process different winners simultaneously (was 3 due to race condition)
+
+---
+
+## [3.14.5] - 2026-02-04 - API Worker Count Fix
+
+### Fixed
+- **API default worker counts** - Corrected to 4 discovery + 12 refinement (was 2+2)
+- **Stop refinement** - Now correctly restores 16 discovery workers (was 5)
+
+---
+
+## [3.14.4] - 2026-02-03 - Per-Pair Exploration Floor
+
+### Changed
+- **25 trials per strategy-instrument pair** before Thompson Sampling dominates
+- Ensures every pair gets minimum exploration regardless of overall strategy performance
+
+---
+
+## [3.14.3] - 2026-02-03 - Bandit & Optimizer Fixes
+
+### Fixed
+- **Dimension mismatch errors** in Bayesian optimizer resolved
+- **Bandit success criteria** aligned with actual winner criteria
+
+---
+
+## [3.14.0] - 2026-02-03 - Fractional Contract Sizing
+
+### Added
+- **`contract_size` as Bayesian hyperparameter** - Values: 0.1, 0.2, 0.5, 1.0, 2.0
+- **Micro contract support** - 0.1 = 1 micro, 0.2 = 2 micros, etc.
+- **Fee calculation** - `calculate_fee_for_contract_size()` handles different fee structures
+- **Trade scaling** - `scale_trades_for_contract_size()` adjusts P&L and drawdown proportionally
+- **Retrospective analysis** - Found 20 new diverse winners at fractional sizes from existing runs
+
+### Changed
+- `contract_size` column added to runs and winners tables
+- Database migration: `scripts/migrate_v3-14_contract_size.sql`
+
+---
+
+## [3.13.0] - 2026-02-02 - Scalping Suite
+
+### Added
+5 new high-frequency strategies designed for Phase 2/3 consistency:
+
+| Strategy | Type | Trades/Day | Description |
+|----------|------|------------|-------------|
+| `rsi_bounce` | mean_reversion | 20-40 | RSI extremes + ATR bands + rejection |
+| `vwap_bands` | mean_reversion | 10-20 | VWAP deviation + RSI confirmation |
+| `micro_scalp` | trend_following | 15-30 | EMA trend + RSI pullback |
+| `bb_fade` | mean_reversion | 15-25 | Bollinger Band touch fade |
+| `grid_scalp` | mean_reversion | 30-50+ | Range grid trading |
+
+### Changed
+- **Strategy count:** 10 → 15
+- All new strategies use Numba-accelerated indicators
+- Database: New strategy_types rows seeded
+
+---
+
 ## [3.12.0] - 2026-02-01 - CRITICAL Timeframe Bug Fix
 
 ### 🚨 Critical Fix: All Strategies Now Respect base_timeframe
@@ -129,6 +213,8 @@ RALPH_UCB_KAPPA=2.576
 | Memory per worker | ~1.2GB |
 | Total engine memory | ~5.4GB |
 | Available memory | ~6GB |
+
+> **Note:** Memory profile above was for the original 11GB RAM server. After upgrade to 32GB RAM (V3.14.4+), workers run at 16 with ~0.5GB/worker (COW memory sharing from V3.10.1 preloading fix).
 
 ---
 
@@ -469,6 +555,6 @@ Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustnes
 
 ---
 
-**Current Version:** 3.11.2  
-**Status:** ✅ Live & Operational  
-**Date:** 2026-02-01
+**Current Version:** 3.14.7  
+**Status:** Live & Operational  
+**Date:** 2026-02-07

@@ -1,7 +1,7 @@
 # Ralph Trades V3 - API Reference
 
 **Base URL:** `http://localhost:4000` (VPS) or `http://38.247.148.8:4000` (External)  
-**Current Version:** 3.11.1
+**Current Version:** 3.14.7
 
 ---
 
@@ -19,9 +19,9 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 2. [Engine Control](#engine-control)
 3. [Leaderboard](#leaderboard) (Primary endpoint)
 4. [Category Leaderboard](#category-leaderboard) (V3.6)
-5. [Winners](#winners) (V3.8: includes timeframe fields)
+5. [Winners](#winners) (V3.8: includes timeframe fields, V3.14: includes contract_size)
 6. [Exports](#exports) (V3.5.1)
-7. [Refinement](#refinement) (V3.11.1: adds orphan cleanup)
+7. [Refinement](#refinement) (V3.14.5: correct worker counts, V3.14.6: atomic claims)
 8. [Heatmap](#heatmap)
 9. [Apex Phases](#apex-phases)
 10. [Learning Analytics](#learning-analytics)
@@ -126,7 +126,7 @@ Get current engine mode (discovery vs refinement).
 ```json
 {
   "mode": "discovery",
-  "discovery_workers": 5,
+  "discovery_workers": 16,
   "refinement_workers": 0,
   "last_update": "2026-01-25T10:30:00Z"
 }
@@ -608,8 +608,8 @@ Start refinement mode (adjusts worker allocation).
 **Request Body:**
 ```json
 {
-  "discovery_workers": 2,
-  "refinement_workers": 2
+  "discovery_workers": 4,
+  "refinement_workers": 12
 }
 ```
 

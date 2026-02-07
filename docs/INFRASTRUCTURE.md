@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.14.4 - February 2026)**
+**Current Architecture (V3.14.7 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -114,7 +114,7 @@ systemctl --user daemon-reload
 systemctl --user restart ralph-engine
 ```
 
-**Current Configuration (V3.14.4):**
+**Current Configuration (V3.14.7):**
 - **Workers:** 16 (optimal for 32GB RAM VPS)
 - **Memory per worker:** ~0.5GB
 - **Total engine memory:** ~8GB
@@ -133,7 +133,7 @@ nohup ~/.bun/bin/bun run src/index.ts > api.log 2>&1 &
 POSTGRES_PASSWORD='ralph' nohup python3 -m src.main > engine.log 2>&1 &
 
 # Engine (Coordinator - Recommended, auto-refinement)
-POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 5 > engine.log 2>&1 &
+POSTGRES_PASSWORD='ralph' nohup python3 -m src.coordinator --workers 16 > engine.log 2>&1 &
 ```
 
 ### Database Management

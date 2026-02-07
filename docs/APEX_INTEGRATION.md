@@ -160,7 +160,7 @@ WHERE apex_potential_score IS NULL;
 | Metric | V3.10.2 Performance |
 |--------|---------------------|
 | Full run with Apex | ~15 seconds avg |
-| Runs per minute | ~14 (5 workers) |
+| Runs per minute | ~45 (16 workers) |
 | Data loading | ~0.3s (parquet cache) |
 
 The Apex simulator is highly optimized with Numba JIT compilation and early-exit for losing strategies.

@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.14.4 (Per-Pair Exploration Floor)
+**Version:** V3.14.7 (Dashboard Worker Count Fix)
 
 ---
 
@@ -17,7 +17,31 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.13.0 - Scalping Suite (Current)
+### V3.14.7 - Dashboard Worker Count Fix (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Dashboard Fix** | Dashboard sends `{}` to API for mode changes, uses API defaults (16 discovery / 4+12 refinement) |
+| **Engine Default** | Default workers changed from 5 to 16 in config and coordinator |
+| **Service Update** | systemd service updated to `--workers 16`, `MemoryMax=20G` |
+
+### V3.14.6 - Refinement Race Condition Fix
+
+| Feature | Description |
+|---------|-------------|
+| **Atomic Winner Claiming** | Refinement workers now use `FOR UPDATE SKIP LOCKED` to claim unique winners |
+| **12 Parallel Refinements** | All 12 refinement workers now process different winners simultaneously |
+| **4x Throughput** | Was 3 in_progress (race condition), now 12 in_progress |
+
+### V3.14.0 - Fractional Contract Sizing (Inherited)
+
+| Feature | Description |
+|---------|-------------|
+| **Contract Size Exploration** | Bayesian optimizer includes `contract_size` as hyperparameter |
+| **Micro Contract Support** | 0.1, 0.2, 0.5 contract sizes for reduced drawdown |
+| **Strategy Diversity** | Enables high-DD strategies to pass Apex limits |
+
+### V3.13.0 - Scalping Suite (Inherited)
 
 | Feature | Description |
 |---------|-------------|
@@ -67,7 +91,7 @@ New Strategies: `rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scal
 | **Numba Indicator Library** | All indicators JIT-compiled (10x faster signal generation) |
 | **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
 | **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex |
-| **~14 runs/minute** | With 5 workers (~864/hour) |
+| **~14 runs/minute** | With 16 workers (~2,500+/hour) |
 | **Contract Sizes** | Reduced to 3 options: `[0.5, 1.0, 2.0]` |
 
 ### V3.9.0 - Numba JIT Optimization (Inherited)
@@ -86,7 +110,7 @@ New Strategies: `rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scal
 | **Parquet Cache** | 40x faster data loading (~12s → ~0.3s per instrument) |
 | **Vectorized TZ** | Session close detection moved from O(n) per-bar to O(n) one-time |
 | **In-Memory Cache** | DataLoader caches loaded data between runs |
-| **5 Workers** | Reduced to 5 workers for memory stability (leaves ~6GB for API) |
+| **16 Workers** | 16 workers after server upgrade to 32GB RAM |
 | **~80s/run** | Average execution time including full Apex evaluation |
 
 ### V3.8.1 - Phase Weight Configuration (Inherited)
@@ -138,7 +162,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 | Feature | Description |
 |---------|-------------|
-| **Parallel Workers** | Multi-process execution (5 workers = 9x throughput) |
+| **Parallel Workers** | Multi-process execution (16 workers) |
 | **Tiered Evaluation** | Quick backtest first, robust only if Sharpe > 0.5 |
 | **Coordinator Process** | Manages worker lifecycle, graceful shutdown |
 | **Dashboard Refinement Control** | Start/stop refinement from UI |
@@ -195,7 +219,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - **V3.7:** Multi-timeframe data loading and resampling
 
 **Performance:**
-- **5 parallel workers:** ~2.6 runs/minute throughput (via systemd service)
+- **16 parallel workers:** Throughput via user-level systemd service
 - **~80 seconds per run** (including full Apex simulation with multiple contract sizes)
 - **Data loading:** ~0.3s per instrument (from parquet cache, 40x faster than CSV)
 - Runs continuously 24/7
@@ -376,7 +400,9 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 ---
 
-## Strategy Registry (10 Strategies)
+## Strategy Registry (15 Strategies)
+
+### Original Strategies (10)
 
 | Strategy | Category | Timeframes | Description |
 |----------|----------|------------|-------------|
@@ -391,6 +417,16 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 | `stoch_pop` | momentum | 1m* | Stochastic Pop |
 | `session_mom` | time_based | 1m* | Asian/London Session Momentum |
 
+### V3.13 Scalping Suite (5) - For Phase 2/3 Consistency
+
+| Strategy | Category | Trades/Day | Description |
+|----------|----------|------------|-------------|
+| `rsi_bounce` | mean_reversion | 20-40 | RSI extremes + ATR bands + rejection |
+| `vwap_bands` | mean_reversion | 10-20 | VWAP deviation + RSI confirmation |
+| `micro_scalp` | trend_following | 15-30 | EMA trend + RSI pullback |
+| `bb_fade` | mean_reversion | 15-25 | Bollinger Band touch fade |
+| `grid_scalp` | mean_reversion | 30-50+ | Range grid trading |
+
 *With V3.8 timeframe exploration, Bayesian optimizer may test on 5m or 15m.
 
 ---
@@ -401,25 +437,26 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 ralph-trades-v3/
 ├── engine/                 # Python ML engine
 │   ├── src/
-│   │   ├── main.py         # Worker main loop
+│   │   ├── main.py         # Worker main loop (V3.14.6: atomic refinement claims)
 │   │   ├── coordinator.py  # Multi-worker coordinator
-│   │   ├── config.py       # Settings (V3.8: TF exploration config)
+│   │   ├── config.py       # Settings
 │   │   ├── core/
 │   │   │   └── apex.py     # Apex simulator
 │   │   ├── data/
 │   │   │   └── loader.py   # V3.7: Multi-timeframe loading
 │   │   ├── learning/       # ML components
-│   │   │   ├── bandit.py
-│   │   │   ├── optimizer.py  # V3.8: TF as hyperparameter
-│   │   │   ├── regime.py
-│   │   │   └── dsr.py
-│   │   ├── strategies/     # Strategy registry (10 strategies)
+│   │   │   ├── bandit.py   # Thompson Sampling
+│   │   │   ├── bayesian.py # Gaussian Process optimizer
+│   │   │   ├── regime.py   # Market regime detection
+│   │   │   └── dsr.py      # Deflated Sharpe Ratio
+│   │   ├── strategies/     # Strategy registry (15 strategies)
 │   │   │   ├── __init__.py
 │   │   │   ├── trend.py
 │   │   │   ├── trend_mtf.py  # V3.7: Multi-TF example
+│   │   │   ├── rsi_bounce.py # V3.13: Scalping
 │   │   │   └── ...
 │   │   └── database/
-│   │       ├── models.py   # V3.8: TF columns
+│   │       ├── models.py   # V3.14: contract_size column
 │   │       └── connection.py
 │   ├── state/              # Runtime state files
 │   │   ├── mode.json       # Discovery/refinement mode
@@ -430,7 +467,7 @@ ralph-trades-v3/
 │
 ├── api/                    # Bun REST API
 │   └── src/
-│       └── index.ts        # All routes, V3.8: TF fields
+│       └── index.ts        # All routes
 │
 ├── dashboard/              # Next.js frontend
 │   ├── src/
@@ -474,18 +511,18 @@ ralph-trades-v3/
 
 **Production uses systemd services** - NOT manual nohup commands.
 
-**Engine (system-level, requires sudo):**
+**Engine (user-level systemd):**
 ```bash
 # Status/control
-sudo systemctl status ralph-engine
-sudo systemctl restart ralph-engine
-journalctl -u ralph-engine -f  # View logs
+systemctl --user status ralph-engine
+systemctl --user restart ralph-engine
+journalctl --user -u ralph-engine -f  # View logs
 
-# Change worker count (BOTH places must match!)
-sudo sed -i 's/--workers [0-9]/--workers 5/g' /etc/systemd/system/ralph-engine.service
-sudo systemctl daemon-reload
-# Also update: engine/state/mode.json discovery_workers
-sudo systemctl restart ralph-engine
+# Change worker count (THREE places must match!)
+nano ~/.config/systemd/user/ralph-engine.service
+systemctl --user daemon-reload
+# Also update: api/src/index.ts defaults and engine/state/mode.json
+systemctl --user restart ralph-engine
 ```
 
 **API (user-level):**
@@ -498,7 +535,7 @@ journalctl --user -u ralph-api -f
 **Local Development Only:**
 ```bash
 cd engine && source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 ```
 
 ### Deployment Commands
@@ -508,7 +545,7 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
 ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
 
 # Individual services (deprecated - use systemctl)
-ssh dora "sudo systemctl restart ralph-engine"
+ssh dora "systemctl --user restart ralph-engine"
 ssh dora "systemctl --user restart ralph-api"
 ```
 

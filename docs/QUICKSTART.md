@@ -21,7 +21,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.14.4 (Per-Pair Exploration Floor) |
+| Version | V3.14.7 (Dashboard Worker Count Fix) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 16 parallel |
@@ -145,9 +145,8 @@ export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
 | Leaderboard | `/leaderboard` | Category and individual view with TF column |
 | Explorer | `/explorer` | Winner cards with TF badges |
 | Strategy Detail | `/explorer/[id]` | Full details including TF badge |
-| Heatmap | `/heatmap` | Strategy x Instrument matrix |
-| Regimes | `/regimes` | Market regime timeline |
-| Apex | `/apex` | Apex-specific leaderboards |
+| About | `/about` | System information and architecture |
+| Learning | `/learning` | Learning analytics and bandit visualizations |
 
 ---
 
@@ -242,4 +241,4 @@ cd dashboard && bun run tsc --noEmit
 | `docs/DATABASE_REFERENCE.md` | Schema reference |
 | `docs/EXTENDING.md` | Adding strategies (single-TF, multi-TF) |
 | `AGENTS.md` | AI agent entry point |
-| `PLAN_v3-8.md` | Current version plan |
+| `PLAN_v3-8.md` | Timeframe exploration plan (historical) |

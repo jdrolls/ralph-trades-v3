@@ -1899,270 +1899,262 @@ class RalphEngine:
         """
         Run refinement on pending winners.
 
-        V3.4.1 Refinement Phase:
-        1. Fetch winners with refinement_status='pending'
-        2. For each winner, generate a dense grid around their params
+        V3.14.6 Refinement Phase (Atomic Claim Fix):
+        1. Atomically claim ONE winner using FOR UPDATE SKIP LOCKED
+        2. Generate a dense grid around their params
         3. Run backtests on all grid points
         4. Calculate sensitivity and robustness
         5. Update winner with best refined params
+        6. Repeat until no pending winners
 
         Args:
             single: If True, refine only one winner and exit
         """
-        log.info("refinement_loop_starting", single_mode=single)
+        log.info(
+            "refinement_loop_starting",
+            single_mode=single,
+            worker_id=getattr(self, "worker_id", 0),
+        )
         self.load_from_database()
 
+        from sqlalchemy import text
+
         while not shutdown_requested:
-            # 1. Fetch pending winners - V3.11.1: Top 4 from each phase for balanced validation
+            # V3.14.6: Atomically claim ONE winner using FOR UPDATE SKIP LOCKED
+            # This prevents race conditions where multiple workers grab the same winner
+            winner = None
+
             with get_db() as db:
-                if single:
-                    # Single mode: just get the best one
-                    query = (
-                        db.query(Winner)
-                        .filter(Winner.refinement_status == "pending")
-                        .order_by(Winner.apex_potential_score.desc().nulls_last())
+                # Phase-balanced selection with atomic claim
+                # Prioritize by: Phase 3 > Phase 2 > Phase 1, then by score within phase
+                claim_query = text("""
+                    WITH candidate AS (
+                        SELECT id FROM winners
+                        WHERE refinement_status = 'pending'
+                        ORDER BY 
+                            CASE apex_phase 
+                                WHEN 3 THEN 1 
+                                WHEN 2 THEN 2 
+                                WHEN 1 THEN 3 
+                                ELSE 4 
+                            END,
+                            apex_potential_score DESC NULLS LAST
+                        LIMIT 1
+                        FOR UPDATE SKIP LOCKED
                     )
-                    pending_winners = [query.first()]
-                    if not pending_winners[0]:
-                        log.info("no_pending_winners")
-                        break
-                else:
-                    # V3.11.1: Get top 4 from each phase for balanced refinement
-                    # This ensures Phase 2/3 winners get validated, not just Phase 1
-                    from sqlalchemy import text
+                    UPDATE winners w
+                    SET refinement_status = 'in_progress'
+                    FROM candidate c
+                    WHERE w.id = c.id
+                    RETURNING w.id, w.run_id, w.name, w.strategy_type_id, w.instrument_id,
+                              w.parameters, w.sharpe_ratio, w.apex_pass_rate
+                """)
 
-                    phase_balanced_query = text("""
-                        WITH ranked AS (
-                            SELECT *,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY apex_phase 
-                                    ORDER BY apex_potential_score DESC NULLS LAST
-                                ) as phase_rank
-                            FROM winners
-                            WHERE refinement_status = 'pending'
-                              AND apex_phase IS NOT NULL
-                        )
-                        SELECT * FROM ranked
-                        WHERE phase_rank <= 4
-                        ORDER BY apex_phase DESC, apex_potential_score DESC
-                    """)
+                result = db.execute(claim_query)
+                row = result.fetchone()
+                db.commit()
 
-                    result = db.execute(phase_balanced_query)
-                    pending_winners = [
-                        db.query(Winner).get(row.id) for row in result.fetchall()
-                    ]
-
-                    # If no phase-tagged winners, fall back to score-based
-                    if not pending_winners:
-                        pending_winners = (
-                            db.query(Winner)
-                            .filter(Winner.refinement_status == "pending")
-                            .order_by(Winner.apex_potential_score.desc().nulls_last())
-                            .limit(12)
-                            .all()
-                        )
-
-                if not pending_winners or pending_winners[0] is None:
-                    log.info("no_pending_winners, sleeping...")
-                    await asyncio.sleep(60)
-                    continue
-
-                # Convert to dicts to avoid detached session issues
-                winners_data = []
-                for w in pending_winners:
+                if row:
                     # Get the strategy type schema
                     strat = (
                         db.query(StrategyType)
-                        .filter(StrategyType.id == w.strategy_type_id)
+                        .filter(StrategyType.id == row.strategy_type_id)
                         .first()
                     )
                     schema = strat.parameter_schema if strat else {}
 
-                    winners_data.append(
-                        {
-                            "id": str(w.id),
-                            "run_id": str(w.run_id),
-                            "name": w.name,
-                            "strategy_type_id": w.strategy_type_id,
-                            "instrument_id": w.instrument_id,
-                            "parameters": w.parameters,
-                            "sharpe_ratio": w.sharpe_ratio,
-                            "apex_pass_rate": w.apex_pass_rate,
-                            "parameter_schema": schema,
-                        }
-                    )
+                    winner = {
+                        "id": str(row.id),
+                        "run_id": str(row.run_id) if row.run_id else None,
+                        "name": row.name,
+                        "strategy_type_id": row.strategy_type_id,
+                        "instrument_id": row.instrument_id,
+                        "parameters": row.parameters,
+                        "sharpe_ratio": row.sharpe_ratio,
+                        "apex_pass_rate": row.apex_pass_rate,
+                        "parameter_schema": schema,
+                    }
 
-            for winner in winners_data:
-                if shutdown_requested:
-                    break
-
+            if not winner:
                 log.info(
-                    "refining_winner",
-                    winner_id=winner["id"],
-                    name=winner["name"],
-                    strategy=winner["strategy_type_id"],
-                    instrument=winner["instrument_id"],
+                    "no_pending_winners_sleeping",
+                    worker_id=getattr(self, "worker_id", 0),
+                )
+                await asyncio.sleep(60)
+                if single:
+                    break
+                continue
+
+            log.info(
+                "claimed_winner_for_refinement",
+                winner_id=winner["id"],
+                name=winner["name"],
+                strategy=winner["strategy_type_id"],
+                instrument=winner["instrument_id"],
+                worker_id=getattr(self, "worker_id", 0),
+            )
+
+            try:
+                # 2. Create refinement optimizer
+                optimizer = RefinementOptimizer(
+                    base_params=winner["parameters"],
+                    parameter_schema=winner["parameter_schema"],
+                    range_pct=0.30,
+                    resolution=7,
                 )
 
-                # Mark as in_progress
-                with get_db() as db:
-                    db.query(Winner).filter(Winner.id == winner["id"]).update(
-                        {"refinement_status": "in_progress"}
-                    )
-                    db.commit()
+                # 3. Generate grid
+                grid = optimizer.generate_grid()
+                log.info(
+                    "refinement_grid_size",
+                    count=len(grid),
+                    worker_id=getattr(self, "worker_id", 0),
+                )
 
-                try:
-                    # 2. Create refinement optimizer
-                    optimizer = RefinementOptimizer(
-                        base_params=winner["parameters"],
-                        parameter_schema=winner["parameter_schema"],
-                        range_pct=0.30,
-                        resolution=7,
-                    )
+                # Get instrument and strategy type
+                instrument = next(
+                    (i for i in self.instruments if i["id"] == winner["instrument_id"]),
+                    None,
+                )
+                strategy_type = next(
+                    (
+                        s
+                        for s in self.strategy_types
+                        if s["id"] == winner["strategy_type_id"]
+                    ),
+                    None,
+                )
 
-                    # 3. Generate grid
-                    grid = optimizer.generate_grid()
-                    log.info("refinement_grid_size", count=len(grid))
-
-                    # Get instrument and strategy type
-                    instrument = next(
-                        (
-                            i
-                            for i in self.instruments
-                            if i["id"] == winner["instrument_id"]
-                        ),
-                        None,
-                    )
-                    strategy_type = next(
-                        (
-                            s
-                            for s in self.strategy_types
-                            if s["id"] == winner["strategy_type_id"]
-                        ),
-                        None,
-                    )
-
-                    if not instrument or not strategy_type:
-                        log.error("missing_instrument_or_strategy", winner=winner["id"])
-                        continue
-
-                    # 4. Run backtests on grid
-                    results = []
-                    best_run_id = None
-                    best_score = -float("inf")
-
-                    for i, params in enumerate(grid):
-                        if shutdown_requested:
-                            break
-
-                        self.update_status(
-                            f"Refining {winner['name']}: {i + 1}/{len(grid)}"
-                        )
-
-                        # Run backtest
-                        result = self.run_backtest(strategy_type, instrument, params)
-
-                        if not result or "sharpe_ratio" not in result:
-                            continue
-
-                        # Calculate score (use optimization_score if available)
-                        score = result.get(
-                            "optimization_score", result.get("sharpe_ratio", 0)
-                        )
-
-                        results.append(
-                            {
-                                "params": params,
-                                "score": score,
-                                "sharpe": result.get("sharpe_ratio", 0),
-                                "net_profit": result.get("net_profit", 0),
-                            }
-                        )
-
-                        # Track best and save to DB
-                        if score > best_score:
-                            best_score = score
-
-                            # Save refinement run to DB
-                            run_id = self.save_run(
-                                strategy_type=strategy_type,
-                                instrument=instrument,
-                                params=params,
-                                regime_id=1,  # TODO: proper regime
-                                result=result,
-                                passed=True,
-                                failure_reason=None,
-                                execution_time_ms=0,
-                                is_refinement=True,
-                                refinement_parent_id=winner["run_id"],
-                            )
-                            best_run_id = run_id
-
-                        # Pace - don't overwhelm
-                        if i % 10 == 0:
-                            await asyncio.sleep(0.1)
-
-                    # 5. Analyze results
-                    original_score = winner.get("sharpe_ratio", 0) or 0
-                    analysis = optimizer.analyze_results(results, original_score)
-
-                    # 6. Update winner with refinement results
-                    improvement_pct = (
-                        float(analysis.improvement_pct)
-                        if analysis.improvement_pct is not None
-                        else 0.0
-                    )
-
-                    with get_db() as db:
-                        update_data = {
-                            "refinement_status": "completed",
-                            "robustness_validated": True,
-                            "status": "validated",
-                            "sensitivity_scores": analysis.sensitivity,
-                            "robustness_score": float(analysis.robustness_score)
-                            if analysis.robustness_score is not None
-                            else 0.0,
-                            "critical_params": analysis.critical_params,
-                            "refined_improvement_pct": improvement_pct,
-                        }
-
-                        if best_run_id:
-                            update_data["refined_run_id"] = best_run_id
-
-                        db.query(Winner).filter(Winner.id == winner["id"]).update(
-                            update_data
-                        )
-                        db.commit()
-
-                    log.info(
-                        "winner_refined",
-                        winner_id=winner["id"],
-                        name=winner["name"],
-                        tests_run=len(results),
-                        improvement_pct=round(improvement_pct, 2),
-                        robustness=round(analysis.robustness_score, 3),
-                        critical_params=analysis.critical_params,
-                    )
-
-                except Exception as e:
-                    log.error("refinement_failed", winner_id=winner["id"], error=str(e))
-                    # Mark as pending again to retry later
+                if not instrument or not strategy_type:
+                    log.error("missing_instrument_or_strategy", winner=winner["id"])
+                    # Mark back to pending so another worker can retry
                     with get_db() as db:
                         db.query(Winner).filter(Winner.id == winner["id"]).update(
                             {"refinement_status": "pending"}
                         )
                         db.commit()
+                    continue
 
-                if single:
-                    break
+                # 4. Run backtests on grid
+                results = []
+                best_run_id = None
+                best_score = -float("inf")
+
+                for i, params in enumerate(grid):
+                    if shutdown_requested:
+                        break
+
+                    self.update_status(
+                        f"Refining {winner['name']}: {i + 1}/{len(grid)}"
+                    )
+
+                    # Run backtest
+                    result = self.run_backtest(strategy_type, instrument, params)
+
+                    if not result or "sharpe_ratio" not in result:
+                        continue
+
+                    # Calculate score (use optimization_score if available)
+                    score = result.get(
+                        "optimization_score", result.get("sharpe_ratio", 0)
+                    )
+
+                    results.append(
+                        {
+                            "params": params,
+                            "score": score,
+                            "sharpe": result.get("sharpe_ratio", 0),
+                            "net_profit": result.get("net_profit", 0),
+                        }
+                    )
+
+                    # Track best and save to DB
+                    if score > best_score:
+                        best_score = score
+
+                        # Save refinement run to DB
+                        run_id = self.save_run(
+                            strategy_type=strategy_type,
+                            instrument=instrument,
+                            params=params,
+                            regime_id=1,  # TODO: proper regime
+                            result=result,
+                            passed=True,
+                            failure_reason=None,
+                            execution_time_ms=0,
+                            is_refinement=True,
+                            refinement_parent_id=winner["run_id"],
+                        )
+                        best_run_id = run_id
+
+                    # Pace - don't overwhelm
+                    if i % 10 == 0:
+                        await asyncio.sleep(0.1)
+
+                # 5. Analyze results
+                original_score = winner.get("sharpe_ratio", 0) or 0
+                analysis = optimizer.analyze_results(results, original_score)
+
+                # 6. Update winner with refinement results
+                improvement_pct = (
+                    float(analysis.improvement_pct)
+                    if analysis.improvement_pct is not None
+                    else 0.0
+                )
+
+                with get_db() as db:
+                    update_data = {
+                        "refinement_status": "completed",
+                        "robustness_validated": True,
+                        "status": "validated",
+                        "sensitivity_scores": analysis.sensitivity,
+                        "robustness_score": float(analysis.robustness_score)
+                        if analysis.robustness_score is not None
+                        else 0.0,
+                        "critical_params": analysis.critical_params,
+                        "refined_improvement_pct": improvement_pct,
+                    }
+
+                    if best_run_id:
+                        update_data["refined_run_id"] = best_run_id
+
+                    db.query(Winner).filter(Winner.id == winner["id"]).update(
+                        update_data
+                    )
+                    db.commit()
+
+                log.info(
+                    "winner_refined",
+                    winner_id=winner["id"],
+                    name=winner["name"],
+                    tests_run=len(results),
+                    improvement_pct=round(improvement_pct, 2),
+                    robustness=round(analysis.robustness_score, 3),
+                    critical_params=analysis.critical_params,
+                    worker_id=getattr(self, "worker_id", 0),
+                )
+
+            except Exception as e:
+                log.error(
+                    "refinement_failed",
+                    winner_id=winner["id"],
+                    error=str(e),
+                    worker_id=getattr(self, "worker_id", 0),
+                )
+                # Mark as pending again to retry later
+                with get_db() as db:
+                    db.query(Winner).filter(Winner.id == winner["id"]).update(
+                        {"refinement_status": "pending"}
+                    )
+                    db.commit()
 
             if single:
                 break
 
-            # Sleep before next batch
-            await asyncio.sleep(5)
+            # Brief pause before claiming next winner
+            await asyncio.sleep(1)
 
-        log.info("refinement_loop_stopped")
+        log.info("refinement_loop_stopped", worker_id=getattr(self, "worker_id", 0))
 
 
 async def main():

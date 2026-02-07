@@ -1,10 +1,10 @@
-# Ralph Trades V3.14.4 - AI Agent Entry Point
+# Ralph Trades V3.14.7 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.14.4 (Per-Pair Exploration Floor)  
-> **Updated:** 2026-02-03  
-> **Status:** DEPLOYED - Per-pair exploration ensures thorough coverage
+> **Version:** 3.14.7 (Dashboard Worker Count Fix)  
+> **Updated:** 2026-02-07  
+> **Status:** DEPLOYED - Dashboard refinement controls now use API defaults (4+12, 16)
 
 ---
 
@@ -501,7 +501,10 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.14.4** | 2026-02-03 | **Per-Pair Exploration Floor** - 25 trials per strategy-instrument pair before Thompson Sampling |
+| **V3.14.7** | 2026-02-07 | **Dashboard Worker Count Fix** - Dashboard sends `{}` to API, uses correct defaults (16/4+12) |
+| V3.14.6 | 2026-02-05 | Refinement Race Condition Fix - Atomic row locking ensures 12 workers claim unique winners |
+| V3.14.5 | 2026-02-04 | API Worker Count Fix - Dashboard refinement controls now use correct 4+12 workers |
+| V3.14.4 | 2026-02-03 | Per-Pair Exploration Floor - 25 trials per strategy-instrument pair before Thompson Sampling |
 | V3.14.3 | 2026-02-03 | Bandit & Optimizer Fixes - Fixed dimension mismatch errors, aligned bandit success criteria |
 | V3.14.0 | 2026-02-03 | Fractional Contract Sizing - contract_size as Bayesian hyperparameter |
 | V3.13.0 | 2026-02-02 | Scalping Suite - 5 high-frequency strategies for P2/P3 consistency |

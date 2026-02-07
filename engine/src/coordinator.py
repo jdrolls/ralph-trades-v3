@@ -15,7 +15,7 @@ Supports dynamic mode switching via state/mode.json:
 - refinement: Split workers between discovery and refinement
 
 Usage:
-    python3 -m src.coordinator              # Default 5 workers
+    python3 -m src.coordinator              # Default 16 workers
     python3 -m src.coordinator --workers 3  # Custom worker count
     python3 -m src.coordinator --single     # Single worker (debugging)
 """
@@ -63,7 +63,7 @@ class WorkerCoordinator:
     - Gracefully transitions between discovery and refinement modes
     """
 
-    def __init__(self, n_workers: int = 5):
+    def __init__(self, n_workers: int = 16):
         """
         Initialize the coordinator.
 
@@ -491,7 +491,7 @@ def main():
         "-w",
         type=int,
         default=None,
-        help="Number of parallel workers (default: from config or 5)",
+        help="Number of parallel workers (default: from config or 16)",
     )
     parser.add_argument(
         "--single",

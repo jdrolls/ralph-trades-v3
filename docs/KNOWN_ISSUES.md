@@ -7,6 +7,92 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Current Issues
 
+### Refinement Worker Race Condition (V3.14.6)
+
+**Status:** FIXED in V3.14.6 (2026-02-05)
+
+**Symptom:**
+- Dashboard shows "4 Discovery + 12 Refinement" workers but only 3 items in_progress
+- Refinement throughput is ~25% of expected (3 winners refined instead of 12)
+- CPU at 90%+ but most workers spinning on same winners
+
+**Root Cause:**
+All 12 refinement workers fetched the same batch of pending winners, then all tried to work on winner #1, winner #2, winner #3, etc. Only 3 actually got unique winners before the update to `in_progress` happened.
+
+```python
+# OLD (broken) - run_refinement_loop() lines 1917-2012
+pending_winners = db.query(Winner).filter(refinement_status == 'pending').limit(12).all()
+for winner in pending_winners:
+    db.update({refinement_status: 'in_progress'})  # Too late! Others grabbed same batch
+```
+
+**Fix (V3.14.6):**
+Used atomic row-level locking with `FOR UPDATE SKIP LOCKED`:
+
+```python
+# NEW - Atomic claim, one winner at a time
+claim_query = text("""
+    WITH candidate AS (
+        SELECT id FROM winners
+        WHERE refinement_status = 'pending'
+        ORDER BY apex_phase DESC, apex_potential_score DESC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE winners w
+    SET refinement_status = 'in_progress'
+    FROM candidate c
+    WHERE w.id = c.id
+    RETURNING w.*
+""")
+```
+
+Each worker now atomically claims a unique winner. `SKIP LOCKED` ensures workers don't block waiting for locked rows - they skip to the next available winner.
+
+**Verification:**
+```bash
+# Check in_progress count matches refinement workers (should be 12)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
+```
+
+**Key Learning:**
+When multiple workers consume from a shared queue, use database row-level locking (`FOR UPDATE SKIP LOCKED`) to prevent race conditions. Simple SELECT + UPDATE patterns fail under concurrent access.
+
+---
+
+### API Worker Count Defaults Out of Sync (V3.14.5)
+
+**Status:** FIXED in V3.14.5/V3.14.7 (2026-02-07)
+
+**Symptom:**
+- Dashboard "Start Refinement" button starts only 2+2 workers instead of expected 4+12
+- Dashboard "Stop Refinement" button reverts to 5 workers instead of 16
+- `mode.json` shows stale worker counts despite systemd being configured correctly
+
+**Root Cause:**
+The dashboard component (`RefinementControl.tsx`) hardcoded old worker counts that overrode the API's correct defaults. The API endpoints had been fixed in V3.14.5, but the dashboard still sent explicit values:
+```typescript
+// OLD (wrong) - dashboard sent these, bypassing API defaults
+startRefinement({ discovery_workers: 2, refinement_workers: 2 })
+stopRefinement({ discovery_workers: 5 })
+```
+
+**Fix (V3.14.5 API + V3.14.7 Dashboard):**
+- V3.14.5: Updated API defaults to `discovery: 4, refinement: 12` (start) and `discovery: 16` (stop)
+- V3.14.7: Dashboard now sends `{}` (empty), letting API defaults apply
+- Updated `config.py` default from 5 to 16, `coordinator.py` default from 5 to 16
+- Updated `scripts/ralph-engine.service` from `--workers 5` to `--workers 16`
+
+**Prevention:**
+When changing total worker count, update ALL of:
+1. Systemd service file (`~/.config/systemd/user/ralph-engine.service`)
+2. API defaults in `api/src/index.ts`
+3. Dashboard should NOT hardcode counts (send `{}` to use API defaults)
+
+See RUNBOOK.md "Mode Configuration" section for the sync checklist.
+
+---
+
 ### Optimizer Dimension Mismatch After Parameter Schema Changes (V3.14.3)
 
 **Status:** FIXED in V3.14.3 (2026-02-03)
@@ -275,341 +361,8 @@ Config changes require full engine restart. Workers cache settings at startup. U
 ```bash
 pkill -9 -f 'src.coordinator' && sleep 2 && \
 cd ~/live/ralph-trades-v3/engine && \
-nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
 ```
-
----
-
-### Strategy Diversity Bias (V3.11.0)
-
-**Status:** BEING ADDRESSED in V3.11.0 (2026-02-01)
-
-**Symptom:**
-- 104 of 104 winners (100%) are from `mr` (Mean Reversion) strategy type
-- Other 9 strategy types have sufficient trials (1,384-3,533 each) but zero winners
-
-**Root Cause:**
-Rich-get-richer feedback loop in Thompson Sampling combined with:
-1. No exploration floor (early lucky strategies dominate forever)
-2. Expected Improvement acquisition exploits known peaks
-3. Additive phase scoring allowed Phase 1 gaming
-4. No penalty for inconsistent profit distribution
-
-**Fix (V3.11.0):**
-- Exploration floor: 200 trials minimum per strategy
-- Epsilon-greedy: 15% random exploration
-- UCB acquisition instead of EI
-- Phase gating: P2/P3 must hit 30% for full score
-- Consistency penalty for single-day profit strategies
-
-**Monitoring:**
-```sql
--- Check winner distribution
-SELECT strategy_type_id, COUNT(*) FROM winners 
-GROUP BY strategy_type_id ORDER BY COUNT(*) DESC;
-
--- Check trial distribution
-SELECT strategy_type_id, COUNT(*) FROM runs 
-GROUP BY strategy_type_id ORDER BY COUNT(*) DESC;
-```
-
----
-
-### 0. Dual systemd Service Conflict (V3.14.4 - UPDATED)
-
-**Status:** FIXED - System-level service DISABLED
-
-**Original Symptom:**
-- Multiple coordinator processes running with different `--workers` counts
-- 34 processes instead of 17
-- Memory usage spiraling, API OOM kills
-
-**Root Cause:**
-Two systemd services were both running the engine:
-1. **System-level** (`/etc/systemd/system/ralph-engine.service`) - `--workers 12`, `Restart=always`
-2. **User-level** (`~/.config/systemd/user/ralph-engine.service`) - `--workers 16`
-
-The system-level service had `Restart=always`, so killing workers caused instant respawn.
-
-**Fix (V3.14.4):**
-Disabled the **system-level** service (not user-level as previously documented):
-```bash
-sudo systemctl stop ralph-engine
-sudo systemctl disable ralph-engine
-```
-
-**Current State:**
-- **User-level only:** `systemctl --user restart ralph-engine` (16 workers)
-- **System-level:** DISABLED and should stay that way
-
-**Detection:**
-```bash
-# Check for duplicate processes
-ps aux | grep 'src.coordinator' | grep -v grep | wc -l
-# Should be 17. If 30+, check:
-sudo systemctl status ralph-engine
-```
-
-**Prevention:**
-- ALWAYS use `systemctl --user` for ralph-engine
-- NEVER use `sudo systemctl` for ralph-engine
-- See RUNBOOK.md "Starting Engine" for correct procedure
-
----
-
-### 1. V3.10 Data Preloading Multiprocessing Issue
-
-**Status:** FIXED in V3.10.1 (2026-02-01)
-
-**Original Symptom:**
-- SSH connection timeouts during engine startup
-- Workers crash with OOM (exitcode=-9)
-- Multiple "preloading_all_instruments" log entries
-- Errors: "can only join a child process"
-
-**Root Cause:**
-`DataLoader(preload=True)` was called in each worker's `RalphEngine.__init__()`. Since the coordinator forks 5 workers, each worker independently tried to preload all 26 instruments (~2-3GB each). This caused:
-1. Memory exhaustion (5 workers × 3GB = 15GB+ memory spike)
-2. Multiprocessing conflicts when workers try to access shared resources during preload
-
-**Fix:**
-Moved preloading to `coordinator.py` BEFORE spawning workers. Workers now inherit the pre-populated `DataLoader._global_cache` via fork's copy-on-write (COW) memory sharing.
-
-```python
-# coordinator.py main() - BEFORE WorkerCoordinator
-data_loader = DataLoader(preload=True)
-# Workers inherit cache via fork's copy-on-write
-```
-
-**Deployment:**
-```bash
-# On VPS (use systemd)
-sudo systemctl restart ralph-engine
-
-# Or manual (after syncing files):
-rsync -avz engine/src/ dora:~/live/ralph-trades-v3/engine/src/
-ssh dora "sudo systemctl restart ralph-engine"
-```
-
----
-
-### 1. V3.9 Parquet Cache Race Condition (V3.9.0)
-
-**Status:** KNOWN - Self-resolving
-
-**Symptom:**
-- Same instrument cache built multiple times during first V3.9 deploy
-- Logs show `computing_session_close_flags` for same symbol 3+ times
-- First 10-15 minutes slower than expected throughput
-
-**Root Cause:**
-Multiple workers load the same instrument simultaneously before any cache exists. Each worker computes session close flags and saves the cache. Since they're identical, no corruption occurs, just wasted CPU.
-
-**Workaround:**
-Wait ~15 minutes for all caches to build. Subsequent runs will use cached parquet files. If you want to avoid the race:
-
-```bash
-# Start with 1 worker first to build caches (debug mode only)
-cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 1 &
-sleep 300  # Wait 5 minutes for caches
-pkill -f coordinator
-# Then restart with 5 workers via systemd
-sudo systemctl start ralph-engine
-```
-
-**Proper Fix (TODO):**
-Add file-level locking in `DataLoader.get_data()` to prevent concurrent cache builds for same instrument.
-
----
-
-### 1. Currency Futures 100% No-Trades Rate
-
-**Status:** WORKAROUND (disabled instruments)
-
-**Symptom:**
-6E, 6J, 6A, M6E instruments have 100% "No trades generated" failure rate.
-
-**Root Cause:**
-tp_ticks/sl_ticks ranges (4-200, 4-100) are calibrated for index futures tick sizes. Currency futures have very different tick dynamics:
-- ES: tick_size = 0.25, so 200 ticks = 50 points
-- 6E: tick_size = 0.00005, so 200 ticks = 0.01 (10 pips)
-
-200 ticks on 6E is too small for any meaningful TP target.
-
-**Workaround:**
-Disabled these instruments: `UPDATE instruments SET active = false WHERE id IN ('6E.v.0', '6J.v.0', '6A.v.0', 'M6E.v.0');`
-
-**Proper Fix (TODO):**
-Implement instrument-specific parameter ranges or convert to points instead of ticks.
-
----
-
-## Fixed Issues
-
-### 0. V3.8.1 Engine Bugs - Strategy Lookup & Timeframe Preservation (V3.8.1)
-
-**Status:** FIXED in V3.8.1 (2026-01-31, commit `567e511`)
-
-**Symptoms:**
-1. Engine loop errors: `KeyError: 'Opening Range Breakout'` (or other full strategy names)
-2. Optimizer fails to record timeframe: `TypeError: unhashable type: 'NoneType'`
-3. Corrupted optimizer states with `base_timeframe: null` or `base_timeframe: undefined`
-
-**Fix:**
-```python
-# 1. Use strategy_type_id instead of name
-strategy_type_id = strategy_type["id"]  # "orb", not "Opening Range Breakout"
-strat = STRATEGY_REGISTRY.get(strategy_type_id.lower())
-
-# 2. Preserve timeframe after extraction
-base_timeframe = params.pop("base_timeframe", "1m")
-params["base_timeframe"] = base_timeframe  # Put it back!
-```
-
----
-
-### 0. Thompson Sampling Bandit Over-Convergence (V3.6.2)
-
-**Status:** FIXED in V3.6.2 (2026-01-30)
-
-**Symptom:** Leaderboard shows all winners are the same strategy type.
-
-**Fix:** Reset bandit weights to uniform priors (see RUNBOOK.md Emergency Procedures).
-
----
-
-### 1. NinjaScript Export Compilation Errors (V3.5.2)
-
-**Status:** FIXED in V3.5.2 (2026-01-26)
-
-**Symptom:**
-```
-CS0246: The type or namespace name 'RangeAttribute' could not be found
-CS0246: The type or namespace name 'DisplayAttribute' could not be found
-```
-Exported .cs files fail to compile in NinjaTrader.
-
-**Root Cause:**
-NinjaScript generator (`api/src/index.ts`) was missing required using declarations. The `[Range]` and `[Display]` attributes require `System.ComponentModel.DataAnnotations`.
-
-**Fix:**
-- Added 20 required using declarations to `generateNinjaScript()` function
-- Added `System.ComponentModel.DataAnnotations` (critical)
-- Added `NinjaTrader.NinjaScript.Indicators` for EMA, RSI, etc.
-- Moved SetProfitTarget/SetStopLoss to State.Configure (best practice)
-- Added Apex guardrails (daily loss limit, drawdown alert)
-
-**If you see this:** Pull latest API code and redeploy.
-
----
-
-### 2. Dual NinjaScript Generators (V3.5.2)
-
-**Status:** FIXED - Python generator archived
-
-**Symptom:**
-Two generators existed with different bugs:
-- `api/src/index.ts` - TypeScript (in production, missing usings)
-- `engine/src/tools/generate_ninjascript.py` - Python (unused, different bugs)
-
-**Root Cause:**
-Python generator was a prototype that was superseded by TypeScript API endpoint. Never cleaned up.
-
-**Fix:**
-- Archived Python generator to `engine/src/tools/archive/generate_ninjascript.py.deprecated`
-- TypeScript is now the single source of truth
-- All NinjaScript generation goes through `/api/export/ninjascript/:id`
-
----
-
-### 3. numpy int64 JSON Serialization Error
-
-**Status:** FIXED in V3.4.3 (commit `21f1d34`)
-
-**Symptom:**
-```
-sqlalchemy.exc.PendingRollbackError: Object of type int64 is not JSON serializable
-```
-Coordinator crashes when saving optimizer states.
-
-**Root Cause:**
-scikit-optimize returns numpy types (`np.int64`, `np.float64`) in `best_params`. PostgreSQL JSONB column can't serialize numpy types.
-
-**Fix:**
-Added `convert_numpy_types()` wrapper before saving `best_params` in `main.py:934`.
-
-**If you see this:** Pull latest code and restart.
-
----
-
-### 2. Tiered Evaluation Skipping save_run()
-
-**Status:** FIXED in V3.4.3 (commit `3125110`)
-
-**Symptom:**
-Runs with no trades aren't saved to database. Appears as if runs are happening but database count isn't increasing.
-
-**Root Cause:**
-In tiered evaluation, when `run_backtest()` returned empty (no trades), code hit `continue` statement before calling `save_run()`.
-
-**Fix:**
-Added `save_run()` with `passed=False` and `failure_reason="No trades generated"` before each `continue` in tiered evaluation sections.
-
----
-
-### 3. Parameter Key Mismatch (tp vs tp_ticks)
-
-**Status:** FIXED in V3.4.3 (commit `ddaab29`)
-
-**Symptom:**
-Backtests always use default TP/SL values (40/20) regardless of optimizer suggestions.
-
-**Root Cause:**
-Code used `params.get("tp", 40)` but Bayesian optimizer sends `tp_ticks`. Keys didn't match.
-
-**Fix:**
-```python
-tp = int(params.get("tp_ticks", params.get("tp", 40)))
-sl = int(params.get("sl_ticks", params.get("sl", 20)))
-```
-
----
-
-### 4. Parameter Schema Ranges Too Large
-
-**Status:** FIXED in V3.4.3 (commit `2e81378`)
-
-**Symptom:**
-89% of runs fail with "No trades generated". Optimizer suggests values like `tp_ticks: 1500`.
-
-**Root Cause:**
-Strategy schemas allowed `tp_ticks: max=3000` (750 points on ES = $37,500 move). Bayesian optimizer explored this unrealistic space, suggesting values that would never trigger.
-
-**Fix:**
-Updated all strategy_types:
-- `tp_ticks`: max 3000 → 200, min 0 → 4
-- `sl_ticks`: max 3000 → 100, min 0 → 4
-
-Also truncated `optimizer_state` to force fresh learning.
-
----
-
-### 5. Workers Not Picking Up Database Changes
-
-**Status:** BY DESIGN - Documented
-
-**Symptom:**
-Changed `instruments.active = false` but disabled instruments still appear in runs.
-
-**Root Cause:**
-Workers cache instruments, strategies, and parameter schemas at startup for performance. They don't re-query on every run.
-
-**Fix:**
-After ANY change to `instruments` or `strategy_types` tables:
-1. Kill coordinator: `pkill -f coordinator`
-2. If schema change: `TRUNCATE optimizer_state`
-3. Restart: `python3 -m src.coordinator --workers 5`
 
 ---
 

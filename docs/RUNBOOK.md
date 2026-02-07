@@ -183,7 +183,7 @@ If you see old threshold values in failure reasons (e.g., `min 1.2` after changi
 ```bash
 pkill -9 -f 'src.coordinator' && sleep 2 && \
 cd ~/live/ralph-trades-v3/engine && \
-nohup .venv/bin/python -m src.coordinator --workers 5 > engine.log 2>&1 &
+nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
 ```
 
 ---
@@ -212,32 +212,31 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(
 
 ---
 
-## V3.11.x Deployment Notes (Exploration Rebalancing)
+## V3.14.4+ Deployment Notes (Current - User-Level Systemd)
 
-V3.11.0 uses systemd for all services. This ensures auto-restart on crash and boot.
+**V3.14.4 changed to USER-LEVEL systemd only.** The system-level service is DISABLED.
 
-**Note:** When restarting remotely without sudo access, use the nohup approach from "Starting Engine" above.
-
-### Service Architecture
+### Service Architecture (V3.14.4+)
 
 | Service | Type | Workers | Memory |
 |---------|------|---------|--------|
-| `ralph-engine.service` | system | 12 | ~18GB |
+| `ralph-engine.service` | **user** | 16 | ~28GB |
 | `ralph-api.service` | user | N/A | ~60MB |
 | `ralph-dashboard.service` | user | N/A | ~200MB |
+
+> **⚠️ WARNING:** A system-level service exists at `/etc/systemd/system/ralph-engine.service` but is **DISABLED**. Do NOT use `sudo systemctl` for ralph-engine - it causes duplicate processes.
 
 ### Starting/Stopping Services
 
 ```bash
-# Engine (system-level - requires sudo)
-sudo systemctl start ralph-engine
-sudo systemctl stop ralph-engine
-sudo systemctl restart ralph-engine
-systemctl status ralph-engine
+# Engine (user-level - NO sudo)
+systemctl --user start ralph-engine
+systemctl --user stop ralph-engine
+systemctl --user restart ralph-engine
+systemctl --user status ralph-engine
 
 # API (user-level)
 systemctl --user start ralph-api
-systemctl --user stop ralph-api
 systemctl --user restart ralph-api
 
 # Dashboard (user-level)
@@ -247,37 +246,69 @@ systemctl --user start ralph-dashboard
 ### Viewing Logs
 
 ```bash
-# Engine logs
-journalctl -u ralph-engine -f
+# Engine logs (user-level)
+journalctl --user -u ralph-engine -f
 
 # API logs
 journalctl --user -u ralph-api -f
 
 # Last 100 lines
-journalctl -u ralph-engine -n 100
+journalctl --user -u ralph-engine -n 100
 ```
 
-### Changing Worker Count
+### Changing Worker Count (V3.14.4+)
 
-Worker count is in TWO places - both must match:
+Worker count is in THREE places - all must match:
 
 ```bash
-# 1. Update systemd service file
-sudo sed -i 's/--workers [0-9]/--workers 5/g' /etc/systemd/system/ralph-engine.service
-sudo systemctl daemon-reload
+# 1. Update USER-LEVEL systemd service file
+nano ~/.config/systemd/user/ralph-engine.service
+# Change: --workers 16 to desired count
+systemctl --user daemon-reload
 
-# 2. Update mode.json (coordinator reads this every 10s)
+# 2. Update API defaults (for dashboard controls)
+# Edit api/src/index.ts: refinement/start and refinement/stop endpoints
+
+# 3. Update mode.json (coordinator reads this every 10s)
 cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
 {
   "mode": "discovery",
-  "discovery_workers": 5,
+  "discovery_workers": 16,
   "refinement_workers": 0,
   "auto_robustness": true
 }
 EOF
 
-# 3. Restart
-sudo systemctl restart ralph-engine
+# 4. Restart
+systemctl --user restart ralph-engine
+```
+
+---
+
+## Verifying Refinement Mode (V3.14.6+)
+
+After enabling refinement mode, verify workers are claiming unique winners:
+
+```bash
+# Check in_progress count matches refinement workers
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status ORDER BY 1;\""
+
+# Expected output in refinement mode (4 discovery + 12 refinement):
+#  completed   |   123
+#  in_progress |    12   <- Should match refinement_workers
+#  pending     |   350
+
+# If in_progress << refinement_workers, check for race condition (fixed in V3.14.6)
+```
+
+### Refinement Health Check
+
+```bash
+# Full refinement health check
+ssh dora "curl -s 'http://localhost:4000/api/refinement/stats' | jq ."
+
+# Check which winners are being refined
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name, strategy_type_id, instrument_id FROM winners WHERE refinement_status = 'in_progress';\""
 ```
 
 ---
@@ -303,16 +334,16 @@ V3.10 adds Numba indicator library, Apex early-exit, and prepares for data prelo
 ssh dora
 
 # 1. Stop the engine cleanly via systemd
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 sleep 3
 
 # 2. Verify nothing is running
 ps aux | grep -E 'coordinator|src.main' | grep -v grep
 
 # 3. Start fresh
-sudo systemctl start ralph-engine
+systemctl --user start ralph-engine
 
-# 4. Verify workers started (should see 1 coord + 5 workers)
+# 4. Verify workers started (should see 1 coord + 16 workers)
 sleep 5 && ps aux | grep coordinator | wc -l
 ```
 
@@ -320,7 +351,7 @@ sleep 5 && ps aux | grep coordinator | wc -l
 ```bash
 pkill -f coordinator && pkill -f 'src.main'
 source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 ```
 
 ### Expected Run Times (V3.10)
@@ -354,13 +385,13 @@ ssh dora
 cd ~/live/ralph-trades-v3
 
 # 1. Stop engine via systemd
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 
 # 2. CRITICAL: Clear parquet caches to rebuild with session close flags
 rm -f engine/data/nt_exports/cache/*.parquet
 
 # 3. Start engine (first load will be slow - building caches)
-sudo systemctl start ralph-engine
+systemctl --user start ralph-engine
 
 # 4. Monitor cache building (takes ~5-10 minutes for all 25 instruments)
 journalctl -u ralph-engine -f | grep -E 'parquet_cache_saved|computing_session_close'
@@ -407,17 +438,24 @@ The coordinator reads `engine/state/mode.json` to determine worker allocation:
 ```json
 {
   "mode": "refinement",
-  "discovery_workers": 2,
-  "refinement_workers": 2
+  "discovery_workers": 4,
+  "refinement_workers": 12
 }
 ```
 
-### Mode Options:
+### Mode Options (16-worker configuration):
 
 | Mode | Discovery | Refinement | Use Case |
 |------|-----------|------------|----------|
-| `discovery` | All workers | 0 | Initial exploration |
-| `refinement` | 2 | N-2 | Validating pending winners |
+| `discovery` | 16 | 0 | Initial exploration |
+| `refinement` | 4 | 12 | Validating pending winners |
+
+> **⚠️ IMPORTANT:** Worker counts are set in THREE places that must stay in sync:
+> 1. **Systemd service:** `~/.config/systemd/user/ralph-engine.service` (`--workers 16`)
+> 2. **API defaults:** `api/src/index.ts` (refinement: 4+12, discovery: 16)
+> 3. **mode.json:** Written by API when dashboard buttons are clicked
+>
+> If you change the total worker count, update BOTH the systemd service AND the API defaults.
 
 ### Switching Modes:
 
@@ -426,8 +464,8 @@ The dashboard can update `mode.json`. The coordinator checks this file every 10 
 ### Manual Mode Change:
 
 ```bash
-# Set refinement mode with 2 discovery, 2 refinement workers
-echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' > \
+# Set refinement mode with 4 discovery, 12 refinement workers
+echo '{"mode": "refinement", "discovery_workers": 4, "refinement_workers": 12}' > \
   ~/live/ralph-trades-v3/engine/state/mode.json
 ```
 
@@ -442,8 +480,8 @@ echo '{"mode": "refinement", "discovery_workers": 2, "refinement_workers": 2}' >
 ```bash
 ssh dora
 
-# Standard start (5 workers)
-sudo systemctl start ralph-engine
+# Standard start (16 workers)
+systemctl --user start ralph-engine
 
 # Check it's running
 systemctl status ralph-engine
@@ -454,17 +492,17 @@ journalctl -u ralph-engine -f
 ```bash
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 5
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 ```
 
 ### Verify Start
 
 ```bash
-# Check processes (should see 1 coordinator + 5 workers)
+# Check processes (should see 1 coordinator + 16 workers)
 ps aux | grep coordinator | grep -v grep
 
 # Check logs
-journalctl -u ralph-engine -n 50
+journalctl --user -u ralph-engine -n 50
 
 # Check run rate (wait 1 minute first)
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
@@ -478,7 +516,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
 ### Graceful Stop (Recommended)
 
 ```bash
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 ```
 
 This sends SIGTERM to the coordinator, which:
@@ -490,7 +528,7 @@ This sends SIGTERM to the coordinator, which:
 ### Force Stop (if graceful fails)
 
 ```bash
-sudo systemctl kill ralph-engine
+systemctl --user kill ralph-engine
 # Or directly:
 pkill -9 -f coordinator
 pkill -9 -f 'src.main'
@@ -510,7 +548,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "UPDATE instruments SET active = false WHERE id = '6E.v.0';"
 
 # MUST RESTART - workers cache active instruments!
-sudo systemctl restart ralph-engine
+systemctl --user restart ralph-engine
 ```
 
 ### After Changing `strategy_types` Table
@@ -525,7 +563,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
   "TRUNCATE optimizer_state;"
 
 # MUST RESTART
-sudo systemctl restart ralph-engine
+systemctl --user restart ralph-engine
 ```
 
 ### After Code Changes
@@ -533,7 +571,7 @@ sudo systemctl restart ralph-engine
 ```bash
 # If you changed Python files, workers need restart
 # After syncing files:
-sudo systemctl restart ralph-engine
+systemctl --user restart ralph-engine
 ```
 
 ---
@@ -631,12 +669,12 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
 
 ### Issue: Low Run Rate
 
-**Symptom:** <30 runs/minute with 5 workers
+**Symptom:** <30 runs/minute with 16 workers
 
 **Diagnostic:**
 ```bash
 # Check if workers are actually running
-ps aux | grep coordinator | wc -l  # Should be 6 (1 coord + 5 workers)
+ps aux | grep coordinator | wc -l  # Should be 17 (1 coord + 16 workers)
 
 # Check logs for errors
 tail -100 /tmp/ralph-coordinator.log | grep -i error
@@ -704,7 +742,7 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
 SELECT id, symbol FROM instruments WHERE active = TRUE ORDER BY symbol;\""
 
 # 4. RESTART ENGINE (workers cache instruments at startup)
-ssh dora "sudo systemctl restart ralph-engine"
+ssh dora "systemctl --user restart ralph-engine"
 ```
 
 ### Restore All Instruments
@@ -721,7 +759,7 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
 UPDATE instruments SET active = TRUE;\""
 
 # RESTART ENGINE
-ssh dora "sudo systemctl restart ralph-engine"
+ssh dora "systemctl --user restart ralph-engine"
 ```
 
 **Current Restriction (as of 2026-01-30):**
@@ -768,11 +806,11 @@ When deploying code changes:
 
 1. [ ] Commit and push locally
 2. [ ] Sync to VPS (rsync or `scp`)
-3. [ ] Stop engine: `sudo systemctl stop ralph-engine`
+3. [ ] Stop engine: `systemctl --user stop ralph-engine`
 4. [ ] If schema changes: run SQL migrations
 5. [ ] If schema changes: `TRUNCATE optimizer_state`
-6. [ ] Start engine: `sudo systemctl start ralph-engine`
-7. [ ] Verify: `journalctl -u ralph-engine -f`, check run rate
+6. [ ] Start engine: `systemctl --user start ralph-engine`
+7. [ ] Verify: `journalctl --user -u ralph-engine -f`, check run rate
 
 ---
 
@@ -805,7 +843,7 @@ If the bandit has over-converged on one strategy/instrument (all winners are the
 
 ```bash
 # 1. Stop engine
-ssh dora "sudo systemctl stop ralph-engine"
+ssh dora "systemctl --user stop ralph-engine"
 
 # 2. Check current bandit state (look for high alpha values)
 ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
@@ -825,14 +863,14 @@ UPDATE winners SET robustness_validated = TRUE WHERE robustness_validated = FALS
 ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
 {
   \"mode\": \"discovery\",
-  \"discovery_workers\": 5,
+  \"discovery_workers\": 16,
   \"refinement_workers\": 0,
   \"auto_robustness\": false
 }
 EOF"
 
 # 6. Restart
-ssh dora "sudo systemctl start ralph-engine"
+ssh dora "systemctl --user start ralph-engine"
 
 # 7. Verify diversity (wait 60 seconds, then check)
 ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
@@ -856,7 +894,7 @@ If everything is broken:
 
 ```bash
 # 1. Kill everything
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 pkill -9 -f coordinator
 pkill -9 -f 'src.main'
 
@@ -867,7 +905,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
 
 # 4. Start fresh
-sudo systemctl start ralph-engine
+systemctl --user start ralph-engine
 ```
 
 ### Rollback to Single Worker Mode
@@ -875,7 +913,7 @@ sudo systemctl start ralph-engine
 If parallel mode has issues:
 
 ```bash
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 cd ~/live/ralph-trades-v3/engine
 source .venv/bin/activate
 POSTGRES_PASSWORD='ralph' python3 -m src.main
@@ -905,11 +943,14 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 
 | Setting | Value |
 |---------|-------|
-| Total Workers | 12 |
-| Discovery Workers | 10 |
-| Refinement Workers | 2 |
-| Memory Limit | 24 GB |
-| Throughput | ~400 runs/hour |
+| Total Workers | 16 |
+| Discovery Workers (discovery mode) | 16 |
+| Discovery Workers (refinement mode) | 4 |
+| Refinement Workers | 12 |
+| Memory Limit | ~26 GB |
+| Throughput | ~800+ runs/hour |
+
+> **Note:** API defaults for worker counts are in `api/src/index.ts`. Keep these in sync with total workers.
 
 ---
 
@@ -924,28 +965,28 @@ The engine runs as a systemd service with `Restart=always`. This means:
 
 ```bash
 # Stop AND prevent restart (for maintenance/upgrades)
-echo 'PASSWORD' | sudo -S systemctl stop ralph-engine
-echo 'PASSWORD' | sudo -S systemctl disable ralph-engine
+systemctl --user stop ralph-engine
+systemctl --user disable ralph-engine
 
 # Just stop (will restart on reboot)
-echo 'PASSWORD' | sudo -S systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 ```
 
 ### Re-enabling After Maintenance
 
 ```bash
-echo 'PASSWORD' | sudo -S systemctl enable ralph-engine
-echo 'PASSWORD' | sudo -S systemctl start ralph-engine
+systemctl --user enable ralph-engine
+systemctl --user start ralph-engine
 ```
 
 ### Service File Location
 
-`/etc/systemd/system/ralph-engine.service`
+`~/.config/systemd/user/ralph-engine.service`
 
 Key settings:
 - `Restart=always` - Auto-restart on crash
 - `RestartSec=10` - Wait 10s before restart
-- `MemoryMax=7G` - Memory limit
+- `MemoryMax=20G` - Memory limit
 - `Nice=5` - Lower priority than system processes
 
 ---
@@ -977,13 +1018,13 @@ ssh dora "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
 
 ```bash
 # Stop engine first
-sudo systemctl stop ralph-engine
+systemctl --user stop ralph-engine
 
 # Restore (will take 30+ minutes)
 ssh dora "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSWORD=ralph psql -h localhost -U ralph ralph"
 
 # Restart engine
-sudo systemctl start ralph-engine
+systemctl --user start ralph-engine
 ```
 
 ---

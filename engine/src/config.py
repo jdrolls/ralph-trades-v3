@@ -44,7 +44,7 @@ class Settings(BaseSettings):
     winner_min_trades_per_day: float = Field(default=0.5)
 
     # V3.4.3: Parallel performance settings
-    ralph_workers: int = Field(default=5, description="Number of parallel workers")
+    ralph_workers: int = Field(default=16, description="Number of parallel workers")
     ralph_tiered_eval: bool = Field(
         default=True, description="Enable tiered evaluation"
     )

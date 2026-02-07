@@ -13,9 +13,8 @@ Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
 
-# V3.10.2: Use coordinator for parallel workers (5 workers for memory stability)
-# Reduced from 6 to leave ~6GB free for API and system
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 5
+# V3.14.7: Use coordinator for parallel workers (16 workers after server upgrade)
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 16
 
 # Restart policy - auto-restart on crash
 Restart=always
@@ -25,9 +24,9 @@ RestartSec=10
 StandardOutput=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 StandardError=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 
-# Resource limits - coordinator needs memory for 5 workers (~1GB each)
+# Resource limits - coordinator needs memory for 16 workers (~1GB each)
 Nice=5
-MemoryMax=7G
+MemoryMax=20G
 
 [Install]
 WantedBy=multi-user.target
