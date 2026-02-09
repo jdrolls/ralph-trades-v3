@@ -3,8 +3,8 @@
 **Author:** DORA
 **Date:** 2026-02-09
 **Approved By:** Jonathan
-**Status:** DEPLOYED - All priorities complete including P10 (O(n²) perf bug fixed)
-**Version:** V3.15.2
+**Status:** DEPLOYED - All priorities complete through P10, plus V3.15.3 DB schema sync
+**Version:** V3.15.3
 **Supersedes:** Jarvis's "Ralph V4 Hybrid Rust/Python Architecture Proposal" (see Red Team Report in vault)
 
 ---

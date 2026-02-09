@@ -7,6 +7,61 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### Stale DB Parameter Schema - 9/15 Strategies Silently Broken (V3.15.3)
+
+**Status:** FIXED in V3.15.3 (2026-02-09)
+
+**Symptom:**
+- `keltner`, `bb_squeeze`, `stoch_pop`, `session_mom` produce **zero** completed runs
+- `va`, `mr`, `orb`, `donchian` run but never explore ATR/RSI parameters added in V3.15
+- `trend_mtf` missing from DB entirely (never inserted)
+- No errors logged anywhere -- completely silent failure
+
+**Root Cause:**
+The `strategy_types.parameter_schema` in PostgreSQL was stale for 9 of 15 strategies. The Bayesian optimizer builds its search space from the **DB schema**, not from the Python `parameter_schema`. When Python code changed (V3.15 added ATR filters, rewrote VA, etc.), nobody updated the DB.
+
+For keltner, the DB had `{atr_mult, atr_period}` (2 params) while Python had 7 params. The optimizer suggested 2-param combos, which rapidly exhausted the duplicate checker's hash space (only ~900 unique combos vs 4,635 historical runs). Every suggestion matched an existing hash, so `continue` silently skipped all runs.
+
+**Impact by severity:**
+
+| Strategy | DB Params | Python Params | Impact |
+|----------|-----------|---------------|--------|
+| keltner | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| bb_squeeze | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| stoch_pop | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| session_mom | 2 (wrong names) | 6 | BROKEN - 0 runs |
+| va | 4 (SMA params) | 8 (VWAP) | BROKEN - wrong strategy |
+| mr | 5 (tp/sl 0-3000) | 7 | DEGRADED - absurd ranges |
+| orb | 3 | 4 | DEGRADED - no ATR filter |
+| donchian | 3 | 4 | DEGRADED - no ATR filter |
+| trend_mtf | missing | 5 | MISSING |
+
+**Fix (V3.15.3):**
+Migration script `scripts/migrate_v3-15-3_schema_sync.sql`:
+- UPDATE 8 strategy schemas to match Python code
+- INSERT trend_mtf (was never added to DB)
+- DELETE 40 stale optimizer_state rows (dimension mismatch)
+- DELETE stale space_exhaustion rows
+
+**Key Learning:**
+The Bayesian optimizer's search space comes from the DB, not Python code. **Any change to a strategy's `parameter_schema` in Python MUST be accompanied by a matching UPDATE to the DB.** Also delete the strategy's optimizer_state rows (dimension mismatch will cause errors or silent wrong behavior).
+
+See `docs/EXTENDING.md` Step 3 for the updated procedure with sync warnings.
+
+**Verification:**
+```sql
+-- Compare param counts: should match Python code
+SELECT id, jsonb_object_keys(parameter_schema) as params
+FROM strategy_types ORDER BY id;
+
+-- Check all strategies producing runs
+SELECT strategy_type_id, count(*) FROM runs
+WHERE run_timestamp > NOW() - INTERVAL '30 minutes'
+GROUP BY 1 ORDER BY 2 DESC;
+```
+
+---
+
 ### Refinement Worker Race Condition (V3.14.6)
 
 **Status:** FIXED in V3.14.6 (2026-02-05)

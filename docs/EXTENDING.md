@@ -129,6 +129,12 @@ STRATEGY_REGISTRY = {
 
 ### Step 3: Insert into Database
 
+> **CRITICAL: DB schema must EXACTLY match Python `parameter_schema`.**
+> The Bayesian optimizer builds its search space from the DB schema, NOT the Python class.
+> If these diverge, the optimizer will explore wrong parameters, and the duplicate checker
+> will silently skip runs (zero completed runs, no errors). See V3.15.3 postmortem in
+> `docs/KNOWN_ISSUES.md` -- this caused 9/15 strategies to silently fail.
+
 ```sql
 INSERT INTO strategy_types (
     id,
@@ -151,11 +157,32 @@ INSERT INTO strategy_types (
 );
 ```
 
+### When You Change `parameter_schema` in Python
+
+If you modify a strategy's `parameter_schema` (add/remove/rename params, change ranges), you **MUST** also:
+
+1. **UPDATE** the DB `strategy_types.parameter_schema` to match
+2. **DELETE** the optimizer state: `DELETE FROM optimizer_state WHERE strategy_type_id = 'your_strategy';`
+3. **Restart** the engine to pick up the new schema
+
+```sql
+-- Example: updating after adding a new parameter
+UPDATE strategy_types SET parameter_schema = '{
+    "rsi_length": {"type": "int", "min": 7, "max": 21, "default": 14},
+    "new_param": {"type": "float", "min": 0.5, "max": 2.0, "default": 1.0},
+    "tp_ticks": {"type": "int", "min": 50, "max": 500},
+    "sl_ticks": {"type": "int", "min": 50, "max": 500}
+}'::jsonb WHERE id = 'your_strategy';
+
+DELETE FROM optimizer_state WHERE strategy_type_id = 'your_strategy';
+```
+
 ### Verification Checklist
 
 - [ ] Strategy file created in `engine/src/strategies/`
 - [ ] Strategy registered in `STRATEGY_REGISTRY`
 - [ ] Strategy appears in `SELECT * FROM strategy_types`
+- [ ] **DB `parameter_schema` matches Python `parameter_schema` exactly** (V3.15.3)
 - [ ] `get_strategy('your_strategy')` returns the instance
 - [ ] Backtest runs successfully with default parameters
 - [ ] Bayesian optimizer can suggest parameters

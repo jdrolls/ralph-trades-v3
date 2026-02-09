@@ -1,4 +1,4 @@
-# Ralph Trades V3.15.0 Documentation Index
+# Ralph Trades V3.15.3 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -13,21 +13,36 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
 ---
 
-## V3.15.0 Features (Strategy Quality & Performance Sprint)
+## V3.15.3 Features (DB Schema Sync)
+
+9 of 15 strategies had stale DB `parameter_schema`, causing the Bayesian optimizer to build wrong search spaces. 4 strategies were completely broken (0 runs), 4 were degraded (wrong param ranges), and 1 was missing from the DB entirely.
+
+| Fix | Description |
+|-----|-------------|
+| **Schema Sync** | Updated DB `parameter_schema` for 8 strategies to match Python code |
+| **trend_mtf Added** | Inserted missing strategy into `strategy_types` table |
+| **Optimizer Reset** | Deleted 40 stale optimizer_state rows with dimension mismatches |
+
+**Migration:** `scripts/migrate_v3-15-3_schema_sync.sql`
+
+---
+
+## V3.15.0-V3.15.2 Features (Strategy Quality & Performance Sprint)
 
 V3.15 addresses strategy quality -- most strategy types were structurally unprofitable due to execution model issues, not bad strategy logic.
 
-| Feature | Description |
-|---------|-------------|
-| **Per-Strategy Slippage Tiers** | `aggressive` (eta=0.02) for scalpers, `standard` (eta=0.05) default, `pessimistic` (eta=0.10) for breakouts |
-| **ATR Expansion Filters** | `atr_ratio_threshold` Bayesian hyperparameter (0.8-1.5) for `orb`, `donchian`, `keltner`, `bb_squeeze` |
-| **VA Rewrite** | `va.py` rewritten from SMA+std (duplicate of `mr`) to session-resetting VWAP + ATR bands |
-| **O(n) Indicators** | 6 Numba functions optimized from O(n*w) to O(n): std, bollinger, stochastic, donchian, rolling_high/low |
-| **DB Pair Trial Cache** | `_count_pair_trials()` bulk-loaded at startup, incremented in-memory |
-| **Hierarchical Thompson Sampler** | Enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true` |
-| **Learning Reset** | Bandit weights + optimizer states reset for 10 strategies after slippage/VA changes |
-
-**Files changed:** `config.py`, `strategies/__init__.py`, `va.py`, `orb.py`, `donchian.py`, `keltner.py`, `bb_squeeze.py`, `numba_lib.py`, `main.py`, `bayesian.py`
+| Feature | Version | Description |
+|---------|---------|-------------|
+| **Per-Strategy Slippage Tiers** | V3.15.0 | `aggressive` (eta=0.02) for scalpers, `standard` (eta=0.05) default, `pessimistic` (eta=0.10) for breakouts |
+| **ATR Expansion Filters** | V3.15.0 | `atr_ratio_threshold` Bayesian hyperparameter (0.8-1.5) for `orb`, `donchian`, `keltner`, `bb_squeeze` |
+| **VA Rewrite** | V3.15.0 | `va.py` rewritten from SMA+std (duplicate of `mr`) to session-resetting VWAP + ATR bands |
+| **O(n) Indicators** | V3.15.0 | 6 Numba functions optimized from O(n*w) to O(n): std, bollinger, stochastic, donchian, rolling_high/low |
+| **DB Pair Trial Cache** | V3.15.0 | `_count_pair_trials()` bulk-loaded at startup, incremented in-memory |
+| **Hierarchical Thompson Sampler** | V3.15.0 | Enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true` |
+| **Learning Reset** | V3.15.0 | Bandit weights + optimizer states reset for 10 strategies after slippage/VA changes |
+| **Walk-Forward Validation** | V3.15.1 | OOS gate: 75/25 train/test split, PF >= 0.8, profit > 0 on test data |
+| **Tick-Scaled Params** | V3.15.1 | tp_ticks/sl_ticks ranges scaled by instrument tick_value |
+| **O(n^2) Perf Fix** | V3.15.2 | Welford's online variance for vwap_bands (85s -> sub-second) |
 
 **Plan doc:** [PLAN_v3-15.md](PLAN_v3-15.md)
 
