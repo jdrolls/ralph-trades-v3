@@ -178,13 +178,19 @@ class VWAPBandsStrategy(BaseStrategy):
             )
             vwap[start:end] = session_vwap
 
-            # Rolling standard deviation of price from VWAP (within session)
+            # Cumulative std of (price - VWAP) using Welford's online algorithm: O(n)
+            # Instead of O(n^2) per session from np.std on growing slices
+            w_mean = 0.0
+            w_m2 = 0.0
             for j in range(start, end):
-                bars_in_session = j - start + 1
-                if bars_in_session >= 10:
-                    price_slice = close[start : j + 1]
-                    vwap_slice = vwap[start : j + 1]
-                    vwap_std[j] = np.std(price_slice - vwap_slice)
+                count = j - start + 1
+                diff = close[j] - vwap[j]
+                delta = diff - w_mean
+                w_mean += delta / count
+                delta2 = diff - w_mean
+                w_m2 += delta * delta2
+                if count >= 10:
+                    vwap_std[j] = np.sqrt(w_m2 / count)
                 else:
                     vwap_std[j] = np.nan
 
@@ -208,32 +214,24 @@ class VWAPBandsStrategy(BaseStrategy):
             rsi_oversold = 100
             rsi_overbought = 0
 
-        # Count bars in session for min_bars filter
+        # Count bars in session for min_bars filter (vectorized)
         bars_in_session = np.zeros(n, dtype=np.int32)
         for i, start in enumerate(session_start_idx):
             end = session_start_idx[i + 1] if i + 1 < len(session_start_idx) else n
-            for j in range(start, end):
-                bars_in_session[j] = j - start + 1
+            bars_in_session[start:end] = np.arange(1, end - start + 1)
 
-        # Generate signals
-        entry_long = np.zeros(n, dtype=np.bool_)
-        entry_short = np.zeros(n, dtype=np.bool_)
+        # Generate signals (vectorized)
+        valid = (
+            ~np.isnan(vwap)
+            & ~np.isnan(vwap_std)
+            & ~np.isnan(rsi)
+            & (bars_in_session >= min_bars)
+        )
+        # Skip bar 0
+        valid[0] = False
 
-        for i in range(1, n):
-            if np.isnan(vwap[i]) or np.isnan(vwap_std[i]) or np.isnan(rsi[i]):
-                continue
-
-            # Must have enough bars in session
-            if bars_in_session[i] < min_bars:
-                continue
-
-            # Long: Price below lower band + RSI oversold
-            if close[i] < lower_band[i] and rsi[i] < rsi_oversold:
-                entry_long[i] = True
-
-            # Short: Price above upper band + RSI overbought
-            if close[i] > upper_band[i] and rsi[i] > rsi_overbought:
-                entry_short[i] = True
+        entry_long = valid & (close < lower_band) & (rsi < rsi_oversold)
+        entry_short = valid & (close > upper_band) & (rsi > rsi_overbought)
 
         signals["entry_long"] = entry_long
         signals["entry_short"] = entry_short

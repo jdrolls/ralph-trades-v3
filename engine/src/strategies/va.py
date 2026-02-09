@@ -179,9 +179,8 @@ class ValueAreaStrategy(BaseStrategy):
             )
             vwap[start:end] = session_vwap
 
-            # Track bars into session
-            for j in range(start, end):
-                bars_in_session[j] = j - start + 1
+            # Track bars into session (vectorized)
+            bars_in_session[start:end] = np.arange(1, end - start + 1)
 
         # --- ATR for band width ---
         if USE_NUMBA:
@@ -210,25 +209,18 @@ class ValueAreaStrategy(BaseStrategy):
         upper_band = vwap + (atr * band_mult)
         lower_band = vwap - (atr * band_mult)
 
-        # --- Generate signals ---
-        entry_long = np.zeros(n, dtype=np.bool_)
-        entry_short = np.zeros(n, dtype=np.bool_)
+        # --- Generate signals (vectorized) ---
+        valid = (
+            ~np.isnan(vwap)
+            & ~np.isnan(atr)
+            & ~np.isnan(rsi)
+            & (bars_in_session >= min_session_bars)
+        )
+        # Skip bar 0
+        valid[0] = False
 
-        for i in range(1, n):
-            if np.isnan(vwap[i]) or np.isnan(atr[i]) or np.isnan(rsi[i]):
-                continue
-
-            # Must have enough bars in session for stable VWAP
-            if bars_in_session[i] < min_session_bars:
-                continue
-
-            # Long: price below lower band + RSI oversold
-            if close[i] < lower_band[i] and rsi[i] < rsi_oversold:
-                entry_long[i] = True
-
-            # Short: price above upper band + RSI overbought
-            if close[i] > upper_band[i] and rsi[i] > rsi_overbought:
-                entry_short[i] = True
+        entry_long = valid & (close < lower_band) & (rsi < rsi_oversold)
+        entry_short = valid & (close > upper_band) & (rsi > rsi_overbought)
 
         signals["entry_long"] = entry_long
         signals["entry_short"] = entry_short

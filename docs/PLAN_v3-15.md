@@ -3,8 +3,8 @@
 **Author:** DORA
 **Date:** 2026-02-09
 **Approved By:** Jonathan
-**Status:** DEPLOYED - All priorities complete except P10 (py-spy profiling, diagnostic only)
-**Version:** V3.15.1
+**Status:** DEPLOYED - All priorities complete including P10 (O(n²) perf bug fixed)
+**Version:** V3.15.2
 **Supersedes:** Jarvis's "Ralph V4 Hybrid Rust/Python Architecture Proposal" (see Red Team Report in vault)
 
 ---
@@ -162,7 +162,7 @@ RALPH_MIN_TRIALS_PER_PAIR=25
 | 7 | MEDIUM | Rewrite va with real VWAP | **DONE** | va.py |
 | 8 | LOW | Walk-forward validation | **DONE** | main.py, config.py |
 | 9 | LOW | Instrument-aware parameter ranges | **DONE** | bayesian.py, main.py, models.py, migration SQL |
-| 10 | LOW | Profile with py-spy | NOT STARTED | No code changes |
+| 10 | LOW | Profile with py-spy | **DONE** | vwap_bands.py, va.py |
 
 ---
 
@@ -536,3 +536,4 @@ See: vault `Trading/Ralph V4 Hybrid Architecture - Red Team Report.md` for the f
 | 2026-02-09 | **P6 DONE**: Pair trial counts now bulk-loaded at startup via GROUP BY (was per-trial DB query). In-memory cache incremented on save_run(). Added dimension mismatch safety guard to bayesian.py load_state(). |
 | 2026-02-09 | **P8 DONE**: Walk-forward validation gate on winner saves. Trains on first 75% of data, validates on last 25%. Requires OOS PF >= 0.8, OOS profit > 0, and minimum 5 OOS trades. Wired at both save paths (Apex-viable and fallback). Config: `ralph_wfv_enabled`, `ralph_wfv_train_pct`, `ralph_wfv_oos_min_pf`. |
 | 2026-02-09 | **P9 DONE**: Instrument-aware parameter ranges. `tick_value` flows from DB → instrument dict → OptimizerCache → BayesianParamOptimizer → `_build_space()`. Scales `tp_ticks` to $50-$2500 and `sl_ticks` to $25-$1250 per instrument tick value. Added `family` column to instruments model. Migration: `scripts/migrate_v3-15-1_instrument_families.sql`. |
+| 2026-02-09 | **P10 DONE**: py-spy profiling revealed `vwap_bands.generate_signals()` consuming 75.8% of CPU (85s per run) due to O(n²) `np.std()` on growing slices inside session loop. Fixed with Welford's online variance algorithm (O(n)). Also vectorized `bars_in_session` and signal generation loops in both `vwap_bands.py` and `va.py`. Expected improvement: 85s → <1s per `vwap_bands` run, ~15-20% overall engine throughput gain. |

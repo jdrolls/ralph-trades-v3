@@ -1,10 +1,10 @@
-# Ralph Trades V3.15.1 - AI Agent Entry Point
+# Ralph Trades V3.15.2 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.15.1 (Strategy Quality & Performance Sprint)  
+> **Version:** 3.15.2 (Strategy Quality & Performance Sprint)  
 > **Updated:** 2026-02-09  
-> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators, WFV, tick-scaled params
+> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators, WFV, tick-scaled params, O(n²) perf fix
 
 ---
 
@@ -554,7 +554,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.15.1** | 2026-02-09 | WFV + Tick-Scaled Params - Walk-forward validation gate, instrument-aware tp/sl ranges |
+| **V3.15.2** | 2026-02-09 | O(n²) Perf Fix - py-spy profiling found vwap_bands at 85s/run, fixed with Welford's O(n) algorithm, vectorized va.py |
+| V3.15.1 | 2026-02-09 | WFV + Tick-Scaled Params - Walk-forward validation gate, instrument-aware tp/sl ranges |
 | V3.15.0 | 2026-02-09 | **Strategy Quality & Performance Sprint** - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators |
 | V3.14.7 | 2026-02-07 | Dashboard Worker Count Fix - Dashboard sends `{}` to API, uses correct defaults (16/4+12) |
 | V3.14.6 | 2026-02-05 | Refinement Race Condition Fix - Atomic row locking ensures 12 workers claim unique winners |
