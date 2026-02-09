@@ -45,6 +45,9 @@ class Instrument(Base):
     fee: Mapped[float] = mapped_column(Float, nullable=False)
     slippage_ticks: Mapped[int] = mapped_column(Integer, nullable=False)
     slippage_pessimistic_ticks: Mapped[int] = mapped_column(Integer, nullable=False)
+    family: Mapped[Optional[str]] = mapped_column(
+        String
+    )  # V3.15.1: e.g., 'indices', 'metals', 'energy', 'currencies', 'rates'
     default_regime: Mapped[Optional[str]] = mapped_column(String)
     description: Mapped[Optional[str]] = mapped_column(Text)
     metadata_: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)

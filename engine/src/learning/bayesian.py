@@ -67,6 +67,7 @@ class BayesianParamOptimizer:
         ucb_kappa: float = 2.576,
         enable_contract_size_exploration: bool = False,
         contract_sizes: List[float] = None,
+        tick_value: Optional[float] = None,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -81,6 +82,8 @@ class BayesianParamOptimizer:
         # V3.14: Contract size exploration
         self.enable_contract_size_exploration = enable_contract_size_exploration
         self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
+        # V3.15.1: Instrument tick value for scaling tp_ticks/sl_ticks ranges
+        self.tick_value = tick_value
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -106,12 +109,59 @@ class BayesianParamOptimizer:
         self.no_improvement_count = 0
         self._exhausted = False
 
+    # V3.15.1: Target dollar ranges for tick-scaled parameters
+    TP_TARGET_MIN_USD = 50.0
+    TP_TARGET_MAX_USD = 2500.0
+    SL_TARGET_MIN_USD = 25.0
+    SL_TARGET_MAX_USD = 1250.0
+
     def _build_space(self, schema: dict) -> list:
-        """Convert JSON parameter schema to skopt dimensions."""
+        """Convert JSON parameter schema to skopt dimensions.
+
+        V3.15.1: When tick_value is available, scales tp_ticks and sl_ticks
+        ranges to target consistent dollar exposure across instruments.
+        """
         dimensions = []
 
         for param_name, config in schema.items():
             param_type = config.get("type", "int")
+
+            # V3.15.1: Scale tp_ticks/sl_ticks based on instrument tick value
+            if param_type == "int" and self.tick_value and self.tick_value > 0:
+                if param_name == "tp_ticks":
+                    scaled_min = max(2, int(self.TP_TARGET_MIN_USD / self.tick_value))
+                    scaled_max = max(
+                        scaled_min + 10,
+                        int(self.TP_TARGET_MAX_USD / self.tick_value),
+                    )
+                    dimensions.append(
+                        Integer(low=scaled_min, high=scaled_max, name=param_name)
+                    )
+                    log.debug(
+                        "tick_scaled_range",
+                        param=param_name,
+                        tick_value=self.tick_value,
+                        original=f"{config['min']}-{config['max']}",
+                        scaled=f"{scaled_min}-{scaled_max}",
+                    )
+                    continue
+                elif param_name == "sl_ticks":
+                    scaled_min = max(2, int(self.SL_TARGET_MIN_USD / self.tick_value))
+                    scaled_max = max(
+                        scaled_min + 10,
+                        int(self.SL_TARGET_MAX_USD / self.tick_value),
+                    )
+                    dimensions.append(
+                        Integer(low=scaled_min, high=scaled_max, name=param_name)
+                    )
+                    log.debug(
+                        "tick_scaled_range",
+                        param=param_name,
+                        tick_value=self.tick_value,
+                        original=f"{config['min']}-{config['max']}",
+                        scaled=f"{scaled_min}-{scaled_max}",
+                    )
+                    continue
 
             if param_type == "int":
                 dimensions.append(
@@ -340,6 +390,7 @@ class OptimizerCache:
         regime_id: int,
         parameter_schema: dict,
         saved_state: Optional[bytes] = None,
+        tick_value: Optional[float] = None,
     ) -> BayesianParamOptimizer:
         """
         Get an optimizer from cache or create a new one.
@@ -350,6 +401,7 @@ class OptimizerCache:
             regime_id: The regime
             parameter_schema: The parameter schema for this strategy
             saved_state: Optional pickled state from database
+            tick_value: V3.15.1 - Instrument tick value for scaling tp/sl ranges
         """
         key = self._get_key(strategy_type_id, instrument_id, regime_id)
 
@@ -367,6 +419,7 @@ class OptimizerCache:
             ucb_kappa=self.ucb_kappa,
             enable_contract_size_exploration=self.enable_contract_size_exploration,
             contract_sizes=self.contract_sizes,
+            tick_value=tick_value,
         )
 
         if saved_state:

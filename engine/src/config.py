@@ -118,6 +118,22 @@ class Settings(BaseSettings):
         description="Weight for strategy-level prior in hierarchical bandit (0-1)",
     )
 
+    # V3.15.1: Walk-Forward Validation
+    # After a candidate passes all quality gates, re-run backtest on unseen data.
+    # If OOS profit factor is below threshold, reject winner as overfitted.
+    ralph_wfv_enabled: bool = Field(
+        default=True,
+        description="Enable walk-forward validation before saving winners",
+    )
+    ralph_wfv_train_pct: float = Field(
+        default=0.75,
+        description="Fraction of data used for training (rest is out-of-sample)",
+    )
+    ralph_wfv_oos_min_pf: float = Field(
+        default=0.8,
+        description="Minimum OOS profit factor to accept winner (lenient: strategy can degrade but must stay profitable)",
+    )
+
     # V3.14: Fractional Contract Sizing
     ralph_contract_size_exploration: bool = Field(
         default=True,

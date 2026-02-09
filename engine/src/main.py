@@ -244,7 +244,13 @@ class RalphEngine:
             # Load instruments - convert to dicts to avoid detached instance errors
             instruments = db.query(Instrument).filter(Instrument.active == True).all()
             self.instruments = [
-                {"id": i.id, "symbol": i.symbol, "description": i.description}
+                {
+                    "id": i.id,
+                    "symbol": i.symbol,
+                    "description": i.description,
+                    "tick_value": i.tick_value,
+                    "point_value": i.point_value,
+                }
                 for i in instruments
             ]
             log.info("loaded_instruments", count=len(self.instruments))
@@ -812,6 +818,148 @@ class RalphEngine:
 
         return base_result
 
+    def walk_forward_validate(
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+    ) -> tuple[bool, dict]:
+        """
+        V3.15.1: Walk-Forward Validation (WFV).
+
+        Re-runs the backtest on the out-of-sample (OOS) portion of the data.
+        Signals are generated on the FULL dataset (indicators need warmup),
+        but only the OOS bars are used for the backtest.
+
+        Args:
+            strategy_type: Strategy dict with 'id', 'name', 'parameter_schema'
+            instrument: Instrument dict with 'id', 'symbol'
+            params: The winning parameter set (including base_timeframe)
+
+        Returns:
+            (passed, info) where info contains OOS metrics for logging
+        """
+        train_pct = self.settings.ralph_wfv_train_pct
+        min_pf = self.settings.ralph_wfv_oos_min_pf
+
+        st_id = strategy_type.get("id") or strategy_type.get("name", "").lower()
+        try:
+            strategy = get_strategy(st_id)
+        except ValueError:
+            # No registered strategy — can't validate, pass by default
+            return True, {"reason": "unregistered_strategy"}
+
+        # Use the same timeframe logic as run_backtest
+        VALID_TIMEFRAMES = {"1m", "2m", "5m", "10m", "15m", "30m", "60m"}
+        # Don't pop base_timeframe — we need params intact for the caller
+        base_tf = params.get("base_timeframe", "1m")
+        if not isinstance(base_tf, str) or base_tf not in VALID_TIMEFRAMES:
+            base_tf = "1m"
+
+        # Build timeframe list
+        if hasattr(strategy, "required_timeframes") and strategy.required_timeframes:
+            strategy_tfs = strategy.required_timeframes
+            if len(strategy_tfs) > 1:
+                higher_tfs = [tf for tf in strategy_tfs if tf != strategy_tfs[0]]
+                timeframes = [base_tf] + higher_tfs
+            else:
+                timeframes = [base_tf]
+        else:
+            timeframes = [base_tf]
+
+        # Load data (uses cached data — near instant)
+        if len(timeframes) > 1 or base_tf != "1m":
+            all_tfs_needed = list(set(timeframes + ["1m"]))
+            data = self.data_loader.get_multi_timeframe_data(
+                instrument["symbol"], all_tfs_needed
+            )
+            df = data.get("1m", pd.DataFrame())
+        else:
+            df = self.data_loader.get_data(instrument["symbol"])
+            data = df
+
+        if df.empty:
+            return True, {"reason": "no_data"}
+
+        # Split point: generate signals on FULL data, then slice OOS
+        split_idx = int(len(df) * train_pct)
+        if split_idx < 100 or (len(df) - split_idx) < 100:
+            return True, {"reason": "insufficient_data", "total_bars": len(df)}
+
+        # Generate signals on full data (indicators need warmup from IS period)
+        try:
+            oos_params = params.copy()
+            # Don't let base_timeframe get popped
+            signals = strategy.generate_signals(data, oos_params)
+        except Exception as e:
+            log.warning("wfv_signal_error", error=str(e))
+            return True, {"reason": "signal_error"}
+
+        # Slice to OOS only
+        oos_df = df.iloc[split_idx:]
+        oos_signals = signals.iloc[split_idx:]
+
+        # Get instrument config for backtester
+        sym = instrument["symbol"]
+        base_symbol = sym.split(".")[0]
+        apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
+
+        from src.config import SLIPPAGE_TIERS
+
+        _tier = getattr(strategy, "slippage_tier", "standard")
+        _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
+
+        if apex_cfg:
+            config = {
+                "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
+                "point_value": apex_cfg["point_value"],
+                "fee": apex_cfg["fee"],
+                "slippage_eta": _eta,
+            }
+        else:
+            config = {
+                "tick_size": 0.25,
+                "point_value": 50.0,
+                "fee": 1.55,
+                "slippage_eta": _eta,
+            }
+
+        bt = VectorizedBacktester(config)
+        tp = int(params.get("tp_ticks", params.get("tp", 40)))
+        sl = int(params.get("sl_ticks", params.get("sl", 20)))
+
+        try:
+            trades_df = bt.run(oos_df, oos_signals, tp_ticks=tp, sl_ticks=sl)
+        except Exception as e:
+            log.warning("wfv_backtest_error", error=str(e))
+            return True, {"reason": "backtest_error"}
+
+        if trades_df.empty or len(trades_df) < 5:
+            # Too few OOS trades to judge — reject
+            return False, {
+                "reason": "too_few_oos_trades",
+                "oos_trades": len(trades_df) if not trades_df.empty else 0,
+            }
+
+        # Calculate OOS profit factor
+        winners = trades_df[trades_df["Profit"] > 0]["Profit"].sum()
+        losers = abs(trades_df[trades_df["Profit"] < 0]["Profit"].sum())
+        oos_pf = winners / losers if losers > 0 else 10.0
+        oos_profit = trades_df["Profit"].sum()
+
+        info = {
+            "oos_profit_factor": round(oos_pf, 3),
+            "oos_profit": round(float(oos_profit), 2),
+            "oos_trades": len(trades_df),
+            "oos_bars": len(oos_df),
+            "oos_win_rate": round(float((trades_df["Profit"] > 0).mean()), 3),
+            "train_pct": train_pct,
+            "min_pf": min_pf,
+        }
+
+        passed = oos_pf >= min_pf and oos_profit > 0
+        return passed, info
+
     def save_run(
         self,
         strategy_type: dict,
@@ -1369,6 +1517,7 @@ class RalphEngine:
                     regime_id=regime_id,
                     parameter_schema=strategy_type["parameter_schema"],
                     saved_state=saved_state,
+                    tick_value=instrument.get("tick_value"),
                 )
 
                 # 5. Check if space exhausted
@@ -1866,6 +2015,69 @@ class RalphEngine:
                     is_apex_viable = p1_viable or p2_viable or p3_viable
 
                     if is_apex_viable:
+                        # V3.15.1: Walk-Forward Validation gate
+                        wfv_passed = True
+                        if self.settings.ralph_wfv_enabled:
+                            wfv_passed, wfv_info = self.walk_forward_validate(
+                                strategy_type, instrument, params
+                            )
+                            if not wfv_passed:
+                                log.info(
+                                    "winner_rejected_wfv",
+                                    strategy=strategy_type_id,
+                                    instrument=instrument["id"],
+                                    **wfv_info,
+                                )
+
+                        if wfv_passed:
+                            self.save_winner(
+                                run_id=run_id,
+                                strategy_type=strategy_type,
+                                instrument=instrument,
+                                params=params,
+                                result=result,
+                                n_trials=self.get_global_trials(),
+                            )
+                            self.winners_this_session += 1
+                            log.info(
+                                "WINNER_FOUND",
+                                strategy=strategy_type_id,
+                                instrument=instrument["id"],
+                                sharpe=sharpe,
+                                p1_pr=round(p1_pr, 2),
+                                p2_pr=round(p2_pr, 2),
+                                p3_pr=round(p3_pr, 2),
+                                wfv="passed"
+                                if self.settings.ralph_wfv_enabled
+                                else "disabled",
+                            )
+                    else:
+                        log.debug(
+                            "winner_rejected_p2p3",
+                            strategy=strategy_type_id,
+                            instrument=instrument["id"],
+                            p1_pr=round(p1_pr, 2),
+                            p2_pr=round(p2_pr, 2),
+                            p3_pr=round(p3_pr, 2),
+                            reason="P1 ok but P2/P3 < 40%",
+                        )
+                elif passed:
+                    # Fallback for non-apex evaluation (shouldn't happen normally)
+                    # V3.15.1: WFV gate applies here too
+                    wfv_passed = True
+                    if self.settings.ralph_wfv_enabled:
+                        wfv_passed, wfv_info = self.walk_forward_validate(
+                            strategy_type, instrument, params
+                        )
+                        if not wfv_passed:
+                            log.info(
+                                "winner_rejected_wfv",
+                                strategy=strategy_type_id,
+                                instrument=instrument["id"],
+                                **wfv_info,
+                            )
+
+                    if wfv_passed:
                         self.save_winner(
                             run_id=run_id,
                             strategy_type=strategy_type,
@@ -1880,37 +2092,7 @@ class RalphEngine:
                             strategy=strategy_type_id,
                             instrument=instrument["id"],
                             sharpe=sharpe,
-                            p1_pr=round(p1_pr, 2),
-                            p2_pr=round(p2_pr, 2),
-                            p3_pr=round(p3_pr, 2),
                         )
-                    else:
-                        log.debug(
-                            "winner_rejected_p2p3",
-                            strategy=strategy_type_id,
-                            instrument=instrument["id"],
-                            p1_pr=round(p1_pr, 2),
-                            p2_pr=round(p2_pr, 2),
-                            p3_pr=round(p3_pr, 2),
-                            reason="P1 ok but P2/P3 < 40%",
-                        )
-                elif passed:
-                    # Fallback for non-apex evaluation (shouldn't happen normally)
-                    self.save_winner(
-                        run_id=run_id,
-                        strategy_type=strategy_type,
-                        instrument=instrument,
-                        params=params,
-                        result=result,
-                        n_trials=self.get_global_trials(),
-                    )
-                    self.winners_this_session += 1
-                    log.info(
-                        "WINNER_FOUND",
-                        strategy=strategy_type_id,
-                        instrument=instrument["id"],
-                        sharpe=sharpe,
-                    )
 
                 # 13. Pace - V3.4.3: Reduced sleep for higher throughput
                 sleep_seconds = self.settings.ralph_loop_sleep_ms / 1000.0

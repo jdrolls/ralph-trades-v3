@@ -1,10 +1,10 @@
-# Ralph Trades V3.15.0 - AI Agent Entry Point
+# Ralph Trades V3.15.1 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.15.0 (Strategy Quality & Performance Sprint)  
+> **Version:** 3.15.1 (Strategy Quality & Performance Sprint)  
 > **Updated:** 2026-02-09  
-> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators
+> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators, WFV, tick-scaled params
 
 ---
 
@@ -40,6 +40,8 @@ V3.15 addresses strategy quality -- most strategy types were structurally unprof
 | **DB Pair Trial Cache** | `_count_pair_trials()` bulk-loaded at startup, incremented in-memory |
 | **Hierarchical Thompson Sampler** | Enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true` |
 | **Learning Reset** | Bandit weights + optimizer states reset for 10 strategies after slippage/VA changes |
+| **Walk-Forward Validation** | OOS gate on winners: 75/25 train/test split, requires PF >= 0.8 and profit > 0 on OOS data |
+| **Tick-Scaled Parameter Ranges** | `tp_ticks`/`sl_ticks` ranges scaled by instrument tick_value to target consistent dollar exposure |
 
 ### Configuration
 
@@ -48,13 +50,18 @@ V3.15 addresses strategy quality -- most strategy types were structurally unprof
 RALPH_USE_HIERARCHICAL_BANDIT=true
 RALPH_HIERARCHICAL_PRIOR_WEIGHT=0.3
 RALPH_MIN_TRIALS_PER_PAIR=100
+
+# V3.15.1: Walk-forward validation
+RALPH_WFV_ENABLED=true
+RALPH_WFV_TRAIN_PCT=0.75
+RALPH_WFV_OOS_MIN_PF=0.8
 ```
 
 ### Technical Changes
 
 | File | Change |
 |------|--------|
-| `engine/src/config.py` | `SLIPPAGE_TIERS` dict |
+| `engine/src/config.py` | `SLIPPAGE_TIERS` dict, WFV settings |
 | `engine/src/strategies/__init__.py` | `slippage_tier` attribute on BaseStrategy |
 | `engine/src/strategies/va.py` | Complete VWAP rewrite |
 | `engine/src/strategies/orb.py` | ATR expansion filter |
@@ -62,9 +69,11 @@ RALPH_MIN_TRIALS_PER_PAIR=100
 | `engine/src/strategies/keltner.py` | ATR expansion filter |
 | `engine/src/strategies/bb_squeeze.py` | ATR expansion filter |
 | `engine/src/indicators/numba_lib.py` | 6 O(n) optimized functions |
-| `engine/src/main.py` | Slippage tier wiring, pair trial cache |
-| `engine/src/learning/bayesian.py` | Dimension mismatch safety guard |
+| `engine/src/main.py` | Slippage tier wiring, pair trial cache, WFV gate, tick_value passthrough |
+| `engine/src/learning/bayesian.py` | Dimension mismatch safety guard, tick-scaled tp/sl ranges |
+| `engine/src/database/models.py` | `family` column on Instrument |
 | `scripts/migrate_v3-15_learning_reset.sql` | Reset bandit + optimizer for 10 strategies |
+| `scripts/migrate_v3-15-1_instrument_families.sql` | Family column + optimizer state reset |
 
 ---
 
@@ -545,7 +554,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.15.0** | 2026-02-09 | **Strategy Quality & Performance Sprint** - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators |
+| **V3.15.1** | 2026-02-09 | WFV + Tick-Scaled Params - Walk-forward validation gate, instrument-aware tp/sl ranges |
+| V3.15.0 | 2026-02-09 | **Strategy Quality & Performance Sprint** - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators |
 | V3.14.7 | 2026-02-07 | Dashboard Worker Count Fix - Dashboard sends `{}` to API, uses correct defaults (16/4+12) |
 | V3.14.6 | 2026-02-05 | Refinement Race Condition Fix - Atomic row locking ensures 12 workers claim unique winners |
 | V3.14.5 | 2026-02-04 | API Worker Count Fix - Dashboard refinement controls now use correct 4+12 workers |

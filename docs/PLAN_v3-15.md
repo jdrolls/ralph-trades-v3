@@ -3,8 +3,8 @@
 **Author:** DORA
 **Date:** 2026-02-09
 **Approved By:** Jonathan
-**Status:** DEPLOYED - All critical/high/medium priorities complete
-**Version:** V3.15.0
+**Status:** DEPLOYED - All priorities complete except P10 (py-spy profiling, diagnostic only)
+**Version:** V3.15.1
 **Supersedes:** Jarvis's "Ralph V4 Hybrid Rust/Python Architecture Proposal" (see Red Team Report in vault)
 
 ---
@@ -160,8 +160,8 @@ RALPH_MIN_TRIALS_PER_PAIR=25
 | 5 | MEDIUM | Fix O(n*w) indicator algorithms | **DONE** | numba_lib.py (6 functions optimized) |
 | 6 | MEDIUM | Cache DB queries + batch writes | **DONE** | main.py, bayesian.py |
 | 7 | MEDIUM | Rewrite va with real VWAP | **DONE** | va.py |
-| 8 | LOW | Walk-forward validation | NOT STARTED | main.py |
-| 9 | LOW | Instrument-aware parameter ranges | NOT STARTED | bayesian.py |
+| 8 | LOW | Walk-forward validation | **DONE** | main.py, config.py |
+| 9 | LOW | Instrument-aware parameter ranges | **DONE** | bayesian.py, main.py, models.py, migration SQL |
 | 10 | LOW | Profile with py-spy | NOT STARTED | No code changes |
 
 ---
@@ -534,3 +534,5 @@ See: vault `Trading/Ralph V4 Hybrid Architecture - Red Team Report.md` for the f
 | 2026-02-09 | **P4 DONE**: ATR expansion filters for all 4 breakout strategies (orb, donchian, keltner, bb_squeeze). `atr_ratio_threshold` added as Bayesian hyperparameter (0.8-1.5). ATR(14)/ATR(50) > threshold suppresses signals in ranging markets. Migration SQL updated to reset optimizer states for these 4 strategies (new GP dimension). |
 | 2026-02-09 | **P5 DONE**: 6 O(n*w) functions in numba_lib.py optimized to O(n) — `std_numba`, `stochastic_numba`, `bollinger_bands_numba` (sliding sum/sum-of-squares), `donchian_channel_numba`, `rolling_high_numba`, `rolling_low_numba` (monotonic deque). |
 | 2026-02-09 | **P6 DONE**: Pair trial counts now bulk-loaded at startup via GROUP BY (was per-trial DB query). In-memory cache incremented on save_run(). Added dimension mismatch safety guard to bayesian.py load_state(). |
+| 2026-02-09 | **P8 DONE**: Walk-forward validation gate on winner saves. Trains on first 75% of data, validates on last 25%. Requires OOS PF >= 0.8, OOS profit > 0, and minimum 5 OOS trades. Wired at both save paths (Apex-viable and fallback). Config: `ralph_wfv_enabled`, `ralph_wfv_train_pct`, `ralph_wfv_oos_min_pf`. |
+| 2026-02-09 | **P9 DONE**: Instrument-aware parameter ranges. `tick_value` flows from DB → instrument dict → OptimizerCache → BayesianParamOptimizer → `_build_space()`. Scales `tp_ticks` to $50-$2500 and `sl_ticks` to $25-$1250 per instrument tick value. Added `family` column to instruments model. Migration: `scripts/migrate_v3-15-1_instrument_families.sql`. |
