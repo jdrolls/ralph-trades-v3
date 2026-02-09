@@ -117,3 +117,10 @@ data/
 docs/_build/
 site/
 engine/.venv-local/
+
+# DORA project memory (AI assistant state)
+.dora/
+
+# Stale root-level copies (debug artifacts)
+/config.py
+/main.py
