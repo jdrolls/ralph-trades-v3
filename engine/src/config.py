@@ -148,3 +148,14 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Get cached settings instance."""
     return Settings()
+
+
+# V3.15: Per-Strategy Slippage Tiers
+# Maps order execution style to eta (volatility impact constant).
+# Scalpers use limit orders (~0 slippage), breakout strategies chase with market orders.
+# The backtester uses: impact = eta * (ATR / price), applied per side.
+SLIPPAGE_TIERS: dict[str, float] = {
+    "aggressive": 0.02,  # Scalping: limit orders, ~1 tick/side equivalent
+    "standard": 0.05,  # Default: market orders, ~2-3 ticks/side equivalent
+    "pessimistic": 0.10,  # Breakout/momentum: chasing, ~4-5 ticks/side equivalent
+}

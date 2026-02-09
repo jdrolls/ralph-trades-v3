@@ -52,6 +52,7 @@ class VWAPBandsStrategy(BaseStrategy):
     name = "vwap_bands"
     category = "mean_reversion"
     best_families = ["indices", "rates"]
+    slippage_tier = "aggressive"  # V3.15: Limit-order scalping, ~1 tick/side
 
     parameter_schema = {
         # Band parameters

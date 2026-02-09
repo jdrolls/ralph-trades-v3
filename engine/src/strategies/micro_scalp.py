@@ -54,6 +54,7 @@ class MicroScalpStrategy(BaseStrategy):
     name = "micro_scalp"
     category = "trend_following"
     best_families = ["indices", "energy"]
+    slippage_tier = "aggressive"  # V3.15: Limit-order scalping, ~1 tick/side
 
     parameter_schema = {
         # Trend EMAs

@@ -55,6 +55,7 @@ class BBFadeStrategy(BaseStrategy):
     name = "bb_fade"
     category = "mean_reversion"
     best_families = ["indices", "metals", "rates"]
+    slippage_tier = "aggressive"  # V3.15: Limit-order scalping, ~1 tick/side
 
     parameter_schema = {
         # Bollinger Band parameters

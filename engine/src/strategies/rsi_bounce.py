@@ -49,6 +49,7 @@ class RSIBounceStrategy(BaseStrategy):
     name = "rsi_bounce"
     category = "mean_reversion"
     best_families = ["indices", "energy", "metals"]
+    slippage_tier = "aggressive"  # V3.15: Limit-order scalping, ~1 tick/side
 
     parameter_schema = {
         # RSI parameters - tighter thresholds for scalping

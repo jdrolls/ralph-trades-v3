@@ -38,6 +38,10 @@ class BaseStrategy(ABC):
     parameter_schema: Dict[str, Any]
     best_families: List[str] = []
 
+    # V3.15: Slippage tier controls the eta (volatility impact) constant
+    # Override in subclasses: "aggressive" for scalpers, "pessimistic" for breakout/momentum
+    slippage_tier: str = "standard"
+
     # V3.7: Multi-timeframe support
     # Override this in subclasses to request additional timeframes
     # Example: ["1m", "5m", "15m"] for a strategy using 5m and 15m confirmation

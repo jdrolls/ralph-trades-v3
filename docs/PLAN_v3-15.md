@@ -153,13 +153,13 @@ RALPH_MIN_TRIALS_PER_PAIR=25
 
 | # | Priority | Task | Status | Files Changed |
 |---|----------|------|--------|---------------|
-| 1 | CRITICAL | Fix slippage model for scalpers | NOT STARTED | config.py, vectorized.py, strategies/__init__.py, 5 scalpers, main.py |
+| 1 | CRITICAL | Fix slippage model for scalpers | **DONE** | config.py, strategies/__init__.py, 5 scalpers, main.py |
 | 2 | HIGH | Verify timeframe exploration coverage | NOT STARTED | Diagnostic SQL only |
 | 3 | HIGH | Enable hierarchical Thompson sampler | NOT STARTED | Config/env change only |
 | 4 | MEDIUM | Add trend filters to breakout strategies | NOT STARTED | orb.py, donchian.py, keltner.py, bb_squeeze.py |
 | 5 | MEDIUM | Fix O(n*w) indicator algorithms | NOT STARTED | numba_lib.py |
 | 6 | MEDIUM | Cache DB queries + batch writes | NOT STARTED | main.py |
-| 7 | MEDIUM | Rewrite va with real VWAP | NOT STARTED | va.py |
+| 7 | MEDIUM | Rewrite va with real VWAP | **DONE** | va.py |
 | 8 | LOW | Walk-forward validation | NOT STARTED | main.py |
 | 9 | LOW | Instrument-aware parameter ranges | NOT STARTED | bayesian.py |
 | 10 | LOW | Profile with py-spy | NOT STARTED | No code changes |
@@ -191,31 +191,32 @@ Scalping strategies that trade at-the-bid/ask with limit orders experience 0-1 t
 1. Add `SLIPPAGE_TIERS` dict to `engine/src/config.py`
 2. Add `slippage_tier: str = "standard"` to `BaseStrategy` in `strategies/__init__.py`
 3. Override to `"aggressive"` in all 5 scalping strategies
-4. Modify `vectorized.py` to accept and use `slippage_ticks` parameter
-5. Modify `main.py` to pass strategy's slippage tier to backtester
+4. Modify `main.py` to resolve strategy's slippage tier to eta and pass to backtester config
 
 ```python
-# engine/src/config.py
-SLIPPAGE_TIERS = {
-    "aggressive": 1,     # Scalping: limit orders, 1 tick pessimistic
-    "standard": 2,       # Default: market orders, 2 ticks
-    "pessimistic": 4,    # Breakout: chasing, 4 ticks
+# engine/src/config.py (IMPLEMENTED)
+SLIPPAGE_TIERS: dict[str, float] = {
+    "aggressive": 0.02,    # Scalping: limit orders, ~1 tick/side equivalent
+    "standard": 0.05,      # Default: market orders, ~2-3 ticks/side equivalent
+    "pessimistic": 0.10,   # Breakout/momentum: chasing, ~4-5 ticks/side equivalent
 }
+# Note: These are eta values for the volatility-proportional model:
+#   impact = eta * (ATR / price), applied per entry and exit
 ```
 
-### Files to Change
+### Files Changed (P1 Complete)
 
-| File | Change |
-|------|--------|
-| `engine/src/config.py` | Add `SLIPPAGE_TIERS` dict |
-| `engine/src/strategies/__init__.py` | Add `slippage_tier` to BaseStrategy |
-| `engine/src/backtest/vectorized.py` | Accept `slippage_ticks` param, use per-strategy slippage |
-| `engine/src/strategies/grid_scalp.py` | Set `slippage_tier = "aggressive"` |
-| `engine/src/strategies/rsi_bounce.py` | Set `slippage_tier = "aggressive"` |
-| `engine/src/strategies/micro_scalp.py` | Set `slippage_tier = "aggressive"` |
-| `engine/src/strategies/bb_fade.py` | Set `slippage_tier = "aggressive"` |
-| `engine/src/strategies/vwap_bands.py` | Set `slippage_tier = "aggressive"` |
-| `engine/src/main.py` | Pass strategy's slippage tier to backtester |
+| File | Change | Status |
+|------|--------|--------|
+| `engine/src/config.py` | Added `SLIPPAGE_TIERS` dict (eta values) | DONE |
+| `engine/src/strategies/__init__.py` | Added `slippage_tier = "standard"` to BaseStrategy | DONE |
+| `engine/src/strategies/grid_scalp.py` | Set `slippage_tier = "aggressive"` | DONE |
+| `engine/src/strategies/rsi_bounce.py` | Set `slippage_tier = "aggressive"` | DONE |
+| `engine/src/strategies/micro_scalp.py` | Set `slippage_tier = "aggressive"` | DONE |
+| `engine/src/strategies/bb_fade.py` | Set `slippage_tier = "aggressive"` | DONE |
+| `engine/src/strategies/vwap_bands.py` | Set `slippage_tier = "aggressive"` | DONE |
+| `engine/src/main.py` | Resolves strategy's tier to eta, passes as `slippage_eta` in config dict | DONE |
+| `engine/src/backtest/vectorized.py` | **No changes needed** - already reads `slippage_eta` from config | N/A |
 
 ### Verification
 
@@ -527,3 +528,5 @@ See: vault `Trading/Ralph V4 Hybrid Architecture - Red Team Report.md` for the f
 | 2026-02-09 | Initial proposal created, approved by Jonathan |
 | 2026-02-09 | Added Learning System Migration Plan (bandit reset + GP wipe for affected strategies) |
 | 2026-02-09 | Decision: per-strategy slippage tiers, VWAP rewrite, 100 trial/pair floor |
+| 2026-02-09 | **P1 DONE**: Added `SLIPPAGE_TIERS` to config.py, `slippage_tier` attr to BaseStrategy, set 5 scalpers to `"aggressive"` (eta=0.02), wired eta passthrough in main.py config construction. No changes needed to vectorized.py (eta was already parameterized via `slippage_eta` key). |
+| 2026-02-09 | **P7 DONE**: Complete rewrite of va.py from SMA+std to session-resetting VWAP + ATR bands. New parameter schema: atr_period, band_mult, min_session_bars, rsi_period/oversold/overbought, tp_ticks, sl_ticks. Reuses proven VWAP pattern from vwap_bands.py but with ATR bands (not std-dev) and wider targets for swing trades. |

@@ -561,24 +561,51 @@ class RalphEngine:
         apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
 
         if apex_cfg:
+            # V3.15: Resolve per-strategy slippage eta from tier
+            from src.config import SLIPPAGE_TIERS
+
+            _tier = (
+                getattr(strategy, "slippage_tier", "standard")
+                if strategy
+                else "standard"
+            )
+            _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
+
             config = {
                 "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
                 "point_value": apex_cfg["point_value"],
                 "fee": apex_cfg["fee"],
+                "slippage_eta": _eta,  # V3.15: Per-strategy slippage tier
             }
             log.debug(
                 "instrument_config_loaded",
                 symbol=base_symbol,
                 tick_size=config["tick_size"],
                 point_value=config["point_value"],
+                slippage_eta=_eta,
+                slippage_tier=_tier,
             )
         else:
+            from src.config import SLIPPAGE_TIERS
+
+            _tier = (
+                getattr(strategy, "slippage_tier", "standard")
+                if strategy
+                else "standard"
+            )
+            _eta = SLIPPAGE_TIERS.get(_tier, SLIPPAGE_TIERS["standard"])
+
             log.warning(
                 "unknown_instrument_using_defaults",
                 symbol=base_symbol,
                 message="Using ES defaults - results may be inaccurate",
             )
-            config = {"tick_size": 0.25, "point_value": 50.0, "fee": 1.55}
+            config = {
+                "tick_size": 0.25,
+                "point_value": 50.0,
+                "fee": 1.55,
+                "slippage_eta": _eta,
+            }
 
         bt = VectorizedBacktester(config)
 
