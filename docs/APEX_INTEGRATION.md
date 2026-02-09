@@ -1,12 +1,12 @@
 # Ralph V3 - Apex Integration
 
-**Status:** DEPLOYED  
+**Status:** DEPLOYED (V3.15.3)
 
 ---
 
 ## Overview
 
-Ralph V3 evaluates **every strategy** against Apex Trader Funding evaluation criteria, not just generic Sharpe ratios.
+Ralph V3 evaluates **every strategy** against Apex Trader Funding evaluation criteria, not just generic Sharpe ratios. The Apex Phase Simulator is the core gating mechanism that determines whether a strategy is viable for live trading.
 
 ### Key Metrics
 
@@ -21,16 +21,13 @@ Ralph V3 evaluates **every strategy** against Apex Trader Funding evaluation cri
 
 ---
 
-## Apex Phase Rules (V3.3 Updated)
+## Apex Phase Rules
 
 | Phase | Name | Profit Target | Min Days | Consistency | Mode |
 |-------|------|---------------|----------|-------------|------|
 | **Phase 1** | Sprint | $3,000 | 1 day | None | Target Reach |
 | **Phase 2** | PA Builder | $3,000 | 8 days | 30% rule | Target Reach |
 | **Phase 3** | Income | $800 | 8 days | 30% rule | Mini-Cycle |
-
-### Phase 3 Update (V3.3)
-Previously Phase 3 tested $3,200 survival. Now it tests **$800 mini-cycles**, representing realistic withdrawal cycles in the income phase.
 
 ### Trailing Drawdown
 All phases use:
@@ -41,18 +38,25 @@ All phases use:
 ### Consistency Rule (Phase 2 & 3)
 No single trading day can contribute more than 30% of total profit.
 
+### Phase Gating (V3.11)
+Strategies must achieve P2 pass rate >= 30% OR P3 pass rate >= 30% for full score credit. This prevents Phase 1-only strategies from gaming the scoring system.
+
 ---
 
-## Apex Potential Score (NEW in V3.3)
+## Apex Potential Score
 
-### The Problem
-The optimizer received `0.0` for any run that failed pass criteria, even if it made $2,900 profit. This created a "flat surface" where learning was impossible.
-
-### The Solution
-Implemented a continuous `apex_potential_score` (0-300+):
+### Scoring Model
+Continuous score (0-300+) combining all phase pass rates with multiplicative phase gating:
 
 ```
 apex_potential_score = (phase1_pr90 * 100) + (phase2_pr90 * 100) + (phase3_pr365 * 100)
+```
+
+Phase weights are configurable via environment variables:
+```env
+RALPH_PHASE1_WEIGHT=0.33
+RALPH_PHASE2_WEIGHT=0.33
+RALPH_PHASE3_WEIGHT=0.34
 ```
 
 ### Score Interpretation
@@ -82,17 +86,39 @@ Every backtest returns trade-by-trade data:
 }
 ```
 
-### 2. Contract Size Optimization
-For each phase, the simulator tests multiple contract sizes:
-- 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 3.0, 5.0
+### 2. Contract Size (V3.14 - Bayesian Hyperparameter)
+Contract size is a **Bayesian hyperparameter** explored by the optimizer:
+- Options: `[0.1, 0.2, 0.5, 1.0, 2.0]`
+- 0.1 = 1 micro contract, 0.5 = 5 micros, 1.0 = 1 full, etc.
+- Reduces drawdowns proportionally (0.1 = 10x DD reduction)
+- Micro contracts have different fee structure ($0.52/trade vs $1.55/trade)
 
-Micro contracts are automatically used when size < 1.0.
+### 3. Slippage Tiers (V3.15)
+Different strategy types use different slippage models:
 
-### 3. Pass Rate Calculation
+| Tier | Strategies | Slippage (eta) | Rationale |
+|------|-----------|---------------|-----------|
+| `aggressive` | rsi_bounce, vwap_bands, micro_scalp, bb_fade, grid_scalp | 0.02 | Scalpers use limit orders |
+| `standard` | trend, mr, va, stoch_pop, session_mom, trend_mtf | 0.05 | Default |
+| `pessimistic` | orb, donchian, keltner, bb_squeeze | 0.10 | Breakouts chase momentum |
+
+### 4. Early-Exit Optimization (V3.10)
+The `evaluate_strategy_for_apex_v310()` function runs a fast Phase 1 viability check:
+- `quick_phase1_check()` - 30-day Phase 1 simulation (50-100ms)
+- If Phase 1 PR < 10%, skip full evaluation (saves 60-70% of Apex time)
+
+### 5. Pass Rate Calculation
 For each starting date in the lookback period:
 1. Simulate Apex rules from that date forward
 2. Track success/failure
 3. Calculate percentage of successful simulations
+
+### 6. Walk-Forward Validation (V3.15.1)
+Winners must pass an out-of-sample gate:
+- 75/25 train/test split
+- OOS profit factor >= 0.8
+- OOS profit > 0
+- Minimum 5 OOS trades
 
 ---
 
@@ -112,6 +138,7 @@ apex_phase3_avg_days  REAL    -- Average days to pass Phase 3
 apex_best_phase       INTEGER -- 1, 2, or 3
 apex_best_pr          REAL    -- Best phase pass rate
 apex_potential_score  REAL    -- Continuous score (0-300)
+contract_size         REAL    -- Contract size used (V3.14)
 ```
 
 ### winners table columns
@@ -120,6 +147,7 @@ apex_phase      INTEGER  -- Best phase for this strategy
 apex_pass_rate  REAL     -- Pass rate for that phase
 apex_contracts  REAL     -- Recommended contract size
 apex_avg_days   REAL     -- Average days to pass
+contract_size   REAL     -- Contract size from discovery run (V3.14)
 ```
 
 ---
@@ -136,7 +164,7 @@ GET /api/runs
   - Filters by apex_potential_score IS NOT NULL
 
 GET /api/winners
-  - Includes apex_phase, apex_pass_rate, apex_contracts
+  - Includes apex_phase, apex_pass_rate, apex_contracts, contract_size
 ```
 
 ---
@@ -155,27 +183,15 @@ WHERE apex_potential_score IS NULL;
 
 ---
 
-## Performance Impact
-
-| Metric | V3.10.2 Performance |
-|--------|---------------------|
-| Full run with Apex | ~15 seconds avg |
-| Runs per minute | ~45 (16 workers) |
-| Data loading | ~0.3s (parquet cache) |
-
-The Apex simulator is highly optimized with Numba JIT compilation and early-exit for losing strategies.
-
----
-
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `engine/src/core/apex.py` | ApexPhaseSimulator class |
+| `engine/src/core/apex.py` | ApexPhaseSimulator class (1,423 lines) |
 | `engine/src/database/models.py` | Run and Winner ORM models |
 | `api/src/index.ts` | API endpoints with Apex data |
+| `engine/src/config.py` | Phase weight configuration |
 
 ---
 
-**Status:** DEPLOYED  
-**Current Stats:** 15,000+ runs, 104+ apex winners (as of V3.10.2)
+**Status:** DEPLOYED (V3.15.3)

@@ -1,7 +1,7 @@
 # Ralph Trades V3 - API Reference
 
 **Base URL:** `http://localhost:4000` (VPS) or `http://38.247.148.8:4000` (External)  
-**Current Version:** 3.14.7
+**Current Version:** 3.15.3
 
 ---
 
@@ -36,7 +36,7 @@ Basic health check.
 
 **Response:**
 ```json
-{ "status": "ok", "version": "3.11.1" }
+{ "status": "ok", "version": "3.15.3" }
 ```
 
 ---
@@ -252,7 +252,7 @@ Phase-specific leaderboards using database views.
 
 **V3.6 - NEW:** Group strategies by (strategy_type, instrument, timeframe) to reduce clutter from near-identical parameter variants.
 
-**IMPORTANT:** Ralph backtests on **1-minute bars**. The timeframe column shows `1` (1-minute) for all strategies. When running in NinjaTrader, use 1-minute charts.
+**IMPORTANT (V3.8+):** Ralph supports **7 timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m) via on-the-fly resampling from 1-minute source data. The Bayesian optimizer explores `base_timeframe` as a categorical hyperparameter. When running in NinjaTrader, use the timeframe shown in the winner's `base_timeframe` field.
 
 ### GET /api/categories
 Get strategy categories with aggregated metrics.
@@ -493,7 +493,7 @@ Generate NinjaTrader 8 C# strategy code.
 
 **Response:** C# file download with Content-Disposition header.
 
-**Supported strategy types (8 total):**
+**Supported strategy types (10 of 15 have NinjaScript export):**
 | Strategy | Logic |
 |----------|-------|
 | `donchian` | Donchian Channel Breakout (MAX/MIN) |
@@ -504,6 +504,10 @@ Generate NinjaTrader 8 C# strategy code.
 | `bb_squeeze` | Bollinger Band Squeeze Release |
 | `stochastic_pop` | Stochastic Pop (oversold/overbought) |
 | `session_momentum` | Session High/Low + Momentum |
+| `trend_mtf` | EMA Crossover with 15m trend confirmation |
+| `va` | Session VWAP + ATR band reversion |
+
+**Note:** The 5 V3.13 scalping strategies (`rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scalp`) do not yet have NinjaScript exports. The engine uses `stoch_pop` internally but the NinjaScript generator maps it to `stochastic_pop`.
 
 **Generated code includes:**
 - Complete NinjaScript structure with 20 required using declarations

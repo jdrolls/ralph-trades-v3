@@ -77,6 +77,7 @@ When writing queries, check which table you're querying:
 | `tick_value` | real | Dollar value per tick |
 | `point_value` | real | Dollar value per point |
 | `active` | boolean | **Workers filter by this at startup** |
+| `family` | text | **V3.15.1** Instrument family (indices, metals, energy, currencies, rates) |
 
 **CRITICAL:** Workers cache instruments at startup. After changing `active`, you MUST restart workers.
 
@@ -320,7 +321,7 @@ WHERE
     r.profit_factor >= 1.05  -- was 1.20
     AND r.net_profit > 0
     AND r.apex_phase1_pr90 >= 0.50
-    AND (r.apex_phase2_pr90 >= 0.40 OR r.apex_phase3_pr365 >= 0.40)
+    AND (r.apex_phase2_pr90 >= 0.30 OR r.apex_phase3_pr365 >= 0.30)
     -- Not already a winner
     AND NOT EXISTS (
         SELECT 1 FROM winners w 
@@ -378,7 +379,7 @@ Format: `{SYMBOL}.v.0`
 | trend | Trend Following | trend_following | Follows momentum with moving averages |
 | trend_mtf | Multi-TF Trend | trend_following | EMA crossover with 15m trend confirmation (V3.7) |
 | mr | Mean Reversion | mean_reversion | Fades overextended moves using RSI/Z-Score |
-| va | Value Area | mean_reversion | Trades around rolling mean ± std dev |
+| va | Value Area | mean_reversion | Session VWAP + ATR band reversion (V3.15 rewrite) |
 | donchian | Donchian Channel | breakout | Channel breakout strategy |
 | keltner | Keltner Channel | volatility | EMA ± ATR channel breakout (V3.5) |
 | bb_squeeze | Bollinger Squeeze | volatility | BB inside Keltner squeeze release (V3.5) |

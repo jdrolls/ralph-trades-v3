@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.15.0 (Strategy Quality & Performance Sprint)
+**Version:** V3.15.3 (Strategy Quality & Performance Sprint)
 
 ---
 
@@ -103,7 +103,7 @@ New Strategies: `rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scal
 | **Apex Early-Exit** | Losing strategies exit in <1s (vs 35s full eval) |
 | **Run Distribution** | 41% fast (<1s), 24% medium (1-10s), 35% full Apex |
 | **~14 runs/minute** | With 16 workers (~2,500+/hour) |
-| **Contract Sizes** | Reduced to 3 options: `[0.5, 1.0, 2.0]` |
+| **Contract Sizes** | Bayesian hyperparameter: `[0.1, 0.2, 0.5, 1.0, 2.0]` (V3.14) |
 
 ### V3.9.0 - Numba JIT Optimization (Inherited)
 
@@ -122,7 +122,7 @@ New Strategies: `rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scal
 | **Vectorized TZ** | Session close detection moved from O(n) per-bar to O(n) one-time |
 | **In-Memory Cache** | DataLoader caches loaded data between runs |
 | **16 Workers** | 16 workers after server upgrade to 32GB RAM |
-| **~80s/run** | Average execution time including full Apex evaluation |
+| **~80s/run** | V3.8.2 avg time (now ~0.5s avg with V3.9+ Numba JIT, full Apex ~2-15s) |
 
 ### V3.8.1 - Phase Weight Configuration (Inherited)
 
@@ -186,7 +186,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 ```
 +-------------------------------------------------------------+
-|                    RALPH TRADES V3.15                        |
+|                    RALPH TRADES V3.15.3                       |
 +-------------------------------------------------------------+
 |                                                             |
 |  +--------------+  +--------------+  +--------------+       |
@@ -231,7 +231,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 **Performance:**
 - **16 parallel workers:** Throughput via user-level systemd service
-- **~80 seconds per run** (including full Apex simulation with multiple contract sizes)
+- **~0.5s average per run** (V3.9+ Numba JIT), with full Apex evaluation ~2-15s
 - **Data loading:** ~0.3s per instrument (from parquet cache, 40x faster than CSV)
 - Runs continuously 24/7
 
@@ -355,7 +355,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 **Purpose:** Evaluates strategies against Apex Trader Funding criteria
 
 **How it works:**
-- Tests 10 contract sizes (0.1 to 5.0)
+- Tests `contract_size` as Bayesian hyperparameter: `[0.1, 0.2, 0.5, 1.0, 2.0]` (V3.14)
 - Simulates Phase 1, 2, and 3 rules
 - Calculates pass rates over 30, 90, 365-day lookbacks
 - Optimizes contract size for each phase
@@ -422,7 +422,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 | `trend_mtf` | trend_following | 1m, 15m | EMA with 15m trend confirmation |
 | `mr` | mean_reversion | 1m* | RSI/Z-Score Mean Reversion |
 | `donchian` | breakout | 1m* | Donchian Channel Breakout |
-| `va` | mean_reversion | 1m* | Value Area Reversion |
+| `va` | mean_reversion | 1m* | Session VWAP + ATR Band Reversion (V3.15 rewrite) |
 | `keltner` | volatility | 1m* | Keltner Channel Breakout |
 | `bb_squeeze` | volatility | 1m* | Bollinger Squeeze Breakout |
 | `stoch_pop` | momentum | 1m* | Stochastic Pop |
@@ -502,8 +502,8 @@ ralph-trades-v3/
 │   └── ...
 │
 ├── AGENTS.md               # AI Agent entry point
-├── PLAN_v3-8.md            # Current version plan
-└── PLAN_v3-7.md            # Previous version plan
+├── docs/archive/plans/     # Version plans (PLAN_v3-8.md, etc.)
+└── .dora/                  # Project-specific DORA memory (gitignored)
 ```
 
 ---
@@ -517,6 +517,18 @@ ralph-trades-v3/
 | `POSTGRES_PASSWORD` | ralph | Database password |
 | `RALPH_TIMEFRAME_EXPLORATION` | true | Enable TF as Bayesian hyperparameter (V3.8) |
 | `RALPH_EXPLORATION_TIMEFRAMES` | 1m,5m,15m | Timeframes to explore (V3.8) |
+| `RALPH_EXPLORATION_EPSILON` | 0.15 | Random exploration rate (V3.11) |
+| `RALPH_MIN_TRIALS_PER_STRATEGY` | 200 | Exploration floor per strategy (V3.11) |
+| `RALPH_USE_UCB_ACQUISITION` | true | UCB instead of EI (V3.11) |
+| `RALPH_UCB_KAPPA` | 2.576 | UCB exploration parameter (V3.11) |
+| `RALPH_PHASE_GATE_THRESHOLD` | 0.30 | P2/P3 minimum for full score (V3.11) |
+| `RALPH_CONSISTENCY_PENALTY_ENABLED` | true | Penalize single-day profits (V3.11) |
+| `RALPH_USE_HIERARCHICAL_BANDIT` | true | Strategy-level prior sharing (V3.15) |
+| `RALPH_CONTRACT_SIZE_EXPLORATION` | true | Contract size as hyperparameter (V3.14) |
+| `RALPH_CONTRACT_SIZES` | 0.1,0.2,0.5,1.0,2.0 | Available contract sizes (V3.14) |
+| `RALPH_WFV_ENABLED` | true | Walk-forward validation gate (V3.15.1) |
+| `RALPH_WFV_TRAIN_PCT` | 0.75 | WFV train/test split (V3.15.1) |
+| `RALPH_WFV_OOS_MIN_PF` | 0.8 | WFV out-of-sample min profit factor (V3.15.1) |
 
 ### Running the Engine (V3.10.2+)
 

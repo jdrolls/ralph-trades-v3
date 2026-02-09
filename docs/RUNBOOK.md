@@ -40,7 +40,7 @@ ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
 
 # 2. Check strategy count loaded
 ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep loaded_strategy_types"
-# Expected: loaded_strategy_types count=14 (or current count)
+# Expected: loaded_strategy_types count=15 (or current count)
 
 # 3. Check runs are executing
 ssh dora "tail -20 ~/live/ralph-trades-v3/engine/engine.log | grep run_started"
@@ -394,7 +394,7 @@ rm -f engine/data/nt_exports/cache/*.parquet
 systemctl --user start ralph-engine
 
 # 4. Monitor cache building (takes ~5-10 minutes for all 27 instruments)
-journalctl -u ralph-engine -f | grep -E 'parquet_cache_saved|computing_session_close'
+journalctl --user -u ralph-engine -f | grep -E 'parquet_cache_saved|computing_session_close'
 ```
 
 ### Expected First-Run Behavior (V3.9)
@@ -484,8 +484,8 @@ ssh dora
 systemctl --user start ralph-engine
 
 # Check it's running
-systemctl status ralph-engine
-journalctl -u ralph-engine -f
+systemctl --user status ralph-engine
+journalctl --user -u ralph-engine -f
 ```
 
 **For local development/debugging only:**
@@ -830,7 +830,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
    ORDER BY run_timestamp DESC LIMIT 10;"
 
 # Check for any errors in last 100 log lines
-journalctl -u ralph-engine -n 100 | grep -iE 'error|exception|fail'
+journalctl --user -u ralph-engine -n 100 | grep -iE 'error|exception|fail'
 ```
 
 ---

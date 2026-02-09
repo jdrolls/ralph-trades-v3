@@ -1,7 +1,7 @@
 # Ralph Trades V4 - Future Enhancements
 
 **Created:** 2026-01-21  
-**Updated:** 2026-01-31  
+**Updated:** 2026-02-09  
 **Status:** PLANNED - Not yet implemented
 
 ---
@@ -13,6 +13,14 @@ The following items from the original V4 roadmap have been implemented:
 | Feature | Completed In | Notes |
 |---------|--------------|-------|
 | **Multi-timeframe analysis** | V3.7.0 | On-the-fly resampling, 7 timeframes (1m-60m) |
+| **Timeframe exploration** | V3.8.0 | `base_timeframe` as Bayesian hyperparameter |
+| **Performance optimization** | V3.8.2-V3.10 | Parquet cache, Numba JIT, early-exit Apex |
+| **Parallel workers** | V3.4+ | 16-worker coordinator with systemd |
+| **Dashboard filtering/sorting** | V3.6+ | Category leaderboard, phase toggle, sortable columns |
+| **NinjaScript code generation** | V3.5.1 | Template-based for 10 of 15 strategies |
+| **Exploration/exploitation balance** | V3.11.0 | Epsilon-greedy, UCB, phase gating, exploration floor |
+| **Fractional contract sizing** | V3.14.0 | `contract_size` as Bayesian hyperparameter |
+| **Per-strategy slippage model** | V3.15.0 | Aggressive/standard/pessimistic tiers |
 
 ---
 
@@ -52,7 +60,7 @@ Parameters:
 - tp_ticks: 400
 - sl_ticks: 200
 
-View: http://38.247.148.8:3000/winners
+View: http://38.247.148.8:3000/leaderboard
 ```
 
 **Configuration:**

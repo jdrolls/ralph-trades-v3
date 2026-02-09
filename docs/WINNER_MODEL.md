@@ -88,12 +88,13 @@ When adding new columns to the database:
 4. [ ] Update this document
 5. [ ] Restart coordinator (to reload ORM)
 
-**Current schema columns** (as of V3.8.0):
+**Current schema columns** (as of V3.15.3):
 - id, run_id, name, strategy_type_id, instrument_id, parameters
 - net_profit, sharpe_ratio, deflated_sharpe, trials_at_discovery
 - apex_phase, apex_pass_rate, apex_contracts, apex_avg_days, apex_potential_score
 - profit_factor, trades_per_tradeable_day
 - **base_timeframe** (V3.8), **required_timeframes** (V3.8)
+- **contract_size** (V3.14) - Contract size used during discovery (0.1-2.0)
 - status, refinement_status, refined_run_id, refined_improvement_pct
 - robustness_score, robustness_validated, robustness_queued_at, robustness_completed_at
 - critical_params, sensitivity_scores

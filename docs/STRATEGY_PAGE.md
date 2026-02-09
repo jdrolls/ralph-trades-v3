@@ -166,7 +166,7 @@ Generates NinjaTrader C# strategy code.
 - Configurable parameters
 - Proper NinjaScript structure
 
-**Supported strategies (10 with full logic):**
+**Supported strategies (10 of 15 with full NinjaScript logic):**
 - donchian (Donchian Channel Breakout)
 - trend (EMA Crossover)
 - trend_mtf (EMA with MTF confirmation)
@@ -176,7 +176,9 @@ Generates NinjaTrader C# strategy code.
 - bb_squeeze (Bollinger Band Squeeze)
 - stochastic_pop (Stochastic Pop)
 - session_momentum (Session High/Low + Momentum)
-- va (Value Area Reversion)
+- va (Session VWAP + ATR Band Reversion — V3.15 rewrite)
+
+**Note:** The 5 V3.13 scalping strategies (`rsi_bounce`, `vwap_bands`, `micro_scalp`, `bb_fade`, `grid_scalp`) do not yet have NinjaScript exports.
 
 **V3.5.2 Enhancements:**
 - All required using declarations (20 namespaces)
@@ -236,7 +238,7 @@ Context-aware action buttons with recommendations.
 `dashboard/src/lib/tooltips.ts`
 
 Comprehensive tooltip definitions for:
-- 9 strategy types
+- 15 strategy types (10 original + 5 V3.13 scalping)
 - 15+ metrics
 - 5 instrument families
 - 3 Apex phases

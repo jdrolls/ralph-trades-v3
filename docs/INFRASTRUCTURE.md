@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.15.0 - February 2026)**
+**Current Architecture (V3.15.3 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -59,7 +59,7 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 ```bash
 cd engine
 source .venv/bin/activate
-POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 4
+POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 ```
 
 ### Production Services (systemd)
@@ -114,10 +114,10 @@ systemctl --user daemon-reload
 systemctl --user restart ralph-engine
 ```
 
-**Current Configuration (V3.15.0):**
+**Current Configuration (V3.15.3):**
 - **Workers:** 16 (optimal for 32GB RAM VPS)
-- **Memory per worker:** ~0.5GB
-- **Total engine memory:** ~8GB
+- **Memory per worker:** ~1.5-2GB (including Numba JIT cache + data preload)
+- **Total engine memory:** ~28GB peak (16 workers + data cache)
 
 ### Legacy Background Processes (NOT recommended)
 
