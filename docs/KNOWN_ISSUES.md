@@ -5,7 +5,7 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ---
 
-## Current Issues
+## Fixed Issues
 
 ### Refinement Worker Race Condition (V3.14.6)
 
@@ -366,9 +366,26 @@ nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
 
 ---
 
-## Current Issues
+## Current Open Issues
 
-### 1. Currency Futures 100% No-Trades Rate
+### 1. Exploration Floor Not Triggering (V3.15 Observation)
+
+**Status:** EXPECTED BEHAVIOR - Monitoring
+
+**Symptom:**
+- `pair_exploration_selected` log messages never appear despite `RALPH_MIN_TRIALS_PER_PAIR=100`
+- Thompson Sampling handles strategy distribution uniformly regardless
+
+**Root Cause:**
+Old runs from pre-V3.15 inflate the pair trial counts above the 100-trial threshold. The exploration floor only activates when a strategy-instrument pair has *fewer* than 100 total historical runs, but most pairs already exceed this from months of prior operation.
+
+**Impact:** None -- the hierarchical Thompson Sampler with epsilon-greedy exploration (15%) and UCB acquisition is distributing runs across all 14 strategy types effectively. All strategy types getting runs with reasonable distribution.
+
+**Resolution:** No action needed. The exploration floor will matter for newly added strategies or instruments that start from zero.
+
+---
+
+### 2. Currency Futures 100% No-Trades Rate
 
 **Status:** WORKAROUND (disabled instruments)
 
@@ -390,7 +407,7 @@ Implement instrument-specific parameter ranges or convert to points instead of t
 
 ---
 
-### 2. High No-Trades Rate on Certain Combos
+### 3. High No-Trades Rate on Certain Combos
 
 **Status:** MONITORING
 
@@ -408,7 +425,7 @@ Different instruments have different volatility patterns. Parameter ranges that 
 
 ---
 
-### 3. No-Trades Rate Above 20% Target
+### 4. No-Trades Rate Above 20% Target
 
 **Status:** ACCEPTABLE (29%)
 
