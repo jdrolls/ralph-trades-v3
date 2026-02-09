@@ -51,7 +51,7 @@ WHERE strategy_type_id IN (
 );
 
 -- 2. Delete GP optimizer states (forces fresh Gaussian Process models)
-DELETE FROM optimizer_states
+DELETE FROM optimizer_state
 WHERE strategy_type_id IN (
     'grid_scalp',
     'rsi_bounce',
@@ -73,9 +73,9 @@ FROM bandit_weights
 WHERE strategy_type_id IN ('grid_scalp','rsi_bounce','micro_scalp','bb_fade','vwap_bands','va','orb','donchian','keltner','bb_squeeze')
 ORDER BY strategy_type_id;
 
-SELECT 'optimizer_states' as table_name,
+SELECT 'optimizer_state' as table_name,
        COUNT(*) as remaining
-FROM optimizer_states
+FROM optimizer_state
 WHERE strategy_type_id IN ('grid_scalp','rsi_bounce','micro_scalp','bb_fade','vwap_bands','va','orb','donchian','keltner','bb_squeeze');
 
 COMMIT;
