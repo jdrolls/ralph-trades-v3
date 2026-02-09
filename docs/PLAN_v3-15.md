@@ -155,10 +155,10 @@ RALPH_MIN_TRIALS_PER_PAIR=25
 |---|----------|------|--------|---------------|
 | 1 | CRITICAL | Fix slippage model for scalpers | **DONE** | config.py, strategies/__init__.py, 5 scalpers, main.py |
 | 2 | HIGH | Verify timeframe exploration coverage | NOT STARTED | Diagnostic SQL only |
-| 3 | HIGH | Enable hierarchical Thompson sampler | NOT STARTED | Config/env change only |
-| 4 | MEDIUM | Add trend filters to breakout strategies | NOT STARTED | orb.py, donchian.py, keltner.py, bb_squeeze.py |
-| 5 | MEDIUM | Fix O(n*w) indicator algorithms | NOT STARTED | numba_lib.py |
-| 6 | MEDIUM | Cache DB queries + batch writes | NOT STARTED | main.py |
+| 3 | HIGH | Enable hierarchical Thompson sampler | **DONE** (env var) | Config/env change only |
+| 4 | MEDIUM | Add ATR expansion filters to breakouts | **DONE** | orb.py, donchian.py, keltner.py, bb_squeeze.py |
+| 5 | MEDIUM | Fix O(n*w) indicator algorithms | **DONE** | numba_lib.py (6 functions optimized) |
+| 6 | MEDIUM | Cache DB queries + batch writes | **DONE** | main.py, bayesian.py |
 | 7 | MEDIUM | Rewrite va with real VWAP | **DONE** | va.py |
 | 8 | LOW | Walk-forward validation | NOT STARTED | main.py |
 | 9 | LOW | Instrument-aware parameter ranges | NOT STARTED | bayesian.py |
@@ -530,3 +530,7 @@ See: vault `Trading/Ralph V4 Hybrid Architecture - Red Team Report.md` for the f
 | 2026-02-09 | Decision: per-strategy slippage tiers, VWAP rewrite, 100 trial/pair floor |
 | 2026-02-09 | **P1 DONE**: Added `SLIPPAGE_TIERS` to config.py, `slippage_tier` attr to BaseStrategy, set 5 scalpers to `"aggressive"` (eta=0.02), wired eta passthrough in main.py config construction. No changes needed to vectorized.py (eta was already parameterized via `slippage_eta` key). |
 | 2026-02-09 | **P7 DONE**: Complete rewrite of va.py from SMA+std to session-resetting VWAP + ATR bands. New parameter schema: atr_period, band_mult, min_session_bars, rsi_period/oversold/overbought, tp_ticks, sl_ticks. Reuses proven VWAP pattern from vwap_bands.py but with ATR bands (not std-dev) and wider targets for swing trades. |
+| 2026-02-09 | **P3 DONE**: Hierarchical Thompson Sampler — just set `RALPH_USE_HIERARCHICAL_BANDIT=true` at deploy. Code already exists in bandit.py. |
+| 2026-02-09 | **P4 DONE**: ATR expansion filters for all 4 breakout strategies (orb, donchian, keltner, bb_squeeze). `atr_ratio_threshold` added as Bayesian hyperparameter (0.8-1.5). ATR(14)/ATR(50) > threshold suppresses signals in ranging markets. Migration SQL updated to reset optimizer states for these 4 strategies (new GP dimension). |
+| 2026-02-09 | **P5 DONE**: 6 O(n*w) functions in numba_lib.py optimized to O(n) — `std_numba`, `stochastic_numba`, `bollinger_bands_numba` (sliding sum/sum-of-squares), `donchian_channel_numba`, `rolling_high_numba`, `rolling_low_numba` (monotonic deque). |
+| 2026-02-09 | **P6 DONE**: Pair trial counts now bulk-loaded at startup via GROUP BY (was per-trial DB query). In-memory cache incremented on save_run(). Added dimension mismatch safety guard to bayesian.py load_state(). |

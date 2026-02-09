@@ -1,6 +1,7 @@
 """Keltner Channel Volatility Breakout Strategy.
 
 V3.10: Uses Numba-compiled indicators for 10x faster signal generation.
+V3.15: Added ATR expansion filter to strengthen existing EMA slope filter.
 """
 
 import numpy as np
@@ -10,7 +11,7 @@ from . import BaseStrategy, extract_df
 
 # V3.10: Import Numba indicators
 try:
-    from src.indicators.numba_lib import keltner_channel_numba, ema_numba
+    from src.indicators.numba_lib import keltner_channel_numba, ema_numba, atr_numba
 
     USE_NUMBA = True
 except ImportError:
@@ -23,9 +24,10 @@ class KeltnerChannelStrategy(BaseStrategy):
 
     Volatility-based breakout using ATR bands around an EMA.
     Unlike Bollinger Bands, uses ATR instead of standard deviation.
-    Breakout plus trend confirmation via EMA slope.
+    Breakout plus trend confirmation via EMA slope + ATR expansion.
 
     V3.10: 10x faster with Numba-compiled indicators.
+    V3.15: ATR expansion filter stacks with existing EMA slope filter.
     """
 
     name = "keltner"
@@ -37,6 +39,14 @@ class KeltnerChannelStrategy(BaseStrategy):
         "atr_period": {"type": "int", "min": 7, "max": 21, "default": 14},
         "band_mult": {"type": "float", "min": 1.0, "max": 3.0, "default": 2.0},
         "slope_lookback": {"type": "int", "min": 3, "max": 10, "default": 5},
+        # V3.15: ATR expansion filter
+        "atr_ratio_threshold": {
+            "type": "float",
+            "min": 0.8,
+            "max": 1.5,
+            "default": 1.0,
+            "description": "ATR(14)/ATR(50) ratio threshold - higher = stricter trend filter",
+        },
         "tp_ticks": {"type": "int", "min": 4, "max": 200, "default": 40},
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
@@ -53,6 +63,7 @@ class KeltnerChannelStrategy(BaseStrategy):
         atr_period = int(params.get("atr_period", 14))
         band_mult = float(params.get("band_mult", 2.0))
         slope_lookback = int(params.get("slope_lookback", 5))
+        atr_ratio_threshold = float(params.get("atr_ratio_threshold", 1.0))
 
         signals = pd.DataFrame(index=df.index)
 
@@ -66,21 +77,35 @@ class KeltnerChannelStrategy(BaseStrategy):
                 high, low, close, ema_period, band_mult
             )
 
+            n = len(close)
+
             # EMA slope filter (using middle which is the EMA)
-            ema_slope_up = np.zeros(len(close), dtype=np.bool_)
-            ema_slope_down = np.zeros(len(close), dtype=np.bool_)
-            for i in range(slope_lookback, len(close)):
+            ema_slope_up = np.zeros(n, dtype=np.bool_)
+            ema_slope_down = np.zeros(n, dtype=np.bool_)
+            for i in range(slope_lookback, n):
                 ema_slope_up[i] = middle[i] > middle[i - slope_lookback]
                 ema_slope_down[i] = middle[i] < middle[i - slope_lookback]
 
-            # Entry signals
-            entry_long = np.zeros(len(close), dtype=np.bool_)
-            entry_short = np.zeros(len(close), dtype=np.bool_)
-            for i in range(len(close)):
+            # V3.15: ATR expansion filter
+            atr_short = atr_numba(high, low, close, 14)
+            atr_long = atr_numba(high, low, close, 50)
+            atr_expanding = np.zeros(n, dtype=np.bool_)
+            for i in range(50, n):
+                if (
+                    not np.isnan(atr_short[i])
+                    and not np.isnan(atr_long[i])
+                    and atr_long[i] > 0
+                ):
+                    atr_expanding[i] = atr_short[i] / atr_long[i] > atr_ratio_threshold
+
+            # Entry signals: channel breakout + EMA slope + ATR expanding
+            entry_long = np.zeros(n, dtype=np.bool_)
+            entry_short = np.zeros(n, dtype=np.bool_)
+            for i in range(n):
                 if not np.isnan(upper[i]) and not np.isnan(lower[i]):
-                    if close[i] > upper[i] and ema_slope_up[i]:
+                    if close[i] > upper[i] and ema_slope_up[i] and atr_expanding[i]:
                         entry_long[i] = True
-                    elif close[i] < lower[i] and ema_slope_down[i]:
+                    elif close[i] < lower[i] and ema_slope_down[i] and atr_expanding[i]:
                         entry_short[i] = True
 
             signals["entry_long"] = entry_long
@@ -108,7 +133,12 @@ class KeltnerChannelStrategy(BaseStrategy):
             ema_slope_up = ema > ema.shift(slope_lookback)
             ema_slope_down = ema < ema.shift(slope_lookback)
 
-            signals["entry_long"] = (close > upper) & ema_slope_up
-            signals["entry_short"] = (close < lower) & ema_slope_down
+            # V3.15: ATR expansion filter
+            atr_s = tr.rolling(14).mean()
+            atr_l = tr.rolling(50).mean()
+            atr_expanding = (atr_s / atr_l) > atr_ratio_threshold
+
+            signals["entry_long"] = (close > upper) & ema_slope_up & atr_expanding
+            signals["entry_short"] = (close < lower) & ema_slope_down & atr_expanding
 
         return signals

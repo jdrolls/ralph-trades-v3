@@ -92,7 +92,9 @@ def sma_numba(close: np.ndarray, window: int) -> np.ndarray:
 @njit(cache=True)
 def std_numba(close: np.ndarray, window: int) -> np.ndarray:
     """
-    Rolling Standard Deviation - Numba optimized.
+    Rolling Standard Deviation - Numba optimized with O(n) sliding window.
+
+    V3.15: Replaced O(n*w) brute-force with running sum/sum-of-squares.
 
     Args:
         close: Price array
@@ -108,20 +110,27 @@ def std_numba(close: np.ndarray, window: int) -> np.ndarray:
     if n < window:
         return result
 
-    for i in range(window - 1, n):
-        segment = close[i - window + 1 : i + 1]
-        mean = 0.0
-        for j in range(window):
-            mean += segment[j]
-        mean /= window
+    # Initialize running sums for first window
+    sum_x = 0.0
+    sum_x2 = 0.0
+    for i in range(window):
+        sum_x += close[i]
+        sum_x2 += close[i] * close[i]
 
-        variance = 0.0
-        for j in range(window):
-            diff = segment[j] - mean
-            variance += diff * diff
-        variance /= window
+    mean = sum_x / window
+    variance = sum_x2 / window - mean * mean
+    # Guard against floating point producing tiny negative variance
+    result[window - 1] = np.sqrt(max(variance, 0.0))
 
-        result[i] = np.sqrt(variance)
+    # Slide the window: add new, remove old
+    for i in range(window, n):
+        old = close[i - window]
+        new = close[i]
+        sum_x += new - old
+        sum_x2 += new * new - old * old
+        mean = sum_x / window
+        variance = sum_x2 / window - mean * mean
+        result[i] = np.sqrt(max(variance, 0.0))
 
     return result
 
@@ -266,20 +275,42 @@ def stochastic_numba(
     if n < k_period:
         return k, d
 
-    # Calculate %K
-    for i in range(k_period - 1, n):
-        highest = high[i]
-        lowest = low[i]
-        for j in range(i - k_period + 1, i + 1):
-            if high[j] > highest:
-                highest = high[j]
-            if low[j] < lowest:
-                lowest = low[j]
+    # Calculate %K using monotonic deque for O(n) rolling min/max
+    # Deque stores indices; front = current extremum
+    dq_max = np.empty(n, dtype=np.int64)
+    dq_min = np.empty(n, dtype=np.int64)
+    max_front = 0
+    max_back = 0  # back points one past last element (empty when front==back)
+    min_front = 0
+    min_back = 0
 
-        if highest == lowest:
-            k[i] = 50.0
-        else:
-            k[i] = 100.0 * (close[i] - lowest) / (highest - lowest)
+    for i in range(n):
+        # Remove expired indices from front
+        while max_front < max_back and dq_max[max_front] <= i - k_period:
+            max_front += 1
+        while min_front < min_back and dq_min[min_front] <= i - k_period:
+            min_front += 1
+
+        # Remove non-monotonic from back (max deque: keep decreasing)
+        while max_front < max_back and high[dq_max[max_back - 1]] <= high[i]:
+            max_back -= 1
+        # Remove non-monotonic from back (min deque: keep increasing)
+        while min_front < min_back and low[dq_min[min_back - 1]] >= low[i]:
+            min_back -= 1
+
+        dq_max[max_back] = i
+        max_back += 1
+        dq_min[min_back] = i
+        min_back += 1
+
+        if i >= k_period - 1:
+            highest = high[dq_max[max_front]]
+            lowest = low[dq_min[min_front]]
+
+            if highest == lowest:
+                k[i] = 50.0
+            else:
+                k[i] = 100.0 * (close[i] - lowest) / (highest - lowest)
 
     # Calculate %D (SMA of %K)
     if n >= k_period + d_period - 1:
@@ -322,20 +353,28 @@ def bollinger_bands_numba(
     if n < period:
         return upper, middle, lower
 
-    for i in range(period - 1, n):
-        # Calculate SMA
-        total = 0.0
-        for j in range(i - period + 1, i + 1):
-            total += close[j]
-        sma = total / period
+    # V3.15: O(n) sliding window for SMA + std
+    sum_x = 0.0
+    sum_x2 = 0.0
+    for i in range(period):
+        sum_x += close[i]
+        sum_x2 += close[i] * close[i]
 
-        # Calculate standard deviation
-        variance = 0.0
-        for j in range(i - period + 1, i + 1):
-            diff = close[j] - sma
-            variance += diff * diff
-        std = np.sqrt(variance / period)
+    sma = sum_x / period
+    variance = sum_x2 / period - sma * sma
+    std = np.sqrt(max(variance, 0.0))
+    middle[period - 1] = sma
+    upper[period - 1] = sma + std_dev * std
+    lower[period - 1] = sma - std_dev * std
 
+    for i in range(period, n):
+        old = close[i - period]
+        new = close[i]
+        sum_x += new - old
+        sum_x2 += new * new - old * old
+        sma = sum_x / period
+        variance = sum_x2 / period - sma * sma
+        std = np.sqrt(max(variance, 0.0))
         middle[i] = sma
         upper[i] = sma + std_dev * std
         lower[i] = sma - std_dev * std
@@ -367,16 +406,34 @@ def donchian_channel_numba(
     if n < period:
         return upper, lower
 
-    for i in range(period - 1, n):
-        highest = high[i - period + 1]
-        lowest = low[i - period + 1]
-        for j in range(i - period + 2, i + 1):
-            if high[j] > highest:
-                highest = high[j]
-            if low[j] < lowest:
-                lowest = low[j]
-        upper[i] = highest
-        lower[i] = lowest
+    # V3.15: O(n) monotonic deque for sliding max/min
+    dq_max = np.empty(n, dtype=np.int64)
+    front_max = 0
+    back_max = 0
+    dq_min = np.empty(n, dtype=np.int64)
+    front_min = 0
+    back_min = 0
+
+    for k in range(n):
+        # Max deque for highs
+        while front_max < back_max and dq_max[front_max] < k - period + 1:
+            front_max += 1
+        while front_max < back_max and high[dq_max[back_max - 1]] <= high[k]:
+            back_max -= 1
+        dq_max[back_max] = k
+        back_max += 1
+
+        # Min deque for lows
+        while front_min < back_min and dq_min[front_min] < k - period + 1:
+            front_min += 1
+        while front_min < back_min and low[dq_min[back_min - 1]] >= low[k]:
+            back_min -= 1
+        dq_min[back_min] = k
+        back_min += 1
+
+        if k >= period - 1:
+            upper[k] = high[dq_max[front_max]]
+            lower[k] = low[dq_min[front_min]]
 
     return upper, lower
 
@@ -500,12 +557,23 @@ def rolling_high_numba(high: np.ndarray, period: int) -> np.ndarray:
     result = np.empty(n, dtype=np.float64)
     result[:] = np.nan
 
-    for i in range(period, n):
-        highest = high[i - period]
-        for j in range(i - period + 1, i):  # Exclude current bar
-            if high[j] > highest:
-                highest = high[j]
-        result[i] = highest
+    # V3.15: O(n) monotonic deque — window is [k-period+1, k] over indices 0..n-2,
+    # then result[k+1] gives the shifted-by-1 behavior (excludes current bar)
+    dq = np.empty(n, dtype=np.int64)
+    front = 0
+    back = 0
+
+    for k in range(n - 1):  # k = 0 to n-2
+        # Expire indices outside window [k - period + 1, k]
+        while front < back and dq[front] < k - period + 1:
+            front += 1
+        # Remove non-max from back
+        while front < back and high[dq[back - 1]] <= high[k]:
+            back -= 1
+        dq[back] = k
+        back += 1
+        if k >= period - 1:
+            result[k + 1] = high[dq[front]]
 
     return result
 
@@ -526,12 +594,22 @@ def rolling_low_numba(low: np.ndarray, period: int) -> np.ndarray:
     result = np.empty(n, dtype=np.float64)
     result[:] = np.nan
 
-    for i in range(period, n):
-        lowest = low[i - period]
-        for j in range(i - period + 1, i):  # Exclude current bar
-            if low[j] < lowest:
-                lowest = low[j]
-        result[i] = lowest
+    # V3.15: O(n) monotonic deque — same shifted window as rolling_high
+    dq = np.empty(n, dtype=np.int64)
+    front = 0
+    back = 0
+
+    for k in range(n - 1):  # k = 0 to n-2
+        # Expire indices outside window [k - period + 1, k]
+        while front < back and dq[front] < k - period + 1:
+            front += 1
+        # Remove non-min from back
+        while front < back and low[dq[back - 1]] >= low[k]:
+            back -= 1
+        dq[back] = k
+        back += 1
+        if k >= period - 1:
+            result[k + 1] = low[dq[front]]
 
     return result
 

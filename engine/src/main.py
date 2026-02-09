@@ -56,6 +56,7 @@ from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
 from src.strategies import get_strategy, STRATEGY_REGISTRY
 from src.utils.namer import generate_name
+from sqlalchemy import func as sa_func
 from src.database.connection import get_db
 from src.database.models import (
     Instrument,
@@ -181,6 +182,11 @@ class RalphEngine:
         # Missing data blacklist (instrument_id -> valid_after_datetime)
         self.missing_data_blacklist: dict[str, datetime] = {}
 
+        # V3.15 P6: In-memory cache for pair trial counts
+        # Keyed by (strategy_type_id, instrument_id) -> count
+        # Bulk-loaded at startup, incremented on save_run()
+        self._pair_trial_cache: dict[tuple[str, str], int] = {}
+
         # V3.4: Checkpoint interval (save optimizer state every N runs)
         self.checkpoint_interval = 100
         self.runs_since_checkpoint = 0
@@ -281,6 +287,15 @@ class RalphEngine:
                     key = (state.strategy_type_id, state.instrument_id, state.regime_id)
                     self.optimizer_saved_states[key] = state.model_pickle
             log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states))
+
+            # V3.15 P6: Bulk-load pair trial counts (single GROUP BY instead of per-call queries)
+            pair_counts = (
+                db.query(Run.strategy_type_id, Run.instrument_id, sa_func.count())
+                .group_by(Run.strategy_type_id, Run.instrument_id)
+                .all()
+            )
+            self._pair_trial_cache = {(row[0], row[1]): row[2] for row in pair_counts}
+            log.info("loaded_pair_trial_cache", pairs=len(self._pair_trial_cache))
 
     def refresh_bandit_from_db(self):
         """
@@ -434,21 +449,10 @@ class RalphEngine:
     def _count_pair_trials(self, strategy_type_id: str, instrument_id: str) -> int:
         """
         V3.14.4: Count trials for a specific strategy-instrument pair.
-
-        Ensures every pair gets sufficient exploration before Thompson Sampling
-        can deprioritize it. This prevents "lucky starvation" where a profitable
-        strategy-instrument combination is never tested due to random chance.
+        V3.15 P6: Now reads from in-memory cache (bulk-loaded at startup,
+        incremented on save_run). Eliminates per-trial DB query.
         """
-        with get_db() as db:
-            count = (
-                db.query(Run)
-                .filter(
-                    Run.strategy_type_id == strategy_type_id,
-                    Run.instrument_id == instrument_id,
-                )
-                .count()
-            )
-        return count
+        return self._pair_trial_cache.get((strategy_type_id, instrument_id), 0)
 
     def check_duplicate(
         self, strategy_type_id: str, instrument_id: str, params: dict, regime_id: int
@@ -1012,6 +1016,13 @@ class RalphEngine:
                         log.error("trades_save_failed", error=str(e))
 
             db.commit()
+
+            # V3.15 P6: Increment in-memory pair trial cache
+            pair_key = (strategy_type["id"], instrument["id"])
+            self._pair_trial_cache[pair_key] = (
+                self._pair_trial_cache.get(pair_key, 0) + 1
+            )
+
             return str(run.id)
 
     def check_duplicate_winner(

@@ -254,7 +254,23 @@ class BayesianParamOptimizer:
     def load_state(self, state_bytes: bytes):
         """Load optimizer state from database."""
         state = pickle.loads(state_bytes)
-        self.optimizer = state["optimizer"]
+
+        # V3.15: Safety guard — if the saved optimizer has a different number
+        # of dimensions than the current space (e.g., new hyperparameters added),
+        # discard the saved state and start fresh instead of crashing.
+        saved_optimizer = state["optimizer"]
+        if len(saved_optimizer.space.dimensions) != len(self.space):
+            log.warning(
+                "bayesian_dimension_mismatch",
+                strategy=self.strategy_type_id,
+                instrument=self.instrument_id,
+                saved_dims=len(saved_optimizer.space.dimensions),
+                current_dims=len(self.space),
+                action="starting_fresh",
+            )
+            return  # Keep the freshly-initialized optimizer from __init__
+
+        self.optimizer = saved_optimizer
         self.observation_count = state["observation_count"]
         self.best_score = state["best_score"]
         self.best_params = state["best_params"]

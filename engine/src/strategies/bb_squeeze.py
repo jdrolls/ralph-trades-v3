@@ -1,6 +1,8 @@
 """Bollinger Band Squeeze Breakout Strategy.
 
 V3.10: Uses Numba-compiled indicators for 10x faster signal generation.
+V3.15: Added ATR expansion confirmation - squeeze release must coincide with
+       expanding volatility to confirm a real move, not just noise.
 """
 
 import numpy as np
@@ -10,7 +12,7 @@ from . import BaseStrategy, extract_df
 
 # V3.10: Import Numba indicators
 try:
-    from src.indicators.numba_lib import bollinger_bands_numba
+    from src.indicators.numba_lib import bollinger_bands_numba, atr_numba
 
     USE_NUMBA = True
 except ImportError:
@@ -26,6 +28,7 @@ class BollingerSqueezeStrategy(BaseStrategy):
     Filters for high-probability breakouts.
 
     V3.10: 10x faster with Numba-compiled indicators.
+    V3.15: ATR expansion filter confirms squeeze release is a real trend move.
     """
 
     name = "bb_squeeze"
@@ -42,6 +45,14 @@ class BollingerSqueezeStrategy(BaseStrategy):
             "default": 0.02,
         },
         "squeeze_bars": {"type": "int", "min": 3, "max": 10, "default": 6},
+        # V3.15: ATR expansion filter
+        "atr_ratio_threshold": {
+            "type": "float",
+            "min": 0.8,
+            "max": 1.5,
+            "default": 1.0,
+            "description": "ATR(14)/ATR(50) ratio threshold - confirms squeeze release",
+        },
         "tp_ticks": {"type": "int", "min": 4, "max": 200, "default": 40},
         "sl_ticks": {"type": "int", "min": 4, "max": 100, "default": 20},
     }
@@ -58,11 +69,14 @@ class BollingerSqueezeStrategy(BaseStrategy):
         bb_std = float(params.get("bb_std", 2.0))
         squeeze_threshold = float(params.get("squeeze_threshold", 0.02))
         squeeze_bars = int(params.get("squeeze_bars", 6))
+        atr_ratio_threshold = float(params.get("atr_ratio_threshold", 1.0))
 
         signals = pd.DataFrame(index=df.index)
 
         if USE_NUMBA:
             # V3.10: Numba-optimized path
+            high = df["High"].values.astype(np.float64)
+            low = df["Low"].values.astype(np.float64)
             close = df["Close"].values.astype(np.float64)
             upper, middle, lower = bollinger_bands_numba(close, bb_period, bb_std)
 
@@ -86,11 +100,23 @@ class BollingerSqueezeStrategy(BaseStrategy):
 
             in_squeeze = squeeze_count >= squeeze_bars
 
-            # Breakout signals
+            # V3.15: ATR expansion filter
+            atr_short = atr_numba(high, low, close, 14)
+            atr_long = atr_numba(high, low, close, 50)
+            atr_expanding = np.zeros(n, dtype=np.bool_)
+            for i in range(50, n):
+                if (
+                    not np.isnan(atr_short[i])
+                    and not np.isnan(atr_long[i])
+                    and atr_long[i] > 0
+                ):
+                    atr_expanding[i] = atr_short[i] / atr_long[i] > atr_ratio_threshold
+
+            # Breakout signals: squeeze + breakout + ATR expanding
             entry_long = np.zeros(n, dtype=np.bool_)
             entry_short = np.zeros(n, dtype=np.bool_)
             for i in range(1, n):
-                if in_squeeze[i - 1] and not np.isnan(upper[i]):
+                if in_squeeze[i - 1] and not np.isnan(upper[i]) and atr_expanding[i]:
                     if close[i] > upper[i]:
                         entry_long[i] = True
                     elif close[i] < lower[i]:
@@ -101,6 +127,9 @@ class BollingerSqueezeStrategy(BaseStrategy):
         else:
             # Fallback: pandas path
             close = df["Close"]
+            high = df["High"]
+            low = df["Low"]
+
             sma = close.rolling(window=bb_period).mean()
             std = close.rolling(window=bb_period).std()
             upper = sma + (std * bb_std)
@@ -111,7 +140,24 @@ class BollingerSqueezeStrategy(BaseStrategy):
             squeeze_count = squeeze.rolling(window=squeeze_bars).sum()
             in_squeeze = squeeze_count >= squeeze_bars
 
-            signals["entry_long"] = in_squeeze.shift(1) & (close > upper)
-            signals["entry_short"] = in_squeeze.shift(1) & (close < lower)
+            # V3.15: ATR expansion filter
+            tr = pd.concat(
+                [
+                    high - low,
+                    (high - close.shift(1)).abs(),
+                    (low - close.shift(1)).abs(),
+                ],
+                axis=1,
+            ).max(axis=1)
+            atr_s = tr.rolling(14).mean()
+            atr_l = tr.rolling(50).mean()
+            atr_expanding = (atr_s / atr_l) > atr_ratio_threshold
+
+            signals["entry_long"] = (
+                in_squeeze.shift(1) & (close > upper) & atr_expanding
+            )
+            signals["entry_short"] = (
+                in_squeeze.shift(1) & (close < lower) & atr_expanding
+            )
 
         return signals
