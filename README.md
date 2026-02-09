@@ -2,7 +2,7 @@
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.14.3-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.15.0-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
@@ -16,13 +16,15 @@ Ralph V3 is a **machine learning-powered strategy discovery engine** that automa
 
 Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
 
-### Current Capabilities (V3.14.3)
+### Current Capabilities (V3.15.0)
 
 - **15 Strategies** (including 5 scalping strategies for Phase 2/3)
-- **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **27 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
 - **7 Timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m - all derived from 1m)
-- **~14 runs/minute** with 12 parallel workers (systemd managed)
-- **Numba JIT optimization** - 40x faster backtests, 10x faster indicators
+- **~14 runs/minute** with 16 parallel workers (systemd managed)
+- **Numba JIT optimization** - 40x faster backtests, O(n) indicators
+- **Per-strategy slippage tiers** - Realistic execution modeling
+- **ATR expansion filters** - False breakout rejection in ranging markets
 - **Apex early-exit** - Losing strategies filtered in <1s
 - **Exploration/Exploitation balance** - V3.11 prevents strategy type monopoly
 
@@ -78,7 +80,7 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3.11                          │
+│                     RALPH TRADES V3.15                          │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
@@ -110,7 +112,11 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.11.2** | 2026-02-01 | Profit factor threshold fix (PF ≥ 1.05) |
+| **V3.15.0** | 2026-02-09 | Strategy Quality & Performance Sprint |
+| V3.14.7 | 2026-02-07 | Dashboard Worker Count Fix |
+| V3.14.0 | 2026-02-03 | Fractional Contract Sizing |
+| V3.13.0 | 2026-02-02 | Scalping Suite (5 new strategies) |
+| V3.11.2 | 2026-02-01 | Profit factor threshold fix (PF ≥ 1.05) |
 | V3.11.1 | 2026-02-01 | Refinement queue fix, balanced phase selection |
 | V3.11.0 | 2026-02-01 | Exploration/Exploitation rebalancing |
 | V3.10.2 | 2026-02-01 | Systemd services, worker optimization |

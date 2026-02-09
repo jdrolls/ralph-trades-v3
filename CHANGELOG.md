@@ -1,5 +1,25 @@
 # Ralph Trades V3 - Changelog
 
+## [3.15.0] - 2026-02-09 - Strategy Quality & Performance Sprint
+
+### Added
+- **Per-strategy slippage tiers** - `SLIPPAGE_TIERS` dict with `aggressive` (eta=0.02), `standard` (eta=0.05), `pessimistic` (eta=0.10). 5 scalping strategies set to `aggressive` to fix structural unprofitability
+- **ATR expansion filters** - `atr_ratio_threshold` as Bayesian hyperparameter (0.8-1.5) for `orb`, `donchian`, `keltner`, `bb_squeeze`. ATR(14)/ATR(50) ratio filters false breakouts in ranging markets
+- **O(n) indicator algorithms** - 6 functions in `numba_lib.py` optimized from O(n*w) to O(n): `std_numba`, `bollinger_bands_numba`, `stochastic_numba`, `donchian_channel_numba`, `rolling_high_numba`, `rolling_low_numba`
+- **DB pair trial cache** - `_count_pair_trials()` bulk-loaded via GROUP BY at startup, incremented in-memory on `save_run()`
+- **Dimension mismatch safety guard** in `bayesian.py` `load_state()` prevents crashes on schema changes
+
+### Changed
+- **VA strategy rewritten** - `va.py` completely rewritten from SMA+std (duplicate of `mr`) to session-resetting VWAP + ATR bands
+- **Hierarchical Thompson Sampler** enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true`
+- **Exploration floor bumped** to 100 trials/pair (`RALPH_MIN_TRIALS_PER_PAIR=100`) to guarantee fresh runs after learning reset
+- **Learning reset migration** - Bandit weights and optimizer states reset for 10 strategies (`grid_scalp`, `rsi_bounce`, `micro_scalp`, `bb_fade`, `vwap_bands`, `va`, `orb`, `donchian`, `keltner`, `bb_squeeze`)
+
+### Documentation
+- Full documentation audit and synchronization (49 files reviewed)
+
+---
+
 ## [3.14.7] - 2026-02-07 - Dashboard Worker Count Fix
 
 ### Fixed

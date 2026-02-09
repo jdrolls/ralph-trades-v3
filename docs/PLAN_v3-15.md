@@ -3,7 +3,7 @@
 **Author:** DORA
 **Date:** 2026-02-09
 **Approved By:** Jonathan
-**Status:** APPROVED - Implementation in progress
+**Status:** DEPLOYED - All critical/high/medium priorities complete
 **Version:** V3.15.0
 **Supersedes:** Jarvis's "Ralph V4 Hybrid Rust/Python Architecture Proposal" (see Red Team Report in vault)
 
@@ -154,7 +154,7 @@ RALPH_MIN_TRIALS_PER_PAIR=25
 | # | Priority | Task | Status | Files Changed |
 |---|----------|------|--------|---------------|
 | 1 | CRITICAL | Fix slippage model for scalpers | **DONE** | config.py, strategies/__init__.py, 5 scalpers, main.py |
-| 2 | HIGH | Verify timeframe exploration coverage | NOT STARTED | Diagnostic SQL only |
+| 2 | HIGH | Verify timeframe exploration coverage | **DONE** (adequate) | Diagnostic SQL only |
 | 3 | HIGH | Enable hierarchical Thompson sampler | **DONE** (env var) | Config/env change only |
 | 4 | MEDIUM | Add ATR expansion filters to breakouts | **DONE** | orb.py, donchian.py, keltner.py, bb_squeeze.py |
 | 5 | MEDIUM | Fix O(n*w) indicator algorithms | **DONE** | numba_lib.py (6 functions optimized) |

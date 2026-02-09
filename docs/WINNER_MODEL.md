@@ -39,7 +39,7 @@ Tracks the refinement pipeline progress.
 
 ### `profit_factor`
 - **Source**: Stored at winner discovery time
-- **V3.5.1 Requirement**: Must be >= 1.2
+- **V3.11.2 Requirement**: Must be >= 1.05 (lowered from 1.2 to allow strategies with high Apex phase pass rates)
 
 ### `apex_potential_score`
 - **Source**: Calculated from phase simulation results

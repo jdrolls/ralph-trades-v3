@@ -1,4 +1,4 @@
-# Ralph Trades V3.14.7 Documentation Index
+# Ralph Trades V3.15.0 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,26 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V3.15.0 Features (Strategy Quality & Performance Sprint)
+
+V3.15 addresses strategy quality -- most strategy types were structurally unprofitable due to execution model issues, not bad strategy logic.
+
+| Feature | Description |
+|---------|-------------|
+| **Per-Strategy Slippage Tiers** | `aggressive` (eta=0.02) for scalpers, `standard` (eta=0.05) default, `pessimistic` (eta=0.10) for breakouts |
+| **ATR Expansion Filters** | `atr_ratio_threshold` Bayesian hyperparameter (0.8-1.5) for `orb`, `donchian`, `keltner`, `bb_squeeze` |
+| **VA Rewrite** | `va.py` rewritten from SMA+std (duplicate of `mr`) to session-resetting VWAP + ATR bands |
+| **O(n) Indicators** | 6 Numba functions optimized from O(n*w) to O(n): std, bollinger, stochastic, donchian, rolling_high/low |
+| **DB Pair Trial Cache** | `_count_pair_trials()` bulk-loaded at startup, incremented in-memory |
+| **Hierarchical Thompson Sampler** | Enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true` |
+| **Learning Reset** | Bandit weights + optimizer states reset for 10 strategies after slippage/VA changes |
+
+**Files changed:** `config.py`, `strategies/__init__.py`, `va.py`, `orb.py`, `donchian.py`, `keltner.py`, `bb_squeeze.py`, `numba_lib.py`, `main.py`, `bayesian.py`
+
+**Plan doc:** [PLAN_v3-15.md](PLAN_v3-15.md)
 
 ---
 
@@ -51,7 +71,7 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |---------|-------------|
 | **Per-pair minimum** | 25 trials per strategy × instrument pair (was 200 global per strategy) |
 | **Auto-exploration** | New strategies/instruments automatically prioritized |
-| **Better coverage** | 14 strategies × 25 instruments = 350 pairs, each fully explored |
+| **Better coverage** | 15 strategies × 27 instruments = 405 pairs, each fully explored |
 
 **Also in V3.14.4:**
 - Fixed duplicate systemd service causing zombie workers
@@ -321,7 +341,7 @@ systemctl --user restart ralph-api
 | `trend_mtf` | trend_following | 1m, 15m | EMA with 15m trend confirmation |
 | `mr` | mean_reversion | 1m* | RSI/Z-Score Mean Reversion |
 | `donchian` | breakout | 1m* | Donchian Channel Breakout |
-| `va` | mean_reversion | 1m* | Value Area Reversion |
+| `va` | mean_reversion | 1m* | VWAP + ATR Band Reversion (V3.15) |
 | `keltner` | volatility | 1m* | Keltner Channel Breakout |
 | `bb_squeeze` | volatility | 1m* | Bollinger Squeeze Breakout |
 | `stoch_pop` | momentum | 1m* | Stochastic Pop |

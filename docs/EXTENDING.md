@@ -160,19 +160,39 @@ INSERT INTO strategy_types (
 - [ ] Backtest runs successfully with default parameters
 - [ ] Bayesian optimizer can suggest parameters
 - [ ] Dashboard shows strategy in heatmap rows
+- [ ] Slippage tier set appropriately (see below)
 
-### Automatic Exploration (V3.14.4)
+### Slippage Tiers (V3.15)
+
+Every strategy has a `slippage_tier` attribute that controls execution cost modeling:
+
+| Tier | Eta | Use Case |
+|------|-----|----------|
+| `"aggressive"` | 0.02 | Scalping with limit orders (~1 tick/side) |
+| `"standard"` | 0.05 | Default for most strategies (~2-3 ticks/side) |
+| `"pessimistic"` | 0.10 | Breakout/momentum chasing (~4-5 ticks/side) |
+
+```python
+class YourStrategy(BaseStrategy):
+    name = "your_strategy"
+    slippage_tier = "aggressive"  # For scalping strategies
+    # ... rest of strategy
+```
+
+If omitted, defaults to `"standard"`. Set to `"aggressive"` for high-frequency strategies that use limit orders.
+
+### Automatic Exploration (V3.14.4+)
 
 **Important:** When you add a new strategy, the engine automatically prioritizes exploring it.
 
-The per-pair exploration floor (default: 25 trials per strategy-instrument pair) ensures:
+The per-pair exploration floor (default: 100 trials per strategy-instrument pair, configurable via `RALPH_MIN_TRIALS_PER_PAIR`) ensures:
 1. New strategies start with 0 trials on all instruments
 2. The engine prioritizes running new strategy-instrument pairs until each has 25 trials
 3. Only after all pairs reach 25 trials does Thompson Sampling take over
 
 **What this means for you:**
 - No manual intervention needed after adding a strategy
-- The engine will automatically run ~625 trials (25 instruments × 25 trials) before TS kicks in
+- The engine will automatically run ~2,700 trials (27 instruments x 100 trials) before TS kicks in
 - At ~18 runs/min, expect ~35 minutes of exploration for the new strategy
 - During this time, the new strategy gets fair coverage across all instruments
 

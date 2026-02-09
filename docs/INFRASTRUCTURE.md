@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.14.7 - February 2026)**
+**Current Architecture (V3.15.0 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -114,7 +114,7 @@ systemctl --user daemon-reload
 systemctl --user restart ralph-engine
 ```
 
-**Current Configuration (V3.14.7):**
+**Current Configuration (V3.15.0):**
 - **Workers:** 16 (optimal for 32GB RAM VPS)
 - **Memory per worker:** ~0.5GB
 - **Total engine memory:** ~8GB

@@ -1,10 +1,10 @@
-# Ralph Trades V3.14.7 - AI Agent Entry Point
+# Ralph Trades V3.15.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.14.7 (Dashboard Worker Count Fix)  
-> **Updated:** 2026-02-07  
-> **Status:** DEPLOYED - Dashboard refinement controls now use API defaults (4+12, 16)
+> **Version:** 3.15.0 (Strategy Quality & Performance Sprint)  
+> **Updated:** 2026-02-09  
+> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators
 
 ---
 
@@ -22,6 +22,49 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 1. **Discovers** profitable trading strategies via Thompson Sampling + Bayesian Optimization
 2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
 3. **Exports** winning strategies as NinjaTrader C# code for live trading
+
+---
+
+## V3.15.0 New Features (Strategy Quality & Performance Sprint)
+
+V3.15 addresses strategy quality -- most strategy types were structurally unprofitable due to execution model issues, not bad strategy logic.
+
+### Changes
+
+| Feature | Description |
+|---------|-------------|
+| **Per-Strategy Slippage Tiers** | `aggressive` (eta=0.02) for scalpers, `standard` (eta=0.05) default, `pessimistic` (eta=0.10) for breakouts |
+| **ATR Expansion Filters** | `atr_ratio_threshold` (0.8-1.5) Bayesian hyperparameter for `orb`, `donchian`, `keltner`, `bb_squeeze` |
+| **VA Rewrite** | Complete rewrite from SMA+std to session-resetting VWAP + ATR bands |
+| **O(n) Indicators** | 6 Numba functions optimized from O(n*w) to O(n) using sliding sums and monotonic deques |
+| **DB Pair Trial Cache** | `_count_pair_trials()` bulk-loaded at startup, incremented in-memory |
+| **Hierarchical Thompson Sampler** | Enabled via `RALPH_USE_HIERARCHICAL_BANDIT=true` |
+| **Learning Reset** | Bandit weights + optimizer states reset for 10 strategies after slippage/VA changes |
+
+### Configuration
+
+```env
+# V3.15: Hierarchical bandit + exploration
+RALPH_USE_HIERARCHICAL_BANDIT=true
+RALPH_HIERARCHICAL_PRIOR_WEIGHT=0.3
+RALPH_MIN_TRIALS_PER_PAIR=100
+```
+
+### Technical Changes
+
+| File | Change |
+|------|--------|
+| `engine/src/config.py` | `SLIPPAGE_TIERS` dict |
+| `engine/src/strategies/__init__.py` | `slippage_tier` attribute on BaseStrategy |
+| `engine/src/strategies/va.py` | Complete VWAP rewrite |
+| `engine/src/strategies/orb.py` | ATR expansion filter |
+| `engine/src/strategies/donchian.py` | ATR expansion filter |
+| `engine/src/strategies/keltner.py` | ATR expansion filter |
+| `engine/src/strategies/bb_squeeze.py` | ATR expansion filter |
+| `engine/src/indicators/numba_lib.py` | 6 O(n) optimized functions |
+| `engine/src/main.py` | Slippage tier wiring, pair trial cache |
+| `engine/src/learning/bayesian.py` | Dimension mismatch safety guard |
+| `scripts/migrate_v3-15_learning_reset.sql` | Reset bandit + optimizer for 10 strategies |
 
 ---
 
@@ -156,10 +199,11 @@ All technical indicators now use Numba JIT-compiled implementations:
 - EMA, SMA, RSI, ATR, Stochastic, Bollinger Bands, Donchian, Keltner, Z-Score, Momentum
 - Complete signal generators for each strategy type
 - All 10 strategies migrated to use Numba path with pandas fallback
+- **V3.15:** 6 indicators further optimized from O(n*w) to O(n) using sliding sums and monotonic deques
 
 ### 2. Data Preloading + In-Memory Cache
 Class-level singleton cache shared across all DataLoader instances:
-- `DataLoader(preload=True)` - Preloads all 25 instruments at startup
+- `DataLoader(preload=True)` - Preloads all 27 instruments at startup
 - ~10 seconds startup cost, then instant data access
 - `get_cache_stats()` and `clear_cache()` class methods for monitoring
 
@@ -298,7 +342,7 @@ RALPH_PHASE3_WEIGHT=0.2
 ## Current Capabilities
 
 ### Data
-- **25 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **27 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
 - **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
 - **Data Source:** NinjaTrader exports (primary) with DataBento parquet fallback
 
@@ -312,7 +356,7 @@ RALPH_PHASE3_WEIGHT=0.2
 | `trend_mtf` | trend_following | 1m, 15m | EMA with HTF confirmation |
 | `mr` | mean_reversion | 1m | RSI/Z-Score Mean Reversion |
 | `donchian` | breakout | 1m | Donchian Channel Breakout |
-| `va` | mean_reversion | 1m | Value Area Reversion |
+| `va` | mean_reversion | 1m | VWAP + ATR Band Reversion (V3.15 rewrite) |
 | `keltner` | volatility | 1m | Keltner Channel Breakout |
 | `bb_squeeze` | volatility | 1m | Bollinger Squeeze Breakout |
 | `stoch_pop` | momentum | 1m | Stochastic Pop |
@@ -501,7 +545,8 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V3.14.7** | 2026-02-07 | **Dashboard Worker Count Fix** - Dashboard sends `{}` to API, uses correct defaults (16/4+12) |
+| **V3.15.0** | 2026-02-09 | **Strategy Quality & Performance Sprint** - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators |
+| V3.14.7 | 2026-02-07 | Dashboard Worker Count Fix - Dashboard sends `{}` to API, uses correct defaults (16/4+12) |
 | V3.14.6 | 2026-02-05 | Refinement Race Condition Fix - Atomic row locking ensures 12 workers claim unique winners |
 | V3.14.5 | 2026-02-04 | API Worker Count Fix - Dashboard refinement controls now use correct 4+12 workers |
 | V3.14.4 | 2026-02-03 | Per-Pair Exploration Floor - 25 trials per strategy-instrument pair before Thompson Sampling |

@@ -393,7 +393,7 @@ rm -f engine/data/nt_exports/cache/*.parquet
 # 3. Start engine (first load will be slow - building caches)
 systemctl --user start ralph-engine
 
-# 4. Monitor cache building (takes ~5-10 minutes for all 25 instruments)
+# 4. Monitor cache building (takes ~5-10 minutes for all 27 instruments)
 journalctl -u ralph-engine -f | grep -E 'parquet_cache_saved|computing_session_close'
 ```
 

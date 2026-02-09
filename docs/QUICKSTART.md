@@ -21,12 +21,12 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.14.7 (Dashboard Worker Count Fix) |
+| Version | V3.15.0 (Strategy Quality & Performance Sprint) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 16 parallel |
 | Run Distribution | 41% fast (<1s), 24% medium, 35% full Apex |
-| Throughput | ~18 runs/minute (~1,080/hour) |
+| Throughput | ~14 runs/minute (~840/hour) |
 
 ---
 
@@ -241,4 +241,4 @@ cd dashboard && bun run tsc --noEmit
 | `docs/DATABASE_REFERENCE.md` | Schema reference |
 | `docs/EXTENDING.md` | Adding strategies (single-TF, multi-TF) |
 | `AGENTS.md` | AI agent entry point |
-| `PLAN_v3-8.md` | Timeframe exploration plan (historical) |
+| `PLAN_v3-8.md` | Timeframe exploration plan (historical, see docs/archive/) |

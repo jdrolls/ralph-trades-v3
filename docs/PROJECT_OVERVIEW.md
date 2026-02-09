@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready  
-**Version:** V3.14.7 (Dashboard Worker Count Fix)
+**Version:** V3.15.0 (Strategy Quality & Performance Sprint)
 
 ---
 
@@ -17,7 +17,18 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.14.7 - Dashboard Worker Count Fix (Current)
+### V3.15.0 - Strategy Quality & Performance Sprint (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Per-Strategy Slippage** | Aggressive/Standard/Pessimistic tiers based on order type |
+| **ATR Expansion Filters** | False breakout rejection via ATR(14)/ATR(50) ratio |
+| **VA VWAP Rewrite** | Session-resetting VWAP + ATR bands (replaces SMA+std) |
+| **O(n) Indicators** | 6 Numba functions using sliding sums + monotonic deques |
+| **DB Pair Trial Cache** | Bulk-loaded counts, in-memory increments |
+| **Hierarchical Thompson** | Strategy-level prior sharing across instruments |
+
+### V3.14.7 - Dashboard Worker Count Fix
 
 | Feature | Description |
 |---------|-------------|
@@ -175,7 +186,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 ```
 +-------------------------------------------------------------+
-|                    RALPH TRADES V3.8                        |
+|                    RALPH TRADES V3.15                        |
 +-------------------------------------------------------------+
 |                                                             |
 |  +--------------+  +--------------+  +--------------+       |
