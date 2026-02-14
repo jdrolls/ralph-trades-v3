@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
 import { api, LivePosition, LiveOrderEntry } from '@/lib/api';
 
 export default function PositionMonitor() {
@@ -43,7 +44,10 @@ export default function PositionMonitor() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold text-ralph-text">Position Monitor</h1>
+      <div>
+        <Link href="/live" className="text-sm text-ralph-muted hover:text-ralph-accent mb-1 inline-block">&larr; Back to Live</Link>
+        <h1 className="text-2xl font-bold text-ralph-text">Position Monitor</h1>
+      </div>
 
       {/* Open Positions */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">

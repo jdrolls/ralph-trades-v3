@@ -21,7 +21,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V3.15.3 (Strategy Quality & Performance Sprint) |
+| Version | V4.0 (Live Trading + Performance Monitoring) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 16 parallel |
@@ -147,6 +147,10 @@ export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
 | Strategy Detail | `/explorer/[id]` | Full details including TF badge |
 | About | `/about` | System information and architecture |
 | Learning | `/learning` | Learning analytics and bandit visualizations |
+| Live Overview | `/live` | Live trading status and controls |
+| Live Strategies | `/live/strategies` | Enable/disable winners for live trading |
+| Live Accounts | `/live/accounts` | Manage Tradovate SIM accounts |
+| Live Positions | `/live/positions` | Position monitor with flatten controls |
 
 ---
 

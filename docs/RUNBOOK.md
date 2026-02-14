@@ -836,12 +836,20 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 When deploying code changes:
 
 1. [ ] Commit and push locally
-2. [ ] Sync to VPS (rsync or `scp`)
-3. [ ] Stop engine: `systemctl --user stop ralph-engine`
-4. [ ] If schema changes: run SQL migrations
-5. [ ] If schema changes: `TRUNCATE optimizer_state`
-6. [ ] Start engine: `systemctl --user start ralph-engine`
-7. [ ] Verify: `journalctl --user -u ralph-engine -f`, check run rate
+2. [ ] Sync to VPS: `rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' --exclude '__pycache__' --exclude '.env' ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/`
+3. [ ] If schema changes: run SQL migrations
+4. [ ] If schema changes: `TRUNCATE optimizer_state`
+5. [ ] If Python deps changed: `cd engine && source .venv/bin/activate && pip install -e ".[dev]"`
+6. [ ] **Rebuild dashboard**: `export PATH=$HOME/.bun/bin:$PATH && cd ~/live/ralph-trades-v3/dashboard && bun run build`
+7. [ ] Restart ALL three services: `systemctl --user restart ralph-engine ralph-api ralph-dashboard`
+8. [ ] Verify engine: `ps aux | grep coordinator | grep -v grep | wc -l` → expect 17
+9. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
+10. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
+
+**CRITICAL rsync notes:**
+- **ALWAYS exclude `.env`** from rsync — VPS has its own credentials (Tradovate API keys, etc.)
+- `bun` is NOT in PATH for non-interactive SSH — use `export PATH=$HOME/.bun/bin:$PATH` first
+- Dashboard changes are NOT visible until `bun run build` AND `systemctl --user restart ralph-dashboard`
 
 ---
 
@@ -1057,6 +1065,68 @@ ssh dora "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSW
 # Restart engine
 systemctl --user start ralph-engine
 ```
+
+---
+
+## V4.0 Deployment Notes (Live Trading + Tradovate)
+
+V4.0 adds Tradovate integration, live trading, performance monitoring, and daily data refresh.
+
+### New Services (V4.0)
+
+| Service | Schedule | Purpose |
+|---------|----------|---------|
+| `ralph-data-refresh.timer` | 23:00 UTC (6 PM ET) | Fetch daily bars from Tradovate |
+| `ralph-winner-reeval.timer` | 23:30 UTC (6:30 PM ET) | Re-evaluate winners for degradation |
+
+```bash
+# Check timers
+systemctl --user list-timers
+
+# Manual data refresh
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
+python -m src.jobs.data_refresh --backfill-days 1
+
+# Manual winner re-evaluation
+python -m src.jobs.winner_reeval
+```
+
+### Tradovate API Auth
+
+- Auth endpoint: `https://demo.tradovateapi.com/v1/auth/accesstokenrequest`
+- **Google OAuth accounts MUST set a separate Tradovate password** — Google password won't work with the API
+- Credentials are in `engine/.env` (NEVER commit to git)
+- Environment: `demo` for paper trading, `live` for real money
+
+### Live Trading Safety
+
+```bash
+# Check live trading status (should be disabled by default)
+grep RALPH_LIVE_TRADING_ENABLED ~/live/ralph-trades-v3/engine/.env
+
+# Enable for paper trading (demo only!)
+sed -i 's/RALPH_LIVE_TRADING_ENABLED=false/RALPH_LIVE_TRADING_ENABLED=true/' ~/live/ralph-trades-v3/engine/.env
+systemctl --user restart ralph-engine
+```
+
+### V4.0 Database Tables
+
+| Table | Purpose |
+|-------|---------|
+| `winner_performance` | Daily re-evaluation metrics |
+| `sim_accounts` | Tradovate SIM accounts |
+| `live_strategies` | Enabled strategies with risk config |
+| `live_orders` | Order history |
+| `live_positions` | Position tracking |
+| `live_fills` | Fill details |
+
+### V4.0 API Endpoints
+
+All live trading endpoints are at `/api/live/*`. Key endpoints:
+- `GET /api/live/status` — Overall status
+- `GET /api/live/strategies` — Enabled strategies
+- `POST /api/live/strategies/:winnerId/enable` — Enable a winner
+- `GET /api/live/winners-available` — All winners eligible for live
 
 ---
 

@@ -63,7 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_winner_performance_degradation ON winner_performa
 CREATE TABLE IF NOT EXISTS sim_accounts (
     id SERIAL PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
-    tradovate_account_id INTEGER NOT NULL,
+    tradovate_account_id VARCHAR(30) NOT NULL,
     environment VARCHAR(10) DEFAULT 'demo',
     is_active BOOLEAN DEFAULT TRUE,
     balance DECIMAL DEFAULT 0,

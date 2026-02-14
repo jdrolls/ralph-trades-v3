@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Quick Start
 
-**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative 600-line entry point with complete context on V3.15 features, architecture, and common tasks.
+**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0 features, architecture, and common tasks.
 
 ## Build & Run Commands
 
@@ -69,7 +69,12 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 | `engine/src/strategies/` | 15 strategy implementations |
 | `engine/src/learning/` | Thompson Sampling, Bayesian, Regime Detection |
 | `engine/src/core/apex.py` | Apex phase simulator |
-| `api/src/index.ts` | All 20+ REST endpoints (69KB) |
+| `engine/src/tradovate/` | V4.0: Tradovate API (auth, client, contracts, data, trading, websocket) |
+| `engine/src/live/` | V4.0: Live execution (executor, risk manager, session) |
+| `engine/src/jobs/` | V4.0: Scheduled jobs (data_refresh, winner_reeval) |
+| `engine/src/monitoring/` | V4.0: Degradation detection |
+| `api/src/index.ts` | All 30+ REST endpoints including `/api/live/*` |
+| `dashboard/src/app/live/` | V4.0: Live trading UI (overview, strategies, positions, accounts) |
 | `docs/` | Full documentation (start with INDEX.md) |
 
 ## VPS Operations
@@ -108,16 +113,28 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
    systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine
    ```
 
+5. **rsync .env** - ALWAYS exclude `.env` from rsync (`--exclude '.env'`). VPS `.env` has production Tradovate credentials that differ from local.
+
+6. **Dashboard Rebuilds** - Dashboard is a Next.js static build. Code changes are NOT visible until you run `bun run build` on the VPS AND restart the dashboard service. `bun` is not in PATH for non-interactive SSH — prefix with `export PATH=$HOME/.bun/bin:$PATH`.
+
 ## Deployment
 
 ```bash
-# Sync local to VPS
+# Sync local to VPS (ALWAYS exclude .env — VPS has its own credentials)
 rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' \
+  --exclude '__pycache__' --exclude '.env' \
   ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
 
-# Deploy all
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+# Rebuild dashboard (bun not in PATH for non-interactive SSH)
+ssh dora "export PATH=\$HOME/.bun/bin:\$PATH && cd ~/live/ralph-trades-v3/dashboard && bun run build"
+
+# Restart ALL three services
+ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 ```
+
+**V4.0 Scheduled Jobs:**
+- `ralph-data-refresh.timer` — 23:00 UTC daily (Tradovate data fetch)
+- `ralph-winner-reeval.timer` — 23:30 UTC daily (winner degradation check)
 
 ## Documentation Index
 

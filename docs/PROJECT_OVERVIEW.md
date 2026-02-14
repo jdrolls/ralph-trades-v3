@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
-**Status:** Production Ready  
-**Version:** V3.15.3 (Strategy Quality & Performance Sprint)
+**Status:** Production Ready
+**Version:** V4.0 (Live Trading + Performance Monitoring)
 
 ---
 
@@ -17,7 +17,18 @@ Unlike traditional backtesting systems that test strategies against generic metr
 
 ## Current Version Features
 
-### V3.15.0 - Strategy Quality & Performance Sprint (Current)
+### V4.0 - Live Trading + Performance Monitoring (Current)
+
+| Feature | Description |
+|---------|-------------|
+| **Tradovate Integration** | REST API client for demo/live order placement via Tradovate |
+| **Live Trading Dashboard** | 4 new pages: overview, strategy management, accounts, positions |
+| **Performance Monitoring** | Nightly winner re-evaluation detects degradation |
+| **Data Refresh Timer** | Nightly systemd timer for market data updates |
+| **SIM Account Management** | Add/manage Tradovate demo accounts from dashboard |
+| **Position Monitor** | Real-time position tracking with flatten controls |
+
+### V3.15.0 - Strategy Quality & Performance Sprint
 
 | Feature | Description |
 |---------|-------------|
@@ -186,7 +197,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 
 ```
 +-------------------------------------------------------------+
-|                    RALPH TRADES V3.15.3                       |
+|                    RALPH TRADES V4.0                          |
 +-------------------------------------------------------------+
 |                                                             |
 |  +--------------+  +--------------+  +--------------+       |
@@ -194,18 +205,18 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 |  |   (Python)   |  |    (Bun)     |  |  (Next.js)   |       |
 |  |              |  |              |  |              |       |
 |  | - ML Loop    |  | - REST API   |  | - Real-time  |       |
-|  | - Apex Sim   |  | - 20+ routes |  | - Category   |       |
+|  | - Apex Sim   |  | - 35+ routes |  | - Category   |       |
 |  | - Bayesian   |  | - Hono       |  |   Leaderboard|       |
-|  | - Thompson   |  | - Exports    |  | - TF Display |       |
+|  | - Thompson   |  | - Live API   |  | - Live Dash  |       |
 |  +------+-------+  +------+-------+  +------+-------+       |
 |         |                 |                 |               |
 |         +-----------------+-----------------+               |
 |                           |                                 |
-|                  +--------v--------+                        |
-|                  |   PostgreSQL    |                        |
-|                  |   12 Tables     |                        |
-|                  |   4 Views       |                        |
-|                  +-----------------+                        |
+|                  +--------v--------+    +---------------+   |
+|                  |   PostgreSQL    |    |  Tradovate    |   |
+|                  |   18 Tables     |    |  REST API     |   |
+|                  |   4+ Views      |    | (demo/live)   |   |
+|                  +-----------------+    +---------------+   |
 |                                                             |
 +-------------------------------------------------------------+
 ```
@@ -278,6 +289,12 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - `/regimes` - Regime timeline
 - `/apex` - Apex-specific leaderboards
 
+**V4.0 Live Trading Pages:**
+- `/live` - Live trading overview and system status
+- `/live/strategies` - Enable/disable winners for live trading (search + pagination)
+- `/live/accounts` - Manage Tradovate SIM accounts
+- `/live/positions` - Real-time position monitor with flatten controls
+
 **V3.8 Dashboard Features:**
 - Timeframe column in leaderboard table
 - TF badges on explorer cards (1m, 5m, 15m, or 1m+15m for MTF)
@@ -294,8 +311,8 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 **Location:** VPS (dora - 38.247.148.8)
 
 **Schema:**
-- 12 tables (runs, winners, instruments, strategies, etc.)
-- 4 views (heatmaps, leaderboards, category_leaderboard)
+- 18 tables (runs, winners, instruments, strategies, etc.)
+- 4+ views (heatmaps, leaderboards, category_leaderboard)
 - Apex-specific columns including `apex_potential_score`
 - **V3.8:** `base_timeframe`, `required_timeframes` columns
 - ~4,000 runs/day storage capacity
@@ -466,6 +483,10 @@ ralph-trades-v3/
 │   │   │   ├── trend_mtf.py  # V3.7: Multi-TF example
 │   │   │   ├── rsi_bounce.py # V3.13: Scalping
 │   │   │   └── ...
+│   │   ├── tradovate/     # V4.0: Tradovate API client
+│   │   ├── live/          # V4.0: Live trading engine
+│   │   ├── jobs/          # V4.0: Scheduled jobs (data refresh, winner reeval)
+│   │   ├── monitoring/    # V4.0: Performance monitoring
 │   │   └── database/
 │   │       ├── models.py   # V3.14: contract_size column
 │   │       └── connection.py
@@ -486,6 +507,11 @@ ralph-trades-v3/
 │   │   │   ├── page.tsx
 │   │   │   ├── leaderboard/
 │   │   │   ├── explorer/   # V3.8: TF badges
+│   │   │   ├── live/          # V4.0: Live trading pages
+│   │   │   │   ├── page.tsx           # Live overview
+│   │   │   │   ├── strategies/        # Strategy management
+│   │   │   │   ├── accounts/          # SIM account management
+│   │   │   │   └── positions/         # Position monitor
 │   │   │   └── ...
 │   │   ├── components/     # V3.8: TF display components
 │   │   └── lib/
@@ -529,6 +555,11 @@ ralph-trades-v3/
 | `RALPH_WFV_ENABLED` | true | Walk-forward validation gate (V3.15.1) |
 | `RALPH_WFV_TRAIN_PCT` | 0.75 | WFV train/test split (V3.15.1) |
 | `RALPH_WFV_OOS_MIN_PF` | 0.8 | WFV out-of-sample min profit factor (V3.15.1) |
+| `TRADOVATE_ENVIRONMENT` | demo | Tradovate API environment (demo/live) (V4.0) |
+| `RALPH_LIVE_TRADING_ENABLED` | false | Enable live trading engine (V4.0) |
+| `RALPH_DATA_REFRESH_ENABLED` | true | Enable nightly data refresh (V4.0) |
+| `RALPH_WINNER_REEVAL_ENABLED` | true | Enable nightly winner re-evaluation (V4.0) |
+| `RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT` | 5000 | Global daily loss limit across all strategies (V4.0) |
 
 ### Running the Engine (V3.10.2+)
 
@@ -603,4 +634,4 @@ ssh dora "systemctl --user restart ralph-api"
 
 ---
 
-**Status:** Production Ready
+**Status:** Production Ready (V4.0)

@@ -78,8 +78,9 @@ When writing queries, check which table you're querying:
 | `point_value` | real | Dollar value per point |
 | `active` | boolean | **Workers filter by this at startup** |
 | `family` | text | **V3.15.1** Instrument family (indices, metals, energy, currencies, rates) |
+| `tradovate_symbol` | varchar(20) | **V4.0** Tradovate-specific symbol (e.g., 'MESH6') |
 
-**CRITICAL:** Workers cache instruments at startup. After changing `active`, you MUST restart workers.
+**CRITICAL:** Workers cache instruments at startup. After changing `active` or `tradovate_symbol`, you MUST restart workers.
 
 ### `strategy_types` - Strategy definitions
 
@@ -599,3 +600,133 @@ WHERE i.id = b.id;
 DROP TABLE IF EXISTS bandit_weights_backup_20260131;
 DROP TABLE IF EXISTS instruments_active_backup;
 ```
+
+---
+
+## V4.0 Tables (Live Trading + Performance Monitoring)
+
+### `winner_performance` - Performance tracking over time
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `winner_id` | uuid | FK to winners |
+| `eval_date` | date | When this evaluation was run |
+| `current_net_profit` | decimal | Re-evaluated net profit |
+| `current_sharpe` | decimal | Re-evaluated Sharpe ratio |
+| `current_profit_factor` | decimal | Re-evaluated profit factor |
+| `current_max_drawdown` | decimal | Re-evaluated max drawdown |
+| `current_win_rate` | decimal | Re-evaluated win rate |
+| `current_total_trades` | integer | Re-evaluated total trades |
+| `current_p1_pass_rate` | decimal | Re-evaluated Phase 1 pass rate |
+| `current_p2_pass_rate` | decimal | Re-evaluated Phase 2 pass rate |
+| `current_p3_pass_rate` | decimal | Re-evaluated Phase 3 pass rate |
+| `current_apex_score` | decimal | Re-evaluated Apex potential score |
+| `profit_delta` | decimal | Change from original profit |
+| `sharpe_delta` | decimal | Change from original Sharpe |
+| `apex_score_delta` | decimal | Change from original Apex score |
+| `degradation_flag` | boolean | True if performance has significantly degraded |
+| `degradation_reason` | text | Human-readable degradation explanation |
+| `created_at` | timestamp | When record was created |
+
+**Key constraint:** UNIQUE(winner_id, eval_date) - one evaluation per winner per day.
+
+### `sim_accounts` - Tradovate SIM accounts
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `name` | varchar(100) | Account display name |
+| `tradovate_account_id` | varchar(30) | Tradovate account ID (e.g., 'DEMO6688205') |
+| `environment` | varchar(10) | 'demo' or 'live' |
+| `is_active` | boolean | Whether account is active |
+| `balance` | decimal | Current account balance |
+| `created_at` | timestamp | When created |
+| `updated_at` | timestamp | Last update |
+
+**Note:** `tradovate_account_id` is VARCHAR, not INTEGER. Tradovate uses string identifiers like "DEMO6688205".
+
+### `live_strategies` - Live trading strategy configuration
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `winner_id` | uuid | FK to winners |
+| `sim_account_id` | integer | FK to sim_accounts |
+| `is_enabled` | boolean | Whether strategy is actively trading |
+| `contract_size` | decimal | Number of contracts to trade |
+| `max_positions` | integer | Maximum simultaneous positions |
+| `session_start` | time | Trading session start (NULL = default) |
+| `session_end` | time | Trading session end (NULL = default) |
+| `trading_days` | varchar(20) | Comma-separated days (e.g., 'Mon,Tue,Wed,Thu,Fri') |
+| `daily_loss_limit` | decimal | Max daily loss before auto-disable |
+| `max_drawdown` | decimal | Max drawdown before auto-disable |
+| `current_position` | integer | Current open position size |
+| `daily_pnl` | decimal | Today's P&L |
+| `total_pnl` | decimal | Lifetime P&L |
+| `last_signal_time` | timestamp | When last signal was generated |
+| `last_trade_date` | date | Date of last trade |
+| `created_at` | timestamp | When created |
+| `updated_at` | timestamp | Last update |
+
+**Key constraint:** UNIQUE(winner_id, sim_account_id) - one configuration per winner per account.
+
+### `live_orders` - Order history
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `live_strategy_id` | integer | FK to live_strategies |
+| `tradovate_order_id` | integer | Tradovate's order ID |
+| `contract_symbol` | varchar(20) | Contract traded (e.g., 'MESH5') |
+| `action` | varchar(10) | 'Buy' or 'Sell' |
+| `order_type` | varchar(20) | 'Market', 'Limit', 'Stop', etc. |
+| `quantity` | integer | Number of contracts |
+| `price` | decimal | Limit price (if applicable) |
+| `stop_price` | decimal | Stop price (if applicable) |
+| `status` | varchar(20) | 'Pending', 'Filled', 'Rejected', 'Cancelled' |
+| `filled_quantity` | integer | Contracts filled |
+| `avg_fill_price` | decimal | Average fill price |
+| `signal_reason` | text | Why the signal was generated |
+| `error_message` | text | Error details (if rejected) |
+| `created_at` | timestamp | When order was submitted |
+| `filled_at` | timestamp | When order was filled |
+| `cancelled_at` | timestamp | When order was cancelled |
+
+### `live_positions` - Position tracking
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `live_strategy_id` | integer | FK to live_strategies |
+| `contract_symbol` | varchar(20) | Contract held |
+| `quantity` | integer | Position size (positive=long, negative=short) |
+| `avg_entry_price` | decimal | Average entry price |
+| `current_price` | decimal | Last known price |
+| `unrealized_pnl` | decimal | Unrealized profit/loss |
+| `stop_order_id` | integer | Associated stop order |
+| `take_profit_order_id` | integer | Associated take-profit order |
+| `opened_at` | timestamp | When position was opened |
+| `closed_at` | timestamp | When position was closed (NULL = still open) |
+| `realized_pnl` | decimal | Realized P&L (when closed) |
+
+### `live_fills` - Fill details
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | serial | Primary key |
+| `live_order_id` | integer | FK to live_orders |
+| `tradovate_fill_id` | integer | Tradovate's fill ID |
+| `quantity` | integer | Contracts filled |
+| `price` | decimal | Fill price |
+| `fee` | decimal | Transaction fee |
+| `filled_at` | timestamp | When fill occurred |
+
+### Modified Existing Tables (V4.0)
+
+| Table | Column | Change |
+|-------|--------|--------|
+| `winners` | `live_enabled` | Added BOOLEAN DEFAULT FALSE |
+| `instruments` | `tradovate_symbol` | Added VARCHAR(20) for Tradovate-specific symbols |
+
+**Migration:** `scripts/migrate_v4-0_all.sql`

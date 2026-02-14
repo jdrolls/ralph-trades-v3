@@ -2,7 +2,7 @@
 
 **Created:** 2026-01-21  
 **Updated:** 2026-02-09  
-**Status:** PLANNED - Not yet implemented
+**Status:** PARTIALLY IMPLEMENTED - V4.0 live trading deployed, remaining items are future enhancements
 
 ---
 
@@ -21,6 +21,9 @@ The following items from the original V4 roadmap have been implemented:
 | **Exploration/exploitation balance** | V3.11.0 | Epsilon-greedy, UCB, phase gating, exploration floor |
 | **Fractional contract sizing** | V3.14.0 | `contract_size` as Bayesian hyperparameter |
 | **Per-strategy slippage model** | V3.15.0 | Aggressive/standard/pessimistic tiers |
+| **Live trading via Tradovate** | V4.0 | REST API client, dashboard pages, SIM accounts, position monitoring |
+| **Performance monitoring** | V4.0 | Nightly winner re-evaluation with degradation detection |
+| **Data refresh automation** | V4.0 | Nightly systemd timer for market data updates |
 
 ---
 

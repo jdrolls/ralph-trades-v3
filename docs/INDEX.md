@@ -1,4 +1,4 @@
-# Ralph Trades V3.15.3 Documentation Index
+# Ralph Trades V4.0 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -10,6 +10,32 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 |----------|---------|
 | [../AGENTS.md](../AGENTS.md) | **AI Agent entry point - START HERE** |
 | [QUICKSTART.md](QUICKSTART.md) | Local development setup |
+
+---
+
+## V4.0 Features (Live Trading + Performance Monitoring)
+
+V4.0 adds live trading via Tradovate API, automated performance monitoring, and data refresh capabilities.
+
+| Feature | Description |
+|---------|-------------|
+| **Tradovate Integration** | REST API client for order placement, position tracking, and account management on Tradovate demo/live |
+| **Live Trading Dashboard** | 4 new pages: Live overview, Strategy Management (with search/pagination), Accounts, Position Monitor |
+| **Performance Monitoring** | Automated winner re-evaluation detects strategy degradation over time |
+| **Data Refresh** | Nightly systemd timer fetches fresh market data via DataBento |
+| **Winner Re-evaluation** | Nightly systemd timer re-runs Apex simulation on all winners with current data |
+
+**New Dashboard Pages:**
+- `/live` - Live trading overview with system status
+- `/live/strategies` - Enable/disable winners for live trading (2,192+ searchable)
+- `/live/accounts` - Manage Tradovate SIM accounts
+- `/live/positions` - Real-time position monitor with flatten controls
+
+**New API Endpoints:** 13 endpoints under `/api/live/*` and `/api/performance/*`
+
+**New Database Tables:** 6 tables (`winner_performance`, `sim_accounts`, `live_strategies`, `live_orders`, `live_positions`, `live_fills`)
+
+**Migration:** `scripts/migrate_v4-0_all.sql`
 
 ---
 
@@ -339,10 +365,15 @@ systemctl --user restart ralph-api
 |----------|---------|
 | [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Apex phase simulation, scoring, rules |
 
+### Live Trading (V4.0)
+| Document | Purpose |
+|----------|---------|
+| [RUNBOOK.md](RUNBOOK.md) | **V4.0 operations** - Tradovate API, live trading safety, deployment |
+
 ### Future
 | Document | Purpose |
 |----------|---------|
-| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements and ideas |
+| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements (V4.0 live trading now implemented) |
 
 ---
 
@@ -394,6 +425,7 @@ Historical documents organized by type:
 ### Plans (Completed Versions)
 | Document | Version |
 |----------|---------|
+| [PLAN_v3-15.md](PLAN_v3-15.md) | V3.15 Strategy Quality Sprint |
 | [archive/plans/PLAN_v3-11.md](archive/plans/PLAN_v3-11.md) | V3.11 Exploration/Exploitation Rebalancing |
 | [archive/plans/PLAN_v3-10.md](archive/plans/PLAN_v3-10.md) | V3.10 Triple Bottleneck Optimization |
 | [archive/plans/PLAN_v3-8.md](archive/plans/PLAN_v3-8.md) | V3.8 Timeframe Exploration |
@@ -430,6 +462,8 @@ docs/
 ├── APEX_INTEGRATION.md      # Apex phases
 ├── EXTENDING.md             # Adding strategies
 ├── KNOWN_ISSUES.md          # Bugs and fixes
+├── PLAN_v3-15.md            # V3.15 strategy quality sprint (completed)
+├── PRD_V4.md                # V4.0 product requirements
 ├── V4_ROADMAP.md            # Future plans
 └── archive/
     ├── plans/               # Completed version plans

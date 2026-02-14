@@ -1,7 +1,7 @@
 # Ralph Trades V3 - API Reference
 
 **Base URL:** `http://localhost:4000` (VPS) or `http://38.247.148.8:4000` (External)  
-**Current Version:** 3.15.3
+**Current Version:** 4.0
 
 ---
 
@@ -26,6 +26,8 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 9. [Apex Phases](#apex-phases)
 10. [Learning Analytics](#learning-analytics)
 11. [Reference Data](#reference-data)
+12. [Live Trading](#live-trading) (V4.0)
+13. [Performance Monitoring](#performance-monitoring) (V4.0)
 
 ---
 
@@ -36,7 +38,7 @@ Basic health check.
 
 **Response:**
 ```json
-{ "status": "ok", "version": "3.15.3" }
+{ "status": "ok", "version": "4.0" }
 ```
 
 ---
@@ -710,6 +712,120 @@ Get single run by ID.
 
 ### GET /api/trades/:runId
 Download trades CSV for a run.
+
+---
+
+## Live Trading
+
+**V4.0 - NEW:** Complete live trading system via Tradovate REST API.
+
+### GET /api/live/status
+Get current live trading system status.
+
+**Response:**
+```json
+{
+  "live_trading_enabled": false,
+  "active_strategies": 0,
+  "open_positions": 0,
+  "daily_pnl": 0,
+  "environment": "demo"
+}
+```
+
+---
+
+### GET /api/live/winners-available
+Get all winners eligible for live trading enablement.
+
+**Response:** Array of winners with their live-enabled status.
+
+---
+
+### GET /api/live/strategies
+Get all live-enabled strategies with their configuration and state.
+
+---
+
+### POST /api/live/strategies/:winnerId/enable
+Enable a winner for live trading.
+
+**Request Body:**
+```json
+{
+  "simAccountId": 1,
+  "contractSize": 1.0,
+  "dailyLossLimit": 500,
+  "maxDrawdown": 2000
+}
+```
+
+---
+
+### POST /api/live/strategies/:id/disable
+Disable a live strategy.
+
+---
+
+### GET /api/live/positions
+Get all currently open positions across all live strategies.
+
+---
+
+### POST /api/live/positions/:id/flatten
+Flatten (close) a specific position at market.
+
+---
+
+### GET /api/live/orders
+Get recent order history for all live strategies.
+
+**Query Parameters:**
+| Param | Type | Default | Description |
+|-------|------|---------|-------------|
+| `limit` | int | 50 | Maximum orders to return |
+
+---
+
+### GET /api/live/accounts
+List all SIM accounts.
+
+---
+
+### POST /api/live/accounts
+Add a new SIM account.
+
+**Request Body:**
+```json
+{
+  "name": "Demo Account",
+  "tradovateAccountId": "DEMO6688205",
+  "environment": "demo"
+}
+```
+
+---
+
+### GET /api/live/pnl
+Get daily P&L summary for live trading.
+
+---
+
+## Performance Monitoring
+
+**V4.0 - NEW:** Automated strategy performance tracking and degradation detection.
+
+### GET /api/performance/:winnerId
+Get performance history for a specific winner.
+
+**Response:** Array of performance snapshots showing metrics over time.
+
+---
+
+### GET /api/performance/degraded
+Get all winners flagged as degraded.
+
+**Response:** Array of winners where current performance has significantly declined from discovery metrics.
 
 ---
 

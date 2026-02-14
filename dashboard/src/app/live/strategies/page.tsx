@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import Link from 'next/link';
 import { api, AvailableWinner, SimAccountEntry, LiveStrategyEntry } from '@/lib/api';
 
 function EnableModal({
@@ -126,6 +127,9 @@ export default function StrategyManagement() {
   const [enableWinner, setEnableWinner] = useState<AvailableWinner | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 25;
 
   const fetchData = useCallback(async () => {
     try {
@@ -145,6 +149,22 @@ export default function StrategyManagement() {
   }, []);
 
   useEffect(() => { fetchData(); }, [fetchData]);
+
+  const filteredWinners = useMemo(() => {
+    if (!search.trim()) return winners;
+    const q = search.toLowerCase();
+    return winners.filter(w =>
+      w.name.toLowerCase().includes(q) ||
+      w.strategy_type_id.toLowerCase().includes(q) ||
+      w.instrument_id.toLowerCase().includes(q)
+    );
+  }, [winners, search]);
+
+  const totalPages = Math.ceil(filteredWinners.length / PAGE_SIZE);
+  const paginatedWinners = filteredWinners.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  // Reset page when search changes
+  useEffect(() => { setPage(1); }, [search]);
 
   const handleEnable = async (winnerId: string, config: { sim_account_id: number; contract_size: number; max_positions: number; daily_loss_limit: number; max_drawdown: number }) => {
     try {
@@ -169,7 +189,10 @@ export default function StrategyManagement() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold text-ralph-text">Strategy Management</h1>
+      <div>
+        <Link href="/live" className="text-sm text-ralph-muted hover:text-ralph-accent mb-1 inline-block">&larr; Back to Live</Link>
+        <h1 className="text-2xl font-bold text-ralph-text">Strategy Management</h1>
+      </div>
 
       {error && (
         <div className="bg-red-900/20 border border-red-500 rounded-lg p-3 text-red-400 text-sm">
@@ -224,8 +247,17 @@ export default function StrategyManagement() {
 
       {/* Available Winners */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-ralph-border">
-          <h2 className="text-lg font-semibold text-ralph-text">Available Winners</h2>
+        <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between gap-4">
+          <h2 className="text-lg font-semibold text-ralph-text whitespace-nowrap">
+            Available Winners ({filteredWinners.length.toLocaleString()})
+          </h2>
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search by name, strategy, or instrument..."
+            className="flex-1 max-w-md bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text placeholder:text-ralph-muted/50"
+          />
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -241,7 +273,7 @@ export default function StrategyManagement() {
               </tr>
             </thead>
             <tbody>
-              {winners.slice(0, 50).map((w) => (
+              {paginatedWinners.map((w) => (
                 <tr key={w.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
                   <td className="px-4 py-2 font-medium text-ralph-text">{w.name}</td>
                   <td className="px-4 py-2 text-ralph-muted">{w.strategy_type_id}</td>
@@ -270,6 +302,30 @@ export default function StrategyManagement() {
             </tbody>
           </table>
         </div>
+        {/* Pagination */}
+        {totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-ralph-border flex items-center justify-between text-sm">
+            <span className="text-ralph-muted">
+              Page {page} of {totalPages} ({filteredWinners.length.toLocaleString()} winners)
+            </span>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setPage(p => Math.max(1, p - 1))}
+                disabled={page === 1}
+                className="px-3 py-1 rounded border border-ralph-border text-ralph-text disabled:opacity-30 hover:bg-ralph-bg"
+              >
+                Prev
+              </button>
+              <button
+                onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+                disabled={page === totalPages}
+                className="px-3 py-1 rounded border border-ralph-border text-ralph-text disabled:opacity-30 hover:bg-ralph-bg"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Enable Modal */}

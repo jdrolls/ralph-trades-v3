@@ -1,10 +1,10 @@
-# Ralph Trades V3.15.3 - AI Agent Entry Point
+# Ralph Trades V4.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 3.15.3 (Strategy Quality & Performance Sprint)  
-> **Updated:** 2026-02-09  
-> **Status:** DEPLOYED - Per-strategy slippage, ATR filters, VA rewrite, O(n) indicators, WFV, tick-scaled params, O(n²) perf fix, DB schema sync
+> **Version:** 4.0 (Live Trading + Performance Monitoring)
+> **Updated:** 2026-02-14
+> **Status:** DEPLOYED - V4.0 live trading via Tradovate, performance monitoring, data refresh timers, plus all V3.15.x features
 
 ---
 
@@ -74,6 +74,63 @@ RALPH_WFV_OOS_MIN_PF=0.8
 | `engine/src/database/models.py` | `family` column on Instrument |
 | `scripts/migrate_v3-15_learning_reset.sql` | Reset bandit + optimizer for 10 strategies |
 | `scripts/migrate_v3-15-1_instrument_families.sql` | Family column + optimizer state reset |
+
+---
+
+## V4.0 New Features (Live Trading + Performance Monitoring)
+
+V4.0 adds a complete live trading system via Tradovate's REST API, automated performance monitoring, and data refresh capabilities.
+
+### Changes
+
+| Feature | Description |
+|---------|-------------|
+| **Tradovate API Client** | Full REST client for authentication, order placement, position tracking |
+| **Live Trading Dashboard** | 4 new pages: overview, strategy management (search/pagination for 2,192+ winners), accounts, position monitor |
+| **Performance Monitoring** | Automated winner re-evaluation detects strategy degradation |
+| **Data Refresh** | Nightly systemd timer fetches fresh market data |
+| **Winner Re-evaluation** | Nightly timer re-runs Apex simulation on all winners |
+| **SIM Account Management** | Add/manage Tradovate demo accounts from dashboard |
+| **Position Monitor** | Real-time position tracking with flatten (close) controls |
+
+### Configuration
+
+```env
+# V4.0: Tradovate API
+TRADOVATE_ENVIRONMENT=demo
+TRADOVATE_USERNAME=your_username
+TRADOVATE_CID=your_cid
+TRADOVATE_SECRET=your_secret
+
+# V4.0: Feature flags
+RALPH_LIVE_TRADING_ENABLED=false
+RALPH_DATA_REFRESH_ENABLED=true
+RALPH_WINNER_REEVAL_ENABLED=true
+RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT=5000
+```
+
+### Technical Changes
+
+| File | Change |
+|------|--------|
+| `engine/src/tradovate/` | Tradovate REST API client (auth, orders, positions) |
+| `engine/src/live/` | Live trading engine (signal generation, order management) |
+| `engine/src/jobs/` | Scheduled jobs (data refresh, winner re-evaluation) |
+| `engine/src/monitoring/` | Performance monitoring and degradation detection |
+| `api/src/index.ts` | 13 new `/api/live/*` and `/api/performance/*` endpoints |
+| `dashboard/src/app/live/` | 4 new live trading pages |
+| `scripts/migrate_v4-0_all.sql` | 6 new tables + column additions |
+
+### New Database Tables
+
+| Table | Purpose |
+|-------|---------|
+| `winner_performance` | Performance tracking over time with degradation flags |
+| `sim_accounts` | Tradovate SIM account configuration |
+| `live_strategies` | Per-winner live trading configuration and state |
+| `live_orders` | Complete order history |
+| `live_positions` | Position tracking (open and closed) |
+| `live_fills` | Individual fill details |
 
 ---
 
@@ -397,10 +454,14 @@ ralph-trades-v3/
 │   ├── src/coordinator.py     # Parallel worker management
 │   ├── src/core/apex.py       # Apex Phase Simulator
 │   ├── src/data/loader.py     # Multi-timeframe data loading (V3.7)
-│   └── src/strategies/        # Modular strategy registry (15 strategies)
-│       ├── __init__.py        # BaseStrategy + registry
-│       ├── trend.py           # Single-timeframe example
-│       └── trend_mtf.py       # Multi-timeframe example (V3.7)
+│   ├── src/strategies/        # Modular strategy registry (15 strategies)
+│   │   ├── __init__.py        # BaseStrategy + registry
+│   │   ├── trend.py           # Single-timeframe example
+│   │   └── trend_mtf.py       # Multi-timeframe example (V3.7)
+│   ├── src/tradovate/        # V4.0: Tradovate API client
+│   ├── src/live/             # V4.0: Live trading engine
+│   ├── src/jobs/             # V4.0: Scheduled jobs
+│   └── src/monitoring/       # V4.0: Performance monitoring
 ├── api/                       # TypeScript (Bun + Hono) - REST API
 ├── dashboard/                 # TypeScript (Next.js 14) - Real-time UI
 ├── scripts/                   # Deployment & migration scripts
@@ -421,6 +482,7 @@ ralph-trades-v3/
 | Add strategies | `docs/EXTENDING.md` | **Includes multi-timeframe guide** |
 | Operations | `docs/RUNBOOK.md` | VPS management |
 | Database | `docs/DATABASE_REFERENCE.md` | Schema reference |
+| V4.0 migration | `scripts/migrate_v4-0_all.sql` | 6 new tables for live trading |
 
 ---
 
@@ -554,6 +616,7 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
+| **V4.0** | 2026-02-14 | Live Trading via Tradovate API, performance monitoring, data refresh timers, 4 new dashboard pages, 6 new DB tables, 13 new API endpoints |
 | **V3.15.3** | 2026-02-09 | DB Schema Sync - 9/15 strategies had stale DB parameter_schema causing silent failures; keltner/bb_squeeze/stoch_pop/session_mom completely broken, va/mr/orb/donchian degraded, trend_mtf missing |
 | V3.15.2 | 2026-02-09 | O(n²) Perf Fix - py-spy profiling found vwap_bands at 85s/run, fixed with Welford's O(n) algorithm, vectorized va.py |
 | V3.15.1 | 2026-02-09 | WFV + Tick-Scaled Params - Walk-forward validation gate, instrument-aware tp/sl ranges |

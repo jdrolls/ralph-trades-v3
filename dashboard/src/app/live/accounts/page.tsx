@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
 import { api, SimAccountEntry } from '@/lib/api';
 
 export default function AccountManagement() {
@@ -32,7 +33,7 @@ export default function AccountManagement() {
     }
 
     try {
-      await api.liveAddAccount(newName, parseInt(newAccountId), newEnv);
+      await api.liveAddAccount(newName, newAccountId, newEnv);
       setShowAdd(false);
       setNewName('');
       setNewAccountId('');
@@ -47,7 +48,10 @@ export default function AccountManagement() {
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold text-ralph-text">Account Management</h1>
+        <div>
+          <Link href="/live" className="text-sm text-ralph-muted hover:text-ralph-accent mb-1 inline-block">&larr; Back to Live</Link>
+          <h1 className="text-2xl font-bold text-ralph-text">Account Management</h1>
+        </div>
         <button
           onClick={() => setShowAdd(!showAdd)}
           className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"
@@ -84,7 +88,7 @@ export default function AccountManagement() {
                 type="text"
                 value={newAccountId}
                 onChange={(e) => setNewAccountId(e.target.value)}
-                placeholder="e.g., 12345"
+                placeholder="e.g., DEMO6688205"
                 className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
               />
             </div>

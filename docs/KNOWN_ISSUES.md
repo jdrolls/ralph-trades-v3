@@ -7,6 +7,54 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### rsync Overwrites VPS .env Credentials (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** After rsync deploy, Tradovate credentials on VPS reverted to stale local values.
+
+**Root Cause:** `.env` was not excluded from rsync. Local `.env` had old API key (CID 9934) while VPS had updated key (CID 9935).
+
+**Fix:** Always exclude `.env` from rsync: `--exclude '.env'`. Updated deployment checklist in RUNBOOK.md.
+
+---
+
+### Tradovate Account ID Type Mismatch (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** Adding SIM account via dashboard returned 400 error.
+
+**Root Cause:** `sim_accounts.tradovate_account_id` was `INTEGER` but Tradovate demo accounts use string IDs like "DEMO6688205". `parseInt("DEMO6688205")` → `NaN`.
+
+**Fix:** Changed column to `VARCHAR(30)`, removed `parseInt()` from dashboard, updated TypeScript types.
+
+---
+
+### Available Winners Limited to 50 (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** Strategy Management page showed only ~50 winners instead of 2,192+.
+
+**Root Cause:** Dev placeholder `winners.slice(0, 50)` in `dashboard/src/app/live/strategies/page.tsx` line 244.
+
+**Fix:** Removed hardcoded limit, added search filter and pagination (25 per page).
+
+---
+
+### Dashboard Not Rebuilt After Deploy (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** After code sync, dashboard still showed V3.14 nav, no "Live" link visible.
+
+**Root Cause:** Deployment only restarted the engine. Dashboard requires `bun run build` + service restart. API also needed restart for new endpoints.
+
+**Fix:** Updated deployment checklist to include all three services.
+
+---
+
 ### Zombie Processes Causing 10x Throughput Drop (V3.15.3)
 
 **Status:** FIXED (2026-02-12)

@@ -504,7 +504,7 @@ export const api = {
     }),
   liveDisableStrategy: (id: number) =>
     fetchAPI<{ ok: boolean }>(`/api/live/strategies/${id}/disable`, { method: 'POST' }),
-  liveAddAccount: (name: string, tradovateAccountId: number, environment = 'demo') =>
+  liveAddAccount: (name: string, tradovateAccountId: string, environment = 'demo') =>
     fetchAPI<SimAccountEntry>('/api/live/accounts', {
       method: 'POST',
       body: JSON.stringify({ name, tradovate_account_id: tradovateAccountId, environment }),
@@ -599,7 +599,7 @@ export interface LiveOrderEntry {
 export interface SimAccountEntry {
   id: number;
   name: string;
-  tradovate_account_id: number;
+  tradovate_account_id: string;
   environment: string;
   is_active: boolean;
   balance: number;

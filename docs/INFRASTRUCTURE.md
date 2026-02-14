@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V3.15.3 - February 2026)**
+**Current Architecture (V4.0 - February 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -77,6 +77,8 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 | `ralph-engine.service` | **user** | `~/.config/systemd/user/ralph-engine.service` | N/A | 16 |
 | `ralph-api.service` | user | `~/.config/systemd/user/ralph-api.service` | 4000 | - |
 | `ralph-dashboard.service` | user | `~/.config/systemd/user/ralph-dashboard.service` | 3000 | - |
+| `ralph-data-refresh.timer` | user | `~/.config/systemd/user/ralph-data-refresh.timer` | N/A | - |
+| `ralph-winner-reeval.timer` | user | `~/.config/systemd/user/ralph-winner-reeval.timer` | N/A | - |
 
 **All services use `systemctl --user` (no sudo required).**
 
@@ -100,6 +102,15 @@ systemctl --user restart ralph-dashboard
 journalctl --user -u ralph-dashboard -f
 ```
 
+#### V4.0 Timers
+```bash
+# Data refresh (runs daily at 23:00 UTC)
+systemctl --user status ralph-data-refresh.timer
+
+# Winner re-evaluation (runs daily at 23:30 UTC)
+systemctl --user status ralph-winner-reeval.timer
+```
+
 #### Changing Worker Count
 
 The engine worker count is configured in the user-level systemd service:
@@ -114,7 +125,7 @@ systemctl --user daemon-reload
 systemctl --user restart ralph-engine
 ```
 
-**Current Configuration (V3.15.3):**
+**Current Configuration (V4.0):**
 - **Workers:** 16 (optimal for 32GB RAM VPS)
 - **Memory per worker:** ~1.5-2GB (including Numba JIT cache + data preload)
 - **Total engine memory:** ~28GB peak (16 workers + data cache)

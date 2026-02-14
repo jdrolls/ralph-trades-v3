@@ -1,6 +1,6 @@
 # Ralph V3 - Apex Integration
 
-**Status:** DEPLOYED (V3.15.3)
+**Status:** DEPLOYED (V4.0 - Apex logic unchanged since V3.15.3)
 
 ---
 
@@ -194,4 +194,4 @@ WHERE apex_potential_score IS NULL;
 
 ---
 
-**Status:** DEPLOYED (V3.15.3)
+**Status:** DEPLOYED (V4.0 - Apex logic unchanged since V3.15.3)
