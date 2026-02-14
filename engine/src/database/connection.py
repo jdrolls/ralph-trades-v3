@@ -17,20 +17,22 @@ from src.config import get_settings
 settings = get_settings()
 
 # Sync engine (for scripts and simple operations)
-# V3.4.3: Increased pool_size from 5 to 20 for parallel workers
+# V3.16: Reduced pool_size for 16 workers (16 × 5 = 80 max connections)
 sync_engine = create_engine(
     settings.database_url,
-    pool_size=20,
-    max_overflow=20,
+    pool_size=3,
+    max_overflow=2,
     pool_pre_ping=True,
+    pool_recycle=300,
 )
 
 # Async engine (for main loop)
-# V3.4.3: Increased pool_size from 10 to 30 for parallel workers
+# V3.16: Reduced pool_size for 16 workers (16 × 5 = 80 max connections)
 async_engine = create_async_engine(
     settings.async_database_url,
-    pool_size=30,
-    max_overflow=30,
+    pool_size=3,
+    max_overflow=2,
+    pool_recycle=300,
 )
 
 # Session factories

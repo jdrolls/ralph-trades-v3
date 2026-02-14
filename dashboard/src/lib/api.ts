@@ -249,8 +249,8 @@ export interface Category {
   phase3_score: number | null;
   phase3_pass_rate: number | null;
   phase3_avg_days: number | null;
-  // Parameter ranges
-  parameter_ranges: Record<string, { min: number | null; max: number | null; avg: number | null }>;
+  // Parameter ranges (removed from view in V3.16 for performance; loaded lazily)
+  parameter_ranges?: Record<string, { min: number | null; max: number | null; avg: number | null }>;
   first_discovered: string;
   last_discovered: string;
   best_winner_id: string;

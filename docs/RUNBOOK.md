@@ -11,6 +11,7 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 |--------|---------|
 | SSH to VPS | `ssh dora` |
 | Check if running | `ps aux \| grep coordinator \| grep -v grep` |
+| **Health Check** | See "Health Check" below |
 | Start engine | See "Starting Engine" below |
 | Stop engine | `pkill -9 -f 'src.coordinator'` |
 | **Atomic Restart** | See "Atomic Restart" below |
@@ -18,6 +19,36 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | Check API | `systemctl --user status ralph-api` |
 | Start API | `systemctl --user start ralph-api` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |
+
+### Dashboard Metrics Explained
+
+The dashboard shows two different run counters:
+
+| Metric | Meaning | Why It Changes |
+|--------|---------|----------------|
+| **Total Runs** | All-time cumulative count | Always increases |
+| **+X today** | Rolling 24-hour window | Decreases if recent throughput is lower than 24h ago |
+
+**Note:** The "+X today" counter is a rolling 24-hour window, not a calendar day. It shows runs from `NOW() - 24 hours` to `NOW()`. If throughput drops (e.g., from 300 to 30 runs/hour), the counter will decrease as high-throughput hours roll out of the window.
+
+### Health Check (Run This First)
+
+Before investigating any performance issue, verify system health:
+
+```bash
+# Check process count (should be exactly 17: 1 coordinator + 16 workers)
+ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+
+# Check recent throughput (should be ~250-350 runs/hour)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) as runs FROM runs WHERE run_timestamp > NOW() - INTERVAL '3 hours' GROUP BY hour ORDER BY hour DESC;\""
+
+# Check API is responding
+ssh dora "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_today}'"
+```
+
+**If process count is not 17:** See [KNOWN_ISSUES.md#Zombie Processes](./KNOWN_ISSUES.md)
+
+**If throughput is <100 runs/hour:** Check for errors in logs
 
 ### Atomic Restart (Recommended for AI Agents)
 

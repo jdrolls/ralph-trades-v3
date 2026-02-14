@@ -409,6 +409,9 @@ function generateNinjaScript(
   const fastPeriod = Number(params.fast_period) || Number(params.fast) || 9;
   const slowPeriod = Number(params.slow_period) || Number(params.slow) || 21;
   
+  // Trend MTF-specific: higher timeframe EMA period
+  const htfEmaPeriod = Number(params.htf_ema_period) || 20;
+  
   // Sanitize name to valid C# identifier
   const safeName = name.replace(/[^a-zA-Z0-9_]/g, '');
   
@@ -456,8 +459,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private int fastPeriod = ${fastPeriod};
         private int slowPeriod = ${slowPeriod};
         private int contracts = ${contracts};
-        
-        // Apex Guardrail Variables
+${strategyType === 'trend_mtf' ? `        private int htfEmaPeriod = ${htfEmaPeriod};\n` : ''}        // Apex Guardrail Variables
         private double sessionStartEquity = 0;
         private double dailyPnL = 0;
         private int apexDailyLossLimit = 1000;
@@ -494,7 +496,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 // CRITICAL: Force 1-minute bars to match Python backtest
                 // Ralph uses 1-minute DataBento bars - this ensures parity
                 AddDataSeries(BarsPeriodType.Minute, 1);
-                
+${strategyType === 'trend_mtf' ? `                // MTF: Add 15-minute data series for higher timeframe filter (BarsInProgress = 2)\n                AddDataSeries(BarsPeriodType.Minute, 15);\n` : ''}                
                 // Set profit target and stop loss
                 SetProfitTarget(CalculationMode.Ticks, TpTicks);
                 SetStopLoss(CalculationMode.Ticks, SlTicks);
@@ -520,6 +522,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         {
             if (CurrentBar < BarsRequiredToTrade)
                 return;
+${strategyType === 'trend_mtf' ? `            \n            // MTF: Only process on primary (1-min) bars, skip secondary series updates\n            if (BarsInProgress != 0)\n                return;\n            \n            // Ensure 15-min series (BarsInProgress=2) has enough bars\n            if (CurrentBars[2] < HtfEmaPeriod + 1)\n                return;\n` : ''}
             
             // CRITICAL: Session filter - block entries at/after 4:59 PM ET
             // Python allows entries from midnight to 4:58 PM ET (blocks bar_hour >= 16 && bar_minute >= 59)
@@ -596,6 +599,13 @@ ${getStrategyLogic(strategyType, period)}
         [Display(Name="Contracts", Order=7, GroupName="Parameters")]
         public int Contracts
         { get { return contracts; } set { contracts = Math.Max(1, value); } }
+${strategyType === 'trend_mtf' ? `        
+        [NinjaScriptProperty]
+        [Range(1, int.MaxValue)]
+        [Display(Name="HTF EMA Period", Order=8, GroupName="Parameters")]
+        public int HtfEmaPeriod
+        { get { return htfEmaPeriod; } set { htfEmaPeriod = Math.Max(1, value); } }
+` : ''}
         
         [NinjaScriptProperty]
         [Range(0, int.MaxValue)]
@@ -637,6 +647,35 @@ function getStrategyLogic(strategyType: string, period: number): string {
             if (prevFastEMA <= prevSlowEMA && fastEMA > slowEMA && Position.MarketPosition == MarketPosition.Flat)
                 EnterLong(Contracts, "Long");
             else if (prevFastEMA >= prevSlowEMA && fastEMA < slowEMA && Position.MarketPosition == MarketPosition.Flat)
+                EnterShort(Contracts, "Short");`;
+                
+    case 'trend_mtf':
+      return `            // Multi-Timeframe Trend (EMA Crossover + 15m HTF Filter)
+            // Matches Python trend_mtf.py: 1m EMA crossover filtered by 15m trend
+            // Data series: BarsInProgress 0=primary(1m), 1=1m(redundant), 2=15m
+            
+            // 1m EMA Crossover (primary series)
+            double fastEMA = EMA(Close, FastPeriod)[0];
+            double slowEMA = EMA(Close, SlowPeriod)[0];
+            double prevFastEMA = EMA(Close, FastPeriod)[1];
+            double prevSlowEMA = EMA(Close, SlowPeriod)[1];
+            
+            bool crossAbove = prevFastEMA <= prevSlowEMA && fastEMA > slowEMA;
+            bool crossBelow = prevFastEMA >= prevSlowEMA && fastEMA < slowEMA;
+            
+            // 15m HTF Trend Filter (Closes[2] = 15-min series)
+            // Python: htf_bullish = close_15m > ema_15m, forward-filled to 1m
+            // NinjaTrader: Closes[2] auto-holds last 15m close, EMA computed on 15m series
+            double htfClose = Closes[2][0];
+            double htfEma = EMA(Closes[2], HtfEmaPeriod)[0];
+            
+            bool htfBullish = htfClose > htfEma;
+            bool htfBearish = htfClose < htfEma;
+            
+            // Entry: EMA crossover + HTF trend confirmation
+            if (crossAbove && htfBullish && Position.MarketPosition == MarketPosition.Flat)
+                EnterLong(Contracts, "Long");
+            else if (crossBelow && htfBearish && Position.MarketPosition == MarketPosition.Flat)
                 EnterShort(Contracts, "Short");`;
                 
     case 'mr':
@@ -1253,13 +1292,12 @@ app.get('/api/leaderboard', async (c) => {
   };
   const profitColumn = profitPeriodColumn[profitPeriod] || 'r.apex_phase1_pr90';
   
-  // Map profit period to avg_days extraction from raw_results JSONB
+  // Map profit period to avg_days columns (already exist in runs table)
   // Phase 1 for 30d (Sprint), Phase 2 for 90d (PA Builder), Phase 3 for 365d (Income)
-  // Use COALESCE to return NULL instead of 0 when data is missing
   const avgDaysColumn: Record<string, string> = {
-    '30': "NULLIF((r.raw_results->'apex'->'phase1'->>'avg_days')::float, 0)",
-    '90': "NULLIF((r.raw_results->'apex'->'phase2'->>'avg_days')::float, 0)",
-    '365': "NULLIF((r.raw_results->'apex'->'phase3'->>'avg_days')::float, 0)"
+    '30': 'r.apex_phase1_avg_days',
+    '90': 'r.apex_phase2_avg_days',
+    '365': 'r.apex_phase3_avg_days'
   };
   const avgDaysExpr = avgDaysColumn[profitPeriod] || avgDaysColumn['90'];
   
@@ -1537,7 +1575,17 @@ app.get('/api/categories', async (c) => {
   
   try {
     const categories = await sql.unsafe(`
-      SELECT * FROM category_leaderboard
+      SELECT 
+        strategy_type_id, instrument_id, timeframe, category_key,
+        variant_count, refined_count, best_score, avg_score,
+        phase1_score, phase1_pass_rate, phase1_avg_days,
+        phase2_score, phase2_pass_rate, phase2_avg_days,
+        phase3_score, phase3_pass_rate, phase3_avg_days,
+        first_discovered, last_discovered,
+        best_winner_id, best_winner_name, best_winner_params,
+        apex_pass_rate, apex_phase, profit_factor, max_drawdown,
+        refinement_status, confidence_tier
+      FROM category_leaderboard
       WHERE 1=1
       ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
       ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}

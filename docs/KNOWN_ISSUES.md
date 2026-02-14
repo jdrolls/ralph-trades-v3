@@ -7,6 +7,41 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### Zombie Processes Causing 10x Throughput Drop (V3.15.3)
+
+**Status:** FIXED (2026-02-12)
+
+**Symptom:**
+- Dashboard "+X today" counter decreasing every few seconds
+- Throughput drops from ~300 runs/hour to ~30 runs/hour
+- 32+ coordinator processes instead of 17 (1 coordinator + 16 workers)
+- No errors in logs, engine appears to be running
+
+**Root Cause:**
+Multiple zombie coordinator processes from incomplete restarts. When processes accumulate, they compete for resources and database connections, causing severe performance degradation.
+
+**Diagnosis:**
+```bash
+# Check process count (should be exactly 17)
+ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+
+# Check hourly throughput (should be ~250-350 runs/hour)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '6 hours' GROUP BY hour ORDER BY hour DESC;\""
+```
+
+**Fix:**
+Use the atomic restart command:
+```bash
+ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine"
+```
+
+**Prevention:**
+- Always use systemd for restarts: `systemctl --user restart ralph-engine`
+- After any restart, verify: `ps aux | grep coordinator | grep -v grep | wc -l` should show 17
+- Never mix manual `nohup` with systemd
+
+---
+
 ### Stale DB Parameter Schema - 9/15 Strategies Silently Broken (V3.15.3)
 
 **Status:** FIXED in V3.15.3 (2026-02-09)

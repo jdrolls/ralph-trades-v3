@@ -1,9 +1,7 @@
 {
-  "mode": "discovery",
-  "discovery_workers": 16,
-  "refinement_workers": 0,
-  "auto_robustness": false,
-  "stopped_at": "2026-02-07T13:27:29.487Z",
-  "last_update": "2026-02-07T13:27:29.487Z",
-  "requested_by": "dashboard"
+  "mode": "refinement",
+  "discovery_workers": 2,
+  "refinement_workers": 14,
+  "auto_robustness": true,
+  "updated_at": "2026-02-12T19:07:43.231445"
 }

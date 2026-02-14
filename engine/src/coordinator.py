@@ -218,27 +218,52 @@ class WorkerCoordinator:
         # V3.14.3: Read auto_robustness from mode file to respect manual override
         self.auto_robustness = mode_config.get("auto_robustness", True)
 
-        # Check if anything changed
-        if (
-            new_mode == self.current_mode
-            and new_discovery == self.target_discovery
-            and new_refinement == self.target_refinement
-        ):
-            return  # No changes
-
-        log.info(
-            "mode_change_detected",
-            old_mode=self.current_mode,
-            new_mode=new_mode,
-            old_discovery=self.target_discovery,
-            new_discovery=new_discovery,
-            old_refinement=self.target_refinement,
-            new_refinement=new_refinement,
+        # Check if mode config changed
+        mode_changed = (
+            new_mode != self.current_mode
+            or new_discovery != self.target_discovery
+            or new_refinement != self.target_refinement
         )
 
-        self.current_mode = new_mode
-        self.target_discovery = new_discovery
-        self.target_refinement = new_refinement
+        if mode_changed:
+            log.info(
+                "mode_change_detected",
+                old_mode=self.current_mode,
+                new_mode=new_mode,
+                old_discovery=self.target_discovery,
+                new_discovery=new_discovery,
+                old_refinement=self.target_refinement,
+                new_refinement=new_refinement,
+            )
+            self.current_mode = new_mode
+            self.target_discovery = new_discovery
+            self.target_refinement = new_refinement
+
+        # V3.16: Always check alive counts to recover from crashes
+        # Even if mode.json hasn't changed, workers may have died
+        alive_discovery = sum(1 for p in self.discovery_workers if p.is_alive())
+        alive_refinement = sum(1 for p in self.refinement_workers if p.is_alive())
+
+        needs_adjustment = (
+            mode_changed
+            or alive_discovery != self.target_discovery
+            or alive_refinement != self.target_refinement
+        )
+
+        if not needs_adjustment:
+            return
+
+        if not mode_changed and (
+            alive_discovery != self.target_discovery
+            or alive_refinement != self.target_refinement
+        ):
+            log.warning(
+                "dead_workers_detected_respawning",
+                discovery_alive=alive_discovery,
+                discovery_target=self.target_discovery,
+                refinement_alive=alive_refinement,
+                refinement_target=self.target_refinement,
+            )
 
         # Adjust discovery workers
         self._adjust_workers(
@@ -328,6 +353,8 @@ class WorkerCoordinator:
         """Wait for all workers and periodically check for mode changes."""
         last_mode_check = time.time()
         mode_check_interval = 10  # Check mode file every 10 seconds
+        # V3.16: Track reported dead workers to avoid log spam
+        reported_dead: set = set()
 
         try:
             while True:
@@ -335,7 +362,7 @@ class WorkerCoordinator:
                 if not any(p.is_alive() for p in all_workers):
                     break
 
-                # Periodically check for mode changes
+                # Periodically check for mode changes + crash recovery
                 if time.time() - last_mode_check >= mode_check_interval:
                     self.check_and_adjust_workers()
                     # V3.5: Auto-robustness mode switching
@@ -344,14 +371,20 @@ class WorkerCoordinator:
 
                 time.sleep(1)
 
-                # Check for crashed workers and log
+                # Check for crashed workers and log (once per worker)
                 for i, p in enumerate(all_workers):
-                    if not p.is_alive() and p.exitcode != 0:
+                    if (
+                        not p.is_alive()
+                        and p.exitcode != 0
+                        and p.pid not in reported_dead
+                    ):
                         log.warning(
                             "worker_exited_abnormally",
                             worker_id=i,
                             exitcode=p.exitcode,
+                            pid=p.pid,
                         )
+                        reported_dead.add(p.pid)
 
         except KeyboardInterrupt:
             log.info("keyboard_interrupt_received")
