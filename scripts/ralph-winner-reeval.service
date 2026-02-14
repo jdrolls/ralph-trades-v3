@@ -1,0 +1,13 @@
+[Unit]
+Description=Ralph V4 Daily Winner Re-Evaluation
+After=network.target postgresql.service ralph-data-refresh.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ralph/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=/home/ralph/live/ralph-trades-v3/engine
+ExecStart=/home/ralph/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.winner_reeval
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=default.target

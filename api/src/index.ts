@@ -2033,6 +2033,279 @@ app.get('/api/strategies', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// V4.0: LIVE TRADING API
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/live/status - Overall live trading status
+app.get('/api/live/status', async (c) => {
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           sa.name as account_name
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+  `;
+
+  const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
+  const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
+  const openPositions = strategies.filter((s: any) => s.current_position !== 0).length;
+
+  return c.json({
+    active_strategies: strategies.length,
+    open_positions: openPositions,
+    daily_pnl: dailyPnl,
+    total_pnl: totalPnl,
+    strategies: strategies.map((s: any) => ({
+      id: s.id,
+      winner_name: s.winner_name,
+      strategy_type: s.strategy_type_id,
+      instrument: s.instrument_id,
+      account: s.account_name,
+      current_position: s.current_position,
+      daily_pnl: Number(s.daily_pnl) || 0,
+      total_pnl: Number(s.total_pnl) || 0,
+      is_enabled: s.is_enabled,
+    })),
+  });
+});
+
+// GET /api/live/strategies - List all live-enabled strategies
+app.get('/api/live/strategies', async (c) => {
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           w.parameters, w.sharpe_ratio, w.apex_potential_score,
+           sa.name as account_name, sa.tradovate_account_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    ORDER BY ls.is_enabled DESC, ls.created_at DESC
+  `;
+  return c.json(strategies);
+});
+
+// POST /api/live/strategies/:winnerId/enable - Enable a winner for live trading
+app.post('/api/live/strategies/:winnerId/enable', async (c) => {
+  const winnerId = c.req.param('winnerId');
+  const body = await c.req.json();
+  const { sim_account_id, contract_size = 1.0, max_positions = 1, daily_loss_limit = 500, max_drawdown = 2000 } = body;
+
+  if (!sim_account_id) {
+    return c.json({ error: 'sim_account_id is required' }, 400);
+  }
+
+  // Check for instrument conflict
+  const winner = await sql`SELECT instrument_id FROM winners WHERE id = ${winnerId}`;
+  if (!winner.length) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+
+  const conflict = await sql`
+    SELECT ls.id, w.name as winner_name
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE ls.sim_account_id = ${sim_account_id}
+      AND ls.is_enabled = TRUE
+      AND w.instrument_id = ${winner[0].instrument_id}
+  `;
+
+  if (conflict.length > 0) {
+    return c.json({
+      error: `Conflict: ${conflict[0].winner_name} is already trading ${winner[0].instrument_id} on this account`
+    }, 409);
+  }
+
+  // Create or update live_strategy
+  const result = await sql`
+    INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
+    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${daily_loss_limit}, ${max_drawdown})
+    ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
+      is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
+      daily_loss_limit = ${daily_loss_limit}, max_drawdown = ${max_drawdown}, updated_at = NOW()
+    RETURNING *
+  `;
+
+  // Also flag the winner as live_enabled
+  await sql`UPDATE winners SET live_enabled = TRUE WHERE id = ${winnerId}`;
+
+  return c.json(result[0]);
+});
+
+// POST /api/live/strategies/:id/disable - Disable a live strategy
+app.post('/api/live/strategies/:id/disable', async (c) => {
+  const id = c.req.param('id');
+  await sql`UPDATE live_strategies SET is_enabled = FALSE, updated_at = NOW() WHERE id = ${id}`;
+  return c.json({ ok: true });
+});
+
+// PATCH /api/live/strategies/:id - Update strategy config
+app.patch('/api/live/strategies/:id', async (c) => {
+  const id = c.req.param('id');
+  const body = await c.req.json();
+
+  const updates: string[] = [];
+  const values: any = { id };
+
+  if (body.contract_size !== undefined) { updates.push('contract_size'); values.contract_size = body.contract_size; }
+  if (body.max_positions !== undefined) { updates.push('max_positions'); values.max_positions = body.max_positions; }
+  if (body.daily_loss_limit !== undefined) { updates.push('daily_loss_limit'); values.daily_loss_limit = body.daily_loss_limit; }
+  if (body.max_drawdown !== undefined) { updates.push('max_drawdown'); values.max_drawdown = body.max_drawdown; }
+
+  if (updates.length === 0) {
+    return c.json({ error: 'No fields to update' }, 400);
+  }
+
+  const setClauses = updates.map(f => `${f} = ${values[f]}`).join(', ');
+  await sql.unsafe(`UPDATE live_strategies SET ${setClauses}, updated_at = NOW() WHERE id = ${id}`);
+  return c.json({ ok: true });
+});
+
+// GET /api/live/positions - Current open positions
+app.get('/api/live/positions', async (c) => {
+  const positions = await sql`
+    SELECT lp.*, ls.id as strategy_id, w.name as winner_name, w.strategy_type_id
+    FROM live_positions lp
+    JOIN live_strategies ls ON ls.id = lp.live_strategy_id
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE lp.closed_at IS NULL
+    ORDER BY lp.opened_at DESC
+  `;
+  return c.json(positions);
+});
+
+// POST /api/live/positions/:id/flatten - Flatten a position
+app.post('/api/live/positions/:id/flatten', async (c) => {
+  const id = c.req.param('id');
+  // Mark position as closed in DB (actual order sent by engine)
+  await sql`
+    UPDATE live_positions SET closed_at = NOW(), quantity = 0 WHERE id = ${id}
+  `;
+  return c.json({ ok: true, message: 'Position flatten requested' });
+});
+
+// GET /api/live/orders - Order history
+app.get('/api/live/orders', async (c) => {
+  const limit = parseInt(c.req.query('limit') || '50');
+  const strategyId = c.req.query('strategy_id');
+
+  let query = `
+    SELECT lo.*, w.name as winner_name, w.strategy_type_id
+    FROM live_orders lo
+    JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+    JOIN winners w ON w.id = ls.winner_id
+  `;
+
+  if (strategyId) {
+    query += ` WHERE lo.live_strategy_id = ${parseInt(strategyId)}`;
+  }
+
+  query += ` ORDER BY lo.created_at DESC LIMIT ${limit}`;
+
+  const orders = await sql.unsafe(query);
+  return c.json(orders);
+});
+
+// GET /api/live/accounts - List sim accounts
+app.get('/api/live/accounts', async (c) => {
+  const accounts = await sql`
+    SELECT sa.*,
+           (SELECT COUNT(*) FROM live_strategies ls WHERE ls.sim_account_id = sa.id AND ls.is_enabled = TRUE) as active_strategies,
+           (SELECT COALESCE(SUM(ls.total_pnl), 0) FROM live_strategies ls WHERE ls.sim_account_id = sa.id) as total_pnl
+    FROM sim_accounts sa
+    ORDER BY sa.created_at DESC
+  `;
+  return c.json(accounts);
+});
+
+// POST /api/live/accounts - Add a sim account
+app.post('/api/live/accounts', async (c) => {
+  const body = await c.req.json();
+  const { name, tradovate_account_id, environment = 'demo' } = body;
+
+  if (!name || !tradovate_account_id) {
+    return c.json({ error: 'name and tradovate_account_id are required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO sim_accounts (name, tradovate_account_id, environment)
+    VALUES (${name}, ${tradovate_account_id}, ${environment})
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// GET /api/live/pnl - P&L summary
+app.get('/api/live/pnl', async (c) => {
+  const strategies = await sql`
+    SELECT ls.id, w.name as winner_name, w.strategy_type_id, w.instrument_id,
+           sa.name as account_name,
+           ls.daily_pnl, ls.total_pnl, ls.current_position
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+    ORDER BY ls.total_pnl DESC
+  `;
+
+  const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
+  const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
+
+  return c.json({
+    total_pnl: totalPnl,
+    daily_pnl: dailyPnl,
+    strategies,
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// V4.0: PERFORMANCE MONITORING API
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/performance/:winnerId - Performance history for a winner
+app.get('/api/performance/:winnerId', async (c) => {
+  const winnerId = c.req.param('winnerId');
+  const days = parseInt(c.req.query('days') || '90');
+
+  const history = await sql`
+    SELECT * FROM winner_performance
+    WHERE winner_id = ${winnerId}
+    ORDER BY eval_date DESC
+    LIMIT ${days}
+  `;
+  return c.json(history);
+});
+
+// GET /api/performance/degraded - List degraded strategies
+app.get('/api/performance/degraded', async (c) => {
+  const degraded = await sql`
+    SELECT wp.*, w.name as winner_name, w.strategy_type_id, w.instrument_id
+    FROM winner_performance wp
+    JOIN winners w ON w.id = wp.winner_id
+    WHERE wp.degradation_flag = TRUE
+      AND wp.eval_date = (SELECT MAX(eval_date) FROM winner_performance WHERE winner_id = wp.winner_id)
+    ORDER BY wp.eval_date DESC
+  `;
+  return c.json(degraded);
+});
+
+// GET /api/live/winners-available - Winners available to enable for live trading
+app.get('/api/live/winners-available', async (c) => {
+  const winners = await sql`
+    SELECT w.id, w.name, w.strategy_type_id, w.instrument_id, w.parameters,
+           w.sharpe_ratio, w.apex_potential_score, w.profit_factor,
+           w.apex_phase, w.apex_pass_rate, w.live_enabled,
+           r.optimization_score, r.base_timeframe, r.contract_size,
+           CASE WHEN ls.id IS NOT NULL THEN TRUE ELSE FALSE END as is_live
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    LEFT JOIN live_strategies ls ON ls.winner_id = w.id AND ls.is_enabled = TRUE
+    WHERE w.status = 'discovered'
+    ORDER BY r.optimization_score DESC
+  `;
+  return c.json(winners);
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // START SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 

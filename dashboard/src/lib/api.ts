@@ -484,4 +484,196 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(options || {}),
     }),
+
+  // V4.0: Live Trading
+  liveStatus: () => fetchAPI<LiveStatus>('/api/live/status'),
+  liveStrategies: () => fetchAPI<LiveStrategyEntry[]>('/api/live/strategies'),
+  livePositions: () => fetchAPI<LivePosition[]>('/api/live/positions'),
+  liveOrders: (limit = 50, strategyId?: number) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (strategyId) params.set('strategy_id', String(strategyId));
+    return fetchAPI<LiveOrderEntry[]>(`/api/live/orders?${params}`);
+  },
+  liveAccounts: () => fetchAPI<SimAccountEntry[]>('/api/live/accounts'),
+  livePnl: () => fetchAPI<LivePnlSummary>('/api/live/pnl'),
+  liveWinnersAvailable: () => fetchAPI<AvailableWinner[]>('/api/live/winners-available'),
+  liveEnableStrategy: (winnerId: string, config: EnableStrategyConfig) =>
+    fetchAPI<LiveStrategyEntry>(`/api/live/strategies/${winnerId}/enable`, {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+  liveDisableStrategy: (id: number) =>
+    fetchAPI<{ ok: boolean }>(`/api/live/strategies/${id}/disable`, { method: 'POST' }),
+  liveAddAccount: (name: string, tradovateAccountId: number, environment = 'demo') =>
+    fetchAPI<SimAccountEntry>('/api/live/accounts', {
+      method: 'POST',
+      body: JSON.stringify({ name, tradovate_account_id: tradovateAccountId, environment }),
+    }),
+  liveFlattenPosition: (id: number) =>
+    fetchAPI<{ ok: boolean }>(`/api/live/positions/${id}/flatten`, { method: 'POST' }),
+
+  // V4.0: Performance Monitoring
+  performanceHistory: (winnerId: string, days = 90) =>
+    fetchAPI<WinnerPerformanceEntry[]>(`/api/performance/${winnerId}?days=${days}`),
+  performanceDegraded: () => fetchAPI<DegradedWinner[]>('/api/performance/degraded'),
 };
+
+// ═══════════════════════════════════════════════════════════════════════════
+// V4.0 Types
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface LiveStatus {
+  active_strategies: number;
+  open_positions: number;
+  daily_pnl: number;
+  total_pnl: number;
+  strategies: Array<{
+    id: number;
+    winner_name: string;
+    strategy_type: string;
+    instrument: string;
+    account: string;
+    current_position: number;
+    daily_pnl: number;
+    total_pnl: number;
+    is_enabled: boolean;
+  }>;
+}
+
+export interface LiveStrategyEntry {
+  id: number;
+  winner_id: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  winner_name: string;
+  parameters: Record<string, unknown>;
+  sharpe_ratio: number | null;
+  apex_potential_score: number | null;
+  account_name: string;
+  tradovate_account_id: number;
+  sim_account_id: number;
+  is_enabled: boolean;
+  contract_size: number;
+  max_positions: number;
+  daily_loss_limit: number;
+  max_drawdown: number;
+  current_position: number;
+  daily_pnl: number;
+  total_pnl: number;
+  last_signal_time: string | null;
+  created_at: string;
+}
+
+export interface LivePosition {
+  id: number;
+  live_strategy_id: number;
+  contract_symbol: string;
+  quantity: number;
+  avg_entry_price: number;
+  current_price: number | null;
+  unrealized_pnl: number;
+  winner_name: string;
+  strategy_type_id: string;
+  opened_at: string;
+}
+
+export interface LiveOrderEntry {
+  id: number;
+  live_strategy_id: number;
+  tradovate_order_id: number | null;
+  contract_symbol: string;
+  action: string;
+  order_type: string;
+  quantity: number;
+  price: number | null;
+  status: string;
+  filled_quantity: number;
+  avg_fill_price: number | null;
+  signal_reason: string | null;
+  winner_name: string;
+  strategy_type_id: string;
+  created_at: string;
+  filled_at: string | null;
+}
+
+export interface SimAccountEntry {
+  id: number;
+  name: string;
+  tradovate_account_id: number;
+  environment: string;
+  is_active: boolean;
+  balance: number;
+  active_strategies: number;
+  total_pnl: number;
+  created_at: string;
+}
+
+export interface LivePnlSummary {
+  total_pnl: number;
+  daily_pnl: number;
+  strategies: Array<{
+    id: number;
+    winner_name: string;
+    strategy_type_id: string;
+    instrument_id: string;
+    account_name: string;
+    daily_pnl: number;
+    total_pnl: number;
+    current_position: number;
+  }>;
+}
+
+export interface AvailableWinner {
+  id: string;
+  name: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  parameters: Record<string, unknown>;
+  sharpe_ratio: number | null;
+  apex_potential_score: number | null;
+  profit_factor: number | null;
+  apex_phase: number | null;
+  apex_pass_rate: number | null;
+  live_enabled: boolean;
+  optimization_score: number;
+  base_timeframe: string;
+  contract_size: number;
+  is_live: boolean;
+}
+
+export interface EnableStrategyConfig {
+  sim_account_id: number;
+  contract_size?: number;
+  max_positions?: number;
+  daily_loss_limit?: number;
+  max_drawdown?: number;
+}
+
+export interface WinnerPerformanceEntry {
+  id: number;
+  winner_id: string;
+  eval_date: string;
+  current_net_profit: number | null;
+  current_sharpe: number | null;
+  current_profit_factor: number | null;
+  current_max_drawdown: number | null;
+  current_win_rate: number | null;
+  current_total_trades: number | null;
+  current_apex_score: number | null;
+  profit_delta: number | null;
+  sharpe_delta: number | null;
+  apex_score_delta: number | null;
+  degradation_flag: boolean;
+  degradation_reason: string | null;
+}
+
+export interface DegradedWinner {
+  winner_id: string;
+  winner_name: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  eval_date: string;
+  degradation_reason: string;
+  current_sharpe: number | null;
+  current_apex_score: number | null;
+}

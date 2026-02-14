@@ -1,0 +1,157 @@
+'use client';
+
+import { useEffect, useState, useCallback } from 'react';
+import Link from 'next/link';
+import { api, LiveStatus } from '@/lib/api';
+
+function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
+  return (
+    <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+      <div className="text-ralph-muted text-xs uppercase tracking-wide">{label}</div>
+      <div className={`text-2xl font-bold mt-1 ${color || 'text-ralph-text'}`}>{value}</div>
+      {subValue && <div className="text-ralph-muted text-sm mt-1">{subValue}</div>}
+    </div>
+  );
+}
+
+function PnlValue({ value }: { value: number }) {
+  const color = value > 0 ? 'text-ralph-success' : value < 0 ? 'text-red-400' : 'text-ralph-muted';
+  const prefix = value > 0 ? '+' : '';
+  return <span className={color}>{prefix}${value.toFixed(2)}</span>;
+}
+
+export default function LiveOverview() {
+  const [status, setStatus] = useState<LiveStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const fetchStatus = useCallback(async () => {
+    try {
+      const data = await api.liveStatus();
+      setStatus(data);
+    } catch (error) {
+      console.error('Failed to fetch live status:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchStatus();
+    const interval = setInterval(fetchStatus, 5000); // Poll every 5s
+    return () => clearInterval(interval);
+  }, [fetchStatus]);
+
+  if (loading) {
+    return <div className="text-ralph-muted">Loading live trading status...</div>;
+  }
+
+  if (!status) {
+    return <div className="text-red-400">Failed to load live trading status</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <h1 className="text-2xl font-bold text-ralph-text">Live Trading</h1>
+        <div className="flex space-x-2">
+          <Link href="/live/strategies" className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80">
+            Manage Strategies
+          </Link>
+          <Link href="/live/accounts" className="px-3 py-1.5 text-sm bg-ralph-card border border-ralph-border text-ralph-text rounded hover:bg-ralph-bg">
+            Accounts
+          </Link>
+        </div>
+      </div>
+
+      {/* Stats Cards */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        <StatCard label="Active Strategies" value={status.active_strategies} />
+        <StatCard label="Open Positions" value={status.open_positions} />
+        <StatCard
+          label="Daily P&L"
+          value={`${status.daily_pnl >= 0 ? '+' : ''}$${status.daily_pnl.toFixed(2)}`}
+          color={status.daily_pnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
+        />
+        <StatCard
+          label="Total P&L"
+          value={`${status.total_pnl >= 0 ? '+' : ''}$${status.total_pnl.toFixed(2)}`}
+          color={status.total_pnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
+        />
+      </div>
+
+      {/* Active Strategies Table */}
+      <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-ralph-border">
+          <h2 className="text-lg font-semibold text-ralph-text">Active Strategies</h2>
+        </div>
+        {status.strategies.length === 0 ? (
+          <div className="p-8 text-center text-ralph-muted">
+            No strategies enabled for live trading.{' '}
+            <Link href="/live/strategies" className="text-ralph-accent hover:underline">
+              Enable one from the leaderboard
+            </Link>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                  <th className="px-4 py-2">Strategy</th>
+                  <th className="px-4 py-2">Instrument</th>
+                  <th className="px-4 py-2">Account</th>
+                  <th className="px-4 py-2 text-right">Position</th>
+                  <th className="px-4 py-2 text-right">Daily P&L</th>
+                  <th className="px-4 py-2 text-right">Total P&L</th>
+                  <th className="px-4 py-2 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {status.strategies.map((s) => (
+                  <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                    <td className="px-4 py-2 font-medium text-ralph-text">{s.winner_name}</td>
+                    <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
+                    <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
+                    <td className="px-4 py-2 text-right font-mono">
+                      {s.current_position === 0 ? (
+                        <span className="text-ralph-muted">Flat</span>
+                      ) : s.current_position > 0 ? (
+                        <span className="text-ralph-success">+{s.current_position} Long</span>
+                      ) : (
+                        <span className="text-red-400">{s.current_position} Short</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2 text-right font-mono">
+                      <PnlValue value={s.daily_pnl} />
+                    </td>
+                    <td className="px-4 py-2 text-right font-mono">
+                      <PnlValue value={s.total_pnl} />
+                    </td>
+                    <td className="px-4 py-2 text-center">
+                      <span className={`inline-block w-2 h-2 rounded-full ${s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Quick Links */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <Link href="/live/positions" className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent transition-colors">
+          <div className="text-ralph-text font-semibold">Positions</div>
+          <div className="text-ralph-muted text-sm mt-1">View open positions and order history</div>
+        </Link>
+        <Link href="/live/strategies" className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent transition-colors">
+          <div className="text-ralph-text font-semibold">Strategy Management</div>
+          <div className="text-ralph-muted text-sm mt-1">Enable/disable strategies for live trading</div>
+        </Link>
+        <Link href="/live/accounts" className="bg-ralph-card border border-ralph-border rounded-lg p-4 hover:border-ralph-accent transition-colors">
+          <div className="text-ralph-text font-semibold">Account Management</div>
+          <div className="text-ralph-muted text-sm mt-1">Manage Tradovate SIM accounts</div>
+        </Link>
+      </div>
+    </div>
+  );
+}

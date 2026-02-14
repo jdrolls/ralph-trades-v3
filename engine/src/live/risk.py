@@ -1,0 +1,125 @@
+"""
+Risk Manager
+
+Account-level safety rails only. Does NOT modify strategy behavior.
+
+Per PRD Core Principle: "The #1 goal of live trading is to execute
+strategies exactly as they were backtested."
+
+Risk management exists to:
+- Prevent account blowup (sim account that Apex copies)
+- Enforce position limits
+- Emergency shutoff on catastrophic drawdown
+"""
+
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class RiskLimits:
+    """Risk limits for a live strategy."""
+
+    max_positions: int = 1
+    daily_loss_limit: float = 500.0
+    max_drawdown: float = 2000.0
+    max_global_positions: int = 10
+    global_daily_loss_limit: float = 5000.0
+
+
+class RiskManager:
+    """Account-level safety rails. Does not modify strategy behavior."""
+
+    def __init__(self, global_limits: Optional[RiskLimits] = None):
+        self.global_limits = global_limits or RiskLimits()
+        self._disabled_strategies: set[int] = set()
+        self._global_daily_pnl: float = 0.0
+        self._global_position_count: int = 0
+
+    def can_trade(
+        self,
+        strategy_id: int,
+        current_position: int,
+        daily_pnl: float,
+        total_pnl: float,
+        max_positions: int,
+        daily_loss_limit: float,
+        max_drawdown: float,
+    ) -> tuple[bool, str]:
+        """Check if a strategy is allowed to trade.
+
+        Returns:
+            (can_trade, reason) - reason is empty if can_trade is True
+        """
+        # Strategy has been emergency-disabled
+        if strategy_id in self._disabled_strategies:
+            return False, "emergency_disabled"
+
+        # Strategy daily loss limit
+        if daily_pnl <= -daily_loss_limit:
+            log.warning(
+                "daily_loss_limit_hit",
+                strategy_id=strategy_id,
+                daily_pnl=daily_pnl,
+                limit=-daily_loss_limit,
+            )
+            return False, "daily_loss_limit"
+
+        # Strategy position limit
+        if abs(current_position) >= max_positions:
+            return False, "max_positions"
+
+        # Catastrophic drawdown - emergency disable
+        if total_pnl <= -max_drawdown:
+            log.error(
+                "max_drawdown_hit_disabling",
+                strategy_id=strategy_id,
+                total_pnl=total_pnl,
+                max_drawdown=-max_drawdown,
+            )
+            self.disable_strategy(strategy_id)
+            return False, "max_drawdown_circuit_breaker"
+
+        # Global position limit
+        if self._global_position_count >= self.global_limits.max_global_positions:
+            return False, "global_position_limit"
+
+        # Global daily loss limit
+        if self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit:
+            log.error(
+                "global_daily_loss_limit_hit",
+                global_pnl=self._global_daily_pnl,
+                limit=-self.global_limits.global_daily_loss_limit,
+            )
+            return False, "global_daily_loss_limit"
+
+        return True, ""
+
+    def disable_strategy(self, strategy_id: int) -> None:
+        """Emergency-disable a strategy."""
+        self._disabled_strategies.add(strategy_id)
+        log.warning("strategy_disabled", strategy_id=strategy_id)
+
+    def enable_strategy(self, strategy_id: int) -> None:
+        """Re-enable a previously disabled strategy."""
+        self._disabled_strategies.discard(strategy_id)
+        log.info("strategy_re_enabled", strategy_id=strategy_id)
+
+    def update_global_state(
+        self, total_positions: int, total_daily_pnl: float
+    ) -> None:
+        """Update global tracking state."""
+        self._global_position_count = total_positions
+        self._global_daily_pnl = total_daily_pnl
+
+    def reset_daily(self) -> None:
+        """Reset daily counters (call at start of new trading day)."""
+        self._global_daily_pnl = 0.0
+        log.info("risk_daily_reset")
+
+    def is_disabled(self, strategy_id: int) -> bool:
+        """Check if a strategy has been emergency-disabled."""
+        return strategy_id in self._disabled_strategies

@@ -15,10 +15,12 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     Date,
+    Time,
     ForeignKey,
     Text,
     LargeBinary,
     ARRAY,
+    Numeric,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -48,6 +50,7 @@ class Instrument(Base):
     family: Mapped[Optional[str]] = mapped_column(
         String
     )  # V3.15.1: e.g., 'indices', 'metals', 'energy', 'currencies', 'rates'
+    tradovate_symbol: Mapped[Optional[str]] = mapped_column(String(20))  # V4.0
     default_regime: Mapped[Optional[str]] = mapped_column(String)
     description: Mapped[Optional[str]] = mapped_column(Text)
     metadata_: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
@@ -297,6 +300,9 @@ class Winner(Base):
     robustness_queued_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     robustness_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
 
+    # V4.0: Live trading
+    live_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+
     ninja_script: Mapped[Optional[str]] = mapped_column(Text)
 
     notified_telegram: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -392,3 +398,176 @@ class GlobalStat(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+# ============================================================================
+# V4.0: Performance Monitoring
+# ============================================================================
+
+
+class WinnerPerformance(Base):
+    """Daily performance tracking for live-enabled winners."""
+
+    __tablename__ = "winner_performance"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    winner_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("winners.id"), nullable=False
+    )
+    eval_date: Mapped[DateObj] = mapped_column(Date, nullable=False)
+
+    current_net_profit: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_sharpe: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_profit_factor: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_max_drawdown: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_win_rate: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_total_trades: Mapped[Optional[int]] = mapped_column(Integer)
+
+    current_p1_pass_rate: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_p2_pass_rate: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_p3_pass_rate: Mapped[Optional[float]] = mapped_column(Numeric)
+    current_apex_score: Mapped[Optional[float]] = mapped_column(Numeric)
+
+    profit_delta: Mapped[Optional[float]] = mapped_column(Numeric)
+    sharpe_delta: Mapped[Optional[float]] = mapped_column(Numeric)
+    apex_score_delta: Mapped[Optional[float]] = mapped_column(Numeric)
+
+    degradation_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+    degradation_reason: Mapped[Optional[str]] = mapped_column(Text)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+# ============================================================================
+# V4.0: Live Trading
+# ============================================================================
+
+
+class SimAccount(Base):
+    """Tradovate SIM account for live trading."""
+
+    __tablename__ = "sim_accounts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    tradovate_account_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    environment: Mapped[str] = mapped_column(String(10), default="demo")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    balance: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class LiveStrategyModel(Base):
+    """Strategy enabled for live trading on a sim account."""
+
+    __tablename__ = "live_strategies"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    winner_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True), ForeignKey("winners.id"), nullable=False
+    )
+    sim_account_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("sim_accounts.id"), nullable=False
+    )
+
+    is_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    contract_size: Mapped[Optional[float]] = mapped_column(Numeric, default=1.0)
+    max_positions: Mapped[int] = mapped_column(Integer, default=1)
+
+    session_start: Mapped[Optional[datetime]] = mapped_column(Time)
+    session_end: Mapped[Optional[datetime]] = mapped_column(Time)
+    trading_days: Mapped[str] = mapped_column(
+        String(20), default="Mon,Tue,Wed,Thu,Fri"
+    )
+
+    daily_loss_limit: Mapped[Optional[float]] = mapped_column(Numeric, default=500)
+    max_drawdown: Mapped[Optional[float]] = mapped_column(Numeric, default=2000)
+
+    current_position: Mapped[int] = mapped_column(Integer, default=0)
+    daily_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
+    total_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
+    last_signal_time: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    last_trade_date: Mapped[Optional[DateObj]] = mapped_column(Date)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+    winner: Mapped["Winner"] = relationship()
+    sim_account: Mapped["SimAccount"] = relationship()
+
+
+class LiveOrder(Base):
+    """Order placed by the live trading system."""
+
+    __tablename__ = "live_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    live_strategy_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("live_strategies.id"), nullable=False
+    )
+    tradovate_order_id: Mapped[Optional[int]] = mapped_column(Integer)
+
+    contract_symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    action: Mapped[str] = mapped_column(String(10), nullable=False)
+    order_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[Optional[float]] = mapped_column(Numeric)
+    stop_price: Mapped[Optional[float]] = mapped_column(Numeric)
+
+    status: Mapped[str] = mapped_column(String(20), default="Pending")
+    filled_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    avg_fill_price: Mapped[Optional[float]] = mapped_column(Numeric)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    filled_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    cancelled_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+    signal_reason: Mapped[Optional[str]] = mapped_column(Text)
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+
+
+class LivePosition(Base):
+    """Active or historical position from live trading."""
+
+    __tablename__ = "live_positions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    live_strategy_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("live_strategies.id"), nullable=False
+    )
+
+    contract_symbol: Mapped[str] = mapped_column(String(20), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    avg_entry_price: Mapped[float] = mapped_column(Numeric, nullable=False)
+    current_price: Mapped[Optional[float]] = mapped_column(Numeric)
+    unrealized_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
+
+    stop_order_id: Mapped[Optional[int]] = mapped_column(Integer)
+    take_profit_order_id: Mapped[Optional[int]] = mapped_column(Integer)
+
+    opened_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    realized_pnl: Mapped[Optional[float]] = mapped_column(Numeric)
+
+
+class LiveFill(Base):
+    """Fill event from a live order."""
+
+    __tablename__ = "live_fills"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    live_order_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("live_orders.id"), nullable=False
+    )
+    tradovate_fill_id: Mapped[Optional[int]] = mapped_column(Integer)
+
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    price: Mapped[float] = mapped_column(Numeric, nullable=False)
+    fee: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
+
+    filled_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

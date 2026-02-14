@@ -144,6 +144,32 @@ class Settings(BaseSettings):
         description="Comma-separated contract sizes to explore (0.1 = 1 micro)",
     )
 
+    # V4.0: Tradovate API
+    tradovate_username: str = Field(default="")
+    tradovate_password: str = Field(default="")
+    tradovate_app_id: str = Field(default="RalphV4")
+    tradovate_app_version: str = Field(default="1.0.0")
+    tradovate_cid: str = Field(default="")
+    tradovate_secret: str = Field(default="")
+    tradovate_environment: str = Field(default="demo")
+
+    # V4.0: Data Refresh
+    ralph_data_refresh_enabled: bool = Field(default=True)
+    ralph_data_refresh_time: str = Field(default="18:00")
+    ralph_data_backfill_days: int = Field(default=365)
+
+    # V4.0: Performance Monitoring
+    ralph_winner_reeval_enabled: bool = Field(default=True)
+    ralph_degradation_profit_threshold: float = Field(default=0.5)
+    ralph_degradation_sharpe_threshold: float = Field(default=0.5)
+    ralph_degradation_auto_disable: bool = Field(default=False)
+
+    # V4.0: Live Trading
+    ralph_live_trading_enabled: bool = Field(default=False)
+    ralph_live_tick_interval_ms: int = Field(default=1000)
+    ralph_live_max_global_positions: int = Field(default=10)
+    ralph_live_global_daily_loss_limit: float = Field(default=5000)
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

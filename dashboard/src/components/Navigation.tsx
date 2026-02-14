@@ -49,6 +49,7 @@ export default function Navigation() {
   const navLinks = [
     { name: 'Overview', href: '/' },
     { name: 'Leaderboard', href: '/leaderboard' },
+    { name: 'Live', href: '/live' },
     { name: 'Learning', href: '/learning' },
     { name: 'Explorer', href: '/explorer' },
     { name: 'About', href: '/about' },
