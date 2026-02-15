@@ -3,7 +3,8 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { api, Winner, Run } from '@/lib/api';
+import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig } from '@/lib/api';
+import EnableLiveModal from '@/components/EnableLiveModal';
 import PhaseIndicators from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
 import SensitivityBars, { SensitivityIndicator } from '@/components/SensitivityBars';
@@ -33,6 +34,10 @@ export default function ExplorerDetailPage() {
   const [refinement, setRefinement] = useState<RefinementData | null>(null);
   const [loading, setLoading] = useState(true);
   const [refining, setRefining] = useState(false);
+  const [accounts, setAccounts] = useState<SimAccountEntry[]>([]);
+  const [showEnableModal, setShowEnableModal] = useState(false);
+  const [isLive, setIsLive] = useState(false);
+  const [enableError, setEnableError] = useState<string | null>(null);
 
   useEffect(() => {
     loadData();
@@ -41,16 +46,30 @@ export default function ExplorerDetailPage() {
   async function loadData() {
     setLoading(true);
     try {
-      const [winnerData, refinementData] = await Promise.all([
+      const [winnerData, refinementData, accountsData] = await Promise.all([
         api.winner(id),
         api.getRefinement(id).catch(() => null),
+        api.liveAccounts().catch(() => [] as SimAccountEntry[]),
       ]);
       setWinner(winnerData);
       setRefinement(refinementData);
+      setAccounts(accountsData);
+      setIsLive(!!winnerData.live_enabled);
     } catch (error) {
       console.error('Failed to load winner:', error);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleEnableLive(winnerId: string, config: EnableStrategyConfig) {
+    try {
+      setEnableError(null);
+      await api.liveEnableStrategy(winnerId, config);
+      setShowEnableModal(false);
+      setIsLive(true);
+    } catch (err: any) {
+      setEnableError(err.message || 'Failed to enable strategy');
     }
   }
 
@@ -143,8 +162,31 @@ export default function ExplorerDetailPage() {
               {refining ? 'Queuing...' : 'Refine'}
             </button>
           )}
+          {isLive ? (
+            <Link
+              href="/live/strategies"
+              className="px-4 py-2 bg-green-500/20 text-green-400 border border-green-500/30 rounded-lg text-sm font-medium hover:bg-green-500/30"
+            >
+              Live
+            </Link>
+          ) : (
+            <button
+              onClick={() => setShowEnableModal(true)}
+              className="px-4 py-2 text-green-400 border border-green-500/30 rounded-lg text-sm font-medium hover:bg-green-500/10"
+            >
+              Add to Live
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Enable Live Error */}
+      {enableError && (
+        <div className="bg-red-900/20 border border-red-500 rounded-lg p-3 text-red-400 text-sm">
+          {enableError}
+          <button onClick={() => setEnableError(null)} className="ml-2 underline">dismiss</button>
+        </div>
+      )}
 
       {/* Trust Banner - Phase 3 */}
       <TrustBanner winner={winner} />
@@ -379,6 +421,16 @@ export default function ExplorerDetailPage() {
           <ActionRecommendations winner={winner} apiUrl={API_URL} onRefineSuccess={loadData} />
         </div>
       </div>
+
+      {/* Enable Live Modal */}
+      {showEnableModal && winner && (
+        <EnableLiveModal
+          winner={{ id: winner.id, name: winner.name, contract_size: winner.contract_size }}
+          accounts={accounts}
+          onClose={() => setShowEnableModal(false)}
+          onEnable={handleEnableLive}
+        />
+      )}
     </div>
   );
 }

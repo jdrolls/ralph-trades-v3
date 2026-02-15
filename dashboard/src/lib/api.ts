@@ -147,6 +147,10 @@ export interface Winner {
   // V3.8 Timeframe exploration
   base_timeframe?: string;
   required_timeframes?: string[];
+
+  // V4.0 Live trading
+  live_enabled?: boolean;
+  contract_size?: number;
 }
 
 export interface LeaderboardEntry extends Winner {
