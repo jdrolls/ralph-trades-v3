@@ -1,4 +1,4 @@
-# Ralph Trades V4.0.2 Documentation Index
+# Ralph Trades V4.0.3 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -36,6 +36,19 @@ V4.0 adds live trading via Tradovate API, automated performance monitoring, and 
 **New Database Tables:** 6 tables (`winner_performance`, `sim_accounts`, `live_strategies`, `live_orders`, `live_positions`, `live_fills`)
 
 **Migration:** `scripts/migrate_v4-0_all.sql`
+
+---
+
+## V4.0.3 Stale Refinement Cleanup (2026-02-15)
+
+Refinement workers killed by SIGKILL during engine restarts leave winners stuck in `in_progress` forever (194 orphaned records over ~13 days).
+
+| Feature | Description |
+|---------|-------------|
+| **Startup cleanup** | Coordinator resets ALL `in_progress` → `pending` on startup (guaranteed orphans) |
+| **Periodic watchdog** | Every 30 min, resets records stuck `in_progress` for >4 hours |
+
+**Key file:** `engine/src/coordinator.py` — `_reset_stale_refinements()` method
 
 ---
 
@@ -445,7 +458,7 @@ systemctl --user restart ralph-api
 | **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
 | **API** | http://38.247.148.8:4000 |
 | **VPS SSH** | `ssh dora` |
-| **GitHub** | https://github.com/apexedgeagency/ralph-trades-v3 |
+| **GitHub** | https://github.com/jdrolls/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
 
 ---

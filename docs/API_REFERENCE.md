@@ -753,10 +753,11 @@ Enable a winner for live trading.
 **Request Body:**
 ```json
 {
-  "simAccountId": 1,
-  "contractSize": 1.0,
-  "dailyLossLimit": 500,
-  "maxDrawdown": 2000
+  "sim_account_id": 1,
+  "contract_size": 1.0,
+  "max_positions": 1,
+  "daily_loss_limit": 500,
+  "max_drawdown": 2000
 }
 ```
 

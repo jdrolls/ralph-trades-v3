@@ -2,9 +2,9 @@
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 4.0.2 (Per-Instrument Exploration Floor)
+> **Version:** 4.0.3 (Stale Refinement Cleanup)
 > **Updated:** 2026-02-15
-> **Status:** DEPLOYED - V4.0.2 per-instrument exploration floor for 7 new instruments, live trading via Tradovate, performance monitoring, nightly timers (verified working), 38 active instruments
+> **Status:** DEPLOYED - V4.0.3 automatic stale refinement cleanup, per-instrument exploration floor, live trading via Tradovate, performance monitoring, nightly timers (verified working), 38 active instruments
 
 ---
 
@@ -86,7 +86,7 @@ V4.0 adds a complete live trading system via Tradovate's REST API, automated per
 | Feature | Description |
 |---------|-------------|
 | **Tradovate API Client** | Full REST client for authentication, order placement, position tracking |
-| **Live Trading Dashboard** | 4 new pages: overview, strategy management (search/pagination for 2,192+ winners), accounts, position monitor |
+| **Live Trading Dashboard** | 4 new pages: overview, strategy management (search/pagination for 2,192+ winners), accounts, position monitor. "Add to Live" button on explorer detail pages for seamless promote-to-live flow. |
 | **Performance Monitoring** | Automated winner re-evaluation detects strategy degradation |
 | **Data Refresh** | Nightly systemd timer fetches fresh market data |
 | **Winner Re-evaluation** | Nightly timer re-runs Apex simulation on all winners |
@@ -142,6 +142,17 @@ RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT=5000
 | **Contract symbols fixed** | `get_front_month_symbol()` strips `.v.0` before generating Tradovate symbols (e.g., `RTYH6` not `RTY.v.0H6`). |
 
 **Important:** Instrument IDs use `.v.0` suffix (e.g., `YM.v.0`, `SIL.v.0`). This is the canonical format throughout the DB.
+
+### V4.0.3 Stale Refinement Cleanup (2026-02-15)
+
+**Problem:** Robustness validation showed 194 "In Progress" winners but only 14 refinement workers. When workers are SIGKILL'd during engine restarts, the Python `except` block never runs, leaving winners stuck in `in_progress` forever. Accumulated over ~13 days of restarts.
+
+**Fix:** Added two cleanup mechanisms to `coordinator.py`:
+
+| Change | Details |
+|--------|---------|
+| `coordinator.py` | Startup cleanup: resets ALL `in_progress` → `pending` (orphans from previous run) |
+| `coordinator.py` | Periodic watchdog (every 30 min): resets records stuck `in_progress` for >4 hours |
 
 ### V4.0.2 Per-Instrument Exploration Floor (2026-02-15)
 
@@ -435,9 +446,9 @@ RALPH_PHASE3_WEIGHT=0.2
 ## Current Capabilities
 
 ### Data
-- **27 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **38 Instruments** across 6 families (Indices, Metals, Energy, Currencies, Rates, Grains)
 - **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
-- **Data Source:** NinjaTrader exports (primary) with DataBento parquet fallback
+- **Data Source:** NinjaTrader exports (primary) with Tradovate API refresh (nightly) and DataBento parquet fallback
 
 ### Strategies (15 total)
 
@@ -643,6 +654,7 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
+| **V4.0.3** | 2026-02-15 | Stale refinement cleanup: automatic reset of orphaned in_progress records on startup + periodic watchdog |
 | **V4.0** | 2026-02-14 | Live Trading via Tradovate API, performance monitoring, data refresh timers, 4 new dashboard pages, 6 new DB tables, 13 new API endpoints |
 | **V3.15.3** | 2026-02-09 | DB Schema Sync - 9/15 strategies had stale DB parameter_schema causing silent failures; keltner/bb_squeeze/stoch_pop/session_mom completely broken, va/mr/orb/donchian degraded, trend_mtf missing |
 | V3.15.2 | 2026-02-09 | O(n²) Perf Fix - py-spy profiling found vwap_bands at 85s/run, fixed with Welford's O(n) algorithm, vectorized va.py |

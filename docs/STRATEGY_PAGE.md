@@ -26,6 +26,7 @@ The strategy detail page (`/explorer/[id]`) provides comprehensive information a
 - **Timeframe badge (V3.8)** - Shows base_timeframe or multi-TF badge (e.g., "5m" or "1m+15m")
 - Refinement status badge
 - Refine button
+- **Add to Live button (V4.0.2)** - Green "Add to Live" button (opens EnableLiveModal) or "Live" badge if already enabled
 
 ### 2. Trust Banner
 Synthesized confidence signal showing:
@@ -106,6 +107,16 @@ Export buttons:
 - Export NinjaScript (C# strategy code)
 - Download Report (JSON with all metrics)
 - Export Trades (CSV of trade history)
+
+### 9. Add to Live (V4.0.2)
+If the strategy is not yet live, an "Add to Live" button in the header opens a modal to configure:
+- SIM account selection
+- Contract size (defaults from backtest)
+- Max positions, daily loss limit, max drawdown
+
+Once enabled, the button changes to a "Live" badge linking to `/live/strategies`.
+
+**Component:** `dashboard/src/components/EnableLiveModal.tsx` (shared with `/live/strategies` page)
 
 ---
 

@@ -350,9 +350,10 @@ WHERE
 
 ### Instrument ID Format
 
-Format: `{SYMBOL}.v.0`
+Most instruments use the `{SYMBOL}.v.0` format (legacy). V4.0-added instruments that had no pre-existing `.v.0` counterpart use short IDs.
 
-| ID | Symbol | Asset Class |
+**Indices:**
+| ID | Symbol | Description |
 |----|--------|-------------|
 | ES.v.0 | ES | E-mini S&P 500 |
 | MES.v.0 | MES | Micro E-mini S&P |
@@ -360,17 +361,60 @@ Format: `{SYMBOL}.v.0`
 | MNQ.v.0 | MNQ | Micro Nasdaq |
 | YM.v.0 | YM | E-mini Dow |
 | MYM.v.0 | MYM | Micro Dow |
+| RTY.v.0 | RTY | E-mini Russell 2000 |
+| M2K.v.0 | M2K | Micro Russell 2000 |
+
+**Metals:**
+| ID | Symbol | Description |
+|----|--------|-------------|
 | GC.v.0 | GC | Gold |
 | MGC.v.0 | MGC | Micro Gold |
+| SI.v.0 | SI | Silver |
+| SIL.v.0 | SIL | Micro Silver |
+| HG.v.0 | HG | Copper |
+
+**Energy:**
+| ID | Symbol | Description |
+|----|--------|-------------|
 | CL.v.0 | CL | Crude Oil |
 | MCL.v.0 | MCL | Micro Crude |
+| NG.v.0 | NG | Natural Gas |
+| MNG.v.0 | MNG | Micro Natural Gas |
+
+**Rates:**
+| ID | Symbol | Description |
+|----|--------|-------------|
 | ZN.v.0 | ZN | 10-Year Treasury |
 | ZB.v.0 | ZB | 30-Year Treasury |
 | UB.v.0 | UB | Ultra Treasury |
-| 6E.v.0 | 6E | Euro FX (DISABLED) |
-| 6J.v.0 | 6J | Japanese Yen (DISABLED) |
-| 6A.v.0 | 6A | Australian Dollar (DISABLED) |
-| M6E.v.0 | M6E | Micro Euro (DISABLED) |
+
+**Currencies:**
+| ID | Symbol | Description |
+|----|--------|-------------|
+| 6E.v.0 | 6E | Euro FX |
+| 6J.v.0 | 6J | Japanese Yen |
+| 6A.v.0 | 6A | Australian Dollar |
+| 6B | 6B | British Pound (V4.0) |
+| 6C.v.0 | 6C | Canadian Dollar |
+| 6S | 6S | Swiss Franc (V4.0) |
+| M6E.v.0 | M6E | Micro Euro |
+
+**Agriculture (V4.0):**
+| ID | Symbol | Description |
+|----|--------|-------------|
+| ZC | ZC | Corn |
+| ZS | ZS | Soybeans |
+| ZW | ZW | Wheat |
+| ZM | ZM | Soybean Meal |
+| ZL | ZL | Soybean Oil |
+
+**Crypto (V4.0):**
+| ID | Symbol | Description |
+|----|--------|-------------|
+| MBT | MBT | Micro Bitcoin |
+| MET | MET | Micro Ether |
+
+**Note:** Some instruments may be disabled (`active = false`). Check `SELECT id, active FROM instruments ORDER BY id;` for current state.
 
 ### Strategy Types
 

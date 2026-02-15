@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready
-**Version:** V4.0.2 (Per-Instrument Exploration Floor)
+**Version:** V4.0.3 (Stale Refinement Cleanup)
 
 ---
 
@@ -529,7 +529,7 @@ ralph-trades-v3/
 │
 ├── AGENTS.md               # AI Agent entry point
 ├── docs/archive/plans/     # Version plans (PLAN_v3-8.md, etc.)
-└── .dora/                  # Project-specific DORA memory (gitignored)
+└── .claude/                # Project-specific Claude Code memory (gitignored)
 ```
 
 ---

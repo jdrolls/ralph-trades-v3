@@ -7,6 +7,30 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### Orphaned In-Progress Refinement Records (V4.0.3)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Robustness Validation dashboard showed 194 "In Progress" but only 14 refinement workers active. Progress bar stuck at 0.0%.
+
+**Root Cause:** When refinement workers are killed externally (engine restart via SIGKILL, OOM, process crash), the `except` block in `run_refinement_loop()` never executes, leaving the winner's `refinement_status` stuck as `in_progress` forever. The `robustness_queued_at` timestamp was also never set, making staleness undetectable. Over multiple restarts (~13 days), 194 records accumulated.
+
+Cleanup logic existed in the API layer (`/api/refinement/start` and `/api/refinement/stop` endpoints, added in V3.11.1) but only triggered on manual mode toggle — not automatically.
+
+**Fix:** Added two cleanup mechanisms to `coordinator.py`:
+1. **Startup cleanup**: Resets ALL `in_progress` → `pending` when coordinator starts (all are guaranteed orphans)
+2. **Periodic watchdog** (every 30 min): Resets records stuck `in_progress` for >4 hours (catches mid-run worker crashes)
+
+**Key Learning:** Any state machine with external process ownership needs a timeout/cleanup mechanism. The atomic `FOR UPDATE SKIP LOCKED` claim pattern (V3.14.6) prevents race conditions but doesn't handle process death. Pair it with a staleness watchdog.
+
+**Verification:**
+```sql
+-- In-progress count should match active refinement workers (not accumulate)
+SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;
+```
+
+---
+
 ### New Instruments Starved of Runs (V4.0.2)
 
 **Status:** FIXED (2026-02-15)

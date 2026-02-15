@@ -340,6 +340,8 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refin
 # If in_progress << refinement_workers, check for race condition (fixed in V3.14.6)
 ```
 
+> **V4.0.3 Note:** Stale `in_progress` records are now cleaned up automatically. On startup, the coordinator resets ALL `in_progress` → `pending` (orphans from previous run). A periodic watchdog (every 30 min) also resets records stuck for >4 hours. Manual cleanup via dashboard toggle is no longer needed.
+
 ### Refinement Health Check
 
 ```bash

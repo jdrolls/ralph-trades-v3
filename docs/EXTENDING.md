@@ -212,15 +212,14 @@ If omitted, defaults to `"standard"`. Set to `"aggressive"` for high-frequency s
 
 **Important:** When you add a new strategy, the engine automatically prioritizes exploring it.
 
-The per-pair exploration floor (default: 100 trials per strategy-instrument pair, configurable via `RALPH_MIN_TRIALS_PER_PAIR`) ensures:
+The per-instrument exploration floor (V4.0.2, configurable via `RALPH_MIN_TRIALS_PER_INSTRUMENT=375`) ensures:
 1. New strategies start with 0 trials on all instruments
-2. The engine prioritizes running new strategy-instrument pairs until each has 25 trials
-3. Only after all pairs reach 25 trials does Thompson Sampling take over
+2. The engine prioritizes running under-explored strategy-instrument pairs
+3. Only after pairs reach the exploration floor does Thompson Sampling take over
 
 **What this means for you:**
 - No manual intervention needed after adding a strategy
-- The engine will automatically run ~2,700 trials (27 instruments x 100 trials) before TS kicks in
-- At ~18 runs/min, expect ~35 minutes of exploration for the new strategy
+- The engine will automatically explore the new strategy across all active instruments (~38) before TS dominates
 - During this time, the new strategy gets fair coverage across all instruments
 
 **To monitor exploration progress:**
@@ -716,15 +715,14 @@ Ensure the DataBento client knows how to fetch data for this symbol. Update `ins
 
 **Important:** When you add a new instrument, the engine automatically prioritizes exploring it.
 
-The per-pair exploration floor (default: 25 trials per strategy-instrument pair) ensures:
+The per-instrument exploration floor (V4.0.2, configurable via `RALPH_MIN_TRIALS_PER_INSTRUMENT=375`) ensures:
 1. New instruments start with 0 trials for all strategies
-2. The engine prioritizes running new strategy-instrument pairs until each has 25 trials
-3. Only after all pairs reach 25 trials does Thompson Sampling take over
+2. The engine prioritizes running under-explored strategy-instrument pairs
+3. Only after pairs reach the exploration floor does Thompson Sampling take over
 
 **What this means for you:**
 - No manual intervention needed after adding an instrument
-- The engine will automatically run ~350 trials (14 strategies × 25 trials) before TS kicks in
-- At ~18 runs/min, expect ~20 minutes of exploration for the new instrument
+- The engine will automatically explore all 15 strategies on the new instrument before TS dominates
 - During this time, all strategies get fair coverage on the new instrument
 
 **To monitor exploration progress:**

@@ -1,5 +1,10 @@
 # Ralph Trades - Changelog
 
+## [4.0.3] - 2026-02-15 - Stale Refinement Cleanup
+
+### Fixed
+- **Orphaned in-progress refinement records** - Refinement workers killed by SIGKILL during engine restarts left winners stuck in `in_progress` forever (194 records accumulated over ~13 days). Added startup cleanup (resets all `in_progress` → `pending`) and periodic watchdog (every 30 min, resets records >4 hours old) to `coordinator.py`.
+
 ## [4.0.2] - 2026-02-15 - Per-Instrument Exploration Floor
 
 ### Added
