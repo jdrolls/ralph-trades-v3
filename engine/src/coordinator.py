@@ -118,6 +118,9 @@ class WorkerCoordinator:
             pid=os.getpid(),
         )
 
+        # V4.0.3: Reset any orphaned in_progress refinement records from previous run
+        self._reset_stale_refinements(on_startup=True)
+
         # Spawn discovery workers
         for i in range(self.target_discovery):
             self._spawn_discovery_worker(i)
@@ -352,7 +355,9 @@ class WorkerCoordinator:
     def wait(self):
         """Wait for all workers and periodically check for mode changes."""
         last_mode_check = time.time()
+        last_stale_check = time.time()
         mode_check_interval = 10  # Check mode file every 10 seconds
+        stale_check_interval = 1800  # Check for stale refinements every 30 minutes
         # V3.16: Track reported dead workers to avoid log spam
         reported_dead: set = set()
 
@@ -368,6 +373,11 @@ class WorkerCoordinator:
                     # V3.5: Auto-robustness mode switching
                     self.auto_adjust_mode()
                     last_mode_check = time.time()
+
+                # V4.0.3: Periodically reset stale in_progress refinements
+                if time.time() - last_stale_check >= stale_check_interval:
+                    self._reset_stale_refinements(on_startup=False)
+                    last_stale_check = time.time()
 
                 time.sleep(1)
 
@@ -420,6 +430,54 @@ class WorkerCoordinator:
             "total": len(self.all_workers),
             "alive": sum(1 for p in self.all_workers if p.is_alive()),
         }
+
+    # ========== V4.0.3: Stale Refinement Cleanup ==========
+
+    def _reset_stale_refinements(self, on_startup: bool = False) -> int:
+        """Reset refinement records stuck in 'in_progress' back to 'pending'.
+
+        On startup: resets ALL in_progress (they're orphans from previous run).
+        Periodic: resets only records stuck for >4 hours (worker crash recovery).
+
+        Returns number of records reset.
+        """
+        try:
+            from sqlalchemy import create_engine, text
+
+            settings = get_settings()
+            engine = create_engine(settings.database_url)
+            with engine.connect() as conn:
+                if on_startup:
+                    result = conn.execute(
+                        text("""
+                            UPDATE winners
+                            SET refinement_status = 'pending'
+                            WHERE refinement_status = 'in_progress'
+                            RETURNING id
+                        """)
+                    )
+                else:
+                    result = conn.execute(
+                        text("""
+                            UPDATE winners
+                            SET refinement_status = 'pending'
+                            WHERE refinement_status = 'in_progress'
+                            AND updated_at < NOW() - INTERVAL '4 hours'
+                            RETURNING id
+                        """)
+                    )
+                reset_count = len(result.fetchall())
+                conn.commit()
+                if reset_count > 0:
+                    log.info(
+                        "stale_refinements_reset",
+                        count=reset_count,
+                        on_startup=on_startup,
+                    )
+                return reset_count
+        except Exception as e:
+            log.warning("stale_refinement_reset_failed", error=str(e))
+            return 0
 
     # ========== V3.5: Auto-Robustness Mode Switching ==========
 
