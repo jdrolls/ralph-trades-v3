@@ -101,18 +101,18 @@ class TradovateTrader:
             status = result.get("orderStatus", {}).get("status", "Unknown")
 
             log.info(
-                "order_placed",
-                order_id=order_id,
-                action=action,
-                type=order_type,
-                qty=quantity,
-                status=status,
+                "order_placed: order_id=%d action=%s type=%s qty=%d status=%s",
+                order_id,
+                action,
+                order_type,
+                quantity,
+                status,
             )
 
             return OrderResult(order_id=order_id, status=status)
 
         except Exception as e:
-            log.error("order_placement_failed", error=str(e), action=action)
+            log.error("order_placement_failed: error=%s action=%s", str(e), action)
             return OrderResult(order_id=0, status="Rejected", error=str(e))
 
     async def place_bracket(
@@ -166,12 +166,12 @@ class TradovateTrader:
             sl_id = result.get("bracket", {}).get("stopLossOrderId", 0)
 
             log.info(
-                "bracket_order_placed",
-                entry_id=order_id,
-                tp_id=tp_id,
-                sl_id=sl_id,
-                action=action,
-                qty=quantity,
+                "bracket_order_placed: entry_id=%d tp_id=%d sl_id=%d action=%s qty=%d",
+                order_id,
+                tp_id,
+                sl_id,
+                action,
+                quantity,
             )
 
             return BracketOrderResult(
@@ -182,7 +182,7 @@ class TradovateTrader:
             )
 
         except Exception as e:
-            log.error("bracket_order_failed", error=str(e))
+            log.error("bracket_order_failed: error=%s", str(e))
             return BracketOrderResult(
                 entry_order_id=0,
                 tp_order_id=0,
@@ -195,10 +195,10 @@ class TradovateTrader:
         """Cancel an open order."""
         try:
             await self.client.post("/order/cancelorder", json={"orderId": order_id})
-            log.info("order_cancelled", order_id=order_id)
+            log.info("order_cancelled: order_id=%d", order_id)
             return True
         except Exception as e:
-            log.error("order_cancel_failed", order_id=order_id, error=str(e))
+            log.error("order_cancel_failed: order_id=%d error=%s", order_id, str(e))
             return False
 
     async def modify_order(
@@ -219,10 +219,10 @@ class TradovateTrader:
 
         try:
             await self.client.post("/order/modifyorder", json=payload)
-            log.info("order_modified", order_id=order_id)
+            log.info("order_modified: order_id=%d", order_id)
             return True
         except Exception as e:
-            log.error("order_modify_failed", order_id=order_id, error=str(e))
+            log.error("order_modify_failed: order_id=%d error=%s", order_id, str(e))
             return False
 
     async def flatten_position(
@@ -246,18 +246,18 @@ class TradovateTrader:
                         quantity=qty,
                     )
                     log.info(
-                        "position_flattened",
-                        account_id=account_id,
-                        contract_id=contract_id,
-                        closed_qty=qty,
+                        "position_flattened: account_id=%d contract_id=%d closed_qty=%d",
+                        account_id,
+                        contract_id,
+                        qty,
                     )
             return True
         except Exception as e:
             log.error(
-                "flatten_failed",
-                account_id=account_id,
-                contract_id=contract_id,
-                error=str(e),
+                "flatten_failed: account_id=%d contract_id=%d error=%s",
+                account_id,
+                contract_id,
+                str(e),
             )
             return False
 

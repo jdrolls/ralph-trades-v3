@@ -187,6 +187,11 @@ class RalphEngine:
         # Bulk-loaded at startup, incremented on save_run()
         self._pair_trial_cache: dict[tuple[str, str], int] = {}
 
+        # V4.0.2: In-memory cache for per-instrument total trial counts
+        # Keyed by instrument_id -> count (summed across all strategies)
+        # Used by select_instrument() exploration floor
+        self._instrument_trial_cache: dict[str, int] = {}
+
         # V3.4: Checkpoint interval (save optimizer state every N runs)
         self.checkpoint_interval = 100
         self.runs_since_checkpoint = 0
@@ -303,6 +308,14 @@ class RalphEngine:
             self._pair_trial_cache = {(row[0], row[1]): row[2] for row in pair_counts}
             log.info("loaded_pair_trial_cache", pairs=len(self._pair_trial_cache))
 
+            # V4.0.2: Derive per-instrument trial counts from pair cache
+            self._instrument_trial_cache = {}
+            for (_, inst_id), count in self._pair_trial_cache.items():
+                self._instrument_trial_cache[inst_id] = (
+                    self._instrument_trial_cache.get(inst_id, 0) + count
+                )
+            log.info("loaded_instrument_trial_cache", instruments=len(self._instrument_trial_cache))
+
     def refresh_bandit_from_db(self):
         """
         V3.4.3: Reload bandit weights from database.
@@ -373,9 +386,39 @@ class RalphEngine:
             log.warning("regime_detection_failed", error=str(e))
             return self.regimes.get("LowVol_Trending", 1)
 
-    def select_instrument(self) -> dict:
-        """Select an instrument to test (no preference - goes where results are)."""
-        return random.choice(self.instruments)
+    def select_instrument(self, available_instruments: list[dict] | None = None) -> dict:
+        """
+        V4.0.2: Select instrument with per-instrument exploration floor.
+
+        Ensures every instrument gets at least ralph_min_trials_per_instrument
+        total runs before falling back to uniform random selection. This prevents
+        newly added instruments from being starved by random chance.
+
+        Args:
+            available_instruments: Pre-filtered list (excluding blacklisted).
+                                   Falls back to self.instruments if None.
+        """
+        candidates = available_instruments or self.instruments
+        min_trials = self.settings.ralph_min_trials_per_instrument
+
+        # Find under-explored instruments
+        under_explored = [
+            i for i in candidates
+            if self._instrument_trial_cache.get(i["id"], 0) < min_trials
+        ]
+
+        if under_explored:
+            selected = random.choice(under_explored)
+            log.debug(
+                "instrument_exploration_selected",
+                instrument=selected["id"],
+                trials=self._instrument_trial_cache.get(selected["id"], 0),
+                min_required=min_trials,
+                under_explored_count=len(under_explored),
+            )
+            return selected
+
+        return random.choice(candidates)
 
     def _select_strategy_with_exploration_floor(
         self,
@@ -1171,6 +1214,11 @@ class RalphEngine:
                 self._pair_trial_cache.get(pair_key, 0) + 1
             )
 
+            # V4.0.2: Increment per-instrument trial cache
+            self._instrument_trial_cache[instrument["id"]] = (
+                self._instrument_trial_cache.get(instrument["id"], 0) + 1
+            )
+
             return str(run.id)
 
     def check_duplicate_winner(
@@ -1494,7 +1542,7 @@ class RalphEngine:
                     self.missing_data_blacklist.clear()
                     available_instruments = self.instruments
 
-                instrument = random.choice(available_instruments)
+                instrument = self.select_instrument(available_instruments)
 
                 # 2. Get current regime
                 regime_id = self.get_current_regime(instrument["id"])

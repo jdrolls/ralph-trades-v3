@@ -143,7 +143,7 @@ class StrategyExecutor:
 
             self.strategies.append(strat)
 
-        log.info("strategies_loaded", count=len(self.strategies))
+        log.info("strategies_loaded: count=%d", len(self.strategies))
 
     def _get_strategy_module(self, strategy_type_id: str):
         """Lazy-load a strategy module."""
@@ -155,7 +155,7 @@ class StrategyExecutor:
                     strategy_type_id
                 ]
             else:
-                log.error("strategy_not_found", strategy_type_id=strategy_type_id)
+                log.error("strategy_not_found: strategy_type_id=%s", strategy_type_id)
                 return None
         return self._strategy_modules[strategy_type_id]
 
@@ -179,10 +179,10 @@ class StrategyExecutor:
             )
         except Exception as e:
             log.error(
-                "data_fetch_failed",
-                strategy=strategy.strategy_type_id,
-                instrument=strategy.instrument_id,
-                error=str(e),
+                "data_fetch_failed: strategy=%s instrument=%s error=%s",
+                strategy.strategy_type_id,
+                strategy.instrument_id,
+                str(e),
             )
             return None
 
@@ -194,9 +194,9 @@ class StrategyExecutor:
             signals = module.generate_signals(df, strategy.parameters)
         except Exception as e:
             log.error(
-                "signal_generation_failed",
-                strategy=strategy.strategy_type_id,
-                error=str(e),
+                "signal_generation_failed: strategy=%s error=%s",
+                strategy.strategy_type_id,
+                str(e),
             )
             return None
 
@@ -215,7 +215,7 @@ class StrategyExecutor:
     async def execute_signal(self, strategy: LiveStrategy, signal: dict) -> None:
         """Execute a trading signal."""
         if strategy.contract_id is None:
-            log.error("no_contract_id", strategy_id=strategy.id)
+            log.error("no_contract_id: strategy_id=%d", strategy.id)
             return
 
         action = signal["action"]
@@ -224,14 +224,14 @@ class StrategyExecutor:
         sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
 
         log.info(
-            "executing_signal",
-            strategy_id=strategy.id,
-            instrument=strategy.instrument_id,
-            action=action,
-            quantity=quantity,
-            tp_ticks=tp_ticks,
-            sl_ticks=sl_ticks,
-            reason=signal["reason"],
+            "executing_signal: strategy_id=%d instrument=%s action=%s quantity=%d tp_ticks=%d sl_ticks=%d reason=%s",
+            strategy.id,
+            strategy.instrument_id,
+            action,
+            quantity,
+            tp_ticks,
+            sl_ticks,
+            signal["reason"],
         )
 
         if tp_ticks > 0 and sl_ticks > 0:
@@ -329,9 +329,9 @@ class StrategyExecutor:
             return
 
         log.info(
-            "executor_starting",
-            strategies=len(self.strategies),
-            tick_interval=self.tick_interval,
+            "executor_starting: strategies=%d tick_interval=%s",
+            len(self.strategies),
+            self.tick_interval,
         )
 
         last_daily_reset = datetime.now(ET).date()
@@ -361,8 +361,8 @@ class StrategyExecutor:
                             and strategy.current_position != 0
                         ):
                             log.info(
-                                "session_close_flattening",
-                                strategy_id=strategy.id,
+                                "session_close_flattening: strategy_id=%d",
+                                strategy.id,
                             )
                             await self.trader.flatten_position(
                                 strategy.tradovate_account_id,
@@ -392,7 +392,7 @@ class StrategyExecutor:
                         await self.execute_signal(strategy, signal)
 
             except Exception as e:
-                log.error("executor_loop_error", error=str(e))
+                log.error("executor_loop_error: error=%s", str(e))
 
             await asyncio.sleep(self.tick_interval)
 

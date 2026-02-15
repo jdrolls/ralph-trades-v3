@@ -1,4 +1,31 @@
-# Ralph Trades V3 - Changelog
+# Ralph Trades - Changelog
+
+## [4.0.2] - 2026-02-15 - Per-Instrument Exploration Floor
+
+### Added
+- **Per-instrument exploration floor** - `select_instrument()` prioritizes instruments below `RALPH_MIN_TRIALS_PER_INSTRUMENT` (375) before falling back to uniform random. 7 new V4.0 instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) had ~42-44 runs vs 3,000-8,000+ for established instruments.
+- **`_instrument_trial_cache`** - In-memory cache derived from existing pair cache at startup, incremented in `save_run()`. No new DB queries.
+- **`RALPH_MIN_TRIALS_PER_INSTRUMENT`** config setting (default 375 = 25 per-pair × 15 strategies)
+
+## [4.0.1] - 2026-02-15 - Deployment Bugfixes
+
+### Fixed
+- **Duplicate instruments** - 11 instrument pairs (e.g., `YM` + `YM.v.0`) merged. Canonical format: `.v.0` suffix. 38 active instruments.
+- **Service file paths** - Nightly timers used `/home/ralph/` instead of `/home/administrator/`
+- **structlog logging crashes** - 37 calls across 7 files converted from structlog-style to stdlib format
+- **Contract symbol generation** - `get_front_month_symbol()` strips `.v.0` before generating Tradovate symbols
+
+## [4.0.0] - 2026-02-14 - Live Trading + Performance Monitoring
+
+### Added
+- **Tradovate API client** (`engine/src/tradovate/`) - Auth, REST client, contracts, data, trading, WebSocket
+- **Live trading engine** (`engine/src/live/`) - Executor, risk manager, session management
+- **Scheduled jobs** (`engine/src/jobs/`) - Data refresh (23:00 UTC), winner re-evaluation (23:30 UTC)
+- **Performance monitoring** (`engine/src/monitoring/`) - Degradation detection
+- **Live dashboard** (`dashboard/src/app/live/`) - Overview, strategies, positions, accounts pages
+- **13 new API endpoints** under `/api/live/*` and `/api/performance/*`
+- **6 new database tables** - `winner_performance`, `sim_accounts`, `live_strategies`, `live_orders`, `live_positions`, `live_fills`
+- **7 new instruments** - ZC, ZS, ZW, ZM, ZL, MET, 6S (38 total active)
 
 ## [3.15.0] - 2026-02-09 - Strategy Quality & Performance Sprint
 

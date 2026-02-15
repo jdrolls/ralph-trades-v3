@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready
-**Version:** V4.0 (Live Trading + Performance Monitoring)
+**Version:** V4.0.2 (Per-Instrument Exploration Floor)
 
 ---
 
@@ -393,7 +393,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 ### Discovery Loop (Every ~200ms)
 
 ```
-1. SELECT INSTRUMENT (random from active)
+1. SELECT INSTRUMENT (exploration floor, then random)
    |
 2. DETECT REGIME (market state classification)
    |
@@ -559,6 +559,7 @@ ralph-trades-v3/
 | `RALPH_LIVE_TRADING_ENABLED` | false | Enable live trading engine (V4.0) |
 | `RALPH_DATA_REFRESH_ENABLED` | true | Enable nightly data refresh (V4.0) |
 | `RALPH_WINNER_REEVAL_ENABLED` | true | Enable nightly winner re-evaluation (V4.0) |
+| `RALPH_MIN_TRIALS_PER_INSTRUMENT` | 375 | Per-instrument exploration floor before uniform random (V4.0.2) |
 | `RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT` | 5000 | Global daily loss limit across all strategies (V4.0) |
 
 ### Running the Engine (V3.10.2+)
@@ -634,4 +635,4 @@ ssh dora "systemctl --user restart ralph-api"
 
 ---
 
-**Status:** Production Ready (V4.0)
+**Status:** Production Ready (V4.0.2)

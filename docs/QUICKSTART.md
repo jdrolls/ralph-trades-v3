@@ -21,7 +21,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V4.0 (Live Trading + Performance Monitoring) |
+| Version | V4.0.2 (Per-Instrument Exploration Floor) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 16 parallel |

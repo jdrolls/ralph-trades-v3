@@ -122,10 +122,10 @@ class TradovateAuth:
         )
 
         log.info(
-            "tradovate_authenticated",
-            user_id=self._token.user_id,
-            environment=self.environment,
-            expires_in_seconds=int(exp_unix - time.time()),
+            "tradovate_authenticated: user_id=%d environment=%s expires_in_seconds=%d",
+            self._token.user_id,
+            self.environment,
+            int(exp_unix - time.time()),
         )
 
     async def renew_token(self) -> None:
@@ -163,7 +163,7 @@ class TradovateAuth:
             user_id=self._token.user_id,
             name=self._token.name,
         )
-        log.info("tradovate_token_renewed", expires_in=int(exp_unix - time.time()))
+        log.info("tradovate_token_renewed: expires_in=%d", int(exp_unix - time.time()))
 
     def invalidate(self) -> None:
         """Clear the current token."""

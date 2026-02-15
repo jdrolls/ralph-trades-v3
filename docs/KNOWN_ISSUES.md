@@ -7,6 +7,89 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### New Instruments Starved of Runs (V4.0.2)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** 7 new V4.0 instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) had only ~42-44 total runs while established instruments had 3,000-8,000+.
+
+**Root Cause:** `select_instrument()` used `random.choice()` across all 38 active instruments (~2.6% each). No mechanism existed to prioritize underexplored instruments, unlike `_select_strategy_with_exploration_floor` which already handled strategy-level exploration.
+
+**Fix:** Added per-instrument exploration floor in `select_instrument()`:
+- `_instrument_trial_cache` tracks total runs per instrument (derived from existing pair cache, no new DB queries)
+- Instruments below `RALPH_MIN_TRIALS_PER_INSTRUMENT` (default 375) are randomly selected from the underexplored pool
+- Once all instruments reach 375 runs, selection reverts to uniform random
+
+**Key Learning:** When adding new instruments to the system, the exploration floor automatically handles catchup. The bandit's `select_instrument()` can't use Thompson Sampling directly because it requires `strategy_type_id` and `regime_id` which aren't available until after instrument selection.
+
+---
+
+### Duplicate Instruments in Thompson Sampler (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Thompson Sampler heatmap showed duplicate columns for YM, SIL, MNG, MYM, HG, RTY, 6C, M2K, 6A, 6J, M6E — each appearing twice.
+
+**Root Cause:** V4.0 migration (`migrate_v4-0_all.sql`) inserted instruments with short IDs (`YM`, `SIL`) while V3.x instruments used `.v.0` suffixed IDs (`YM.v.0`, `SIL.v.0`). The `ON CONFLICT (id)` clause didn't trigger because `'YM' != 'YM.v.0'`, creating 11 duplicate pairs. Both IDs accumulated bandit_weights separately, and the dashboard's `inst.replace('.v.0', '')` made both render as the same symbol.
+
+**Fix:** Migration script `scripts/migrate_fix_duplicate_instruments.sql`:
+- Copied `tradovate_symbol` from short IDs to `.v.0` counterparts
+- Migrated 3,578 runs and 36 winners from short IDs to `.v.0` IDs
+- Merged 165 bandit_weights entries (combined alpha/beta/trials/wins)
+- Deleted 165 optimizer_state entries and 11 short ID instruments
+
+**Key Learning:** When writing INSERT/UPSERT migrations, always check existing ID formats in the DB first. The `ON CONFLICT` clause only works on exact matches.
+
+---
+
+### Data Refresh Service Path Mismatch (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** `ralph-data-refresh.timer` and `ralph-winner-reeval.timer` fired nightly but immediately failed with exit code 203/EXEC.
+
+**Root Cause:** Service files in `scripts/` referenced `/home/ralph/` but the VPS home directory is `/home/administrator/`. The Python venv path didn't exist at `/home/ralph/live/ralph-trades-v3/engine/.venv/bin/python`.
+
+**Fix:** Updated both service files to use `/home/administrator/` paths. Deployed to `~/.config/systemd/user/` and reloaded systemd.
+
+**Verification:**
+```bash
+# Check timer status
+systemctl --user list-timers
+
+# Manual trigger
+systemctl --user start ralph-data-refresh.service
+journalctl --user -u ralph-data-refresh.service --since '5 min ago' --no-pager | tail -10
+```
+
+---
+
+### structlog-Style Logging Crashes in V4.0 Modules (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Data refresh and all Tradovate API calls failed with `TypeError: Logger._log() got an unexpected keyword argument`.
+
+**Root Cause:** 37 logging calls across 7 files used structlog-style keyword arguments (`log.info("msg", key=val)`) but imported stdlib `logging` which doesn't support this syntax. Affected files: `tradovate/data.py`, `tradovate/auth.py`, `tradovate/client.py`, `tradovate/websocket.py`, `tradovate/trading.py`, `live/executor.py`, `live/risk.py`, and `jobs/data_refresh.py`, `jobs/winner_reeval.py`.
+
+**Fix:** Converted all 37 calls to stdlib format: `log.info("msg: key=%s", val)`.
+
+**Key Learning:** When writing new Python modules, check what logging library is imported. structlog uses `log.info("event", key=val)`, stdlib uses `log.info("msg %s", val)`. These are NOT interchangeable.
+
+---
+
+### .v.0 Suffix Breaking Tradovate Contract Symbols (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Data refresh fetched 0 bars for `.v.0` instruments because Tradovate API received invalid symbols like `RTY.v.0H6` instead of `RTYH6`.
+
+**Root Cause:** `get_front_month_symbol()` in `tradovate/contracts.py` naively appended month code to the base symbol including the `.v.0` suffix.
+
+**Fix:** Added `.replace('.v.0', '')` strip at the top of `get_front_month_symbol()`.
+
+---
+
 ### rsync Overwrites VPS .env Credentials (V4.0)
 
 **Status:** FIXED (2026-02-14)
@@ -538,7 +621,9 @@ tp_ticks/sl_ticks ranges (4-200, 4-100) are calibrated for index futures tick si
 200 ticks on 6E is too small for any meaningful TP target.
 
 **Workaround:**
-Disabled these instruments: `UPDATE instruments SET active = false WHERE id IN ('6E.v.0', '6J.v.0', '6A.v.0', 'M6E.v.0');`
+Originally disabled: `UPDATE instruments SET active = false WHERE id IN ('6E.v.0', '6J.v.0', '6A.v.0', 'M6E.v.0');`
+
+**Note (V4.0.1):** The duplicate instruments fix re-activated `6A.v.0`, `6C.v.0`, `6J.v.0`, `M6E.v.0` as part of dedup merge. `6B` and `6S` (new V4.0 instruments) are also active. These may still produce 100% no-trades. Monitor and disable if needed.
 
 **Proper Fix (TODO):**
 Implement instrument-specific parameter ranges or convert to points instead of ticks.

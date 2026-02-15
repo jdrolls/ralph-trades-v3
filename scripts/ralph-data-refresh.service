@@ -4,9 +4,9 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/ralph/live/ralph-trades-v3/engine
-Environment=PYTHONPATH=/home/ralph/live/ralph-trades-v3/engine
-ExecStart=/home/ralph/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.data_refresh --backfill-days 1
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.data_refresh --backfill-days 1
 TimeoutStartSec=1800
 
 [Install]

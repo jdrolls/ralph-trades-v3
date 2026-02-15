@@ -1,0 +1,170 @@
+ASSUMPTION BREAKING ANALYSIS: Bootstrap Script for New Instruments
+====================================================================
+
+ARGUMENT:
+---------
+7 new instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) at ~42-44 runs.
+Proposal: Create bootstrap script to prioritize until they reach minimum run count.
+
+ASSUMPTIONS ANALYZED:
+---------------------
+
+#1: "All 38 instruments deserve equal exploration"
+    STATUS: PARTIALLY TRUE
+    - Current system does treat all instruments equally
+    - But it's agnostic to data quality differences
+    - Agricultural futures have quarterly rolls, overnight thin volume, limit-move rules
+    - Equal exploration assumes equal DATA QUALITY (which is false)
+
+#2: "More runs = better TS decisions"
+    STATUS: TRUE (but context-dependent)
+    - 42 runs sufficient for REJECTION (detecting obviously bad instruments)
+    - 42 runs insufficient for EXPLOITATION (precision ±8% vs ±4% at 375 runs)
+    - Code enforces 25-run minimum per strategy-pair before TS (mathematically sound)
+    - Verdict: Thompson Sampling needs ~375 runs per instrument (25 pairs × 15 strategies)
+
+#3: "The engine needs a script"
+    STATUS: FALSE ✗ MOST FALSE ASSUMPTION
+    - ThompsonSampler.select_instrument() exists at line 179-194 of bandit.py
+    - It's NEVER CALLED in main.py
+    - Instrument selection uses random.choice (line 1497)
+    - Strategy selection uses Thompson Sampling (line 1504)
+    - THIS ASYMMETRY IS THE ROOT CAUSE
+    - Fix: Replace random.choice with self.bandit.select_instrument() (3 lines of code)
+
+#4: "100 or 300 runs is the right number"
+    STATUS: FALSE
+    - Arbitrary thresholds below structural minimum
+    - True minimum for fair exploration: 25 (min_per_pair) × 15 (strategies) = 375 runs
+    - Any threshold below 375 leaves some strategy-pair combos underexplored
+    - Code already enforces this via per-pair minimum (line 405, config.py)
+
+#5: "Backtest data quality is equivalent across all instruments"
+    STATUS: FALSE ✗ CRITICAL ISSUE
+    - Agricultural futures have 3 structural problems:
+      1) Quarterly contract rolls (gap artifacts in backtests)
+      2) Overnight thin volume (gaps don't match live trading)
+      3) Limit-up/limit-down rules (price gaps > normal volatility)
+    - Backtest loader doesn't validate for rolls or limit-moves
+    - Result: 42 runs of ZC backtests might be WORSE than zero (unreliable data)
+    - Bootstrap script doesn't fix this; it's a separate data quality issue
+
+#6: "One-time bootstrap fixes the problem"
+    STATUS: FALSE
+    - New instruments will be added again (next quarter, etc.)
+    - Script only fixes TODAY'S problem, not the structural issue
+    - Each new batch of instruments needs another script
+    - Root cause (random.choice) remains unfixed
+    - A code change (3 lines) is permanent; a script is disposable
+
+WHICH ASSUMPTION IS MOST FALSE?
+================================
+
+ASSUMPTIONS #3 + #6 (COMBINED): "The engine needs a script" + "One-time bootstrap fixes the problem"
+
+Why?
+- Thompson Sampling for instruments ALREADY EXISTS in the codebase
+- It's just not being used (dead code at line 179-194 of bandit.py)
+- The root cause is random.choice (line 1497 of main.py)
+- A bootstrap script is a symptom treatment, not a cure
+
+Evidence:
+- select_strategy() uses Thompson Sampling ✓
+- select_instrument() doesn't ✗ (asymmetrical)
+- Fixing this is 1-3 lines of code, not a script
+- Fix scales to every future instrument addition
+
+WHICH ASSUMPTION IS ACTUALLY TRUE?
+===================================
+
+ASSUMPTION #2 (PARTIAL): "More runs = better TS decisions"
+
+Why?
+- True for PRECISION (375 runs narrows estimate from ±8% to ±4%)
+- False for REJECTION (42 runs enough to detect obviously bad instruments)
+- The code correctly uses a 2-step process:
+  1) Explore uniformly until 25 runs per pair
+  2) Then Thompson Sampling exploits
+- This is mathematically sound
+
+OVERALL ASSESSMENT
+===================
+
+PROBLEM:         Instrument selection uses random.choice(); strategy selection uses Thompson Sampling
+ROOT CAUSE:      Asymmetrical design (instrument TS exists but isn't called)
+PROPOSED FIX:    Bootstrap script (symptom treatment)
+ACTUAL FIX:      Replace random.choice with Thompson Sampling (3-line code change)
+
+Why Bootstrap Is Wrong:
+- Doesn't fix random.choice problem
+- Doesn't scale (new instruments = new script)
+- Doesn't address agricultural data quality issues
+- Requires 50-100 lines of code vs 3 lines for proper fix
+
+Why Thompson Sampling Fix Is Right:
+- Fixes the root cause
+- Scales automatically to any new instruments
+- Uses existing code (bandit.select_instrument)
+- Self-corrects without manual intervention
+- Works today, works forever
+
+RECOMMENDATION
+==============
+
+SHORT-TERM (5 minutes):
+  Replace line 1497 of main.py:
+    OLD: instrument = random.choice(available_instruments)
+    NEW: instrument = self.bandit.select_instrument(...)
+
+  This automatically prioritizes new instruments until ~375 runs,
+  no bootstrap script needed.
+
+MEDIUM-TERM (1 week):
+  Validate agricultural data quality:
+  - Add rollover detection to backtest loader
+  - Flag limit-move days
+  - Warn if backtest spans contract roll
+
+LONG-TERM (2 weeks):
+  Decide on agricultural instrument strategy:
+  - (A) Accept lower precision (mark as high-variance)
+  - (B) Use back-adjusted contracts (distorts prices)
+  - (C) Use Tradovate API for contract management (ideal)
+  - (D) Disable agricultural instruments until better data available
+
+NEVER:
+  Don't build a bootstrap script. It masks the real issue.
+
+FILES FOR REFERENCE
+====================
+
+- ASSUMPTION_BREAKING_ANALYSIS.md    (Full detailed analysis)
+- BOOTSTRAP_DECISION.md               (Executive summary)
+- IMPLEMENTATION_PATCH.md             (Code changes with testing plan)
+- ASSUMPTIONS_SUMMARY.txt             (This file)
+
+CODE LOCATIONS
+==============
+
+Random choice instrument selection:
+  /Users/jdrolls/live/ralph-trades-v3/engine/src/main.py:1497
+
+Thompson Sampling (unused for instruments):
+  /Users/jdrolls/live/ralph-trades-v3/engine/src/learning/bandit.py:179-194
+
+Strategy selection (uses Thompson Sampling correctly):
+  /Users/jdrolls/live/ralph-trades-v3/engine/src/main.py:1504-1506
+
+Config (per-pair minimum = 25):
+  /Users/jdrolls/live/ralph-trades-v3/engine/src/config.py:92-94
+
+Strategies available:
+  /Users/jdrolls/live/ralph-trades-v3/engine/src/strategies/__init__.py (15 total)
+
+Agricultural instruments mentioned:
+  /Users/jdrolls/live/ralph-trades-v3/docs/PRD_V4.md:189
+
+Data quality concerns:
+  /Users/jdrolls/live/ralph-trades-v3/docs/RUNBOOK.md (currencies)
+  /Users/jdrolls/live/ralph-trades-v3/docs/KNOWN_ISSUES.md (6B, 6S)
+

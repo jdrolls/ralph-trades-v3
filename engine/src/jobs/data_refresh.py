@@ -55,10 +55,8 @@ async def run_daily_refresh(
     failed = []
 
     log.info(
-        "data_refresh_starting",
-        instruments=len(instrument_ids),
-        backfill_days=backfill_days,
-        start=start_date.isoformat(),
+        "data_refresh_starting: instruments=%d backfill_days=%d start=%s",
+        len(instrument_ids), backfill_days, start_date.isoformat(),
     )
 
     for symbol in instrument_ids:
@@ -72,9 +70,9 @@ async def run_daily_refresh(
                 "cache_path": str(cache_path),
                 **validation,
             }
-            log.info("instrument_refreshed", symbol=symbol, bars=validation.get("bars"))
+            log.info("instrument_refreshed: symbol=%s bars=%s", symbol, validation.get("bars"))
         except Exception as e:
-            log.error("instrument_refresh_failed", symbol=symbol, error=str(e))
+            log.error("instrument_refresh_failed: symbol=%s error=%s", symbol, str(e))
             results[symbol] = {"status": "error", "error": str(e)}
             failed.append(symbol)
 
@@ -90,10 +88,8 @@ async def run_daily_refresh(
     }
 
     log.info(
-        "data_refresh_complete",
-        total=summary["total"],
-        success=summary["success"],
-        failed=summary["failed"],
+        "data_refresh_complete: total=%d success=%d failed=%d",
+        summary["total"], summary["success"], summary["failed"],
     )
 
     return summary

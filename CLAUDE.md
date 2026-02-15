@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Quick Start
 
-**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0 features, architecture, and common tasks.
+**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0.2 features, architecture, and common tasks.
 
 ## Build & Run Commands
 
@@ -64,6 +64,7 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 
 | Path | Purpose |
 |------|---------|
+| `engine/src/config.py` | All settings (V4.0.2: `ralph_min_trials_per_instrument`) |
 | `engine/src/main.py` | Discovery loop (101KB - read carefully) |
 | `engine/src/coordinator.py` | Parallel worker management |
 | `engine/src/strategies/` | 15 strategy implementations |
@@ -108,9 +109,10 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 3. **Config Caching** - Workers cache settings at startup. Changes to `config.py` or environment variables require a FULL restart.
 
-4. **Atomic Restart** - Kill zombies and start fresh:
+4. **Atomic Restart** - Use separate SSH commands (chaining with `&&` fails on timeout):
    ```bash
-   systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine
+   ssh dora "systemctl --user stop ralph-engine"
+   ssh dora "systemctl --user start ralph-engine"
    ```
 
 5. **rsync .env** - ALWAYS exclude `.env` from rsync (`--exclude '.env'`). VPS `.env` has production Tradovate credentials that differ from local.

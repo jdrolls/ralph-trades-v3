@@ -1,4 +1,4 @@
-# Ralph Trades V4.0 Documentation Index
+# Ralph Trades V4.0.2 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -22,7 +22,7 @@ V4.0 adds live trading via Tradovate API, automated performance monitoring, and 
 | **Tradovate Integration** | REST API client for order placement, position tracking, and account management on Tradovate demo/live |
 | **Live Trading Dashboard** | 4 new pages: Live overview, Strategy Management (with search/pagination), Accounts, Position Monitor |
 | **Performance Monitoring** | Automated winner re-evaluation detects strategy degradation over time |
-| **Data Refresh** | Nightly systemd timer fetches fresh market data via DataBento |
+| **Data Refresh** | Nightly systemd timer fetches fresh market data via Tradovate API |
 | **Winner Re-evaluation** | Nightly systemd timer re-runs Apex simulation on all winners with current data |
 
 **New Dashboard Pages:**
@@ -36,6 +36,37 @@ V4.0 adds live trading via Tradovate API, automated performance monitoring, and 
 **New Database Tables:** 6 tables (`winner_performance`, `sim_accounts`, `live_strategies`, `live_orders`, `live_positions`, `live_fills`)
 
 **Migration:** `scripts/migrate_v4-0_all.sql`
+
+---
+
+## V4.0.2 Per-Instrument Exploration Floor (2026-02-15)
+
+7 new V4.0 instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) had only ~42-44 total runs vs 3,000-8,000+ for established instruments. `select_instrument()` used uniform `random.choice()` giving no preference to underexplored instruments.
+
+| Feature | Description |
+|---------|-------------|
+| **Exploration floor** | Instruments below `RALPH_MIN_TRIALS_PER_INSTRUMENT` (375) are prioritized in selection |
+| **In-memory cache** | `_instrument_trial_cache` derived from existing pair cache — no new DB queries |
+| **Automatic catchup** | New instruments get priority until they reach 375 runs, then uniform random resumes |
+
+**Configuration:** `RALPH_MIN_TRIALS_PER_INSTRUMENT=375` (default: 25 per-pair × 15 strategies)
+
+---
+
+## V4.0.1 Fixes (Duplicate Instruments, Service Paths, Logging)
+
+V4.0.1 fixes four bugs introduced by the V4.0 migration.
+
+| Fix | Description |
+|-----|-------------|
+| **Duplicate Instruments** | V4.0 migration created 11 instruments with short IDs alongside existing `.v.0` IDs. Merged data and removed duplicates. |
+| **Service File Paths** | `ralph-data-refresh.service` and `ralph-winner-reeval.service` referenced `/home/ralph/` instead of `/home/administrator/`. Timers were firing but services immediately crashed. |
+| **structlog Logging Crashes** | 37 logging calls across 7 files used structlog-style keyword args with stdlib logging. Converted to `%s` format strings. |
+| **Contract Symbol Generation** | `get_front_month_symbol()` produced invalid symbols like `RTY.v.0H6` for `.v.0` instruments. Added `.v.0` stripping. |
+
+**Migration:** `scripts/migrate_fix_duplicate_instruments.sql`
+
+**Result:** 38 active instruments, all with `tradovate_symbol` set. Both nightly timers verified working (2026-02-15).
 
 ---
 
@@ -70,7 +101,7 @@ V3.15 addresses strategy quality -- most strategy types were structurally unprof
 | **Tick-Scaled Params** | V3.15.1 | tp_ticks/sl_ticks ranges scaled by instrument tick_value |
 | **O(n^2) Perf Fix** | V3.15.2 | Welford's online variance for vwap_bands (85s -> sub-second) |
 
-**Plan doc:** [PLAN_v3-15.md](PLAN_v3-15.md)
+**Plan doc:** [archive/plans/PLAN_v3-15.md](archive/plans/PLAN_v3-15.md)
 
 ---
 
@@ -112,7 +143,7 @@ V3.15 addresses strategy quality -- most strategy types were structurally unprof
 |---------|-------------|
 | **Per-pair minimum** | 25 trials per strategy × instrument pair (was 200 global per strategy) |
 | **Auto-exploration** | New strategies/instruments automatically prioritized |
-| **Better coverage** | 15 strategies × 27 instruments = 405 pairs, each fully explored |
+| **Better coverage** | 15 strategies × 38 instruments = 570 pairs, each fully explored |
 
 **Also in V3.14.4:**
 - Fixed duplicate systemd service causing zombie workers
@@ -370,10 +401,11 @@ systemctl --user restart ralph-api
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **V4.0 operations** - Tradovate API, live trading safety, deployment |
 
-### Future
+### Planning & Roadmap
 | Document | Purpose |
 |----------|---------|
-| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements (V4.0 live trading now implemented) |
+| [PRD_V4.md](PRD_V4.md) | V4.0 product requirements (implemented) |
+| [V4_ROADMAP.md](V4_ROADMAP.md) | Future enhancements beyond V4.0 (Telegram, alerts, etc.) |
 
 ---
 
@@ -425,7 +457,7 @@ Historical documents organized by type:
 ### Plans (Completed Versions)
 | Document | Version |
 |----------|---------|
-| [PLAN_v3-15.md](PLAN_v3-15.md) | V3.15 Strategy Quality Sprint |
+| [archive/plans/PLAN_v3-15.md](archive/plans/PLAN_v3-15.md) | V3.15 Strategy Quality Sprint |
 | [archive/plans/PLAN_v3-11.md](archive/plans/PLAN_v3-11.md) | V3.11 Exploration/Exploitation Rebalancing |
 | [archive/plans/PLAN_v3-10.md](archive/plans/PLAN_v3-10.md) | V3.10 Triple Bottleneck Optimization |
 | [archive/plans/PLAN_v3-8.md](archive/plans/PLAN_v3-8.md) | V3.8 Timeframe Exploration |
@@ -462,8 +494,7 @@ docs/
 ├── APEX_INTEGRATION.md      # Apex phases
 ├── EXTENDING.md             # Adding strategies
 ├── KNOWN_ISSUES.md          # Bugs and fixes
-├── PLAN_v3-15.md            # V3.15 strategy quality sprint (completed)
-├── PRD_V4.md                # V4.0 product requirements
+├── PRD_V4.md                # V4.0 product requirements (implemented)
 ├── V4_ROADMAP.md            # Future plans
 └── archive/
     ├── plans/               # Completed version plans

@@ -93,6 +93,10 @@ class Settings(BaseSettings):
         default=25,
         description="V3.14.4: Minimum trials per strategy-instrument pair before TS (ensures coverage)",
     )
+    ralph_min_trials_per_instrument: int = Field(
+        default=375,
+        description="V4.0.2: Minimum total trials per instrument before uniform random selection resumes (375 = 25 per-pair × 15 strategies)",
+    )
     ralph_phase_gate_threshold: float = Field(
         default=0.30,
         description="Minimum Phase 2/3 pass rate for score gating (0.30 = 30%)",

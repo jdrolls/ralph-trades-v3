@@ -1,0 +1,271 @@
+VISUAL ANALYSIS: Bootstrap Script vs Thompson Sampling Fix
+===========================================================
+
+CURRENT STATE (BROKEN)
+======================
+
+Main Loop (lines 1497-1506):
+┌──────────────────────────────────────────────────────────────┐
+│ 1. SELECT INSTRUMENT                                         │
+│    └─ random.choice(available_instruments) ← RANDOM! ✗       │
+│       Problem: 42-run and 10K-run instruments equally likely │
+│                                                               │
+│ 2. GET REGIME                                                │
+│    └─ get_current_regime(instrument["id"]) ✓                 │
+│                                                               │
+│ 3. SELECT STRATEGY                                           │
+│    └─ _select_strategy_with_exploration_floor() ✓            │
+│       Uses Thompson Sampling ← BIASED toward underexplored   │
+│       ASYMMETRY: Strategies use TS, instruments don't ✗      │
+└──────────────────────────────────────────────────────────────┘
+
+Thompson Sampling Code (exists but unused):
+┌──────────────────────────────────────────────────────────────┐
+│ class ThompsonSampler:                                       │
+│   def select_instrument(...) -> str:      ← DEFINED at 179   │
+│       """Select instrument using Thompson Sampling"""        │
+│       # This method exists but NOBODY CALLS IT ✗             │
+│                                                               │
+│   def select_strategy(...) -> str:        ← DEFINED at 116   │
+│       """Select strategy using Thompson Sampling"""          │
+│       # THIS IS BEING USED ✓ (called from main.py:1504)      │
+└──────────────────────────────────────────────────────────────┘
+
+
+PROBLEM VISUALIZATION
+=====================
+
+Current Selection Probabilities (with 7 new instruments at 42 runs):
+
+    42-run ZC    [██████████████████] 50%  ← Random
+    10K-run YM   [██████████████████] 50%  ← Random
+                 Equal, despite huge difference!
+
+What it should be (with Thompson Sampling):
+
+    42-run ZC    [████████████████████████████████] 70%  ← High uncertainty = explore
+    10K-run YM   [████████] 30%                          ← Low uncertainty = exploit
+                 ZC favored due to exploration bonus
+
+
+INSTRUMENT SELECTION: THE MISSING PIECE
+========================================
+
+Strategy Selection (CORRECT - uses TS):
+┌─────────────────────────────────────────────────────────────┐
+│ Which strategy should we test?                              │
+│                                                             │
+│ Available: [orb, trend, mr, donchian, va, keltner,        │
+│            bb_squeeze, stoch_pop, session_mom, rsi_bounce, │
+│            vwap_bands, micro_scalp, bb_fade, grid_scalp]  │
+│                                                             │
+│ Arm states:                                                │
+│   orb:    alpha=50, beta=150   (uncertainty=0.005)         │
+│   trend:  alpha=5, beta=20     (uncertainty=0.038)         │
+│   mr:     alpha=2, beta=3      (uncertainty=0.2)    ← Pick │
+│                                                             │
+│ Thompson Sampling samples from each Beta distribution,      │
+│ picks highest sample. mr has highest uncertainty, gets      │
+│ selected more often. ✓ WORKS                               │
+└─────────────────────────────────────────────────────────────┘
+
+Instrument Selection (BROKEN - doesn't use TS):
+┌─────────────────────────────────────────────────────────────┐
+│ Which instrument should we test?                            │
+│                                                             │
+│ Available: [ES, NQ, YM, GC, CL, 6E, ZC, ZS, MET, 6S, ...  │
+│            38 total instruments]                           │
+│                                                             │
+│ ES:   10,000 runs, 2,000 wins (alpha=2001, beta=8001)     │
+│ ZC:      42 runs,    10 wins (alpha=11, beta=32)           │
+│                                                             │
+│ Current code:                                              │
+│   selected = random.choice([ES, ZC, ...])                 │
+│   Result: 50% ES, 50% ZC (equally likely) ✗ WRONG         │
+│                                                             │
+│ What it SHOULD be:                                         │
+│   selected = bandit.select_instrument([ES, ZC, ...])      │
+│   Thompson Sampling samples:                               │
+│     ES: np.random.beta(2001, 8001) → ~0.20               │
+│     ZC: np.random.beta(11, 32)     → ~0.35               │
+│   Result: 70% ZC, 30% ES ✓ CORRECT                        │
+│   (ZC favored due to higher uncertainty, inviting explore) │
+└─────────────────────────────────────────────────────────────┘
+
+
+SOLUTION #1: BOOTSTRAP SCRIPT (WRONG)
+======================================
+
+Day 1 (Before):
+┌──────────────────────────┐
+│ ZC:  42 runs             │ ← New instrument
+│ YM: 10000 runs           │
+│ ES: 12000 runs           │
+└──────────────────────────┘
+
+Run Bootstrap Script for 24 hours:
+┌──────────────────────────┐
+│ Script logic:            │
+│  IF ZC runs < 300 THEN   │
+│    Select ZC 90% of time │
+│  ELSE                    │
+│    Random choice again   │
+└──────────────────────────┘
+
+Day 2 (After):
+┌──────────────────────────┐
+│ ZC:  400 runs ✓          │ ← Reached threshold
+│ YM: 10000 runs           │
+│ ES: 12000 runs           │
+└──────────────────────────┘
+
+Results:
+✓ ZC got prioritized (short-term)
+✗ random.choice still in code (structural problem unsolved)
+✗ If you add 7 more instruments next month, you need another script
+✗ Agricultural data quality not addressed
+✗ Solution is one-time, not scalable
+
+
+SOLUTION #2: THOMPSON SAMPLING FIX (CORRECT)
+=============================================
+
+Change Line 1497:
+┌──────────────────────────────────────────────┐
+│ BEFORE:                                      │
+│   instrument = random.choice(...)            │
+│                                              │
+│ AFTER:                                       │
+│   instrument = self.bandit.select_instrument │
+│       (available_instruments,                │
+│        regime_id,                            │
+│        strategy_type_id)                     │
+└──────────────────────────────────────────────┘
+
+Day 1 (Before):
+┌──────────────────────────┐
+│ ZC:  42 runs             │ ← New instrument
+│ YM: 10000 runs           │
+│ ES: 12000 runs           │
+└──────────────────────────┘
+
+Automatic Thompson Sampling:
+┌──────────────────────────────────────────────────────┐
+│ Selection probabilities automatically computed:      │
+│                                                      │
+│ ZC alpha=11, beta=32:  uncertainty = 1/43 = 0.023  │
+│      Sample from Beta(11,32) ≈ 0.25                │
+│      High sample → favor ZC 70% of time             │
+│                                                      │
+│ YM alpha=2500, beta=7500: uncertainty = 1/10000     │
+│      Sample from Beta(2500,7500) ≈ 0.25             │
+│      Low sample → select YM 30% of time             │
+│                                                      │
+│ No manual threshold needed. Math does it.           │
+└──────────────────────────────────────────────────────┘
+
+Week 1:
+┌──────────────────────────┐
+│ ZC:  150 runs            │ ← Getting prioritized
+│ YM: 10100 runs           │
+│ ES: 12100 runs           │
+└──────────────────────────┘
+
+Week 2:
+┌──────────────────────────┐
+│ ZC:  300 runs            │ ← Still prioritized
+│ YM: 10200 runs           │
+│ ES: 12200 runs           │
+└──────────────────────────┘
+
+Week 4:
+┌──────────────────────────┐
+│ ZC:  500 runs ✓          │ ← Converged to fair share
+│ YM: 10400 runs ✓         │
+│ ES: 12400 runs ✓         │
+└──────────────────────────┘
+
+Results:
+✓ ZC automatically prioritized (converges in 2-4 weeks)
+✓ No script needed (Thompson Sampling is general)
+✓ If you add instruments next month, same fix applies
+✓ Scalable forever (no config, no scripts, no restarts)
+✓ Aligns instrument selection with strategy selection
+✗ Doesn't fix agricultural data quality (separate issue)
+
+
+DATA QUALITY ISSUE (AFFECTS BOTH SOLUTIONS)
+============================================
+
+Agricultural Futures Have Structural Problems:
+┌────────────────────────────────────────────────────────┐
+│ ZC (Corn) Futures:                                     │
+│                                                        │
+│ Backtests span 12 months:                             │
+│  Jan ─┬─ March Expiration (roll) ─┬─ May Expiration   │
+│       │ Gap artifact in backtest   │ Gap artifact      │
+│       └──────────────────────────────┘                 │
+│       │ Quarterly rolls create 4 gaps per year        │
+│       │ Backtest includes gaps; live trading doesn't  │
+│                                                        │
+│ Overnight Volume:                                      │
+│  8:30am-1:15pm CT: Normal volume, tight spreads       │
+│  1:15pm-8:30am:    THIN volume, wide spreads          │
+│  Backtest assumes continuous liquidity (wrong)        │
+│  Live overnight stops may not fill at backtest price  │
+│                                                        │
+│ Limit-Up/Limit-Down:                                  │
+│  Bad weather → Corn limits up +10 cents              │
+│  Backtest shows +10 cent move (normal)                │
+│  Live: Price locked at limit, can't trade             │
+│  Your stop-loss forced fills at worse price           │
+│                                                        │
+│ Net Effect:                                           │
+│  ZC backtests at 42 runs might be WORSE than 0 runs  │
+│  Because the data is unreliable                       │
+│  Both solutions (script and TS) inherit this problem  │
+└────────────────────────────────────────────────────────┘
+
+Bootstrap Script addresses: Selection fairness ✓
+Thompson Sampling Fix addresses: Selection fairness ✓
+Neither addresses: Data quality ✗
+
+Data quality is a SEPARATE issue requiring:
+- Rollover detection
+- Limit-move validation
+- Agricultural-specific handling
+
+
+DECISION MATRIX
+===============
+
+                     Bootstrap Script    Thompson Sampling Fix
+├─────────────────────────────────────────────────────────────┤
+│ Fixes root cause   │ NO ✗             │ YES ✓              │
+│ Scalable           │ NO (script/time) │ YES (automatic)    │
+│ Lines of code      │ 50-100 ✗         │ 1-3 ✓              │
+│ Fixes random.choice│ NO ✗             │ YES ✓              │
+│ Fixes agr data     │ NO ✗             │ NO ✗               │
+│ One-time setup     │ Required ✗       │ None ✓             │
+│ Future-proof       │ NO ✗             │ YES ✓              │
+│ Maintenance burden │ Medium ✗         │ None ✓             │
+└─────────────────────────────────────────────────────────────┘
+
+
+VERDICT
+=======
+
+ASSUMPTION #3 + #6 ARE MOST FALSE:
+
+  "The engine needs a bootstrap script" ← WRONG
+  "One-time bootstrap fixes the problem" ← WRONG
+
+  ROOT CAUSE: random.choice (line 1497) is the problem,
+  not the run counts.
+
+  SOLUTION: Replace random.choice with Thompson Sampling
+  (3 lines of code in main.py)
+
+  The dead code at bandit.py:179-194 exists for this purpose.
+  Use it.
+

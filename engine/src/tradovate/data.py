@@ -72,11 +72,11 @@ class TradovateDataFetcher:
         }
 
         log.info(
-            "fetching_bars",
-            symbol=contract_symbol,
-            start=start_date.isoformat(),
-            end=end_date.isoformat(),
-            bar_size=bar_size_minutes,
+            "fetching_bars: symbol=%s start=%s end=%s bar_size=%d",
+            contract_symbol,
+            start_date.isoformat(),
+            end_date.isoformat(),
+            bar_size_minutes,
         )
 
         data = await self.client.get_chart(
@@ -87,16 +87,16 @@ class TradovateDataFetcher:
 
         bars = data.get("bars", [])
         if not bars:
-            log.warning("no_bars_returned", symbol=contract_symbol)
+            log.warning("no_bars_returned: symbol=%s", contract_symbol)
             return pd.DataFrame()
 
         df = self._parse_bars(bars)
         log.info(
-            "bars_fetched",
-            symbol=contract_symbol,
-            count=len(df),
-            start=df.index[0] if len(df) else None,
-            end=df.index[-1] if len(df) else None,
+            "bars_fetched: symbol=%s count=%d start=%s end=%s",
+            contract_symbol,
+            len(df),
+            df.index[0] if len(df) else None,
+            df.index[-1] if len(df) else None,
         )
         return df
 
@@ -160,7 +160,7 @@ class TradovateDataFetcher:
         # Fetch new data
         new_data = await self.fetch_bars(symbol, start_date, end_date)
         if new_data.empty:
-            log.warning("no_new_data", symbol=symbol)
+            log.warning("no_new_data: symbol=%s", symbol)
             return cache_path
 
         # Add data_source column for tracking
@@ -180,16 +180,16 @@ class TradovateDataFetcher:
             combined.sort_index(inplace=True)
 
             log.info(
-                "cache_merged",
-                symbol=symbol,
-                existing_bars=len(existing),
-                new_bars=len(new_data),
-                total_bars=len(combined),
+                "cache_merged: symbol=%s existing_bars=%d new_bars=%d total_bars=%d",
+                symbol,
+                len(existing),
+                len(new_data),
+                len(combined),
             )
             combined.to_parquet(cache_path)
         else:
             new_data.to_parquet(cache_path)
-            log.info("cache_created", symbol=symbol, bars=len(new_data))
+            log.info("cache_created: symbol=%s bars=%d", symbol, len(new_data))
 
         return cache_path
 

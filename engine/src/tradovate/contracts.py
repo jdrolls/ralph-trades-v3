@@ -66,6 +66,9 @@ def get_front_month_symbol(
     Returns:
         Full contract symbol like 'ESH6' (ES March 2026)
     """
+    # Strip .v.0 suffix from legacy instrument IDs (e.g., 'RTY.v.0' → 'RTY')
+    base_symbol = base_symbol.replace('.v.0', '')
+
     now = reference_date or datetime.utcnow()
     year = now.year
     month = now.month

@@ -52,10 +52,18 @@ ssh dora "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_today}
 
 ### Atomic Restart (Recommended for AI Agents)
 
-Use this single command to kill all zombie processes and start fresh:
+Use separate SSH commands — chaining with `&&` fails because `systemctl stop` can timeout on long-running engines, causing exit 255:
 
 ```bash
-ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine && sleep 5 && ps aux | grep coordinator | grep -v grep | wc -l"
+# Step 1: Stop (may take 60-90s, systemd handles SIGKILL on timeout)
+ssh dora "systemctl --user stop ralph-engine"
+
+# Step 2: Start
+ssh dora "systemctl --user start ralph-engine"
+
+# Step 3: Verify (wait for workers to fork)
+sleep 10 && ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+# Expect: 17 (1 coordinator + 16 workers)
 ```
 
 Expected output: `17` (1 coordinator + 16 workers)
@@ -793,8 +801,8 @@ UPDATE instruments SET active = TRUE;\""
 ssh dora "systemctl --user restart ralph-engine"
 ```
 
-**Current Restriction (as of 2026-01-30):**
-Only index futures are active: NQ, MNQ, ES, MES, YM, MYM, RTY. Restore when data is available for other instruments.
+**Current State (as of 2026-02-15):**
+All 38 instruments are active after V4.0.1 dedup fix. Instruments use `.v.0` suffix IDs (e.g., `YM.v.0`, `SIL.v.0`) with `tradovate_symbol` set for API data fetching. Currency futures (6A, 6C, 6J, M6E, 6B, 6S) may still have high no-trades rates — monitor and disable if needed.
 
 ### Check Parameter Schemas
 
@@ -1080,16 +1088,31 @@ V4.0 adds Tradovate integration, live trading, performance monitoring, and daily
 | `ralph-winner-reeval.timer` | 23:30 UTC (6:30 PM ET) | Re-evaluate winners for degradation |
 
 ```bash
-# Check timers
-systemctl --user list-timers
+# Check timers are active and when they last ran
+systemctl --user list-timers --all
 
-# Manual data refresh
+# Check last data refresh result
+journalctl --user -u ralph-data-refresh.service --since '24 hours ago' --no-pager | tail -10
+
+# Manual data refresh (via systemd — preferred)
+systemctl --user start ralph-data-refresh.service
+journalctl --user -u ralph-data-refresh.service -f  # watch logs
+
+# Manual data refresh (direct — for debugging)
 cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
 python -m src.jobs.data_refresh --backfill-days 1
 
 # Manual winner re-evaluation
-python -m src.jobs.winner_reeval
+systemctl --user start ralph-winner-reeval.service
+
+# Full backfill (365 days — run once for new instruments)
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
+python -m src.jobs.data_refresh --backfill-days 365
 ```
+
+**Note:** No bars will be returned on weekends (Sat/Sun). Futures markets run Sunday 6PM ET through Friday 5PM ET.
+
+**CRITICAL (V4.0.1 fix):** Service files must reference `/home/administrator/` NOT `/home/ralph/`. If timers fail with exit code 203/EXEC, check the paths in `~/.config/systemd/user/ralph-data-refresh.service`.
 
 ### Tradovate API Auth
 

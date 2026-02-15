@@ -61,10 +61,10 @@ class RiskManager:
         # Strategy daily loss limit
         if daily_pnl <= -daily_loss_limit:
             log.warning(
-                "daily_loss_limit_hit",
-                strategy_id=strategy_id,
-                daily_pnl=daily_pnl,
-                limit=-daily_loss_limit,
+                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
+                strategy_id,
+                daily_pnl,
+                -daily_loss_limit,
             )
             return False, "daily_loss_limit"
 
@@ -75,10 +75,10 @@ class RiskManager:
         # Catastrophic drawdown - emergency disable
         if total_pnl <= -max_drawdown:
             log.error(
-                "max_drawdown_hit_disabling",
-                strategy_id=strategy_id,
-                total_pnl=total_pnl,
-                max_drawdown=-max_drawdown,
+                "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s max_drawdown=%s",
+                strategy_id,
+                total_pnl,
+                -max_drawdown,
             )
             self.disable_strategy(strategy_id)
             return False, "max_drawdown_circuit_breaker"
@@ -90,9 +90,9 @@ class RiskManager:
         # Global daily loss limit
         if self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit:
             log.error(
-                "global_daily_loss_limit_hit",
-                global_pnl=self._global_daily_pnl,
-                limit=-self.global_limits.global_daily_loss_limit,
+                "global_daily_loss_limit_hit: global_pnl=%s limit=%s",
+                self._global_daily_pnl,
+                -self.global_limits.global_daily_loss_limit,
             )
             return False, "global_daily_loss_limit"
 
@@ -101,12 +101,12 @@ class RiskManager:
     def disable_strategy(self, strategy_id: int) -> None:
         """Emergency-disable a strategy."""
         self._disabled_strategies.add(strategy_id)
-        log.warning("strategy_disabled", strategy_id=strategy_id)
+        log.warning("strategy_disabled: strategy_id=%d", strategy_id)
 
     def enable_strategy(self, strategy_id: int) -> None:
         """Re-enable a previously disabled strategy."""
         self._disabled_strategies.discard(strategy_id)
-        log.info("strategy_re_enabled", strategy_id=strategy_id)
+        log.info("strategy_re_enabled: strategy_id=%d", strategy_id)
 
     def update_global_state(
         self, total_positions: int, total_daily_pnl: float

@@ -2,9 +2,9 @@
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 4.0 (Live Trading + Performance Monitoring)
-> **Updated:** 2026-02-14
-> **Status:** DEPLOYED - V4.0 live trading via Tradovate, performance monitoring, data refresh timers, plus all V3.15.x features
+> **Version:** 4.0.2 (Per-Instrument Exploration Floor)
+> **Updated:** 2026-02-15
+> **Status:** DEPLOYED - V4.0.2 per-instrument exploration floor for 7 new instruments, live trading via Tradovate, performance monitoring, nightly timers (verified working), 38 active instruments
 
 ---
 
@@ -131,6 +131,33 @@ RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT=5000
 | `live_orders` | Complete order history |
 | `live_positions` | Position tracking (open and closed) |
 | `live_fills` | Individual fill details |
+
+### V4.0.1 Fixes (2026-02-15)
+
+| Fix | Details |
+|-----|---------|
+| **Duplicate instruments resolved** | 11 instrument pairs (e.g., `YM` + `YM.v.0`) merged. Canonical format: `.v.0` suffix. 38 active instruments. |
+| **Service paths fixed** | Nightly timers now use `/home/administrator/` (was `/home/ralph/`). Both timers verified working. |
+| **Logging crashes fixed** | 37 structlog-style calls converted to stdlib format across `tradovate/`, `live/`, `jobs/` modules. |
+| **Contract symbols fixed** | `get_front_month_symbol()` strips `.v.0` before generating Tradovate symbols (e.g., `RTYH6` not `RTY.v.0H6`). |
+
+**Important:** Instrument IDs use `.v.0` suffix (e.g., `YM.v.0`, `SIL.v.0`). This is the canonical format throughout the DB.
+
+### V4.0.2 Per-Instrument Exploration Floor (2026-02-15)
+
+**Problem:** 7 new V4.0 instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) had only ~42-44 total runs vs 3,000-8,000+ for established instruments. `select_instrument()` used uniform `random.choice()` across 38 instruments (~2.6% each), giving no preference to underexplored instruments.
+
+**Fix:** Added per-instrument exploration floor (mirrors existing `_select_strategy_with_exploration_floor` pattern):
+
+| Change | Details |
+|--------|---------|
+| `config.py` | `RALPH_MIN_TRIALS_PER_INSTRUMENT=375` (25 per-pair × 15 strategies) |
+| `main.py` | `_instrument_trial_cache` dict (bulk-loaded from pair cache at startup, incremented in `save_run()`) |
+| `main.py` | `select_instrument()` prefers underexplored instruments until they reach 375 runs |
+
+```env
+RALPH_MIN_TRIALS_PER_INSTRUMENT=375  # Default: 375
+```
 
 ---
 

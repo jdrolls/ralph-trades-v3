@@ -195,10 +195,9 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         )
 
     log.info(
-        "winner_reeval_complete",
-        winner_id=winner_id,
-        degraded=degradation.is_degraded,
-        reasons=degradation.reasons if degradation.is_degraded else None,
+        "winner_reeval_complete: winner_id=%s degraded=%s reasons=%s",
+        winner_id, degradation.is_degraded,
+        degradation.reasons if degradation.is_degraded else None,
     )
 
     return {
@@ -227,7 +226,7 @@ async def run_daily_reeval() -> dict:
 
     winner_ids = [str(row.id) for row in winners]
 
-    log.info("daily_reeval_starting", winners=len(winner_ids))
+    log.info("daily_reeval_starting: winners=%d", len(winner_ids))
 
     results = {}
     degraded = []
@@ -247,9 +246,8 @@ async def run_daily_reeval() -> dict:
     }
 
     log.info(
-        "daily_reeval_complete",
-        total=summary["total"],
-        degraded=summary["degraded"],
+        "daily_reeval_complete: total=%d degraded=%d",
+        summary["total"], summary["degraded"],
     )
 
     return summary

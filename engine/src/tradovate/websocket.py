@@ -72,7 +72,7 @@ class TradovateWebSocket:
 
                     # Wait for auth response
                     resp = await ws.recv()
-                    log.info("ws_connected", response=str(resp)[:100])
+                    log.info("ws_connected: response=%s", str(resp)[:100])
 
                     # Subscribe to user data
                     await self._subscribe(ws)
@@ -89,7 +89,7 @@ class TradovateWebSocket:
                     token = await self.auth.get_token()
             except Exception as e:
                 if self._running:
-                    log.error("ws_error", error=str(e))
+                    log.error("ws_error: error=%s", str(e))
                     await asyncio.sleep(10)
 
     async def _subscribe(self, ws) -> None:
@@ -164,7 +164,7 @@ class TradovateWebSocket:
             if asyncio.iscoroutine(result):
                 await result
         except Exception as e:
-            log.error("ws_callback_error", error=str(e))
+            log.error("ws_callback_error: error=%s", str(e))
 
     async def disconnect(self) -> None:
         """Close the WebSocket connection."""

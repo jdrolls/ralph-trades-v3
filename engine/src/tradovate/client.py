@@ -57,7 +57,7 @@ class TradovateClient:
         if self._request_count >= MAX_REQUESTS_PER_MINUTE:
             wait = 60 - (now - self._minute_start)
             if wait > 0:
-                log.debug("rate_limit_waiting", wait_seconds=round(wait, 1))
+                log.debug("rate_limit_waiting: wait_seconds=%s", round(wait, 1))
                 await asyncio.sleep(wait)
                 self._request_count = 0
                 self._minute_start = time.time()
@@ -100,14 +100,14 @@ class TradovateClient:
 
                 if resp.status_code == 401:
                     # Token expired mid-flight, re-auth
-                    log.warning("token_expired_refreshing", attempt=attempt)
+                    log.warning("token_expired_refreshing: attempt=%d", attempt)
                     self.auth.invalidate()
                     continue
 
                 if resp.status_code == 429:
                     # Rate limited by server
                     retry_after = int(resp.headers.get("Retry-After", 5))
-                    log.warning("server_rate_limited", retry_after=retry_after)
+                    log.warning("server_rate_limited: retry_after=%d", retry_after)
                     await asyncio.sleep(retry_after)
                     continue
 
@@ -118,10 +118,10 @@ class TradovateClient:
                 if attempt < max_retries - 1 and e.response.status_code >= 500:
                     wait = 2 ** (attempt + 1)
                     log.warning(
-                        "request_failed_retrying",
-                        status=e.response.status_code,
-                        wait=wait,
-                        attempt=attempt,
+                        "request_failed_retrying: status=%d wait=%d attempt=%d",
+                        e.response.status_code,
+                        wait,
+                        attempt,
                     )
                     await asyncio.sleep(wait)
                     continue
@@ -131,10 +131,10 @@ class TradovateClient:
                 if attempt < max_retries - 1:
                     wait = 2 ** (attempt + 1)
                     log.warning(
-                        "connection_error_retrying",
-                        error=str(e),
-                        wait=wait,
-                        attempt=attempt,
+                        "connection_error_retrying: error=%s wait=%d attempt=%d",
+                        str(e),
+                        wait,
+                        attempt,
                     )
                     await asyncio.sleep(wait)
                     continue

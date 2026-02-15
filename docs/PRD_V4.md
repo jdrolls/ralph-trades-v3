@@ -1,9 +1,9 @@
 # Ralph V4.0 - Product Requirements Document
 
-> **Status:** PLANNING
+> **Status:** IMPLEMENTED (V4.0.1 deployed 2026-02-15)
 > **Author:** Jonathan Rhoades
 > **Created:** 2026-02-12
-> **Target:** Q1 2026
+> **Implemented:** V4.0 (2026-02-14), V4.0.1 bugfixes (2026-02-15)
 
 ---
 
