@@ -1,4 +1,4 @@
-# Ralph Trades V4.0.3 Documentation Index
+# Ralph Trades V4.0.4 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -36,6 +36,23 @@ V4.0 adds live trading via Tradovate API, automated performance monitoring, and 
 **New Database Tables:** 6 tables (`winner_performance`, `sim_accounts`, `live_strategies`, `live_orders`, `live_positions`, `live_fills`)
 
 **Migration:** `scripts/migrate_v4-0_all.sql`
+
+---
+
+## V4.0.4 Live Trading Fixes (2026-02-16)
+
+Critical fixes for live trading deployment and dashboard accuracy.
+
+| Fix | Description |
+|-----|-------------|
+| **Winner Status Filter** | `winners-available` endpoint now includes `validated` winners (was only `discovered`, excluding 425+ refined strategies) |
+| **Score Display Fix** | Dashboard live page uses `apex_potential_score` (correct, 219.5) instead of `optimization_score` (pre-refinement, 70.6) |
+| **live_enabled Cleanup** | Disable endpoint now clears `winners.live_enabled` flag (previously left stale, showing wrong button in explorer) |
+| **Live Executor Service** | `ralph-live.service` is a **system-level** service (requires `sudo`), unlike other ralph services which are user-level |
+
+**Key files changed:** `api/src/index.ts`, `dashboard/src/app/live/strategies/page.tsx`
+
+**New service:** `ralph-live.service` — system-level systemd service for live strategy execution via Tradovate API. See RUNBOOK.md for operations.
 
 ---
 

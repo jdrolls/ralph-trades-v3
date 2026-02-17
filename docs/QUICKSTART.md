@@ -21,7 +21,7 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 | Metric | Value |
 |--------|-------|
-| Version | V4.0.2 (Per-Instrument Exploration Floor) |
+| Version | V4.0.4 (Live Trading Fixes) |
 | Total Strategies | 15 |
 | Timeframes Explored | 1m, 5m, 15m |
 | Engine Workers | 16 parallel |
@@ -240,9 +240,8 @@ cd dashboard && bun run tsc --noEmit
 |----------|---------|
 | `docs/INDEX.md` | **Documentation hub - start here** |
 | `docs/PROJECT_OVERVIEW.md` | Full architecture |
-| `docs/RUNBOOK.md` | Operations playbook |
+| `docs/RUNBOOK.md` | Operations playbook (includes live executor, deploy scripts) |
 | `docs/API_REFERENCE.md` | API endpoints |
 | `docs/DATABASE_REFERENCE.md` | Schema reference |
 | `docs/EXTENDING.md` | Adding strategies (single-TF, multi-TF) |
 | `AGENTS.md` | AI agent entry point |
-| `PLAN_v3-8.md` | Timeframe exploration plan (historical, see `docs/archive/plans/`) |

@@ -9,9 +9,12 @@ The **primary** field for filtering winners in/out of the system.
 | Value | Meaning |
 |-------|---------|
 | `discovered` | Newly found, passed initial filters |
-| `validated` | Passed robustness testing |
+| `validated` | Passed robustness/refinement testing |
+| `invalid_contract_size` | Contract size incompatible with instrument |
 | `disqualified` | Failed V3.5.1 criteria, excluded from leaderboard |
 | `deployed` | Exported to NinjaTrader |
+
+**Live trading filter (V4.0.4):** The `/api/live/winners-available` endpoint returns winners with `status IN ('discovered', 'validated')`. Both statuses represent viable strategies.
 
 **Use this field to exclude bad winners from queries.**
 

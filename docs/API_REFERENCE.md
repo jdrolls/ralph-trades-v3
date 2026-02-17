@@ -738,7 +738,9 @@ Get current live trading system status.
 ### GET /api/live/winners-available
 Get all winners eligible for live trading enablement.
 
-**Response:** Array of winners with their live-enabled status.
+**Filter (V4.0.4):** Returns winners where `status IN ('discovered', 'validated')`. Both statuses represent viable strategies. Excludes `disqualified` and `invalid_contract_size`.
+
+**Response:** Array of winners with their live-enabled status. Includes `apex_potential_score` (preferred for display) and `optimization_score` (pre-refinement fallback).
 
 ---
 
@@ -755,16 +757,23 @@ Enable a winner for live trading.
 {
   "sim_account_id": 1,
   "contract_size": 1.0,
-  "max_positions": 1,
-  "daily_loss_limit": 500,
+  "max_positions": null,
+  "daily_loss_limit": null,
   "max_drawdown": 2000
 }
 ```
+
+**Notes (V4.0.4):**
+- `max_positions` and `daily_loss_limit` are nullable — set to `null` for faithful execution (no additional risk limits beyond what the strategy backtested with)
+- `contract_size` defaults to the winner's backtest contract size
+- `max_drawdown` defaults to the winner's backtest max drawdown
 
 ---
 
 ### POST /api/live/strategies/:id/disable
 Disable a live strategy.
+
+**Behavior (V4.0.4):** Sets `live_strategies.is_enabled = FALSE` AND clears `winners.live_enabled = FALSE` for the associated winner. This ensures the explorer page shows the correct button state.
 
 ---
 

@@ -773,4 +773,6 @@ DROP TABLE IF EXISTS instruments_active_backup;
 | `winners` | `live_enabled` | Added BOOLEAN DEFAULT FALSE |
 | `instruments` | `tradovate_symbol` | Added VARCHAR(20) for Tradovate-specific symbols |
 
+**V4.0.4 Behavior:** When a live strategy is disabled via `POST /api/live/strategies/:id/disable`, both `live_strategies.is_enabled` AND `winners.live_enabled` are set to FALSE. This ensures the explorer page shows the correct button state.
+
 **Migration:** `scripts/migrate_v4-0_all.sql`

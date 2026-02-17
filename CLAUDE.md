@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Quick Start
 
-**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0.2 features, architecture, and common tasks.
+**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0.4 features, architecture, and common tasks.
 
 ## Build & Run Commands
 
@@ -71,7 +71,7 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 | `engine/src/learning/` | Thompson Sampling, Bayesian, Regime Detection |
 | `engine/src/core/apex.py` | Apex phase simulator |
 | `engine/src/tradovate/` | V4.0: Tradovate API (auth, client, contracts, data, trading, websocket) |
-| `engine/src/live/` | V4.0: Live execution (executor, risk manager, session) |
+| `engine/src/live/` | V4.0: Live execution (executor, risk manager, session). **System-level** service (`sudo systemctl` required) |
 | `engine/src/jobs/` | V4.0: Scheduled jobs (data_refresh, winner_reeval) |
 | `engine/src/monitoring/` | V4.0: Degradation detection |
 | `api/src/index.ts` | All 30+ REST endpoints including `/api/live/*` |
@@ -119,6 +119,10 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 6. **Dashboard Rebuilds** - Dashboard is a Next.js static build. Code changes are NOT visible until you run `bun run build` on the VPS AND restart the dashboard service. `bun` is not in PATH for non-interactive SSH — prefix with `export PATH=$HOME/.bun/bin:$PATH`.
 
+7. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `systemctl --user`). SSH piped sudo doesn't work due to password shell escaping — must run sudo commands manually on VPS.
+
+8. **Score Fields** - Always use `w.apex_potential_score` for display (post-refinement). `r.optimization_score` is the pre-refinement discovery score and may be significantly lower for refined winners.
+
 ## Deployment
 
 ```bash
@@ -127,11 +131,15 @@ rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclud
   --exclude '__pycache__' --exclude '.env' \
   ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
 
-# Rebuild dashboard (bun not in PATH for non-interactive SSH)
-ssh dora "export PATH=\$HOME/.bun/bin:\$PATH && cd ~/live/ralph-trades-v3/dashboard && bun run build"
+# Option A: Use deploy scripts (kill + restart individual services)
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
 
-# Restart ALL three services
+# Option B: Use systemd (restart all three user-level services)
 ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
+
+# Live executor (SYSTEM-LEVEL — requires sudo, must be run manually on VPS)
+# ssh dora then: sudo systemctl restart ralph-live
 ```
 
 **V4.0 Scheduled Jobs:**

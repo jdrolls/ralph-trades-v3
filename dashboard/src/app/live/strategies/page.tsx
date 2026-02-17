@@ -163,7 +163,7 @@ export default function StrategyManagement() {
                   <td className="px-4 py-2 font-medium text-ralph-text">{w.name}</td>
                   <td className="px-4 py-2 text-ralph-muted">{w.strategy_type_id}</td>
                   <td className="px-4 py-2 text-ralph-muted">{w.instrument_id}</td>
-                  <td className="px-4 py-2 text-right font-mono">{w.optimization_score?.toFixed(1)}</td>
+                  <td className="px-4 py-2 text-right font-mono">{(w.apex_potential_score ?? w.optimization_score)?.toFixed(1)}</td>
                   <td className="px-4 py-2 text-right font-mono">{w.sharpe_ratio?.toFixed(2)}</td>
                   <td className="px-4 py-2 text-center">
                     {w.is_live ? (

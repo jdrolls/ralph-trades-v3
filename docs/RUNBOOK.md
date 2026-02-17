@@ -255,15 +255,18 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(
 
 **V3.14.4 changed to USER-LEVEL systemd only.** The system-level service is DISABLED.
 
-### Service Architecture (V3.14.4+)
+### Service Architecture (V4.0.4+)
 
-| Service | Type | Workers | Memory |
-|---------|------|---------|--------|
-| `ralph-engine.service` | **user** | 16 | ~28GB |
-| `ralph-api.service` | user | N/A | ~60MB |
-| `ralph-dashboard.service` | user | N/A | ~200MB |
+| Service | Type | Workers | Memory | Control |
+|---------|------|---------|--------|---------|
+| `ralph-engine.service` | **user** | 16 | ~28GB | `systemctl --user` |
+| `ralph-api.service` | user | N/A | ~60MB | `systemctl --user` |
+| `ralph-dashboard.service` | user | N/A | ~200MB | `systemctl --user` |
+| `ralph-live.service` | **system** | 1 | ~200MB | `sudo systemctl` |
 
-> **⚠️ WARNING:** A system-level service exists at `/etc/systemd/system/ralph-engine.service` but is **DISABLED**. Do NOT use `sudo systemctl` for ralph-engine - it causes duplicate processes.
+> **⚠️ WARNING:** A system-level `ralph-engine.service` exists but is **DISABLED**. Do NOT use `sudo systemctl` for ralph-engine - it causes duplicate processes.
+>
+> **⚠️ NOTE:** `ralph-live.service` is the **only** service that requires `sudo`. See "Live Executor Service" section for details.
 
 ### Starting/Stopping Services
 
@@ -850,11 +853,13 @@ When deploying code changes:
 3. [ ] If schema changes: run SQL migrations
 4. [ ] If schema changes: `TRUNCATE optimizer_state`
 5. [ ] If Python deps changed: `cd engine && source .venv/bin/activate && pip install -e ".[dev]"`
-6. [ ] **Rebuild dashboard**: `export PATH=$HOME/.bun/bin:$PATH && cd ~/live/ralph-trades-v3/dashboard && bun run build`
-7. [ ] Restart ALL three services: `systemctl --user restart ralph-engine ralph-api ralph-dashboard`
-8. [ ] Verify engine: `ps aux | grep coordinator | grep -v grep | wc -l` → expect 17
-9. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
-10. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
+6. [ ] **Rebuild & restart API**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"` (or `systemctl --user restart ralph-api`)
+7. [ ] **Rebuild & restart dashboard**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"` (includes `bun run build`)
+8. [ ] Restart engine if Python code changed: `systemctl --user restart ralph-engine`
+9. [ ] If live executor code changed: `sudo systemctl restart ralph-live` (must run manually on VPS — SSH sudo doesn't work)
+10. [ ] Verify engine: `ps aux | grep coordinator | grep -v grep | wc -l` → expect 17
+11. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
+12. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
 
 **CRITICAL rsync notes:**
 - **ALWAYS exclude `.env`** from rsync — VPS has its own credentials (Tradovate API keys, etc.)
@@ -1075,6 +1080,89 @@ ssh dora "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSW
 # Restart engine
 systemctl --user start ralph-engine
 ```
+
+---
+
+## Deploy Scripts (V4.0.4+)
+
+Two convenience scripts for deploying API and dashboard changes after rsync:
+
+### deploy-api.sh
+Kills the existing API process and restarts it. No build step needed (Bun runs TypeScript directly).
+
+```bash
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+```
+
+### deploy-dashboard.sh
+Kills the existing dashboard process, runs `bun run build` (~60s), then starts the production server.
+
+```bash
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"
+```
+
+**Note:** These scripts are alternatives to `systemctl --user restart ralph-api/ralph-dashboard`. Use them when you need to ensure the old process is killed before starting fresh.
+
+---
+
+## Live Executor Service (V4.0.4+)
+
+The live executor runs enabled strategies against Tradovate's API in real-time.
+
+### Service Details
+
+| Property | Value |
+|----------|-------|
+| Service | `ralph-live.service` |
+| Type | **System-level** (requires `sudo`) |
+| Location | `/etc/systemd/system/ralph-live.service` |
+| Entry point | `python -m src.live` |
+| User | `administrator` |
+
+> **⚠️ CRITICAL:** Unlike all other ralph services (engine, API, dashboard) which are **user-level**, `ralph-live.service` is a **system-level** service. You MUST use `sudo systemctl` (not `systemctl --user`).
+
+### Commands
+
+```bash
+# Check status
+ssh dora "sudo systemctl status ralph-live"
+
+# Start/stop/restart
+ssh dora "sudo systemctl start ralph-live"
+ssh dora "sudo systemctl stop ralph-live"
+ssh dora "sudo systemctl restart ralph-live"
+
+# View logs
+ssh dora "sudo journalctl -u ralph-live -f"
+```
+
+### SSH Sudo Gotcha
+
+The sudo password contains special characters (`!`) that cause shell escaping issues when piped via SSH. **You must run sudo commands manually** — SSH piped sudo like `ssh dora "echo 'pass' | sudo -S ..."` won't work reliably.
+
+### When to Restart
+
+- After enabling/disabling strategies via the dashboard (executor caches strategies at startup)
+- After deploying code changes to `engine/src/live/`
+- If the executor exits cleanly with 0 enabled strategies (it won't auto-restart for clean exits)
+
+### Behavior
+
+1. Authenticates with Tradovate API (demo or live environment)
+2. Resolves current front-month contract symbols (e.g., `PLH6`)
+3. Loads all enabled strategies from `live_strategies JOIN winners`
+4. Runs strategies with their **original discovery parameters** (faithful execution)
+5. Generates signals on a 1-second tick loop
+6. Places orders via Tradovate REST API when signals trigger
+
+### Score & Parameter Semantics
+
+| Field | Use | Example |
+|-------|-----|---------|
+| `w.apex_potential_score` | Display score (preferred) | 219.5 |
+| `r.optimization_score` | Pre-refinement discovery score | 70.6 |
+| `w.parameters` | Original discovery params (used by executor) | `{sl_ticks:5, tp_ticks:72}` |
+| Refined params | Stored on refined_run, NOT used by executor | `{sl_ticks:6, tp_ticks:50}` |
 
 ---
 

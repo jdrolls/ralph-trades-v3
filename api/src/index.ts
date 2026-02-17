@@ -2156,7 +2156,13 @@ app.post('/api/live/strategies/:winnerId/enable', async (c) => {
 // POST /api/live/strategies/:id/disable - Disable a live strategy
 app.post('/api/live/strategies/:id/disable', async (c) => {
   const id = c.req.param('id');
+  // Get winner_id before disabling so we can clear live_enabled flag
+  const ls = await sql`SELECT winner_id FROM live_strategies WHERE id = ${id}`;
   await sql`UPDATE live_strategies SET is_enabled = FALSE, updated_at = NOW() WHERE id = ${id}`;
+  // Clear live_enabled flag on winner
+  if (ls.length > 0) {
+    await sql`UPDATE winners SET live_enabled = FALSE WHERE id = ${ls[0].winner_id}`;
+  }
   return c.json({ ok: true });
 });
 
@@ -2321,7 +2327,7 @@ app.get('/api/live/winners-available', async (c) => {
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     LEFT JOIN live_strategies ls ON ls.winner_id = w.id AND ls.is_enabled = TRUE
-    WHERE w.status = 'discovered'
+    WHERE w.status IN ('discovered', 'validated')
     ORDER BY r.optimization_score DESC
   `;
   return c.json(winners);

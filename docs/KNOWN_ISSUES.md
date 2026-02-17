@@ -7,6 +7,46 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### Stale live_enabled Flag on Strategy Disable (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** After disabling a live strategy, the explorer page still showed "Add to Live" as if the strategy wasn't live-eligible, or the live strategies page showed wrong button state.
+
+**Root Cause:** The disable endpoint (`POST /api/live/strategies/:id/disable`) only set `live_strategies.is_enabled = FALSE` but didn't clear `winners.live_enabled`. The explorer page reads `winners.live_enabled` to determine button state.
+
+**Fix:** Added `UPDATE winners SET live_enabled = FALSE WHERE id = ${ls[0].winner_id}` to the disable endpoint in `api/src/index.ts`.
+
+---
+
+### Score Discrepancy Between Live Page and Explorer (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** Live strategies page showed score 70.6 for a strategy that showed 219.5 on the explorer page.
+
+**Root Cause:** The live strategies page displayed `r.optimization_score` (the pre-refinement discovery-time score from the `runs` table) instead of `w.apex_potential_score` (the correct refined score from the `winners` table). For refined winners, these values differ significantly.
+
+**Fix:** Updated `dashboard/src/app/live/strategies/page.tsx` to use `(w.apex_potential_score ?? w.optimization_score)?.toFixed(1)`, preferring the winner's Apex score.
+
+**Key Learning:** Always prefer `w.apex_potential_score` over `r.optimization_score` for display. The optimization_score is a snapshot from discovery time; apex_potential_score is the authoritative score after refinement.
+
+---
+
+### Available Winners Excluded Validated Strategies (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** Only ~1,767 winners appeared on the live strategies page. 425 validated (refined) winners were missing, including high-scoring strategies like PL Neon Tiger (219.5).
+
+**Root Cause:** The `GET /api/live/winners-available` endpoint filtered `WHERE w.status = 'discovered'`, excluding winners that had been refined to `status = 'validated'`. Both statuses represent viable, tradeable strategies.
+
+**Fix:** Changed filter to `WHERE w.status IN ('discovered', 'validated')` in `api/src/index.ts`.
+
+**Key Learning:** Winner `status` values: `discovered` (initial), `validated` (refined/tested) — both are viable for live trading. Only `disqualified` and `invalid_contract_size` should be excluded.
+
+---
+
 ### Orphaned In-Progress Refinement Records (V4.0.3)
 
 **Status:** FIXED (2026-02-15)

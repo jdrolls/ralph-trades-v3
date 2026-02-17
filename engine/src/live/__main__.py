@@ -16,22 +16,26 @@ import logging
 import sys
 
 from src.live.executor import start_executor
-from src.utils.logging import configure_logging
 
 
 def main():
-    configure_logging()
+    # Configure stdlib logging so executor/tradovate modules output to stdout
+    # (systemd captures stdout → live-executor.log)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
     log = logging.getLogger(__name__)
 
     log.info("ralph_live_executor_starting")
-    print("Ralph Live Executor starting...", flush=True)
 
     try:
         asyncio.run(start_executor())
     except KeyboardInterrupt:
         log.info("ralph_live_executor_stopped_by_user")
     except Exception as e:
-        log.error("ralph_live_executor_fatal: error=%s", str(e))
+        log.error("ralph_live_executor_fatal: error=%s", str(e), exc_info=True)
         sys.exit(1)
 
 

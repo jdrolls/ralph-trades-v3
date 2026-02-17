@@ -2,9 +2,9 @@
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 4.0.3 (Stale Refinement Cleanup)
-> **Updated:** 2026-02-15
-> **Status:** DEPLOYED - V4.0.3 automatic stale refinement cleanup, per-instrument exploration floor, live trading via Tradovate, performance monitoring, nightly timers (verified working), 38 active instruments
+> **Version:** 4.0.4 (Live Trading Fixes)
+> **Updated:** 2026-02-16
+> **Status:** DEPLOYED - V4.0.4 live trading fixes (score display, winner status filter, live_enabled cleanup), live executor running via system-level systemd, per-instrument exploration floor, 38 active instruments
 
 ---
 
@@ -131,6 +131,14 @@ RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT=5000
 | `live_orders` | Complete order history |
 | `live_positions` | Position tracking (open and closed) |
 | `live_fills` | Individual fill details |
+
+### V4.0.4 Live Trading Fixes (2026-02-16)
+
+- **Winner status filter:** `winners-available` endpoint now includes `validated` winners (was `discovered` only, missing 425+ refined strategies)
+- **Score display:** Dashboard live page uses `apex_potential_score` instead of `optimization_score` (fixes 70.6 vs 219.5 discrepancy)
+- **live_enabled cleanup:** Disable endpoint clears `winners.live_enabled` flag (prevents stale button state in explorer)
+- **Live executor deployed:** `ralph-live.service` (system-level, `sudo systemctl`) running with Tradovate demo, faithful execution using original discovery parameters
+- **Deploy scripts:** `deploy-api.sh` and `deploy-dashboard.sh` for quick service restarts after rsync
 
 ### V4.0.1 Fixes (2026-02-15)
 
@@ -654,6 +662,7 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
+| **V4.0.4** | 2026-02-16 | Live trading fixes: winner status filter, score display, live_enabled cleanup, live executor deployment, deploy scripts |
 | **V4.0.3** | 2026-02-15 | Stale refinement cleanup: automatic reset of orphaned in_progress records on startup + periodic watchdog |
 | **V4.0** | 2026-02-14 | Live Trading via Tradovate API, performance monitoring, data refresh timers, 4 new dashboard pages, 6 new DB tables, 13 new API endpoints |
 | **V3.15.3** | 2026-02-09 | DB Schema Sync - 9/15 strategies had stale DB parameter_schema causing silent failures; keltner/bb_squeeze/stoch_pop/session_mom completely broken, va/mr/orb/donchian degraded, trend_mtf missing |

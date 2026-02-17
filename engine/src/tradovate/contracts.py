@@ -134,18 +134,15 @@ class ContractManager:
 
         if not contract:
             log.warning(
-                "contract_not_found",
-                symbol=symbol,
-                base=base_symbol,
+                "contract_not_found: symbol=%s base=%s",
+                symbol, base_symbol,
             )
             # Try without the year digit (some symbols differ)
             return {}
 
         log.debug(
-            "active_contract",
-            base=base_symbol,
-            contract=symbol,
-            contract_id=contract.get("id"),
+            "active_contract: base=%s contract=%s contract_id=%s",
+            base_symbol, symbol, contract.get("id"),
         )
         return contract
 
