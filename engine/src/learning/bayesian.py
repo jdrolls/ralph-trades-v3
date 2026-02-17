@@ -356,6 +356,7 @@ class OptimizerCache:
     V3.8: Supports timeframe exploration configuration.
     V3.11: Supports UCB acquisition function for more exploration.
     V3.14: Supports contract_size exploration for fractional contracts.
+    V4.0.4: Per-instrument contract sizes (only has-mini instruments get fractional).
     """
 
     def __init__(
@@ -366,6 +367,7 @@ class OptimizerCache:
         ucb_kappa: float = 2.576,
         enable_contract_size_exploration: bool = False,
         contract_sizes: List[float] = None,
+        instrument_contract_sizes: Optional[dict[str, List[float]]] = None,
     ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
         self.enable_timeframe_exploration = enable_timeframe_exploration
@@ -377,6 +379,8 @@ class OptimizerCache:
         # V3.14: Contract size exploration
         self.enable_contract_size_exploration = enable_contract_size_exploration
         self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
+        # V4.0.4: Per-instrument contract sizes override
+        self.instrument_contract_sizes = instrument_contract_sizes or {}
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -408,6 +412,9 @@ class OptimizerCache:
         if key in self.cache:
             return self.cache[key]
 
+        # V4.0.4: Use per-instrument contract sizes if available, else global default
+        sizes = self.instrument_contract_sizes.get(instrument_id, self.contract_sizes)
+
         optimizer = BayesianParamOptimizer(
             strategy_type_id=strategy_type_id,
             instrument_id=instrument_id,
@@ -418,7 +425,7 @@ class OptimizerCache:
             use_ucb_acquisition=self.use_ucb_acquisition,
             ucb_kappa=self.ucb_kappa,
             enable_contract_size_exploration=self.enable_contract_size_exploration,
-            contract_sizes=self.contract_sizes,
+            contract_sizes=sizes,
             tick_value=tick_value,
         )
 

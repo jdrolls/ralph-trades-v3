@@ -39,9 +39,9 @@ export default function StrategyManagement() {
     if (!search.trim()) return winners;
     const q = search.toLowerCase();
     return winners.filter(w =>
-      w.name.toLowerCase().includes(q) ||
-      w.strategy_type_id.toLowerCase().includes(q) ||
-      w.instrument_id.toLowerCase().includes(q)
+      (w.name ?? '').toLowerCase().includes(q) ||
+      (w.strategy_type_id ?? '').toLowerCase().includes(q) ||
+      (w.instrument_id ?? '').toLowerCase().includes(q)
     );
   }, [winners, search]);
 

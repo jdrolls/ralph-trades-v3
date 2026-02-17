@@ -45,21 +45,25 @@ class RiskManager:
         current_position: int,
         daily_pnl: float,
         total_pnl: float,
-        max_positions: int,
-        daily_loss_limit: float,
+        max_positions: Optional[int],
+        daily_loss_limit: Optional[float],
         max_drawdown: float,
     ) -> tuple[bool, str]:
         """Check if a strategy is allowed to trade.
 
         Returns:
             (can_trade, reason) - reason is empty if can_trade is True
+
+        Note: max_positions and daily_loss_limit are optional. When None,
+        those checks are skipped to allow faithful backtest execution.
+        Only max_drawdown (emergency shutoff) is always enforced.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
             return False, "emergency_disabled"
 
-        # Strategy daily loss limit
-        if daily_pnl <= -daily_loss_limit:
+        # Strategy daily loss limit (skip if not set — faithful execution)
+        if daily_loss_limit is not None and daily_pnl <= -daily_loss_limit:
             log.warning(
                 "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
                 strategy_id,
@@ -68,8 +72,8 @@ class RiskManager:
             )
             return False, "daily_loss_limit"
 
-        # Strategy position limit
-        if abs(current_position) >= max_positions:
+        # Strategy position limit (skip if not set — faithful execution)
+        if max_positions is not None and abs(current_position) >= max_positions:
             return False, "max_positions"
 
         # Catastrophic drawdown - emergency disable

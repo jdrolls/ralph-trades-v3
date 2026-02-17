@@ -21,6 +21,7 @@ from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.risk import RiskManager, RiskLimits
 from src.live.session import SessionConfig, get_session_config
+from src.config import MINI_INSTRUMENT_MAP
 from src.tradovate.auth import TradovateAuth
 from src.tradovate.client import TradovateClient
 from src.tradovate.contracts import ContractManager
@@ -44,8 +45,8 @@ class LiveStrategy:
     sim_account_id: int
     tradovate_account_id: int
     contract_size: float = 1.0
-    max_positions: int = 1
-    daily_loss_limit: float = 500.0
+    max_positions: Optional[int] = None
+    daily_loss_limit: Optional[float] = None
     max_drawdown: float = 2000.0
     session: Optional[SessionConfig] = None
 
@@ -58,6 +59,11 @@ class LiveStrategy:
 
     # Tradovate contract ID (resolved at startup)
     contract_id: Optional[int] = None
+
+    # V4.0.4: Translated instrument/quantity for fractional contract sizes
+    # When contract_size < 1.0 on a has-mini instrument, we trade the mini instead
+    live_instrument_id: Optional[str] = None
+    live_quantity: Optional[int] = None
 
 
 class StrategyExecutor:
@@ -128,8 +134,8 @@ class StrategyExecutor:
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=row.tradovate_account_id,
                 contract_size=float(row.contract_size or 1.0),
-                max_positions=row.max_positions or 1,
-                daily_loss_limit=float(row.daily_loss_limit or 500),
+                max_positions=row.max_positions,  # None = no limit (faithful execution)
+                daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
                 max_drawdown=float(row.max_drawdown or 2000),
                 session=session,
                 current_position=row.current_position or 0,
@@ -137,8 +143,28 @@ class StrategyExecutor:
                 total_pnl=float(row.total_pnl or 0),
             )
 
-            # Resolve Tradovate contract ID
-            contract_id = await self.contracts.get_contract_id(strat.instrument_id)
+            # V4.0.4: Translate fractional contract_size to mini instrument
+            if strat.contract_size < 1.0 and strat.instrument_id in MINI_INSTRUMENT_MAP:
+                mini_id = MINI_INSTRUMENT_MAP[strat.instrument_id]
+                mini_qty = int(round(strat.contract_size * 10))
+                if mini_qty > 0:
+                    strat.live_instrument_id = mini_id
+                    strat.live_quantity = mini_qty
+                    log.info(
+                        "instrument_translated: strategy_id=%d %s x%.1f → %s x%d",
+                        strat.id, strat.instrument_id, strat.contract_size,
+                        mini_id, mini_qty,
+                    )
+                else:
+                    log.error(
+                        "invalid_mini_quantity: strategy_id=%d contract_size=%f → qty=0, skipping",
+                        strat.id, strat.contract_size,
+                    )
+                    continue
+
+            # Resolve Tradovate contract ID (use translated instrument if applicable)
+            resolve_instrument = strat.live_instrument_id or strat.instrument_id
+            contract_id = await self.contracts.get_contract_id(resolve_instrument)
             strat.contract_id = contract_id
 
             self.strategies.append(strat)
@@ -219,7 +245,14 @@ class StrategyExecutor:
             return
 
         action = signal["action"]
-        quantity = int(strategy.contract_size)
+        # V4.0.4: Use translated quantity if available (fractional → mini)
+        quantity = strategy.live_quantity or int(strategy.contract_size)
+        if quantity <= 0:
+            log.error(
+                "zero_quantity: strategy_id=%d contract_size=%f — skipping",
+                strategy.id, strategy.contract_size,
+            )
+            return
         tp_ticks = int(strategy.parameters.get("tp_ticks", 0))
         sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
 
@@ -310,10 +343,10 @@ class StrategyExecutor:
                 {
                     "sid": strategy.id,
                     "oid": order_id,
-                    "sym": strategy.instrument_id,
+                    "sym": strategy.live_instrument_id or strategy.instrument_id,
                     "act": signal["action"],
                     "otype": "Bracket" if "tp_ticks" in strategy.parameters else "Market",
-                    "qty": int(strategy.contract_size),
+                    "qty": strategy.live_quantity or int(strategy.contract_size),
                     "status": status,
                     "reason": signal.get("reason", ""),
                 },

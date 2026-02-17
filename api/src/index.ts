@@ -29,7 +29,7 @@ app.get('/api/stats', async (c) => {
       (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
       (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
       (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
-      (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
+      (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30 AND status != 'invalid_contract_size') as apex_winners,
       (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
       (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
   `;
@@ -1079,6 +1079,7 @@ async function getApexWinners(phase: number) {
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.apex_phase = ${phase} AND w.apex_pass_rate >= 0.30
+      AND w.status NOT IN ('disqualified', 'invalid_contract_size')
     ORDER BY w.apex_pass_rate DESC
     LIMIT 100
   `;
@@ -1344,7 +1345,7 @@ app.get('/api/leaderboard', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
-          AND w.status != 'disqualified'
+          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1395,7 +1396,7 @@ app.get('/api/leaderboard', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
-          AND w.status != 'disqualified'
+          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1652,7 +1653,7 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
         AND COALESCE(w.base_timeframe, '1m') = ${timeframe}
-        AND w.status != 'disqualified'
+        AND w.status NOT IN ('disqualified', 'invalid_contract_size')
         AND r.apex_potential_score IS NOT NULL
       ORDER BY r.apex_potential_score DESC
       LIMIT ${limit}
@@ -1817,7 +1818,7 @@ app.get('/api/stats/enhanced', async (c) => {
           (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
           (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
           (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
-          (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30) as apex_winners,
+          (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30 AND status != 'invalid_contract_size') as apex_winners,
           (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
           (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
           (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_score,
@@ -1851,6 +1852,7 @@ app.get('/api/stats/enhanced', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
+          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
         ORDER BY r.apex_potential_score DESC
         LIMIT 5
       `,
@@ -1889,7 +1891,7 @@ app.get('/api/stats/enhanced', async (c) => {
     const stats = await sql`
       SELECT 
         (SELECT COUNT(*) FROM runs) as total_runs,
-        (SELECT COUNT(*) FROM winners) as apex_winners,
+        (SELECT COUNT(*) FROM winners WHERE status != 'invalid_contract_size') as apex_winners,
         0 as runs_today
     `;
     return c.json({ ...stats[0], score_distribution: [], score_metadata: null, top_performers: [] });
@@ -2084,11 +2086,16 @@ app.get('/api/live/strategies', async (c) => {
   return c.json(strategies);
 });
 
+// V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)
+const HAS_MINI_INSTRUMENTS = new Set([
+  'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'GC.v.0', 'CL.v.0', 'NG.v.0',
+]);
+
 // POST /api/live/strategies/:winnerId/enable - Enable a winner for live trading
 app.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const winnerId = c.req.param('winnerId');
   const body = await c.req.json();
-  const { sim_account_id, contract_size = 1.0, max_positions = 1, daily_loss_limit = 500, max_drawdown = 2000 } = body;
+  const { sim_account_id, contract_size = 1.0, max_positions = null, daily_loss_limit = null, max_drawdown = 2000 } = body;
 
   if (!sim_account_id) {
     return c.json({ error: 'sim_account_id is required' }, 400);
@@ -2100,18 +2107,33 @@ app.post('/api/live/strategies/:winnerId/enable', async (c) => {
     return c.json({ error: 'Winner not found' }, 404);
   }
 
+  const instrumentId = winner[0].instrument_id;
+
+  // V4.0.4: Validate contract_size against instrument type
+  if (contract_size < 1.0 && !HAS_MINI_INSTRUMENTS.has(instrumentId)) {
+    return c.json({
+      error: `${instrumentId.replace('.v.0', '')} does not have a mini equivalent. Contract size must be >= 1.`
+    }, 400);
+  }
+  if (contract_size < 1.0 && HAS_MINI_INSTRUMENTS.has(instrumentId)) {
+    const miniQty = Math.round(contract_size * 10);
+    if (miniQty <= 0) {
+      return c.json({ error: `Contract size ${contract_size} translates to 0 mini contracts. Minimum is 0.1.` }, 400);
+    }
+  }
+
   const conflict = await sql`
     SELECT ls.id, w.name as winner_name
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     WHERE ls.sim_account_id = ${sim_account_id}
       AND ls.is_enabled = TRUE
-      AND w.instrument_id = ${winner[0].instrument_id}
+      AND w.instrument_id = ${instrumentId}
   `;
 
   if (conflict.length > 0) {
     return c.json({
-      error: `Conflict: ${conflict[0].winner_name} is already trading ${winner[0].instrument_id} on this account`
+      error: `Conflict: ${conflict[0].winner_name} is already trading ${instrumentId} on this account`
     }, 409);
   }
 
@@ -2294,7 +2316,7 @@ app.get('/api/live/winners-available', async (c) => {
     SELECT w.id, w.name, w.strategy_type_id, w.instrument_id, w.parameters,
            w.sharpe_ratio, w.apex_potential_score, w.profit_factor,
            w.apex_phase, w.apex_pass_rate, w.live_enabled,
-           r.optimization_score, r.base_timeframe, r.contract_size,
+           r.optimization_score, r.base_timeframe, r.contract_size, r.max_drawdown,
            CASE WHEN ls.id IS NOT NULL THEN TRUE ELSE FALSE END as is_live
     FROM winners w
     JOIN runs r ON r.id = w.run_id

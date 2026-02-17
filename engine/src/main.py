@@ -27,7 +27,7 @@ import structlog
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import get_settings
+from src.config import get_settings, HAS_MINI_INSTRUMENTS
 from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
 from src.utils.trading_calendar import count_trading_days
@@ -151,10 +151,15 @@ class RalphEngine:
         # V3.8: Initialize optimizer cache with timeframe exploration settings
         # V3.11: Added UCB acquisition function for more exploration
         # V3.14: Added contract_size exploration
+        # V4.0.4: Per-instrument contract sizes (only has-mini instruments get fractional)
         exploration_tfs = self.settings.ralph_exploration_timeframes.split(",")
         contract_sizes = [
             float(x) for x in self.settings.ralph_contract_sizes.split(",")
         ]
+        # Build per-instrument size map: has-mini gets full range, others get [1.0, 2.0]
+        instrument_contract_sizes: dict[str, list[float]] = {}
+        # Will be populated in load_instruments() once we know which instruments exist
+        self._all_contract_sizes = contract_sizes
         self.optimizer_cache = OptimizerCache(
             enable_timeframe_exploration=self.settings.ralph_timeframe_exploration,
             exploration_timeframes=exploration_tfs,
@@ -162,6 +167,7 @@ class RalphEngine:
             ucb_kappa=self.settings.ralph_ucb_kappa,
             enable_contract_size_exploration=self.settings.ralph_contract_size_exploration,
             contract_sizes=contract_sizes,
+            instrument_contract_sizes=instrument_contract_sizes,
         )
 
         self.regime_detector = create_default_detector()
@@ -259,6 +265,14 @@ class RalphEngine:
                 for i in instruments
             ]
             log.info("loaded_instruments", count=len(self.instruments))
+
+            # V4.0.4: Populate per-instrument contract sizes
+            # Has-mini instruments get the full range, all others get [1.0, 2.0]
+            for inst in self.instruments:
+                if inst["id"] in HAS_MINI_INSTRUMENTS:
+                    self.optimizer_cache.instrument_contract_sizes[inst["id"]] = self._all_contract_sizes
+                else:
+                    self.optimizer_cache.instrument_contract_sizes[inst["id"]] = [1.0, 2.0]
 
             # Load strategy types - convert to dicts
             strategies = (
@@ -2199,6 +2213,7 @@ class RalphEngine:
                     WITH candidate AS (
                         SELECT id FROM winners
                         WHERE refinement_status = 'pending'
+                          AND status NOT IN ('invalid_contract_size')
                         ORDER BY 
                             CASE apex_phase 
                                 WHEN 3 THEN 1 

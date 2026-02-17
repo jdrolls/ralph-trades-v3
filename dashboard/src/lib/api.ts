@@ -642,14 +642,13 @@ export interface AvailableWinner {
   optimization_score: number;
   base_timeframe: string;
   contract_size: number;
+  max_drawdown: number | null;
   is_live: boolean;
 }
 
 export interface EnableStrategyConfig {
   sim_account_id: number;
   contract_size?: number;
-  max_positions?: number;
-  daily_loss_limit?: number;
   max_drawdown?: number;
 }
 

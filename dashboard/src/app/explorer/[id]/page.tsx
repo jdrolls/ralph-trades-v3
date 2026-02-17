@@ -425,7 +425,7 @@ export default function ExplorerDetailPage() {
       {/* Enable Live Modal */}
       {showEnableModal && winner && (
         <EnableLiveModal
-          winner={{ id: winner.id, name: winner.name, contract_size: winner.contract_size }}
+          winner={{ id: winner.id, name: winner.name, contract_size: winner.contract_size, instrument_id: winner.instrument_id, max_drawdown: winner.max_drawdown }}
           accounts={accounts}
           onClose={() => setShowEnableModal(false)}
           onEnable={handleEnableLive}

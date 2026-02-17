@@ -196,6 +196,28 @@ def get_settings() -> Settings:
     return Settings()
 
 
+# V4.0.4: Per-Instrument Contract Size Configuration
+# Instruments that have a tradeable mini equivalent (10:1 ratio).
+# These can explore fractional sizes: [0.1, 0.2, 0.5, 1.0, 2.0]
+# All other instruments only get: [1.0, 2.0]
+HAS_MINI_INSTRUMENTS = {
+    "ES.v.0", "NQ.v.0", "YM.v.0", "RTY.v.0",
+    "GC.v.0", "CL.v.0", "NG.v.0",
+}
+
+# Mapping from full-size instrument → mini equivalent
+# Used by live executor to translate fractional contract_size to integer mini quantity
+MINI_INSTRUMENT_MAP = {
+    "ES.v.0": "MES.v.0",
+    "NQ.v.0": "MNQ.v.0",
+    "YM.v.0": "MYM.v.0",
+    "RTY.v.0": "M2K.v.0",
+    "GC.v.0": "MGC.v.0",
+    "CL.v.0": "MCL.v.0",
+    "NG.v.0": "MNG.v.0",
+}
+
+
 # V3.15: Per-Strategy Slippage Tiers
 # Maps order execution style to eta (volatility impact constant).
 # Scalpers use limit orders (~0 slippage), breakout strategies chase with market orders.

@@ -1,21 +1,54 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { SimAccountEntry, EnableStrategyConfig } from '@/lib/api';
 
+// V4.0.4: Instrument contract size categories
+const HAS_MINI_INSTRUMENTS = new Set([
+  'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'GC.v.0', 'CL.v.0', 'NG.v.0',
+]);
+
+const MINI_INSTRUMENT_MAP: Record<string, string> = {
+  'ES.v.0': 'MES', 'NQ.v.0': 'MNQ', 'YM.v.0': 'MYM', 'RTY.v.0': 'M2K',
+  'GC.v.0': 'MGC', 'CL.v.0': 'MCL', 'NG.v.0': 'MNG',
+};
+
 interface EnableLiveModalProps {
-  winner: { id: string; name?: string; contract_size?: number };
+  winner: { id: string; name?: string; contract_size?: number; instrument_id?: string; max_drawdown?: number | null };
   accounts: SimAccountEntry[];
   onClose: () => void;
   onEnable: (winnerId: string, config: EnableStrategyConfig) => void;
 }
 
 export default function EnableLiveModal({ winner, accounts, onClose, onEnable }: EnableLiveModalProps) {
+  const instrumentId = winner.instrument_id || '';
+  const hasMini = HAS_MINI_INSTRUMENTS.has(instrumentId);
+  const requiresInteger = !hasMini; // no-mini and is-mini instruments need integer sizes
+
   const [accountId, setAccountId] = useState(accounts[0]?.id || 0);
-  const [contractSize, setContractSize] = useState(winner.contract_size || 1);
-  const [maxPositions, setMaxPositions] = useState(1);
-  const [dailyLossLimit, setDailyLossLimit] = useState(500);
-  const [maxDrawdown, setMaxDrawdown] = useState(2000);
+  const [contractSize, setContractSize] = useState(() => {
+    const backtest = winner.contract_size || 1;
+    // If instrument requires integer and backtest was fractional, default to 1
+    if (requiresInteger && backtest < 1) return 1;
+    return backtest;
+  });
+  const [maxDrawdown, setMaxDrawdown] = useState(() => {
+    if (winner.max_drawdown && Math.abs(winner.max_drawdown) > 0) {
+      // Use backtest max drawdown (absolute value, rounded up to nearest 100)
+      return Math.ceil(Math.abs(winner.max_drawdown) / 100) * 100;
+    }
+    return 2000;
+  });
+
+  // V4.0.4: Compute mini translation info
+  const miniInfo = useMemo(() => {
+    if (!hasMini || contractSize >= 1.0) return null;
+    const miniSymbol = MINI_INSTRUMENT_MAP[instrumentId];
+    if (!miniSymbol) return null;
+    const miniQty = Math.round(contractSize * 10);
+    if (miniQty <= 0) return null;
+    return { symbol: miniSymbol, quantity: miniQty };
+  }, [hasMini, contractSize, instrumentId]);
 
   if (accounts.length === 0) {
     return (
@@ -68,37 +101,23 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
               type="number"
               value={contractSize}
               onChange={(e) => setContractSize(Number(e.target.value))}
-              min={0.1}
-              step={0.1}
+              min={requiresInteger ? 1 : 0.1}
+              step={requiresInteger ? 1 : 0.1}
               className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
             />
-            {winner.contract_size && (
+            {winner.contract_size && winner.contract_size < 1 && requiresInteger && (
+              <div className="text-xs text-yellow-400 mt-1">
+                Backtest used {winner.contract_size} contracts, but {instrumentId.replace('.v.0', '')} has no mini equivalent. Minimum is 1.
+              </div>
+            )}
+            {winner.contract_size && !requiresInteger && (
               <div className="text-xs text-ralph-muted mt-1">From backtest: {winner.contract_size}</div>
             )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-4">
-            <div>
-              <label className="block text-sm text-ralph-muted mb-1">Max Positions</label>
-              <input
-                type="number"
-                value={maxPositions}
-                onChange={(e) => setMaxPositions(Number(e.target.value))}
-                min={1}
-                className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
-              />
-            </div>
-            <div>
-              <label className="block text-sm text-ralph-muted mb-1">Daily Loss Limit</label>
-              <input
-                type="number"
-                value={dailyLossLimit}
-                onChange={(e) => setDailyLossLimit(Number(e.target.value))}
-                min={100}
-                step={100}
-                className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
-              />
-            </div>
+            {miniInfo && (
+              <div className="text-xs text-blue-400 mt-1">
+                = {miniInfo.quantity} {miniInfo.symbol} contract{miniInfo.quantity > 1 ? 's' : ''}
+              </div>
+            )}
           </div>
 
           <div>
@@ -111,12 +130,13 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
               step={500}
               className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
             />
+            {winner.max_drawdown && (
+              <div className="text-xs text-ralph-muted mt-1">From backtest: ${Math.abs(winner.max_drawdown).toLocaleString()}</div>
+            )}
           </div>
 
           <div className="text-xs text-ralph-muted bg-ralph-bg rounded p-3">
-            <strong>Session:</strong> Uses strategy&apos;s backtest session (RTH)
-            <br />
-            <strong>TP/SL:</strong> Uses strategy&apos;s parameters (no override)
+            Runs exactly as backtested — same session, TP/SL, and parameters. No additional risk limits imposed.
           </div>
         </div>
 
@@ -128,8 +148,6 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
             onClick={() => onEnable(winner.id, {
               sim_account_id: accountId,
               contract_size: contractSize,
-              max_positions: maxPositions,
-              daily_loss_limit: dailyLossLimit,
               max_drawdown: maxDrawdown,
             })}
             className="px-4 py-2 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"
