@@ -259,49 +259,81 @@ export default function AboutStrategy({ winner }: AboutStrategyProps) {
         )}
       </div>
 
-      {/* Apex Phase Context */}
+      {/* V5 Scoring Breakdown */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
         <button
           onClick={() => toggleSection('apex')}
           className="w-full flex items-center justify-between p-4 hover:bg-ralph-bg/50 transition-colors"
         >
           <h3 className="text-sm font-semibold text-ralph-text">
-            Apex Phase Breakdown
+            V5 Scoring Breakdown
           </h3>
           <span className="text-ralph-muted text-xs">
             {expandedSection === 'apex' ? '−' : '+'}
           </span>
         </button>
-        
+
         {expandedSection === 'apex' && (
           <div className="px-4 pb-4 border-t border-ralph-border/30">
             <div className="mt-3 space-y-4">
-              {(['phase1', 'phase2', 'phase3'] as const).map((phaseKey) => {
-                const phase = PHASE_TOOLTIPS[phaseKey];
-                const score = phaseKey === 'phase1' ? winner.phase1_score 
-                  : phaseKey === 'phase2' ? winner.phase2_score 
-                  : winner.phase3_score;
-                const avgDays = phaseKey === 'phase1' ? winner.apex_phase1_avg_days
-                  : phaseKey === 'phase2' ? winner.apex_phase2_avg_days
-                  : winner.apex_phase3_avg_days;
-                const passed = score !== null && score !== undefined && score >= 50;
-                
+              {/* V5 Formula */}
+              <div className="bg-ralph-bg rounded-lg p-3 text-center">
+                <span className="text-xs text-ralph-muted">V5 Score = </span>
+                <span className="text-xs text-blue-400 font-mono">60% Edge</span>
+                <span className="text-xs text-ralph-muted"> + </span>
+                <span className="text-xs text-green-400 font-mono">30% PA</span>
+                <span className="text-xs text-ralph-muted"> + </span>
+                <span className="text-xs text-purple-400 font-mono">10% Eval</span>
+                <span className="text-xs text-ralph-muted"> (× Apex filter)</span>
+              </div>
+
+              {([
+                {
+                  key: 'phase1' as const,
+                  label: 'Eval Pass Rate',
+                  getScore: () => winner.phase1_score,
+                  getAvgDays: () => winner.apex_phase1_avg_days,
+                  threshold: 50,
+                  format: (s: number) => `${s.toFixed(0)}%`,
+                },
+                {
+                  key: 'phase2' as const,
+                  label: 'PA Survival Rate',
+                  getScore: () => winner.phase2_score,
+                  getAvgDays: () => winner.apex_phase2_avg_days,
+                  threshold: 30,
+                  format: (s: number) => `${s.toFixed(1)}%`,
+                },
+                {
+                  key: 'phase3' as const,
+                  label: 'Payout Cycles',
+                  getScore: () => winner.phase3_score,
+                  getAvgDays: () => winner.apex_phase3_avg_days,
+                  threshold: 10,
+                  format: (s: number) => `${(s / 10).toFixed(1)} cycles`,
+                },
+              ]).map(({ key, label, getScore, getAvgDays, threshold, format }) => {
+                const phase = PHASE_TOOLTIPS[key];
+                const score = getScore();
+                const avgDays = getAvgDays();
+                const passed = score !== null && score !== undefined && score >= threshold;
+
                 return (
-                  <div key={phaseKey} className="border-b border-ralph-border/20 pb-3 last:border-0">
+                  <div key={key} className="border-b border-ralph-border/20 pb-3 last:border-0">
                     <div className="flex items-center justify-between mb-2">
                       <span className={`text-sm font-medium ${passed ? 'text-green-400' : 'text-ralph-muted'}`}>
-                        {passed ? '✓' : '○'} {phase.title}
+                        {passed ? '✓' : '○'} {label}
                       </span>
                       <span className={`text-sm font-mono ${passed ? 'text-green-400' : 'text-ralph-muted'}`}>
-                        {score?.toFixed(0) ?? '-'}%
+                        {score != null ? format(score) : '-'}
                       </span>
                     </div>
                     <p className="text-xs text-ralph-muted mb-2">{phase.description}</p>
                     <div className="flex flex-wrap gap-2 text-xs">
                       <span className="px-2 py-0.5 bg-ralph-bg rounded text-ralph-muted">
-                        Target: {phase.target}
+                        {phase.target}
                       </span>
-                      {avgDays && (
+                      {avgDays != null && (
                         <span className="px-2 py-0.5 bg-ralph-bg rounded text-ralph-muted">
                           Avg: {avgDays.toFixed(0)} days
                         </span>

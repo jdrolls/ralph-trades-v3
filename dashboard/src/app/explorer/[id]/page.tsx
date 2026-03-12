@@ -201,20 +201,20 @@ export default function ExplorerDetailPage() {
                 {winner.optimization_score?.toFixed(1) || winner.apex_potential_score?.toFixed(1) || '-'}
               </div>
               <div className="text-xs text-ralph-muted uppercase tracking-wide mt-1">
-                Apex Score
+                V5 Score
               </div>
               <div className="text-xs text-ralph-muted mt-1">
-                Range: 0-300
+                Range: 0-100
               </div>
             </div>
             
             <div className="h-16 w-px bg-ralph-border hidden lg:block" />
           </div>
 
-          {/* Phase Progress Bars */}
+          {/* V5 Scoring Bars */}
           <div className="flex-1 space-y-3">
             <div className="flex items-center gap-2">
-              <span className="text-xs text-ralph-muted w-20">Phase 1</span>
+              <span className="text-xs text-ralph-muted w-24">Eval Pass</span>
               <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-blue-500 transition-all duration-500"
@@ -226,7 +226,7 @@ export default function ExplorerDetailPage() {
               </span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="text-xs text-ralph-muted w-20">Phase 2</span>
+              <span className="text-xs text-ralph-muted w-24">PA Survival</span>
               <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-green-500 transition-all duration-500"
@@ -238,15 +238,15 @@ export default function ExplorerDetailPage() {
               </span>
             </div>
             <div className="flex items-center gap-2">
-              <span className="text-xs text-ralph-muted w-20">Phase 3</span>
+              <span className="text-xs text-ralph-muted w-24">Payout Cycles</span>
               <div className="flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
                 <div
                   className="h-full bg-purple-500 transition-all duration-500"
-                  style={{ width: `${Math.min(winner.phase3_score || 0, 100)}%` }}
+                  style={{ width: `${Math.min((winner.phase3_score || 0) * 10, 100)}%` }}
                 />
               </div>
               <span className="text-xs text-purple-400 font-mono w-12 text-right">
-                {winner.phase3_score?.toFixed(0) ?? '-'}%
+                {winner.phase3_score != null ? (winner.phase3_score / 10).toFixed(1) : '-'}
               </span>
             </div>
           </div>
@@ -255,8 +255,8 @@ export default function ExplorerDetailPage() {
           <div className="flex flex-col items-end gap-2">
             <PhaseIndicators
               phase1={(winner.phase1_score ?? 0) >= 50}
-              phase2={(winner.phase2_score ?? 0) >= 50}
-              phase3={(winner.phase3_score ?? 0) >= 50}
+              phase2={(winner.phase2_score ?? 0) >= 30}
+              phase3={(winner.phase3_score ?? 0) >= 10}
               showLabels
               size="lg"
             />
@@ -368,28 +368,28 @@ export default function ExplorerDetailPage() {
                 warning={(winner.total_trades ?? 0) < 100 ? 'Low sample size' : undefined}
               />
               <MetricRow
-                label="P1 Avg Days"
+                label="Eval Avg Days"
                 value={winner.apex_phase1_avg_days}
                 format="number"
                 decimals={1}
                 suffix="days"
-                tooltip="Average days to pass Phase 1 ($3k profit, no min days)"
+                tooltip="Average days to pass Apex evaluation (profit target + drawdown)"
               />
               <MetricRow
-                label="P2 Avg Days"
+                label="PA Avg Days"
                 value={winner.apex_phase2_avg_days}
                 format="number"
                 decimals={1}
                 suffix="days"
-                tooltip="Average days to pass Phase 2 ($3k profit, 8+ days, 30% consistency)"
+                tooltip="Average days before PA account failure or payout"
               />
               <MetricRow
-                label="P3 Avg Days"
+                label="PA Sim Days"
                 value={winner.apex_phase3_avg_days}
                 format="number"
                 decimals={1}
                 suffix="days"
-                tooltip="Average days to complete Phase 3 (365-day income simulation)"
+                tooltip="Total days in PA sustainability simulation"
               />
               <MetricRow
                 label="Contracts"

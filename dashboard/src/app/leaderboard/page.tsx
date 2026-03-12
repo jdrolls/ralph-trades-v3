@@ -99,6 +99,7 @@ export default function LeaderboardPage() {
   const [strategies, setStrategies] = useState<Array<{ id: string; name: string }>>([]);
   const [instruments, setInstruments] = useState<Array<{ id: string; symbol: string }>>([]);
   const [filters, setFilters] = useState({ strategy: '', instrument: '', status: '' });
+  const [showLegacy, setShowLegacy] = useState(false);
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
   const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
@@ -138,6 +139,7 @@ export default function LeaderboardPage() {
           order: sortConfig.order,
           min_score: advancedFilters.min_score,
           phase: categoryPhase,
+          ...(showLegacy ? { include_legacy: true } : {}),
         });
         setCategories(result.categories);
         setTotal(result.pagination.total);
@@ -154,6 +156,7 @@ export default function LeaderboardPage() {
           order: sortConfig.order,
           profit_period: profitPeriod,
           ...advancedFilters,
+          ...(showLegacy ? { include_legacy: 'true' } : {}),
         });
         setWinners(result.winners);
         setTotal(result.pagination.total);
@@ -163,7 +166,7 @@ export default function LeaderboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy]);
 
   useEffect(() => {
     loadData();
@@ -279,31 +282,31 @@ export default function LeaderboardPage() {
     },
     {
       key: 'phase1_score',
-      label: 'P1',
+      label: 'Eval',
       align: 'right',
       render: (value) => (
         <span className="font-mono text-blue-400">
-          {Number(value)?.toFixed(0) || '-'}
+          {Number(value)?.toFixed(0) || '-'}%
         </span>
       ),
     },
     {
       key: 'phase2_score',
-      label: 'P2',
+      label: 'PA',
       align: 'right',
       render: (value) => (
         <span className="font-mono text-green-400">
-          {Number(value)?.toFixed(0) || '-'}
+          {Number(value)?.toFixed(0) || '-'}%
         </span>
       ),
     },
     {
       key: 'phase3_score',
-      label: 'P3',
+      label: 'Payout',
       align: 'right',
       render: (value) => (
         <span className="font-mono text-purple-400">
-          {Number(value)?.toFixed(0) || '-'}
+          {value != null ? (Number(value) / 10).toFixed(1) : '-'}
         </span>
       ),
     },
@@ -367,16 +370,15 @@ export default function LeaderboardPage() {
 
   const tabs: { id: PhaseTab; label: string }[] = [
     { id: 'all', label: 'All' },
-    { id: '1', label: 'Phase 1+' },
-    { id: '2', label: 'Phase 2+' },
-    { id: '3', label: 'Phase 3' },
+    { id: '1', label: 'Eval Pass' },
+    { id: '2', label: 'PA Viable' },
+    { id: '3', label: 'Payout Ready' },
   ];
 
-  // V3.14.3: Removed "Combined" - users always want phase-specific strategies
   const categoryPhaseTabs: { id: CategoryPhase; label: string; tooltip: string }[] = [
-    { id: '1', label: 'P1 Sprint', tooltip: 'Phase 1 (Sprint): $3k profit, no min days - fastest path to funded' },
-    { id: '2', label: 'P2 PA Builder', tooltip: 'Phase 2 (PA Builder): $3k profit in 8+ days - consistency required' },
-    { id: '3', label: 'P3 Income', tooltip: 'Phase 3 (Income): 365-day survival - long-term income generation' },
+    { id: '1', label: 'Eval', tooltip: 'Eval Pass Rate: Probability of passing Apex evaluation (profit target + drawdown)' },
+    { id: '2', label: 'PA Survival', tooltip: 'PA Survival: Probability of surviving funded account with safety net + drawdown' },
+    { id: '3', label: 'Payouts', tooltip: 'Payout Cycles: Average number of completed payout withdrawal cycles' },
   ];
 
   const totalPages = Math.ceil(total / pageSize);
@@ -389,11 +391,23 @@ export default function LeaderboardPage() {
           <p className="text-ralph-muted mt-1">
             {viewMode === 'category' 
               ? 'Strategy categories grouped by type, instrument & timeframe'
-              : 'Individual strategy ranking by optimization score'
+              : 'Individual strategy ranking by V5 composite score'
             }
           </p>
         </div>
         
+        <div className="flex items-center gap-4">
+        {/* Show Legacy Toggle */}
+        <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
+          <span className="text-xs text-ralph-muted">Show Legacy</span>
+          <div
+            onClick={() => { setShowLegacy(!showLegacy); setPage(1); }}
+            className={`w-9 h-5 rounded-full transition-colors relative ${showLegacy ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
+          >
+            <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${showLegacy ? 'translate-x-4' : 'translate-x-0.5'}`} />
+          </div>
+        </label>
+
         {/* View Mode Toggle */}
         <div className="flex bg-ralph-bg rounded-lg p-1 border border-ralph-border">
           <button
@@ -422,6 +436,7 @@ export default function LeaderboardPage() {
             </svg>
             Individual
           </button>
+        </div>
         </div>
       </div>
 

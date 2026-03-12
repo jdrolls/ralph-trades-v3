@@ -9,9 +9,9 @@ interface PhaseIndicatorsProps {
 }
 
 const PHASE_CONFIG = [
-  { key: 'phase1', label: 'P1', fullLabel: 'Phase 1 (Sprint)', color: 'blue' },
-  { key: 'phase2', label: 'P2', fullLabel: 'Phase 2 (PA)', color: 'green' },
-  { key: 'phase3', label: 'P3', fullLabel: 'Phase 3 (Income)', color: 'purple' },
+  { key: 'phase1', label: 'EV', fullLabel: 'Eval Pass', color: 'blue' },
+  { key: 'phase2', label: 'PA', fullLabel: 'PA Survival', color: 'green' },
+  { key: 'phase3', label: 'ED', fullLabel: 'Market Edge', color: 'purple' },
 ] as const;
 
 export default function PhaseIndicators({
@@ -60,7 +60,7 @@ export default function PhaseIndicators({
       })}
       {showLabels && (
         <span className="ml-2 text-xs text-ralph-muted">
-          {[phase1 && 'P1', phase2 && 'P2', phase3 && 'P3'].filter(Boolean).join(' → ') || 'None'}
+          {[phase1 && 'Eval', phase2 && 'PA', phase3 && 'Edge'].filter(Boolean).join(' + ') || 'None'}
         </span>
       )}
     </div>
@@ -83,15 +83,16 @@ export function PhaseIndicatorsCompact({
     return <span className="text-gray-600 text-xs">-</span>;
   }
 
-  const colors = {
-    1: 'bg-blue-900/30 text-blue-400',
-    2: 'bg-green-900/30 text-green-400',
-    3: 'bg-purple-900/30 text-purple-400',
+  const labels = {
+    1: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
+    2: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
+    3: { class: 'bg-purple-900/30 text-purple-400', text: 'Edge' },
   };
+  const info = labels[highestPhase as 1 | 2 | 3];
 
   return (
-    <span className={`text-xs px-2 py-0.5 rounded font-mono ${colors[highestPhase as 1 | 2 | 3]}`}>
-      P{highestPhase}
+    <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>
+      {info.text}
     </span>
   );
 }

@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph Engine Daily Health Check
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/health-check.sh
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

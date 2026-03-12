@@ -26,6 +26,7 @@ from src.tradovate.auth import TradovateAuth
 from src.tradovate.client import TradovateClient
 from src.tradovate.contracts import ContractManager
 from src.tradovate.data import TradovateDataFetcher
+from src.tradovate.ibkr_feed import IBKRFeed
 from src.tradovate.trading import TradovateTrader
 
 log = logging.getLogger(__name__)
@@ -57,8 +58,12 @@ class LiveStrategy:
     last_signal_time: Optional[datetime] = None
     last_trade_date: Optional[date] = None
 
-    # Tradovate contract ID (resolved at startup)
+    # Tradovate contract ID and symbol (resolved at startup)
     contract_id: Optional[int] = None
+    contract_symbol: Optional[str] = None  # e.g., "NQH6" — required by Tradovate API
+
+    # Instrument config for P&L
+    point_value: float = 20.0  # Dollar value per point (NQ=20, GC=100, ES=50)
 
     # V4.0.4: Translated instrument/quantity for fractional contract sizes
     # When contract_size < 1.0 on a has-mini instrument, we trade the mini instead
@@ -84,7 +89,21 @@ class StrategyExecutor:
         self.client = TradovateClient(self.auth)
         self.trader = TradovateTrader(self.client)
         self.contracts = ContractManager(self.client)
-        self.fetcher = TradovateDataFetcher(self.client)
+        self.fetcher = TradovateDataFetcher(self.client)  # Kept for fallback/jobs
+
+        # V4.0.5: IBKR market data — replaces Tradovate WebSocket for live bar data
+        # IBKR provides data only; Tradovate handles order execution
+        self.md_feed = IBKRFeed()
+        self._md_feed_task: Optional[asyncio.Task] = None
+
+        # V4.0.5: Fill tracking — maps contract_id -> pending order info
+        self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
+        self._last_fill_check: float = 0.0
+        self._fill_check_interval: float = 10.0  # Check every 10 seconds
+
+        # Consecutive failure tracking — pause strategy after 3 failures
+        self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
+        self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
 
         # Risk manager
         self.risk = RiskManager(
@@ -109,13 +128,16 @@ class StrategyExecutor:
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
-                           ls.total_pnl
+                           ls.total_pnl, ls.last_trade_date, i.point_value
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                    JOIN instruments i ON i.id = w.instrument_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
                 """)
             ).fetchall()
+
+        today = datetime.now(ET).date()
 
         self.strategies = []
         for row in rows:
@@ -125,6 +147,20 @@ class StrategyExecutor:
                 trading_days=row.trading_days,
             )
 
+            # Reset daily_pnl if last trade was on a previous day
+            daily_pnl = float(row.daily_pnl or 0)
+            if row.last_trade_date and row.last_trade_date < today and daily_pnl != 0:
+                log.info(
+                    "startup_daily_pnl_reset: strategy_id=%d last_trade=%s daily_pnl=%.2f → 0",
+                    row.id, row.last_trade_date, daily_pnl,
+                )
+                daily_pnl = 0.0
+                with get_db() as db2:
+                    db2.execute(
+                        text("UPDATE live_strategies SET daily_pnl = 0 WHERE id = :id"),
+                        {"id": row.id},
+                    )
+
             strat = LiveStrategy(
                 id=row.id,
                 winner_id=str(row.winner_id),
@@ -132,14 +168,15 @@ class StrategyExecutor:
                 instrument_id=row.instrument_id,
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
-                tradovate_account_id=row.tradovate_account_id,
+                tradovate_account_id=int(row.tradovate_account_id),
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
                 max_drawdown=float(row.max_drawdown or 2000),
+                point_value=float(row.point_value or 20.0),
                 session=session,
                 current_position=row.current_position or 0,
-                daily_pnl=float(row.daily_pnl or 0),
+                daily_pnl=daily_pnl,
                 total_pnl=float(row.total_pnl or 0),
             )
 
@@ -162,10 +199,15 @@ class StrategyExecutor:
                     )
                     continue
 
-            # Resolve Tradovate contract ID (use translated instrument if applicable)
+            # Resolve Tradovate contract ID and symbol (use translated instrument if applicable)
             resolve_instrument = strat.live_instrument_id or strat.instrument_id
-            contract_id = await self.contracts.get_contract_id(resolve_instrument)
+            contract_id, contract_symbol = await self.contracts.get_contract_id_and_symbol(resolve_instrument)
             strat.contract_id = contract_id
+            strat.contract_symbol = contract_symbol
+            log.info(
+                "contract_resolved: strategy_id=%d instrument=%s contract_id=%s symbol=%s",
+                strat.id, resolve_instrument, contract_id, contract_symbol,
+            )
 
             self.strategies.append(strat)
 
@@ -188,29 +230,20 @@ class StrategyExecutor:
     async def generate_signal(self, strategy: LiveStrategy) -> Optional[dict]:
         """Generate a trading signal for a strategy.
 
+        V4.0.5: Reads bars from IBKR feed (via IB Gateway)
+        instead of Tradovate WebSocket.
+
         Uses the same strategy logic as backtesting - faithful execution.
         """
         module = self._get_strategy_module(strategy.strategy_type_id)
         if module is None:
             return None
 
-        # Fetch recent bar data
-        lookback_bars = 500  # Enough for most indicators
-        now = datetime.utcnow()
-        start = now - pd.Timedelta(hours=lookback_bars)
-
-        try:
-            df = await self.fetcher.fetch_bars(
-                strategy.instrument_id, start, now
-            )
-        except Exception as e:
-            log.error(
-                "data_fetch_failed: strategy=%s instrument=%s error=%s",
-                strategy.strategy_type_id,
-                strategy.instrument_id,
-                str(e),
-            )
+        # Read bars from the IBKR feed buffer
+        if not self.md_feed.is_ready(strategy.instrument_id):
             return None
+
+        df = self.md_feed.get_bars(strategy.instrument_id, limit=500)
 
         if df.empty or len(df) < 50:
             return None
@@ -275,6 +308,7 @@ class StrategyExecutor:
                 quantity=quantity,
                 take_profit_ticks=tp_ticks,
                 stop_loss_ticks=sl_ticks,
+                symbol=strategy.contract_symbol,
             )
         else:
             result = await self.trader.place_order(
@@ -283,6 +317,7 @@ class StrategyExecutor:
                 action=action,
                 order_type="Market",
                 quantity=quantity,
+                symbol=strategy.contract_symbol,
             )
 
         # Update state
@@ -298,7 +333,63 @@ class StrategyExecutor:
         self._save_strategy_state(strategy)
 
         # Record order in live_orders table
-        self._record_order(strategy, signal, result)
+        order_db_id = self._record_order(strategy, signal, result)
+
+        # Track pending order for fill checking
+        order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
+        if order_id and order_db_id:
+            self._pending_orders.append({
+                "order_db_id": order_db_id,
+                "tradovate_order_id": order_id,
+                "strategy": strategy,
+                "action": action,
+                "quantity": quantity,
+                "placed_at": datetime.utcnow(),
+            })
+
+        # Send Telegram notification
+        order_status = getattr(result, "status", "Unknown")
+        await self._notify_trade(strategy, signal, quantity, tp_ticks, sl_ticks, order_status)
+
+    async def _notify_trade(
+        self,
+        strategy: LiveStrategy,
+        signal: dict,
+        quantity: int,
+        tp_ticks: int,
+        sl_ticks: int,
+        order_status: str,
+    ) -> None:
+        """Send a Telegram notification about an executed trade."""
+        from src.config import get_settings
+
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        action = signal["action"]
+        emoji = "\U0001f7e2" if action == "Buy" else "\U0001f534"
+
+        msg = (
+            f"{emoji} <b>Ralph Trade Executed</b>\n\n"
+            f"<b>{action} {quantity}x {instrument}</b>\n"
+            f"Strategy: {strategy.strategy_type_id} (id={strategy.id})\n"
+            f"TP: {tp_ticks} ticks | SL: {sl_ticks} ticks\n"
+            f"Status: {order_status}\n"
+            f"Reason: {signal.get('reason', '')}"
+        )
+
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_notify_failed: %s", str(e))
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
@@ -323,8 +414,8 @@ class StrategyExecutor:
                 },
             )
 
-    def _record_order(self, strategy: LiveStrategy, signal: dict, result) -> None:
-        """Record an order in the live_orders table."""
+    def _record_order(self, strategy: LiveStrategy, signal: dict, result) -> Optional[int]:
+        """Record an order in the live_orders table. Returns the DB row id."""
         from sqlalchemy import text
 
         order_id = getattr(result, "order_id", 0) or getattr(
@@ -332,13 +423,16 @@ class StrategyExecutor:
         )
         status = getattr(result, "status", "Unknown")
 
+        error_msg = getattr(result, "error", None) or ""
+
         with get_db() as db:
-            db.execute(
+            row = db.execute(
                 text("""
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
-                     action, order_type, quantity, status, signal_reason)
-                    VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status, :reason)
+                     action, order_type, quantity, status, signal_reason, error_message)
+                    VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status, :reason, :err)
+                    RETURNING id
                 """),
                 {
                     "sid": strategy.id,
@@ -349,7 +443,487 @@ class StrategyExecutor:
                     "qty": strategy.live_quantity or int(strategy.contract_size),
                     "status": status,
                     "reason": signal.get("reason", ""),
+                    "err": error_msg[:500] if error_msg else None,
                 },
+            ).fetchone()
+            return row[0] if row else None
+
+    async def _check_fills(self) -> None:
+        """Check Tradovate for fill status using orderStrategy + fills APIs.
+
+        Uses strategy status as primary detection (no race condition — status
+        persists even after position closes), with fills API for actual prices.
+        Also recovers stuck orders from DB after executor restart.
+        """
+        import time as _time
+
+        now = _time.time()
+        if now - self._last_fill_check < self._fill_check_interval:
+            return
+        self._last_fill_check = now
+
+        # Collect all account IDs from strategies
+        account_ids = {s.tradovate_account_id for s in self.strategies}
+        if not account_ids:
+            return
+
+        # Fetch Tradovate data: order strategies, fills, and positions
+        all_tv_strategies: dict[int, dict] = {}  # strategyId -> strategy data
+        all_fills: list[dict] = []
+        all_positions: dict[tuple[int, int], dict] = {}  # (accountId, contractId) -> position
+
+        for account_id in account_ids:
+            try:
+                tv_strategies = await self.client.get_order_strategies(account_id)
+                for s in tv_strategies:
+                    all_tv_strategies[s["id"]] = s
+            except Exception as e:
+                log.warning("fill_check_strategy_error: account=%d error=%s", account_id, str(e))
+
+            try:
+                fills = await self.client.get_fills(account_id)
+                all_fills.extend(fills)
+            except Exception as e:
+                log.warning("fill_check_fills_error: account=%d error=%s", account_id, str(e))
+
+            try:
+                positions = await self.client.get_positions(account_id)
+                for p in positions:
+                    cid = p.get("contractId")
+                    if cid:
+                        all_positions[(account_id, cid)] = p
+            except Exception as e:
+                log.warning("fill_check_position_error: account=%d error=%s", account_id, str(e))
+
+        # Build fill lookup: orderId -> fill data
+        fill_by_order_id: dict[int, dict] = {f["orderId"]: f for f in all_fills if "orderId" in f}
+        # Also index by (contractId, action) for fallback matching
+        fills_by_contract: dict[int, list[dict]] = {}
+        for f in all_fills:
+            cid = f.get("contractId")
+            if cid:
+                fills_by_contract.setdefault(cid, []).append(f)
+
+        # 1. Check pending orders (just-placed, in memory) AND stuck DB orders
+        await self._process_order_updates(all_tv_strategies, fill_by_order_id, fills_by_contract)
+
+        # 2. Detect TP/SL exits via position check (fallback for edge cases)
+        strategies_with_pending = {o["strategy"].id for o in self._pending_orders}
+        for strategy in self.strategies:
+            if strategy.current_position == 0:
+                continue
+            if strategy.id in strategies_with_pending:
+                continue
+
+            key = (strategy.tradovate_account_id, strategy.contract_id)
+            pos = all_positions.get(key)
+
+            if pos is None or pos.get("netPos", 0) == 0:
+                # Try to get exit price from fills first
+                exit_price = self._find_exit_price(
+                    strategy, fills_by_contract.get(strategy.contract_id, [])
+                )
+                if not exit_price:
+                    instrument = strategy.live_instrument_id or strategy.instrument_id
+                    bars = self.md_feed.get_bars(instrument, limit=1)
+                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+
+                log.info(
+                    "tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.2f",
+                    strategy.id, strategy.current_position, exit_price,
+                )
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price)
+                strategy.current_position = 0
+                self._save_strategy_state(strategy)
+
+        # 3. Update current prices for all open positions
+        await self._update_position_prices()
+
+    async def _process_order_updates(
+        self,
+        tv_strategies: dict[int, dict],
+        fill_by_order_id: dict[int, dict],
+        fills_by_contract: dict[int, list[dict]],
+    ) -> None:
+        """Process fill updates for pending orders and stuck DB orders."""
+        from sqlalchemy import text
+
+        # Combine: in-memory pending orders + stuck DB orders
+        orders_to_check: list[dict] = []
+
+        # Add pending orders (from current session)
+        for pending in self._pending_orders:
+            orders_to_check.append({
+                "source": "pending",
+                "pending": pending,
+                "order_db_id": pending["order_db_id"],
+                "tradovate_order_id": pending["tradovate_order_id"],
+                "strategy": pending["strategy"],
+                "action": pending["action"],
+                "quantity": pending["quantity"],
+            })
+
+        # Add stuck orders from DB (handles restart recovery)
+        pending_db_ids = [o["order_db_id"] for o in self._pending_orders]
+        with get_db() as db:
+            stuck = db.execute(
+                text("""
+                    SELECT lo.id, lo.tradovate_order_id, lo.action, lo.quantity,
+                           lo.live_strategy_id, lo.contract_symbol
+                    FROM live_orders lo
+                    WHERE lo.status = 'ActiveStrategy'
+                    AND lo.tradovate_order_id IS NOT NULL
+                    AND NOT (lo.id = ANY(:pending_ids))
+                """),
+                {"pending_ids": pending_db_ids or [0]},
+            ).fetchall()
+
+        for row in stuck:
+            # Find the matching strategy
+            strategy = None
+            for s in self.strategies:
+                if s.id == row.live_strategy_id:
+                    strategy = s
+                    break
+
+            orders_to_check.append({
+                "source": "db_stuck",
+                "pending": None,
+                "order_db_id": row.id,
+                "tradovate_order_id": row.tradovate_order_id,
+                "strategy": strategy,
+                "action": row.action,
+                "quantity": row.quantity,
+            })
+
+        # Process each order
+        resolved_pending = []
+        for order in orders_to_check:
+            tv_id = order["tradovate_order_id"]
+            tv_strat = tv_strategies.get(tv_id)
+
+            if not tv_strat:
+                continue  # Not found on Tradovate — may be too old or different account
+
+            tv_status = tv_strat.get("status", "")
+
+            # Still active — nothing to do yet
+            if tv_status == "ActiveStrategy":
+                continue
+
+            # Strategy completed or failed — find fill data
+            if tv_status == "ExecutionFailed":
+                log.warning(
+                    "order_execution_failed: order_db_id=%d tv_id=%d",
+                    order["order_db_id"], tv_id,
+                )
+                self._update_order_status(order["order_db_id"], "Failed")
+                if order["source"] == "pending":
+                    resolved_pending.append(order["pending"])
+                    # Reverse the position change that was optimistically applied
+                    if order["strategy"]:
+                        strat = order["strategy"]
+                        if order["action"] == "Buy":
+                            strat.current_position -= order["quantity"]
+                        else:
+                            strat.current_position += order["quantity"]
+                        self._save_strategy_state(strat)
+
+                        # Track consecutive failures — pause after 3
+                        import time as _time
+                        fails = self._consecutive_failures.get(strat.id, 0) + 1
+                        self._consecutive_failures[strat.id] = fails
+                        if fails >= 3:
+                            pause_minutes = 30
+                            self._failure_pause_until[strat.id] = _time.time() + pause_minutes * 60
+                            log.error(
+                                "strategy_paused_consecutive_failures: strategy_id=%d failures=%d pause_minutes=%d",
+                                strat.id, fails, pause_minutes,
+                            )
+                continue
+
+            # Strategy completed (ExecutionInterrupted, etc.) — look for entry fill
+            contract_id = tv_strat.get("contractId")
+            entry_fill = fill_by_order_id.get(tv_id + 1)  # Entry order = strategy + 1
+
+            if not entry_fill and contract_id:
+                # Fallback: match by contractId + action + timestamp
+                tv_timestamp = tv_strat.get("timestamp", "")
+                entry_fill = self._find_matching_fill(
+                    fills_by_contract.get(contract_id, []),
+                    order["action"],
+                    tv_timestamp,
+                )
+
+            if entry_fill:
+                fill_price = float(entry_fill.get("price", 0))
+                fill_qty = int(entry_fill.get("qty", order["quantity"]))
+                fill_ts = entry_fill.get("timestamp", "")
+
+                log.info(
+                    "fill_detected: order_db_id=%d tv_id=%d price=%.2f qty=%d ts=%s",
+                    order["order_db_id"], tv_id, fill_price, fill_qty, fill_ts,
+                )
+
+                # Reset consecutive failure counter on success
+                if order["strategy"]:
+                    self._consecutive_failures[order["strategy"].id] = 0
+
+                self._update_order_fill(
+                    order["order_db_id"],
+                    fill_price=fill_price,
+                    quantity=fill_qty,
+                    fill_timestamp=fill_ts,
+                )
+                self._record_fill(order["order_db_id"], fill_price, fill_qty)
+
+                # Create position if strategy is known and this is a fresh detection
+                if order["strategy"] and order["source"] == "pending":
+                    self._create_position(order["strategy"], order, fill_price)
+
+                # Look for exit fill (opposite direction, later timestamp)
+                if contract_id:
+                    exit_action = "Sell" if order["action"] == "Buy" else "Buy"
+                    exit_fill = self._find_matching_fill(
+                        fills_by_contract.get(contract_id, []),
+                        exit_action,
+                        fill_ts,  # Must be after entry
+                    )
+                    if exit_fill and order["strategy"]:
+                        exit_price = float(exit_fill.get("price", 0))
+                        log.info(
+                            "exit_fill_detected: order_db_id=%d exit_price=%.2f",
+                            order["order_db_id"], exit_price,
+                        )
+                        self._close_position(order["strategy"], exit_price)
+                        order["strategy"].current_position = 0
+                        self._save_strategy_state(order["strategy"])
+            else:
+                # No fill found but strategy completed — mark as completed without fill
+                log.warning(
+                    "order_completed_no_fill: order_db_id=%d tv_id=%d tv_status=%s",
+                    order["order_db_id"], tv_id, tv_status,
+                )
+                self._update_order_status(order["order_db_id"], tv_status)
+
+            if order["source"] == "pending":
+                resolved_pending.append(order["pending"])
+
+        # Remove resolved pending orders
+        for p in resolved_pending:
+            if p in self._pending_orders:
+                self._pending_orders.remove(p)
+
+    def _find_matching_fill(
+        self, fills: list[dict], action: str, after_timestamp: str
+    ) -> Optional[dict]:
+        """Find a fill matching action that occurred after the given timestamp."""
+        for f in sorted(fills, key=lambda x: x.get("timestamp", "")):
+            if f.get("action") == action and f.get("timestamp", "") >= after_timestamp:
+                return f
+        return None
+
+    def _find_exit_price(self, strategy: LiveStrategy, fills: list[dict]) -> float:
+        """Try to find exit fill price from Tradovate fills data."""
+        if not fills:
+            return 0.0
+
+        # Exit is opposite of current position direction
+        exit_action = "Sell" if strategy.current_position > 0 else "Buy"
+        # Sort by timestamp descending — most recent fill is likely the exit
+        for f in sorted(fills, key=lambda x: x.get("timestamp", ""), reverse=True):
+            if f.get("action") == exit_action:
+                return float(f.get("price", 0))
+        return 0.0
+
+    def _update_order_fill(
+        self, order_db_id: int, fill_price: float, quantity: int,
+        fill_timestamp: str = "",
+    ) -> None:
+        """Update a live_order with fill information."""
+        from sqlalchemy import text
+
+        # Use Tradovate fill timestamp if available, otherwise NOW()
+        if fill_timestamp:
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        UPDATE live_orders
+                        SET status = 'Filled', avg_fill_price = :price,
+                            filled_quantity = :qty, filled_at = CAST(:ts AS timestamptz)
+                        WHERE id = :id AND status != 'Filled'
+                    """),
+                    {"id": order_db_id, "price": fill_price, "qty": quantity, "ts": fill_timestamp},
+                )
+        else:
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        UPDATE live_orders
+                        SET status = 'Filled', avg_fill_price = :price,
+                            filled_quantity = :qty, filled_at = NOW()
+                        WHERE id = :id AND status != 'Filled'
+                    """),
+                    {"id": order_db_id, "price": fill_price, "qty": quantity},
+                )
+
+    def _update_order_status(self, order_db_id: int, status: str) -> None:
+        """Update a live_order status (e.g., Failed, Cancelled)."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            db.execute(
+                text("UPDATE live_orders SET status = :status WHERE id = :id"),
+                {"id": order_db_id, "status": status},
+            )
+
+    def _record_fill(self, order_db_id: int, price: float, quantity: int) -> None:
+        """Record a fill in the live_fills table."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            db.execute(
+                text("""
+                    INSERT INTO live_fills (live_order_id, quantity, price, filled_at)
+                    VALUES (:oid, :qty, :price, NOW())
+                """),
+                {"oid": order_db_id, "qty": quantity, "price": price},
+            )
+
+    def _create_position(self, strategy: LiveStrategy, order_info: dict, fill_price: float) -> None:
+        """Create a live_positions record for an opened position.
+
+        Checks for existing open position to avoid duplicates.
+        """
+        from sqlalchemy import text
+
+        # Avoid duplicate positions
+        with get_db() as db:
+            existing = db.execute(
+                text("""
+                    SELECT id FROM live_positions
+                    WHERE live_strategy_id = :sid AND closed_at IS NULL
+                    LIMIT 1
+                """),
+                {"sid": strategy.id},
+            ).fetchone()
+
+            if existing:
+                return  # Position already exists
+
+        quantity = order_info["quantity"]
+        if order_info["action"] == "Sell":
+            quantity = -quantity
+
+        with get_db() as db:
+            db.execute(
+                text("""
+                    INSERT INTO live_positions
+                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, opened_at)
+                    VALUES (:sid, :sym, :qty, :price, NOW())
+                """),
+                {
+                    "sid": strategy.id,
+                    "sym": strategy.contract_symbol or strategy.instrument_id,
+                    "qty": quantity,
+                    "price": fill_price,
+                },
+            )
+
+    async def _update_position_prices(self) -> None:
+        """Update current prices and P&L for all open positions using IBKR market data."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            open_positions = db.execute(
+                text("""
+                    SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.avg_entry_price,
+                           lp.contract_symbol
+                    FROM live_positions lp
+                    WHERE lp.closed_at IS NULL
+                """)
+            ).fetchall()
+
+        if not open_positions:
+            return
+
+        for pos in open_positions:
+            # Find the strategy to get instrument_id and point_value
+            strategy = None
+            for s in self.strategies:
+                if s.id == pos.live_strategy_id:
+                    strategy = s
+                    break
+
+            if not strategy:
+                continue
+
+            # Get current price from IBKR feed
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            bars = self.md_feed.get_bars(instrument, limit=1)
+            if bars.empty:
+                continue
+
+            current_price = float(bars.iloc[-1]["Close"])
+            entry_price = float(pos.avg_entry_price)
+            quantity = pos.quantity  # Signed: positive=long, negative=short
+
+            # P&L: (current - entry) * quantity * point_value
+            # quantity is signed, so this works for both long and short
+            unrealized_pnl = (current_price - entry_price) * quantity * strategy.point_value
+
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET current_price = :cprice, unrealized_pnl = :upnl
+                        WHERE id = :id
+                    """),
+                    {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
+                )
+
+    def _close_position(self, strategy: LiveStrategy, exit_price: float) -> None:
+        """Close an open position and calculate realized P&L."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            pos = db.execute(
+                text("""
+                    SELECT id, quantity, avg_entry_price
+                    FROM live_positions
+                    WHERE live_strategy_id = :sid AND closed_at IS NULL
+                    ORDER BY opened_at DESC LIMIT 1
+                """),
+                {"sid": strategy.id},
+            ).fetchone()
+
+            if not pos:
+                return
+
+            entry_price = float(pos.avg_entry_price)
+            quantity = pos.quantity  # Signed
+
+            realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
+
+            db.execute(
+                text("""
+                    UPDATE live_positions
+                    SET closed_at = NOW(), realized_pnl = :rpnl,
+                        current_price = :eprice, unrealized_pnl = 0
+                    WHERE id = :id
+                """),
+                {"id": pos.id, "rpnl": round(realized_pnl, 2), "eprice": exit_price},
+            )
+
+            # Update strategy P&L
+            strategy.daily_pnl += realized_pnl
+            strategy.total_pnl += realized_pnl
+            self._save_strategy_state(strategy)
+
+            log.info(
+                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f",
+                strategy.id, entry_price, exit_price, realized_pnl,
             )
 
     async def run(self) -> None:
@@ -361,11 +935,19 @@ class StrategyExecutor:
             log.warning("no_live_strategies_enabled")
             return
 
+        # V4.0.5: Start IBKR market data connection
+        instruments = list({s.instrument_id for s in self.strategies})
+        self.md_feed.set_instruments(instruments)
+        self._md_feed_task = asyncio.create_task(self.md_feed.connect())
         log.info(
-            "executor_starting: strategies=%d tick_interval=%s",
+            "executor_starting: strategies=%d instruments=%s tick_interval=%s",
             len(self.strategies),
+            instruments,
             self.tick_interval,
         )
+
+        # Wait briefly for IBKR to connect and load historical bars
+        await asyncio.sleep(5)
 
         last_daily_reset = datetime.now(ET).date()
 
@@ -377,12 +959,16 @@ class StrategyExecutor:
                     self.risk.reset_daily()
                     for s in self.strategies:
                         s.daily_pnl = 0.0
+                        self._save_strategy_state(s)
                     last_daily_reset = today
 
                 # Update global risk state
                 total_pos = sum(abs(s.current_position) for s in self.strategies)
                 total_pnl = sum(s.daily_pnl for s in self.strategies)
                 self.risk.update_global_state(total_pos, total_pnl)
+
+                # V4.0.5: Check for fills and update positions/P&L
+                await self._check_fills()
 
                 for strategy in self.strategies:
                     # Check session
@@ -397,10 +983,18 @@ class StrategyExecutor:
                                 "session_close_flattening: strategy_id=%d",
                                 strategy.id,
                             )
+                            # Get current price before flattening for P&L calculation
+                            instrument = strategy.live_instrument_id or strategy.instrument_id
+                            bars = self.md_feed.get_bars(instrument, limit=1)
+                            exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+
                             await self.trader.flatten_position(
                                 strategy.tradovate_account_id,
                                 strategy.contract_id,
                             )
+                            # Close position in DB with realized P&L
+                            if exit_price > 0:
+                                self._close_position(strategy, exit_price)
                             strategy.current_position = 0
                             self._save_strategy_state(strategy)
                         continue
@@ -419,6 +1013,18 @@ class StrategyExecutor:
                     if not can_trade:
                         continue
 
+                    # Failure pause: skip if strategy has 3+ consecutive failures
+                    import time as _time
+                    pause_until = self._failure_pause_until.get(strategy.id, 0)
+                    if _time.time() < pause_until:
+                        continue
+
+                    # Trade cooldown: don't re-signal within 15s of last trade
+                    if strategy.last_signal_time:
+                        elapsed = (datetime.utcnow() - strategy.last_signal_time).total_seconds()
+                        if elapsed < 15:
+                            continue
+
                     # Generate signal
                     signal = await self.generate_signal(strategy)
                     if signal:
@@ -432,6 +1038,9 @@ class StrategyExecutor:
     async def stop(self) -> None:
         """Stop the execution loop."""
         self.running = False
+        await self.md_feed.stop()
+        if self._md_feed_task:
+            self._md_feed_task.cancel()
         await self.client.close()
         log.info("executor_stopped")
 

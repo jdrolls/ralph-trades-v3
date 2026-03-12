@@ -51,6 +51,12 @@ from src.core.apex import (
     calculate_optimization_target,
     PhaseWeights,
     ApexPhaseSimulator,
+    # V5.0: New Apex 4.0 scoring
+    evaluate_strategy_v5,
+    calculate_market_edge,
+    calculate_v5_score,
+    APEX_V4_ACCOUNTS,
+    APEX_V4_SUSPENDED,
 )
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester
@@ -844,34 +850,35 @@ class RalphEngine:
         p_down = res_down.get("net_profit", 0) if res_down else 0
         robust_profit = (p_base + p_up + p_down) / 3.0
 
-        # Robust Apex Score
-        # We need to evaluate Apex on all 3 to get a robust score
-        apex_scores = []
-
-        # Helper to get score from result
-        # V3.10: Use optimized Apex evaluation with early exit
-        def get_score(res, inst_id):
+        # V5.0: Robust V5 Score
+        # Evaluate V5 on all 3 jittered results and average
+        def get_v5_score(res, inst_id):
             if res and "trades" in res and not res["trades"].empty:
                 try:
-                    eval_res = evaluate_strategy_for_apex_v310(res["trades"], inst_id)
-                    return eval_res.get("potential_score", 0.0)
-                except:
+                    v5_res = evaluate_strategy_v5(
+                        res["trades"], inst_id,
+                        account_size=self.settings.ralph_apex_account_size,
+                        drawdown_type=self.settings.ralph_apex_drawdown_type,
+                    )
+                    return v5_res.get("v5_score", 0.0)
+                except Exception:
                     return 0.0
             return 0.0
 
-        score_base = get_score(base_result, instrument["id"])
-        score_up = get_score(res_up, instrument["id"])
-        score_down = get_score(res_down, instrument["id"])
+        score_base = get_v5_score(base_result, instrument["id"])
+        score_up = get_v5_score(res_up, instrument["id"])
+        score_down = get_v5_score(res_down, instrument["id"])
 
-        robust_apex_score = (score_base + score_up + score_down) / 3.0
+        robust_v5_score = (score_base + score_up + score_down) / 3.0
 
         # Update base result
         base_result["sharpe_ratio"] = robust_sharpe
         base_result["net_profit"] = robust_profit
         base_result["robustness_penalty_sharpe"] = s_base - robust_sharpe
 
-        # Store the robust apex potential score in the base result so main loop sees it
-        base_result["robust_apex_score"] = robust_apex_score
+        # Store robust scores for main loop
+        base_result["robust_apex_score"] = robust_v5_score
+        base_result["robust_v5_score"] = robust_v5_score
 
         return base_result
 
@@ -1348,6 +1355,18 @@ class RalphEngine:
             db.add(winner)
             db.commit()
 
+            # V5.0: Tag with rule_version if column exists
+            try:
+                db.execute(
+                    __import__("sqlalchemy").text(
+                        "UPDATE winners SET rule_version = 'v4.0' WHERE id = :wid"
+                    ),
+                    {"wid": str(winner.id)},
+                )
+                db.commit()
+            except Exception:
+                pass  # Column may not exist yet (pre-Phase 0 migration)
+
             log.info(
                 "winner_saved",
                 strategy=strategy_type["id"],
@@ -1359,7 +1378,9 @@ class RalphEngine:
                 profit_factor=result.get("profit_factor"),
                 tpd=result.get("trades_per_tradeable_day"),
                 apex_score=result.get("apex_potential_score"),
+                v5_score=result.get("optimization_score"),
                 contract_size=clean_params.get("contract_size", 1.0),
+                rule_version="v4.0",
             )
 
     def update_bandit_in_db(
@@ -1807,28 +1828,70 @@ class RalphEngine:
                     ctx.add("sharpe", round(result["sharpe_ratio"], 2))
                     ctx.add("profit", round(result["net_profit"], 2))
 
-                # 8b. Run Apex evaluation
+                # 8b. V5.0: Run market edge + Apex 4.0 evaluation
                 if "trades" in result and not result["trades"].empty:
                     try:
-                        # V3.10: Use optimized Apex evaluation with early exit
-                        apex_results = evaluate_strategy_for_apex_v310(
-                            trades_df=result["trades"],
+                        trades_df = result["trades"]
+
+                        # V5.0: New scoring pipeline
+                        v5_results = evaluate_strategy_v5(
+                            trades_df=trades_df,
                             instrument=instrument["id"],
                             base_contracts=1.0,
+                            account_size=self.settings.ralph_apex_account_size,
+                            drawdown_type=self.settings.ralph_apex_drawdown_type,
                         )
 
-                        # Add Apex metrics to result
-                        result["apex"] = apex_results
-                        result["apex_best_phase"] = apex_results["best_phase"]
-                        result["apex_best_pr"] = apex_results["best_pr"]
-                        # Use the robust score calculated in run_robust_backtest if available,
-                        # otherwise use the single run score
-                        result["apex_potential_score"] = result.get(
-                            "robust_apex_score", apex_results["potential_score"]
-                        )
+                        # Store V5 results
+                        result["v5"] = v5_results
+                        result["market_edge"] = v5_results["market_edge"]
 
-                        # V3.5: Calculate trades_per_tradeable_day
-                        trades_df = result["trades"]
+                        # Map V5 results to existing DB columns (reused with new semantics)
+                        result["optimization_score"] = v5_results["v5_score"]
+                        result["apex_potential_score"] = v5_results["pa"]["pa_score"]
+                        # phase1_score = eval pass rate × 100
+                        result["phase1_score"] = v5_results["eval"]["pass_rate_90d"] * 100
+                        # phase2_score = PA survival rate × 100
+                        result["phase2_score"] = v5_results["pa"]["survival_rate_90d"] * 100
+                        # phase3_score = PA avg payout cycles × 10
+                        result["phase3_score"] = v5_results["pa"]["avg_payout_cycles"] * 10
+
+                        # Map to legacy apex columns for DB storage
+                        result["apex_phase1_pr90"] = v5_results["eval"]["pass_rate_90d"]
+                        result["apex_phase2_pr90"] = v5_results["pa"]["survival_rate_90d"]
+                        result["apex_phase3_pr365"] = v5_results["pa"]["survival_rate_365d"]
+                        result["apex_best_phase"] = self.settings.ralph_apex_account_size
+                        result["apex_best_pr"] = v5_results["eval"]["pass_rate_90d"]
+                        result["apex_phase2_consistency_margin"] = v5_results["pa"]["consistency_violation_rate"]
+                        result["apex_phase3_mini_cycles"] = v5_results["pa"]["avg_payout_cycles"]
+
+                        # Legacy compatibility: build apex dict for save_run
+                        result["apex"] = {
+                            "phase1": {
+                                "pr90": v5_results["eval"]["pass_rate_90d"],
+                                "pr365": v5_results["eval"]["pass_rate_365d"],
+                                "contracts": 1.0,
+                                "avg_days": v5_results["eval"]["avg_days_to_pass"],
+                            },
+                            "phase2": {
+                                "pr90": v5_results["pa"]["survival_rate_90d"],
+                                "contracts": 1.0,
+                                "avg_days": 0,
+                                "consistency_margin": 1.0 - v5_results["pa"]["consistency_violation_rate"],
+                            },
+                            "phase3": {
+                                "pr365": v5_results["pa"]["survival_rate_365d"],
+                                "contracts": 1.0,
+                                "avg_days": 0,
+                                "mini_cycles_completed": v5_results["pa"]["avg_payout_cycles"],
+                                "consistency_margin": 1.0 - v5_results["pa"]["consistency_violation_rate"],
+                            },
+                            "best_phase": self.settings.ralph_apex_account_size,
+                            "best_pr": v5_results["eval"]["pass_rate_90d"],
+                            "potential_score": v5_results["pa"]["pa_score"],
+                        }
+
+                        # V5.0: Calculate trades_per_tradeable_day (still needed for filtering)
                         if not trades_df.empty and "CloseTime" in trades_df.columns:
                             trade_dates = pd.to_datetime(trades_df["CloseTime"])
                             backtest_start = trade_dates.min().date()
@@ -1843,77 +1906,37 @@ class RalphEngine:
                                 else 0.0
                             )
                             result["tradeable_days_in_backtest"] = tradeable_days
-                            result["trades_per_tradeable_day"] = (
-                                trades_per_tradeable_day
-                            )
+                            result["trades_per_tradeable_day"] = trades_per_tradeable_day
                         else:
-                            trades_per_tradeable_day = 1.0
                             result["tradeable_days_in_backtest"] = None
                             result["trades_per_tradeable_day"] = None
 
-                        # V3.4/V3.5: Calculate per-phase scores with frequency awareness
-                        phase_scores = calculate_all_phase_scores(
-                            apex_results, trades_per_tradeable_day
-                        )
-                        result["phase1_score"] = phase_scores["phase1"]
-                        result["phase2_score"] = phase_scores["phase2"]
-                        result["phase3_score"] = phase_scores["phase3"]
-                        # V3.5: Update apex_potential_score to use phase totals
-                        result["apex_potential_score"] = phase_scores["total"]
-
-                        # V3.4: Calculate DSR confidence and optimization score
+                        # DSR confidence (still useful for multiple testing correction)
                         n_global_trials = self.get_global_trials()
-                        sharpe_for_dsr = result.get("sharpe_ratio", 0) or 0
+                        sharpe_for_dsr = v5_results["market_edge"].get("sharpe", 0)
                         dsr_conf = get_dsr_confidence(n_global_trials, sharpe_for_dsr)
                         result["dsr_confidence"] = dsr_conf
+                        # Apply DSR to v5_score
+                        result["optimization_score"] *= dsr_conf
 
-                        # V3.8.1: Use configurable phase weights from environment
-                        weights = PhaseWeights(
-                            phase1=self.settings.ralph_phase1_weight,
-                            phase2=self.settings.ralph_phase2_weight,
-                            phase3=self.settings.ralph_phase3_weight,
-                        )
-                        weights.normalize()  # Ensure they sum to 1.0
-
-                        # V3.11: Calculate optimization score with phase gating
-                        result["optimization_score"] = calculate_optimization_target(
-                            phase_scores,
-                            weights,
-                            dsr_conf,
-                            phase_gate_threshold=self.settings.ralph_phase_gate_threshold,
-                        )
-
-                        # V3.11: Apply consistency penalty if enabled
-                        if self.settings.ralph_consistency_penalty_enabled:
-                            from src.core.apex import calculate_consistency_penalty
-
-                            consistency_penalty = calculate_consistency_penalty(
-                                result.get("trades")
-                            )
-                            result["consistency_penalty"] = consistency_penalty
-                            result["optimization_score"] *= consistency_penalty
-
-                        result["phase_weights"] = {
-                            "phase1": weights.phase1,
-                            "phase2": weights.phase2,
-                            "phase3": weights.phase3,
-                        }
+                        result["phase_weights"] = None  # No longer used in V5
 
                         log.debug(
-                            "apex_evaluated",
+                            "v5_evaluated",
                             strategy=strategy_type_id,
                             instrument=instrument["id"],
-                            best_phase=apex_results["best_phase"],
-                            best_pr=round(apex_results["best_pr"], 3),
-                            score=round(result["apex_potential_score"], 1),
-                            phase1=round(phase_scores["phase1"], 1),
-                            phase2=round(phase_scores["phase2"], 1),
-                            phase3=round(phase_scores["phase3"], 1),
+                            sharpe=round(v5_results["market_edge"]["sharpe"], 2),
+                            eval_pr=round(v5_results["eval"]["pass_rate_90d"], 3),
+                            pa_survival=round(v5_results["pa"]["survival_rate_90d"], 3),
+                            pa_cycles=round(v5_results["pa"]["avg_payout_cycles"], 1),
+                            v5_score=round(v5_results["v5_score"], 1),
                             opt_score=round(result["optimization_score"], 1),
                         )
                     except Exception as e:
-                        log.warning("apex_evaluation_failed", error=str(e))
+                        log.warning("v5_evaluation_failed", error=str(e))
                         result["apex"] = None
+                        result["v5"] = None
+                        result["market_edge"] = None
                         result["apex_best_phase"] = None
                         result["apex_best_pr"] = None
                         result["apex_potential_score"] = 0.0
@@ -1923,12 +1946,13 @@ class RalphEngine:
                         result["optimization_score"] = 0.0
                         result["dsr_confidence"] = 1.0
                         result["phase_weights"] = None
-                        # V3.14.1: Ensure tradeable_days is set even on exception
                         if "tradeable_days_in_backtest" not in result:
                             result["tradeable_days_in_backtest"] = 0
                             result["trades_per_tradeable_day"] = 0.0
                 else:
                     result["apex"] = None
+                    result["v5"] = None
+                    result["market_edge"] = None
                     result["apex_best_phase"] = None
                     result["apex_best_pr"] = None
                     result["apex_potential_score"] = 0.0
@@ -1938,46 +1962,42 @@ class RalphEngine:
                     result["optimization_score"] = 0.0
                     result["dsr_confidence"] = 1.0
                     result["phase_weights"] = None
-                    # V3.14.1: Ensure tradeable_days is set for no-trades case
                     result["tradeable_days_in_backtest"] = 0
                     result["trades_per_tradeable_day"] = 0.0
 
-                # 9. Evaluate - NEW: Use Apex pass rate as primary filter
+                # 9. V5.0: Evaluate using market edge + Apex viability
                 sharpe = result.get("sharpe_ratio", 0)
                 profit_factor = result.get("profit_factor", 0)
                 total_trades = result.get("total_trades", 0)
-                apex_best_pr = result.get("apex_best_pr", 0)
                 net_profit = result.get("net_profit", 0)
                 apex_score = result.get("apex_potential_score", 0)
                 trades_per_day = result.get("trades_per_tradeable_day", 0)
+                v5 = result.get("v5")
 
-                # V3.5.1 CRITERIA: Apex pass rate >= 50% AND profitable AND
-                # profit_factor > 1.2 AND trades_per_day > 0.5
-                # Fallback to old criteria if Apex evaluation failed
-                if apex_best_pr is not None and apex_best_pr > 0:
-                    # Enforce overall profitability
+                if v5 is not None:
+                    # V5.0 criteria: market edge + profitability
                     if net_profit <= 0:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
                     elif profit_factor < self.settings.winner_min_profit_factor:
                         passed = False
                         failure_reason = f"Low PF: {profit_factor:.2f} (min {self.settings.winner_min_profit_factor})"
-                    elif trades_per_day < self.settings.winner_min_trades_per_day:
+                    elif v5["market_edge"]["sharpe"] < 1.0:
                         passed = False
-                        failure_reason = f"Low TPD: {trades_per_day:.2f} (min {self.settings.winner_min_trades_per_day})"
+                        failure_reason = f"Low Sharpe: {v5['market_edge']['sharpe']:.2f}"
+                    elif not v5["eval"]["passes_eval"]:
+                        passed = False
+                        failure_reason = f"Eval fail: PR={v5['eval']['pass_rate_90d']:.2%}"
                     else:
-                        passed = apex_best_pr >= 0.50
-                        failure_reason = (
-                            None if passed else f"Low Apex PR: {apex_best_pr:.2%}"
-                        )
+                        passed = True
+                        failure_reason = None
                 else:
-                    # Fallback to traditional filters
+                    # Fallback to traditional filters (no V5 data)
                     passed = (
                         sharpe >= self.settings.engine_min_sharpe
                         and profit_factor >= self.settings.engine_min_profit_factor
                         and total_trades >= self.settings.engine_min_trades
                     )
-
                     failure_reason = None
                     if not passed:
                         if sharpe < self.settings.engine_min_sharpe:
@@ -2006,34 +2026,22 @@ class RalphEngine:
 
                 optimizer.record(params, optimization_score)
 
-                # V3.6.2: Phase-Weighted Bandit Success
-                # Only reward strategies that are viable for P2 OR P3, not just P1
-                # This prevents the bandit from converging on P1-only strategies
-                # V3.14.3: FIXED - Align bandit success with winner viability (OR logic)
-                apex_data = result.get("apex")
-                if apex_data and passed:
-                    p1_pr = apex_data.get("phase1", {}).get("pr90", 0) or 0
-                    p2_pr = apex_data.get("phase2", {}).get("pr90", 0) or 0
-                    p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
-
-                    # V3.14.3: Match the winner viability criteria exactly
-                    # A run is a "success" if it would qualify as a winner
-                    p1_viable = p1_pr >= 0.70  # Raised to match winner criteria
-                    p2_viable = p2_pr >= 0.30  # Lowered to match winner criteria
-                    p3_viable = p3_pr >= 0.30  # Lowered to match winner criteria
-
-                    # V3.14.3: Changed from AND to OR logic to match winner viability
-                    bandit_success = p1_viable or p2_viable or p3_viable
-
+                # V5.0: Bandit success = market edge + Apex viability
+                v5 = result.get("v5")
+                if v5 and passed:
+                    bandit_success = (
+                        v5["market_edge"]["sharpe"] >= 1.5
+                        and v5["eval"]["passes_eval"]
+                        and v5["pa"]["survival_rate_90d"] >= 0.30
+                    )
                     log.debug(
-                        "bandit_phase_check",
-                        p1_pr=round(p1_pr, 2),
-                        p2_pr=round(p2_pr, 2),
-                        p3_pr=round(p3_pr, 2),
+                        "v5_bandit_check",
+                        sharpe=round(v5["market_edge"]["sharpe"], 2),
+                        eval_pass=v5["eval"]["passes_eval"],
+                        pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
                         bandit_success=bandit_success,
                     )
                 else:
-                    # No apex data or didn't pass basic filters - use passed boolean
                     bandit_success = passed
 
                 self.bandit.update(
@@ -2056,27 +2064,18 @@ class RalphEngine:
                 # 11b. Increment global trials for DSR
                 self.increment_global_trials()
 
-                # 12. V3.6.2: Save winners only if they're viable for P2 or P3
-                # This prevents saving P1-only winners that will never work in PA/Income
-                apex_data = result.get("apex")
-                if passed and apex_data:
-                    p1_pr = apex_data.get("phase1", {}).get("pr90", 0) or 0
-                    p2_pr = apex_data.get("phase2", {}).get("pr90", 0) or 0
-                    p3_pr = apex_data.get("phase3", {}).get("pr365", 0) or 0
+                # 12. V5.0: Save winners with market edge + PA sustainability criteria
+                v5 = result.get("v5")
+                if passed and v5:
+                    # V5.0 winner criteria
+                    is_winner = (
+                        v5["eval"]["passes_eval"]
+                        and v5["pa"]["survival_rate_90d"] >= self.settings.ralph_min_pa_survival
+                        and v5["pa"]["avg_payout_cycles"] >= self.settings.ralph_min_pa_payouts
+                        and v5["market_edge"]["sharpe"] >= 1.5
+                    )
 
-                    # V3.6.2: Winner must pass P1 AND (P2 OR P3)
-                    # V3.13: Lowered P2/P3 threshold from 40% to 30% to allow
-                    # more scalping/grinder strategies through (they trade often
-                    # with small profits, which is better for consistency rules)
-                    # V3.14.2: Changed to P1 OR P2 OR P3, raised P1 threshold to 70%
-                    # This allows phase-specialized strategies while filtering weak P1-only
-                    p1_viable = p1_pr >= 0.70  # Raised from 50% to reduce P1-only flood
-                    p2_viable = p2_pr >= 0.30
-                    p3_viable = p3_pr >= 0.30
-
-                    is_apex_viable = p1_viable or p2_viable or p3_viable
-
-                    if is_apex_viable:
+                    if is_winner:
                         # V3.15.1: Walk-Forward Validation gate
                         wfv_passed = True
                         if self.settings.ralph_wfv_enabled:
@@ -2105,27 +2104,27 @@ class RalphEngine:
                                 "WINNER_FOUND",
                                 strategy=strategy_type_id,
                                 instrument=instrument["id"],
-                                sharpe=sharpe,
-                                p1_pr=round(p1_pr, 2),
-                                p2_pr=round(p2_pr, 2),
-                                p3_pr=round(p3_pr, 2),
+                                sharpe=round(v5["market_edge"]["sharpe"], 2),
+                                eval_pr=round(v5["eval"]["pass_rate_90d"], 3),
+                                pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
+                                pa_cycles=round(v5["pa"]["avg_payout_cycles"], 1),
+                                v5_score=round(v5["v5_score"], 1),
                                 wfv="passed"
                                 if self.settings.ralph_wfv_enabled
                                 else "disabled",
                             )
                     else:
                         log.debug(
-                            "winner_rejected_p2p3",
+                            "winner_rejected_v5",
                             strategy=strategy_type_id,
                             instrument=instrument["id"],
-                            p1_pr=round(p1_pr, 2),
-                            p2_pr=round(p2_pr, 2),
-                            p3_pr=round(p3_pr, 2),
-                            reason="P1 ok but P2/P3 < 40%",
+                            sharpe=round(v5["market_edge"]["sharpe"], 2),
+                            eval_pass=v5["eval"]["passes_eval"],
+                            pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
+                            pa_cycles=round(v5["pa"]["avg_payout_cycles"], 1),
                         )
                 elif passed:
-                    # Fallback for non-apex evaluation (shouldn't happen normally)
-                    # V3.15.1: WFV gate applies here too
+                    # Fallback for non-V5 evaluation
                     wfv_passed = True
                     if self.settings.ralph_wfv_enabled:
                         wfv_passed, wfv_info = self.walk_forward_validate(
@@ -2226,7 +2225,8 @@ class RalphEngine:
                         FOR UPDATE SKIP LOCKED
                     )
                     UPDATE winners w
-                    SET refinement_status = 'in_progress'
+                    SET refinement_status = 'in_progress',
+                        refinement_claimed_at = NOW()
                     FROM candidate c
                     WHERE w.id = c.id
                     RETURNING w.id, w.run_id, w.name, w.strategy_type_id, w.instrument_id,
@@ -2337,10 +2337,22 @@ class RalphEngine:
                     if not result or "sharpe_ratio" not in result:
                         continue
 
-                    # Calculate score (use optimization_score if available)
-                    score = result.get(
-                        "optimization_score", result.get("sharpe_ratio", 0)
-                    )
+                    # V5.0: Run V5 evaluation on refinement backtest
+                    score = 0.0
+                    if "trades" in result and not result["trades"].empty:
+                        try:
+                            v5_ref = evaluate_strategy_v5(
+                                result["trades"], instrument["id"],
+                                account_size=self.settings.ralph_apex_account_size,
+                                drawdown_type=self.settings.ralph_apex_drawdown_type,
+                            )
+                            score = v5_ref["v5_score"]
+                            result["optimization_score"] = score
+                            result["apex_potential_score"] = v5_ref["pa"]["pa_score"]
+                        except Exception:
+                            score = result.get("sharpe_ratio", 0)
+                    else:
+                        score = result.get("sharpe_ratio", 0)
 
                     results.append(
                         {

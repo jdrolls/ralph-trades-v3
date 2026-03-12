@@ -1,32 +1,32 @@
-# Ralph Trades V3 - Apex Edition
+# Ralph Trades V5.0 - Apex Edition
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-3.15.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.0.0-blue.svg)](CHANGELOG.md)
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 
 ---
 
-## What is Ralph V3?
+## What is Ralph V5?
 
-Ralph V3 is a **machine learning-powered strategy discovery engine** that automatically finds profitable futures trading strategies and validates them against **Apex Trader Funding** evaluation criteria.
+Ralph V5 is a **machine learning-powered strategy discovery engine** that automatically finds profitable futures trading strategies and validates them against **Apex Trader Funding V4.0** evaluation criteria, with live execution via Tradovate API.
 
 ### Key Innovation
 
-Unlike traditional backtesting systems, Ralph V3 evaluates every strategy against **real Apex Phase 1, 2, and 3 requirements**, ensuring discovered strategies are immediately deployable to funded accounts.
+V5 inverts the optimization objective: **optimize for risk-adjusted market edge first** (Sharpe/Sortino/MaxDD), then use Apex compliance as a boolean filter. Strategies are ranked by a composite score (60% edge + 30% PA sustainability + 10% eval pass rate) on a 0-100 scale.
 
-### Current Capabilities (V3.15.0)
+### Current Capabilities (V5.0)
 
-- **15 Strategies** (including 5 scalping strategies for Phase 2/3)
-- **27 Instruments** across 5 families (Indices, Metals, Energy, Currencies, Rates)
+- **15 Strategies** (including 5 scalping strategies)
+- **32 Active Instruments** across 5 families (6 metals suspended per Apex rules)
 - **7 Timeframes** (1m, 2m, 5m, 10m, 15m, 30m, 60m - all derived from 1m)
 - **~14 runs/minute** with 16 parallel workers (systemd managed)
-- **Numba JIT optimization** - 40x faster backtests, O(n) indicators
-- **Per-strategy slippage tiers** - Realistic execution modeling
-- **ATR expansion filters** - False breakout rejection in ranging markets
-- **Apex early-exit** - Losing strategies filtered in <1s
-- **Exploration/Exploitation balance** - V3.11 prevents strategy type monopoly
+- **V5 composite scoring** — 0-100 scale (edge-first, Apex as filter)
+- **Apex 4.0 rules** — simplified eval + PA gauntlet with EOD drawdown support
+- **Live trading** — Tradovate API execution with IBKR market data feed
+- **Numba JIT optimization** — 40x faster backtests, O(n) indicators
+- **Exploration/Exploitation balance** — prevents strategy type monopoly
 
 ---
 
@@ -48,14 +48,15 @@ Unlike traditional backtesting systems, Ralph V3 evaluates every strategy agains
 ### VPS Access
 
 ```bash
-# Check service status
-ssh dora "systemctl status ralph-engine && systemctl --user status ralph-api"
+# Engine (user-level - NO sudo)
+ssh dora "systemctl --user status ralph-engine"
+ssh dora "journalctl --user -u ralph-engine -n 50"
 
-# View logs
-ssh dora "journalctl -u ralph-engine -n 50"
+# API/Dashboard (user-level)
+ssh dora "systemctl --user status ralph-api ralph-dashboard"
 
-# Restart engine
-ssh dora "sudo systemctl restart ralph-engine"
+# Live executor (system-level - requires sudo)
+# ssh dora then: sudo systemctl status ralph-live
 ```
 
 ### Local Development
@@ -80,7 +81,7 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                     RALPH TRADES V3.15                          │
+│                     RALPH TRADES V5.0                           │
 ├─────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌─────────────┐    ┌─────────────┐    ┌─────────────────────┐  │
@@ -112,6 +113,9 @@ cd engine && source .venv/bin/activate && python -m src.main
 
 | Version | Date | Focus |
 |---------|------|-------|
+| **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul — edge-first scoring, 2-mode sim, metals suspension |
+| **V4.0.4** | 2026-02-16 | Live trading fixes, executor deployment |
+| **V4.0.0** | 2026-02-14 | Live trading via Tradovate API, performance monitoring |
 | **V3.15.0** | 2026-02-09 | Strategy Quality & Performance Sprint |
 | V3.14.7 | 2026-02-07 | Dashboard Worker Count Fix |
 | V3.14.0 | 2026-02-03 | Fractional Contract Sizing |

@@ -1,10 +1,10 @@
-# Ralph Trades V4.0 - AI Agent Entry Point
+# Ralph Trades V5.0 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 4.0.4 (Live Trading Fixes)
-> **Updated:** 2026-02-16
-> **Status:** DEPLOYED - V4.0.4 live trading fixes (score display, winner status filter, live_enabled cleanup), live executor running via system-level systemd, per-instrument exploration floor, 38 active instruments
+> **Version:** 5.0.0 (Apex 4.0 Engine Overhaul)
+> **Updated:** 2026-03-12
+> **Status:** DEPLOYED - V5.0 scoring system (edge-first composite 0-100), Apex 4.0 rules (simplified eval, PA gauntlet, EOD drawdown), legacy winners archived, fresh Thompson Sampling + Bayesian optimization, 32 active instruments (6 metals suspended)
 
 ---
 
@@ -20,8 +20,56 @@
 Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 1. **Discovers** profitable trading strategies via Thompson Sampling + Bayesian Optimization
-2. **Validates** against Apex Trader Funding's 3-phase evaluation criteria
-3. **Exports** winning strategies as NinjaTrader C# code for live trading
+2. **Validates** against Apex Trader Funding's V4.0 rules (simplified eval + PA sustainability gauntlet)
+3. **Ranks** by V5 composite score: 60% market edge + 30% PA sustainability + 10% eval pass rate (0-100 scale)
+4. **Executes** winning strategies live via Tradovate API with IBKR market data
+
+---
+
+## V5.0 — Apex 4.0 Engine Overhaul (2026-03-12)
+
+V5.0 is the most significant engine overhaul since V3.0. It adapts Ralph to Apex Trader Funding's "Version 4.0" rules (effective March 1, 2026) and inverts the optimization objective.
+
+### Core Changes
+
+| Change | V4.x (Old) | V5.0 (New) |
+|--------|-----------|------------|
+| **Optimization target** | Apex 3-phase pass rate (0-300) | Market edge first, Apex as filter |
+| **Scoring** | `apex_potential_score` (0-300, phase sum) | `optimization_score` (0-100, composite) |
+| **Score formula** | P1×100 + P2×100 + P3×100 | 60% edge + 30% PA + 10% eval |
+| **Apex phases** | 3 phases (Sprint, PA Builder, Income) | 2 modes (Eval + PA) |
+| **Eval rules** | Consistency rule, min days | No consistency, no min days |
+| **PA rules** | $800 mini-cycles, 30% consistency | Contract scaling, safety net, 50% consistency |
+| **Drawdown** | Intraday trailing only | Intraday OR End-of-Day option |
+| **Metals** | Active | Suspended (GC, SI, MGC, HG, PL, PA) |
+
+### V5 Score Field Mapping (DB Column Reuse)
+
+| DB Column | V4.x Meaning | V5.0 Meaning | Scale |
+|-----------|-------------|-------------|-------|
+| `optimization_score` | Pre-refinement discovery score | **V5 Composite Score** (primary display) | 0-100 |
+| `phase1_score` | Phase 1 Sprint pass rate | **Eval Pass Rate** × 100 | 0-100 |
+| `phase2_score` | Phase 2 PA Builder pass rate | **PA Sustainability** × 100 | 0-100 |
+| `phase3_score` | Phase 3 Income pass rate | **Payout Cycles** × 10 | 0-100 |
+| `apex_potential_score` | Weighted phase sum (0-300) | Legacy — still populated for backward compat | 0-300 |
+
+**IMPORTANT:** For V5 display, use `optimization_score` (0-100 composite). The old guidance to use `apex_potential_score` applies only to legacy/archived winners.
+
+### V5 Reset
+
+On 2026-03-12 17:26 UTC, the engine was reset for V5:
+- All pre-V5 winners archived (`status = 'archived'`, `rule_version = 'legacy'`)
+- `bandit_weights` and `optimizer_state` truncated for fresh learning
+- Stats/leaderboard queries filter to `run_timestamp >= '2026-03-12 17:26:00'`
+- Legacy winners accessible via `?include_legacy=true` API parameter or dashboard "Show Legacy" toggle
+
+### Apex 4.0 Rules Summary
+
+**Eval (replaces Phase 1):** Hit profit target ($3K on 50K), no min days, no consistency rule, 30-day expiration. Two drawdown types: Intraday Trailing (TDD) or End-of-Day (EOD).
+
+**PA (replaces Phase 2+3):** Contract scaling (start at half), safety net floor (permanent), 50% consistency rule, 5 qualifying trading days per payout ($250+ profit each on 100K), payout ladder caps.
+
+**Suspended instruments:** GC, SI, SIL, MGC, HG, PL (all metals banned on Apex, no return date). 32 active instruments.
 
 ---
 
@@ -615,13 +663,14 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 
 ---
 
-## Apex Trader Funding Phases
+## Apex Trader Funding Rules (V4.0 — March 2026)
 
-| Phase | Goal | Rules |
-|-------|------|-------|
-| **Phase 1 (Sprint)** | $3k profit fast | No min days, no consistency rule |
-| **Phase 2 (PA Builder)** | $3k in 8+ days | 30% consistency rule applies |
-| **Phase 3 (Income)** | 365-day survival | $800 mini-cycles, consistency rule |
+| Mode | Goal | Rules |
+|------|------|-------|
+| **Eval** | Hit profit target ($3K on 50K) | No min days, no consistency, 30-day expiration, TDD or EOD drawdown |
+| **PA** | Sustained profitability | Contract scaling (start half), safety net floor, 50% consistency, 5 qualifying days/payout |
+
+**Note:** The old 3-phase system (Sprint / PA Builder / Income) is replaced by the 2-mode system above. See `docs/RALPH_5.0_PRD.md` for full rule details.
 
 ---
 
@@ -662,6 +711,7 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
+| **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul: edge-first scoring (0-100 composite), 2-mode Apex sim (Eval+PA), EOD drawdown, legacy archive, metals suspension, fresh learning reset |
 | **V4.0.4** | 2026-02-16 | Live trading fixes: winner status filter, score display, live_enabled cleanup, live executor deployment, deploy scripts |
 | **V4.0.3** | 2026-02-15 | Stale refinement cleanup: automatic reset of orphaned in_progress records on startup + periodic watchdog |
 | **V4.0** | 2026-02-14 | Live Trading via Tradovate API, performance monitoring, data refresh timers, 4 new dashboard pages, 6 new DB tables, 13 new API endpoints |

@@ -1,0 +1,157 @@
+#!/bin/bash
+# Ralph Engine Daily Health Check
+# Runs via systemd timer, sends Telegram summary with alerts for anomalies.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
+ENV_FILE="$ENGINE_DIR/.env"
+
+# Load Telegram credentials from engine .env
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2-)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2-)
+fi
+
+if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+    echo "ERROR: Telegram credentials not found in $ENV_FILE"
+    exit 1
+fi
+
+export PGPASSWORD=ralph
+DB_ARGS="-h localhost -U ralph -d ralph -t -A -F|"
+
+run_query() {
+    psql $DB_ARGS -c "$1" 2>/dev/null | head -1 | tr -d ' '
+}
+
+# --- Collect metrics ---
+
+# 1. Service status
+ENGINE_ACTIVE=$(systemctl --user is-active ralph-engine 2>/dev/null || echo "inactive")
+PROCESS_COUNT=$(ps aux | grep 'coordinator --workers' | grep -v grep | wc -l)
+
+# 2. Run throughput (last 24h)
+THROUGHPUT=$(run_query "SELECT COUNT(*), COUNT(*) FILTER (WHERE is_refinement), COUNT(*) FILTER (WHERE NOT is_refinement) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours'")
+TOTAL_24H=$(echo "$THROUGHPUT" | cut -d'|' -f1)
+REFINEMENT_24H=$(echo "$THROUGHPUT" | cut -d'|' -f2)
+DISCOVERY_24H=$(echo "$THROUGHPUT" | cut -d'|' -f3)
+
+# 3. Refinement pipeline
+PIPELINE=$(run_query "SELECT COUNT(*) FILTER (WHERE refinement_status = 'pending'), COUNT(*) FILTER (WHERE refinement_status = 'in_progress'), COUNT(*) FILTER (WHERE refinement_status = 'completed'), COUNT(*) FROM winners")
+PENDING=$(echo "$PIPELINE" | cut -d'|' -f1)
+IN_PROGRESS=$(echo "$PIPELINE" | cut -d'|' -f2)
+COMPLETED=$(echo "$PIPELINE" | cut -d'|' -f3)
+TOTAL_WINNERS=$(echo "$PIPELINE" | cut -d'|' -f4)
+
+# 4. Workers producing runs (should be > 1)
+ACTIVE_WORKERS=$(run_query "SELECT COUNT(DISTINCT worker_id) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours'")
+
+# 5. Stale in-progress refinements (claimed > 4 hours ago)
+STALE_REFINEMENTS=$(run_query "SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress' AND refinement_claimed_at < NOW() - INTERVAL '4 hours'")
+
+# 6. Average runs per hour (last 24h)
+RUNS_PER_HOUR=$((${TOTAL_24H:-0} / 24))
+
+# 7. New winners discovered in last 24h
+NEW_WINNERS=$(run_query "SELECT COUNT(*) FROM winners WHERE created_at > NOW() - INTERVAL '24 hours'")
+
+# 8. Refinements completed in last 24h
+COMPLETED_24H=$(run_query "SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed' AND refinement_claimed_at > NOW() - INTERVAL '24 hours'")
+
+# 9. Memory usage
+MEM_INFO=$(systemctl --user status ralph-engine 2>/dev/null | grep -oP 'Memory: \K[0-9.]+G' | head -1 || echo "?")
+MEM_MAX=$(systemctl --user status ralph-engine 2>/dev/null | grep -oP 'max: \K[0-9.]+G' | head -1 || echo "?")
+
+# 10. Current mode
+MODE=$(python3 -c "import json; print(json.load(open('$ENGINE_DIR/state/mode.json')).get('mode','unknown'))" 2>/dev/null || echo "unknown")
+
+# 11. Current task
+CURRENT_TASK=$(python3 -c "import json; print(json.load(open('$ENGINE_DIR/state/status.json')).get('current_task','unknown'))" 2>/dev/null || echo "unknown")
+
+# 12. Top grid size from current task (detect explosion)
+GRID_CURRENT=""
+if [[ "$CURRENT_TASK" == *"/"* ]]; then
+    GRID_CURRENT=$(echo "$CURRENT_TASK" | grep -oP '\d+/\d+' | tail -1 || true)
+fi
+
+# --- Build alerts ---
+ALERTS=""
+
+if [[ "$ENGINE_ACTIVE" != "active" ]]; then
+    ALERTS="${ALERTS}ENGINE DOWN - service is ${ENGINE_ACTIVE}\n"
+fi
+
+if [[ "${PROCESS_COUNT:-0}" -lt 10 ]]; then
+    ALERTS="${ALERTS}LOW PROCESSES - only ${PROCESS_COUNT} (expect 17)\n"
+fi
+
+if [[ "${TOTAL_24H:-0}" -lt 100 ]]; then
+    ALERTS="${ALERTS}LOW THROUGHPUT - only ${TOTAL_24H} runs in 24h\n"
+fi
+
+if [[ "${RUNS_PER_HOUR:-0}" -lt 10 && "${TOTAL_24H:-0}" -gt 0 ]]; then
+    ALERTS="${ALERTS}SLOW PACE - ${RUNS_PER_HOUR} runs/hour\n"
+fi
+
+if [[ "${STALE_REFINEMENTS:-0}" -gt 0 ]]; then
+    ALERTS="${ALERTS}STALE REFINEMENTS - ${STALE_REFINEMENTS} stuck >4h\n"
+fi
+
+if [[ "${ACTIVE_WORKERS:-0}" -lt 2 && "${TOTAL_24H:-0}" -gt 0 ]]; then
+    ALERTS="${ALERTS}WORKER IMBALANCE - only ${ACTIVE_WORKERS} worker(s) producing DB runs\n"
+fi
+
+# Check if grid size is exploding (> 100K)
+if [[ -n "$GRID_CURRENT" ]]; then
+    GRID_TOTAL=$(echo "$GRID_CURRENT" | cut -d'/' -f2)
+    if [[ "${GRID_TOTAL:-0}" -gt 100000 ]]; then
+        ALERTS="${ALERTS}GRID EXPLOSION - current task has ${GRID_TOTAL} points\n"
+    fi
+fi
+
+# --- Format message ---
+if [[ -n "$ALERTS" ]]; then
+    HEADER="RALPH ENGINE HEALTH CHECK"
+else
+    HEADER="Ralph Engine Daily Report"
+fi
+
+MESSAGE="${HEADER}
+
+Mode: ${MODE}
+Status: ${ENGINE_ACTIVE} (${PROCESS_COUNT} procs)
+Memory: ${MEM_INFO} / ${MEM_MAX}
+Task: ${CURRENT_TASK}
+
+-- Throughput (24h) --
+Total runs: ${TOTAL_24H} (${RUNS_PER_HOUR}/hr)
+  Refinement: ${REFINEMENT_24H}
+  Discovery: ${DISCOVERY_24H}
+Active workers: ${ACTIVE_WORKERS}
+
+-- Pipeline --
+Winners: ${TOTAL_WINNERS}
+  Pending: ${PENDING}
+  In Progress: ${IN_PROGRESS}
+  Completed: ${COMPLETED}
+New winners (24h): ${NEW_WINNERS}
+Refined (24h): ${COMPLETED_24H}"
+
+if [[ -n "$ALERTS" ]]; then
+    MESSAGE="${MESSAGE}
+
+-- ALERTS --
+$(echo -e "$ALERTS")"
+fi
+
+# --- Send Telegram ---
+curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    -d chat_id="$TELEGRAM_CHAT_ID" \
+    -d parse_mode="HTML" \
+    --data-urlencode "text=<pre>${MESSAGE}</pre>" \
+    > /dev/null 2>&1
+
+echo "Health check complete"
+echo "$MESSAGE"

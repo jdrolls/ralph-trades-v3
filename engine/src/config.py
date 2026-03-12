@@ -148,6 +148,32 @@ class Settings(BaseSettings):
         description="Comma-separated contract sizes to explore (0.1 = 1 micro)",
     )
 
+    # V5.0: Apex 4.0 Scoring
+    ralph_apex_account_size: int = Field(
+        default=100000, description="Target Apex account size for V5 scoring"
+    )
+    ralph_apex_drawdown_type: str = Field(
+        default="eod", description="Drawdown type: 'intraday' or 'eod'"
+    )
+    ralph_v5_edge_weight: float = Field(
+        default=0.60, description="Market edge weight in v5 score"
+    )
+    ralph_v5_pa_weight: float = Field(
+        default=0.30, description="PA sustainability weight in v5 score"
+    )
+    ralph_v5_eval_weight: float = Field(
+        default=0.10, description="Eval ease weight in v5 score"
+    )
+    ralph_pa_sim_days: int = Field(
+        default=180, description="Days to simulate PA sustainability"
+    )
+    ralph_min_pa_survival: float = Field(
+        default=0.40, description="Min PA 90-day survival rate for winners"
+    )
+    ralph_min_pa_payouts: float = Field(
+        default=1.0, description="Min avg payout cycles for winners"
+    )
+
     # V4.0: Tradovate API
     tradovate_username: str = Field(default="")
     tradovate_password: str = Field(default="")
@@ -202,7 +228,8 @@ def get_settings() -> Settings:
 # All other instruments only get: [1.0, 2.0]
 HAS_MINI_INSTRUMENTS = {
     "ES.v.0", "NQ.v.0", "YM.v.0", "RTY.v.0",
-    "GC.v.0", "CL.v.0", "NG.v.0",
+    "CL.v.0", "NG.v.0",
+    # Removed: "GC.v.0" — suspended on Apex 4.0
 }
 
 # Mapping from full-size instrument → mini equivalent

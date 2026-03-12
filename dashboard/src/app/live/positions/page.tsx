@@ -121,11 +121,12 @@ export default function PositionMonitor() {
                   <th className="px-4 py-2">Strategy</th>
                   <th className="px-4 py-2">Symbol</th>
                   <th className="px-4 py-2">Action</th>
-                  <th className="px-4 py-2">Type</th>
                   <th className="px-4 py-2 text-right">Qty</th>
-                  <th className="px-4 py-2 text-right">Fill Price</th>
+                  <th className="px-4 py-2 text-right">Entry</th>
+                  <th className="px-4 py-2 text-right">Exit</th>
+                  <th className="px-4 py-2 text-center">TP/SL</th>
+                  <th className="px-4 py-2 text-right">Trade P&L</th>
                   <th className="px-4 py-2">Status</th>
-                  <th className="px-4 py-2">Reason</th>
                 </tr>
               </thead>
               <tbody>
@@ -139,19 +140,29 @@ export default function PositionMonitor() {
                         {o.action}
                       </span>
                     </td>
-                    <td className="px-4 py-2 text-ralph-muted">{o.order_type}</td>
                     <td className="px-4 py-2 text-right font-mono">{o.quantity}</td>
-                    <td className="px-4 py-2 text-right font-mono">{o.avg_fill_price?.toFixed(2) || '—'}</td>
+                    <td className="px-4 py-2 text-right font-mono">{o.avg_fill_price ? Number(o.avg_fill_price).toFixed(2) : '—'}</td>
+                    <td className="px-4 py-2 text-right font-mono">{o.exit_price ? Number(o.exit_price).toFixed(2) : '—'}</td>
+                    <td className="px-4 py-2 text-center font-mono text-ralph-muted text-xs">
+                      {o.tp_ticks || o.sl_ticks ? `${o.tp_ticks || '—'}/${o.sl_ticks || '—'}` : '—'}
+                    </td>
+                    <td className="px-4 py-2 text-right font-mono">
+                      {o.trade_pnl != null ? (
+                        <span className={Number(o.trade_pnl) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
+                          {Number(o.trade_pnl) >= 0 ? '+' : ''}${Number(o.trade_pnl).toFixed(2)}
+                        </span>
+                      ) : '—'}
+                    </td>
                     <td className="px-4 py-2">
                       <span className={`text-xs px-2 py-0.5 rounded ${
                         o.status === 'Filled' ? 'bg-ralph-success/20 text-ralph-success' :
-                        o.status === 'Rejected' ? 'bg-red-400/20 text-red-400' :
+                        o.status === 'Rejected' || o.status === 'Failed' ? 'bg-red-400/20 text-red-400' :
+                        o.status === 'Expired' ? 'bg-ralph-muted/20 text-ralph-muted' :
                         'bg-yellow-400/20 text-yellow-400'
                       }`}>
                         {o.status}
                       </span>
                     </td>
-                    <td className="px-4 py-2 text-ralph-muted text-xs">{o.signal_reason || '—'}</td>
                   </tr>
                 ))}
               </tbody>

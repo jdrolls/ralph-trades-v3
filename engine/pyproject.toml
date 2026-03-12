@@ -24,6 +24,7 @@ dependencies = [
     "databento>=0.27.0",
     "websockets>=12.0",
     "numba>=0.59.0",
+    "ib_async>=1.0.0",
 ]
 
 [project.optional-dependencies]

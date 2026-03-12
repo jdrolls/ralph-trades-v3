@@ -203,7 +203,7 @@ export const DiscoveryLoop: React.FC<IllustrationProps> = ({
 
 /**
  * Apex Phases Visualization
- * Shows the journey from Phase 1 (Sprint) → Phase 2 (PA Builder) → Phase 3 (Income)
+ * Shows the V5 scoring components: Eval → PA Sustainability → Payouts
  */
 export const ApexPhases: React.FC<IllustrationProps> = ({ 
   className, 
@@ -236,7 +236,7 @@ export const ApexPhases: React.FC<IllustrationProps> = ({
         strokeDasharray="8,4"
       />
       
-      {/* Phase 1: Sprint - Green */}
+      {/* Eval Pass - Green */}
       <g>
         <circle cx="100" cy="100" r="50" stroke="#22c55e" strokeWidth="2.5" fill="none"/>
         <circle cx="95" cy="75" r="8" stroke="#e5e7eb" strokeWidth="2"/>
@@ -245,11 +245,11 @@ export const ApexPhases: React.FC<IllustrationProps> = ({
         <line x1="60" y1="95" x2="70" y2="95" stroke="#22c55e" strokeWidth="1.5"/>
         <line x1="58" y1="100" x2="68" y2="100" stroke="#22c55e" strokeWidth="1.5"/>
         <line x1="60" y1="105" x2="70" y2="105" stroke="#22c55e" strokeWidth="1.5"/>
-        <text x="100" y="165" textAnchor="middle" fill="#22c55e" fontSize="14" fontWeight="bold" fontFamily="system-ui">PHASE 1</text>
-        <text x="100" y="182" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">Sprint</text>
+        <text x="100" y="165" textAnchor="middle" fill="#22c55e" fontSize="14" fontWeight="bold" fontFamily="system-ui">EVAL</text>
+        <text x="100" y="182" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">Pass Rate</text>
       </g>
-      
-      {/* Phase 2: PA Builder - Yellow */}
+
+      {/* PA Sustainability - Yellow */}
       <g>
         <circle cx="350" cy="80" r="50" stroke="#eab308" strokeWidth="2.5" fill="none"/>
         <rect x="330" y="60" width="40" height="35" stroke="#e5e7eb" strokeWidth="2" fill="none"/>
@@ -258,18 +258,18 @@ export const ApexPhases: React.FC<IllustrationProps> = ({
         <line x1="355" y1="45" x2="355" y2="60" stroke="#eab308" strokeWidth="2"/>
         <line x1="355" y1="45" x2="375" y2="45" stroke="#eab308" strokeWidth="2"/>
         <line x1="375" y1="45" x2="375" y2="55" stroke="#eab308" strokeWidth="1.5"/>
-        <text x="350" y="145" textAnchor="middle" fill="#eab308" fontSize="14" fontWeight="bold" fontFamily="system-ui">PHASE 2</text>
-        <text x="350" y="162" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">PA Builder</text>
+        <text x="350" y="145" textAnchor="middle" fill="#eab308" fontSize="14" fontWeight="bold" fontFamily="system-ui">PA</text>
+        <text x="350" y="162" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">Sustainability</text>
       </g>
-      
-      {/* Phase 3: Income - Red */}
+
+      {/* Payouts - Red */}
       <g>
         <circle cx="600" cy="60" r="50" stroke="#ef4444" strokeWidth="2.5" fill="none"/>
         <path d="M560 85 L580 50 L590 65 L610 35 L640 85" stroke="#e5e7eb" strokeWidth="2.5" fill="none"/>
         <line x1="610" y1="35" x2="610" y2="20" stroke="#ef4444" strokeWidth="2"/>
         <path d="M610 20 L625 27 L610 34" fill="#ef4444"/>
-        <text x="600" y="125" textAnchor="middle" fill="#ef4444" fontSize="14" fontWeight="bold" fontFamily="system-ui">PHASE 3</text>
-        <text x="600" y="142" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">Income</text>
+        <text x="600" y="125" textAnchor="middle" fill="#ef4444" fontSize="14" fontWeight="bold" fontFamily="system-ui">PAYOUTS</text>
+        <text x="600" y="142" textAnchor="middle" fill="#e5e7eb" fontSize="11" fontFamily="system-ui">Cycles</text>
       </g>
       
       {/* Difficulty stars */}

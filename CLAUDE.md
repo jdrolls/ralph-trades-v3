@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Quick Start
 
-**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V4.0.4 features, architecture, and common tasks.
+**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V5.0 features, architecture, and common tasks.
 
 ## Build & Run Commands
 
@@ -121,7 +121,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 7. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `systemctl --user`). SSH piped sudo doesn't work due to password shell escaping — must run sudo commands manually on VPS.
 
-8. **Score Fields** - Always use `w.apex_potential_score` for display (post-refinement). `r.optimization_score` is the pre-refinement discovery score and may be significantly lower for refined winners.
+8. **Score Fields (V5)** - Use `optimization_score` for V5 display (0-100 composite: 60% edge + 30% PA + 10% eval). The old `apex_potential_score` (0-300) is only relevant for legacy/archived winners. `phase1_score` = eval pass rate × 100, `phase2_score` = PA sustainability × 100, `phase3_score` = payout cycles × 10. V5 stats filter to `run_timestamp >= '2026-03-12 17:26:00'`.
 
 ## Deployment
 

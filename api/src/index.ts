@@ -21,16 +21,17 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.14.7' }));
 // ═══════════════════════════════════════════════════════════════════════════
 
 app.get('/api/stats', async (c) => {
-  // apex_winners now strictly counts rows in the winners table (passed DSR)
-  // V3.14.1: Removed tradeable_days_in_backtest filter - some V3.14 runs may have NULL
+  // V5: Only count non-archived winners and V5-era runs
+  // V5 reset timestamp — when bandits/optimizer were truncated and engine restarted
+  const V5_RESET = '2026-03-12 17:26:00';
   const stats = await sql`
-    SELECT 
-      (SELECT COUNT(*) FROM runs) as total_runs,
-      (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
-      (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
-      (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
-      (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30 AND status != 'invalid_contract_size') as apex_winners,
-      (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
+    SELECT
+      (SELECT COUNT(*) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp) as total_runs,
+      (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
+      (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
+      (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
+      (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
+      (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= ${V5_RESET}::timestamp) as total_winners,
       (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
   `;
   return c.json(stats[0]);
@@ -945,9 +946,11 @@ app.get('/api/winners', async (c) => {
     FROM winners w
     JOIN runs r ON r.id = w.run_id
   `;
-  
+
   if (status) {
     query = sql`${query} WHERE w.status = ${status}`;
+  } else {
+    query = sql`${query} WHERE w.status != 'archived'`;
   }
   
   query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
@@ -1006,6 +1009,10 @@ app.get('/api/winners/:id', async (c) => {
       r.apex_phase2_pr90,
       r.apex_phase3_pr365,
       r.apex_potential_score as run_apex_score,
+      r.optimization_score as run_optimization_score,
+      r.phase1_score as run_phase1_score,
+      r.phase2_score as run_phase2_score,
+      r.phase3_score as run_phase3_score,
       r.regime_id,
       COALESCE(w.base_timeframe, r.base_timeframe, '1m') as base_timeframe,
       COALESCE(w.required_timeframes, r.required_timeframes, ARRAY['1m']) as required_timeframes,
@@ -1036,11 +1043,11 @@ app.get('/api/winners/:id', async (c) => {
     ...row,
     // Override net_profit from runs if winner's is null
     net_profit: row.net_profit,
-    // Compute phase scores as percentages (0-100) from runs table
-    phase1_score: row.phase1_score ?? (row.apex_phase1_pr90 ? row.apex_phase1_pr90 * 100 : null),
-    phase2_score: row.phase2_score ?? (row.apex_phase2_pr90 ? row.apex_phase2_pr90 * 100 : null),
-    phase3_score: row.phase3_score ?? (row.apex_phase3_pr365 ? row.apex_phase3_pr365 * 100 : null),
-    optimization_score: row.optimization_score ?? row.run_apex_score ?? row.apex_potential_score,
+    // V5: Prefer run-level V5 scores, fall back to winner-level, then legacy
+    phase1_score: row.run_phase1_score ?? row.phase1_score ?? (row.apex_phase1_pr90 ? row.apex_phase1_pr90 * 100 : null),
+    phase2_score: row.run_phase2_score ?? row.phase2_score ?? (row.apex_phase2_pr90 ? row.apex_phase2_pr90 * 100 : null),
+    phase3_score: row.run_phase3_score ?? row.phase3_score ?? (row.apex_phase3_pr365 ? row.apex_phase3_pr365 * 100 : null),
+    optimization_score: row.run_optimization_score ?? row.optimization_score ?? row.run_apex_score ?? row.apex_potential_score,
     // Additional metrics from runs
     profit_factor: row.profit_factor,
     max_drawdown: row.max_drawdown,
@@ -1079,7 +1086,7 @@ async function getApexWinners(phase: number) {
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.apex_phase = ${phase} AND w.apex_pass_rate >= 0.30
-      AND w.status NOT IN ('disqualified', 'invalid_contract_size')
+      AND w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
     ORDER BY w.apex_pass_rate DESC
     LIMIT 100
   `;
@@ -1218,12 +1225,12 @@ app.get('/api/refinement/queue', async (c) => {
 app.get('/api/refinement/stats', async (c) => {
   const stats = await sql`
     SELECT 
-      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'pending') as pending,
-      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress') as in_progress,
-      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed') as completed,
-      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'skipped') as skipped,
-      (SELECT AVG(refined_improvement_pct) FROM winners WHERE refined_improvement_pct IS NOT NULL) as avg_improvement,
-      (SELECT AVG(robustness_score) FROM winners WHERE robustness_score IS NOT NULL) as avg_robustness
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'pending' AND status != 'archived') as pending,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress' AND status != 'archived') as in_progress,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'completed' AND status != 'archived') as completed,
+      (SELECT COUNT(*) FROM winners WHERE refinement_status = 'skipped' AND status != 'archived') as skipped,
+      (SELECT AVG(refined_improvement_pct) FROM winners WHERE refined_improvement_pct IS NOT NULL AND status != 'archived') as avg_improvement,
+      (SELECT AVG(robustness_score) FROM winners WHERE robustness_score IS NOT NULL AND status != 'archived') as avg_robustness
   `;
   
   return c.json(stats[0]);
@@ -1241,6 +1248,7 @@ app.get('/api/leaderboard', async (c) => {
   const instrument = c.req.query('instrument');
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
   const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
+  const includeLegacy = c.req.query('include_legacy') === 'true';
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
   const profitPeriod = c.req.query('profit_period') || '90'; // 30, 90, or 365
@@ -1294,7 +1302,7 @@ app.get('/api/leaderboard', async (c) => {
   const profitColumn = profitPeriodColumn[profitPeriod] || 'r.apex_phase1_pr90';
   
   // Map profit period to avg_days columns (already exist in runs table)
-  // Phase 1 for 30d (Sprint), Phase 2 for 90d (PA Builder), Phase 3 for 365d (Income)
+  // V5: 30d = Eval pass rate, 90d = PA sustainability, 365d = Payout cycles
   const avgDaysColumn: Record<string, string> = {
     '30': 'r.apex_phase1_avg_days',
     '90': 'r.apex_phase2_avg_days',
@@ -1336,16 +1344,16 @@ app.get('/api/leaderboard', async (c) => {
               ELSE NULL 
             END
           ) as trades_per_day,
-          r.apex_potential_score as optimization_score,
-          r.apex_potential_score as phase1_score,
-          r.apex_potential_score * 0.9 as phase2_score,
-          r.apex_potential_score * 0.8 as phase3_score,
+          COALESCE(r.optimization_score, r.apex_potential_score) as optimization_score,
+          COALESCE(r.phase1_score, r.apex_potential_score) as phase1_score,
+          COALESCE(r.phase2_score, r.apex_potential_score * 0.9) as phase2_score,
+          COALESCE(r.phase3_score, r.apex_potential_score * 0.8) as phase3_score,
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
-          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
+          AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1396,7 +1404,7 @@ app.get('/api/leaderboard', async (c) => {
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
-          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
+          AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1543,6 +1551,8 @@ app.get('/api/categories', async (c) => {
   const sort = c.req.query('sort') || 'score';
   const order = c.req.query('order') || 'desc';
   const phase = c.req.query('phase') || 'combined'; // 'combined', '1', '2', '3'
+  const includeLegacy = c.req.query('include_legacy') === 'true';
+  const categoryView = includeLegacy ? 'category_leaderboard_all' : 'category_leaderboard';
   
   // Map sort param to column based on phase
   const phaseScoreMap: Record<string, string> = {
@@ -1586,7 +1596,7 @@ app.get('/api/categories', async (c) => {
         best_winner_id, best_winner_name, best_winner_params,
         apex_pass_rate, apex_phase, profit_factor, max_drawdown,
         refinement_status, confidence_tier
-      FROM category_leaderboard
+      FROM ${categoryView}
       WHERE 1=1
       ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
       ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
@@ -1596,9 +1606,9 @@ app.get('/api/categories', async (c) => {
       ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `);
-    
+
     const countResult = await sql.unsafe(`
-      SELECT COUNT(*) as count FROM category_leaderboard
+      SELECT COUNT(*) as count FROM ${categoryView}
       WHERE 1=1
       ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
       ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
@@ -1653,7 +1663,7 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
         AND COALESCE(w.base_timeframe, '1m') = ${timeframe}
-        AND w.status NOT IN ('disqualified', 'invalid_contract_size')
+        AND w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
         AND r.apex_potential_score IS NOT NULL
       ORDER BY r.apex_potential_score DESC
       LIMIT ${limit}
@@ -1670,12 +1680,10 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
 // LEARNING ANALYTICS (V3.4.2)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Score distribution for histogram (V3.4.5 - Enhanced with percentages, time filters, median)
+// Score distribution for histogram (V5: uses optimization_score for V5 composite)
 app.get('/api/learning/score-distribution', async (c) => {
-  // Use apex_potential_score for V3.3 compatibility
-  // V3.4.5: Added time filter support and percentage calculation
   const timeFilter = c.req.query('period') || 'all'; // '7d', '30d', '90d', 'all'
-  
+
   try {
     // Build time filter clause
     let timeClause = '';
@@ -1693,28 +1701,22 @@ app.get('/api/learning/score-distribution', async (c) => {
         timeClause = '';
     }
 
-    // Get distribution with percentages and total
+    // V5: Only use optimization_score, post-reset runs only
     const result = await sql.unsafe(`
       WITH filtered_runs AS (
-        SELECT apex_potential_score
+        SELECT optimization_score as score
         FROM runs
-        WHERE apex_potential_score IS NOT NULL ${timeClause}
+        WHERE optimization_score IS NOT NULL AND optimization_score > 0
+          AND run_timestamp >= '2026-03-12 17:26:00' ${timeClause}
       ),
       distribution AS (
-        SELECT 
-          floor(apex_potential_score / 10) * 10 as bucket,
+        SELECT
+          floor(score / 10) * 10 as bucket,
           count(*) as count
         FROM filtered_runs
-        GROUP BY floor(apex_potential_score / 10) * 10
-      ),
-      totals AS (
-        SELECT 
-          SUM(count) as total_count,
-          AVG(apex_potential_score) as avg_score,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) as median_score
-        FROM filtered_runs, distribution
+        GROUP BY floor(score / 10) * 10
       )
-      SELECT 
+      SELECT
         d.bucket,
         d.count,
         ROUND((d.count * 100.0 / NULLIF(t.total_count, 0))::numeric, 1) as percentage,
@@ -1723,10 +1725,10 @@ app.get('/api/learning/score-distribution', async (c) => {
         ROUND(t.median_score::numeric, 1) as median_score
       FROM distribution d
       CROSS JOIN (
-        SELECT 
+        SELECT
           SUM(count) as total_count,
-          (SELECT AVG(apex_potential_score) FROM filtered_runs) as avg_score,
-          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) FROM filtered_runs) as median_score
+          (SELECT AVG(score) FROM filtered_runs) as avg_score,
+          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY score) FROM filtered_runs) as median_score
         FROM distribution
       ) t
       ORDER BY d.bucket
@@ -1754,18 +1756,17 @@ app.get('/api/learning/score-distribution', async (c) => {
   }
 });
 
-// Strategy performance by regime
+// Strategy performance by regime (V5: uses optimization_score)
 app.get('/api/learning/regime-performance', async (c) => {
-  // Use apex_potential_score for V3.3 compatibility
   try {
     const performance = await sql`
-      SELECT 
+      SELECT
         r.strategy_type_id,
         r.regime_id,
         reg.name as regime_name,
         COUNT(*) as total_runs,
         SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END) as wins,
-        ROUND(AVG(r.apex_potential_score)::numeric, 2) as avg_optimization_score,
+        ROUND(AVG(COALESCE(r.optimization_score, r.apex_potential_score))::numeric, 2) as avg_optimization_score,
         ROUND((SUM(CASE WHEN r.passed_filter = true THEN 1 ELSE 0 END)::numeric / NULLIF(COUNT(*), 0) * 100)::numeric, 1) as win_rate
       FROM runs r
       LEFT JOIN regimes reg ON reg.id = r.regime_id
@@ -1813,54 +1814,55 @@ app.get('/api/stats/enhanced', async (c) => {
   try {
     const [stats, distribution, topPerformers, improvement] = await Promise.all([
       sql`
-        SELECT 
-          (SELECT COUNT(*) FROM runs) as total_runs,
-          (SELECT MAX(apex_phase1_pr90) FROM runs) as apex_phase1_pass_rate,
-          (SELECT MAX(apex_phase2_pr90) FROM runs) as apex_phase2_pass_rate,
-          (SELECT MAX(apex_phase3_pr365) FROM runs) as apex_phase3_pass_rate,
-          (SELECT COUNT(*) FROM winners WHERE apex_pass_rate > 0.30 AND status != 'invalid_contract_size') as apex_winners,
-          (SELECT COUNT(*) FROM runs WHERE passed_filter = true) as total_winners,
+        SELECT
+          (SELECT COUNT(*) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp) as total_runs,
+          (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
+          (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
+          (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
+          (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
+          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= '2026-03-12 17:26:00'::timestamp) as total_winners,
           (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
-          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_score,
-          (SELECT MAX(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as max_score,
-          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as median_score
+          (SELECT AVG(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND optimization_score > 0) as avg_score,
+          (SELECT MAX(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp) as max_score,
+          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND optimization_score > 0) as median_score
       `,
-      // V3.4.5: Enhanced distribution with percentages (default to 30-day view for home page)
+      // V5: Score distribution using optimization_score (0-100), post-reset only
       sql`
         WITH total AS (
-          SELECT COUNT(*) as cnt FROM runs 
-          WHERE apex_potential_score IS NOT NULL 
+          SELECT COUNT(*) as cnt FROM runs
+          WHERE optimization_score IS NOT NULL
+            AND run_timestamp >= '2026-03-12 17:26:00'::timestamp
             AND run_timestamp > NOW() - INTERVAL '30 days'
         )
-        SELECT 
-          floor(apex_potential_score / 10) * 10 as bucket,
+        SELECT
+          floor(LEAST(optimization_score, 100) / 10) * 10 as bucket,
           count(*) as count,
           ROUND((count(*) * 100.0 / NULLIF(t.cnt, 0))::numeric, 1) as percentage
         FROM runs, total t
-        WHERE apex_potential_score IS NOT NULL
+        WHERE optimization_score IS NOT NULL
+          AND run_timestamp >= '2026-03-12 17:26:00'::timestamp
           AND run_timestamp > NOW() - INTERVAL '30 days'
-        GROUP BY floor(apex_potential_score / 10) * 10, t.cnt
+        GROUP BY floor(LEAST(optimization_score, 100) / 10) * 10, t.cnt
         ORDER BY bucket
       `,
       sql`
-        SELECT 
+        SELECT
           w.id,
           w.strategy_type_id,
           w.instrument_id,
           w.apex_phase,
-          r.apex_potential_score as optimization_score
+          COALESCE(r.optimization_score, r.apex_potential_score) as optimization_score
         FROM winners w
         JOIN runs r ON r.id = w.run_id
-        WHERE r.apex_potential_score IS NOT NULL
-          AND w.status NOT IN ('disqualified', 'invalid_contract_size')
-        ORDER BY r.apex_potential_score DESC
+        WHERE w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
+        ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC NULLS LAST
         LIMIT 5
       `,
-      // V3.4.5: Compare 30-day avg to all-time avg for improvement indicator
+      // V5: Compare 30-day avg to all-time avg (post-reset only)
       sql`
-        SELECT 
-          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
-          (SELECT AVG(apex_potential_score) FROM runs WHERE apex_potential_score IS NOT NULL) as avg_all_time
+        SELECT
+          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-12 17:26:00'::timestamp AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
+          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-12 17:26:00'::timestamp) as avg_all_time
       `
     ]);
 
@@ -1891,7 +1893,7 @@ app.get('/api/stats/enhanced', async (c) => {
     const stats = await sql`
       SELECT 
         (SELECT COUNT(*) FROM runs) as total_runs,
-        (SELECT COUNT(*) FROM winners WHERE status != 'invalid_contract_size') as apex_winners,
+        (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
         0 as runs_today
     `;
     return c.json({ ...stats[0], score_distribution: [], score_metadata: null, top_performers: [] });
@@ -2217,7 +2219,19 @@ app.get('/api/live/orders', async (c) => {
   const strategyId = c.req.query('strategy_id');
 
   let query = `
-    SELECT lo.*, w.name as winner_name, w.strategy_type_id
+    SELECT lo.*, w.name as winner_name, w.strategy_type_id,
+           w.parameters->>'tp_ticks' as tp_ticks,
+           w.parameters->>'sl_ticks' as sl_ticks,
+           (SELECT lp.realized_pnl FROM live_positions lp
+            WHERE lp.live_strategy_id = lo.live_strategy_id
+            AND lp.opened_at BETWEEN lo.created_at - interval '10 seconds' AND lo.created_at + interval '120 seconds'
+            AND lp.closed_at IS NOT NULL
+            ORDER BY lp.opened_at LIMIT 1) as trade_pnl,
+           (SELECT lp.current_price FROM live_positions lp
+            WHERE lp.live_strategy_id = lo.live_strategy_id
+            AND lp.opened_at BETWEEN lo.created_at - interval '10 seconds' AND lo.created_at + interval '120 seconds'
+            AND lp.closed_at IS NOT NULL
+            ORDER BY lp.opened_at LIMIT 1) as exit_price
     FROM live_orders lo
     JOIN live_strategies ls ON ls.id = lo.live_strategy_id
     JOIN winners w ON w.id = ls.winner_id

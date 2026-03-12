@@ -133,20 +133,20 @@ export default function Overview() {
           value={parseInt(String(stats?.total_runs || 0)).toLocaleString()}
           subValue={`+${stats?.runs_today || 0} today`}
         />
-        <StatCard 
-          label="Phase 1 (Sprint)" 
+        <StatCard
+          label="Eval Pass Rate"
           value={stats?.apex_phase1_pass_rate ? `${(stats.apex_phase1_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-          subValue="Best Pass Rate"
+          subValue="Best Eval Score"
         />
-        <StatCard 
-          label="Phase 2 (PA)" 
+        <StatCard
+          label="PA Survival"
           value={stats?.apex_phase2_pass_rate ? `${(stats.apex_phase2_pass_rate * 100).toFixed(1)}%` : 'N/A'}
-          subValue="Best Pass Rate"
-        />
-        <StatCard 
-          label="Phase 3 (Income)" 
-          value={stats?.apex_phase3_pass_rate ? `${(stats.apex_phase3_pass_rate * 100).toFixed(1)}%` : 'N/A'}
           subValue="Best Survival Rate"
+        />
+        <StatCard
+          label="Payout Cycles"
+          value={stats?.apex_phase3_pass_rate ? `${(stats.apex_phase3_pass_rate * 100).toFixed(1)}%` : 'N/A'}
+          subValue="Best Payout Score"
         />
         <StatCard 
           label="Winners Found" 
@@ -165,7 +165,7 @@ export default function Overview() {
           <ScoreHistogram 
             data={stats?.score_distribution || []} 
             metadata={stats?.score_metadata}
-            title="Optimization Score Distribution"
+            title="V5 Score Distribution"
             height={280}
             showPercentage={true}
             showTimeFilter={true}
@@ -270,7 +270,7 @@ export default function Overview() {
             📊 Leaderboard
           </div>
           <div className="text-sm text-ralph-muted mt-1">
-            View all strategies ranked by phase scores
+            View all strategies ranked by V5 score
           </div>
         </Link>
         <Link

@@ -13,6 +13,7 @@ Risk management exists to:
 """
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -38,6 +39,7 @@ class RiskManager:
         self._disabled_strategies: set[int] = set()
         self._global_daily_pnl: float = 0.0
         self._global_position_count: int = 0
+        self._last_limit_log: dict[int, float] = {}  # strategy_id -> last log time
 
     def can_trade(
         self,
@@ -64,12 +66,16 @@ class RiskManager:
 
         # Strategy daily loss limit (skip if not set — faithful execution)
         if daily_loss_limit is not None and daily_pnl <= -daily_loss_limit:
-            log.warning(
-                "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
-                strategy_id,
-                daily_pnl,
-                -daily_loss_limit,
-            )
+            now = time.time()
+            last = self._last_limit_log.get(strategy_id, 0)
+            if now - last >= 300:  # Log at most once per 5 minutes
+                log.warning(
+                    "daily_loss_limit_hit: strategy_id=%d daily_pnl=%s limit=%s",
+                    strategy_id,
+                    daily_pnl,
+                    -daily_loss_limit,
+                )
+                self._last_limit_log[strategy_id] = now
             return False, "daily_loss_limit"
 
         # Strategy position limit (skip if not set — faithful execution)

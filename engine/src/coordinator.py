@@ -462,7 +462,7 @@ class WorkerCoordinator:
                             UPDATE winners
                             SET refinement_status = 'pending'
                             WHERE refinement_status = 'in_progress'
-                            AND updated_at < NOW() - INTERVAL '4 hours'
+                            AND refinement_claimed_at < NOW() - INTERVAL '4 hours'
                             RETURNING id
                         """)
                     )

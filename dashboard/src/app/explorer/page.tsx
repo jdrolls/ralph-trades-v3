@@ -108,15 +108,15 @@ export default function ExplorerPage() {
                 </p>
               </div>
               <PhaseIndicatorsCompact
-                phase1={(winner.apex_phase ?? 0) >= 1}
-                phase2={(winner.apex_phase ?? 0) >= 2}
-                phase3={(winner.apex_phase ?? 0) >= 3}
+                phase1={(winner.phase1_score ?? 0) >= 50}
+                phase2={(winner.phase2_score ?? 0) >= 30}
+                phase3={(winner.phase3_score ?? 0) >= 10}
               />
             </div>
 
             <div className="grid grid-cols-2 gap-3 mb-3">
               <div>
-                <div className="text-xs text-ralph-muted">Score</div>
+                <div className="text-xs text-ralph-muted">V5 Score</div>
                 <div className="text-lg font-bold text-ralph-accent font-mono">
                   {winner.optimization_score?.toFixed(1) || winner.apex_potential_score?.toFixed(1) || '-'}
                 </div>

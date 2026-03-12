@@ -23,11 +23,10 @@ interface CategoryLeaderboardProps {
   onSort?: (key: string) => void;
 }
 
-// V3.14.3: More descriptive phase labels
 const PHASE_LABELS: Record<PhaseFilter, string> = {
-  '1': 'P1 Sprint',
-  '2': 'P2 PA Builder',
-  '3': 'P3 Income',
+  '1': 'Eval',
+  '2': 'PA Survival',
+  '3': 'Payouts',
 };
 
 // Sort indicator component

@@ -1,20 +1,18 @@
 """
-Ralph Trades V3 - Apex Phase Simulator
+Ralph Trades V3/V5 - Apex Phase Simulator
 
 Evaluates strategies against Apex Trader Funding evaluation criteria.
-Updated for V3.2:
-- Phase 1: Sprint (1 day allowed, hit target fast)
-- Phase 2: PA Builder (8 days min, consistency)
-- Phase 3: Income (Survival mode, consistency)
 
-Updated for V3.5:
-- Uses tradeable days instead of days with trades for accurate time estimates
-- Phase scoring penalizes low-frequency strategies appropriately
+V5.0 (Apex 4.0 Rules):
+- New 2-mode simulator: Eval (simplified) + PA (sustainability)
+- EOD drawdown support (session-boundary threshold updates)
+- Objective function inversion: market edge primary, Apex as boolean filter
+- PA sustainability scoring: survival rate, payout cycles, consistency
 
-Updated for V3.9:
-- Batched contract size evaluation (pre-scale all profits upfront)
-- Vectorized Numba simulation across starting dates
-- ~2x faster Apex evaluation
+Legacy V3.x code preserved below for backward compatibility with:
+- Live executor (runs legacy PA accounts)
+- Winner re-evaluation jobs
+- Historical scoring reference
 """
 
 import pandas as pd
@@ -1421,3 +1419,736 @@ def evaluate_strategy_for_apex_v310(
     result = evaluate_strategy_for_apex(trades_df, instrument, base_contracts)
     result["early_exit"] = False
     return result
+
+
+# ==============================================================================
+# V5.0: Apex 4.0 Simulator — New Eval + PA Modes
+# ==============================================================================
+
+
+@dataclass
+class ApexAccountConfig:
+    """Configuration for a specific Apex account size and type."""
+    account_size: int
+    profit_target: float
+    trailing_drawdown: float
+    drawdown_type: str  # 'intraday' or 'eod'
+    daily_loss_limit: float  # EOD only (0 for intraday)
+    eval_max_contracts: int
+    pa_max_contracts: int
+    pa_scaling_start_contracts: int
+    safety_net_buffer: float  # $100 above drawdown floor
+    consistency_threshold: float  # 0.50 (50% rule)
+    payout_qualifying_days: int
+    payout_min_day_profit: float
+
+
+APEX_V4_ACCOUNTS = {
+    25000: ApexAccountConfig(
+        account_size=25000, profit_target=1500, trailing_drawdown=1000,
+        drawdown_type='intraday', daily_loss_limit=500,
+        eval_max_contracts=4, pa_max_contracts=2, pa_scaling_start_contracts=1,
+        safety_net_buffer=100, consistency_threshold=0.50,
+        payout_qualifying_days=5, payout_min_day_profit=100,
+    ),
+    50000: ApexAccountConfig(
+        account_size=50000, profit_target=3000, trailing_drawdown=2000,
+        drawdown_type='intraday', daily_loss_limit=1000,
+        eval_max_contracts=6, pa_max_contracts=4, pa_scaling_start_contracts=2,
+        safety_net_buffer=100, consistency_threshold=0.50,
+        payout_qualifying_days=5, payout_min_day_profit=150,
+    ),
+    100000: ApexAccountConfig(
+        account_size=100000, profit_target=6000, trailing_drawdown=3000,
+        drawdown_type='intraday', daily_loss_limit=1500,
+        eval_max_contracts=8, pa_max_contracts=6, pa_scaling_start_contracts=3,
+        safety_net_buffer=100, consistency_threshold=0.50,
+        payout_qualifying_days=5, payout_min_day_profit=250,
+    ),
+    150000: ApexAccountConfig(
+        account_size=150000, profit_target=9000, trailing_drawdown=4000,
+        drawdown_type='intraday', daily_loss_limit=2000,
+        eval_max_contracts=12, pa_max_contracts=9, pa_scaling_start_contracts=5,
+        safety_net_buffer=100, consistency_threshold=0.50,
+        payout_qualifying_days=5, payout_min_day_profit=350,
+    ),
+}
+
+# Suspended instruments (Apex 4.0 — metals banned)
+APEX_V4_SUSPENDED = {"GC", "MGC", "SI", "SIL", "HG", "PL", "PA"}
+
+
+@njit(cache=True)
+def run_eval_sim_batch(
+    profits,
+    dates,
+    mae,
+    start_indices,
+    start_balance,
+    target_profit,
+    trailing_dist,
+    drawdown_type,     # 0 = intraday, 1 = eod
+    daily_loss_limit,  # Only for EOD mode
+):
+    """
+    Apex 4.0 Eval simulation (batched).
+
+    Key differences from V3 legacy:
+    - No consistency rule during eval
+    - No minimum days
+    - EOD mode: threshold only updates at session boundary (date change)
+    - EOD mode: DLL breach = session pause (not failure)
+    """
+    n_starts = len(start_indices)
+    n_trades = len(profits)
+
+    successes = np.zeros(n_starts, dtype=np.float64)
+    durations = np.zeros(n_starts, dtype=np.float64)
+    total_profits = np.zeros(n_starts, dtype=np.float64)
+
+    for s in range(n_starts):
+        start_idx = start_indices[s]
+
+        if start_idx >= n_trades:
+            continue
+
+        current_balance = start_balance
+        max_balance = start_balance
+        threshold = start_balance - trailing_dist
+        start_date = dates[start_idx]
+
+        # EOD tracking
+        session_date = dates[start_idx]
+        session_start_balance = start_balance
+        session_loss = 0.0
+
+        for i in range(start_idx, n_trades):
+            pnl = profits[i]
+            d = dates[i]
+            m = mae[i]
+
+            # Session boundary detection (date changed)
+            if d != session_date:
+                # EOD mode: update threshold at session boundary
+                if drawdown_type == 1:  # EOD
+                    if current_balance > max_balance:
+                        max_balance = current_balance
+                        new_threshold = max_balance - trailing_dist
+                        if new_threshold > threshold:
+                            threshold = new_threshold
+                # Reset session tracking
+                session_date = d
+                session_start_balance = current_balance
+                session_loss = 0.0
+
+            # EOD mode: check daily loss limit
+            if drawdown_type == 1 and daily_loss_limit > 0:
+                # Simulate DLL check before trade
+                potential_loss = session_loss + (m if pnl < 0 else 0.0)
+                if potential_loss >= daily_loss_limit:
+                    # DLL breach — pause this session (skip remaining trades today)
+                    continue
+
+            # Intraday mode: check MAE against threshold
+            if drawdown_type == 0:
+                if (current_balance - m) < threshold:
+                    total_profits[s] = current_balance - m - start_balance
+                    durations[s] = float(d - start_date + 1)
+                    break
+
+            # Apply trade
+            current_balance += pnl
+
+            # Track session loss for DLL
+            if pnl < 0:
+                session_loss += abs(pnl)
+
+            # Intraday mode: check post-trade balance
+            if drawdown_type == 0:
+                if current_balance < threshold:
+                    total_profits[s] = current_balance - start_balance
+                    durations[s] = float(d - start_date + 1)
+                    break
+
+                # Intraday: update threshold after every trade
+                if current_balance > max_balance:
+                    max_balance = current_balance
+                    new_threshold = max_balance - trailing_dist
+                    if new_threshold > threshold:
+                        threshold = new_threshold
+
+            # EOD mode: check if balance dropped below threshold (at trade level)
+            # EOD threshold only moves at session boundary (handled above),
+            # but we still fail if balance goes below current threshold
+            if drawdown_type == 1:
+                if current_balance < threshold:
+                    total_profits[s] = current_balance - start_balance
+                    durations[s] = float(d - start_date + 1)
+                    break
+
+            # Check if we hit target
+            profit_so_far = current_balance - start_balance
+            if profit_so_far >= target_profit:
+                durations[s] = float(d - start_date + 1)
+                total_profits[s] = profit_so_far
+                successes[s] = 1.0
+                break
+        else:
+            # Loop completed without break — didn't hit target or fail
+            total_profits[s] = current_balance - start_balance
+            if n_trades > 0:
+                durations[s] = float(dates[n_trades - 1] - start_date + 1)
+
+    return successes, durations, total_profits
+
+
+@njit(cache=True)
+def run_pa_sim_batch(
+    profits,
+    dates,
+    mae,
+    start_indices,
+    start_balance,
+    trailing_dist,
+    safety_net_floor,
+    max_contracts_ratio,       # pa_max / strategy_contracts (scaling factor for PnL)
+    scaling_start_ratio,       # pa_scaling_start / strategy_contracts
+    consistency_threshold,     # 0.50
+    payout_qualifying_days,    # 5
+    payout_min_day_profit,     # 250.0
+    drawdown_type,             # 0 = intraday, 1 = eod
+    daily_loss_limit,
+):
+    """
+    Apex 4.0 PA sustainability simulation (batched).
+
+    Returns per simulation:
+    - survived: 1.0 if did not breach drawdown or safety net
+    - payout_cycles: number of payout cycles completed
+    - total_extracted: total $ withdrawn
+    - consistency_violations: count of violations
+    """
+    n_starts = len(start_indices)
+    n_trades = len(profits)
+
+    survived = np.zeros(n_starts, dtype=np.float64)
+    payout_cycles = np.zeros(n_starts, dtype=np.float64)
+    total_extracted = np.zeros(n_starts, dtype=np.float64)
+    consistency_violations = np.zeros(n_starts, dtype=np.float64)
+
+    for s in range(n_starts):
+        start_idx = start_indices[s]
+
+        if start_idx >= n_trades:
+            continue
+
+        current_balance = start_balance
+        max_balance = start_balance
+        threshold = start_balance - trailing_dist
+        start_date = dates[start_idx]
+
+        # Scaling state
+        at_full_contracts = False  # Start at scaling_start level
+        contract_ratio = scaling_start_ratio  # PnL scaling factor
+
+        # Payout cycle tracking
+        cycle_profit = 0.0
+        cycle_qualifying_days = 0
+        cycle_day_profits = np.zeros(500)
+        cycle_day_count = 0
+
+        # Session tracking
+        session_date = dates[start_idx]
+        session_pnl = 0.0
+        session_loss = 0.0
+
+        sim_failed = False
+
+        for i in range(start_idx, n_trades):
+            pnl_raw = profits[i]
+            d = dates[i]
+            m_raw = mae[i]
+
+            # Scale PnL by current contract ratio
+            pnl = pnl_raw * contract_ratio
+            m = m_raw * contract_ratio
+
+            # Session boundary
+            if d != session_date:
+                # End of previous session — record daily P&L
+                if cycle_day_count < 500:
+                    cycle_day_profits[cycle_day_count] = session_pnl
+                    cycle_day_count += 1
+
+                # Check qualifying day
+                if session_pnl >= payout_min_day_profit:
+                    cycle_qualifying_days += 1
+
+                # Accumulate cycle profit
+                cycle_profit += session_pnl
+
+                # EOD: update threshold at session boundary
+                if drawdown_type == 1:
+                    if current_balance > max_balance:
+                        max_balance = current_balance
+                        new_threshold = max_balance - trailing_dist
+                        if new_threshold > threshold:
+                            threshold = new_threshold
+
+                # Check payout cycle completion
+                if cycle_qualifying_days >= payout_qualifying_days and cycle_profit > 0:
+                    # Check consistency: no single day > threshold of total
+                    max_day_pnl = -1e10
+                    for j in range(cycle_day_count):
+                        if cycle_day_profits[j] > max_day_pnl:
+                            max_day_pnl = cycle_day_profits[j]
+
+                    if max_day_pnl <= cycle_profit * consistency_threshold:
+                        # Payout cycle complete
+                        payout_cycles[s] += 1.0
+                        total_extracted[s] += cycle_profit * 0.5  # Conservative estimate
+                        # Reset cycle
+                        cycle_profit = 0.0
+                        cycle_qualifying_days = 0
+                        cycle_day_count = 0
+                    else:
+                        consistency_violations[s] += 1.0
+                        # Keep accumulating, the violation day dilutes over time
+
+                # Check contract scaling unlock
+                if not at_full_contracts:
+                    unlock_threshold = start_balance + trailing_dist + 100.0
+                    if current_balance >= unlock_threshold:
+                        at_full_contracts = True
+                        contract_ratio = max_contracts_ratio
+
+                # Reset session
+                session_date = d
+                session_pnl = 0.0
+                session_loss = 0.0
+
+            # EOD mode: DLL check
+            if drawdown_type == 1 and daily_loss_limit > 0:
+                if session_loss >= daily_loss_limit:
+                    continue  # Paused for session
+
+            # Intraday: MAE check
+            if drawdown_type == 0:
+                if (current_balance - m) < threshold:
+                    sim_failed = True
+                    break
+
+            # Apply trade
+            current_balance += pnl
+            session_pnl += pnl
+            if pnl < 0:
+                session_loss += abs(pnl)
+
+            # Safety net check (permanent floor)
+            if current_balance < safety_net_floor:
+                sim_failed = True
+                break
+
+            # Post-trade drawdown check
+            if current_balance < threshold:
+                sim_failed = True
+                break
+
+            # Intraday: update threshold
+            if drawdown_type == 0:
+                if current_balance > max_balance:
+                    max_balance = current_balance
+                    new_threshold = max_balance - trailing_dist
+                    if new_threshold > threshold:
+                        threshold = new_threshold
+
+        if not sim_failed:
+            survived[s] = 1.0
+
+    return survived, payout_cycles, total_extracted, consistency_violations
+
+
+def calculate_market_edge(trades_df: pd.DataFrame) -> dict:
+    """
+    Calculate market edge metrics from trade results.
+
+    Returns:
+        Dict with sharpe, sortino, max_drawdown_pct, profit_factor, trades_per_day
+    """
+    if trades_df is None or trades_df.empty or "Profit" not in trades_df.columns:
+        return {
+            "sharpe": 0.0,
+            "sortino": 0.0,
+            "max_drawdown_pct": 1.0,
+            "profit_factor": 0.0,
+            "trades_per_day": 0.0,
+        }
+
+    profits = trades_df["Profit"].values
+    n = len(profits)
+
+    # Sharpe ratio (annualized, assuming ~252 trading days)
+    mean_pnl = np.mean(profits)
+    std_pnl = np.std(profits)
+
+    if std_pnl > 0:
+        daily_sharpe = mean_pnl / std_pnl
+        sharpe = daily_sharpe * np.sqrt(252)
+    else:
+        sharpe = 0.0
+
+    # Sortino (only downside deviation)
+    downside = profits[profits < 0]
+    if len(downside) > 0:
+        downside_std = np.std(downside)
+        if downside_std > 0:
+            sortino = (mean_pnl / downside_std) * np.sqrt(252)
+        else:
+            sortino = sharpe * 2.0  # No downside = great
+    else:
+        sortino = sharpe * 2.0
+
+    # Max drawdown percentage
+    cumulative = np.cumsum(profits)
+    running_max = np.maximum.accumulate(cumulative)
+    drawdowns = running_max - cumulative
+    max_dd = np.max(drawdowns) if len(drawdowns) > 0 else 0.0
+    peak = np.max(running_max) if len(running_max) > 0 else 1.0
+    max_dd_pct = max_dd / peak if peak > 0 else 1.0
+
+    # Profit factor
+    wins = profits[profits > 0].sum()
+    losses = abs(profits[profits < 0].sum())
+    profit_factor = wins / losses if losses > 0 else (10.0 if wins > 0 else 0.0)
+
+    # Trades per day
+    if "CloseTime" in trades_df.columns:
+        try:
+            close_times = pd.to_datetime(trades_df["CloseTime"])
+            date_range = (close_times.max() - close_times.min()).days
+            trades_per_day = n / max(1, date_range)
+        except Exception:
+            trades_per_day = n / 252.0
+    else:
+        trades_per_day = n / 252.0
+
+    return {
+        "sharpe": float(sharpe),
+        "sortino": float(sortino),
+        "max_drawdown_pct": float(max_dd_pct),
+        "profit_factor": float(min(profit_factor, 10.0)),
+        "trades_per_day": float(trades_per_day),
+    }
+
+
+def calculate_v5_score(market_edge: dict, eval_result: dict, pa_result: dict) -> float:
+    """
+    Ralph 5.0 composite score.
+
+    Components:
+    1. Market edge (60% weight) — Sharpe-based
+    2. PA sustainability (30% weight) — survival + payout extraction
+    3. Eval ease (10% weight) — small bonus for easy eval pass
+
+    Multiplied by Apex filter: 0.0 if strategy can't pass eval, 1.0 if it can.
+    """
+    # Market edge score (0-100)
+    sharpe = market_edge.get("sharpe", 0)
+    sortino = market_edge.get("sortino", 0)
+    pf = market_edge.get("profit_factor", 0)
+
+    # Sharpe-based: 2.0 Sharpe = ~80 score, 3.0+ = ~100
+    edge_score = min(100, max(0, sharpe * 40))
+    # Sortino bonus (rewards asymmetric returns)
+    edge_score += min(10, max(0, (sortino - sharpe) * 10))
+    # PF bonus
+    edge_score += min(10, max(0, (pf - 1.5) * 10))
+    edge_score = min(100, edge_score)
+
+    # PA sustainability score (0-100)
+    pa_score = pa_result.get("pa_score", 0)
+
+    # Eval ease score (0-100) — bonus for high eval pass rate
+    eval_pass_rate = eval_result.get("pass_rate_90d", 0)
+    eval_score = eval_pass_rate * 100
+
+    # Weighted composite
+    raw_score = (edge_score * 0.60) + (pa_score * 0.30) + (eval_score * 0.10)
+
+    # Apex filter — must pass eval at minimum
+    apex_filter = 1.0 if eval_result.get("passes_eval", False) else 0.0
+
+    return raw_score * apex_filter
+
+
+def _run_eval_simulation(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    account_config: ApexAccountConfig,
+    lookback_days: int = 90,
+) -> dict:
+    """
+    Run Apex 4.0 Eval simulation on trade data.
+
+    Returns dict with pass_rate, avg_days_to_pass, passes_eval flag.
+    """
+    if trades_df.empty or len(trades_df) < 10:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    df = trades_df.copy()
+    df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
+    df = df.sort_values("CloseTime")
+    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+
+    if "MAE" not in df.columns:
+        df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
+
+    # Filter to lookback period
+    end_date = df["CloseTime"].max()
+    start_limit = end_date - timedelta(days=lookback_days)
+    sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
+
+    if sim_data.empty:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    # Get unique starting dates
+    unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
+    if len(unique_dates) == 0:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    profits_arr = sim_data["Profit"].values.astype(np.float64)
+    dates_arr = sim_data["DateInt"].values.astype(np.int64)
+    mae_arr = sim_data["MAE"].values.astype(np.float64)
+
+    start_indices = np.array(
+        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
+    )
+
+    dd_type = 0 if account_config.drawdown_type == "intraday" else 1
+
+    successes, durations, _ = run_eval_sim_batch(
+        profits_arr, dates_arr, mae_arr, start_indices,
+        float(account_config.account_size),
+        account_config.profit_target,
+        account_config.trailing_drawdown,
+        dd_type,
+        account_config.daily_loss_limit,
+    )
+
+    passes = int(np.sum(successes))
+    count = len(unique_dates)
+    pass_rate = passes / count if count > 0 else 0.0
+
+    avg_days = 0.0
+    if passes > 0:
+        passed_mask = successes > 0
+        avg_days = float(np.mean(durations[passed_mask]))
+
+    return {
+        "pass_rate": pass_rate,
+        "avg_days_to_pass": avg_days,
+        "passes_eval": pass_rate >= 0.50,
+    }
+
+
+def _run_pa_simulation(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    account_config: ApexAccountConfig,
+    strategy_contracts: float = 1.0,
+    lookback_days: int = 90,
+) -> dict:
+    """
+    Run Apex 4.0 PA sustainability simulation.
+
+    Returns dict with survival_rate, avg_payout_cycles, avg_total_extracted,
+    consistency_violation_rate, pa_score.
+    """
+    if trades_df.empty or len(trades_df) < 10:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    df = trades_df.copy()
+    df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
+    df = df.sort_values("CloseTime")
+    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+
+    if "MAE" not in df.columns:
+        df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
+
+    end_date = df["CloseTime"].max()
+    start_limit = end_date - timedelta(days=lookback_days)
+    sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
+
+    if sim_data.empty:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
+    if len(unique_dates) == 0:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    profits_arr = sim_data["Profit"].values.astype(np.float64)
+    dates_arr = sim_data["DateInt"].values.astype(np.int64)
+    mae_arr = sim_data["MAE"].values.astype(np.float64)
+
+    start_indices = np.array(
+        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
+    )
+
+    # Contract scaling ratios
+    pa_max = account_config.pa_max_contracts
+    pa_start = account_config.pa_scaling_start_contracts
+    effective_contracts = max(strategy_contracts, 0.1)
+    max_ratio = min(1.0, pa_max / effective_contracts)
+    start_ratio = min(max_ratio, pa_start / effective_contracts)
+
+    safety_net = float(account_config.account_size + account_config.trailing_drawdown + account_config.safety_net_buffer)
+    dd_type = 0 if account_config.drawdown_type == "intraday" else 1
+
+    survived_arr, cycles_arr, extracted_arr, violations_arr = run_pa_sim_batch(
+        profits_arr, dates_arr, mae_arr, start_indices,
+        float(account_config.account_size),
+        account_config.trailing_drawdown,
+        safety_net,
+        max_ratio,
+        start_ratio,
+        account_config.consistency_threshold,
+        account_config.payout_qualifying_days,
+        account_config.payout_min_day_profit,
+        dd_type,
+        account_config.daily_loss_limit,
+    )
+
+    count = len(unique_dates)
+    survival_rate = float(np.sum(survived_arr)) / count if count > 0 else 0.0
+    avg_cycles = float(np.mean(cycles_arr))
+    avg_extracted = float(np.mean(extracted_arr))
+
+    total_violations = float(np.sum(violations_arr))
+    total_cycles_attempted = float(np.sum(cycles_arr)) + total_violations
+    violation_rate = total_violations / total_cycles_attempted if total_cycles_attempted > 0 else 0.0
+
+    # PA composite score (0-100)
+    # 50% survival, 30% payout cycles, 20% low consistency violations
+    survival_score = survival_rate * 50
+    cycle_score = min(30, avg_cycles * 10)  # 3+ cycles = max
+    consistency_score = max(0, 20 * (1.0 - violation_rate))
+    pa_score = survival_score + cycle_score + consistency_score
+
+    return {
+        "survival_rate": survival_rate,
+        "avg_payout_cycles": avg_cycles,
+        "avg_total_extracted": avg_extracted,
+        "consistency_violation_rate": violation_rate,
+        "pa_score": pa_score,
+    }
+
+
+def evaluate_strategy_v5(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    base_contracts: float = 1.0,
+    account_size: int = 100000,
+    drawdown_type: str = "eod",
+) -> dict:
+    """
+    Ralph 5.0 strategy evaluation.
+
+    Returns:
+        {
+            'eval': {pass_rate_90d, pass_rate_365d, avg_days_to_pass, passes_eval},
+            'pa': {survival_rate_90d, survival_rate_365d, avg_payout_cycles, ...},
+            'market_edge': {sharpe, sortino, max_drawdown_pct, profit_factor, ...},
+            'v5_score': float (0-100 composite),
+        }
+    """
+    if trades_df is None or trades_df.empty:
+        return {
+            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
+                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
+            "market_edge": {"sharpe": 0, "sortino": 0, "max_drawdown_pct": 1, "profit_factor": 0, "trades_per_day": 0},
+            "v5_score": 0.0,
+        }
+
+    # Get account config (override drawdown_type if specified)
+    config = APEX_V4_ACCOUNTS.get(account_size, APEX_V4_ACCOUNTS[100000])
+    # Create a copy with the requested drawdown type
+    config = ApexAccountConfig(
+        account_size=config.account_size,
+        profit_target=config.profit_target,
+        trailing_drawdown=config.trailing_drawdown,
+        drawdown_type=drawdown_type,
+        daily_loss_limit=config.daily_loss_limit,
+        eval_max_contracts=config.eval_max_contracts,
+        pa_max_contracts=config.pa_max_contracts,
+        pa_scaling_start_contracts=config.pa_scaling_start_contracts,
+        safety_net_buffer=config.safety_net_buffer,
+        consistency_threshold=config.consistency_threshold,
+        payout_qualifying_days=config.payout_qualifying_days,
+        payout_min_day_profit=config.payout_min_day_profit,
+    )
+
+    # 1. Market edge metrics (fast, no simulation)
+    market_edge = calculate_market_edge(trades_df)
+
+    # 2. Quick viability check — skip expensive sims for clearly bad strategies
+    if market_edge["sharpe"] < 0.5 or market_edge["profit_factor"] < 1.0:
+        return {
+            "eval": {"pass_rate_90d": 0, "pass_rate_365d": 0, "avg_days_to_pass": 0, "passes_eval": False},
+            "pa": {"survival_rate_90d": 0, "survival_rate_365d": 0, "avg_payout_cycles": 0,
+                   "avg_total_extracted": 0, "consistency_violation_rate": 0, "pa_score": 0},
+            "market_edge": market_edge,
+            "v5_score": 0.0,
+        }
+
+    # 3. Eval simulation (90-day and 365-day lookbacks)
+    eval_90 = _run_eval_simulation(trades_df, instrument, config, lookback_days=90)
+    eval_365 = _run_eval_simulation(trades_df, instrument, config, lookback_days=365)
+
+    eval_result = {
+        "pass_rate_90d": eval_90["pass_rate"],
+        "pass_rate_365d": eval_365["pass_rate"],
+        "avg_days_to_pass": eval_90["avg_days_to_pass"],
+        "passes_eval": eval_90["passes_eval"] or eval_365["passes_eval"],
+    }
+
+    # 4. PA simulation (only if eval passes — early exit saves compute)
+    if eval_result["passes_eval"]:
+        pa_90 = _run_pa_simulation(trades_df, instrument, config, base_contracts, lookback_days=90)
+        pa_365 = _run_pa_simulation(trades_df, instrument, config, base_contracts, lookback_days=365)
+        pa_result = {
+            "survival_rate_90d": pa_90["survival_rate"],
+            "survival_rate_365d": pa_365["survival_rate"],
+            "avg_payout_cycles": pa_90["avg_payout_cycles"],
+            "avg_total_extracted": pa_90["avg_total_extracted"],
+            "consistency_violation_rate": pa_90["consistency_violation_rate"],
+            "pa_score": pa_90["pa_score"],
+        }
+    else:
+        pa_result = {
+            "survival_rate_90d": 0, "survival_rate_365d": 0,
+            "avg_payout_cycles": 0, "avg_total_extracted": 0,
+            "consistency_violation_rate": 0, "pa_score": 0,
+        }
+
+    # 5. Composite score
+    v5_score = calculate_v5_score(market_edge, eval_result, pa_result)
+
+    return {
+        "eval": eval_result,
+        "pa": pa_result,
+        "market_edge": market_edge,
+        "v5_score": v5_score,
+    }

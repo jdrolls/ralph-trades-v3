@@ -62,7 +62,7 @@ export default function Navigation() {
           <div className="flex items-center space-x-8">
             <Link href="/" className="text-lg font-bold text-ralph-text flex items-center gap-2 hover:text-ralph-accent transition-colors">
               <span className="text-xl">🐕</span>
-              RALPH V4.0
+              RALPH V5.0
             </Link>
             <div className="flex space-x-1">
               {navLinks.map((link) => {

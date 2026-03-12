@@ -1,5 +1,38 @@
 # Ralph Trades - Changelog
 
+## [5.0.0] - 2026-03-12 - Apex 4.0 Engine Overhaul
+
+### Added
+- **V5 composite scoring** (0-100): 60% market edge (Sharpe/Sortino/MaxDD) + 30% PA sustainability + 10% eval pass rate. Replaces old 3-phase additive scoring (0-300).
+- **Apex 4.0 simulator** — 2-mode system (Eval + PA) replacing 3-phase (Sprint/PA Builder/Income). Eval has no consistency rule, no min days. PA has contract scaling, safety net floor, 50% consistency.
+- **EOD drawdown support** — End-of-Day trailing drawdown option alongside existing intraday trailing.
+- **Legacy winner archival** — 3,050 pre-V5 winners archived (`status = 'archived'`, `rule_version = 'legacy'`). Accessible via `?include_legacy=true` API parameter.
+- **"Show Legacy" toggle** on leaderboard — defaults to V5-only winners, toggle reveals archived winners for live trading use.
+- **Dashboard V5 update** — Navigation shows "RALPH V5.0", V5 score labels (Eval Pass Rate, PA Sustainability, Payout Cycles), phase indicators use V5 thresholds, tooltips rewritten.
+- **DB views** for legacy toggle: `category_summary_all` and `category_leaderboard_all` include archived winners.
+- **V5 reset timestamp** (`2026-03-12 17:26:00 UTC`) — all stats/leaderboard queries filter to post-reset runs only.
+
+### Changed
+- **Score field semantics**: `optimization_score` is now the primary V5 composite (0-100). `phase1_score`/`phase2_score`/`phase3_score` repurposed for eval/PA/payout metrics (0-100 each). Old `apex_potential_score` (0-300) still populated for backward compatibility.
+- **Metals suspended** — GC, SI, SIL, MGC, HG, PL flagged inactive (Apex-wide ban, no return date). 32 active instruments (was 38).
+- **Fresh learning** — `bandit_weights` and `optimizer_state` truncated for clean V5 start.
+
+### Fixed
+- **Leaderboard showing legacy winners** — `category_summary` view updated to exclude archived winners by default.
+- **Phase pass rates showing 10000%+** — V5 phase scores are 0-100 (not 0-1), API now divides by 100 for display.
+- **Total runs count inflated** — Stats queries now filter to post-V5-reset timestamp instead of all-time.
+
+## [4.0.4] - 2026-02-16 - Live Trading Fixes
+
+### Fixed
+- **Winner status filter** — `winners-available` endpoint now includes `validated` winners (was `discovered` only, missing 425+ refined strategies).
+- **Score display** — Dashboard live page uses `apex_potential_score` instead of `optimization_score` (fixes 70.6 vs 219.5 discrepancy for legacy winners).
+- **live_enabled cleanup** — Disable endpoint clears `winners.live_enabled` flag (prevents stale button state in explorer).
+
+### Added
+- **Live executor deployed** — `ralph-live.service` (system-level, `sudo systemctl`) running with Tradovate demo.
+- **Deploy scripts** — `deploy-api.sh` and `deploy-dashboard.sh` for quick service restarts after rsync.
+
 ## [4.0.3] - 2026-02-15 - Stale Refinement Cleanup
 
 ### Fixed
@@ -607,6 +640,6 @@ Shifted engine philosophy from "Peak Optimization" (Curve Fitting) to "Robustnes
 
 ---
 
-**Current Version:** 3.14.7  
-**Status:** Live & Operational  
-**Date:** 2026-02-07
+**Current Version:** 5.0.0
+**Status:** Live & Operational
+**Date:** 2026-03-12

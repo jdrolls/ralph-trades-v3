@@ -6,6 +6,7 @@ via the Tradovate REST API. WebSocket subscriptions for real-time updates.
 """
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Literal, Optional
@@ -63,6 +64,7 @@ class TradovateTrader:
         price: Optional[float] = None,
         stop_price: Optional[float] = None,
         is_automated: bool = True,
+        symbol: Optional[str] = None,
     ) -> OrderResult:
         """Place a single order.
 
@@ -75,12 +77,13 @@ class TradovateTrader:
             price: Limit price (required for Limit/StopLimit)
             stop_price: Stop price (required for Stop/StopLimit)
             is_automated: CME compliance flag for automated systems
+            symbol: Contract symbol (e.g., 'NQH6') — required by Tradovate API
         """
         payload = {
             "accountSpec": str(account_id),
             "accountId": account_id,
             "action": action,
-            "symbol": None,  # Will be set by contractId
+            "symbol": symbol,
             "orderQty": quantity,
             "orderType": order_type,
             "isAutomated": is_automated,
@@ -124,60 +127,69 @@ class TradovateTrader:
         entry_price: Optional[float] = None,
         take_profit_ticks: int = 0,
         stop_loss_ticks: int = 0,
+        symbol: Optional[str] = None,
     ) -> BracketOrderResult:
-        """Place a bracket order (entry + TP + SL).
+        """Place a bracket order (entry + TP + SL) via Tradovate's startOrderStrategy.
+
+        Uses /orderstrategy/startorderstrategy with orderStrategyTypeId=2 (bracket).
+        The params field is a JSON string with entry version and bracket legs.
 
         Args:
             entry_price: None for market entry
             take_profit_ticks: Distance in ticks for take profit
             stop_loss_ticks: Distance in ticks for stop loss
+            symbol: Contract symbol (e.g., 'NQH6') — required by Tradovate API
         """
-        payload = {
-            "accountSpec": str(account_id),
-            "accountId": account_id,
-            "action": action,
+        entry_version = {
             "orderQty": quantity,
             "orderType": "Market" if entry_price is None else "Limit",
-            "isAutomated": True,
-            "contractId": contract_id,
+        }
+        if entry_price is not None:
+            entry_version["price"] = entry_price
+
+        bracket_leg = {"qty": quantity}
+        if take_profit_ticks > 0:
+            bracket_leg["profitTarget"] = take_profit_ticks
+        if stop_loss_ticks > 0:
+            bracket_leg["stopLoss"] = -abs(stop_loss_ticks)
+        bracket_leg["trailingStop"] = False
+
+        params = json.dumps({
+            "entryVersion": entry_version,
+            "brackets": [bracket_leg],
+        })
+
+        payload = {
+            "accountId": account_id,
+            "accountSpec": str(account_id),
+            "action": action,
+            "symbol": symbol,
+            "orderStrategyTypeId": 2,  # Bracket
+            "params": params,
         }
 
-        if entry_price is not None:
-            payload["price"] = entry_price
-
-        # Add bracket legs
-        bracket = {}
-        if take_profit_ticks > 0:
-            bracket["profitTarget"] = take_profit_ticks
-        if stop_loss_ticks > 0:
-            bracket["stopLoss"] = stop_loss_ticks
-
-        if bracket:
-            payload["bracket"] = bracket
+        log.info(
+            "placing_bracket: account=%d symbol=%s action=%s qty=%d tp=%d sl=%d",
+            account_id, symbol, action, quantity, take_profit_ticks, stop_loss_ticks,
+        )
 
         try:
-            result = await self.client.post("/order/placeorder", json=payload)
+            result = await self.client.post("/orderstrategy/startorderstrategy", json=payload)
 
-            order_id = result.get("orderId", 0)
-            status = result.get("orderStatus", {}).get("status", "Unknown")
-
-            # Extract bracket order IDs from response
-            tp_id = result.get("bracket", {}).get("profitTargetOrderId", 0)
-            sl_id = result.get("bracket", {}).get("stopLossOrderId", 0)
+            # Response is nested: {"orderStrategy": {"id": ..., "status": ...}}
+            strategy_data = result.get("orderStrategy", result)
+            strategy_id = strategy_data.get("id", 0)
+            status = strategy_data.get("status", "Unknown")
 
             log.info(
-                "bracket_order_placed: entry_id=%d tp_id=%d sl_id=%d action=%s qty=%d",
-                order_id,
-                tp_id,
-                sl_id,
-                action,
-                quantity,
+                "bracket_order_placed: strategy_id=%d action=%s qty=%d status=%s",
+                strategy_id, action, quantity, status,
             )
 
             return BracketOrderResult(
-                entry_order_id=order_id,
-                tp_order_id=tp_id,
-                sl_order_id=sl_id,
+                entry_order_id=strategy_id,
+                tp_order_id=0,
+                sl_order_id=0,
                 status=status,
             )
 

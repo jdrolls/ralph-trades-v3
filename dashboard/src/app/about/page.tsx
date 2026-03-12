@@ -321,39 +321,39 @@ export default function AboutPage() {
               persistent, and occasionally dig up treasure.
             </p>
             <p>
-              The result? A continuously-updated leaderboard of strategies ranked by their ability to pass Apex 
-              evaluations. Not theoretical edge. Not &ldquo;works on paper.&rdquo; Actual simulated performance against the 
-              rules that matter: profit targets, drawdown limits, and the dreaded 30% consistency rule.
+              The result? A continuously-updated leaderboard of strategies ranked by their V5 composite score—60%
+              market edge (Sharpe/Sortino), 30% PA sustainability (can you survive the funded account?), and 10%
+              eval pass rate. Apex compliance is the filter, not the goal. Real edge matters more than eval tricks.
             </p>
           </div>
         </div>
       </section>
 
-      {/* ===== THE THREE PHASES ===== */}
+      {/* ===== APEX 4.0 SCORING ===== */}
       <section className="py-16 px-4 bg-ralph-card/30">
         <div className="max-w-5xl mx-auto">
           <h2 className="text-2xl font-bold text-ralph-text mb-2 flex items-center gap-3">
-            <span className="text-3xl">🏃</span>
-            The Apex Gauntlet
+            <span className="text-3xl">🎯</span>
+            The V5 Scoring System
           </h2>
-          <p className="text-ralph-muted mb-8">Three phases stand between you and a funded account.</p>
-          
+          <p className="text-ralph-muted mb-8">Apex 4.0 rules (March 2026). Market edge first, Apex compliance as a filter.</p>
+
           <div className="flex flex-col md:flex-row gap-4 md:gap-6">
             <PhaseCard
               phase={1}
-              icon="🏃"
-              title="Sprint Evaluation"
-              tagline="Hit $3k. Go fast. Don't die."
-              difficulty={3}
-              description="The speedrun. Hit $3,000 profit with a $2,500 trailing drawdown limit. No minimum days, no consistency rule. Your best day can carry you. It's the 'get rich quick' phase, except it's actually possible."
+              icon="📊"
+              title="Market Edge (60%)"
+              tagline="Sharpe ratio is king. Everything else is noise."
+              difficulty={4}
+              description="The primary scoring component. Ralph optimizes for risk-adjusted returns first—Sharpe ratio, Sortino ratio, profit factor, and maximum drawdown. A strategy with a Sharpe of 2.5 that barely passes Apex is worth more than a Sharpe of 0.5 that passes easily."
               rules={[
-                '$3,000 profit target',
-                '$2,500 trailing drawdown limit',
-                'No minimum days required',
-                'No consistency rule (go big or go home)',
+                'Sharpe ratio (primary weight)',
+                'Sortino ratio (downside risk)',
+                'Profit factor (gross profits / gross losses)',
+                'Maximum drawdown (worst peak-to-trough)',
               ]}
             />
-            
+
             <div className="hidden md:flex items-center justify-center">
               <div className="w-8 h-0.5 bg-ralph-border" />
               <div className="w-0 h-0 border-t-4 border-b-4 border-l-4 border-transparent border-l-ralph-border" />
@@ -361,22 +361,22 @@ export default function AboutPage() {
             <div className="md:hidden flex justify-center">
               <div className="w-0.5 h-8 bg-ralph-border" />
             </div>
-            
+
             <PhaseCard
               phase={2}
-              icon="🧱"
-              title="PA Builder"
-              tagline="Same target, but now you need manners."
-              difficulty={4}
-              description="Same $3k target, but now you need 8+ trading days AND no single day can exceed 30% of your total profit. This is where the lucky one-hit wonders get filtered out. Consistency isn't just nice—it's required."
+              icon="🛡️"
+              title="PA Sustainability (30%)"
+              tagline="Can you survive the funded account?"
+              difficulty={5}
+              description="Simulates 180 days of funded account trading. Tracks safety net floor, contract scaling (half → full), 50% consistency rule, and payout withdrawal cycles. A strategy that survives with multiple payouts is worth more than one that barely hangs on."
               rules={[
-                '$3,000 profit target',
-                '$2,500 trailing drawdown limit',
-                'Minimum 8 trading days',
-                '30% consistency rule (no day > 30% of total profit)',
+                'Safety net floor (account minimum)',
+                'Contract scaling: start at half, earn full size',
+                '50% consistency rule (no day > 50% of total)',
+                'Payout cycles: $250+/day qualifying, 5-day minimum',
               ]}
             />
-            
+
             <div className="hidden md:flex items-center justify-center">
               <div className="w-8 h-0.5 bg-ralph-border" />
               <div className="w-0 h-0 border-t-4 border-b-4 border-l-4 border-transparent border-l-ralph-border" />
@@ -384,19 +384,19 @@ export default function AboutPage() {
             <div className="md:hidden flex justify-center">
               <div className="w-0.5 h-8 bg-ralph-border" />
             </div>
-            
+
             <PhaseCard
               phase={3}
-              icon="🏔️"
-              title="Income Extraction"
-              tagline="365 days of 'don't screw up'."
-              difficulty={5}
-              description="The marathon. Simulate an entire year of funded trading while extracting $800 'mini-cycles' (withdrawal simulations). Most strategies that crush Phase 1 struggle here. Sustainability beats speed."
+              icon="✅"
+              title="Eval Filter (10%)"
+              tagline="Pass the eval or score zero. Binary."
+              difficulty={3}
+              description="Apex evaluation is now a boolean filter—pass or fail. Hit the profit target without breaching the trailing drawdown (EOD or intraday). If you fail, your V5 score is zero regardless of market edge. But it's only 10% of the composite because passing is table stakes."
               rules={[
-                '365-day survival requirement',
-                '$800 mini-cycles (simulated withdrawals)',
-                '30% consistency rule applies',
-                'Trailing drawdown throughout',
+                'Profit target (e.g., $6,000 for 100K account)',
+                'Trailing drawdown ($3,000 for 100K)',
+                'EOD or intraday drawdown mode',
+                'Daily loss limit pauses session (doesn\'t fail)',
               ]}
             />
           </div>

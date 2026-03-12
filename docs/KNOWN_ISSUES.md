@@ -1,7 +1,22 @@
-# Ralph Trades V3 - Known Issues
-
+# Ralph Trades V5.0 - Known Issues
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
+
+> **V5 Note (2026-03-12):** V5.0 reset all learning data. Legacy winners are archived (`status = 'archived'`). Stats and leaderboard queries filter to `run_timestamp >= '2026-03-12 17:26:00'`. Score fields changed: `optimization_score` is now the primary V5 composite (0-100), not the old pre-refinement discovery score. See AGENTS.md V5 section for full field mapping.
+
+---
+
+## Open Issues
+
+### Tradovate Demo Has No API Market Data (V4.0.5)
+
+**Status:** KNOWN LIMITATION — fix in progress (see [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md))
+
+**Symptom:** Live executor connects to Tradovate WebSocket MD but gets `"Symbol is inaccessible"` / `"UnknownSymbol"` for all instruments including ES, NQ, PL. REST `md/getchart` returns `"OperationNotSupported"`.
+
+**Root Cause:** Tradovate's API market data requires a CME ILS sub-vendor license (~$290-500/month) that is NOT included with a standard demo or live brokerage account. This affects ALL symbols, not just exotic ones like PL.
+
+**Fix:** Replace Tradovate WebSocket MD with IBKR API (`ib_async`). IBKR provides real-time CME futures data for ~$10/month with a live account. See [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md) for the full implementation plan. Waiting on CME data subscription activation.
 
 ---
 

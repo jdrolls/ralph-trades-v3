@@ -32,22 +32,56 @@ MONTH_CODES = {
 # Quarterly contracts (most futures): H, M, U, Z
 QUARTERLY_MONTHS = [3, 6, 9, 12]
 
+# Bi-monthly (even months): Gold, Silver active months — G, J, M, Q, V, Z
+BIMONTHLY_MONTHS = [2, 4, 6, 8, 10, 12]
+
 # Monthly contracts: all months
 MONTHLY_MONTHS = list(range(1, 13))
 
 # Which instruments use quarterly vs monthly expiration
 QUARTERLY_INSTRUMENTS = {
+    # Equity indices (CME): Mar/Jun/Sep/Dec
     "ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K",
-    "6E", "6J", "6B", "6A", "6C", "6S", "M6E",
-    "ZN", "ZB", "ZF", "ZT",
+    # Currencies (CME): Mar/Jun/Sep/Dec
+    "6E", "6J", "6B", "6A", "6C", "6S", "M6E", "M6A",
+    # Interest rates/bonds (CBOT): Mar/Jun/Sep/Dec
+    "ZN", "ZB", "ZF", "ZT", "UB",
+    # SOFR (CME): Mar/Jun/Sep/Dec
+    "SR3",
+    # Grains (CBOT): Mar/May/Jul/Sep/Dec (varies by grain)
+    # Note: ZC=Mar/May/Jul/Sep/Dec, ZW=Mar/May/Jul/Sep/Dec, ZS=Jan/Mar/May/Jul/Aug/Sep/Nov
+    # ZM/ZL follow ZS months — but all are close enough to quarterly for front-month calc
     "ZC", "ZS", "ZW", "ZM", "ZL",
+    # Palladium (NYMEX): Mar/Jun/Sep/Dec
+    "PA",
 }
 
-# Monthly instruments
+# Bi-monthly instruments (even months active — Feb/Apr/Jun/Aug/Oct/Dec)
+# Gold and Silver concentrate volume on even months; odd months are illiquid
+BIMONTHLY_INSTRUMENTS = {
+    "GC", "MGC",  # Gold
+    "SI", "SIL",  # Silver
+}
+
+# Monthly instruments (all 12 calendar months active)
 MONTHLY_INSTRUMENTS = {
-    "GC", "MGC", "SI", "SIL", "HG",
-    "CL", "MCL", "NG", "MNG",
+    "HG",         # Copper
+    "PL",         # Platinum (front 3 consecutive + Jan/Apr/Jul/Oct quarterly)
+    # Energy (NYMEX): all months
+    "CL", "MCL",  # Crude Oil (WTI)
+    "QM",         # Mini Crude Oil (same cycle as CL)
+    "NG", "MNG",  # Natural Gas
+    # Crypto (CME): monthly
     "MBT", "MET",
+}
+
+# Instruments known to have limited or no data in Tradovate's DEMO environment.
+# These require a live (non-demo) Tradovate account for market data.
+# Attempting to use these in demo will result in no_bars_returned from getchart.
+DEMO_DATA_LIMITED = {
+    "PL",   # Platinum — NYMEX, not reliably available in Tradovate demo
+    "PA",   # Palladium — NYMEX, not reliably available in Tradovate demo
+    "QM",   # Mini Crude Oil — may have limited demo data
 }
 
 
@@ -69,12 +103,21 @@ def get_front_month_symbol(
     # Strip .v.0 suffix from legacy instrument IDs (e.g., 'RTY.v.0' → 'RTY')
     base_symbol = base_symbol.replace('.v.0', '')
 
+    if base_symbol in DEMO_DATA_LIMITED:
+        log.warning(
+            "demo_data_limited: symbol=%s — this instrument may have no market data "
+            "in the Tradovate demo environment. A live account may be required.",
+            base_symbol,
+        )
+
     now = reference_date or datetime.utcnow()
     year = now.year
     month = now.month
 
     if base_symbol in QUARTERLY_INSTRUMENTS:
         months = QUARTERLY_MONTHS
+    elif base_symbol in BIMONTHLY_INSTRUMENTS:
+        months = BIMONTHLY_MONTHS
     elif base_symbol in MONTHLY_INSTRUMENTS:
         months = MONTHLY_MONTHS
     else:
@@ -150,6 +193,11 @@ class ContractManager:
         """Get the Tradovate contract ID for the front-month contract."""
         contract = await self.get_active_contract(base_symbol)
         return contract.get("id")
+
+    async def get_contract_id_and_symbol(self, base_symbol: str) -> tuple[Optional[int], Optional[str]]:
+        """Get both the Tradovate contract ID and symbol for the front-month contract."""
+        contract = await self.get_active_contract(base_symbol)
+        return contract.get("id"), contract.get("name")
 
     def clear_cache(self) -> None:
         """Clear the contract cache (call on rollover)."""

@@ -50,12 +50,16 @@ class RefinementOptimizer:
     # Number of points per parameter dimension
     DEFAULT_RESOLUTION = 7
 
+    # Maximum grid combinations before auto-reducing resolution
+    MAX_COMBINATIONS = 20_000
+
     def __init__(
         self,
         base_params: dict,
         parameter_schema: dict,
         range_pct: float = DEFAULT_RANGE_PCT,
         resolution: int = DEFAULT_RESOLUTION,
+        max_combinations: int = MAX_COMBINATIONS,
     ):
         """
         Initialize refinement optimizer.
@@ -65,20 +69,52 @@ class RefinementOptimizer:
             parameter_schema: Schema defining parameter types and bounds
             range_pct: How far to explore (0.30 = ±30%)
             resolution: Number of points per dimension
+            max_combinations: Cap on total grid size; resolution is reduced
+                              dynamically when the full grid would exceed this
         """
         self.base_params = base_params
         self.parameter_schema = parameter_schema
         self.range_pct = range_pct
         self.resolution = resolution
+        self.max_combinations = max_combinations
 
     def generate_grid(self) -> list[dict]:
         """
         Generate a dense grid of parameter combinations
         centered on base_params with ±range_pct variation.
 
+        Automatically reduces resolution when the full grid would exceed
+        max_combinations to avoid combinatorial explosion with many params.
+
         Returns:
             List of parameter dictionaries to test
         """
+        # Count variable dimensions to check for combinatorial explosion
+        n_variable = 0
+        for param_name, value in self.base_params.items():
+            schema = self.parameter_schema.get(param_name, {})
+            param_type = schema.get("type", "int")
+            if param_type in ("int", "float") and isinstance(value, (int, float)) and value != 0:
+                n_variable += 1
+            elif param_type == "bool":
+                n_variable += 1
+
+        # Auto-reduce resolution if grid would be too large
+        effective_resolution = self.resolution
+        if n_variable > 0:
+            estimated_size = effective_resolution ** n_variable
+            while estimated_size > self.max_combinations and effective_resolution > 3:
+                effective_resolution -= 1
+                estimated_size = effective_resolution ** n_variable
+            if effective_resolution != self.resolution:
+                log.info(
+                    "refinement_resolution_reduced",
+                    original=self.resolution,
+                    effective=effective_resolution,
+                    n_variable_params=n_variable,
+                    estimated_grid=effective_resolution ** n_variable,
+                )
+
         grids = {}
 
         for param_name, value in self.base_params.items():
@@ -103,12 +139,12 @@ class RefinementOptimizer:
 
                 # Generate points
                 if param_type == "int":
-                    points = np.linspace(low, high, self.resolution)
+                    points = np.linspace(low, high, effective_resolution)
                     int_points = [int(round(p)) for p in points]
                     # Remove duplicates while preserving order
                     grids[param_name] = list(dict.fromkeys(int_points))
                 else:
-                    grids[param_name] = np.linspace(low, high, self.resolution).tolist()
+                    grids[param_name] = np.linspace(low, high, effective_resolution).tolist()
             elif param_type == "bool":
                 # Test both values for booleans
                 grids[param_name] = [True, False]

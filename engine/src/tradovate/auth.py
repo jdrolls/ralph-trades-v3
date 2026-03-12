@@ -24,6 +24,11 @@ LIVE_BASE = "https://live.tradovateapi.com/v1"
 DEMO_MD_BASE = "https://md-demo.tradovateapi.com/v1"
 LIVE_MD_BASE = "https://md.tradovateapi.com/v1"
 
+# Market Data WebSocket URL — shared between demo and live environments.
+# There is no separate demo WS for market data; the same endpoint accepts
+# tokens obtained from either demo or live auth.
+MD_WS_URL = "wss://md.tradovateapi.com/v1/websocket"
+
 
 @dataclass
 class TradovateToken:
@@ -75,6 +80,11 @@ class TradovateAuth:
     @property
     def md_base_url(self) -> str:
         return LIVE_MD_BASE if self.environment == "live" else DEMO_MD_BASE
+
+    @property
+    def md_ws_url(self) -> str:
+        """Market data WebSocket URL (same for demo and live)."""
+        return MD_WS_URL
 
     async def get_token(self) -> str:
         """Get a valid access token, refreshing if needed."""

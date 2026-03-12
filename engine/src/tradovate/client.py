@@ -115,6 +115,15 @@ class TradovateClient:
                 return resp.json()
 
             except httpx.HTTPStatusError as e:
+                # Log response body for debugging (especially 400 errors)
+                try:
+                    body = e.response.text[:500]
+                except Exception:
+                    body = "<unreadable>"
+                log.error(
+                    "api_error: status=%d path=%s body=%s",
+                    e.response.status_code, path, body,
+                )
                 if attempt < max_retries - 1 and e.response.status_code >= 500:
                     wait = 2 ** (attempt + 1)
                     log.warning(
@@ -167,6 +176,14 @@ class TradovateClient:
     async def get_contract(self, contract_id: int) -> dict:
         """Get contract details by ID."""
         return await self.get(f"/contract/item?id={contract_id}")
+
+    async def get_fills(self, account_id: int) -> list[dict]:
+        """List fills for an account."""
+        return await self.get(f"/fill/list?accountId={account_id}")
+
+    async def get_order_strategies(self, account_id: int) -> list[dict]:
+        """List order strategies for an account."""
+        return await self.get(f"/orderStrategy/list?accountId={account_id}")
 
     # -- Market data (uses MD base URL) --
 

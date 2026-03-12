@@ -100,8 +100,9 @@ export interface Winner {
   apex_contracts: number | null;
   apex_avg_days: number | null;
   apex_potential_score?: number;
-  
-  // V3.4.2 Phase scores
+
+  // V5 Scoring: optimization_score = 60% edge + 30% PA + 10% eval (0-100)
+  // phase1_score = eval pass rate × 100, phase2_score = PA survival × 100, phase3_score = payout cycles × 10
   optimization_score?: number;
   phase1_score?: number;
   phase2_score?: number;
@@ -291,6 +292,7 @@ export interface CategoryParams {
   sort?: 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days';
   order?: 'asc' | 'desc';
   phase?: 'combined' | '1' | '2' | '3';
+  include_legacy?: boolean;
 }
 
 export interface LeaderboardParams {
@@ -302,6 +304,7 @@ export interface LeaderboardParams {
   phase?: string;
   sort?: string;
   order?: 'asc' | 'desc';
+  include_legacy?: string;
   // V3.4.3 new params
   profit_period?: '30' | '90' | '365';
   min_pass_rate?: number;
@@ -364,6 +367,7 @@ export const api = {
     if (params?.max_drawdown !== undefined) searchParams.set('max_drawdown', String(params.max_drawdown));
     if (params?.min_profit_factor !== undefined) searchParams.set('min_profit_factor', String(params.min_profit_factor));
     if (params?.max_profit_factor !== undefined) searchParams.set('max_profit_factor', String(params.max_profit_factor));
+    if (params?.include_legacy) searchParams.set('include_legacy', params.include_legacy);
     return fetchAPI<{ winners: LeaderboardEntry[] } & PaginatedResponse<LeaderboardEntry>>(
       `/api/leaderboard?${searchParams}`
     );
@@ -448,6 +452,7 @@ export const api = {
     if (params?.sort) searchParams.set('sort', params.sort);
     if (params?.order) searchParams.set('order', params.order);
     if (params?.phase) searchParams.set('phase', params.phase);
+    if (params?.include_legacy) searchParams.set('include_legacy', 'true');
     return fetchAPI<{ categories: Category[] } & PaginatedResponse<Category>>(
       `/api/categories?${searchParams}`
     );
@@ -594,6 +599,10 @@ export interface LiveOrderEntry {
   filled_quantity: number;
   avg_fill_price: number | null;
   signal_reason: string | null;
+  trade_pnl: number | null;
+  exit_price: number | null;
+  tp_ticks: string | null;
+  sl_ticks: string | null;
   winner_name: string;
   strategy_type_id: string;
   created_at: string;

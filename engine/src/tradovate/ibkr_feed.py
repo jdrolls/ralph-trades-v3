@@ -1,0 +1,364 @@
+"""
+IBKR Market Data Feed
+
+Connects to IB Gateway (Docker, localhost:4001) via ib_async and provides
+real-time + historical 1-minute bars for the live executor.
+
+Drop-in replacement for MarketDataWebSocket — same interface:
+  set_instruments(), connect(), get_bars(), is_ready(), stop()
+
+Architecture: IBKR provides data only. Tradovate handles order execution.
+"""
+
+import asyncio
+import logging
+from collections import defaultdict
+from datetime import datetime, timezone
+from typing import Optional
+
+import pandas as pd
+
+try:
+    from ib_async import IB, ContFuture, BarData, Contract
+except ImportError:
+    raise ImportError(
+        "ib_async is required for IBKR market data. "
+        "Install with: pip install ib_async"
+    )
+
+log = logging.getLogger(__name__)
+
+# Maximum bars to keep in memory per instrument (matches md_websocket.py)
+MAX_BARS_PER_INSTRUMENT = 2000
+
+# IB Gateway connection defaults
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 4001
+DEFAULT_CLIENT_ID = 10  # Avoid conflict with other IB connections
+
+# Reconnect backoff
+INITIAL_RECONNECT_DELAY = 2.0
+MAX_RECONNECT_DELAY = 60.0
+
+# Ralph instrument ID -> IBKR (symbol, exchange) mapping
+# All use front-month continuous futures via ib_async's Future() qualifier
+INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
+    "ES.v.0": ("ES", "CME"),
+    "NQ.v.0": ("NQ", "CME"),
+    "YM.v.0": ("YM", "CBOT"),
+    "RTY.v.0": ("RTY", "CME"),
+    "GC.v.0": ("GC", "COMEX"),
+    "SI.v.0": ("SI", "COMEX"),
+    "PL.v.0": ("PL", "NYMEX"),
+    "CL.v.0": ("CL", "NYMEX"),
+    "NG.v.0": ("NG", "NYMEX"),
+    "ZC.v.0": ("ZC", "CBOT"),
+    "ZS.v.0": ("ZS", "CBOT"),
+    "ZW.v.0": ("ZW", "CBOT"),
+    "6E.v.0": ("EUR", "CME"),
+    "6J.v.0": ("JPY", "CME"),
+    "ZN.v.0": ("ZN", "CBOT"),
+    "ZB.v.0": ("ZB", "CBOT"),
+    # Mini instruments (V4.0.4 fractional contract support)
+    "MES.v.0": ("MES", "CME"),
+    "MNQ.v.0": ("MNQ", "CME"),
+    "MYM.v.0": ("MYM", "CBOT"),
+    "M2K.v.0": ("M2K", "CME"),
+    "MGC.v.0": ("MGC", "COMEX"),
+    "MCL.v.0": ("MCL", "NYMEX"),
+    "SIL.v.0": ("SIL", "COMEX"),
+}
+
+
+class IBKRFeed:
+    """IBKR market data feed via IB Gateway.
+
+    Provides the same interface as MarketDataWebSocket so the executor
+    can swap data sources without changing signal generation logic.
+    """
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        client_id: int = DEFAULT_CLIENT_ID,
+    ):
+        self.host = host
+        self.port = port
+        self.client_id = client_id
+
+        self._ib = IB()
+        self._running = False
+
+        # Instruments to subscribe to (set by executor before connect)
+        self._instruments: list[str] = []
+
+        # Qualified IBKR contracts: instrument_id -> Contract
+        self._contracts: dict[str, Contract] = {}
+
+        # Bar buffers: instrument_id -> list of bar dicts
+        self._bars: dict[str, list[dict]] = defaultdict(list)
+
+        # Track which instruments have finished receiving history
+        self._history_complete: set[str] = set()
+
+        # Active bar subscriptions for cleanup
+        self._bar_subscriptions: list = []
+
+    def set_instruments(self, instrument_ids: list[str]) -> None:
+        """Set the instruments to subscribe to.
+
+        Call before connect(). Instrument IDs use .v.0 format (e.g., 'ES.v.0').
+        """
+        self._instruments = instrument_ids
+
+    def get_bars(self, instrument_id: str, limit: int = 500) -> pd.DataFrame:
+        """Get the latest bars for an instrument as a DataFrame.
+
+        Returns DataFrame with columns: Open, High, Low, Close, Volume
+        Index: DatetimeIndex (UTC-naive, matching MarketDataWebSocket format)
+        """
+        bars = self._bars.get(instrument_id, [])
+        if not bars:
+            return pd.DataFrame()
+
+        recent = bars[-limit:]
+
+        records = []
+        for bar in recent:
+            records.append({
+                "datetime": bar["timestamp"],
+                "Open": bar["open"],
+                "High": bar["high"],
+                "Low": bar["low"],
+                "Close": bar["close"],
+                "Volume": bar["volume"],
+            })
+
+        df = pd.DataFrame(records)
+        if df.empty:
+            return df
+
+        df.set_index("datetime", inplace=True)
+        df.sort_index(inplace=True)
+        df = df[~df.index.duplicated(keep="last")]
+        return df
+
+    def is_ready(self, instrument_id: str) -> bool:
+        """Check if an instrument has enough historical bars for signal generation."""
+        return (
+            instrument_id in self._history_complete
+            and len(self._bars.get(instrument_id, [])) >= 50
+        )
+
+    async def connect(self) -> None:
+        """Connect to IB Gateway and subscribe to market data.
+
+        This coroutine runs indefinitely (until stop() is called).
+        Handles reconnection with exponential backoff.
+        """
+        self._running = True
+        reconnect_delay = INITIAL_RECONNECT_DELAY
+
+        while self._running:
+            try:
+                log.info(
+                    "ibkr_connecting: host=%s port=%d client_id=%d",
+                    self.host, self.port, self.client_id,
+                )
+
+                await self._ib.connectAsync(
+                    self.host, self.port, clientId=self.client_id
+                )
+
+                log.info("ibkr_connected: server_version=%s", self._ib.client.serverVersion())
+
+                # Qualify contracts and subscribe to bars
+                await self._qualify_and_subscribe()
+
+                # Reset reconnect delay on successful connection
+                reconnect_delay = INITIAL_RECONNECT_DELAY
+
+                # Run the event loop — ib_async handles message processing internally.
+                # We just need to keep the connection alive and detect disconnects.
+                while self._running and self._ib.isConnected():
+                    await asyncio.sleep(1)
+
+                if self._running:
+                    log.warning("ibkr_disconnected: will reconnect")
+
+            except ConnectionRefusedError:
+                if self._running:
+                    log.warning(
+                        "ibkr_connection_refused: host=%s port=%d — is IB Gateway running?",
+                        self.host, self.port,
+                    )
+            except asyncio.TimeoutError:
+                if self._running:
+                    log.warning("ibkr_connection_timeout")
+            except Exception as e:
+                if self._running:
+                    log.error("ibkr_error: %s", str(e))
+            finally:
+                self._cleanup_subscriptions()
+                if self._ib.isConnected():
+                    self._ib.disconnect()
+
+            if self._running:
+                log.info("ibkr_reconnecting: delay=%ss", reconnect_delay)
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, MAX_RECONNECT_DELAY)
+
+    async def _qualify_and_subscribe(self) -> None:
+        """Qualify IBKR contracts and subscribe to historical + live bars."""
+        for instrument_id in self._instruments:
+            mapping = INSTRUMENT_MAP.get(instrument_id)
+            if mapping is None:
+                log.error("ibkr_unknown_instrument: %s — no IBKR mapping", instrument_id)
+                continue
+
+            symbol, exchange = mapping
+
+            # Create a continuous front-month futures contract
+            contract = ContFuture(symbol=symbol, exchange=exchange)
+
+            try:
+                # Qualify: resolves to the specific front-month contract
+                qualified = await self._ib.qualifyContractsAsync(contract)
+                if not qualified or qualified[0] is None:
+                    log.error(
+                        "ibkr_qualify_failed: instrument=%s symbol=%s exchange=%s",
+                        instrument_id, symbol, exchange,
+                    )
+                    continue
+
+                resolved = qualified[0]
+                if not hasattr(resolved, 'symbol') or not resolved.symbol:
+                    log.error(
+                        "ibkr_qualify_empty: instrument=%s — resolved contract has no symbol",
+                        instrument_id,
+                    )
+                    continue
+                self._contracts[instrument_id] = resolved
+                log.info(
+                    "ibkr_contract_qualified: instrument=%s -> %s %s exp=%s",
+                    instrument_id, resolved.symbol, resolved.exchange,
+                    resolved.lastTradeDateOrContractMonth,
+                )
+
+                # Request historical bars with keepUpToDate for live streaming
+                # Use the async variant to avoid event loop conflicts
+                bars = await self._ib.reqHistoricalDataAsync(
+                    resolved,
+                    endDateTime="",
+                    durationStr="3 D",  # ~500 1-min bars across trading hours
+                    barSizeSetting="1 min",
+                    whatToShow="TRADES",
+                    useRTH=False,  # Include extended/overnight hours
+                    keepUpToDate=True,
+                )
+
+                if bars is not None:
+                    # Register the update callback
+                    bars.updateEvent += lambda b, has_new, inst=instrument_id: (
+                        self._on_bar_update(inst, b, has_new)
+                    )
+
+                    self._bar_subscriptions.append(bars)
+
+                    # Process initial historical bars
+                    self._process_historical_bars(instrument_id, bars)
+                else:
+                    log.error(
+                        "ibkr_no_bars: instrument=%s — reqHistoricalData returned None",
+                        instrument_id,
+                    )
+
+            except Exception as e:
+                log.error(
+                    "ibkr_subscribe_failed: instrument=%s error=%s",
+                    instrument_id, str(e),
+                )
+
+    def _process_historical_bars(self, instrument_id: str, bars: list) -> None:
+        """Process the initial historical bar load."""
+        buf = self._bars[instrument_id]
+
+        for bar in bars:
+            buf.append(self._bar_to_dict(bar))
+
+        # Trim to max size
+        if len(buf) > MAX_BARS_PER_INSTRUMENT:
+            self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+
+        self._history_complete.add(instrument_id)
+        log.info(
+            "ibkr_bars_loaded: instrument=%s bars=%d",
+            instrument_id, len(self._bars[instrument_id]),
+        )
+
+    def _on_bar_update(self, instrument_id: str, bars: list, has_new_bar: bool) -> None:
+        """Callback for real-time bar updates from keepUpToDate."""
+        if not bars:
+            return
+
+        if has_new_bar:
+            # A new completed bar — append it
+            bar = bars[-1]
+            buf = self._bars[instrument_id]
+            buf.append(self._bar_to_dict(bar))
+
+            # Trim to max size
+            if len(buf) > MAX_BARS_PER_INSTRUMENT:
+                self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+        else:
+            # Update to the current (incomplete) bar — update last entry
+            bar = bars[-1]
+            buf = self._bars[instrument_id]
+            if buf:
+                buf[-1] = self._bar_to_dict(bar)
+            else:
+                buf.append(self._bar_to_dict(bar))
+
+    @staticmethod
+    def _bar_to_dict(bar: BarData) -> dict:
+        """Convert an ib_async BarData to our internal dict format."""
+        # bar.date is a datetime object from ib_async
+        ts = bar.date
+        if hasattr(ts, "timestamp"):
+            # Ensure naive datetime for consistency with MarketDataWebSocket
+            if ts.tzinfo is not None:
+                ts = ts.replace(tzinfo=None)
+        else:
+            ts = pd.Timestamp(ts).tz_localize(None)
+
+        return {
+            "timestamp": ts,
+            "open": bar.open,
+            "high": bar.high,
+            "low": bar.low,
+            "close": bar.close,
+            "volume": int(bar.volume),
+        }
+
+    def _cleanup_subscriptions(self) -> None:
+        """Cancel all bar subscriptions and clear state."""
+        for bars in self._bar_subscriptions:
+            try:
+                if self._ib.isConnected():
+                    self._ib.cancelHistoricalData(bars)
+            except Exception:
+                pass
+
+        self._bar_subscriptions.clear()
+        self._contracts.clear()
+        self._history_complete.clear()
+        # Keep bar buffers — they'll be refreshed on reconnect
+
+    async def stop(self) -> None:
+        """Stop the IBKR feed and disconnect."""
+        self._running = False
+        self._cleanup_subscriptions()
+        if self._ib.isConnected():
+            self._ib.disconnect()
+        log.info("ibkr_stopped")

@@ -70,9 +70,9 @@ function getAvgDaysColor(days: number | null, phase: PhaseFilter): string {
   
   // Phase-specific thresholds
   const thresholds: Record<PhaseFilter, { good: number; ok: number }> = {
-    '1': { good: 5, ok: 10 },      // Phase 1: Sprint - faster is better
-    '2': { good: 12, ok: 20 },     // Phase 2: 8+ days required
-    '3': { good: 30, ok: 60 },     // Phase 3: Long-term
+    '1': { good: 5, ok: 10 },      // Eval: faster is better
+    '2': { good: 12, ok: 20 },     // PA: 8+ qualifying days required
+    '3': { good: 30, ok: 60 },     // Payouts: long-term sustainability
   };
   
   const { good, ok } = thresholds[phase];
