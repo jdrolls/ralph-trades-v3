@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Quick Start
 
-**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V5.0 features, architecture, and common tasks.
+**Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V5.1 features, architecture, and common tasks.
 
 ## Build & Run Commands
 
@@ -64,7 +64,7 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 
 | Path | Purpose |
 |------|---------|
-| `engine/src/config.py` | All settings (V4.0.2: `ralph_min_trials_per_instrument`) |
+| `engine/src/config.py` | All settings (V5.1: `ralph_eval_workers`, `ralph_pa_workers`, `ralph_min_trials_per_pair`) |
 | `engine/src/main.py` | Discovery loop (101KB - read carefully) |
 | `engine/src/coordinator.py` | Parallel worker management |
 | `engine/src/strategies/` | 15 strategy implementations |
@@ -121,7 +121,9 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 7. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `systemctl --user`). SSH piped sudo doesn't work due to password shell escaping — must run sudo commands manually on VPS.
 
-8. **Score Fields (V5)** - Use `optimization_score` for V5 display (0-100 composite: 60% edge + 30% PA + 10% eval). The old `apex_potential_score` (0-300) is only relevant for legacy/archived winners. `phase1_score` = eval pass rate × 100, `phase2_score` = PA sustainability × 100, `phase3_score` = payout cycles × 10. V5 stats filter to `run_timestamp >= '2026-03-12 17:26:00'`.
+8. **Score Fields (V5.1)** - Dual-mode scoring: eval mode uses `score_for_eval()` (pass_rate × speed, 0-100), PA mode uses `score_for_pa()` (survival_rate × avg_extraction, dollar EV). `optimization_score` stores the mode-specific score. `optimization_mode` column on `runs` table indicates 'eval' or 'pa'. `winner_mode` column on `winners` table. V5.1 stats filter to `run_timestamp >= '2026-03-15 13:46:00'`. 50K accounts (not 100K).
+
+9. **Dual-Mode Engine (V5.1)** - Engine runs two independent optimization loops: eval workers (default 6) optimize for fast eval pass, PA workers (default 10) optimize for dollar extraction. Separate TS bandits and Bayesian optimizers per mode. `mode.json` controls allocation: `{"eval_workers": 6, "pa_workers": 10, "refinement_workers": 0}`. Dashboard WorkerControl component adjusts allocation live.
 
 ## Deployment
 

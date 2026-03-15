@@ -32,6 +32,25 @@ Tracks the refinement pipeline progress.
 
 ---
 
+## V5.1 Dual-Mode Winners
+
+### `winner_mode` (NEW — V5.1)
+Indicates which optimization mode produced this winner.
+
+| Value | Meaning | Winner Criteria |
+|-------|---------|----------------|
+| `eval` | Eval discovery worker | pass_rate_90d >= 70% AND sharpe >= 1.0 |
+| `pa` | PA discovery worker | extraction_ev >= $500 AND survival >= 5% AND payouts >= 0.5 |
+| `NULL` | Pre-V5.1 winner | Legacy criteria |
+
+**Eval winners** are strategies optimized for fast, reliable evaluation passes. Use them to pass Apex evals.
+
+**PA winners** are strategies optimized for maximum dollar extraction from funded accounts. Use them to trade PA accounts.
+
+**These can be completely different strategies on different instruments.** The operational workflow: pass eval with an eval winner, then switch to a PA winner for the funded account.
+
+---
+
 ## Key Metrics
 
 ### `trades_per_tradeable_day`

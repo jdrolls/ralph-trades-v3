@@ -1843,42 +1843,67 @@ def calculate_market_edge(trades_df: pd.DataFrame) -> dict:
 
 def calculate_v5_score(market_edge: dict, eval_result: dict, pa_result: dict) -> float:
     """
-    Ralph 5.0 composite score.
-
-    Components:
-    1. Market edge (60% weight) — Sharpe-based
-    2. PA sustainability (30% weight) — survival + payout extraction
-    3. Eval ease (10% weight) — small bonus for easy eval pass
-
-    Multiplied by Apex filter: 0.0 if strategy can't pass eval, 1.0 if it can.
+    Ralph 5.0 composite score (legacy, kept for backward compatibility).
+    V5.1 uses score_for_eval() and score_for_pa() instead.
     """
     # Market edge score (0-100)
     sharpe = market_edge.get("sharpe", 0)
     sortino = market_edge.get("sortino", 0)
     pf = market_edge.get("profit_factor", 0)
 
-    # Sharpe-based: 2.0 Sharpe = ~80 score, 3.0+ = ~100
     edge_score = min(100, max(0, sharpe * 40))
-    # Sortino bonus (rewards asymmetric returns)
     edge_score += min(10, max(0, (sortino - sharpe) * 10))
-    # PF bonus
     edge_score += min(10, max(0, (pf - 1.5) * 10))
     edge_score = min(100, edge_score)
 
-    # PA sustainability score (0-100)
     pa_score = pa_result.get("pa_score", 0)
-
-    # Eval ease score (0-100) — bonus for high eval pass rate
     eval_pass_rate = eval_result.get("pass_rate_90d", 0)
     eval_score = eval_pass_rate * 100
 
-    # Weighted composite
     raw_score = (edge_score * 0.60) + (pa_score * 0.30) + (eval_score * 0.10)
-
-    # Apex filter — must pass eval at minimum
     apex_filter = 1.0 if eval_result.get("passes_eval", False) else 0.0
 
     return raw_score * apex_filter
+
+
+def score_for_eval(eval_result: dict, market_edge: dict) -> float:
+    """
+    V5.1 Eval mode scoring (0-100).
+
+    Components:
+    - pass_rate_90d × 80 (reliability, 0-80)
+    - speed_bonus (0-20): faster pass = higher score
+
+    Returns 0 if strategy can't pass eval at all.
+    """
+    pass_rate = eval_result.get("pass_rate_90d", 0)
+    if pass_rate <= 0:
+        return 0.0
+
+    # Base: reliability (0-80)
+    base_score = pass_rate * 80
+
+    # Speed bonus: avg_days <= 5 = full 20 points, >= 30 = 0 points
+    avg_days = eval_result.get("avg_days_to_pass", 30)
+    speed_bonus = max(0.0, 20.0 * (1.0 - avg_days / 30.0))
+
+    return min(100.0, base_score + speed_bonus)
+
+
+def score_for_pa(pa_result: dict) -> float:
+    """
+    V5.1 PA mode scoring — dollar extraction EV.
+
+    Score = survival_rate × avg_total_extracted.
+    This is the expected dollar extraction per PA account.
+
+    Unlike eval scoring (0-100 normalized), this returns raw dollar EV
+    which is the actual business metric.
+    """
+    survival_rate = pa_result.get("survival_rate_90d", 0)
+    avg_extracted = pa_result.get("avg_total_extracted", 0)
+
+    return survival_rate * avg_extracted
 
 
 def _run_eval_simulation(
@@ -2013,7 +2038,7 @@ def _run_pa_simulation(
     max_ratio = min(1.0, pa_max / effective_contracts)
     start_ratio = min(max_ratio, pa_start / effective_contracts)
 
-    safety_net = float(account_config.account_size + account_config.trailing_drawdown + account_config.safety_net_buffer)
+    safety_net = float(account_config.account_size - account_config.trailing_drawdown + account_config.safety_net_buffer)
     dd_type = 0 if account_config.drawdown_type == "intraday" else 1
 
     survived_arr, cycles_arr, extracted_arr, violations_arr = run_pa_sim_batch(

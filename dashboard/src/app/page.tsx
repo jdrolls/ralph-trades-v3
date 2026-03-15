@@ -6,6 +6,7 @@ import { api, EnhancedStats, ActivityItem } from '@/lib/api';
 import ScoreHistogram from '@/components/ScoreHistogram';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 import RefinementControl from '@/components/RefinementControl';
+import WorkerControl from '@/components/WorkerControl';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -155,8 +156,11 @@ export default function Overview() {
         />
       </div>
 
-      {/* Refinement Control Panel */}
-      <RefinementControl />
+      {/* V5.1: Worker Allocation Control + Refinement */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <WorkerControl />
+        <RefinementControl />
+      </div>
 
       {/* Main Content */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
@@ -165,7 +169,7 @@ export default function Overview() {
           <ScoreHistogram 
             data={stats?.score_distribution || []} 
             metadata={stats?.score_metadata}
-            title="V5 Score Distribution"
+            title="V5.1 Score Distribution"
             height={280}
             showPercentage={true}
             showTimeFilter={true}

@@ -368,17 +368,16 @@ export default function LeaderboardPage() {
     },
   ];
 
+  // V5.1: Mode-based tabs instead of phase tabs
   const tabs: { id: PhaseTab; label: string }[] = [
     { id: 'all', label: 'All' },
-    { id: '1', label: 'Eval Pass' },
-    { id: '2', label: 'PA Viable' },
-    { id: '3', label: 'Payout Ready' },
+    { id: '1', label: 'Eval Winners' },
+    { id: '2', label: 'PA Winners' },
   ];
 
   const categoryPhaseTabs: { id: CategoryPhase; label: string; tooltip: string }[] = [
-    { id: '1', label: 'Eval', tooltip: 'Eval Pass Rate: Probability of passing Apex evaluation (profit target + drawdown)' },
-    { id: '2', label: 'PA Survival', tooltip: 'PA Survival: Probability of surviving funded account with safety net + drawdown' },
-    { id: '3', label: 'Payouts', tooltip: 'Payout Cycles: Average number of completed payout withdrawal cycles' },
+    { id: '1', label: 'Eval', tooltip: 'Eval Winners: Strategies optimized for fast, reliable evaluation pass' },
+    { id: '2', label: 'PA', tooltip: 'PA Winners: Strategies optimized for dollar extraction in funded accounts' },
   ];
 
   const totalPages = Math.ceil(total / pageSize);
@@ -391,7 +390,7 @@ export default function LeaderboardPage() {
           <p className="text-ralph-muted mt-1">
             {viewMode === 'category' 
               ? 'Strategy categories grouped by type, instrument & timeframe'
-              : 'Individual strategy ranking by V5 composite score'
+              : 'Individual strategy ranking by V5.1 score'
             }
           </p>
         </div>

@@ -21,9 +21,9 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '3.14.7' }));
 // ═══════════════════════════════════════════════════════════════════════════
 
 app.get('/api/stats', async (c) => {
-  // V5: Only count non-archived winners and V5-era runs
-  // V5 reset timestamp — when bandits/optimizer were truncated and engine restarted
-  const V5_RESET = '2026-03-12 17:26:00';
+  // V5.1: Only count V5.1 runs (dual-mode engine, 50K accounts, safety net fix)
+  // V5.1 reset timestamp — when bandits/optimizer were truncated and engine restarted
+  const V5_RESET = '2026-03-15 13:46:00';
   const stats = await sql`
     SELECT
       (SELECT COUNT(*) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp) as total_runs,
@@ -32,7 +32,7 @@ app.get('/api/stats', async (c) => {
       (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
       (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
       (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= ${V5_RESET}::timestamp) as total_winners,
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today
+      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as runs_today
   `;
   return c.json(stats[0]);
 });
@@ -807,28 +807,32 @@ app.get('/api/runs/:id', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 app.get('/api/bandits', async (c) => {
+  // V5.1: Filter by mode ('eval' or 'pa')
+  const mode = c.req.query('mode');
+
   // V3.14.4: Aggregate across regimes for heatmap display
   // Each strategy-instrument pair should show combined stats
   const bandits = await sql`
-    SELECT 
+    SELECT
       b.strategy_type_id,
       b.instrument_id,
       SUM(b.alpha) as alpha,
       SUM(b.beta) as beta,
       SUM(b.total_trials) as total_trials,
       SUM(b.total_wins) as total_wins,
-      CASE 
-        WHEN SUM(b.total_trials) > 0 
-        THEN SUM(b.total_wins)::numeric / SUM(b.total_trials) * 100 
-        ELSE 0 
+      CASE
+        WHEN SUM(b.total_trials) > 0
+        THEN SUM(b.total_wins)::numeric / SUM(b.total_trials) * 100
+        ELSE 0
       END as win_rate,
       MAX(b.last_updated) as last_updated
     FROM bandit_weights b
     WHERE b.total_trials > 0
+    ${mode ? sql`AND b.mode = ${mode}` : sql``}
     GROUP BY b.strategy_type_id, b.instrument_id
     ORDER BY total_wins DESC, total_trials DESC
   `;
-  
+
   return c.json(bandits);
 });
 
@@ -935,7 +939,8 @@ app.get('/api/heatmap/phase3', async (c) => {
 
 app.get('/api/winners', async (c) => {
   const status = c.req.query('status');
-  
+  const mode = c.req.query('mode');  // V5.1: Filter by winner_mode ('eval' or 'pa')
+
   // Base query joins runs to get raw_results for detailed Apex metrics
   // V3.3: Added apex_potential_score
   // V3.8: Added base_timeframe, required_timeframes
@@ -951,6 +956,11 @@ app.get('/api/winners', async (c) => {
     query = sql`${query} WHERE w.status = ${status}`;
   } else {
     query = sql`${query} WHERE w.status != 'archived'`;
+  }
+
+  // V5.1: Filter by winner mode
+  if (mode) {
+    query = sql`${query} AND w.winner_mode = ${mode}`;
   }
   
   query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
@@ -1248,6 +1258,7 @@ app.get('/api/leaderboard', async (c) => {
   const instrument = c.req.query('instrument');
   const phase = c.req.query('phase'); // 1, 2, 3, or 'all'
   const status = c.req.query('status'); // refinement_status filter (pending, refining, refined)
+  const winnerMode = c.req.query('mode'); // V5.1: 'eval' or 'pa'
   const includeLegacy = c.req.query('include_legacy') === 'true';
   const sort = c.req.query('sort') || 'optimization_score';
   const order = c.req.query('order') || 'desc';
@@ -1327,6 +1338,7 @@ app.get('/api/leaderboard', async (c) => {
           w.apex_phase,
           w.apex_pass_rate,
           COALESCE(w.refinement_status, 'pending') as refinement_status,
+          w.winner_mode,
           w.created_at,
           r.regime_id,
           r.profit_factor,
@@ -1358,6 +1370,7 @@ app.get('/api/leaderboard', async (c) => {
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
+        ${winnerMode ? `AND w.winner_mode = '${winnerMode.replace(/'/g, "''")}'` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
         ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
@@ -1409,6 +1422,7 @@ app.get('/api/leaderboard', async (c) => {
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
         ${phase && phase !== 'all' ? `AND w.apex_phase >= ${parseInt(phase)}` : ''}
+        ${winnerMode ? `AND w.winner_mode = '${winnerMode.replace(/'/g, "''")}'` : ''}
         ${minPassRate !== null ? `AND w.apex_pass_rate >= ${minPassRate}` : ''}
         ${maxPassRate !== null ? `AND w.apex_pass_rate <= ${maxPassRate}` : ''}
         ${minScore !== null ? `AND r.apex_potential_score >= ${minScore}` : ''}
@@ -1815,23 +1829,23 @@ app.get('/api/stats/enhanced', async (c) => {
     const [stats, distribution, topPerformers, improvement] = await Promise.all([
       sql`
         SELECT
-          (SELECT COUNT(*) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp) as total_runs,
-          (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
-          (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
-          (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
+          (SELECT COUNT(*) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp) as total_runs,
+          (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
+          (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
+          (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
           (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
-          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= '2026-03-12 17:26:00'::timestamp) as total_winners,
-          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours') as runs_today,
-          (SELECT AVG(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND optimization_score > 0) as avg_score,
-          (SELECT MAX(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp) as max_score,
-          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score) FROM runs WHERE run_timestamp >= '2026-03-12 17:26:00'::timestamp AND optimization_score > 0) as median_score
+          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as total_winners,
+          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as runs_today,
+          (SELECT AVG(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND optimization_score > 0) as avg_score,
+          (SELECT MAX(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp) as max_score,
+          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND optimization_score > 0) as median_score
       `,
       // V5: Score distribution using optimization_score (0-100), post-reset only
       sql`
         WITH total AS (
           SELECT COUNT(*) as cnt FROM runs
           WHERE optimization_score IS NOT NULL
-            AND run_timestamp >= '2026-03-12 17:26:00'::timestamp
+            AND run_timestamp >= '2026-03-15 13:46:00'::timestamp
             AND run_timestamp > NOW() - INTERVAL '30 days'
         )
         SELECT
@@ -1840,7 +1854,7 @@ app.get('/api/stats/enhanced', async (c) => {
           ROUND((count(*) * 100.0 / NULLIF(t.cnt, 0))::numeric, 1) as percentage
         FROM runs, total t
         WHERE optimization_score IS NOT NULL
-          AND run_timestamp >= '2026-03-12 17:26:00'::timestamp
+          AND run_timestamp >= '2026-03-15 13:46:00'::timestamp
           AND run_timestamp > NOW() - INTERVAL '30 days'
         GROUP BY floor(LEAST(optimization_score, 100) / 10) * 10, t.cnt
         ORDER BY bucket
@@ -1861,8 +1875,8 @@ app.get('/api/stats/enhanced', async (c) => {
       // V5: Compare 30-day avg to all-time avg (post-reset only)
       sql`
         SELECT
-          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-12 17:26:00'::timestamp AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
-          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-12 17:26:00'::timestamp) as avg_all_time
+          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-15 13:46:00'::timestamp AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
+          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as avg_all_time
       `
     ]);
 
@@ -1904,7 +1918,7 @@ app.get('/api/stats/enhanced', async (c) => {
 // REFINEMENT MODE CONTROL (V3.4.4)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Get current engine mode (discovery vs refinement)
+// V5.1: Get current engine mode (eval/PA/refinement worker allocation)
 app.get('/api/engine/mode', async (c) => {
   try {
     const modeFile = Bun.file('../engine/state/mode.json');
@@ -1912,20 +1926,49 @@ app.get('/api/engine/mode', async (c) => {
       const mode = await modeFile.json();
       return c.json(mode);
     }
-    // Default mode
-    return c.json({ 
-      mode: 'discovery', 
-      discovery_workers: 16, 
+    // V5.1 default
+    return c.json({
+      eval_workers: 6,
+      pa_workers: 10,
       refinement_workers: 0,
-      last_update: null 
+      last_update: null
     });
   } catch (e) {
-    return c.json({ 
-      mode: 'discovery', 
-      discovery_workers: 16, 
+    return c.json({
+      eval_workers: 6,
+      pa_workers: 10,
       refinement_workers: 0,
-      error: String(e) 
+      error: String(e)
     });
+  }
+});
+
+// V5.1: Set engine worker allocation (eval/PA/refinement)
+app.post('/api/engine/mode', async (c) => {
+  try {
+    const body = await c.req.json().catch(() => ({}));
+    const evalWorkers = body.eval_workers ?? 6;
+    const paWorkers = body.pa_workers ?? 10;
+    const refinementWorkers = body.refinement_workers ?? 0;
+
+    const modeData = {
+      eval_workers: evalWorkers,
+      pa_workers: paWorkers,
+      refinement_workers: refinementWorkers,
+      auto_robustness: body.auto_robustness ?? true,
+      last_update: new Date().toISOString(),
+      requested_by: 'dashboard'
+    };
+
+    await Bun.write('../engine/state/mode.json', JSON.stringify(modeData, null, 2));
+
+    return c.json({
+      success: true,
+      message: `Worker allocation updated: ${evalWorkers} eval, ${paWorkers} PA, ${refinementWorkers} refinement. Coordinator will adjust on next cycle.`,
+      mode: modeData
+    });
+  } catch (e) {
+    return c.json({ success: false, error: String(e) }, 500);
   }
 });
 

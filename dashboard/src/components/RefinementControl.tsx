@@ -13,8 +13,10 @@ interface RefinementStats {
 }
 
 interface EngineMode {
-  mode: 'discovery' | 'refinement';
-  discovery_workers: number;
+  mode?: 'discovery' | 'refinement';
+  eval_workers: number;
+  pa_workers: number;
+  discovery_workers?: number;
   refinement_workers: number;
   last_update: string | null;
   started_at?: string;
@@ -177,11 +179,15 @@ export default function RefinementControl() {
           <span>Workers:</span>
           <span className="flex items-center gap-1">
             <span className="w-2 h-2 rounded-full bg-blue-400"></span>
-            {mode.discovery_workers} Discovery
+            {mode.eval_workers ?? mode.discovery_workers ?? 0} Eval
+          </span>
+          <span className="flex items-center gap-1">
+            <span className="w-2 h-2 rounded-full bg-green-400"></span>
+            {mode.pa_workers ?? 0} PA
           </span>
           <span className="flex items-center gap-1">
             <span className="w-2 h-2 rounded-full bg-purple-400"></span>
-            {mode.refinement_workers} Refinement
+            {mode.refinement_workers} Ref
           </span>
         </div>
       )}

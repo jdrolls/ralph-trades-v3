@@ -1,4 +1,4 @@
-# Ralph Trades V5.0 Documentation Index
+# Ralph Trades V5.1 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -13,20 +13,36 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
 ---
 
-## V5.0 Features (Apex 4.0 Engine Overhaul — 2026-03-12)
+## V5.1 Features (Dual-Mode Engine — 2026-03-15)
 
-V5.0 adapts Ralph to Apex Trader Funding's V4.0 rules. Core philosophy shift: optimize for market edge first, use Apex compliance as a boolean filter. V5 composite score (0-100) = 60% edge + 30% PA sustainability + 10% eval pass rate.
+V5.1 decouples eval and PA optimization into independent loops with separate Thompson Sampling bandits, Bayesian optimizers, and winner criteria. 50K accounts. Dashboard worker allocation control.
 
 | Feature | Description |
 |---------|-------------|
-| **Edge-First Scoring** | Composite 0-100 score replacing old 0-300 phase sum. Market edge (Sharpe/Sortino/MaxDD) is primary. |
-| **Apex 4.0 Simulator** | 2-mode system (Eval + PA) replacing 3-phase. Eval: no consistency, no min days. PA: contract scaling, safety net, 50% consistency. |
+| **Dual-Mode Engine** | 6 eval workers + 10 PA workers, each with independent TS bandits and Bayesian optimizers |
+| **50K Accounts** | Switched from 100K to 50K (better $3K target / $2K drawdown ratio) |
+| **Eval Winners** | Optimized for fast, reliable eval pass. Score: pass_rate × speed (0-100) |
+| **PA Winners** | Optimized for dollar extraction. Score: survival_rate × avg_extraction ($ EV) |
+| **Worker Control** | Dashboard sliders to reallocate eval/PA/refinement workers in real-time |
+| **Safety Net Fix** | Fixed sign bug: floor was $3,100 ABOVE start balance, now correctly BELOW |
+| **Burn-in** | 30 runs per strategy-instrument pair per mode (10 random + 20 Bayesian-guided) |
+
+**Migration:** `scripts/migrate_v5-1.sql`
+
+---
+
+## V5.0 Features (Apex 4.0 Engine Overhaul — 2026-03-12)
+
+V5.0 adapted Ralph to Apex Trader Funding's V4.0 rules. Superseded by V5.1's dual-mode architecture.
+
+| Feature | Description |
+|---------|-------------|
+| **Apex 4.0 Simulator** | 2-mode system (Eval + PA). Eval: no consistency, no min days. PA: contract scaling, safety net, 50% consistency. |
 | **EOD Drawdown** | End-of-Day trailing drawdown option (threshold updates at session close only) |
 | **Legacy Archive** | 3,050 pre-V5 winners archived. Accessible via "Show Legacy" toggle or `?include_legacy=true` API param. |
 | **Metals Suspended** | GC, SI, SIL, MGC, HG, PL inactive per Apex rules. 32 active instruments. |
-| **Fresh Learning** | Bandit weights and optimizer state reset. Stats filter to post-reset runs only. |
 
-**PRD:** [RALPH_5.0_PRD.md](RALPH_5.0_PRD.md) — Full V5 specification and Apex 4.0 rule details.
+**PRD:** [RALPH_5.0_PRD.md](RALPH_5.0_PRD.md) — V5 specification and Apex 4.0 rule details.
 
 ---
 

@@ -1,10 +1,10 @@
-# Ralph Trades V5.0 - AI Agent Entry Point
+# Ralph Trades V5.1 - AI Agent Entry Point
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 5.0.0 (Apex 4.0 Engine Overhaul)
-> **Updated:** 2026-03-12
-> **Status:** DEPLOYED - V5.0 scoring system (edge-first composite 0-100), Apex 4.0 rules (simplified eval, PA gauntlet, EOD drawdown), legacy winners archived, fresh Thompson Sampling + Bayesian optimization, 32 active instruments (6 metals suspended)
+> **Version:** 5.1.0 (Dual-Mode Engine — Independent Eval + PA Optimization)
+> **Updated:** 2026-03-15
+> **Status:** DEPLOYED - Dual-mode engine (6 eval + 10 PA workers), 50K accounts, independent Thompson Sampling + Bayesian optimization per mode, mode-specific winner criteria, dashboard worker allocation control, safety net fix, 32 active instruments (6 metals suspended)
 
 ---
 
@@ -19,10 +19,66 @@
 
 Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
-1. **Discovers** profitable trading strategies via Thompson Sampling + Bayesian Optimization
+1. **Discovers** profitable trading strategies via dual-mode Thompson Sampling + Bayesian Optimization
 2. **Validates** against Apex Trader Funding's V4.0 rules (simplified eval + PA sustainability gauntlet)
-3. **Ranks** by V5 composite score: 60% market edge + 30% PA sustainability + 10% eval pass rate (0-100 scale)
+3. **Ranks** two independent winner categories: Eval Winners (pass rate × speed) and PA Winners (dollar extraction EV)
 4. **Executes** winning strategies live via Tradovate API with IBKR market data
+
+---
+
+## V5.1 — Dual-Mode Engine (2026-03-15)
+
+V5.1 decouples eval and PA optimization into independent loops. Key insight: in real Apex trading, you can use completely different strategies for eval vs PA — so each gets its own Thompson Sampling bandits, Bayesian optimizers, and winner criteria.
+
+### Core Changes from V5.0
+
+| Change | V5.0 | V5.1 |
+|--------|------|------|
+| **Optimization** | Single combined objective | Two independent modes (eval + PA) |
+| **Account size** | 100K | **50K** (better target/drawdown ratio) |
+| **Workers** | 16 discovery + N refinement | **6 eval + 10 PA + N refinement** (configurable) |
+| **Scoring (eval)** | Combined 60/30/10 composite | `pass_rate × 80 + speed_bonus` (0-100) |
+| **Scoring (PA)** | Combined 60/30/10 composite | `survival_rate × avg_extraction` (dollar EV) |
+| **Winner criteria (eval)** | All: eval + PA + sharpe | `pass_rate >= 70% AND sharpe >= 1.0` |
+| **Winner criteria (PA)** | All: eval + PA + sharpe | `extraction_ev >= $500 AND survival >= 5% AND payouts >= 0.5` |
+| **TS/Bayesian** | One set of bandits + optimizers | **Separate per mode** (keyed by `mode` column) |
+| **Burn-in** | 25 per pair | **30 per pair per mode** (10 random + 20 Bayesian-guided) |
+| **mode.json** | `{discovery_workers, refinement_workers}` | `{eval_workers, pa_workers, refinement_workers}` |
+| **Dashboard** | RefinementControl only | **WorkerControl** (3 sliders + presets) + RefinementControl |
+| **Safety net** | `account + drawdown + buffer` (BUG: floor above start) | `account - drawdown + buffer` (FIXED) |
+
+### V5.1 DB Schema Additions
+
+| Table | New Column | Purpose |
+|-------|-----------|---------|
+| `bandit_weights` | `mode VARCHAR(10)` | Filter TS bandits by 'eval' or 'pa' |
+| `optimizer_state` | `mode VARCHAR(10)` | Filter Bayesian state by mode |
+| `runs` | `optimization_mode VARCHAR(10)` | Which mode produced this run |
+| `winners` | `winner_mode VARCHAR(10)` | 'eval' or 'pa' winner |
+
+### V5.1 Reset
+
+On 2026-03-15 13:46 UTC, the engine was reset for V5.1:
+- `bandit_weights` and `optimizer_state` truncated (fresh dual-mode learning)
+- Stats/leaderboard queries filter to `run_timestamp >= '2026-03-15 13:46:00'`
+- mode.json updated to `{eval_workers: 6, pa_workers: 10, refinement_workers: 0}`
+
+### API Changes (V5.1)
+
+| Endpoint | Change |
+|----------|--------|
+| `GET /api/engine/mode` | Returns `{eval_workers, pa_workers, refinement_workers}` |
+| `POST /api/engine/mode` | Accepts `{eval_workers, pa_workers, refinement_workers}` |
+| `GET /api/winners?mode=eval\|pa` | Filter by winner mode |
+| `GET /api/leaderboard?mode=eval\|pa` | Filter by winner mode |
+| `GET /api/bandits?mode=eval\|pa` | Filter TS bandits by mode |
+
+### Migration
+
+```bash
+# Run migration
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f scripts/migrate_v5-1.sql
+```
 
 ---
 
@@ -53,15 +109,12 @@ V5.0 is the most significant engine overhaul since V3.0. It adapts Ralph to Apex
 | `phase3_score` | Phase 3 Income pass rate | **Payout Cycles** × 10 | 0-100 |
 | `apex_potential_score` | Weighted phase sum (0-300) | Legacy — still populated for backward compat | 0-300 |
 
-**IMPORTANT:** For V5 display, use `optimization_score` (0-100 composite). The old guidance to use `apex_potential_score` applies only to legacy/archived winners.
+**IMPORTANT:** For V5.1 display, `optimization_score` is mode-specific: eval mode stores pass_rate × speed (0-100), PA mode stores dollar extraction EV. Check `optimization_mode` or `winner_mode` to interpret the score correctly.
 
-### V5 Reset
+### V5.0 Reset (Superseded by V5.1)
 
-On 2026-03-12 17:26 UTC, the engine was reset for V5:
-- All pre-V5 winners archived (`status = 'archived'`, `rule_version = 'legacy'`)
-- `bandit_weights` and `optimizer_state` truncated for fresh learning
-- Stats/leaderboard queries filter to `run_timestamp >= '2026-03-12 17:26:00'`
-- Legacy winners accessible via `?include_legacy=true` API parameter or dashboard "Show Legacy" toggle
+On 2026-03-12 17:26 UTC, the engine was reset for V5.0. On 2026-03-15 13:46 UTC, it was reset again for V5.1 (dual-mode). Current stats filter to `run_timestamp >= '2026-03-15 13:46:00'`.
+- Legacy V5.0 winners are accessible via `?include_legacy=true`
 
 ### Apex 4.0 Rules Summary
 

@@ -4,24 +4,26 @@ interface PhaseIndicatorsProps {
   phase1: boolean;
   phase2: boolean;
   phase3: boolean;
+  winnerMode?: string | null;  // V5.1: 'eval' or 'pa'
   showLabels?: boolean;
   size?: 'sm' | 'md' | 'lg';
 }
 
+// V5.1: Two-mode display (Eval + PA)
 const PHASE_CONFIG = [
   { key: 'phase1', label: 'EV', fullLabel: 'Eval Pass', color: 'blue' },
-  { key: 'phase2', label: 'PA', fullLabel: 'PA Survival', color: 'green' },
-  { key: 'phase3', label: 'ED', fullLabel: 'Market Edge', color: 'purple' },
+  { key: 'phase2', label: 'PA', fullLabel: 'PA Lifecycle', color: 'green' },
 ] as const;
 
 export default function PhaseIndicators({
   phase1,
   phase2,
   phase3,
+  winnerMode,
   showLabels = false,
   size = 'sm',
 }: PhaseIndicatorsProps) {
-  const phases = { phase1, phase2, phase3 };
+  const phases = { phase1, phase2 };
 
   const sizeClasses = {
     sm: 'w-5 h-5 text-xs',
@@ -47,7 +49,7 @@ export default function PhaseIndicators({
   return (
     <div className="flex items-center gap-1">
       {PHASE_CONFIG.map((phase) => {
-        const passed = phases[phase.key];
+        const passed = phases[phase.key as keyof typeof phases];
         return (
           <div
             key={phase.key}
@@ -58,27 +60,52 @@ export default function PhaseIndicators({
           </div>
         );
       })}
-      {showLabels && (
+      {/* V5.1: Show winner mode badge */}
+      {winnerMode && (
+        <span className={`ml-1 text-xs px-1.5 py-0.5 rounded font-mono ${
+          winnerMode === 'eval' ? 'bg-blue-900/30 text-blue-400' : 'bg-green-900/30 text-green-400'
+        }`}>
+          {winnerMode === 'eval' ? 'EVAL' : 'PA'}
+        </span>
+      )}
+      {showLabels && !winnerMode && (
         <span className="ml-2 text-xs text-ralph-muted">
-          {[phase1 && 'Eval', phase2 && 'PA', phase3 && 'Edge'].filter(Boolean).join(' + ') || 'None'}
+          {[phase1 && 'Eval', phase2 && 'PA'].filter(Boolean).join(' + ') || 'None'}
         </span>
       )}
     </div>
   );
 }
 
-// Compact version for tables
+// Compact version for tables — V5.1: Shows winner mode
 export function PhaseIndicatorsCompact({
   phase1,
   phase2,
   phase3,
+  winnerMode,
 }: {
   phase1: boolean;
   phase2: boolean;
   phase3: boolean;
+  winnerMode?: string | null;
 }) {
+  // V5.1: Prefer winner_mode if available
+  if (winnerMode) {
+    const modeConfig = {
+      eval: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
+      pa: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
+    };
+    const info = modeConfig[winnerMode as 'eval' | 'pa'] || modeConfig.eval;
+    return (
+      <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>
+        {info.text}
+      </span>
+    );
+  }
+
+  // Legacy fallback
   const highestPhase = phase3 ? 3 : phase2 ? 2 : phase1 ? 1 : 0;
-  
+
   if (highestPhase === 0) {
     return <span className="text-gray-600 text-xs">-</span>;
   }

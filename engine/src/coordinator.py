@@ -73,10 +73,16 @@ class WorkerCoordinator:
         self.n_workers = n_workers
         self.discovery_workers: List[Process] = []
         self.refinement_workers: List[Process] = []
+        # V5.1: Separate eval and PA discovery worker pools
+        self.eval_workers: List[Process] = []
+        self.pa_workers: List[Process] = []
         self.shutdown_event = Event()
         self.settings = get_settings()
         self.current_mode = "discovery"
-        self.target_discovery = n_workers
+        # V5.1: Per-mode worker targets
+        self.target_eval = self.settings.ralph_eval_workers
+        self.target_pa = self.settings.ralph_pa_workers
+        self.target_discovery = n_workers  # Legacy, kept for backward compat
         self.target_refinement = 0
 
         # V3.5: Auto-robustness mode switching
@@ -86,7 +92,7 @@ class WorkerCoordinator:
         self.last_robustness_check = time.time()
 
     def read_mode_file(self) -> Dict[str, Any]:
-        """Read the mode configuration file."""
+        """Read the mode configuration file. V5.1: Supports eval/PA worker allocation."""
         try:
             if MODE_FILE.exists():
                 with open(MODE_FILE, "r") as f:
@@ -94,26 +100,27 @@ class WorkerCoordinator:
         except Exception as e:
             log.warning("mode_file_read_error", error=str(e))
 
-        # Default mode
+        # V5.1: Default mode with eval/PA split
         return {
-            "mode": "discovery",
-            "discovery_workers": self.n_workers,
+            "eval_workers": self.settings.ralph_eval_workers,
+            "pa_workers": self.settings.ralph_pa_workers,
             "refinement_workers": 0,
         }
 
     def start(self):
-        """Spawn initial workers based on mode file."""
+        """Spawn initial workers based on mode file. V5.1: Eval/PA split."""
         mode_config = self.read_mode_file()
-        self.current_mode = mode_config.get("mode", "discovery")
-        self.target_discovery = mode_config.get("discovery_workers", self.n_workers)
+        self.target_eval = mode_config.get("eval_workers", self.settings.ralph_eval_workers)
+        self.target_pa = mode_config.get("pa_workers", self.settings.ralph_pa_workers)
         self.target_refinement = mode_config.get("refinement_workers", 0)
-        # V3.14.3: Read auto_robustness from mode file to respect manual override
+        # Legacy compat
+        self.target_discovery = self.target_eval + self.target_pa
         self.auto_robustness = mode_config.get("auto_robustness", True)
 
         log.info(
-            "coordinator_starting",
-            mode=self.current_mode,
-            discovery_workers=self.target_discovery,
+            "coordinator_starting_v51",
+            eval_workers=self.target_eval,
+            pa_workers=self.target_pa,
             refinement_workers=self.target_refinement,
             pid=os.getpid(),
         )
@@ -121,32 +128,54 @@ class WorkerCoordinator:
         # V4.0.3: Reset any orphaned in_progress refinement records from previous run
         self._reset_stale_refinements(on_startup=True)
 
-        # Spawn discovery workers
-        for i in range(self.target_discovery):
-            self._spawn_discovery_worker(i)
+        # V5.1: Spawn eval discovery workers
+        for i in range(self.target_eval):
+            self._spawn_eval_worker(i)
 
-        # Spawn refinement workers if in refinement mode
+        # V5.1: Spawn PA discovery workers
+        for i in range(self.target_pa):
+            self._spawn_pa_worker(i)
+
+        # Spawn refinement workers if configured
         for i in range(self.target_refinement):
             self._spawn_refinement_worker(i)
 
         log.info(
             "all_workers_started",
-            discovery=len(self.discovery_workers),
+            eval=len(self.eval_workers),
+            pa=len(self.pa_workers),
             refinement=len(self.refinement_workers),
         )
 
-    def _spawn_discovery_worker(self, worker_id: int):
-        """Spawn a single discovery worker."""
+    def _spawn_eval_worker(self, worker_id: int):
+        """V5.1: Spawn a single eval discovery worker."""
         p = Process(
-            target=self._run_discovery_worker,
-            args=(worker_id, self.shutdown_event),
-            name=f"ralph-discovery-{worker_id}",
+            target=self._run_mode_worker,
+            args=(worker_id, "eval", self.shutdown_event),
+            name=f"ralph-eval-{worker_id}",
             daemon=False,
         )
         p.start()
-        self.discovery_workers.append(p)
-        log.info("discovery_worker_started", worker_id=worker_id, pid=p.pid)
-        time.sleep(0.5)  # Stagger starts
+        self.eval_workers.append(p)
+        log.info("eval_worker_started", worker_id=worker_id, pid=p.pid)
+        time.sleep(0.5)
+
+    def _spawn_pa_worker(self, worker_id: int):
+        """V5.1: Spawn a single PA discovery worker."""
+        p = Process(
+            target=self._run_mode_worker,
+            args=(worker_id, "pa", self.shutdown_event),
+            name=f"ralph-pa-{worker_id}",
+            daemon=False,
+        )
+        p.start()
+        self.pa_workers.append(p)
+        log.info("pa_worker_started", worker_id=worker_id, pid=p.pid)
+        time.sleep(0.5)
+
+    def _spawn_discovery_worker(self, worker_id: int):
+        """Legacy spawn — redirects to eval worker for backward compat."""
+        self._spawn_eval_worker(worker_id)
 
     def _spawn_refinement_worker(self, worker_id: int):
         """Spawn a single refinement worker."""
@@ -162,29 +191,34 @@ class WorkerCoordinator:
         time.sleep(0.5)
 
     @staticmethod
-    def _run_discovery_worker(worker_id: int, shutdown_event: Event):
-        """Entry point for discovery worker process."""
+    def _run_mode_worker(worker_id: int, mode: str, shutdown_event: Event):
+        """V5.1: Entry point for mode-specific discovery worker process."""
         import asyncio
 
         configure_logging()
         log = structlog.get_logger()
-        log.info("discovery_worker_initializing", worker_id=worker_id, pid=os.getpid())
+        log.info("mode_worker_initializing", worker_id=worker_id, mode=mode, pid=os.getpid())
 
         try:
             from src.main import RalphEngine
 
-            engine = RalphEngine()
+            engine = RalphEngine(mode=mode)
             engine.worker_id = worker_id
             engine.shutdown_event = shutdown_event
 
-            log.info("discovery_worker_running", worker_id=worker_id)
+            log.info("mode_worker_running", worker_id=worker_id, mode=mode)
             asyncio.run(engine.run_loop())
 
         except Exception as e:
-            log.error("discovery_worker_crashed", worker_id=worker_id, error=str(e))
+            log.error("mode_worker_crashed", worker_id=worker_id, mode=mode, error=str(e))
             raise
         finally:
-            log.info("discovery_worker_exiting", worker_id=worker_id)
+            log.info("mode_worker_exiting", worker_id=worker_id, mode=mode)
+
+    @staticmethod
+    def _run_discovery_worker(worker_id: int, shutdown_event: Event):
+        """Legacy entry point — defaults to eval mode."""
+        WorkerCoordinator._run_mode_worker(worker_id, "eval", shutdown_event)
 
     @staticmethod
     def _run_refinement_worker(worker_id: int, shutdown_event: Event):
@@ -212,68 +246,80 @@ class WorkerCoordinator:
             log.info("refinement_worker_exiting", worker_id=worker_id)
 
     def check_and_adjust_workers(self):
-        """Check mode file and adjust worker counts if needed."""
+        """Check mode file and adjust worker counts if needed. V5.1: Eval/PA/Refinement pools."""
         mode_config = self.read_mode_file()
-        new_mode = mode_config.get("mode", "discovery")
-        new_discovery = mode_config.get("discovery_workers", self.n_workers)
+        new_eval = mode_config.get("eval_workers", self.settings.ralph_eval_workers)
+        new_pa = mode_config.get("pa_workers", self.settings.ralph_pa_workers)
         new_refinement = mode_config.get("refinement_workers", 0)
 
-        # V3.14.3: Read auto_robustness from mode file to respect manual override
         self.auto_robustness = mode_config.get("auto_robustness", True)
 
-        # Check if mode config changed
-        mode_changed = (
-            new_mode != self.current_mode
-            or new_discovery != self.target_discovery
+        # Check if config changed
+        config_changed = (
+            new_eval != self.target_eval
+            or new_pa != self.target_pa
             or new_refinement != self.target_refinement
         )
 
-        if mode_changed:
+        if config_changed:
             log.info(
-                "mode_change_detected",
-                old_mode=self.current_mode,
-                new_mode=new_mode,
-                old_discovery=self.target_discovery,
-                new_discovery=new_discovery,
+                "worker_config_change_detected",
+                old_eval=self.target_eval,
+                new_eval=new_eval,
+                old_pa=self.target_pa,
+                new_pa=new_pa,
                 old_refinement=self.target_refinement,
                 new_refinement=new_refinement,
             )
-            self.current_mode = new_mode
-            self.target_discovery = new_discovery
+            self.target_eval = new_eval
+            self.target_pa = new_pa
             self.target_refinement = new_refinement
+            self.target_discovery = new_eval + new_pa
 
-        # V3.16: Always check alive counts to recover from crashes
-        # Even if mode.json hasn't changed, workers may have died
-        alive_discovery = sum(1 for p in self.discovery_workers if p.is_alive())
+        # Check alive counts to recover from crashes
+        alive_eval = sum(1 for p in self.eval_workers if p.is_alive())
+        alive_pa = sum(1 for p in self.pa_workers if p.is_alive())
         alive_refinement = sum(1 for p in self.refinement_workers if p.is_alive())
 
         needs_adjustment = (
-            mode_changed
-            or alive_discovery != self.target_discovery
+            config_changed
+            or alive_eval != self.target_eval
+            or alive_pa != self.target_pa
             or alive_refinement != self.target_refinement
         )
 
         if not needs_adjustment:
             return
 
-        if not mode_changed and (
-            alive_discovery != self.target_discovery
+        if not config_changed and (
+            alive_eval != self.target_eval
+            or alive_pa != self.target_pa
             or alive_refinement != self.target_refinement
         ):
             log.warning(
                 "dead_workers_detected_respawning",
-                discovery_alive=alive_discovery,
-                discovery_target=self.target_discovery,
+                eval_alive=alive_eval,
+                eval_target=self.target_eval,
+                pa_alive=alive_pa,
+                pa_target=self.target_pa,
                 refinement_alive=alive_refinement,
                 refinement_target=self.target_refinement,
             )
 
-        # Adjust discovery workers
+        # Adjust eval workers
         self._adjust_workers(
-            self.discovery_workers,
-            self.target_discovery,
-            self._spawn_discovery_worker,
-            "discovery",
+            self.eval_workers,
+            self.target_eval,
+            self._spawn_eval_worker,
+            "eval",
+        )
+
+        # Adjust PA workers
+        self._adjust_workers(
+            self.pa_workers,
+            self.target_pa,
+            self._spawn_pa_worker,
+            "pa",
         )
 
         # Adjust refinement workers

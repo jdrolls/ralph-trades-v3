@@ -175,9 +175,12 @@ class Run(Base):
     # V3.14 Fractional Contract Sizing
     contract_size: Mapped[Optional[float]] = mapped_column(Float, default=1.0)
 
+    # V5.1 Dual-mode
+    optimization_mode: Mapped[Optional[str]] = mapped_column(String(10))  # 'eval' or 'pa'
+
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
-    engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
+    engine_version: Mapped[str] = mapped_column(String, default="5.1.0")
     raw_results: Mapped[Optional[dict]] = mapped_column(JSONB)
 
     # Relationships
@@ -197,6 +200,7 @@ class BanditWeight(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
+    mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
 
     alpha: Mapped[float] = mapped_column(Float, default=1.0)
     beta: Mapped[float] = mapped_column(Float, default=1.0)
@@ -218,6 +222,7 @@ class OptimizerState(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
+    mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
 
     model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     observation_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -299,6 +304,9 @@ class Winner(Base):
     robustness_validated: Mapped[bool] = mapped_column(Boolean, default=False)
     robustness_queued_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     robustness_completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+    # V5.1: Dual-mode winner classification
+    winner_mode: Mapped[Optional[str]] = mapped_column(String(10))  # 'eval' or 'pa'
 
     # V4.0: Live trading
     live_enabled: Mapped[bool] = mapped_column(Boolean, default=False)

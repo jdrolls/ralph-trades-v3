@@ -137,7 +137,7 @@ class Run(Base):
 
     # Metadata
     execution_time_ms: Mapped[Optional[int]] = mapped_column(Integer)
-    engine_version: Mapped[str] = mapped_column(String, default="3.0.0")
+    engine_version: Mapped[str] = mapped_column(String, default="5.1.0")
     raw_results: Mapped[Optional[dict]] = mapped_column(JSONB)
 
     # Relationships
@@ -157,6 +157,7 @@ class BanditWeight(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
+    mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
 
     alpha: Mapped[float] = mapped_column(Float, default=1.0)
     beta: Mapped[float] = mapped_column(Float, default=1.0)
@@ -178,6 +179,7 @@ class OptimizerState(Base):
     )
     instrument_id: Mapped[str] = mapped_column(String, ForeignKey("instruments.id"))
     regime_id: Mapped[int] = mapped_column(Integer, ForeignKey("regimes.id"))
+    mode: Mapped[str] = mapped_column(String(10), default="eval")  # V5.1: 'eval' or 'pa'
 
     model_pickle: Mapped[Optional[bytes]] = mapped_column(LargeBinary)
     observation_count: Mapped[int] = mapped_column(Integer, default=0)

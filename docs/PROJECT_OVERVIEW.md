@@ -1,7 +1,7 @@
 # Ralph Trades V3 - Project Overview
 
 **Status:** Production Ready
-**Version:** V4.0.3 (Stale Refinement Cleanup)
+**Version:** V5.1.0 (Dual-Mode Engine — Independent Eval + PA Optimization)
 
 ---
 
@@ -11,7 +11,7 @@ Ralph V3 is a **self-learning strategy discovery engine** for futures trading th
 
 ### Key Innovation
 
-Unlike traditional backtesting systems that test strategies against generic metrics (Sharpe ratio, profit factor), Ralph V3 evaluates every strategy against **real Apex Trader Funding Phase 1, 2, and 3 requirements**, ensuring that discovered strategies are immediately deployable to funded accounts.
+Unlike traditional backtesting systems that test strategies against generic metrics (Sharpe ratio, profit factor), Ralph V5.1 runs two independent optimization modes — Eval (fast eval pass) and PA (dollar extraction) — with separate Thompson Sampling and Bayesian optimization per mode, ensuring strategies are specifically optimized for each phase of Apex funded account trading.
 
 ---
 

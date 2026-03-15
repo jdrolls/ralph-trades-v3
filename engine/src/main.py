@@ -55,6 +55,9 @@ from src.core.apex import (
     evaluate_strategy_v5,
     calculate_market_edge,
     calculate_v5_score,
+    # V5.1: Dual-mode scoring
+    score_for_eval,
+    score_for_pa,
     APEX_V4_ACCOUNTS,
     APEX_V4_SUSPENDED,
 )
@@ -141,7 +144,15 @@ class RalphEngine:
     7. Validation - Apply DSR to winners
     """
 
-    def __init__(self):
+    def __init__(self, mode: str = "eval"):
+        """
+        Initialize the Ralph engine.
+
+        Args:
+            mode: 'eval' or 'pa' — determines scoring function, winner criteria,
+                  and which TS/Bayesian state to load. V5.1 dual-mode support.
+        """
+        self.mode = mode  # V5.1: 'eval' or 'pa'
         self.settings = get_settings()
 
         # V3.11: Use hierarchical bandit if configured (for transfer learning)
@@ -295,8 +306,8 @@ class RalphEngine:
             self.regimes = {r.name: r.id for r in regimes}
             log.info("loaded_regimes", count=len(self.regimes))
 
-            # Load bandit weights
-            weights = db.query(BanditWeight).all()
+            # V5.1: Load bandit weights filtered by mode
+            weights = db.query(BanditWeight).filter(BanditWeight.mode == self.mode).all()
             weight_dicts = [
                 {
                     "strategy_type_id": w.strategy_type_id,
@@ -310,18 +321,20 @@ class RalphEngine:
                 for w in weights
             ]
             self.bandit.load_from_db(weight_dicts)
+            log.info("loaded_bandit_weights", count=len(weight_dicts), mode=self.mode)
 
-            # V3.4: Load optimizer states
-            optimizer_states = db.query(OptimizerState).all()
+            # V5.1: Load optimizer states filtered by mode
+            optimizer_states = db.query(OptimizerState).filter(OptimizerState.mode == self.mode).all()
             for state in optimizer_states:
                 if state.model_pickle:
                     key = (state.strategy_type_id, state.instrument_id, state.regime_id)
                     self.optimizer_saved_states[key] = state.model_pickle
-            log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states))
+            log.info("loaded_optimizer_states", count=len(self.optimizer_saved_states), mode=self.mode)
 
-            # V3.15 P6: Bulk-load pair trial counts (single GROUP BY instead of per-call queries)
+            # V5.1: Bulk-load pair trial counts filtered by mode
             pair_counts = (
                 db.query(Run.strategy_type_id, Run.instrument_id, sa_func.count())
+                .filter(Run.optimization_mode == self.mode)
                 .group_by(Run.strategy_type_id, Run.instrument_id)
                 .all()
             )
@@ -340,9 +353,10 @@ class RalphEngine:
         """
         V3.4.3: Reload bandit weights from database.
         Called periodically by workers to sync with other workers' discoveries.
+        V5.1: Filtered by mode.
         """
         with get_db() as db:
-            weights = db.query(BanditWeight).all()
+            weights = db.query(BanditWeight).filter(BanditWeight.mode == self.mode).all()
             weight_dicts = [
                 {
                     "strategy_type_id": w.strategy_type_id,
@@ -1182,6 +1196,8 @@ class RalphEngine:
                 required_timeframes=clean_result.get("required_timeframes", ["1m"]),
                 # V3.14: Contract size tracking
                 contract_size=float(clean_params.get("contract_size", 1.0)),
+                # V5.1: Dual-mode tracking
+                optimization_mode=self.mode,
             )
             db.add(run)
             db.flush()  # Get run ID
@@ -1311,13 +1327,14 @@ class RalphEngine:
         apex_best_pr = result.get("apex_best_pr")
 
         # Get phase-specific metrics
-        if apex_data and apex_best_phase:
+        # V5.1: apex_best_phase may be account_size (50000) not a phase number
+        if apex_data and apex_best_phase and apex_best_phase in (1, 2, 3):
             phase_key = f"phase{apex_best_phase}"
-            apex_contracts = apex_data[phase_key]["contracts"]
-            apex_avg_days = apex_data[phase_key]["avg_days"]
+            apex_contracts = apex_data.get(phase_key, {}).get("contracts")
+            apex_avg_days = apex_data.get(phase_key, {}).get("avg_days")
         else:
-            apex_contracts = None
-            apex_avg_days = None
+            apex_contracts = result.get("v5", {}).get("eval", {}).get("avg_days_to_pass") if result.get("v5") else None
+            apex_avg_days = apex_contracts  # Use eval avg days as best metric
 
         # Generate Name
         hero_name = generate_name(
@@ -1351,6 +1368,8 @@ class RalphEngine:
                 required_timeframes=result.get("required_timeframes", ["1m"]),
                 # V3.14: Contract size tracking
                 contract_size=float(clean_params.get("contract_size", 1.0)),
+                # V5.1: Dual-mode winner classification
+                winner_mode=self.mode,
             )
             db.add(winner)
             db.commit()
@@ -1386,7 +1405,7 @@ class RalphEngine:
     def update_bandit_in_db(
         self, strategy_type_id: str, instrument_id: str, regime_id: int, success: bool
     ):
-        """Update bandit weights in database."""
+        """Update bandit weights in database. V5.1: Filtered by mode."""
         with get_db() as db:
             weight = (
                 db.query(BanditWeight)
@@ -1394,6 +1413,7 @@ class RalphEngine:
                     BanditWeight.strategy_type_id == strategy_type_id,
                     BanditWeight.instrument_id == instrument_id,
                     BanditWeight.regime_id == regime_id,
+                    BanditWeight.mode == self.mode,
                 )
                 .first()
             )
@@ -1411,6 +1431,7 @@ class RalphEngine:
                     strategy_type_id=strategy_type_id,
                     instrument_id=instrument_id,
                     regime_id=regime_id,
+                    mode=self.mode,
                     alpha=2.0 if success else 1.0,
                     beta=1.0 if success else 2.0,
                     total_trials=1,
@@ -1424,38 +1445,38 @@ class RalphEngine:
         """
         V3.4: Save all cached optimizer states to database.
         Called periodically and on graceful shutdown.
+        V5.1: Each key saved in its own session to prevent deadlock cascades.
         """
-        with get_db() as db:
-            saved_count = 0
-            for key, optimizer in self.optimizer_cache.cache.items():
-                strategy_type_id, instrument_id, regime_id = key
+        saved_count = 0
+        for key, optimizer in self.optimizer_cache.cache.items():
+            strategy_type_id, instrument_id, regime_id = key
 
-                try:
-                    state_bytes = optimizer.save_state()
+            try:
+                state_bytes = optimizer.save_state()
 
-                    # Upsert: check if exists, then update or insert
+                # Convert numpy types to native Python for JSON serialization
+                safe_best_params = (
+                    convert_numpy_types(optimizer.best_params)
+                    if optimizer.best_params
+                    else None
+                )
+                safe_best_score = (
+                    float(optimizer.best_score)
+                    if optimizer.best_score is not None
+                    else None
+                )
+
+                # V5.1: Use separate session per key to isolate deadlocks
+                with get_db() as db:
                     existing = (
                         db.query(OptimizerState)
                         .filter(
                             OptimizerState.strategy_type_id == strategy_type_id,
                             OptimizerState.instrument_id == instrument_id,
                             OptimizerState.regime_id == regime_id,
+                            OptimizerState.mode == self.mode,
                         )
                         .first()
-                    )
-
-                    # Convert numpy types to native Python for JSON serialization
-                    safe_best_params = (
-                        convert_numpy_types(optimizer.best_params)
-                        if optimizer.best_params
-                        else None
-                    )
-
-                    # Convert numpy types to Python types for database
-                    safe_best_score = (
-                        float(optimizer.best_score)
-                        if optimizer.best_score is not None
-                        else None
                     )
 
                     if existing:
@@ -1470,6 +1491,7 @@ class RalphEngine:
                             strategy_type_id=strategy_type_id,
                             instrument_id=instrument_id,
                             regime_id=regime_id,
+                            mode=self.mode,
                             model_pickle=state_bytes,
                             observation_count=optimizer.observation_count,
                             best_score=safe_best_score,
@@ -1478,12 +1500,12 @@ class RalphEngine:
                         )
                         db.add(new_state)
 
+                    db.commit()
                     saved_count += 1
-                except Exception as e:
-                    log.warning("optimizer_save_failed", key=key, error=str(e))
+            except Exception as e:
+                log.warning("optimizer_save_failed", key=key, error=str(e))
 
-            db.commit()
-            log.info("optimizer_states_saved", count=saved_count)
+        log.info("optimizer_states_saved", count=saved_count)
 
     def count_trials(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -1828,12 +1850,12 @@ class RalphEngine:
                     ctx.add("sharpe", round(result["sharpe_ratio"], 2))
                     ctx.add("profit", round(result["net_profit"], 2))
 
-                # 8b. V5.0: Run market edge + Apex 4.0 evaluation
+                # 8b. V5.1: Mode-aware evaluation
                 if "trades" in result and not result["trades"].empty:
                     try:
                         trades_df = result["trades"]
 
-                        # V5.0: New scoring pipeline
+                        # V5.1: Run evaluation based on worker mode
                         v5_results = evaluate_strategy_v5(
                             trades_df=trades_df,
                             instrument=instrument["id"],
@@ -1846,8 +1868,14 @@ class RalphEngine:
                         result["v5"] = v5_results
                         result["market_edge"] = v5_results["market_edge"]
 
-                        # Map V5 results to existing DB columns (reused with new semantics)
-                        result["optimization_score"] = v5_results["v5_score"]
+                        # V5.1: Mode-specific scoring
+                        if self.mode == "eval":
+                            result["optimization_score"] = score_for_eval(
+                                v5_results["eval"], v5_results["market_edge"]
+                            )
+                        else:  # pa mode
+                            result["optimization_score"] = score_for_pa(v5_results["pa"])
+
                         result["apex_potential_score"] = v5_results["pa"]["pa_score"]
                         # phase1_score = eval pass rate × 100
                         result["phase1_score"] = v5_results["eval"]["pass_rate_90d"] * 100
@@ -2055,25 +2083,40 @@ class RalphEngine:
                 self.runs_since_checkpoint += 1
 
                 # V3.4: Periodic checkpoint of optimizer states
+                # V5.1: Wrapped in try/except to prevent deadlock cascades from crashing worker
                 if self.runs_since_checkpoint >= self.checkpoint_interval:
-                    self.save_optimizer_states()
+                    try:
+                        self.save_optimizer_states()
+                    except Exception as e:
+                        log.warning("checkpoint_save_error", error=str(e), worker_id=self.worker_id)
                     self.runs_since_checkpoint = 0
                     # V3.4.3: Also refresh bandit weights from DB (sync with other workers)
-                    self.refresh_bandit_from_db()
+                    try:
+                        self.refresh_bandit_from_db()
+                    except Exception as e:
+                        log.warning("bandit_refresh_error", error=str(e), worker_id=self.worker_id)
 
                 # 11b. Increment global trials for DSR
                 self.increment_global_trials()
 
-                # 12. V5.0: Save winners with market edge + PA sustainability criteria
+                # 12. V5.1: Mode-specific winner criteria
                 v5 = result.get("v5")
                 if passed and v5:
-                    # V5.0 winner criteria
-                    is_winner = (
-                        v5["eval"]["passes_eval"]
-                        and v5["pa"]["survival_rate_90d"] >= self.settings.ralph_min_pa_survival
-                        and v5["pa"]["avg_payout_cycles"] >= self.settings.ralph_min_pa_payouts
-                        and v5["market_edge"]["sharpe"] >= 1.5
-                    )
+                    if self.mode == "eval":
+                        # Eval winner: passes eval reliably with decent market edge
+                        is_winner = (
+                            v5["eval"]["passes_eval"]
+                            and v5["eval"]["pass_rate_90d"] >= self.settings.ralph_eval_min_pass_rate
+                            and v5["market_edge"]["sharpe"] >= self.settings.ralph_eval_min_sharpe
+                        )
+                    else:
+                        # PA winner: survives PA and extracts dollars
+                        extraction_ev = score_for_pa(v5["pa"])
+                        is_winner = (
+                            v5["pa"]["survival_rate_90d"] >= self.settings.ralph_min_pa_survival
+                            and v5["pa"]["avg_payout_cycles"] >= self.settings.ralph_min_pa_payouts
+                            and extraction_ev >= self.settings.ralph_min_pa_extraction_ev
+                        )
 
                     if is_winner:
                         # V3.15.1: Walk-Forward Validation gate

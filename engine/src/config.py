@@ -45,6 +45,9 @@ class Settings(BaseSettings):
 
     # V3.4.3: Parallel performance settings
     ralph_workers: int = Field(default=16, description="Number of parallel workers")
+    # V5.1: Dual-mode worker allocation
+    ralph_eval_workers: int = Field(default=6, description="Default eval discovery workers")
+    ralph_pa_workers: int = Field(default=10, description="Default PA discovery workers")
     ralph_tiered_eval: bool = Field(
         default=True, description="Enable tiered evaluation"
     )
@@ -90,8 +93,8 @@ class Settings(BaseSettings):
         description="Minimum trials per strategy before Thompson Sampling dominates",
     )
     ralph_min_trials_per_pair: int = Field(
-        default=25,
-        description="V3.14.4: Minimum trials per strategy-instrument pair before TS (ensures coverage)",
+        default=30,
+        description="V5.1: Minimum trials per strategy-instrument pair per mode before TS (30 = 10 random + 20 Bayesian-guided)",
     )
     ralph_min_trials_per_instrument: int = Field(
         default=375,
@@ -150,7 +153,7 @@ class Settings(BaseSettings):
 
     # V5.0: Apex 4.0 Scoring
     ralph_apex_account_size: int = Field(
-        default=100000, description="Target Apex account size for V5 scoring"
+        default=50000, description="Target Apex account size for V5.1 scoring"
     )
     ralph_apex_drawdown_type: str = Field(
         default="eod", description="Drawdown type: 'intraday' or 'eod'"
@@ -168,10 +171,24 @@ class Settings(BaseSettings):
         default=180, description="Days to simulate PA sustainability"
     )
     ralph_min_pa_survival: float = Field(
-        default=0.40, description="Min PA 90-day survival rate for winners"
+        default=0.05, description="V5.1: Min PA 90-day survival rate for PA winners (low to start, tighten after data)"
     )
     ralph_min_pa_payouts: float = Field(
-        default=1.0, description="Min avg payout cycles for winners"
+        default=0.5, description="V5.1: Min avg payout cycles for PA winners"
+    )
+    ralph_min_pa_extraction_ev: float = Field(
+        default=500.0, description="V5.1: Min dollar extraction EV for PA winners"
+    )
+    # V5.1: Eval winner thresholds
+    ralph_eval_min_pass_rate: float = Field(
+        default=0.70, description="V5.1: Min eval pass rate for eval winners"
+    )
+    ralph_eval_min_sharpe: float = Field(
+        default=1.0, description="V5.1: Min Sharpe ratio for eval winners"
+    )
+    # V5.1: Burn-in Bayesian ramp-up
+    ralph_burnin_random_runs: int = Field(
+        default=10, description="V5.1: Pure random parameter runs before Bayesian kicks in per pair per mode"
     )
 
     # V4.0: Tradovate API

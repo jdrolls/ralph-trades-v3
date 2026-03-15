@@ -11,8 +11,12 @@ interface ScoreDistributionData {
   metadata: { total_count: number; avg_score: number; median_score: number; period: string };
 }
 
+type BanditMode = 'eval' | 'pa';
+
 export default function LearningPage() {
-  const [bandits, setBandits] = useState<BanditWeight[]>([]);
+  const [evalBandits, setEvalBandits] = useState<BanditWeight[]>([]);
+  const [paBandits, setPaBandits] = useState<BanditWeight[]>([]);
+  const [banditMode, setBanditMode] = useState<BanditMode>('eval');
   const [regimePerformance, setRegimePerformance] = useState<RegimePerformance[]>([]);
   const [scoreData, setScoreData] = useState<ScoreDistributionData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -24,12 +28,14 @@ export default function LearningPage() {
   async function loadData() {
     setLoading(true);
     try {
-      const [banditData, regimeData, distData] = await Promise.all([
-        api.bandits(),
+      const [evalData, paData, regimeData, distData] = await Promise.all([
+        api.bandits('eval'),
+        api.bandits('pa'),
         api.regimePerformance(),
         api.scoreDistribution(),
       ]);
-      setBandits(banditData);
+      setEvalBandits(evalData);
+      setPaBandits(paData);
       setRegimePerformance(regimeData);
       setScoreData(distData);
     } catch (error) {
@@ -57,6 +63,8 @@ export default function LearningPage() {
     acc[item.strategy_type_id].push(item);
     return acc;
   }, {} as Record<string, RegimePerformance[]>);
+
+  const currentBandits = banditMode === 'eval' ? evalBandits : paBandits;
 
   if (loading) {
     return (
@@ -88,7 +96,7 @@ export default function LearningPage() {
           improvement_pct: 0,
           period: scoreData.metadata.period
         } : undefined}
-        title="V5 Score Distribution"
+        title="V5.1 Score Distribution"
         height={250}
         showPercentage={true}
         showTimeFilter={true}
@@ -97,8 +105,32 @@ export default function LearningPage() {
         onPeriodChange={handlePeriodChange}
       />
 
-      {/* Bandit Heatmap */}
-      <BanditHeatmap data={bandits} colorScale="winRate" />
+      {/* V5.1: Mode tabs for bandit heatmap */}
+      <div>
+        <div className="flex items-center gap-2 mb-2">
+          <button
+            onClick={() => setBanditMode('eval')}
+            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+              banditMode === 'eval'
+                ? 'bg-blue-600 text-white'
+                : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            Eval Bandits ({evalBandits.length} arms)
+          </button>
+          <button
+            onClick={() => setBanditMode('pa')}
+            className={`px-3 py-1.5 text-xs font-medium rounded transition-colors ${
+              banditMode === 'pa'
+                ? 'bg-green-600 text-white'
+                : 'bg-ralph-border text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            PA Bandits ({paBandits.length} arms)
+          </button>
+        </div>
+        <BanditHeatmap data={currentBandits} colorScale="winRate" />
+      </div>
 
       {/* Regime Performance by Strategy */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
@@ -135,25 +167,31 @@ export default function LearningPage() {
       {/* Learning Insights Summary */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
         <h3 className="text-sm font-semibold text-ralph-text mb-4">Learning Insights</h3>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
           <div className="bg-ralph-bg rounded-lg p-4 text-center">
-            <div className="text-3xl font-bold text-ralph-accent">
-              {bandits.length}
+            <div className="text-3xl font-bold text-blue-400">
+              {evalBandits.length}
             </div>
-            <div className="text-xs text-ralph-muted mt-1">Active Bandit Arms</div>
+            <div className="text-xs text-ralph-muted mt-1">Eval Bandit Arms</div>
           </div>
           <div className="bg-ralph-bg rounded-lg p-4 text-center">
             <div className="text-3xl font-bold text-green-400">
-              {bandits.filter(b => {
+              {paBandits.length}
+            </div>
+            <div className="text-xs text-ralph-muted mt-1">PA Bandit Arms</div>
+          </div>
+          <div className="bg-ralph-bg rounded-lg p-4 text-center">
+            <div className="text-3xl font-bold text-yellow-400">
+              {[...evalBandits, ...paBandits].filter(b => {
                 const rate = typeof b.win_rate === 'string' ? parseFloat(b.win_rate) : b.win_rate;
                 return rate > 30;
               }).length}
             </div>
-            <div className="text-xs text-ralph-muted mt-1">Profitable Combinations (&gt;30% win rate)</div>
+            <div className="text-xs text-ralph-muted mt-1">Profitable Arms (&gt;30%)</div>
           </div>
           <div className="bg-ralph-bg rounded-lg p-4 text-center">
             <div className="text-3xl font-bold text-purple-400">
-              {Math.max(...bandits.map(b => b.total_trials), 0)}
+              {Math.max(...[...evalBandits, ...paBandits].map(b => b.total_trials), 0)}
             </div>
             <div className="text-xs text-ralph-muted mt-1">Max Trials on Single Arm</div>
           </div>

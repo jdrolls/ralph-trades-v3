@@ -321,9 +321,10 @@ export default function AboutPage() {
               persistent, and occasionally dig up treasure.
             </p>
             <p>
-              The result? A continuously-updated leaderboard of strategies ranked by their V5 composite score—60%
-              market edge (Sharpe/Sortino), 30% PA sustainability (can you survive the funded account?), and 10%
-              eval pass rate. Apex compliance is the filter, not the goal. Real edge matters more than eval tricks.
+              The result? A continuously-updated leaderboard with two winner categories: Eval Winners
+              (optimized for fast, reliable evaluation passes) and PA Winners (optimized for maximum dollar
+              extraction from funded accounts). V5.1 decouples these because you can use different strategies
+              for eval vs PA—so each gets its own optimization engine with independent Thompson Sampling and Bayesian optimization.
             </p>
           </div>
         </div>
@@ -334,9 +335,9 @@ export default function AboutPage() {
         <div className="max-w-5xl mx-auto">
           <h2 className="text-2xl font-bold text-ralph-text mb-2 flex items-center gap-3">
             <span className="text-3xl">🎯</span>
-            The V5 Scoring System
+            The V5.1 Dual-Mode Scoring System
           </h2>
-          <p className="text-ralph-muted mb-8">Apex 4.0 rules (March 2026). Market edge first, Apex compliance as a filter.</p>
+          <p className="text-ralph-muted mb-8">Apex 4.0 rules (March 2026). Separate optimization for eval pass speed and PA dollar extraction.</p>
 
           <div className="flex flex-col md:flex-row gap-4 md:gap-6">
             <PhaseCard

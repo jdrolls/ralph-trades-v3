@@ -411,7 +411,7 @@ export const api = {
     '/api/strategies'
   ),
   
-  bandits: () => fetchAPI<BanditWeight[]>('/api/bandits'),
+  bandits: (mode?: 'eval' | 'pa') => fetchAPI<BanditWeight[]>(`/api/bandits${mode ? `?mode=${mode}` : ''}`),
   
   // Apex endpoints
   apexPhase1: () => fetchAPI<Winner[]>('/api/apex/phase1'),
@@ -465,13 +465,25 @@ export const api = {
 
   // V3.4.4 Refinement Mode Control
   getEngineMode: () => fetchAPI<{
-    mode: 'discovery' | 'refinement';
-    discovery_workers: number;
+    eval_workers: number;
+    pa_workers: number;
     refinement_workers: number;
     last_update: string | null;
-    started_at?: string;
-    stopped_at?: string;
+    // Legacy compat
+    mode?: 'discovery' | 'refinement';
+    discovery_workers?: number;
   }>('/api/engine/mode'),
+
+  // V5.1: Set worker allocation
+  setWorkerAllocation: (options: { eval_workers: number; pa_workers: number; refinement_workers: number }) =>
+    fetchAPI<{
+      success: boolean;
+      message: string;
+      mode: { eval_workers: number; pa_workers: number; refinement_workers: number };
+    }>('/api/engine/mode', {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }),
   
   startRefinement: (options?: { discovery_workers?: number; refinement_workers?: number }) => 
     fetchAPI<{

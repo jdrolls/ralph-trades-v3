@@ -58,6 +58,7 @@ The primary table. Every run (pass or fail) is recorded here.
 | `base_timeframe` | varchar(10) | **V3.8** Base timeframe used (1m, 5m, 15m) |
 | `required_timeframes` | text[] | **V3.8** Array of timeframes used by strategy |
 | `contract_size` | real | **V3.14** Contract size multiplier (0.1=1 micro, 1.0=1 full) |
+| `optimization_mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode produced this run |
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
@@ -112,13 +113,16 @@ When writing queries, check which table you're querying:
 | `strategy_type_id` | text | FK to strategy_types |
 | `instrument_id` | text | FK to instruments |
 | `regime_id` | integer | FK to regimes |
+| `mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode this state belongs to |
 | `model_pickle` | bytea | Serialized scikit-optimize model |
 | `observation_count` | integer | Number of observations |
 | `best_score` | real | Best score found |
 | `best_params` | jsonb | Best parameters found |
 | `exhausted` | boolean | Whether space is exhausted |
 
-**When to TRUNCATE:** After changing parameter_schema, the Bayesian models have stale bounds. Truncate to reset.
+**When to TRUNCATE:** After changing parameter_schema or account size, the Bayesian models have stale bounds. Truncate to reset.
+
+**V5.1 Unique Index:** `(strategy_type_id, instrument_id, regime_id, mode)` — eval and PA modes have separate optimizer states.
 
 ### `regimes` - Market regime definitions
 
@@ -135,6 +139,7 @@ When writing queries, check which table you're querying:
 | `strategy_type_id` | text | FK to strategy_types |
 | `instrument_id` | text | FK to instruments |
 | `regime_id` | integer | FK to regimes |
+| `mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode this bandit belongs to |
 | `alpha` | real | Beta distribution alpha (successes + 1) |
 | `beta` | real | Beta distribution beta (failures + 1) |
 | `total_trials` | integer | Total runs for this combo |
@@ -143,7 +148,9 @@ When writing queries, check which table you're querying:
 
 **Key insight:** If `total_trials` is 0 for all strategies, bandit is not recording. Check for dimension mismatch errors.
 
-**When to TRUNCATE:** After fixing bandit success criteria bugs, truncate to reset learning from scratch.
+**V5.1 Unique Index:** `(strategy_type_id, instrument_id, regime_id, mode)` — eval and PA modes have separate bandit arms.
+
+**When to TRUNCATE:** After fixing bandit success criteria bugs or changing account size, truncate to reset learning from scratch.
 
 ---
 
@@ -771,8 +778,26 @@ DROP TABLE IF EXISTS instruments_active_backup;
 | Table | Column | Change |
 |-------|--------|--------|
 | `winners` | `live_enabled` | Added BOOLEAN DEFAULT FALSE |
+| `winners` | `winner_mode` | **V5.1** Added VARCHAR(10) — 'eval' or 'pa' |
 | `instruments` | `tradovate_symbol` | Added VARCHAR(20) for Tradovate-specific symbols |
 
 **V4.0.4 Behavior:** When a live strategy is disabled via `POST /api/live/strategies/:id/disable`, both `live_strategies.is_enabled` AND `winners.live_enabled` are set to FALSE. This ensures the explorer page shows the correct button state.
 
 **Migration:** `scripts/migrate_v4-0_all.sql`
+
+### V5.1 Schema Changes (Dual-Mode Engine)
+
+| Table | Column | Change |
+|-------|--------|--------|
+| `bandit_weights` | `mode` | Added VARCHAR(10) DEFAULT 'eval' |
+| `optimizer_state` | `mode` | Added VARCHAR(10) DEFAULT 'eval' |
+| `runs` | `optimization_mode` | Added VARCHAR(10) |
+| `winners` | `winner_mode` | Added VARCHAR(10) |
+
+**New Indexes:**
+- `idx_bandit_weights_unique` — UNIQUE(strategy_type_id, instrument_id, regime_id, mode)
+- `idx_optimizer_state_unique` — UNIQUE(strategy_type_id, instrument_id, regime_id, mode)
+- `idx_runs_optimization_mode` — INDEX(optimization_mode)
+- `idx_winners_winner_mode` — INDEX(winner_mode)
+
+**Migration:** `scripts/migrate_v5-1.sql`

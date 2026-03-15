@@ -1,7 +1,7 @@
 # Ralph Trades V3 - API Reference
 
 **Base URL:** `http://localhost:4000` (VPS) or `http://38.247.148.8:4000` (External)  
-**Current Version:** 4.0
+**Current Version:** 5.1
 
 ---
 
@@ -122,17 +122,43 @@ Signal engine to stop (sets `running: false` in status file).
 ---
 
 ### GET /api/engine/mode
-Get current engine mode (discovery vs refinement).
+Get current engine worker allocation (V5.1: eval/PA/refinement).
 
 **Response:**
 ```json
 {
-  "mode": "discovery",
-  "discovery_workers": 16,
+  "eval_workers": 6,
+  "pa_workers": 10,
   "refinement_workers": 0,
-  "last_update": "2026-01-25T10:30:00Z"
+  "auto_robustness": true,
+  "last_update": "2026-03-15T00:00:00Z"
 }
 ```
+
+---
+
+### POST /api/engine/mode
+**V5.1 - NEW:** Set worker allocation for eval/PA/refinement.
+
+**Request Body:**
+```json
+{
+  "eval_workers": 6,
+  "pa_workers": 10,
+  "refinement_workers": 0
+}
+```
+
+**Response:**
+```json
+{
+  "success": true,
+  "message": "Worker allocation updated: 6 eval, 10 PA, 0 refinement.",
+  "mode": { "eval_workers": 6, "pa_workers": 10, "refinement_workers": 0 }
+}
+```
+
+**Note:** Coordinator polls `mode.json` every 10 seconds and adjusts workers dynamically.
 
 ---
 
@@ -151,6 +177,7 @@ Get current engine mode (discovery vs refinement).
 | `instrument` | string | - | Filter by instrument_id (e.g., "MNQ", "GC") |
 | `phase` | int/string | - | Filter by apex_phase (1, 2, 3, or "all") |
 | `status` | string | - | Filter by refinement_status (pending, refining, refined) |
+| `mode` | string | - | **V5.1:** Filter by winner_mode ('eval' or 'pa') |
 | `sort` | string | optimization_score | Sort column (see valid columns below) |
 | `order` | string | desc | Sort order (asc, desc) |
 | `profit_period` | string | 90 | Profit period (30, 90, 365) |
@@ -390,12 +417,13 @@ curl 'http://localhost:4000/api/categories/donchian/SIL.v.0/15/variants'
 ## Winners
 
 ### GET /api/winners
-List all winners with optional status filter.
+List all winners with optional status and mode filter.
 
 **Query Parameters:**
 | Param | Type | Description |
 |-------|------|-------------|
 | `status` | string | Filter by winner status |
+| `mode` | string | **V5.1:** Filter by winner_mode ('eval' or 'pa') |
 
 **Note:** This endpoint does NOT filter by `status != 'disqualified'`. For filtered results, use `/api/leaderboard`.
 
@@ -692,6 +720,11 @@ List all active strategy types.
 
 ### GET /api/bandits
 Get bandit weights (Thompson Sampling state).
+
+**Query Parameters:**
+| Param | Type | Description |
+|-------|------|-------------|
+| `mode` | string | **V5.1:** Filter by mode ('eval' or 'pa'). Without filter, returns all modes combined. |
 
 ---
 
