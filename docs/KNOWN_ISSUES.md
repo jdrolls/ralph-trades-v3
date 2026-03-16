@@ -1,12 +1,82 @@
-# Ralph Trades V5.0 - Known Issues
+# Ralph Trades V5.1 - Known Issues
 
 This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
 
-> **V5 Note (2026-03-12):** V5.0 reset all learning data. Legacy winners are archived (`status = 'archived'`). Stats and leaderboard queries filter to `run_timestamp >= '2026-03-12 17:26:00'`. Score fields changed: `optimization_score` is now the primary V5 composite (0-100), not the old pre-refinement discovery score. See AGENTS.md V5 section for full field mapping.
+> **V5.1 Note (2026-03-15):** V5.1 introduced dual-mode engine (eval + PA). Stats filter to `run_timestamp >= '2026-03-15 13:46:00'`. Score fields are mode-specific: eval uses pass_rate × speed (0-100), PA uses dollar extraction EV. See AGENTS.md V5.1 section.
 
 ---
 
 ## Open Issues
+
+### 7 Instruments Disabled — Awaiting IBKR Backfill (V5.1)
+
+**Status:** OPEN — cron scheduled for Sunday 2026-03-16 22:30 UTC
+
+**Symptom:** ZS, ZL, ZW, ZC, ZM, MET, 6S have no market data (no NT exports, Tradovate demo API returns no bars). Workers waste cycles selecting these instruments during burn-in exploration.
+
+**Temporary fix:** Instruments set to `active = false` in database. Engine restarted to pick up change.
+
+**Permanent fix:** IBKR historical backfill script (`scripts/ibkr_backfill.py`) will fetch 1-year of 1-min bars from IB Gateway. Cron job (`scripts/sunday-ibkr-backfill.sh`) runs Sunday 22:30 UTC, waits for IB Gateway, backfills data, re-enables instruments, restarts engine.
+
+**After cron runs:** Verify with `SELECT id, active FROM instruments WHERE symbol IN ('ZS','ZL','ZW','ZC','ZM','MET','6S');` — all should be `active = true`. Check `ls ~/live/ralph-trades-v3/engine/data/nt_exports/cache/ | grep -E 'ZS|ZL|ZW|ZC|ZM|MET|6S'` for parquet files.
+
+---
+
+## Fixed Issues (V5.1)
+
+### PA Workers Produce Zero Runs — Duplicate Check Not Mode-Filtered (V5.1)
+
+**Status:** FIXED (2026-03-15)
+
+**Symptom:** PA workers initialized, loaded bandits, ran backtests, but produced ZERO entries in the `runs` table. No errors, no crashes — completely silent failure.
+
+**Root Cause:** `check_duplicate()` in `main.py` queried `runs` by `parameter_hash + regime_id` without filtering by `optimization_mode`. Since eval workers (running first and faster) already tested hundreds of param combos, the PA workers' Bayesian optimizer suggested the same early params → all rejected as "duplicates" → infinite loop of suggest → reject → suggest.
+
+**Fix:** Added `Run.optimization_mode == self.mode` filter to both `check_duplicate()` and `count_trials()` in `main.py`.
+
+**Lesson:** When adding a new dimension (mode) to an existing system, every query that partitions the data must include the new dimension — not just the obvious ones (bandit loading, optimizer loading) but also deduplication checks and global counters.
+
+---
+
+### PA Safety Net Floor Above Starting Balance (V5.0 → V5.1)
+
+**Status:** FIXED (2026-03-15)
+
+**Symptom:** Zero V5 winners in 30,698 runs over 45 hours. Best PA survival rate was 6.35% vs 40% threshold — a 6.3x gap.
+
+**Root Cause:** `apex.py` line 2016 calculated `safety_net = account_size + trailing_drawdown + buffer` (100000 + 3000 + 100 = $103,100). The check `if balance < safety_net_floor` meant the floor was $3,100 ABOVE the starting balance of $100,000. Every PA simulation failed almost immediately.
+
+**Fix:** Changed `+` to `-`: `safety_net = account_size - trailing_drawdown + buffer` = $97,100 (correctly below starting balance).
+
+**Lesson:** Always trace simulation math end-to-end. The comment said "$100 above drawdown floor" but the code computed $100 above (account + drawdown), not $100 above (account - drawdown).
+
+---
+
+### Optimizer State Deadlock Cascade Crashes Workers (V5.1)
+
+**Status:** FIXED (2026-03-15)
+
+**Symptom:** Workers crash with `DeadlockDetected` when 16 workers simultaneously checkpoint optimizer states. Poisoned SQLAlchemy session cascades to crash the entire worker process.
+
+**Root Cause:** All workers hit `save_optimizer_states()` at the same checkpoint interval (every 100 runs), causing deadlocks on the `optimizer_state` unique index. The deadlock exception corrupted the SQLAlchemy session, which then propagated up past the `loop_error` catch to `mode_worker_crashed`.
+
+**Fix:** Two changes:
+1. `save_optimizer_states()` now uses a separate DB session per key (isolates deadlocks)
+2. Checkpoint save + bandit refresh wrapped in try/except in the main loop (deadlocks can't crash workers)
+
+---
+
+### apex_best_phase Set to Account Size Crashes save_winner (V5.1)
+
+**Status:** FIXED (2026-03-15)
+
+**Symptom:** `loop_error error="'phase50000'"` — every winner save crashed with KeyError.
+
+**Root Cause:** `result["apex_best_phase"]` was set to `self.settings.ralph_apex_account_size` (50000) instead of a phase number (1/2/3). `save_winner()` then tried `apex_data[f"phase{50000}"]` → KeyError.
+
+**Fix:** Added guard: `if apex_best_phase in (1, 2, 3)` before accessing phase-keyed data, with safe `.get()` fallback.
+
+---
 
 ### Tradovate Demo Has No API Market Data (V4.0.5)
 

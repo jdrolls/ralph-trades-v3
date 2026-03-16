@@ -125,6 +125,10 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 9. **Dual-Mode Engine (V5.1)** - Engine runs two independent optimization loops: eval workers (default 6) optimize for fast eval pass, PA workers (default 10) optimize for dollar extraction. Separate TS bandits and Bayesian optimizers per mode. `mode.json` controls allocation: `{"eval_workers": 6, "pa_workers": 10, "refinement_workers": 0}`. Dashboard WorkerControl component adjusts allocation live.
 
+10. **Mode-Filtering is Critical (V5.1)** - EVERY database query that partitions runs/bandits/optimizer state MUST filter by `optimization_mode` or `mode`. Missing mode filters cause silent bugs: `check_duplicate()` without mode filter made PA workers loop forever (all params already tested by eval). `count_trials()` without mode filter broke exploration floors. When adding queries, always include the mode dimension.
+
+11. **IBKR Data Backfill** - Engine uses NinjaTrader CSV exports + parquet cache as primary data source. 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) have no data — disabled until IBKR backfill runs. Weekly cron: `scripts/sunday-ibkr-backfill.sh` (Sunday 22:30 UTC). Manual: `python3 scripts/ibkr_backfill.py --instruments ZS,ZL --wait-for-gateway`.
+
 ## Deployment
 
 ```bash

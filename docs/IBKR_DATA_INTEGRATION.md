@@ -1,7 +1,8 @@
 # IBKR Data Integration — Implementation Plan
 
-**Status:** DEPLOYED — IBKR data active, IB Gateway running, code deployed, awaiting live strategy enablement
+**Status:** DEPLOYED — IBKR live data active, historical backfill script ready, weekly cron scheduled
 **Created:** 2026-02-19
+**Updated:** 2026-03-15 (V5.1: Added historical backfill for engine data)
 **Branch:** main
 
 ---
@@ -42,6 +43,56 @@ Ralph Python Executor (VPS, ralph-live.service)
                           ↓
               Apex Trader Funding accounts (PA)
 ```
+
+---
+
+## V5.1: Historical Backfill for Engine Data
+
+IBKR is now also used for **historical data backfill** for the discovery engine (not just live trading). This replaces the Tradovate demo API which can't serve historical bars for many instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S).
+
+### Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/ibkr_backfill.py` | Fetches 1-year of 1-min bars from IB Gateway, saves to parquet cache |
+| `scripts/sunday-ibkr-backfill.sh` | Cron wrapper: waits for gateway, backfills, re-enables instruments, restarts engine |
+
+### Usage
+
+```bash
+# One-time backfill for specific instruments
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
+python3 ../scripts/ibkr_backfill.py --instruments ZS,ZL,ZW,ZC,ZM,MET,6S --days 365
+
+# Full backfill of all instruments
+python3 ../scripts/ibkr_backfill.py --wait-for-gateway --restart-engine
+
+# Re-enable disabled instruments after backfill
+python3 ../scripts/ibkr_backfill.py --reenable ZS,ZL,ZW,ZC,ZM,MET,6S --restart-engine
+```
+
+### Weekly Cron
+
+```
+# Sunday 22:30 UTC (5:30 PM MT / 6:30 PM ET)
+30 22 * * 0 /home/administrator/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
+```
+
+Waits for IB Gateway (up to 60 min), backfills all instruments, re-enables ZS/ZL/ZW/ZC/ZM/MET/6S, restarts engine.
+
+### Instrument Map
+
+The backfill script has a complete mapping of all 38 Ralph instruments to IBKR symbols. Key differences from Tradovate symbols:
+
+| Ralph | IBKR | Exchange | Note |
+|-------|------|----------|------|
+| 6E.v.0 | EUR | CME | IBKR uses currency code |
+| 6J.v.0 | JPY | CME | IBKR uses currency code |
+| 6A.v.0 | AUD | CME | IBKR uses currency code |
+| 6B | GBP | CME | IBKR uses currency code |
+| 6C.v.0 | CAD | CME | IBKR uses currency code |
+| 6S | CHF | CME | IBKR uses currency code |
+| MNG.v.0 | QG | NYMEX | Different symbol |
 
 ---
 

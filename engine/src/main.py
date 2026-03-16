@@ -524,9 +524,11 @@ class RalphEngine:
         (25 pairs × 25 instruments = 625 > 200 global minimum).
         """
         with get_db() as db:
-            count = (
-                db.query(Run).filter(Run.strategy_type_id == strategy_type_id).count()
-            )
+            query = db.query(Run).filter(Run.strategy_type_id == strategy_type_id)
+            # V5.1: Filter by mode so eval and PA have independent exploration floors
+            if self.mode:
+                query = query.filter(Run.optimization_mode == self.mode)
+            count = query.count()
         return count
 
     def _count_pair_trials(self, strategy_type_id: str, instrument_id: str) -> int:
@@ -540,16 +542,20 @@ class RalphEngine:
     def check_duplicate(
         self, strategy_type_id: str, instrument_id: str, params: dict, regime_id: int
     ) -> bool:
-        """Check if this exact configuration has been tested in this regime."""
+        """Check if this exact configuration has been tested in this regime and mode.
+        V5.1: Filter by optimization_mode so eval and PA can test the same params independently.
+        """
         param_hash = hash_params(strategy_type_id, instrument_id, params)
 
         with get_db() as db:
-            exists = (
-                db.query(Run)
-                .filter(Run.parameter_hash == param_hash, Run.regime_id == regime_id)
-                .first()
-                is not None
+            query = db.query(Run).filter(
+                Run.parameter_hash == param_hash,
+                Run.regime_id == regime_id,
             )
+            # V5.1: Only count duplicates within the same mode
+            if self.mode:
+                query = query.filter(Run.optimization_mode == self.mode)
+            exists = query.first() is not None
 
         return exists
 
