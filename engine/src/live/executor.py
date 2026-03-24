@@ -62,8 +62,9 @@ class LiveStrategy:
     contract_id: Optional[int] = None
     contract_symbol: Optional[str] = None  # e.g., "NQH6" — required by Tradovate API
 
-    # Instrument config for P&L
+    # Instrument config for P&L and tick conversion
     point_value: float = 20.0  # Dollar value per point (NQ=20, GC=100, ES=50)
+    tick_size: float = 0.25  # Price distance per tick (ES/MES=0.25, NQ/MNQ=0.25, GC=0.1)
 
     # V4.0.4: Translated instrument/quantity for fractional contract sizes
     # When contract_size < 1.0 on a has-mini instrument, we trade the mini instead
@@ -128,7 +129,8 @@ class StrategyExecutor:
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
-                           ls.total_pnl, ls.last_trade_date, i.point_value
+                           ls.total_pnl, ls.last_trade_date, i.point_value,
+                           i.tick_value
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
@@ -174,6 +176,7 @@ class StrategyExecutor:
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
                 max_drawdown=float(row.max_drawdown or 2000),
                 point_value=float(row.point_value or 20.0),
+                tick_size=float(row.tick_value or 12.5) / float(row.point_value or 20.0),
                 session=session,
                 current_position=row.current_position or 0,
                 daily_pnl=daily_pnl,
@@ -227,14 +230,39 @@ class StrategyExecutor:
                 return None
         return self._strategy_modules[strategy_type_id]
 
+    # Timeframe resample rules for OHLCV
+    _RESAMPLE_AGG = {
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+        "Volume": "sum",
+    }
+
+    # Map strategy timeframe strings to pandas resample offsets
+    _TF_TO_OFFSET = {
+        "1m": "1min", "2m": "2min", "5m": "5min",
+        "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min",
+    }
+
     async def generate_signal(self, strategy: LiveStrategy) -> Optional[dict]:
         """Generate a trading signal for a strategy.
 
         V4.0.5: Reads bars from IBKR feed (via IB Gateway)
         instead of Tradovate WebSocket.
+        V4.0.6: Multi-timeframe support — resamples 1m bars to higher
+        timeframes when strategy requires them (e.g., trend_mtf needs 15m).
+        V4.0.6: Flat-position gate — only generates signals when flat,
+        matching the backtester's one-position-at-a-time behavior.
 
         Uses the same strategy logic as backtesting - faithful execution.
         """
+        # V4.0.6: Only generate signals when flat (matches backtester behavior).
+        # The backtester's core loop: `if position == 0: check for entry`.
+        # Without this gate, the executor stacks multiple positions on rapid signals.
+        if strategy.current_position != 0:
+            return None
+
         module = self._get_strategy_module(strategy.strategy_type_id)
         if module is None:
             return None
@@ -248,9 +276,28 @@ class StrategyExecutor:
         if df.empty or len(df) < 50:
             return None
 
+        # V4.0.6: Build multi-timeframe data when strategy requires it.
+        # The backtester (main.py) passes a dict {"1m": df_1m, "15m": df_15m}
+        # for MTF strategies. Without this, the 15m HTF filter is never applied.
+        data = df  # Default: single DataFrame for single-timeframe strategies
+        if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
+            data = {"1m": df}
+            for tf in module.required_timeframes:
+                if tf == "1m":
+                    continue
+                offset = self._TF_TO_OFFSET.get(tf)
+                if offset:
+                    resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    if not resampled.empty:
+                        data[tf] = resampled
+                        log.debug(
+                            "resampled_bars: instrument=%s timeframe=%s bars=%d",
+                            strategy.instrument_id, tf, len(resampled),
+                        )
+
         # Run strategy's generate_signals method (same as backtest)
         try:
-            signals = module.generate_signals(df, strategy.parameters)
+            signals = module.generate_signals(data, strategy.parameters)
         except Exception as e:
             log.error(
                 "signal_generation_failed: strategy=%s error=%s",
@@ -301,13 +348,22 @@ class StrategyExecutor:
         )
 
         if tp_ticks > 0 and sl_ticks > 0:
+            # Convert ticks to points: Tradovate bracket API expects point distances,
+            # but Ralph backtester stores TP/SL as tick counts.
+            # e.g., ES/MES: 16 ticks * 0.25 tick_size = 4.0 points
+            tp_points = tp_ticks * strategy.tick_size
+            sl_points = sl_ticks * strategy.tick_size
+            log.info(
+                "tick_to_point_conversion: tp_ticks=%d sl_ticks=%d tick_size=%f tp_points=%f sl_points=%f",
+                tp_ticks, sl_ticks, strategy.tick_size, tp_points, sl_points,
+            )
             result = await self.trader.place_bracket(
                 account_id=strategy.tradovate_account_id,
                 contract_id=strategy.contract_id,
                 action=action,
                 quantity=quantity,
-                take_profit_ticks=tp_ticks,
-                stop_loss_ticks=sl_ticks,
+                take_profit_points=tp_points,
+                stop_loss_points=sl_points,
                 symbol=strategy.contract_symbol,
             )
         else:

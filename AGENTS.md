@@ -233,6 +233,14 @@ RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT=5000
 | `live_positions` | Position tracking (open and closed) |
 | `live_fills` | Individual fill details |
 
+### V4.0.6 Faithful Execution Fixes (2026-03-24)
+
+Three critical bugs caused live trading to diverge from backtest behavior:
+
+- **TP/SL units:** `place_bracket()` now converts ticks→points (`tp_ticks * tick_size`) before passing to Tradovate API. Was sending raw tick counts as points (4x wider TP/SL on ES/MES).
+- **Multi-timeframe signals:** Executor now resamples 1m IBKR bars to higher timeframes for MTF strategies (e.g., `trend_mtf` gets `{"1m": df, "15m": df_15m}` dict). Was passing bare DataFrame, silently disabling the 15m HTF filter.
+- **Flat-position gate:** `generate_signal()` returns `None` when `current_position != 0`, matching backtester's one-position-at-a-time model. Was stacking entries on rapid signals.
+
 ### V4.0.4 Live Trading Fixes (2026-02-16)
 
 - **Winner status filter:** `winners-available` endpoint now includes `validated` winners (was `discovered` only, missing 425+ refined strategies)
@@ -765,6 +773,7 @@ for tf, df in data.items():
 | Version | Date | Focus |
 |---------|------|-------|
 | **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul: edge-first scoring (0-100 composite), 2-mode Apex sim (Eval+PA), EOD drawdown, legacy archive, metals suspension, fresh learning reset |
+| **V4.0.6** | 2026-03-24 | Faithful execution fixes: TP/SL ticks→points conversion, multi-timeframe signal generation for MTF strategies, flat-position gate to prevent stacking |
 | **V4.0.4** | 2026-02-16 | Live trading fixes: winner status filter, score display, live_enabled cleanup, live executor deployment, deploy scripts |
 | **V4.0.3** | 2026-02-15 | Stale refinement cleanup: automatic reset of orphaned in_progress records on startup + periodic watchdog |
 | **V4.0** | 2026-02-14 | Live Trading via Tradovate API, performance monitoring, data refresh timers, 4 new dashboard pages, 6 new DB tables, 13 new API endpoints |

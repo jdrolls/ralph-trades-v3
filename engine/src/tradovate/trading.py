@@ -125,8 +125,8 @@ class TradovateTrader:
         action: Literal["Buy", "Sell"],
         quantity: int,
         entry_price: Optional[float] = None,
-        take_profit_ticks: int = 0,
-        stop_loss_ticks: int = 0,
+        take_profit_points: float = 0,
+        stop_loss_points: float = 0,
         symbol: Optional[str] = None,
     ) -> BracketOrderResult:
         """Place a bracket order (entry + TP + SL) via Tradovate's startOrderStrategy.
@@ -134,10 +134,14 @@ class TradovateTrader:
         Uses /orderstrategy/startorderstrategy with orderStrategyTypeId=2 (bracket).
         The params field is a JSON string with entry version and bracket legs.
 
+        IMPORTANT: Tradovate's profitTarget/stopLoss bracket fields are in POINTS
+        (price distance), NOT ticks. Callers must convert ticks to points before
+        calling this method: points = ticks * tick_size.
+
         Args:
             entry_price: None for market entry
-            take_profit_ticks: Distance in ticks for take profit
-            stop_loss_ticks: Distance in ticks for stop loss
+            take_profit_points: Distance in points for take profit (e.g., 4.0 for ES)
+            stop_loss_points: Distance in points for stop loss (e.g., 9.75 for ES)
             symbol: Contract symbol (e.g., 'NQH6') — required by Tradovate API
         """
         entry_version = {
@@ -148,10 +152,10 @@ class TradovateTrader:
             entry_version["price"] = entry_price
 
         bracket_leg = {"qty": quantity}
-        if take_profit_ticks > 0:
-            bracket_leg["profitTarget"] = take_profit_ticks
-        if stop_loss_ticks > 0:
-            bracket_leg["stopLoss"] = -abs(stop_loss_ticks)
+        if take_profit_points > 0:
+            bracket_leg["profitTarget"] = take_profit_points
+        if stop_loss_points > 0:
+            bracket_leg["stopLoss"] = -abs(stop_loss_points)
         bracket_leg["trailingStop"] = False
 
         params = json.dumps({
@@ -169,8 +173,8 @@ class TradovateTrader:
         }
 
         log.info(
-            "placing_bracket: account=%d symbol=%s action=%s qty=%d tp=%d sl=%d",
-            account_id, symbol, action, quantity, take_profit_ticks, stop_loss_ticks,
+            "placing_bracket: account=%d symbol=%s action=%s qty=%d tp_pts=%.2f sl_pts=%.2f",
+            account_id, symbol, action, quantity, take_profit_points, stop_loss_points,
         )
 
         try:

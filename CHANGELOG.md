@@ -1,5 +1,17 @@
 # Ralph Trades - Changelog
 
+## [4.0.6] - 2026-03-24 - Live Executor Faithful Execution
+
+### Fixed
+- **TP/SL units mismatch** — Tradovate bracket API `profitTarget`/`stopLoss` expect POINTS, but executor was passing raw tick counts. For ES/MES (tick_size=0.25), this caused 4x wider targets (16pt TP instead of 4pt, 39pt SL instead of 9.75pt). Now correctly converts: `tp_points = tp_ticks * tick_size`. Discovered via Golden Eagle live trading loss (-$12,562 in one day).
+- **Missing multi-timeframe filter** — Live executor passed a single 1m DataFrame to `generate_signals()` for all strategies, but MTF strategies (e.g., `trend_mtf`) expect a dict `{"1m": df, "15m": df_15m}`. Without the dict, the 15m HTF trend filter was silently disabled, doubling signal count with unfiltered noise. Executor now checks `module.required_timeframes` and resamples 1m bars to build higher timeframes.
+- **Position stacking** — Executor had no flat-position check before entry, allowing multiple entries on rapid signals (stacking to 10 contracts). Backtester only enters when flat (`position == 0`). Added `if strategy.current_position != 0: return None` gate to `generate_signal()`.
+
+### Changed
+- `TradovateTrader.place_bracket()` parameters renamed from `take_profit_ticks`/`stop_loss_ticks` (int) to `take_profit_points`/`stop_loss_points` (float) with updated docstring.
+- `LiveStrategy` dataclass gains `tick_size` field, computed from `instruments.tick_value / instruments.point_value` at startup.
+- Both `engine/src/executor.py` and `engine/src/live/executor.py` updated with all three fixes.
+
 ## [5.0.0] - 2026-03-12 - Apex 4.0 Engine Overhaul
 
 ### Added

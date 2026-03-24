@@ -129,6 +129,11 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 11. **IBKR Data Backfill** - Engine uses NinjaTrader CSV exports + parquet cache as primary data source. 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) have no data — disabled until IBKR backfill runs. Weekly cron: `scripts/sunday-ibkr-backfill.sh` (Sunday 22:30 UTC). Manual: `python3 scripts/ibkr_backfill.py --instruments ZS,ZL --wait-for-gateway`.
 
+12. **Live Executor Faithful Execution (V4.0.6)** - Three critical fixes ensure the live executor matches backtester behavior:
+    - **TP/SL in points, not ticks:** Tradovate's bracket API `profitTarget`/`stopLoss` fields are in POINTS. The executor now converts: `tp_points = tp_ticks * tick_size`. Previously passed raw tick counts, causing 4x wider TP/SL on ES/MES (16 pts instead of 4 pts).
+    - **Multi-timeframe signals:** For MTF strategies (e.g., `trend_mtf`), the executor resamples 1m IBKR bars to build higher timeframes and passes `{"1m": df, "15m": df_15m}` dict. Previously passed a bare DataFrame, which disabled the 15m HTF filter entirely.
+    - **Flat-position gate:** The executor only generates entry signals when `current_position == 0`, matching the backtester's one-position-at-a-time model. Previously stacked multiple entries on rapid signals.
+
 ## Deployment
 
 ```bash

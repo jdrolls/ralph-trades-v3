@@ -1,0 +1,831 @@
+# Ralph Trades V5.0 - Known Issues
+
+This document tracks known issues, their root causes, and fixes. Reference this before debugging to avoid re-discovering solved problems.
+
+> **V5 Note (2026-03-12):** V5.0 reset all learning data. Legacy winners are archived (`status = 'archived'`). Stats and leaderboard queries filter to `run_timestamp >= '2026-03-12 17:26:00'`. Score fields changed: `optimization_score` is now the primary V5 composite (0-100), not the old pre-refinement discovery score. See AGENTS.md V5 section for full field mapping.
+
+---
+
+## Open Issues
+
+### Tradovate Demo Has No API Market Data (V4.0.5)
+
+**Status:** KNOWN LIMITATION — fix in progress (see [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md))
+
+**Symptom:** Live executor connects to Tradovate WebSocket MD but gets `"Symbol is inaccessible"` / `"UnknownSymbol"` for all instruments including ES, NQ, PL. REST `md/getchart` returns `"OperationNotSupported"`.
+
+**Root Cause:** Tradovate's API market data requires a CME ILS sub-vendor license (~$290-500/month) that is NOT included with a standard demo or live brokerage account. This affects ALL symbols, not just exotic ones like PL.
+
+**Fix:** Replace Tradovate WebSocket MD with IBKR API (`ib_async`). IBKR provides real-time CME futures data for ~$10/month with a live account. See [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md) for the full implementation plan. Waiting on CME data subscription activation.
+
+---
+
+## Fixed Issues
+
+### Live Executor TP/SL, MTF, and Position Stacking (V4.0.6)
+
+**Status:** FIXED (2026-03-24)
+
+**Symptom:** Golden Eagle strategy (trend_mtf, ES) lost $12,562 in one day of live trading despite a backtested Sharpe of 9.12. TP/SL exits were at 4x the expected price distance. Strategy fired 2x more signals than backtested. Positions stacked to 10 contracts.
+
+**Root Causes (3 bugs):**
+
+1. **TP/SL units mismatch** — `TradovateTrader.place_bracket()` passed raw tick counts to Tradovate's bracket API, but `profitTarget`/`stopLoss` expect POINTS. For ES/MES (tick_size=0.25), tp_ticks=16 was interpreted as 16 points (should be 16×0.25=4.0 points). Same for SL: 39 points instead of 9.75.
+
+2. **Missing 15m HTF filter** — `generate_signal()` passed a single 1m DataFrame to strategies, but `trend_mtf` expects `{"1m": df, "15m": df_15m}` dict. Without the dict, `trend_mtf.py` falls into its fallback path where `df_15m = pd.DataFrame()` (empty), completely disabling the 15m trend confirmation filter.
+
+3. **No flat-position gate** — The backtester only enters when `position == 0`. The executor had no equivalent check, so every new signal placed an additional bracket order regardless of existing position. Combined with degenerate EMA params (fast=18, slow=16), this stacked positions rapidly.
+
+**Fix:**
+- `trading.py`: Renamed params to `take_profit_points`/`stop_loss_points` (float), documented that Tradovate expects points
+- `executor.py`: Added `tick_size` to LiveStrategy, converts `tp_ticks * tick_size` before calling Tradovate
+- `executor.py`: Checks `module.required_timeframes`, resamples 1m bars to higher timeframes when needed
+- `executor.py`: Added `if strategy.current_position != 0: return None` gate
+
+**Key Learning:** "Faithful execution" requires verifying that EVERY step of the live pipeline matches the backtester: signal generation (same data format), entry gating (same position rules), and order placement (same price distances). Any mismatch silently creates a different strategy than what was tested.
+
+---
+
+### Stale live_enabled Flag on Strategy Disable (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** After disabling a live strategy, the explorer page still showed "Add to Live" as if the strategy wasn't live-eligible, or the live strategies page showed wrong button state.
+
+**Root Cause:** The disable endpoint (`POST /api/live/strategies/:id/disable`) only set `live_strategies.is_enabled = FALSE` but didn't clear `winners.live_enabled`. The explorer page reads `winners.live_enabled` to determine button state.
+
+**Fix:** Added `UPDATE winners SET live_enabled = FALSE WHERE id = ${ls[0].winner_id}` to the disable endpoint in `api/src/index.ts`.
+
+---
+
+### Score Discrepancy Between Live Page and Explorer (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** Live strategies page showed score 70.6 for a strategy that showed 219.5 on the explorer page.
+
+**Root Cause:** The live strategies page displayed `r.optimization_score` (the pre-refinement discovery-time score from the `runs` table) instead of `w.apex_potential_score` (the correct refined score from the `winners` table). For refined winners, these values differ significantly.
+
+**Fix:** Updated `dashboard/src/app/live/strategies/page.tsx` to use `(w.apex_potential_score ?? w.optimization_score)?.toFixed(1)`, preferring the winner's Apex score.
+
+**Key Learning:** Always prefer `w.apex_potential_score` over `r.optimization_score` for display. The optimization_score is a snapshot from discovery time; apex_potential_score is the authoritative score after refinement.
+
+---
+
+### Available Winners Excluded Validated Strategies (V4.0.4)
+
+**Status:** FIXED (2026-02-16)
+
+**Symptom:** Only ~1,767 winners appeared on the live strategies page. 425 validated (refined) winners were missing, including high-scoring strategies like PL Neon Tiger (219.5).
+
+**Root Cause:** The `GET /api/live/winners-available` endpoint filtered `WHERE w.status = 'discovered'`, excluding winners that had been refined to `status = 'validated'`. Both statuses represent viable, tradeable strategies.
+
+**Fix:** Changed filter to `WHERE w.status IN ('discovered', 'validated')` in `api/src/index.ts`.
+
+**Key Learning:** Winner `status` values: `discovered` (initial), `validated` (refined/tested) — both are viable for live trading. Only `disqualified` and `invalid_contract_size` should be excluded.
+
+---
+
+### Orphaned In-Progress Refinement Records (V4.0.3)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Robustness Validation dashboard showed 194 "In Progress" but only 14 refinement workers active. Progress bar stuck at 0.0%.
+
+**Root Cause:** When refinement workers are killed externally (engine restart via SIGKILL, OOM, process crash), the `except` block in `run_refinement_loop()` never executes, leaving the winner's `refinement_status` stuck as `in_progress` forever. The `robustness_queued_at` timestamp was also never set, making staleness undetectable. Over multiple restarts (~13 days), 194 records accumulated.
+
+Cleanup logic existed in the API layer (`/api/refinement/start` and `/api/refinement/stop` endpoints, added in V3.11.1) but only triggered on manual mode toggle — not automatically.
+
+**Fix:** Added two cleanup mechanisms to `coordinator.py`:
+1. **Startup cleanup**: Resets ALL `in_progress` → `pending` when coordinator starts (all are guaranteed orphans)
+2. **Periodic watchdog** (every 30 min): Resets records stuck `in_progress` for >4 hours (catches mid-run worker crashes)
+
+**Key Learning:** Any state machine with external process ownership needs a timeout/cleanup mechanism. The atomic `FOR UPDATE SKIP LOCKED` claim pattern (V3.14.6) prevents race conditions but doesn't handle process death. Pair it with a staleness watchdog.
+
+**Verification:**
+```sql
+-- In-progress count should match active refinement workers (not accumulate)
+SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;
+```
+
+---
+
+### New Instruments Starved of Runs (V4.0.2)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** 7 new V4.0 instruments (ZC, ZS, ZW, ZM, ZL, MET, 6S) had only ~42-44 total runs while established instruments had 3,000-8,000+.
+
+**Root Cause:** `select_instrument()` used `random.choice()` across all 38 active instruments (~2.6% each). No mechanism existed to prioritize underexplored instruments, unlike `_select_strategy_with_exploration_floor` which already handled strategy-level exploration.
+
+**Fix:** Added per-instrument exploration floor in `select_instrument()`:
+- `_instrument_trial_cache` tracks total runs per instrument (derived from existing pair cache, no new DB queries)
+- Instruments below `RALPH_MIN_TRIALS_PER_INSTRUMENT` (default 375) are randomly selected from the underexplored pool
+- Once all instruments reach 375 runs, selection reverts to uniform random
+
+**Key Learning:** When adding new instruments to the system, the exploration floor automatically handles catchup. The bandit's `select_instrument()` can't use Thompson Sampling directly because it requires `strategy_type_id` and `regime_id` which aren't available until after instrument selection.
+
+---
+
+### Duplicate Instruments in Thompson Sampler (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Thompson Sampler heatmap showed duplicate columns for YM, SIL, MNG, MYM, HG, RTY, 6C, M2K, 6A, 6J, M6E — each appearing twice.
+
+**Root Cause:** V4.0 migration (`migrate_v4-0_all.sql`) inserted instruments with short IDs (`YM`, `SIL`) while V3.x instruments used `.v.0` suffixed IDs (`YM.v.0`, `SIL.v.0`). The `ON CONFLICT (id)` clause didn't trigger because `'YM' != 'YM.v.0'`, creating 11 duplicate pairs. Both IDs accumulated bandit_weights separately, and the dashboard's `inst.replace('.v.0', '')` made both render as the same symbol.
+
+**Fix:** Migration script `scripts/migrate_fix_duplicate_instruments.sql`:
+- Copied `tradovate_symbol` from short IDs to `.v.0` counterparts
+- Migrated 3,578 runs and 36 winners from short IDs to `.v.0` IDs
+- Merged 165 bandit_weights entries (combined alpha/beta/trials/wins)
+- Deleted 165 optimizer_state entries and 11 short ID instruments
+
+**Key Learning:** When writing INSERT/UPSERT migrations, always check existing ID formats in the DB first. The `ON CONFLICT` clause only works on exact matches.
+
+---
+
+### Data Refresh Service Path Mismatch (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** `ralph-data-refresh.timer` and `ralph-winner-reeval.timer` fired nightly but immediately failed with exit code 203/EXEC.
+
+**Root Cause:** Service files in `scripts/` referenced `/home/ralph/` but the VPS home directory is `/home/administrator/`. The Python venv path didn't exist at `/home/ralph/live/ralph-trades-v3/engine/.venv/bin/python`.
+
+**Fix:** Updated both service files to use `/home/administrator/` paths. Deployed to `~/.config/systemd/user/` and reloaded systemd.
+
+**Verification:**
+```bash
+# Check timer status
+systemctl --user list-timers
+
+# Manual trigger
+systemctl --user start ralph-data-refresh.service
+journalctl --user -u ralph-data-refresh.service --since '5 min ago' --no-pager | tail -10
+```
+
+---
+
+### structlog-Style Logging Crashes in V4.0 Modules (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Data refresh and all Tradovate API calls failed with `TypeError: Logger._log() got an unexpected keyword argument`.
+
+**Root Cause:** 37 logging calls across 7 files used structlog-style keyword arguments (`log.info("msg", key=val)`) but imported stdlib `logging` which doesn't support this syntax. Affected files: `tradovate/data.py`, `tradovate/auth.py`, `tradovate/client.py`, `tradovate/websocket.py`, `tradovate/trading.py`, `live/executor.py`, `live/risk.py`, and `jobs/data_refresh.py`, `jobs/winner_reeval.py`.
+
+**Fix:** Converted all 37 calls to stdlib format: `log.info("msg: key=%s", val)`.
+
+**Key Learning:** When writing new Python modules, check what logging library is imported. structlog uses `log.info("event", key=val)`, stdlib uses `log.info("msg %s", val)`. These are NOT interchangeable.
+
+---
+
+### .v.0 Suffix Breaking Tradovate Contract Symbols (V4.0.1)
+
+**Status:** FIXED (2026-02-15)
+
+**Symptom:** Data refresh fetched 0 bars for `.v.0` instruments because Tradovate API received invalid symbols like `RTY.v.0H6` instead of `RTYH6`.
+
+**Root Cause:** `get_front_month_symbol()` in `tradovate/contracts.py` naively appended month code to the base symbol including the `.v.0` suffix.
+
+**Fix:** Added `.replace('.v.0', '')` strip at the top of `get_front_month_symbol()`.
+
+---
+
+### rsync Overwrites VPS .env Credentials (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** After rsync deploy, Tradovate credentials on VPS reverted to stale local values.
+
+**Root Cause:** `.env` was not excluded from rsync. Local `.env` had old API key (CID 9934) while VPS had updated key (CID 9935).
+
+**Fix:** Always exclude `.env` from rsync: `--exclude '.env'`. Updated deployment checklist in RUNBOOK.md.
+
+---
+
+### Tradovate Account ID Type Mismatch (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** Adding SIM account via dashboard returned 400 error.
+
+**Root Cause:** `sim_accounts.tradovate_account_id` was `INTEGER` but Tradovate demo accounts use string IDs like "DEMO6688205". `parseInt("DEMO6688205")` → `NaN`.
+
+**Fix:** Changed column to `VARCHAR(30)`, removed `parseInt()` from dashboard, updated TypeScript types.
+
+---
+
+### Available Winners Limited to 50 (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** Strategy Management page showed only ~50 winners instead of 2,192+.
+
+**Root Cause:** Dev placeholder `winners.slice(0, 50)` in `dashboard/src/app/live/strategies/page.tsx` line 244.
+
+**Fix:** Removed hardcoded limit, added search filter and pagination (25 per page).
+
+---
+
+### Dashboard Not Rebuilt After Deploy (V4.0)
+
+**Status:** FIXED (2026-02-14)
+
+**Symptom:** After code sync, dashboard still showed V3.14 nav, no "Live" link visible.
+
+**Root Cause:** Deployment only restarted the engine. Dashboard requires `bun run build` + service restart. API also needed restart for new endpoints.
+
+**Fix:** Updated deployment checklist to include all three services.
+
+---
+
+### Zombie Processes Causing 10x Throughput Drop (V3.15.3)
+
+**Status:** FIXED (2026-02-12)
+
+**Symptom:**
+- Dashboard "+X today" counter decreasing every few seconds
+- Throughput drops from ~300 runs/hour to ~30 runs/hour
+- 32+ coordinator processes instead of 17 (1 coordinator + 16 workers)
+- No errors in logs, engine appears to be running
+
+**Root Cause:**
+Multiple zombie coordinator processes from incomplete restarts. When processes accumulate, they compete for resources and database connections, causing severe performance degradation.
+
+**Diagnosis:**
+```bash
+# Check process count (should be exactly 17)
+ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+
+# Check hourly throughput (should be ~250-350 runs/hour)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '6 hours' GROUP BY hour ORDER BY hour DESC;\""
+```
+
+**Fix:**
+Use the atomic restart command:
+```bash
+ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine"
+```
+
+**Prevention:**
+- Always use systemd for restarts: `systemctl --user restart ralph-engine`
+- After any restart, verify: `ps aux | grep coordinator | grep -v grep | wc -l` should show 17
+- Never mix manual `nohup` with systemd
+
+---
+
+### Stale DB Parameter Schema - 9/15 Strategies Silently Broken (V3.15.3)
+
+**Status:** FIXED in V3.15.3 (2026-02-09)
+
+**Symptom:**
+- `keltner`, `bb_squeeze`, `stoch_pop`, `session_mom` produce **zero** completed runs
+- `va`, `mr`, `orb`, `donchian` run but never explore ATR/RSI parameters added in V3.15
+- `trend_mtf` missing from DB entirely (never inserted)
+- No errors logged anywhere -- completely silent failure
+
+**Root Cause:**
+The `strategy_types.parameter_schema` in PostgreSQL was stale for 9 of 15 strategies. The Bayesian optimizer builds its search space from the **DB schema**, not from the Python `parameter_schema`. When Python code changed (V3.15 added ATR filters, rewrote VA, etc.), nobody updated the DB.
+
+For keltner, the DB had `{atr_mult, atr_period}` (2 params) while Python had 7 params. The optimizer suggested 2-param combos, which rapidly exhausted the duplicate checker's hash space (only ~900 unique combos vs 4,635 historical runs). Every suggestion matched an existing hash, so `continue` silently skipped all runs.
+
+**Impact by severity:**
+
+| Strategy | DB Params | Python Params | Impact |
+|----------|-----------|---------------|--------|
+| keltner | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| bb_squeeze | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| stoch_pop | 2 (wrong names) | 7 | BROKEN - 0 runs |
+| session_mom | 2 (wrong names) | 6 | BROKEN - 0 runs |
+| va | 4 (SMA params) | 8 (VWAP) | BROKEN - wrong strategy |
+| mr | 5 (tp/sl 0-3000) | 7 | DEGRADED - absurd ranges |
+| orb | 3 | 4 | DEGRADED - no ATR filter |
+| donchian | 3 | 4 | DEGRADED - no ATR filter |
+| trend_mtf | missing | 5 | MISSING |
+
+**Fix (V3.15.3):**
+Migration script `scripts/migrate_v3-15-3_schema_sync.sql`:
+- UPDATE 8 strategy schemas to match Python code
+- INSERT trend_mtf (was never added to DB)
+- DELETE 40 stale optimizer_state rows (dimension mismatch)
+- DELETE stale space_exhaustion rows
+
+**Key Learning:**
+The Bayesian optimizer's search space comes from the DB, not Python code. **Any change to a strategy's `parameter_schema` in Python MUST be accompanied by a matching UPDATE to the DB.** Also delete the strategy's optimizer_state rows (dimension mismatch will cause errors or silent wrong behavior).
+
+See `docs/EXTENDING.md` Step 3 for the updated procedure with sync warnings.
+
+**Verification:**
+```sql
+-- Compare param counts: should match Python code
+SELECT id, jsonb_object_keys(parameter_schema) as params
+FROM strategy_types ORDER BY id;
+
+-- Check all strategies producing runs
+SELECT strategy_type_id, count(*) FROM runs
+WHERE run_timestamp > NOW() - INTERVAL '30 minutes'
+GROUP BY 1 ORDER BY 2 DESC;
+```
+
+---
+
+### Refinement Worker Race Condition (V3.14.6)
+
+**Status:** FIXED in V3.14.6 (2026-02-05)
+
+**Symptom:**
+- Dashboard shows "4 Discovery + 12 Refinement" workers but only 3 items in_progress
+- Refinement throughput is ~25% of expected (3 winners refined instead of 12)
+- CPU at 90%+ but most workers spinning on same winners
+
+**Root Cause:**
+All 12 refinement workers fetched the same batch of pending winners, then all tried to work on winner #1, winner #2, winner #3, etc. Only 3 actually got unique winners before the update to `in_progress` happened.
+
+```python
+# OLD (broken) - run_refinement_loop() lines 1917-2012
+pending_winners = db.query(Winner).filter(refinement_status == 'pending').limit(12).all()
+for winner in pending_winners:
+    db.update({refinement_status: 'in_progress'})  # Too late! Others grabbed same batch
+```
+
+**Fix (V3.14.6):**
+Used atomic row-level locking with `FOR UPDATE SKIP LOCKED`:
+
+```python
+# NEW - Atomic claim, one winner at a time
+claim_query = text("""
+    WITH candidate AS (
+        SELECT id FROM winners
+        WHERE refinement_status = 'pending'
+        ORDER BY apex_phase DESC, apex_potential_score DESC
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE winners w
+    SET refinement_status = 'in_progress'
+    FROM candidate c
+    WHERE w.id = c.id
+    RETURNING w.*
+""")
+```
+
+Each worker now atomically claims a unique winner. `SKIP LOCKED` ensures workers don't block waiting for locked rows - they skip to the next available winner.
+
+**Verification:**
+```bash
+# Check in_progress count matches refinement workers (should be 12)
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
+```
+
+**Key Learning:**
+When multiple workers consume from a shared queue, use database row-level locking (`FOR UPDATE SKIP LOCKED`) to prevent race conditions. Simple SELECT + UPDATE patterns fail under concurrent access.
+
+---
+
+### API Worker Count Defaults Out of Sync (V3.14.5)
+
+**Status:** FIXED in V3.14.5/V3.14.7 (2026-02-07)
+
+**Symptom:**
+- Dashboard "Start Refinement" button starts only 2+2 workers instead of expected 4+12
+- Dashboard "Stop Refinement" button reverts to 5 workers instead of 16
+- `mode.json` shows stale worker counts despite systemd being configured correctly
+
+**Root Cause:**
+The dashboard component (`RefinementControl.tsx`) hardcoded old worker counts that overrode the API's correct defaults. The API endpoints had been fixed in V3.14.5, but the dashboard still sent explicit values:
+```typescript
+// OLD (wrong) - dashboard sent these, bypassing API defaults
+startRefinement({ discovery_workers: 2, refinement_workers: 2 })
+stopRefinement({ discovery_workers: 5 })
+```
+
+**Fix (V3.14.5 API + V3.14.7 Dashboard):**
+- V3.14.5: Updated API defaults to `discovery: 4, refinement: 12` (start) and `discovery: 16` (stop)
+- V3.14.7: Dashboard now sends `{}` (empty), letting API defaults apply
+- Updated `config.py` default from 5 to 16, `coordinator.py` default from 5 to 16
+- Updated `scripts/ralph-engine.service` from `--workers 5` to `--workers 16`
+
+**Prevention:**
+When changing total worker count, update ALL of:
+1. Systemd service file (`~/.config/systemd/user/ralph-engine.service`)
+2. API defaults in `api/src/index.ts`
+3. Dashboard should NOT hardcode counts (send `{}` to use API defaults)
+
+See RUNBOOK.md "Mode Configuration" section for the sync checklist.
+
+---
+
+### Optimizer Dimension Mismatch After Parameter Schema Changes (V3.14.3)
+
+**Status:** FIXED in V3.14.3 (2026-02-03)
+
+**Symptom:**
+- ~50% of runs fail with "Dimensions of point ... and space ... do not match"
+- `loop_error` entries in engine logs
+- Bandit weights table stays at 0 rows (no learning happening)
+
+**Root Cause:**
+When parameter schemas change (V3.8 added `base_timeframe`, V3.14 added `contract_size`), the pickled optimizer states in `optimizer_state` table contain stale scikit-optimize models with incompatible parameter space dimensions.
+
+**Fix:**
+```bash
+# Stop engine, clear stale optimizer states, restart
+ssh dora "systemctl --user stop ralph-engine && \
+  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
+  systemctl --user start ralph-engine"
+```
+
+**Prevention:**
+After ANY changes to strategy parameter schemas, you MUST:
+1. Truncate `optimizer_state` table
+2. Restart engine
+
+**Verification:**
+```bash
+# Check for dimension errors (should be 0)
+ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
+
+# Check optimizer states loaded (should be 0 right after truncate)
+ssh dora "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
+```
+
+---
+
+### Understanding Thompson Sampler vs Winners Table (V3.14.4 - NEW)
+
+**Status:** BY DESIGN - Documented for clarity
+
+**Symptom:**
+- Dashboard shows 9 strategies with winners in the Winners table
+- Thompson Sampler heatmap only shows 3 strategies with non-zero weights
+- User confusion: "Why don't all my winners show up in the heatmap?"
+
+**Explanation:**
+The Thompson Sampler (`bandit_weights` table) and Winners table track **different things**:
+
+| Table | Tracks | Purpose |
+|-------|--------|---------|
+| `winners` | All-time winning strategies | Historical record |
+| `bandit_weights` | Wins since last reset | Future strategy selection |
+
+When the bandit is reset (via `TRUNCATE bandit_weights`), the Thompson Sampler starts fresh with uniform priors. Historical winners don't affect future selection because:
+
+1. Old winners may have been found with biased exploration
+2. A clean slate allows fair evaluation of all strategies
+3. The learning algorithm needs fresh data to adapt to any code changes
+
+**When Bandits Get Reset:**
+- After fixing bandit success criteria (V3.14.3)
+- After exploration/exploitation rebalancing changes (V3.11)
+- When strategy parameter schemas change significantly
+- Manual reset via `TRUNCATE bandit_weights`
+
+**Checking Reset History:**
+```sql
+-- Find when bandit was last reset (first entry after truncate)
+SELECT MIN(last_updated) as reset_time FROM bandit_weights;
+
+-- Compare winners before/after
+SELECT 
+    CASE WHEN created_at > (SELECT MIN(last_updated) FROM bandit_weights)
+         THEN 'After reset' ELSE 'Before reset' END as period,
+    strategy_type_id, COUNT(*) as winners
+FROM winners
+GROUP BY 1, 2 ORDER BY 1, 3 DESC;
+```
+
+**This is Normal:** After a reset, the heatmap will be mostly 0% until new winners are discovered. This typically takes a few hours of running.
+
+---
+
+### Bandit Success Criteria Mismatch (V3.14.3)
+
+**Status:** FIXED in V3.14.3 (2026-02-03)
+
+**Symptom:**
+- `mr` strategy gets 75%+ of all runs despite V3.11 exploration features
+- Bandit weights show 104 wins for `mr`, 0-1 for all others
+- After 32k+ runs, strategy distribution still heavily skewed
+
+**Root Cause:**
+Thompson Sampling bandit used **AND** logic for success:
+```python
+# OLD (wrong) - main.py line 1751
+bandit_success = p1_viable and (p2_viable or p3_viable)
+# Where: p1_viable = pr >= 0.50, p2/p3_viable = pr >= 0.40
+```
+
+But winner viability (V3.14.2) uses **OR** logic:
+```python
+# Winner criteria
+is_apex_viable = p1_viable or p2_viable or p3_viable
+# Where: p1_viable = pr >= 0.70, p2/p3_viable = pr >= 0.30
+```
+
+Only `mr` consistently hit BOTH criteria, so it accumulated wins while others stayed at 0.
+
+**Fix:**
+Aligned bandit success with winner viability (OR logic, same thresholds):
+```python
+# NEW (correct)
+p1_viable = p1_pr >= 0.70
+p2_viable = p2_pr >= 0.30
+p3_viable = p3_pr >= 0.30
+bandit_success = p1_viable or p2_viable or p3_viable
+```
+
+After code fix, reset bandit weights:
+```bash
+ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
+```
+
+**Monitoring:**
+```sql
+-- Check strategy distribution in bandit (should be more even)
+SELECT strategy_type_id, SUM(total_wins) as wins, SUM(total_trials) as trials,
+       ROUND(100.0 * SUM(total_wins) / NULLIF(SUM(total_trials), 0), 1) as win_pct
+FROM bandit_weights
+GROUP BY strategy_type_id ORDER BY trials DESC;
+```
+
+---
+
+### Phase 2/3 Winners Too Rare - Strategies Not Consistency-Compliant (V3.13.0)
+
+**Status:** ADDRESSED in V3.13.0 (2026-02-01)
+
+**Symptom:**
+- Of 49 runs that passed basic filters in 24 hours, only 1 had P2 ≥ 40%
+- 83/105 winners came from `mr` on `SIL.v.0` - extreme concentration
+- Breakout strategies structurally cannot pass 30% consistency rule (single big day dominates)
+
+**Root Cause:**
+The 30% consistency rule in Apex Phases 2/3 requires no single day to exceed 30% of total profits. Breakout strategies (7 of 9 original strategies) produce large sporadic wins that violate this rule.
+
+**Fix (V3.13.0):**
+1. Lowered P2/P3 viability threshold from 40% to 30%
+2. Added 5 high-frequency "grinder" strategies with small targets:
+   - `rsi_bounce` (20-40 trades/day)
+   - `vwap_bands` (10-20 trades/day)
+   - `micro_scalp` (15-30 trades/day)
+   - `bb_fade` (15-25 trades/day)
+   - `grid_scalp` (30-50+ trades/day)
+
+**Monitoring:**
+```sql
+-- Check new strategy performance
+SELECT strategy_type_id, COUNT(*) as runs,
+       ROUND(AVG(apex_phase2_pr90)::numeric, 2) as avg_p2,
+       ROUND(AVG(apex_phase3_pr365)::numeric, 2) as avg_p3
+FROM runs 
+WHERE strategy_type_id IN ('rsi_bounce', 'vwap_bands', 'micro_scalp', 'bb_fade', 'grid_scalp')
+  AND run_timestamp > NOW() - INTERVAL '24 hours'
+GROUP BY strategy_type_id;
+```
+
+---
+
+### Timeframe Exploration Broken - All Strategies Hardcoded to 1m (V3.12.0)
+
+**Status:** FIXED in V3.12.0 (2026-02-01)
+
+**Symptom:**
+- All winners are 1m timeframe despite V3.8 timeframe exploration being "enabled"
+- 5m and 15m runs have MORE trades than 1m (impossible!)
+- Bayesian optimizer's timeframe suggestions have no effect
+
+**Evidence Before Fix:**
+| Timeframe | Avg Trades | Expected |
+|-----------|------------|----------|
+| 5m | 6,526 | ~900 |
+| 15m | 6,100 | ~300 |
+| 1m | 4,512 | 4,500 |
+
+5m/15m trades were HIGHER than 1m - the strategies were ignoring the timeframe!
+
+**Root Cause:**
+All 9 strategies had `extract_df(data, "1m")` HARDCODED. The `base_timeframe` parameter from the optimizer was completely ignored.
+
+```python
+# BROKEN - all strategies had this:
+df = extract_df(data, "1m")  # Ignores params["base_timeframe"]
+```
+
+**Fix (V3.12.0):**
+Updated all 9 strategy files to read timeframe from params:
+```python
+base_tf = params.get("base_timeframe", "1m")
+df = extract_df(data, base_tf)
+```
+
+**Verification After Fix:**
+| Timeframe | Avg Trades | Ratio to 1m |
+|-----------|------------|-------------|
+| 1m | 13,311 | 1.0x |
+| 5m | 5,639 | 0.42x ✅ |
+| 15m | 3,111 | 0.23x ✅ |
+
+**Monitoring:**
+```sql
+-- Check for 5m/15m winners (should start appearing now)
+SELECT base_timeframe, COUNT(*) as winners
+FROM winners
+WHERE created_at > '2026-02-02'
+GROUP BY base_timeframe;
+
+-- Check trade count by timeframe (should decrease)
+SELECT parameters->>'base_timeframe' as tf, 
+       ROUND(AVG(total_trades)) as avg_trades
+FROM runs 
+WHERE run_timestamp > NOW() - INTERVAL '2 hours'
+GROUP BY 1 ORDER BY avg_trades DESC;
+```
+
+---
+
+### Profit Factor Threshold Too Restrictive (V3.11.2)
+
+**Status:** FIXED in V3.11.2 (2026-02-01)
+
+**Symptom:**
+- High-scoring strategies with excellent Apex phase pass rates (94% P1, 90% P2, 74% P3) not being saved as winners
+- Runs show `failure_reason = 'Low PF: 1.10 (min 1.2)'`
+- Total winners stuck at 104 despite 19k+ runs
+
+**Root Cause:**
+The `winner_min_profit_factor = 1.2` filter was too restrictive. For Apex trading, phase pass rates are more predictive of success than raw profit factor. A strategy with PF=1.10 but 90%+ phase pass rates is actually excellent.
+
+**Fix (V3.11.2):**
+- Lowered `winner_min_profit_factor` from 1.2 to 1.05 in `engine/src/config.py`
+- Created backfill migration `scripts/migrate_v3-11-2_backfill_winners.sql` to promote qualifying runs from history
+
+**Monitoring:**
+```sql
+-- Check for runs blocked by PF filter
+SELECT failure_reason, COUNT(*) 
+FROM runs 
+WHERE failure_reason LIKE '%Low PF%'
+GROUP BY failure_reason 
+ORDER BY COUNT(*) DESC;
+
+-- Check if high-scoring runs are passing
+SELECT strategy_type_id, instrument_id, 
+       ROUND(apex_potential_score::numeric, 1) as score,
+       ROUND(profit_factor::numeric, 2) as pf,
+       failure_reason
+FROM runs 
+WHERE apex_potential_score > 100
+ORDER BY apex_potential_score DESC LIMIT 10;
+```
+
+**Key Learning:**
+Config changes require full engine restart. Workers cache settings at startup. Use:
+```bash
+pkill -9 -f 'src.coordinator' && sleep 2 && \
+cd ~/live/ralph-trades-v3/engine && \
+nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
+```
+
+---
+
+## Current Open Issues
+
+### 1. Exploration Floor Not Triggering (V3.15 Observation)
+
+**Status:** EXPECTED BEHAVIOR - Monitoring
+
+**Symptom:**
+- `pair_exploration_selected` log messages never appear despite `RALPH_MIN_TRIALS_PER_PAIR=100`
+- Thompson Sampling handles strategy distribution uniformly regardless
+
+**Root Cause:**
+Old runs from pre-V3.15 inflate the pair trial counts above the 100-trial threshold. The exploration floor only activates when a strategy-instrument pair has *fewer* than 100 total historical runs, but most pairs already exceed this from months of prior operation.
+
+**Impact:** None -- the hierarchical Thompson Sampler with epsilon-greedy exploration (15%) and UCB acquisition is distributing runs across all 14 strategy types effectively. All strategy types getting runs with reasonable distribution.
+
+**Resolution:** No action needed. The exploration floor will matter for newly added strategies or instruments that start from zero.
+
+---
+
+### 2. Currency Futures 100% No-Trades Rate
+
+**Status:** WORKAROUND (disabled instruments)
+
+**Symptom:**
+6E, 6J, 6A, M6E instruments have 100% "No trades generated" failure rate.
+
+**Root Cause:**
+tp_ticks/sl_ticks ranges (4-200, 4-100) are calibrated for index futures tick sizes. Currency futures have very different tick dynamics:
+- ES: tick_size = 0.25, so 200 ticks = 50 points
+- 6E: tick_size = 0.00005, so 200 ticks = 0.01 (10 pips)
+
+200 ticks on 6E is too small for any meaningful TP target.
+
+**Workaround:**
+Originally disabled: `UPDATE instruments SET active = false WHERE id IN ('6E.v.0', '6J.v.0', '6A.v.0', 'M6E.v.0');`
+
+**Note (V4.0.1):** The duplicate instruments fix re-activated `6A.v.0`, `6C.v.0`, `6J.v.0`, `M6E.v.0` as part of dedup merge. `6B` and `6S` (new V4.0 instruments) are also active. These may still produce 100% no-trades. Monitor and disable if needed.
+
+**Proper Fix (TODO):**
+Implement instrument-specific parameter ranges or convert to points instead of ticks.
+
+---
+
+### 3. High No-Trades Rate on Certain Combos
+
+**Status:** MONITORING
+
+**Symptom:**
+- donchian + ZN: ~90% no-trades
+- va + ZB/CL: ~60-70% no-trades
+
+**Root Cause:**
+Different instruments have different volatility patterns. Parameter ranges that work for ES/NQ don't work for bonds/commodities.
+
+**Potential Fixes:**
+1. Disable problematic instruments
+2. Create instrument-family-specific parameter ranges
+3. Let Bayesian optimizer learn (it will naturally avoid these)
+
+---
+
+### 4. No-Trades Rate Above 20% Target
+
+**Status:** ACCEPTABLE (29%)
+
+**Symptom:**
+Overall no-trades rate is 29%, above the 20% target.
+
+**Root Cause:**
+Combination of:
+- donchian strategy (56% no-trades)
+- va strategy on non-index instruments (47% no-trades)
+
+**Mitigation:**
+Winners per hour (1,180) exceeds target (36) by 32x, so this is acceptable. The Bayesian optimizer will learn to avoid unproductive parameter regions over time.
+
+---
+
+## Debugging Checklist
+
+When something goes wrong, check in order:
+
+1. **Are workers running?**
+   ```bash
+   ps aux | grep coordinator | grep -v grep
+   ```
+
+2. **Any errors in logs?**
+   ```bash
+   tail -100 /tmp/ralph-coordinator.log | grep -iE 'error|exception|fail'
+   ```
+
+3. **Is the database accessible?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
+   ```
+
+4. **Are runs being saved?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+     "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
+   ```
+
+5. **What's the failure distribution?**
+   ```bash
+   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+     "SELECT failure_reason, COUNT(*) FROM runs 
+      WHERE run_timestamp > NOW() - INTERVAL '5 minutes' 
+      GROUP BY 1 ORDER BY 2 DESC;"
+   ```
+
+6. **Did you restart after DB changes?**
+   Workers cache instruments and schemas. Always restart after changes.
+
+---
+
+## Reporting New Issues
+
+When documenting a new issue, include:
+
+1. **Symptom:** What you observed
+2. **Root Cause:** Why it happened
+3. **Fix:** How to resolve it
+4. **Prevention:** How to avoid in future
+
+Add to this document and commit.
+
+---
+
+## When Fixing Bugs
+
+**IMPORTANT:** When you fix a bug, immediately:
+
+1. Add it to the **Fixed Issues** section above (most recent first)
+2. Update `CHANGELOG.md` with the fix
+3. Bump version in `docs/INDEX.md` and `AGENTS.md` if doing a release
+4. Commit both docs and code changes together
+
+This prevents knowledge loss and helps future debugging.
