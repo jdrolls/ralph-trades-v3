@@ -184,12 +184,27 @@ class StrategyExecutor:
             )
 
             # V4.0.4: Translate fractional contract_size to mini instrument
+            # V4.0.6: Also update point_value/tick_size to match the mini instrument
+            # for correct P&L calculation (ES=$50/pt, MES=$5/pt — 10x difference)
             if strat.contract_size < 1.0 and strat.instrument_id in MINI_INSTRUMENT_MAP:
                 mini_id = MINI_INSTRUMENT_MAP[strat.instrument_id]
                 mini_qty = int(round(strat.contract_size * 10))
                 if mini_qty > 0:
                     strat.live_instrument_id = mini_id
                     strat.live_quantity = mini_qty
+                    # Look up mini instrument's point_value for correct P&L
+                    with get_db() as db:
+                        mini_row = db.execute(
+                            text("SELECT point_value, tick_value FROM instruments WHERE id = :id"),
+                            {"id": mini_id},
+                        ).fetchone()
+                    if mini_row and mini_row.point_value:
+                        strat.point_value = float(mini_row.point_value)
+                        strat.tick_size = float(mini_row.tick_value or 1.25) / strat.point_value
+                        log.info(
+                            "pnl_config_updated: strategy_id=%d mini=%s point_value=%.2f tick_size=%.4f",
+                            strat.id, mini_id, strat.point_value, strat.tick_size,
+                        )
                     log.info(
                         "instrument_translated: strategy_id=%d %s x%.1f → %s x%d",
                         strat.id, strat.instrument_id, strat.contract_size,

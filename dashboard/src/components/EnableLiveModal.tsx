@@ -13,6 +13,18 @@ const MINI_INSTRUMENT_MAP: Record<string, string> = {
   'GC.v.0': 'MGC', 'CL.v.0': 'MCL', 'NG.v.0': 'MNG',
 };
 
+// V4.0.6: Apex account risk limits by account size
+// These match the Apex simulator in engine/src/core/apex.py APEX_V4_ACCOUNTS
+const APEX_ACCOUNT_LIMITS: Record<number, { trailing_drawdown: number; daily_loss_limit: number }> = {
+  25000:  { trailing_drawdown: 1000, daily_loss_limit: 500 },
+  50000:  { trailing_drawdown: 2000, daily_loss_limit: 1000 },
+  100000: { trailing_drawdown: 3000, daily_loss_limit: 1500 },
+  150000: { trailing_drawdown: 4000, daily_loss_limit: 2000 },
+};
+
+// Default to 50K account limits (most common)
+const DEFAULT_APEX_LIMITS = APEX_ACCOUNT_LIMITS[50000];
+
 interface EnableLiveModalProps {
   winner: { id: string; name?: string; contract_size?: number; instrument_id?: string; max_drawdown?: number | null };
   accounts: SimAccountEntry[];
@@ -32,13 +44,10 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
     if (requiresInteger && backtest < 1) return 1;
     return backtest;
   });
-  const [maxDrawdown, setMaxDrawdown] = useState(() => {
-    if (winner.max_drawdown && Math.abs(winner.max_drawdown) > 0) {
-      // Use backtest max drawdown (absolute value, rounded up to nearest 100)
-      return Math.ceil(Math.abs(winner.max_drawdown) / 100) * 100;
-    }
-    return 2000;
-  });
+  // V4.0.6: Auto-populate from Apex 50K account rules (not backtest max_drawdown)
+  const [maxDrawdown, setMaxDrawdown] = useState(DEFAULT_APEX_LIMITS.trailing_drawdown);
+  const [dailyLossLimit, setDailyLossLimit] = useState(DEFAULT_APEX_LIMITS.daily_loss_limit);
+  const [maxPositions, setMaxPositions] = useState(1);
 
   // V4.0.4: Compute mini translation info
   const miniInfo = useMemo(() => {
@@ -120,23 +129,48 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
             )}
           </div>
 
-          <div>
-            <label className="block text-sm text-ralph-muted mb-1">Max Drawdown (emergency shutoff)</label>
-            <input
-              type="number"
-              value={maxDrawdown}
-              onChange={(e) => setMaxDrawdown(Number(e.target.value))}
-              min={500}
-              step={500}
-              className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text"
-            />
-            {winner.max_drawdown && (
-              <div className="text-xs text-ralph-muted mt-1">From backtest: ${Math.abs(winner.max_drawdown).toLocaleString()}</div>
-            )}
+          <div className="text-xs font-semibold text-ralph-muted uppercase tracking-wide pt-2">
+            Apex Risk Limits (50K Account)
           </div>
 
-          <div className="text-xs text-ralph-muted bg-ralph-bg rounded p-3">
-            Runs exactly as backtested — same session, TP/SL, and parameters. No additional risk limits imposed.
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs text-ralph-muted mb-1">Trailing Drawdown</label>
+              <input
+                type="number"
+                value={maxDrawdown}
+                onChange={(e) => setMaxDrawdown(Number(e.target.value))}
+                min={500}
+                step={500}
+                className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-ralph-muted mb-1">Daily Loss Limit</label>
+              <input
+                type="number"
+                value={dailyLossLimit}
+                onChange={(e) => setDailyLossLimit(Number(e.target.value))}
+                min={100}
+                step={100}
+                className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-ralph-muted mb-1">Max Positions</label>
+              <input
+                type="number"
+                value={maxPositions}
+                onChange={(e) => setMaxPositions(Number(e.target.value))}
+                min={1}
+                max={10}
+                step={1}
+                className="w-full bg-ralph-bg border border-ralph-border rounded px-3 py-2 text-ralph-text text-sm"
+              />
+            </div>
+          </div>
+          <div className="text-xs text-ralph-muted">
+            Auto-populated from Apex 50K rules. Executor enforces these per-day to match backtested Apex simulation.
           </div>
         </div>
 
@@ -149,6 +183,8 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
               sim_account_id: accountId,
               contract_size: contractSize,
               max_drawdown: maxDrawdown,
+              daily_loss_limit: dailyLossLimit,
+              max_positions: maxPositions,
             })}
             className="px-4 py-2 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"
           >

@@ -138,6 +138,12 @@ class TradovateTrader:
         (price distance), NOT ticks. Callers must convert ticks to points before
         calling this method: points = ticks * tick_size.
 
+        Tradovate bracket sign convention:
+        - profitTarget positive = above fill, negative = below fill
+        - stopLoss positive = above fill, negative = below fill
+        For Buy: TP above (+), SL below (-)
+        For Sell: TP below (-), SL above (+)
+
         Args:
             entry_price: None for market entry
             take_profit_points: Distance in points for take profit (e.g., 4.0 for ES)
@@ -153,9 +159,15 @@ class TradovateTrader:
 
         bracket_leg = {"qty": quantity}
         if take_profit_points > 0:
-            bracket_leg["profitTarget"] = take_profit_points
+            if action == "Buy":
+                bracket_leg["profitTarget"] = abs(take_profit_points)
+            else:  # Sell: TP is below entry
+                bracket_leg["profitTarget"] = -abs(take_profit_points)
         if stop_loss_points > 0:
-            bracket_leg["stopLoss"] = -abs(stop_loss_points)
+            if action == "Buy":
+                bracket_leg["stopLoss"] = -abs(stop_loss_points)
+            else:  # Sell: SL is above entry
+                bracket_leg["stopLoss"] = abs(stop_loss_points)
         bracket_leg["trailingStop"] = False
 
         params = json.dumps({
