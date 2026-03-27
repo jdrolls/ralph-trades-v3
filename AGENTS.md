@@ -26,6 +26,42 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 ---
 
+## V5.1.1 — Leaderboard & Scoring Fixes (2026-03-27)
+
+Fixes to ensure the dashboard shows accurate, tradeable data.
+
+### Changes
+
+| Fix | Details |
+|-----|---------|
+| **Category leaderboard scoring** | Uses `optimization_score` (V5.1) instead of `apex_potential_score` (legacy). Eval scores now 0-100, PA scores are dollar EV. |
+| **Legacy toggle** | `category_leaderboard` excludes `archived` + `winner_mode IS NULL` winners. `category_leaderboard_all` includes them. Toggle actually works now. |
+| **NG contract fix** | Removed NG from `HAS_MINI_INSTRUMENTS` — MNG not available on Tradovate/Apex. 2,140 fractional NG winners archived. Top 50 re-simulated at 1.0 contracts. |
+| **Refinement selection** | Uses `optimization_score` (was `apex_pass_rate` for eval, `apex_potential_score` for PA). Joins `runs` table for score access. |
+| **Variants endpoint** | Excludes `archived` winners. Timeframe matching uses `extract_timeframe()` fallback. |
+| **Explorer sections** | Strategy/Instrument expandable sections work for all strategy types (not just those with tooltip definitions). |
+
+### NG Contract Size (CRITICAL)
+
+MNG (Micro Natural Gas) is **not available on Tradovate for Apex accounts**. NG now only explores `[1.0, 2.0]` contract sizes. All other micros (MES, MNQ, MYM, M2K, MCL) ARE available.
+
+- `HAS_MINI_INSTRUMENTS`: ES, NQ, YM, RTY, CL (NG removed)
+- `MINI_INSTRUMENT_MAP`: NG→MNG mapping removed
+- Bandit weights preserved (strategy-level learning valid)
+- Optimizer state cleared (fresh Bayesian exploration at 1.0+)
+
+### Migrations
+
+```bash
+# Run in order on VPS:
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f scripts/migrate_v5-1_fix_score_column.sql
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f scripts/migrate_v5-1_fix_ng_contracts.sql
+# Re-sim script (seeds optimizer with warm observations at tradeable sizes):
+cd engine && python ../scripts/resim_ng_at_full_contract.py --limit 50
+```
+
+---
+
 ## V5.1 — Dual-Mode Engine (2026-03-15)
 
 V5.1 decouples eval and PA optimization into independent loops. Key insight: in real Apex trading, you can use completely different strategies for eval vs PA — so each gets its own Thompson Sampling bandits, Bayesian optimizers, and winner criteria.
@@ -318,6 +354,8 @@ Trade smaller contract sizes (micros) to reduce drawdowns proportionally:
 RALPH_CONTRACT_SIZE_EXPLORATION=true
 RALPH_CONTRACT_SIZES=0.1,0.2,0.5,1.0,2.0
 ```
+
+**Per-instrument filtering:** Only instruments in `HAS_MINI_INSTRUMENTS` (ES, NQ, YM, RTY, CL) get the full fractional range. All other instruments only explore `[1.0, 2.0]`. NG was removed in V5.1.1 because MNG is not available on Tradovate for Apex.
 
 ### Technical Changes
 
