@@ -55,6 +55,7 @@ from src.core.apex import (
     evaluate_strategy_v5,
     calculate_market_edge,
     calculate_v5_score,
+    scale_trades_for_contract_size,
     # V5.1: Dual-mode scoring
     score_for_eval,
     score_for_pa,
@@ -1861,11 +1862,19 @@ class RalphEngine:
                     try:
                         trades_df = result["trades"]
 
+                        # V5.2: Scale trades by contract_size before evaluation
+                        # Backtest runs at 1.0 contracts; scale P&L to actual size
+                        contract_size = float(params.get("contract_size", 1.0))
+                        if contract_size != 1.0:
+                            trades_df = scale_trades_for_contract_size(
+                                trades_df, contract_size, instrument["id"]
+                            )
+
                         # V5.1: Run evaluation based on worker mode
                         v5_results = evaluate_strategy_v5(
                             trades_df=trades_df,
                             instrument=instrument["id"],
-                            base_contracts=1.0,
+                            base_contracts=contract_size,
                             account_size=self.settings.ralph_apex_account_size,
                             drawdown_type=self.settings.ralph_apex_drawdown_type,
                         )
@@ -1910,13 +1919,13 @@ class RalphEngine:
                             "phase2": {
                                 "pr90": v5_results["pa"]["survival_rate_90d"],
                                 "contracts": 1.0,
-                                "avg_days": 0,
+                                "avg_days": v5_results["pa"]["avg_payout_cycles"],
                                 "consistency_margin": 1.0 - v5_results["pa"]["consistency_violation_rate"],
                             },
                             "phase3": {
                                 "pr365": v5_results["pa"]["survival_rate_365d"],
                                 "contracts": 1.0,
-                                "avg_days": 0,
+                                "avg_days": v5_results["pa"]["avg_payout_cycles"],
                                 "mini_cycles_completed": v5_results["pa"]["avg_payout_cycles"],
                                 "consistency_margin": 1.0 - v5_results["pa"]["consistency_violation_rate"],
                             },
@@ -2009,7 +2018,7 @@ class RalphEngine:
                 v5 = result.get("v5")
 
                 if v5 is not None:
-                    # V5.0 criteria: market edge + profitability
+                    # V5.1: Mode-specific pass criteria
                     if net_profit <= 0:
                         passed = False
                         failure_reason = f"Negative Profit: ${net_profit:,.0f}"
@@ -2019,9 +2028,12 @@ class RalphEngine:
                     elif v5["market_edge"]["sharpe"] < 1.0:
                         passed = False
                         failure_reason = f"Low Sharpe: {v5['market_edge']['sharpe']:.2f}"
-                    elif not v5["eval"]["passes_eval"]:
+                    elif self.mode == "eval" and not v5["eval"]["passes_eval"]:
                         passed = False
                         failure_reason = f"Eval fail: PR={v5['eval']['pass_rate_90d']:.2%}"
+                    elif self.mode == "pa" and v5["pa"]["survival_rate_90d"] < 0.20:
+                        passed = False
+                        failure_reason = f"PA fail: survival={v5['pa']['survival_rate_90d']:.2%}"
                     else:
                         passed = True
                         failure_reason = None
@@ -2060,16 +2072,24 @@ class RalphEngine:
 
                 optimizer.record(params, optimization_score)
 
-                # V5.0: Bandit success = market edge + Apex viability
+                # V5.1: Mode-specific bandit success criteria
                 v5 = result.get("v5")
                 if v5 and passed:
-                    bandit_success = (
-                        v5["market_edge"]["sharpe"] >= 1.5
-                        and v5["eval"]["passes_eval"]
-                        and v5["pa"]["survival_rate_90d"] >= 0.30
-                    )
+                    if self.mode == "eval":
+                        bandit_success = (
+                            v5["market_edge"]["sharpe"] >= 1.5
+                            and v5["eval"]["passes_eval"]
+                            and v5["pa"]["survival_rate_90d"] >= 0.30
+                        )
+                    else:  # pa mode
+                        bandit_success = (
+                            v5["market_edge"]["sharpe"] >= 1.0
+                            and v5["pa"]["survival_rate_90d"] >= 0.30
+                            and v5["pa"]["avg_payout_cycles"] >= 1.0
+                        )
                     log.debug(
                         "v5_bandit_check",
+                        mode=self.mode,
                         sharpe=round(v5["market_edge"]["sharpe"], 2),
                         eval_pass=v5["eval"]["passes_eval"],
                         pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
@@ -2255,23 +2275,39 @@ class RalphEngine:
             winner = None
 
             with get_db() as db:
-                # Phase-balanced selection with atomic claim
-                # Prioritize by: Phase 3 > Phase 2 > Phase 1, then by score within phase
+                # V5.1: Mode-cycling refinement selection
+                # Alternates between eval and PA winners based on which mode has
+                # fewer completed refinements (round-robin fairness). Within each
+                # mode, picks the best winner: eval by apex_pass_rate, PA by
+                # apex_potential_score. Falls back to the other mode if one is empty.
                 claim_query = text("""
-                    WITH candidate AS (
-                        SELECT id FROM winners
-                        WHERE refinement_status = 'pending'
-                          AND status NOT IN ('invalid_contract_size')
-                        ORDER BY 
-                            CASE apex_phase 
-                                WHEN 3 THEN 1 
-                                WHEN 2 THEN 2 
-                                WHEN 1 THEN 3 
-                                ELSE 4 
-                            END,
-                            apex_potential_score DESC NULLS LAST
+                    WITH mode_counts AS (
+                        SELECT
+                            COALESCE(winner_mode, 'eval') as mode,
+                            COUNT(*) FILTER (WHERE refinement_status = 'completed') as completed,
+                            COUNT(*) FILTER (WHERE refinement_status = 'pending') as pending
+                        FROM winners
+                        WHERE created_at >= '2026-03-15 13:46:00'
+                        GROUP BY COALESCE(winner_mode, 'eval')
+                    ),
+                    next_mode AS (
+                        SELECT mode FROM mode_counts
+                        WHERE pending > 0
+                        ORDER BY completed ASC, mode ASC
                         LIMIT 1
-                        FOR UPDATE SKIP LOCKED
+                    ),
+                    candidate AS (
+                        SELECT w.id FROM winners w
+                        JOIN instruments i ON i.id = w.instrument_id
+                        JOIN runs r ON r.id = w.run_id
+                        WHERE w.refinement_status = 'pending'
+                          AND w.status NOT IN ('invalid_contract_size')
+                          AND i.active = true
+                          AND w.created_at >= '2026-03-15 13:46:00'
+                          AND COALESCE(w.winner_mode, 'eval') = (SELECT mode FROM next_mode)
+                        ORDER BY r.optimization_score DESC NULLS LAST
+                        LIMIT 1
+                        FOR UPDATE OF w SKIP LOCKED
                     )
                     UPDATE winners w
                     SET refinement_status = 'in_progress',
@@ -2358,11 +2394,16 @@ class RalphEngine:
                 )
 
                 if not instrument or not strategy_type:
-                    log.error("missing_instrument_or_strategy", winner=winner["id"])
-                    # Mark back to pending so another worker can retry
+                    log.warning(
+                        "missing_instrument_or_strategy",
+                        winner=winner["id"],
+                        instrument_id=winner["instrument_id"],
+                        strategy_type_id=winner["strategy_type_id"],
+                    )
+                    # Mark as skipped — instrument likely inactive or strategy removed
                     with get_db() as db:
                         db.query(Winner).filter(Winner.id == winner["id"]).update(
-                            {"refinement_status": "pending"}
+                            {"refinement_status": "pending"}  # stays pending, but claim query now skips inactive instruments
                         )
                         db.commit()
                     continue

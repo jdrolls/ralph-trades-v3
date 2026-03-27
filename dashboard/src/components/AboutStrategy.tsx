@@ -127,31 +127,39 @@ export default function AboutStrategy({ winner }: AboutStrategyProps) {
           </span>
         </button>
         
-        {expandedSection === 'strategy' && strategy && (
+        {expandedSection === 'strategy' && (
           <div className="px-4 pb-4 border-t border-ralph-border/30">
-            <p className="text-sm text-ralph-muted mt-3 mb-4">{strategy.description}</p>
-            
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              <div>
-                <span className="text-ralph-muted block mb-1">Category</span>
-                <span className="text-ralph-text font-medium">{strategy.category}</span>
-              </div>
-              <div>
-                <span className="text-ralph-muted block mb-1">Best For</span>
-                <span className="text-ralph-text font-medium">{strategy.bestFor.join(', ')}</span>
-              </div>
-            </div>
-            
-            <div className="mt-4 space-y-3">
-              <div>
-                <span className="text-green-400 text-xs font-medium">When It Works</span>
-                <p className="text-xs text-ralph-muted mt-1">{strategy.whenItWorks}</p>
-              </div>
-              <div>
-                <span className="text-red-400 text-xs font-medium">When It Fails</span>
-                <p className="text-xs text-ralph-muted mt-1">{strategy.whenItFails}</p>
-              </div>
-            </div>
+            {strategy ? (
+              <>
+                <p className="text-sm text-ralph-muted mt-3 mb-4">{strategy.description}</p>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                  <div>
+                    <span className="text-ralph-muted block mb-1">Category</span>
+                    <span className="text-ralph-text font-medium">{strategy.category}</span>
+                  </div>
+                  <div>
+                    <span className="text-ralph-muted block mb-1">Best For</span>
+                    <span className="text-ralph-text font-medium">{strategy.bestFor.join(', ')}</span>
+                  </div>
+                </div>
+
+                <div className="mt-4 space-y-3">
+                  <div>
+                    <span className="text-green-400 text-xs font-medium">When It Works</span>
+                    <p className="text-xs text-ralph-muted mt-1">{strategy.whenItWorks}</p>
+                  </div>
+                  <div>
+                    <span className="text-red-400 text-xs font-medium">When It Fails</span>
+                    <p className="text-xs text-ralph-muted mt-1">{strategy.whenItFails}</p>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <p className="text-sm text-ralph-muted mt-3">
+                Strategy type: <span className="text-ralph-text font-mono">{strategyType}</span>
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -171,11 +179,9 @@ export default function AboutStrategy({ winner }: AboutStrategyProps) {
           </span>
         </button>
         
-        {expandedSection === 'instrument' && familyInfo && (
+        {expandedSection === 'instrument' && (
           <div className="px-4 pb-4 border-t border-ralph-border/30">
-            <p className="text-sm text-ralph-muted mt-3 mb-4">{familyInfo.description}</p>
-            
-            <div className="grid grid-cols-2 gap-4 text-xs mb-4">
+            <div className="grid grid-cols-2 gap-4 text-xs mt-3 mb-4">
               {winner.tick_size && (
                 <div>
                   <span className="text-ralph-muted block mb-1">Tick Size</span>
@@ -189,21 +195,26 @@ export default function AboutStrategy({ winner }: AboutStrategyProps) {
                 </div>
               )}
             </div>
-            
-            <div className="space-y-2 text-xs">
-              <div>
-                <span className="text-ralph-muted">Characteristics: </span>
-                <span className="text-ralph-text">{familyInfo.characteristics}</span>
-              </div>
-              <div>
-                <span className="text-ralph-muted">Volatility: </span>
-                <span className="text-ralph-text">{familyInfo.volatilityProfile}</span>
-              </div>
-              <div>
-                <span className="text-ralph-muted">Trading Hours: </span>
-                <span className="text-ralph-text">{familyInfo.tradingHours}</span>
-              </div>
-            </div>
+
+            {familyInfo && (
+              <>
+                <p className="text-sm text-ralph-muted mb-4">{familyInfo.description}</p>
+                <div className="space-y-2 text-xs">
+                  <div>
+                    <span className="text-ralph-muted">Characteristics: </span>
+                    <span className="text-ralph-text">{familyInfo.characteristics}</span>
+                  </div>
+                  <div>
+                    <span className="text-ralph-muted">Volatility: </span>
+                    <span className="text-ralph-text">{familyInfo.volatilityProfile}</span>
+                  </div>
+                  <div>
+                    <span className="text-ralph-muted">Trading Hours: </span>
+                    <span className="text-ralph-text">{familyInfo.tradingHours}</span>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

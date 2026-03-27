@@ -1598,17 +1598,30 @@ app.get('/api/categories', async (c) => {
   };
   const passRateFilter = phasePassRateFilter[phase] || '';
   
+  // V5.1: For PA phase, use PA-specific best winner and filter out categories with no PA winners
+  const isPaPhase = phase === '2' || phase === '3';
+  const paFilter = isPaPhase ? 'AND phase2_score IS NOT NULL' : '';
+  // For PA phase, override best_winner columns with PA winner data
+  const winnerColumns = isPaPhase
+    ? `COALESCE(best_pa_winner_id, best_winner_id) AS best_winner_id,
+       COALESCE(best_pa_winner_name, best_winner_name) AS best_winner_name,
+       best_winner_params,
+       apex_pass_rate, apex_phase,
+       COALESCE(pa_profit_factor, profit_factor) AS profit_factor,
+       COALESCE(pa_max_drawdown, max_drawdown) AS max_drawdown`
+    : `best_winner_id, best_winner_name, best_winner_params,
+       apex_pass_rate, apex_phase, profit_factor, max_drawdown`;
+
   try {
     const categories = await sql.unsafe(`
-      SELECT 
+      SELECT
         strategy_type_id, instrument_id, timeframe, category_key,
         variant_count, refined_count, best_score, avg_score,
         phase1_score, phase1_pass_rate, phase1_avg_days,
         phase2_score, phase2_pass_rate, phase2_avg_days,
         phase3_score, phase3_pass_rate, phase3_avg_days,
         first_discovered, last_discovered,
-        best_winner_id, best_winner_name, best_winner_params,
-        apex_pass_rate, apex_phase, profit_factor, max_drawdown,
+        ${winnerColumns},
         refinement_status, confidence_tier
       FROM ${categoryView}
       WHERE 1=1
@@ -1617,6 +1630,7 @@ app.get('/api/categories', async (c) => {
       ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
       ${minScore ? `AND best_score >= ${minScore}` : ''}
       ${passRateFilter}
+      ${paFilter}
       ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `);
@@ -1629,6 +1643,7 @@ app.get('/api/categories', async (c) => {
       ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
       ${minScore ? `AND best_score >= ${minScore}` : ''}
       ${passRateFilter}
+      ${paFilter}
     `);
     
     const total = parseInt(countResult[0].count);
@@ -1669,17 +1684,17 @@ app.get('/api/categories/:strategy/:instrument/:timeframe/variants', async (c) =
         w.apex_phase,
         COALESCE(w.refinement_status, 'pending') as refinement_status,
         w.created_at,
-        r.apex_potential_score,
+        r.optimization_score AS apex_potential_score,
         r.profit_factor,
         r.max_drawdown
       FROM winners w
       JOIN runs r ON r.id = w.run_id
       WHERE w.strategy_type_id = ${strategy}
         AND w.instrument_id = ${instrument}
-        AND COALESCE(w.base_timeframe, '1m') = ${timeframe}
-        AND w.status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
-        AND r.apex_potential_score IS NOT NULL
-      ORDER BY r.apex_potential_score DESC
+        AND COALESCE(w.base_timeframe, extract_timeframe(w.parameters), '1m') = ${timeframe}
+        AND w.status NOT IN ('disqualified', 'archived')
+        AND COALESCE(r.optimization_score, r.apex_potential_score) IS NOT NULL
+      ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC
       LIMIT ${limit}
     `;
     

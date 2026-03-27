@@ -245,8 +245,9 @@ def get_settings() -> Settings:
 # All other instruments only get: [1.0, 2.0]
 HAS_MINI_INSTRUMENTS = {
     "ES.v.0", "NQ.v.0", "YM.v.0", "RTY.v.0",
-    "CL.v.0", "NG.v.0",
+    "CL.v.0",
     # Removed: "GC.v.0" — suspended on Apex 4.0
+    # Removed: "NG.v.0" — MNG not available on Tradovate for Apex
 }
 
 # Mapping from full-size instrument → mini equivalent
@@ -258,7 +259,7 @@ MINI_INSTRUMENT_MAP = {
     "RTY.v.0": "M2K.v.0",
     "GC.v.0": "MGC.v.0",
     "CL.v.0": "MCL.v.0",
-    "NG.v.0": "MNG.v.0",
+    # Removed: "NG.v.0": "MNG.v.0" — MNG not available on Tradovate for Apex
 }
 
 

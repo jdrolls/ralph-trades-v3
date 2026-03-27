@@ -64,20 +64,26 @@ function getPassRateColor(rate: number | null): string {
   return 'text-red-400';
 }
 
-// Color coding for avg days (context-dependent on phase) - V3.14.3
-function getAvgDaysColor(days: number | null, phase: PhaseFilter): string {
-  if (days === null) return 'text-zinc-500';
-  
+// Color coding for avg days / cycles (context-dependent on phase)
+function getAvgDaysColor(value: number | null, phase: PhaseFilter): string {
+  if (value === null) return 'text-zinc-500';
+
   // Phase-specific thresholds
   const thresholds: Record<PhaseFilter, { good: number; ok: number }> = {
-    '1': { good: 5, ok: 10 },      // Eval: faster is better
-    '2': { good: 12, ok: 20 },     // PA: 8+ qualifying days required
+    '1': { good: 5, ok: 10 },      // Eval: faster is better (days)
+    '2': { good: 3, ok: 1.5 },     // PA: more payout cycles = better (reversed)
     '3': { good: 30, ok: 60 },     // Payouts: long-term sustainability
   };
-  
+
   const { good, ok } = thresholds[phase];
-  if (days <= good) return 'text-green-400';
-  if (days <= ok) return 'text-yellow-400';
+  if (phase === '2') {
+    // PA: higher cycles = better (reversed color logic)
+    if (value >= good) return 'text-green-400';
+    if (value >= ok) return 'text-yellow-400';
+    return 'text-red-400';
+  }
+  if (value <= good) return 'text-green-400';
+  if (value <= ok) return 'text-yellow-400';
   return 'text-red-400';
 }
 
@@ -155,10 +161,10 @@ export default function CategoryRow({ category, rank, isExpanded, onToggle, phas
         </div>
       </td>
       
-      {/* Avg Days */}
+      {/* Avg Days / Cycles */}
       <td className="px-3 py-3 text-right">
         <span className={`font-mono text-sm tabular-nums ${getAvgDaysColor(avgDays, phase)}`}>
-          {avgDays !== null ? `${avgDays.toFixed(1)}d` : '–'}
+          {avgDays !== null ? (phase === '2' ? avgDays.toFixed(1) : `${avgDays.toFixed(1)}d`) : '–'}
         </span>
       </td>
       

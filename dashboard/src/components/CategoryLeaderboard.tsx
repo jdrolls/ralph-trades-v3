@@ -169,12 +169,12 @@ export default function CategoryLeaderboard({
                 tooltip="Percentage of backtests passing this phase"
               />
               <SortableHeader
-                label="Avg Days"
+                label={phase === '2' ? 'Avg Cycles' : 'Avg Days'}
                 sortKey="avg_days"
                 sortConfig={sortConfig}
                 onSort={onSort}
                 align="right"
-                tooltip="Average trading days to reach profit target"
+                tooltip={phase === '2' ? 'Average payout cycles completed' : 'Average trading days to reach profit target'}
               />
               <SortableHeader
                 label="Variants"

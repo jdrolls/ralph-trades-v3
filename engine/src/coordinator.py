@@ -195,6 +195,12 @@ class WorkerCoordinator:
         """V5.1: Entry point for mode-specific discovery worker process."""
         import asyncio
 
+        # Reset inherited signal handlers from coordinator — workers must NOT
+        # call coordinator.stop() on SIGTERM (which sets the shared shutdown_event,
+        # killing ALL workers). Instead, workers use default SIGTERM (immediate exit).
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
         configure_logging()
         log = structlog.get_logger()
         log.info("mode_worker_initializing", worker_id=worker_id, mode=mode, pid=os.getpid())
@@ -224,6 +230,10 @@ class WorkerCoordinator:
     def _run_refinement_worker(worker_id: int, shutdown_event: Event):
         """Entry point for refinement worker process."""
         import asyncio
+
+        # Reset inherited signal handlers (same reason as _run_mode_worker)
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
         configure_logging()
         log = structlog.get_logger()
@@ -343,12 +353,22 @@ class WorkerCoordinator:
         current_count = len(alive_workers)
 
         if current_count < target_count:
-            # Need to spawn more
+            # Need to spawn more — track count before spawning so we can
+            # capture the newly appended processes from worker_list
+            pre_spawn_count = len(worker_list)
             for i in range(target_count - current_count):
                 spawn_func(current_count + i)
+            # Capture newly spawned workers (spawn_func appends to worker_list)
+            newly_spawned = worker_list[pre_spawn_count:]
             log.info(
-                f"{worker_type}_workers_spawned", added=target_count - current_count
+                f"{worker_type}_workers_spawned",
+                added=target_count - current_count,
+                new_pids=[p.pid for p in newly_spawned],
             )
+            # Rebuild list: surviving old workers + newly spawned
+            worker_list.clear()
+            worker_list.extend([p for p in alive_workers if p.is_alive()])
+            worker_list.extend(newly_spawned)
 
         elif current_count > target_count:
             # Need to terminate some (gracefully)
@@ -362,15 +382,19 @@ class WorkerCoordinator:
                     if p.is_alive():
                         p.kill()
             log.info(f"{worker_type}_workers_reduced", removed=to_remove)
+            # Rebuild list with remaining alive workers
+            worker_list.clear()
+            worker_list.extend([p for p in alive_workers if p.is_alive()])
 
-        # Update the list
-        worker_list.clear()
-        worker_list.extend([p for p in alive_workers if p.is_alive()])
+        else:
+            # Count matches target — just prune dead workers
+            worker_list.clear()
+            worker_list.extend(alive_workers)
 
     @property
     def all_workers(self) -> List[Process]:
-        """Get all workers (discovery + refinement)."""
-        return self.discovery_workers + self.refinement_workers
+        """Get all workers (eval + PA + legacy discovery + refinement)."""
+        return self.eval_workers + self.pa_workers + self.discovery_workers + self.refinement_workers
 
     def stop(self):
         """Graceful shutdown of all workers."""
@@ -549,7 +573,12 @@ class WorkerCoordinator:
             return 0
 
     def auto_adjust_mode(self):
-        """Automatically switch between discovery and refinement modes."""
+        """V5.1: Auto-robustness mode switching respecting eval/PA/refinement pools.
+
+        When auto_robustness is enabled and unvalidated winners exceed threshold,
+        reallocate some discovery workers to refinement. Does NOT override manual
+        dashboard allocations — only activates if refinement_workers is currently 0.
+        """
         if not self.auto_robustness:
             return
 
@@ -558,64 +587,62 @@ class WorkerCoordinator:
             return
 
         self.last_robustness_check = time.time()
+
+        # Don't auto-adjust if user already allocated refinement workers
+        if self.target_refinement > 0:
+            return
+
         unvalidated = self.check_unvalidated_winners()
 
         if unvalidated >= self.unvalidated_threshold:
             if self.current_mode != "refinement":
+                # V5.1: Reduce each pool proportionally, give remainder to refinement
+                total = self.target_eval + self.target_pa
+                refinement_budget = max(4, total // 3)  # ~33% to refinement, min 4
+                # Reduce PA first (more workers), then eval
+                pa_reduce = min(self.target_pa - 1, refinement_budget)
+                eval_reduce = min(self.target_eval - 1, refinement_budget - pa_reduce)
+                new_eval = self.target_eval - eval_reduce
+                new_pa = self.target_pa - pa_reduce
+                new_refinement = eval_reduce + pa_reduce
+
                 log.info(
-                    "auto_switching_to_refinement",
+                    "auto_switching_to_refinement_v51",
                     unvalidated_winners=unvalidated,
                     threshold=self.unvalidated_threshold,
+                    eval=f"{self.target_eval}->{new_eval}",
+                    pa=f"{self.target_pa}->{new_pa}",
+                    refinement=f"0->{new_refinement}",
                 )
-                # Keep 2 discovery workers, rest on refinement
-                self.target_discovery = min(2, self.n_workers)
-                self.target_refinement = self.n_workers - self.target_discovery
+                self.target_eval = new_eval
+                self.target_pa = new_pa
+                self.target_refinement = new_refinement
+                self.target_discovery = new_eval + new_pa
                 self.current_mode = "refinement"
                 self._save_mode_file()
-                self._rebalance_workers()
-        else:
-            if self.current_mode != "discovery":
-                log.info("auto_switching_to_discovery", unvalidated_winners=unvalidated)
-                self.target_discovery = self.n_workers
-                self.target_refinement = 0
-                self.current_mode = "discovery"
-                self._save_mode_file()
-                self._rebalance_workers()
 
     def _save_mode_file(self):
-        """Save current mode to file for external visibility."""
+        """Save current mode to file for external visibility. V5.1: eval/PA/refinement format."""
         from datetime import datetime
 
         MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(MODE_FILE, "w") as f:
             json.dump(
                 {
-                    "mode": self.current_mode,
-                    "discovery_workers": self.target_discovery,
+                    "eval_workers": self.target_eval,
+                    "pa_workers": self.target_pa,
                     "refinement_workers": self.target_refinement,
                     "auto_robustness": self.auto_robustness,
-                    "updated_at": datetime.now().isoformat(),
+                    "last_update": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    "requested_by": "auto_robustness",
                 },
                 f,
                 indent=2,
             )
 
     def _rebalance_workers(self):
-        """Rebalance workers after mode change."""
-        # Adjust discovery workers
-        self._adjust_workers(
-            self.discovery_workers,
-            self.target_discovery,
-            self._spawn_discovery_worker,
-            "discovery",
-        )
-        # Adjust refinement workers
-        self._adjust_workers(
-            self.refinement_workers,
-            self.target_refinement,
-            self._spawn_refinement_worker,
-            "refinement",
-        )
+        """Rebalance workers after mode change. V5.1: Delegates to check_and_adjust_workers."""
+        self.check_and_adjust_workers()
 
 
 def main():
