@@ -1,8 +1,10 @@
-# Ralph Trades V5.0 - Apex Edition
+# Ralph Trades V5.1 - Apex Edition
 
 **Self-Learning Strategy Discovery Engine with Apex Trader Funding Integration**
 
-[![Version](https://img.shields.io/badge/version-5.0.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.1.1-blue.svg)](CHANGELOG.md)
+
+> **Documentation:** See [AGENTS.md](AGENTS.md) for AI agent context and [docs/](docs/INDEX.md) for full documentation.
 [![Status](https://img.shields.io/badge/status-production-green.svg)](docs/RUNBOOK.md)
 [![License](https://img.shields.io/badge/license-Private-red.svg)]()
 

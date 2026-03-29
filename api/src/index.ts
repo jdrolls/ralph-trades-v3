@@ -14,7 +14,7 @@ app.use('*', cors());
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', version: '3.14.7' }));
+app.get('/health', (c) => c.json({ status: 'ok', version: '5.1.1' }));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STATS
@@ -256,7 +256,7 @@ app.get('/api/export/report/:id', async (c) => {
     // Export Metadata
     export_metadata: {
       exported_at: new Date().toISOString(),
-      ralph_version: '3.14.7',
+      ralph_version: '5.1.1',
     }
   };
   

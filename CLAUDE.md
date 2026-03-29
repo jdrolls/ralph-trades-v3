@@ -138,6 +138,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
     - **Multi-timeframe signals:** For MTF strategies (e.g., `trend_mtf`), the executor resamples 1m IBKR bars to build higher timeframes and passes `{"1m": df, "15m": df_15m}` dict. Previously passed a bare DataFrame, which disabled the 15m HTF filter entirely.
     - **Flat-position gate:** The executor only generates entry signals when `current_position == 0`, matching the backtester's one-position-at-a-time model. Previously stacked multiple entries on rapid signals.
 
+15. **Strategy Detail Page (V5.1.1)** - `/live/strategy/[id]` shows KPI stats and trade history for a live strategy. Stats computed from `live_positions` (not `live_orders`). The orders endpoint's correlated subquery time-window matching is unreliable — always use positions as the authoritative P&L source. Positions before 2026-03-25 are excluded (pre-V4.0.6 TP/SL bug data). PostgreSQL DECIMAL values arrive as strings in the API response — always wrap in `Number()` or `parseFloat()` before calling `.toFixed()`.
+
 ## Deployment
 
 ```bash

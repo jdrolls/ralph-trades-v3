@@ -26,9 +26,18 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 
 ---
 
-## V5.1.1 — Leaderboard & Scoring Fixes (2026-03-27)
+## V5.1.1 — Leaderboard Fixes + Strategy Detail Page (2026-03-27)
 
-Fixes to ensure the dashboard shows accurate, tradeable data.
+Fixes to ensure the dashboard shows accurate, tradeable data. Added strategy detail page with trade history and performance reports.
+
+### Strategy Detail Page (NEW)
+
+Click any strategy name on `/live` overview to navigate to `/live/strategy/[id]`. Shows:
+- **8 KPI stat cards**: Total P&L, Daily P&L, Win Rate, W:L Ratio, Avg Win, Avg Loss, Profit Factor, Expectancy
+- **Trade history**: Grouped by day with collapsible sections. Each trade shows entry/exit price, P&L, win/loss badge
+- **Filters**: By result (Win/Loss) and action (Buy/Sell)
+- **API endpoint**: `GET /api/live/strategies/:id/stats` — computes stats from `live_positions` (authoritative P&L source, not fragile order-matching)
+- **Date filter**: Excludes pre-V4.0.6 positions (before 2026-03-25) to avoid buggy TP/SL data
 
 ### Changes
 

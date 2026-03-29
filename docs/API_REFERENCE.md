@@ -827,6 +827,42 @@ Get recent order history for all live strategies.
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
 | `limit` | int | 50 | Maximum orders to return |
+| `strategy_id` | int | - | Filter by live strategy ID |
+
+---
+
+### GET /api/live/strategies/:id/stats
+Get detailed performance stats for a live strategy, including trade history from closed positions.
+
+**V5.1.1 - NEW:** Powers the strategy detail page. Stats computed from `live_positions` (authoritative P&L source). Excludes pre-V4.0.6 positions (before 2026-03-25).
+
+**Response:**
+```json
+{
+  "strategy": { "id": 5, "winner_name": "Golden Eagle", "...": "..." },
+  "stats": {
+    "total_trades": 19,
+    "wins": 14,
+    "losses": 5,
+    "win_rate": 0.7368,
+    "wl_ratio": "14:5",
+    "total_pnl": 1212.5,
+    "daily_pnl": 12.5,
+    "avg_win": 100.0,
+    "avg_loss": -182.5,
+    "profit_factor": 1.53,
+    "best_trade": 100.0,
+    "worst_trade": -243.75,
+    "expectancy": 63.82
+  },
+  "daily_breakdown": [
+    { "trade_date": "2026-03-27", "trades": 7, "pnl": 12.5, "wins": 5, "losses": 2 }
+  ],
+  "trades": [
+    { "id": 45, "contract_symbol": "MES.v.0", "quantity": 5, "entry_price": 6428.25, "exit_price": 6424.25, "pnl": 100, "opened_at": "...", "closed_at": "..." }
+  ]
+}
+```
 
 ---
 
