@@ -2305,6 +2305,119 @@ app.get('/api/live/orders', async (c) => {
   return c.json(orders);
 });
 
+// GET /api/live/strategies/:id/stats - Strategy detail with performance stats
+app.get('/api/live/strategies/:id/stats', async (c) => {
+  const id = c.req.param('id');
+
+  // Fetch strategy with winner + account info
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           w.parameters, w.sharpe_ratio, w.apex_potential_score,
+           sa.name as account_name, sa.tradovate_account_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.id = ${id}
+  `;
+
+  if (!strategies.length) {
+    return c.json({ error: 'Strategy not found' }, 404);
+  }
+
+  const strategy = strategies[0];
+
+  // Compute stats from closed positions
+  const statsResult = await sql`
+    SELECT
+      COUNT(*)::int as total_trades,
+      COUNT(*) FILTER (WHERE realized_pnl > 0)::int as wins,
+      COUNT(*) FILTER (WHERE realized_pnl <= 0)::int as losses,
+      COALESCE(SUM(realized_pnl), 0) as total_pnl,
+      COALESCE(AVG(realized_pnl) FILTER (WHERE realized_pnl > 0), 0) as avg_win,
+      COALESCE(AVG(realized_pnl) FILTER (WHERE realized_pnl <= 0), 0) as avg_loss,
+      COALESCE(SUM(realized_pnl) FILTER (WHERE realized_pnl > 0), 0) as gross_wins,
+      COALESCE(ABS(SUM(realized_pnl) FILTER (WHERE realized_pnl <= 0)), 0) as gross_losses,
+      COALESCE(MAX(realized_pnl), 0) as best_trade,
+      COALESCE(MIN(realized_pnl), 0) as worst_trade
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+  `;
+
+  const raw = statsResult[0];
+  const totalTrades = Number(raw.total_trades);
+  const wins = Number(raw.wins);
+  const losses = Number(raw.losses);
+  const winRate = totalTrades > 0 ? wins / totalTrades : 0;
+  const avgWin = Number(raw.avg_win);
+  const avgLoss = Number(raw.avg_loss);
+  const grossWins = Number(raw.gross_wins);
+  const grossLosses = Number(raw.gross_losses);
+  const profitFactor = grossLosses > 0 ? grossWins / grossLosses : grossWins > 0 ? Infinity : 0;
+  const expectancy = totalTrades > 0 ? (winRate * avgWin) + ((1 - winRate) * avgLoss) : 0;
+
+  // Daily breakdown
+  const dailyBreakdown = await sql`
+    SELECT
+      DATE(closed_at) as trade_date,
+      COUNT(*)::int as trades,
+      COALESCE(SUM(realized_pnl), 0) as pnl,
+      COUNT(*) FILTER (WHERE realized_pnl > 0)::int as wins,
+      COUNT(*) FILTER (WHERE realized_pnl <= 0)::int as losses
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+    GROUP BY DATE(closed_at)
+    ORDER BY trade_date DESC
+  `;
+
+  // Trade history from closed positions (authoritative source for P&L)
+  const trades = await sql`
+    SELECT id, contract_symbol, quantity, avg_entry_price, current_price,
+           realized_pnl, opened_at, closed_at
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+    ORDER BY opened_at DESC
+  `;
+
+  return c.json({
+    strategy,
+    stats: {
+      total_trades: totalTrades,
+      wins,
+      losses,
+      win_rate: winRate,
+      wl_ratio: `${wins}:${losses}`,
+      total_pnl: Number(strategy.total_pnl) || 0,
+      daily_pnl: Number(strategy.daily_pnl) || 0,
+      avg_win: avgWin,
+      avg_loss: avgLoss,
+      profit_factor: profitFactor,
+      best_trade: Number(raw.best_trade),
+      worst_trade: Number(raw.worst_trade),
+      expectancy,
+    },
+    daily_breakdown: dailyBreakdown.map((d: any) => ({
+      trade_date: d.trade_date,
+      trades: Number(d.trades),
+      pnl: Number(d.pnl),
+      wins: Number(d.wins),
+      losses: Number(d.losses),
+    })),
+    trades: trades.map((t: any) => ({
+      id: t.id,
+      contract_symbol: t.contract_symbol,
+      quantity: t.quantity,
+      entry_price: Number(t.avg_entry_price),
+      exit_price: Number(t.current_price),
+      pnl: Number(t.realized_pnl),
+      opened_at: t.opened_at,
+      closed_at: t.closed_at,
+    })),
+  });
+});
+
 // GET /api/live/accounts - List sim accounts
 app.get('/api/live/accounts', async (c) => {
   const accounts = await sql`

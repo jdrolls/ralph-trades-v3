@@ -108,7 +108,11 @@ export default function LiveOverview() {
               <tbody>
                 {status.strategies.map((s) => (
                   <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                    <td className="px-4 py-2 font-medium text-ralph-text">{s.winner_name}</td>
+                    <td className="px-4 py-2 font-medium">
+                      <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
+                        {s.winner_name}
+                      </Link>
+                    </td>
                     <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
                     <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
                     <td className="px-4 py-2 text-right font-mono">

@@ -516,6 +516,7 @@ export const api = {
     return fetchAPI<LiveOrderEntry[]>(`/api/live/orders?${params}`);
   },
   liveAccounts: () => fetchAPI<SimAccountEntry[]>('/api/live/accounts'),
+  liveStrategyDetail: (id: number) => fetchAPI<StrategyDetailResponse>(`/api/live/strategies/${id}/stats`),
   livePnl: () => fetchAPI<LivePnlSummary>('/api/live/pnl'),
   liveWinnersAvailable: () => fetchAPI<AvailableWinner[]>('/api/live/winners-available'),
   liveEnableStrategy: (winnerId: string, config: EnableStrategyConfig) =>
@@ -665,6 +666,48 @@ export interface AvailableWinner {
   contract_size: number;
   max_drawdown: number | null;
   is_live: boolean;
+}
+
+export interface StrategyStats {
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  wl_ratio: string;
+  total_pnl: number;
+  daily_pnl: number;
+  avg_win: number;
+  avg_loss: number;
+  profit_factor: number;
+  best_trade: number;
+  worst_trade: number;
+  expectancy: number;
+}
+
+export interface StrategyDailyBreakdown {
+  trade_date: string;
+  trades: number;
+  pnl: number;
+  wins: number;
+  losses: number;
+}
+
+export interface StrategyTrade {
+  id: number;
+  contract_symbol: string;
+  quantity: number;
+  entry_price: number;
+  exit_price: number;
+  pnl: number;
+  opened_at: string;
+  closed_at: string;
+}
+
+export interface StrategyDetailResponse {
+  strategy: LiveStrategyEntry;
+  stats: StrategyStats;
+  daily_breakdown: StrategyDailyBreakdown[];
+  trades: StrategyTrade[];
 }
 
 export interface EnableStrategyConfig {
