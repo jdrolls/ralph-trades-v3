@@ -1,0 +1,87 @@
+// Golden Eagle ES — TradingView Indicator
+// Strategy: trend_mtf (Multi-Timeframe EMA Crossover with HTF Confirmation)
+// Parameters from Ralph winner: fast=18, slow=16, htf_ema=10, TP=16 ticks, SL=39 ticks
+// Apply to ES/MES 1-minute chart
+
+//@version=6
+indicator("Golden Eagle ES", overlay=true, max_labels_count=500, max_lines_count=500)
+
+// ── Inputs ──────────────────────────────────────────────────────────
+fast_period  = input.int(18, "Fast EMA Period", minval=3, maxval=50)
+slow_period  = input.int(16, "Slow EMA Period", minval=3, maxval=50)
+htf_ema_period = input.int(10, "HTF EMA Period (15m)", minval=3, maxval=50)
+htf_timeframe  = input.timeframe("15", "HTF Timeframe")
+tp_ticks     = input.int(16, "Take Profit (ticks)", minval=1)
+sl_ticks     = input.int(39, "Stop Loss (ticks)", minval=1)
+tick_size    = input.float(0.25, "Tick Size", minval=0.01)
+show_emas    = input.bool(true, "Show EMAs")
+show_levels  = input.bool(true, "Show TP/SL Levels")
+show_htf_ema = input.bool(true, "Show HTF EMA")
+
+// ── 1m EMAs (entry signal) ─────────────────────────────────────────
+ema_fast = ta.ema(close, fast_period)
+ema_slow = ta.ema(close, slow_period)
+
+// ── HTF Filter (15m EMA) ───────────────────────────────────────────
+htf_close    = request.security(syminfo.tickerid, htf_timeframe, close)
+htf_ema_val  = request.security(syminfo.tickerid, htf_timeframe, ta.ema(close, htf_ema_period))
+htf_bullish  = htf_close > htf_ema_val
+htf_bearish  = htf_close < htf_ema_val
+
+// ── Crossover Detection ────────────────────────────────────────────
+cross_up   = ta.crossover(ema_fast, ema_slow)
+cross_down = ta.crossunder(ema_fast, ema_slow)
+
+// ── Entry Signals (crossover + HTF confirmation) ───────────────────
+entry_long  = cross_up and htf_bullish
+entry_short = cross_down and htf_bearish
+
+// ── TP/SL Levels ───────────────────────────────────────────────────
+tp_dist = tp_ticks * tick_size  // 16 * 0.25 = 4.0 points
+sl_dist = sl_ticks * tick_size  // 39 * 0.25 = 9.75 points
+
+// ── Plot EMAs ──────────────────────────────────────────────────────
+plot(show_emas ? ema_fast : na, "Fast EMA", color=color.new(color.blue, 30), linewidth=1)
+plot(show_emas ? ema_slow : na, "Slow EMA", color=color.new(color.orange, 30), linewidth=1)
+plot(show_htf_ema ? htf_ema_val : na, "HTF EMA (15m)", color=color.new(color.purple, 40), linewidth=2, style=plot.style_stepline)
+
+// ── HTF Background Tint ────────────────────────────────────────────
+bgcolor(htf_bullish ? color.new(color.green, 95) : htf_bearish ? color.new(color.red, 95) : na)
+
+// ── Entry Markers & TP/SL Lines ────────────────────────────────────
+if entry_long
+    label.new(bar_index, low, "▲ LONG", style=label.style_label_up, color=color.green, textcolor=color.white, size=size.small)
+    if show_levels
+        // TP line
+        line.new(bar_index, close + tp_dist, bar_index + 60, close + tp_dist, color=color.new(color.green, 50), style=line.style_dashed, width=1)
+        // SL line
+        line.new(bar_index, close - sl_dist, bar_index + 60, close - sl_dist, color=color.new(color.red, 50), style=line.style_dashed, width=1)
+
+if entry_short
+    label.new(bar_index, high, "▼ SHORT", style=label.style_label_down, color=color.red, textcolor=color.white, size=size.small)
+    if show_levels
+        // TP line
+        line.new(bar_index, close - tp_dist, bar_index + 60, close - tp_dist, color=color.new(color.green, 50), style=line.style_dashed, width=1)
+        // SL line
+        line.new(bar_index, close + sl_dist, bar_index + 60, close + sl_dist, color=color.new(color.red, 50), style=line.style_dashed, width=1)
+
+// ── Alerts ─────────────────────────────────────────────────────────
+alertcondition(entry_long,  "Golden Eagle Long",  "Golden Eagle: LONG entry signal on ES")
+alertcondition(entry_short, "Golden Eagle Short", "Golden Eagle: SHORT entry signal on ES")
+alertcondition(entry_long or entry_short, "Golden Eagle Any", "Golden Eagle: Entry signal on ES")
+
+// ── Info Table ─────────────────────────────────────────────────────
+var table info = table.new(position.top_right, 2, 6, bgcolor=color.new(color.gray, 85))
+if barstate.islast
+    table.cell(info, 0, 0, "Golden Eagle ES", text_color=color.white, text_size=size.small)
+    table.cell(info, 1, 0, "", text_size=size.small)
+    table.cell(info, 0, 1, "Fast/Slow EMA", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 1, 1, str.tostring(fast_period) + " / " + str.tostring(slow_period), text_color=color.white, text_size=size.tiny)
+    table.cell(info, 0, 2, "HTF EMA", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 1, 2, str.tostring(htf_ema_period) + " (" + htf_timeframe + ")", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 0, 3, "HTF Trend", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 1, 3, htf_bullish ? "BULLISH" : htf_bearish ? "BEARISH" : "NEUTRAL", text_color=htf_bullish ? color.green : htf_bearish ? color.red : color.gray, text_size=size.tiny)
+    table.cell(info, 0, 4, "TP / SL", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 1, 4, str.tostring(tp_dist, "#.##") + " / " + str.tostring(sl_dist, "#.##") + " pts", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 0, 5, "Chart TF", text_color=color.white, text_size=size.tiny)
+    table.cell(info, 1, 5, timeframe.period + " (use 1m)", text_color=timeframe.period == "1" ? color.green : color.yellow, text_size=size.tiny)
