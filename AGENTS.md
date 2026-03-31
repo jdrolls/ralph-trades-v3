@@ -22,7 +22,7 @@ Ralph is a **self-learning strategy discovery engine** for futures trading. It:
 1. **Discovers** profitable trading strategies via dual-mode Thompson Sampling + Bayesian Optimization
 2. **Validates** against Apex Trader Funding's V4.0 rules (simplified eval + PA sustainability gauntlet)
 3. **Ranks** two independent winner categories: Eval Winners (pass rate × speed) and PA Winners (dollar extraction EV)
-4. **Executes** winning strategies live via Tradovate API with IBKR market data
+4. **Executes** winning strategies live via CrossTrade webhooks (V4.1, primary) with IBKR market data. Tradovate kept as fallback.
 
 ---
 
@@ -220,6 +220,53 @@ RALPH_WFV_OOS_MIN_PF=0.8
 | `engine/src/database/models.py` | `family` column on Instrument |
 | `scripts/migrate_v3-15_learning_reset.sql` | Reset bandit + optimizer for 10 strategies |
 | `scripts/migrate_v3-15-1_instrument_families.sql` | Family column + optimizer state reset |
+
+---
+
+## V4.1 — CrossTrade Integration (2026-03-30)
+
+V4.1 replaces Tradovate with CrossTrade as the primary broker for multi-account live execution. Tradovate modules are kept as fallback. Orders are placed via cloud-routed webhooks to NinjaTrader, enabling execution from any network without direct API credentials.
+
+### Changes
+
+| Feature | Description |
+|---------|-------------|
+| **CrossTrade webhooks** | Semicolon-delimited key=value signal format. TP/SL in ticks natively (no conversion needed). NinjaTrader instrument format: `{BASE} {MM-YY}`. |
+| **Multi-account execution** | 5 sim accounts (SimRalph-1 through SimRalph-5). SimRalph-1 copy-trades to Apex PA. |
+| **Hot-reload** | Executor polls DB every 60s for strategy changes. New strategies and IBKR subscriptions added without restart. |
+| **Position reconciliation** | Startup + periodic DB vs NinjaTrader state comparison, orphan cleanup. |
+| **Base TF resampling** | Single-TF strategies with `base_timeframe != "1m"` get proper resampling from IBKR 1m bars. |
+| **Monthly contract roll** | Correct roll dates for quarterly (14th of delivery month) vs monthly (25th of prior month) expiry cycles. |
+| **Failure pause** | 3 consecutive webhook rejections trigger 30 min pause per strategy (prevents spam when NinjaTrader data unavailable). Bug fix deployed 2026-03-31: moved failure counter increment before `_record_order` to prevent counter reset on DB errors. |
+| **Telegram trade notifications** | Entry/exit notifications now include account name and human-readable strategy name (e.g., "SimRalph-1 | trend on ES 15m" instead of raw winner ID). |
+
+### Health Check (V4.1)
+
+`scripts/live-trading-check.sh` runs every 30 min (Mon-Fri + Sunday evening) via cron. Updated for V4.1:
+
+- CrossTrade API connectivity and position state checks
+- NinjaTrader data rejection detection (consecutive failures)
+- IB Gateway status (Docker container + port connectivity)
+- Engine, API, and Dashboard service monitoring (`systemctl --user`)
+- `ralph-live` service status (`sudo systemctl`)
+- Daily report at 9 AM ET (13:00 UTC) via Telegram with throughput and alerts
+
+### Configuration
+
+```env
+# V4.1: CrossTrade (primary broker)
+RALPH_LIVE_BROKER=crosstrade
+CROSSTRADE_SECRET_KEY=your_key
+CROSSTRADE_WEBHOOK_URL=https://your-webhook-url
+```
+
+### Key Files
+
+| File | Purpose |
+|------|---------|
+| `engine/src/crosstrade/` | CrossTrade client (auth, client, trading) |
+| `engine/src/live/executor.py` | Live executor (uses CrossTrade for orders, IBKR for data) |
+| `scripts/live-trading-check.sh` | Health check cron script |
 
 ---
 
@@ -820,6 +867,7 @@ for tf, df in data.items():
 | Version | Date | Focus |
 |---------|------|-------|
 | **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul: edge-first scoring (0-100 composite), 2-mode Apex sim (Eval+PA), EOD drawdown, legacy archive, metals suspension, fresh learning reset |
+| **V4.1** | 2026-03-30 | CrossTrade integration: replaces Tradovate as primary broker, multi-account webhooks, hot-reload, position reconciliation, health check V4.1, failure pause fix, Telegram trade notifications with account/strategy names |
 | **V4.0.6** | 2026-03-24 | Faithful execution fixes: TP/SL ticks→points conversion, multi-timeframe signal generation for MTF strategies, flat-position gate to prevent stacking |
 | **V4.0.4** | 2026-02-16 | Live trading fixes: winner status filter, score display, live_enabled cleanup, live executor deployment, deploy scripts |
 | **V4.0.3** | 2026-02-15 | Stale refinement cleanup: automatic reset of orphaned in_progress records on startup + periodic watchdog |

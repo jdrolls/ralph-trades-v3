@@ -18,6 +18,42 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 **Fix:** Replace Tradovate WebSocket MD with IBKR API (`ib_async`). IBKR provides real-time CME futures data for ~$10/month with a live account. See [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md) for the full implementation plan. Waiting on CME data subscription activation.
 
+> **V4.1 Update (2026-03-31):** The `live-trading-check.sh` health check script now detects "Market data unavailable" rejection patterns in executor logs and sends Telegram alerts. Runs every 30 min during market hours. Does not fix the underlying Tradovate limitation but provides faster awareness of data issues.
+
+---
+
+### Failure Pause Mechanism Not Working (V4.1)
+
+**Status:** FIXED (2026-03-31)
+
+**Symptom:** When CrossTrade webhook orders were rejected (e.g., "Market data unavailable"), the executor's failure pause counter never incremented. Strategies continued spamming rejected webhooks indefinitely instead of entering the 30-minute cooldown pause after 3 consecutive failures.
+
+**Root Cause:** `_record_order()` at `executor.py:527` was called BEFORE the `_consecutive_failures` counter increment. If `_record_order()` threw a DB exception, the counter never incremented and the 30-min pause never activated.
+
+**Impact:** Strategy 9 (Trend MTF YM) spammed 28 rejected webhooks. Strategy 7 (Grid Scalp NG) spammed 77 rejected webhooks. Each rejection hit CrossTrade's webhook endpoint unnecessarily.
+
+**Fix:** Moved failure counter increment before `_record_order()` call and wrapped `_record_order()` in try/except so DB failures cannot prevent the pause mechanism from activating. Fixed in `executor.py`, deployed 2026-03-31.
+
+**Key Learning:** Side-effect ordering matters. Safety mechanisms (failure counters, circuit breakers) must execute BEFORE any I/O that could fail. If the safety check depends on a DB write succeeding first, a DB error silently disables the safety mechanism.
+
+---
+
+### NinjaTrader Sim Data Subscription Drops (V4.1)
+
+**Status:** DOCUMENTED — detection added, no auto-fix possible
+
+**Symptom:** Orders rejected with `"Market data unavailable for '{INSTRUMENT}'"` for instruments that previously worked. Executor retries indefinitely (prior to failure pause fix above).
+
+**Root Cause:** NinjaTrader sim accounts require an open chart or Market Analyzer per instrument to activate the data feed. When charts are closed or NinjaTrader restarts, data subscriptions drop silently with no notification to the API or executor.
+
+**Affected Instruments (2026-03-31 incident):** NG MAY26, YM JUN26, MYM JUN26. All strategies except ES (which had an active chart) were affected.
+
+**Workaround:** Manually open a chart in NinjaTrader for each instrument that the executor trades. Keep charts open at all times. After NinjaTrader restarts, verify all instrument charts are re-opened before resuming live execution.
+
+**Detection:** The `live-trading-check.sh` health check script (V4.1) now scans executor logs for the "Market data unavailable" pattern and sends Telegram alerts when detected. Runs every 30 minutes during market hours (Mon-Fri + Sunday evening).
+
+**Key Learning:** Sim environments have infrastructure dependencies that production may not. NinjaTrader's on-demand data loading is a sim-specific behavior — live accounts with active data subscriptions do not have this issue. Any sim-based testing pipeline must account for silent data feed drops.
+
 ---
 
 ## Fixed Issues

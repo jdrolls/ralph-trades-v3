@@ -1,6 +1,6 @@
 # Infrastructure & Deployment Guide
 
-**Current Architecture (V4.0 - February 2026)**
+**Current Architecture (V5.1.1 - March 2026)**
 
 This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
 
@@ -252,6 +252,35 @@ ssh dora "journalctl -u cloudflared -f"
 | Dashboard shows "Engine Stopped" | API not running or Next.js not rebuilt | Rebuild dashboard, restart API |
 | 404 on `/api/*` routes | Next.js running in dev mode or old build | Run `bun run build` then `bun run start` |
 | Site unreachable | Cloudflared service down | `sudo systemctl restart cloudflared` |
+
+---
+
+## CrossTrade Integration (V4.1)
+
+CrossTrade replaces Tradovate for order execution. Cloud-routed webhooks — works from any network.
+
+- **Webhook URL**: Configured in `.env` as `CROSSTRADE_WEBHOOK_URL`
+- **Auth**: Static Bearer token (`CROSSTRADE_SECRET_KEY`) — no expiry
+- **Signal format**: Semicolon-delimited key=value pairs (NOT JSON)
+- **NinjaTrader**: Data subscriptions require open charts per instrument per sim account
+- **Sim accounts**: SimRalph-1 through SimRalph-5 (SimRalph-1 copy-trades to Apex PA)
+- **REST API quirk**: `/positions?account=X` filter is broken — executor filters client-side
+
+### Live Executor Service
+
+The live executor (`ralph-live.service`) is a **system-level** service requiring `sudo`:
+
+```bash
+# Manage (requires sudo)
+sudo systemctl restart ralph-live
+sudo systemctl stop ralph-live
+
+# Check status (no tty needed)
+ps aux | grep src.live
+tail ~/live/ralph-trades-v3/engine/live-executor.log
+```
+
+Key files: `engine/src/crosstrade/` (auth, client, trading), `engine/src/live/executor.py`
 
 ---
 

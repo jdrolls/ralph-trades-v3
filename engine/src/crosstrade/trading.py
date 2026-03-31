@@ -1,0 +1,381 @@
+"""
+CrossTrade Trading Client
+
+Handles order placement, cancellation, and position management
+via CrossTrade webhook (primary) and REST API (state queries).
+
+Webhook signal format: semicolon-delimited key=value pairs.
+    key={secret};command=place;account=SimRalph-1;instrument=MES 06-26;action=buy;qty=1;order_type=market;tif=day;take_profit=16ticks;stop_loss=32ticks;
+
+Key difference from Tradovate:
+- TP/SL specified in TICKS directly (e.g., "16ticks") — no conversion needed
+- Account routing by name (e.g., "SimRalph-1"), not numeric ID
+- Webhook is cloud-routed — works from any network (VPS, local, etc.)
+- Instrument format: "MES 06-26" (NinjaTrader month-year format)
+"""
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Optional
+
+from src.crosstrade.client import CrossTradeClient
+
+log = logging.getLogger(__name__)
+
+# NinjaTrader front-month resolution: month code to 2-digit month
+_MONTH_CODES = {
+    "F": "01", "G": "02", "H": "03", "J": "04", "K": "05", "M": "06",
+    "N": "07", "Q": "08", "U": "09", "V": "10", "X": "11", "Z": "12",
+}
+
+# Futures expiry cycles per instrument family
+_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "SR3", "PA", "HE", "LE", "GF"}
+_BIMONTHLY = {"GC", "MGC", "SI", "SIL"}
+# All others are monthly (CL, MCL, NG, HG, PL, etc.)
+
+_QUARTERLY_MONTHS = {3, 6, 9, 12}
+_BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}
+
+
+def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None) -> str:
+    """Get NinjaTrader-style 'MM-YY' for the front-month contract.
+
+    NinjaTrader instrument format: 'ES 06-26' (base + space + MM-YY).
+
+    Roll conventions differ by expiry cycle:
+    - Quarterly/bimonthly: contract expires ~14th-21st of delivery month.
+      Roll after the 14th of the delivery month.
+    - Monthly (NG, CL, HG, PL, etc.): contract expires ~25th-28th of the
+      month BEFORE the delivery month. Roll after the 25th of the prior month.
+    """
+    if ref_date is None:
+        ref_date = datetime.utcnow()
+
+    month = ref_date.month
+    day = ref_date.day
+    year = ref_date.year % 100  # 2-digit year
+
+    # Determine valid expiry months for this instrument
+    if base_symbol in _QUARTERLY:
+        valid_months = sorted(_QUARTERLY_MONTHS)
+    elif base_symbol in _BIMONTHLY:
+        valid_months = sorted(_BIMONTHLY_MONTHS)
+    else:
+        valid_months = list(range(1, 13))
+
+    is_monthly = base_symbol not in _QUARTERLY and base_symbol not in _BIMONTHLY
+
+    # Find the first contract that hasn't expired yet
+    for vm in valid_months:
+        if is_monthly:
+            # Monthly: contract for delivery month vm expires ~25th of month vm-1.
+            # E.g., NG April delivery expires ~March 25-28.
+            if vm == 1:
+                # January delivery expires ~Dec 25 of prior year
+                expired = month >= 1  # If we're in Jan+, Dec 25 has passed
+            else:
+                exp_month = vm - 1
+                expired = month > exp_month or (month == exp_month and day > 25)
+        else:
+            # Quarterly/bimonthly: expires ~14th of delivery month
+            expired = month > vm or (month == vm and day > 14)
+
+        if not expired:
+            return f"{vm:02d}-{year:02d}"
+
+    # All this year's contracts expired — wrap to first month of next year
+    return f"{valid_months[0]:02d}-{(year + 1) % 100:02d}"
+
+
+@dataclass
+class OrderResult:
+    """Result of an order placement (webhook-based)."""
+    order_id: int  # 0 for webhook (no ID returned)
+    status: str  # "Sent", "Working", "Filled", "Rejected"
+    error: Optional[str] = None
+
+
+@dataclass
+class BracketOrderResult:
+    """Result of a bracket order placement."""
+    entry_order_id: int
+    tp_order_id: int
+    sl_order_id: int
+    status: str
+    error: Optional[str] = None
+
+
+@dataclass
+class PositionInfo:
+    """Current position information from CrossTrade REST API."""
+    account_name: str
+    instrument: str  # NinjaTrader format, e.g., "MES JUN26"
+    net_pos: int  # Positive = long, negative = short
+    avg_price: float
+    unrealized_pnl: float
+
+
+class CrossTradeTrader:
+    """Handles all trading operations via CrossTrade webhook + REST API.
+
+    Webhook: semicolon-delimited key=value pairs for order placement.
+    REST API: JSON for querying positions, orders, accounts.
+    """
+
+    def __init__(self, client: CrossTradeClient):
+        self.client = client
+
+    def _instrument_for_nt(self, instrument_id: str) -> str:
+        """Convert Ralph instrument ID to NinjaTrader symbol with front-month.
+
+        Ralph: 'ES.v.0' → NinjaTrader: 'ES 06-26'
+        Ralph: 'MES.v.0' → NinjaTrader: 'MES 06-26'
+        """
+        base = instrument_id.replace(".v.0", "")
+        mmyy = _get_front_month_mmyy(base)
+        return f"{base} {mmyy}"
+
+    def _base_symbol(self, instrument_id: str) -> str:
+        """Extract base symbol from Ralph instrument ID."""
+        return instrument_id.replace(".v.0", "")
+
+    def _build_signal(self, **kwargs) -> str:
+        """Build semicolon-delimited webhook signal.
+
+        The secret key is prepended automatically.
+        """
+        parts = [f"key={self.client.auth.secret_key}"]
+        for k, v in kwargs.items():
+            if v is not None:
+                parts.append(f"{k}={v}")
+        return ";".join(parts) + ";"
+
+    async def place_bracket(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        quantity: int,
+        tp_ticks: int = 0,
+        sl_ticks: int = 0,
+        entry_price: Optional[float] = None,
+    ) -> BracketOrderResult:
+        """Place a bracket order (entry + TP + SL) via CrossTrade webhook.
+
+        CrossTrade accepts TP/SL in ticks directly — no conversion needed.
+        """
+        instrument = self._instrument_for_nt(instrument_id)
+
+        signal_params = {
+            "command": "place",
+            "account": account_name,
+            "instrument": instrument,
+            "action": action.lower(),
+            "qty": quantity,
+            "order_type": "market" if entry_price is None else "limit",
+            "tif": "day",
+        }
+
+        if entry_price is not None:
+            signal_params["limit_price"] = entry_price
+
+        if tp_ticks > 0:
+            signal_params["take_profit"] = f"{tp_ticks}ticks"
+        if sl_ticks > 0:
+            signal_params["stop_loss"] = f"{sl_ticks}ticks"
+
+        signal = self._build_signal(**signal_params)
+
+        log.info(
+            "placing_bracket: account=%s instrument=%s action=%s qty=%d tp=%dticks sl=%dticks",
+            account_name, instrument, action, quantity, tp_ticks, sl_ticks,
+        )
+        log.debug("webhook_signal: %s", signal[:120])
+
+        try:
+            result = await self.client.send_webhook(signal)
+            # Check for CrossTrade error response
+            if isinstance(result, dict) and result.get("error"):
+                error_msg = result["error"]
+                log.error("bracket_order_error: %s", error_msg)
+                return BracketOrderResult(
+                    entry_order_id=0, tp_order_id=0, sl_order_id=0,
+                    status="Rejected", error=error_msg,
+                )
+
+            log.info(
+                "bracket_order_sent: account=%s instrument=%s action=%s qty=%d response=%s",
+                account_name, instrument, action, quantity, str(result)[:200],
+            )
+            return BracketOrderResult(
+                entry_order_id=0, tp_order_id=0, sl_order_id=0,
+                status="Sent",
+            )
+        except Exception as e:
+            log.error("bracket_order_failed: error=%s", str(e))
+            return BracketOrderResult(
+                entry_order_id=0, tp_order_id=0, sl_order_id=0,
+                status="Rejected", error=str(e),
+            )
+
+    async def place_order(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        order_type: str = "MARKET",
+        quantity: int = 1,
+        price: Optional[float] = None,
+    ) -> OrderResult:
+        """Place a single order (no bracket) via CrossTrade webhook."""
+        instrument = self._instrument_for_nt(instrument_id)
+
+        signal_params = {
+            "command": "place",
+            "account": account_name,
+            "instrument": instrument,
+            "action": action.lower(),
+            "qty": quantity,
+            "order_type": order_type.lower(),
+            "tif": "day",
+        }
+
+        if price is not None:
+            if order_type.upper() == "LIMIT":
+                signal_params["limit_price"] = price
+            elif order_type.upper() in ("STOP", "STOPMARKET"):
+                signal_params["stop_price"] = price
+
+        signal = self._build_signal(**signal_params)
+
+        log.info(
+            "placing_order: account=%s instrument=%s action=%s type=%s qty=%d",
+            account_name, instrument, action, order_type, quantity,
+        )
+
+        try:
+            result = await self.client.send_webhook(signal)
+            if isinstance(result, dict) and result.get("error"):
+                return OrderResult(order_id=0, status="Rejected", error=result["error"])
+            return OrderResult(order_id=0, status="Sent")
+        except Exception as e:
+            log.error("order_placement_failed: error=%s", str(e))
+            return OrderResult(order_id=0, status="Rejected", error=str(e))
+
+    async def flatten_position(self, account_name: str, instrument_id: str) -> bool:
+        """Close all positions for an instrument."""
+        instrument = self._instrument_for_nt(instrument_id)
+        signal = self._build_signal(
+            command="closeposition",
+            account=account_name,
+            instrument=instrument,
+        )
+
+        log.info("flattening_position: account=%s instrument=%s", account_name, instrument)
+
+        try:
+            result = await self.client.send_webhook(signal)
+            if isinstance(result, dict) and result.get("error"):
+                log.error("flatten_error: %s", result["error"])
+                return False
+            log.info("position_flattened: account=%s instrument=%s", account_name, instrument)
+            return True
+        except Exception as e:
+            log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
+            return False
+
+    async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
+        """Cancel all pending orders.
+
+        Note: CrossTrade's cancelallorders command is global — it cancels
+        ALL orders across ALL accounts. The account/instrument params are
+        kept for logging but not sent to the webhook.
+        """
+        instrument = self._instrument_for_nt(instrument_id)
+        signal = self._build_signal(
+            command="cancelallorders",
+        )
+
+        try:
+            result = await self.client.send_webhook(signal)
+            if isinstance(result, dict) and result.get("error"):
+                log.error("cancel_error: %s", result["error"])
+                return False
+            log.info("orders_cancelled: account=%s instrument=%s", account_name, instrument)
+            return True
+        except Exception as e:
+            log.error("cancel_failed: error=%s", str(e))
+            return False
+
+    # -- REST API methods for state queries --
+
+    async def get_positions(self, account_name: Optional[str] = None) -> list[PositionInfo]:
+        """Get current positions via REST API.
+
+        IMPORTANT: CrossTrade's ?account= filter is broken — it returns ALL
+        positions regardless of the account parameter. We fetch unfiltered
+        and filter client-side by the 'account' field in each response object.
+
+        CrossTrade REST response format:
+        {
+            "account": "SimRalph-1",
+            "instrument": "MES JUN26",
+            "marketPosition": "Long",
+            "quantity": 1,
+            "averagePrice": 5384.5,
+            "unrealizedProfitLoss": -2.5
+        }
+        """
+        try:
+            # Always fetch ALL positions (unfiltered) — the ?account= param is broken
+            raw = await self.client.get_positions()
+            if not isinstance(raw, list):
+                raw = [raw] if raw else []
+
+            positions = []
+            for p in raw:
+                # Client-side account filtering (CrossTrade API doesn't filter server-side)
+                if account_name and p.get("account", "") != account_name:
+                    continue
+
+                qty = p.get("quantity", 0)
+                if qty == 0:
+                    continue
+
+                # Determine sign from marketPosition
+                market_pos = p.get("marketPosition", "").lower()
+                if market_pos == "short":
+                    qty = -abs(qty)
+                else:
+                    qty = abs(qty)
+
+                positions.append(
+                    PositionInfo(
+                        account_name=p.get("account", account_name or ""),
+                        instrument=p.get("instrument", ""),
+                        net_pos=qty,
+                        avg_price=float(p.get("averagePrice", 0)),
+                        unrealized_pnl=float(p.get("unrealizedProfitLoss", 0)),
+                    )
+                )
+            return positions
+        except Exception as e:
+            log.warning("get_positions_failed: %s", str(e))
+            return []
+
+    async def get_executions(self, account_name: Optional[str] = None) -> list[dict]:
+        """Get recent executions (fills) via REST API."""
+        try:
+            return await self.client.get_executions(account_name)
+        except Exception as e:
+            log.warning("get_executions_failed: %s", str(e))
+            return []
+
+    async def get_accounts(self) -> list[dict]:
+        """Get all NinjaTrader accounts visible to CrossTrade."""
+        try:
+            return await self.client.get_accounts()
+        except Exception as e:
+            log.warning("get_accounts_failed: %s", str(e))
+            return []

@@ -154,6 +154,21 @@ export RALPH_EXPLORATION_TIMEFRAMES=1m,5m,15m
 
 ---
 
+## Live Trading (V4.1)
+
+The live trading system uses IBKR for market data and CrossTrade (NinjaTrader webhooks) for order execution across multiple sim accounts. For full operational procedures — starting/stopping the executor, managing strategies, contract rolls, and troubleshooting — see [RUNBOOK.md](RUNBOOK.md).
+
+**Quick check:**
+```bash
+# Is the live executor running?
+ssh dora "ps aux | grep src.live | grep -v grep"
+
+# Recent live positions
+ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT * FROM live_positions ORDER BY opened_at DESC LIMIT 5;\""
+```
+
+---
+
 ## Troubleshooting
 
 ### Dashboard shows "Loading..."

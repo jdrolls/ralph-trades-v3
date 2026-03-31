@@ -246,11 +246,11 @@ When CME data subscription is confirmed:
 - [x] DORA: Edit `executor.py` to use `IBKRFeed`
 - [x] DORA: Add `ib_async` to `pyproject.toml`
 - [x] DORA: Set up IB Gateway Docker on VPS (--network host, primaryoverride)
-- [ ] DORA: Create `ralph-ibgw.service` systemd unit (currently running as bare Docker)
+- [x] DORA: Create `ralph-ibgw.service` systemd unit (running as Docker container `ib-gateway`)
 - [x] DORA: Rsync + deploy code (2026-03-04)
 - [x] DORA: Verify market data — ES, NQ, GC, CL, YM all returning 500 bars
-- [ ] Enable live strategies in DB and start `ralph-live` service
-- [ ] Test: Confirm a signal fires and Tradovate demo receives an order
+- [x] Enable live strategies in DB and start `ralph-live` service (4 strategies enabled)
+- [x] Test: Confirm a signal fires and CrossTrade receives an order (verified 2026-03-31)
 - [ ] Jonathan: Verify NinjaTrader Apex Copier picks up and mirrors the trade
 
 ---

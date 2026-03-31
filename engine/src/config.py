@@ -211,6 +211,11 @@ class Settings(BaseSettings):
     ralph_degradation_sharpe_threshold: float = Field(default=0.5)
     ralph_degradation_auto_disable: bool = Field(default=False)
 
+    # CrossTrade API (replaces Tradovate for order execution)
+    crosstrade_secret_key: str = Field(default="")
+    crosstrade_webhook_url: str = Field(default="")
+    ralph_live_broker: str = Field(default="crosstrade")  # "crosstrade" or "tradovate"
+
     # V4.0: Live Trading
     ralph_live_trading_enabled: bool = Field(default=False)
     ralph_live_tick_interval_ms: int = Field(default=1000)

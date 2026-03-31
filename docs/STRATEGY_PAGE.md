@@ -2,6 +2,8 @@
 
 **Status:** DEPLOYED
 
+> **Note:** Score metrics described here use V4.0 terminology (3-phase Apex scores 0-300). V5.0+ uses dual-mode scoring (eval 0-100, PA dollar EV). UI components may show different metrics.
+
 Documentation for the individual strategy detail pages in the Ralph Trades dashboard.
 
 ---

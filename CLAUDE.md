@@ -70,7 +70,8 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 | `engine/src/strategies/` | 15 strategy implementations |
 | `engine/src/learning/` | Thompson Sampling, Bayesian, Regime Detection |
 | `engine/src/core/apex.py` | Apex phase simulator |
-| `engine/src/tradovate/` | V4.0: Tradovate API (auth, client, contracts, data, trading, websocket) |
+| `engine/src/crosstrade/` | V4.1: CrossTrade API (auth, client, trading) — webhook order execution + REST state queries |
+| `engine/src/tradovate/` | V4.0: Tradovate API (auth, client, contracts, data, trading, websocket) — kept as fallback |
 | `engine/src/live/` | V4.0: Live execution (executor, risk manager, session). **System-level** service (`sudo systemctl` required) |
 | `engine/src/jobs/` | V4.0: Scheduled jobs (data_refresh, winner_reeval) |
 | `engine/src/monitoring/` | V4.0: Degradation detection |
@@ -119,7 +120,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 6. **Dashboard Rebuilds** - Dashboard is a Next.js static build. Code changes are NOT visible until you run `bun run build` on the VPS AND restart the dashboard service. `bun` is not in PATH for non-interactive SSH — prefix with `export PATH=$HOME/.bun/bin:$PATH`.
 
-7. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `systemctl --user`). SSH piped sudo doesn't work due to password shell escaping — must run sudo commands manually on VPS.
+7. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `systemctl --user`). `sudo systemctl restart ralph-live` works over SSH without a tty, but `sudo systemctl status ralph-live` requires a tty (password prompt). To check status, use `ps aux | grep src.live` and `tail ~/live/ralph-trades-v3/engine/live-executor.log`.
 
 8. **Score Fields (V5.1)** - Dual-mode scoring: eval mode uses `score_for_eval()` (pass_rate × speed, 0-100), PA mode uses `score_for_pa()` (survival_rate × avg_extraction, dollar EV). `optimization_score` stores the mode-specific score. `optimization_mode` column on `runs` table indicates 'eval' or 'pa'. `winner_mode` column on `winners` table. V5.1 stats filter to `run_timestamp >= '2026-03-15 13:46:00'`. 50K accounts (not 100K).
 
@@ -138,7 +139,25 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
     - **Multi-timeframe signals:** For MTF strategies (e.g., `trend_mtf`), the executor resamples 1m IBKR bars to build higher timeframes and passes `{"1m": df, "15m": df_15m}` dict. Previously passed a bare DataFrame, which disabled the 15m HTF filter entirely.
     - **Flat-position gate:** The executor only generates entry signals when `current_position == 0`, matching the backtester's one-position-at-a-time model. Previously stacked multiple entries on rapid signals.
 
-15. **Strategy Detail Page (V5.1.1)** - `/live/strategy/[id]` shows KPI stats and trade history for a live strategy. Stats computed from `live_positions` (not `live_orders`). The orders endpoint's correlated subquery time-window matching is unreliable — always use positions as the authoritative P&L source. Positions before 2026-03-25 are excluded (pre-V4.0.6 TP/SL bug data). PostgreSQL DECIMAL values arrive as strings in the API response — always wrap in `Number()` or `parseFloat()` before calling `.toFixed()`.
+15. **CrossTrade Integration (V4.1)** - CrossTrade replaces Tradovate for order execution. Webhook format is **semicolon-delimited key=value pairs** (`key=secret;command=place;account=SimRalph-1;instrument=MES 06-26;action=buy;qty=1;order_type=market;tif=day;take_profit=16ticks;stop_loss=32ticks;`). NOT freeform text, NOT JSON. TP/SL in ticks natively (no conversion). NinjaTrader instrument format: `{BASE} {MM-YY}` (e.g., `MES 06-26`). REST API wraps responses: `{"accounts": [...]}`, `{"positions": [...]}`. Position fields: `marketPosition` (Long/Short), `averagePrice`, `unrealizedProfitLoss`. Config: `CROSSTRADE_SECRET_KEY`, `CROSSTRADE_WEBHOOK_URL`, `RALPH_LIVE_BROKER=crosstrade`. 5 sim accounts: SimRalph-1 through SimRalph-5. SimRalph-1 copy-trades to APEX PA.
+
+16. **Executor Hot-Reload (V4.1)** - The executor polls the DB every 60 seconds for strategy changes (new/disabled/re-enabled). New strategies and IBKR instrument subscriptions are added automatically without restart. State preserved across reloads: pending orders, failure counters, IBKR connection. **After enabling a strategy via dashboard, wait up to 60s** for the executor to pick it up.
+
+17. **Exit Price IBKR Bar Lookup (V4.1)** - When detecting TP/SL exits via CrossTrade, the executor looks up the exit price from IBKR bars. **Always use `strategy.instrument_id`** (e.g., `ES.v.0`) for bar lookup, NOT `live_instrument_id` (e.g., `MES.v.0`). IBKR subscribes to the base instrument only. Using the mini instrument returns empty bars → exit_price=0 → P&L never recorded. Same applies to `_update_position_prices()`.
+
+18. **Monthly Contract Roll (V4.1)** - CrossTrade uses NinjaTrader instrument format `{BASE} {MM-YY}`. Roll logic differs by expiry cycle: **Quarterly** (ES, NQ, YM, RTY): roll after 14th of delivery month. **Monthly** (NG, CL, HG, PL): contract expires ~25th of the month BEFORE delivery — roll after the 25th of the prior month. E.g., NG April delivery expires ~March 27, so after March 25 use NG May (`NG 05-26`).
+
+19. **Base Timeframe Resampling (V4.1)** - IBKR always provides 1m bars. For single-TF strategies with `base_timeframe != "1m"` (e.g., `trend` on 15m), the executor resamples 1m bars to the base timeframe before passing to `generate_signals()`. Without this, a 16/42 EMA crossover runs on 1m data instead of 15m — completely different signals vs backtest.
+
+20. **CrossTrade REST API Filtering (V4.1)** - The `/positions?account=X` and `/orders?account=X` params are **BROKEN** — they return ALL data regardless of account. The executor fetches unfiltered and filters client-side by the `account` field in each response. The `/executions` endpoint does not exist (404). The `cancelallorders` webhook command is **global** — no account/instrument params, cancels ALL orders on ALL accounts.
+
+21. **NinjaTrader Sim Data Subscriptions (V4.1)** - NinjaTrader loads market data on-demand. Sim accounts need an open chart or Market Analyzer for each instrument to activate the data feed. Without it, orders get "Market data unavailable" or "no market data to drive simulation engine." NG is especially prone to dropping its subscription. Keep charts open for all traded instruments.
+
+22. **Strategy Detail Page (V5.1.1)** - `/live/strategy/[id]` shows KPI stats and trade history for a live strategy. Stats computed from `live_positions` (not `live_orders`). The orders endpoint's correlated subquery time-window matching is unreliable — always use positions as the authoritative P&L source. Positions before 2026-03-25 are excluded (pre-V4.0.6 TP/SL bug data). PostgreSQL DECIMAL values arrive as strings in the API response — always wrap in `Number()` or `parseFloat()` before calling `.toFixed()`.
+
+23. **Failure Pause Bug Fix (V4.1)** - The executor's failure pause mechanism (3 consecutive rejections → 30 min cooldown) wasn't working because `_record_order()` was called before the `_consecutive_failures` counter increment. If `_record_order()` threw, the counter never incremented. Fixed 2026-03-31: counter increment moved before `_record_order()`, which is now wrapped in try/except.
+
+24. **Health Check V4.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
 
 ## Deployment
 

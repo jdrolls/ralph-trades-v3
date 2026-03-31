@@ -1,4 +1,4 @@
-# Ralph Trades V5.1 Documentation Index
+# Ralph Trades V5.1.1 Documentation Index
 
 See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
@@ -13,9 +13,9 @@ See [CHANGELOG.md](../CHANGELOG.md) for version history.
 
 ---
 
-## V5.1 Features (Dual-Mode Engine — 2026-03-15)
+## V5.1.1 Features (Dual-Mode Engine — 2026-03-15)
 
-V5.1 decouples eval and PA optimization into independent loops with separate Thompson Sampling bandits, Bayesian optimizers, and winner criteria. 50K accounts. Dashboard worker allocation control.
+V5.1.1 decouples eval and PA optimization into independent loops with separate Thompson Sampling bandits, Bayesian optimizers, and winner criteria. 50K accounts. Dashboard worker allocation control. Includes V5.1.1 fixes for leaderboard scoring, NG contract size, legacy filter, and expandable sections.
 
 | Feature | Description |
 |---------|-------------|
@@ -43,6 +43,23 @@ V5.0 adapted Ralph to Apex Trader Funding's V4.0 rules. Superseded by V5.1's dua
 | **Metals Suspended** | GC, SI, SIL, MGC, HG, PL inactive per Apex rules. 32 active instruments. |
 
 **PRD:** [RALPH_5.0_PRD.md](RALPH_5.0_PRD.md) — V5 specification and Apex 4.0 rule details.
+
+---
+
+## V4.1 Features (CrossTrade Integration — 2026-03-30)
+
+V4.1 replaces Tradovate with CrossTrade for multi-account order execution via cloud-routed webhooks.
+
+| Feature | Description |
+|---------|-------------|
+| **CrossTrade Webhooks** | Semicolon-delimited key=value signal format, static Bearer auth, cloud-routed from any network |
+| **Multi-Account Execution** | 5 sim accounts (SimRalph-1 through SimRalph-5), SimRalph-1 copy-trades to Apex PA |
+| **Hot-Reload** | Executor polls DB every 60s for strategy changes — no restart needed |
+| **Base TF Resampling** | Single-TF strategies with `base_timeframe != "1m"` get proper resampling from IBKR 1m bars |
+| **Monthly Contract Roll** | Correct roll dates for quarterly vs monthly expiry cycles |
+| **Position Reconciliation** | Startup + periodic DB vs NinjaTrader state comparison, orphan cleanup |
+
+**Key files:** `engine/src/crosstrade/` (auth, client, trading), `engine/src/live/executor.py`
 
 ---
 
@@ -458,12 +475,13 @@ systemctl --user restart ralph-api
 | Document | Purpose |
 |----------|---------|
 | [RALPH_5.0_PRD.md](RALPH_5.0_PRD.md) | **V5.0 PRD** — Apex 4.0 rules, scoring, architecture changes |
-| [APEX_INTEGRATION.md](APEX_INTEGRATION.md) | Legacy Apex 3-phase simulation details (pre-V5) |
+| [APEX_INTEGRATION.md](archive/legacy/APEX_INTEGRATION.md) | Legacy Apex 3-phase simulation details (pre-V5, archived) |
 
-### Live Trading (V4.0)
+### Live Trading (V4.0 / V4.1)
 | Document | Purpose |
 |----------|---------|
-| [RUNBOOK.md](RUNBOOK.md) | **V4.0 operations** - Tradovate API, live trading safety, deployment |
+| [RUNBOOK.md](RUNBOOK.md) | **V4.0+ operations** - live trading safety, deployment |
+| [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | CrossTrade integration architecture, VPS services |
 
 ### Planning & Roadmap
 | Document | Purpose |
@@ -540,6 +558,7 @@ Historical documents organized by type:
 |----------|--------|
 | [archive/legacy/AI_AGENT_ONBOARDING.md](archive/legacy/AI_AGENT_ONBOARDING.md) | Replaced by AGENTS.md |
 | [archive/legacy/DEPLOYMENT_STATUS.md](archive/legacy/DEPLOYMENT_STATUS.md) | Merged into RUNBOOK.md |
+| [archive/legacy/APEX_INTEGRATION.md](archive/legacy/APEX_INTEGRATION.md) | Superseded by V5.0 PRD |
 
 ---
 
@@ -555,7 +574,7 @@ docs/
 ├── DATABASE_REFERENCE.md    # Schema reference
 ├── WINNER_MODEL.md          # Winner field definitions
 ├── INFRASTRUCTURE.md        # VPS/Deployment
-├── APEX_INTEGRATION.md      # Apex phases
+├── (APEX_INTEGRATION.md)    # Moved to archive/legacy/
 ├── EXTENDING.md             # Adding strategies
 ├── KNOWN_ISSUES.md          # Bugs and fixes
 ├── PRD_V4.md                # V4.0 product requirements (implemented)

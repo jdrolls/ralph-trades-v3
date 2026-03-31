@@ -2,7 +2,7 @@
 Strategy Executor
 
 The core live trading loop. Loads enabled strategies from the database,
-monitors for signals, and executes trades via Tradovate.
+monitors for signals, and executes trades via CrossTrade (primary) or Tradovate (fallback).
 
 Core Principle: Faithful execution - strategies run exactly as backtested.
 No special handling, no interference, no "improvements."
@@ -10,6 +10,7 @@ No special handling, no interference, no "improvements."
 
 import asyncio
 import logging
+import time as _time_mod
 from dataclasses import dataclass, field
 from datetime import datetime, date, time
 from typing import Optional
@@ -22,12 +23,19 @@ from src.database.models import Winner, Instrument
 from src.live.risk import RiskManager, RiskLimits
 from src.live.session import SessionConfig, get_session_config
 from src.config import MINI_INSTRUMENT_MAP
+from src.tradovate.ibkr_feed import IBKRFeed
+
+# Tradovate imports (kept for fallback)
 from src.tradovate.auth import TradovateAuth
 from src.tradovate.client import TradovateClient
 from src.tradovate.contracts import ContractManager
 from src.tradovate.data import TradovateDataFetcher
-from src.tradovate.ibkr_feed import IBKRFeed
 from src.tradovate.trading import TradovateTrader
+
+# CrossTrade imports
+from src.crosstrade.auth import CrossTradeAuth
+from src.crosstrade.client import CrossTradeClient
+from src.crosstrade.trading import CrossTradeTrader
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +53,7 @@ class LiveStrategy:
     parameters: dict
     sim_account_id: int
     tradovate_account_id: int
+    broker_account_name: str = ""  # CrossTrade: NinjaTrader sim account name (e.g., "SimRalph-1")
     contract_size: float = 1.0
     max_positions: Optional[int] = None
     daily_loss_limit: Optional[float] = None
@@ -80,20 +89,39 @@ class StrategyExecutor:
         tick_interval_ms: int = 1000,
         global_max_positions: int = 10,
         global_daily_loss_limit: float = 5000.0,
+        broker: str = "crosstrade",
     ):
         self.tick_interval = tick_interval_ms / 1000.0
         self.running = False
         self.strategies: list[LiveStrategy] = []
+        self.broker = broker  # "crosstrade" or "tradovate"
 
-        # Tradovate clients
-        self.auth = TradovateAuth()
-        self.client = TradovateClient(self.auth)
-        self.trader = TradovateTrader(self.client)
-        self.contracts = ContractManager(self.client)
-        self.fetcher = TradovateDataFetcher(self.client)  # Kept for fallback/jobs
+        # Broker clients — initialize based on selected broker
+        if self.broker == "crosstrade":
+            self.ct_auth = CrossTradeAuth()
+            self.ct_client = CrossTradeClient(self.ct_auth)
+            self.ct_trader = CrossTradeTrader(self.ct_client)
+            log.info("broker_selected: crosstrade (webhook + REST)")
+            # Tradovate still needed for contract resolution (contract IDs)
+            # and as a fallback — but not for order execution
+            self.auth = TradovateAuth()
+            self.client = TradovateClient(self.auth)
+            self.trader = TradovateTrader(self.client)
+            self.contracts = ContractManager(self.client)
+        else:
+            self.ct_auth = None
+            self.ct_client = None
+            self.ct_trader = None
+            self.auth = TradovateAuth()
+            self.client = TradovateClient(self.auth)
+            self.trader = TradovateTrader(self.client)
+            self.contracts = ContractManager(self.client)
+            log.info("broker_selected: tradovate")
+
+        self.fetcher = TradovateDataFetcher(TradovateClient(TradovateAuth()))  # Kept for data jobs
 
         # V4.0.5: IBKR market data — replaces Tradovate WebSocket for live bar data
-        # IBKR provides data only; Tradovate handles order execution
+        # IBKR provides data only; broker handles order execution
         self.md_feed = IBKRFeed()
         self._md_feed_task: Optional[asyncio.Task] = None
 
@@ -106,6 +134,9 @@ class StrategyExecutor:
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
         self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
 
+        # Strategy type name cache (populated in load_strategies)
+        self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
+
         # Risk manager
         self.risk = RiskManager(
             RiskLimits(
@@ -117,6 +148,10 @@ class StrategyExecutor:
         # Strategy modules (lazy loaded)
         self._strategy_modules: dict[str, object] = {}
 
+        # Hot-reload: check for strategy changes every 60s
+        self._last_reload_check: float = 0.0
+        self._reload_interval: float = 60.0
+
     async def load_strategies(self) -> None:
         """Load enabled strategies from database."""
         from sqlalchemy import text
@@ -126,13 +161,15 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.winner_id, w.strategy_type_id, w.instrument_id,
                            w.parameters, ls.sim_account_id, sa.tradovate_account_id,
+                           COALESCE(sa.broker_account_name, sa.name) as broker_account_name,
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
                            ls.total_pnl, ls.last_trade_date, i.point_value,
-                           i.tick_value
+                           i.tick_value, st.name as strategy_name
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
+                    JOIN strategy_types st ON st.id = w.strategy_type_id
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     JOIN instruments i ON i.id = w.instrument_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -171,6 +208,7 @@ class StrategyExecutor:
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
                 tradovate_account_id=int(row.tradovate_account_id),
+                broker_account_name=row.broker_account_name or "",
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
@@ -217,19 +255,127 @@ class StrategyExecutor:
                     )
                     continue
 
-            # Resolve Tradovate contract ID and symbol (use translated instrument if applicable)
+            # Resolve contract ID and symbol
             resolve_instrument = strat.live_instrument_id or strat.instrument_id
-            contract_id, contract_symbol = await self.contracts.get_contract_id_and_symbol(resolve_instrument)
-            strat.contract_id = contract_id
-            strat.contract_symbol = contract_symbol
-            log.info(
-                "contract_resolved: strategy_id=%d instrument=%s contract_id=%s symbol=%s",
-                strat.id, resolve_instrument, contract_id, contract_symbol,
-            )
+            if self.broker == "crosstrade":
+                # CrossTrade uses base symbol — NinjaTrader resolves front-month
+                strat.contract_symbol = resolve_instrument.replace(".v.0", "")
+                strat.contract_id = 0  # Not used for CrossTrade
+                log.info(
+                    "contract_resolved_crosstrade: strategy_id=%d instrument=%s nt_symbol=%s account=%s",
+                    strat.id, resolve_instrument, strat.contract_symbol, strat.broker_account_name,
+                )
+            else:
+                # Tradovate needs numeric contract ID from API
+                contract_id, contract_symbol = await self.contracts.get_contract_id_and_symbol(resolve_instrument)
+                strat.contract_id = contract_id
+                strat.contract_symbol = contract_symbol
+                log.info(
+                    "contract_resolved_tradovate: strategy_id=%d instrument=%s contract_id=%s symbol=%s",
+                    strat.id, resolve_instrument, contract_id, contract_symbol,
+                )
 
             self.strategies.append(strat)
+            self._strategy_names[row.strategy_type_id] = row.strategy_name
 
         log.info("strategies_loaded: count=%d", len(self.strategies))
+
+    async def _maybe_reload_strategies(self) -> None:
+        """Check if enabled strategies changed in DB and reload if needed."""
+        from sqlalchemy import text
+
+        with get_db() as db:
+            rows = db.execute(
+                text("""
+                    SELECT ls.id
+                    FROM live_strategies ls
+                    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                    WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
+                """)
+            ).fetchall()
+
+        db_ids = {row.id for row in rows}
+        current_ids = {s.id for s in self.strategies}
+
+        if db_ids == current_ids:
+            return  # No change
+
+        added = db_ids - current_ids
+        removed = current_ids - db_ids
+        log.info(
+            "strategy_change_detected: added=%s removed=%s",
+            sorted(added) if added else "none",
+            sorted(removed) if removed else "none",
+        )
+
+        await self._reload_strategies()
+
+    async def _reload_strategies(self) -> None:
+        """Reload strategies from DB while preserving in-flight state."""
+        # Snapshot state to preserve
+        saved_pending = list(self._pending_orders)
+        saved_failures = dict(self._consecutive_failures)
+        saved_pauses = dict(self._failure_pause_until)
+        old_instruments = {s.instrument_id for s in self.strategies}
+
+        # Rebuild strategy list from DB
+        await self.load_strategies()
+
+        new_strategy_map = {s.id: s for s in self.strategies}
+
+        # Restore pending orders — update strategy references
+        restored_pending = []
+        for pending in saved_pending:
+            old_strat = pending["strategy"]
+            new_strat = new_strategy_map.get(old_strat.id)
+            if new_strat:
+                pending["strategy"] = new_strat
+                restored_pending.append(pending)
+            else:
+                # Strategy was disabled but has in-flight order — keep monitoring
+                log.warning(
+                    "reload_orphaned_pending: strategy_id=%d order_db_id=%d — keeping for fill resolution",
+                    old_strat.id, pending.get("order_db_id", 0),
+                )
+                restored_pending.append(pending)
+        self._pending_orders = restored_pending
+
+        # Restore failure tracking
+        for sid, count in saved_failures.items():
+            if sid in new_strategy_map:
+                self._consecutive_failures[sid] = count
+        for sid, until in saved_pauses.items():
+            if sid in new_strategy_map:
+                self._failure_pause_until[sid] = until
+
+        # Update IBKR instrument subscriptions
+        new_instruments = {s.instrument_id for s in self.strategies}
+        to_add = new_instruments - old_instruments
+        to_remove = old_instruments - new_instruments
+
+        for inst_id in to_add:
+            ok = await self.md_feed.subscribe_instrument(inst_id)
+            if ok:
+                log.info("reload_instrument_subscribed: %s", inst_id)
+            else:
+                log.error("reload_instrument_subscribe_failed: %s", inst_id)
+
+        for inst_id in to_remove:
+            # Only unsubscribe if no remaining strategy uses this instrument
+            still_used = any(s.instrument_id == inst_id for s in self.strategies)
+            if not still_used:
+                self.md_feed.unsubscribe_instrument(inst_id)
+                log.info("reload_instrument_unsubscribed: %s", inst_id)
+
+        log.info(
+            "strategies_reloaded: total=%d added_instruments=%s removed_instruments=%s",
+            len(self.strategies),
+            sorted(to_add) if to_add else "none",
+            sorted(to_remove) if to_remove else "none",
+        )
+
+        # Reconcile positions after reload
+        await self._reconcile_positions()
 
     def _get_strategy_module(self, strategy_type_id: str):
         """Lazy-load a strategy module."""
@@ -294,8 +440,16 @@ class StrategyExecutor:
         # V4.0.6: Build multi-timeframe data when strategy requires it.
         # The backtester (main.py) passes a dict {"1m": df_1m, "15m": df_15m}
         # for MTF strategies. Without this, the 15m HTF filter is never applied.
+        #
+        # V4.1: Also resample for single-TF strategies with base_timeframe != "1m".
+        # The backtester fetches data at the base_timeframe directly, but the live
+        # executor always receives 1m bars from IBKR. If a strategy's base_timeframe
+        # is "15m", we must resample before passing to generate_signals.
+        base_tf = strategy.parameters.get("base_timeframe", "1m")
         data = df  # Default: single DataFrame for single-timeframe strategies
+
         if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
+            # Multi-timeframe strategy (e.g., trend_mtf): pass dict of DataFrames
             data = {"1m": df}
             for tf in module.required_timeframes:
                 if tf == "1m":
@@ -309,6 +463,14 @@ class StrategyExecutor:
                             "resampled_bars: instrument=%s timeframe=%s bars=%d",
                             strategy.instrument_id, tf, len(resampled),
                         )
+        elif base_tf != "1m":
+            # Single-TF strategy with non-1m base (e.g., trend on 15m):
+            # resample 1m bars to match what the backtester would provide
+            offset = self._TF_TO_OFFSET.get(base_tf)
+            if offset:
+                data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                if data.empty or len(data) < 50:
+                    return None
 
         # Run strategy's generate_signals method (same as backtest)
         try:
@@ -334,11 +496,7 @@ class StrategyExecutor:
         return None
 
     async def execute_signal(self, strategy: LiveStrategy, signal: dict) -> None:
-        """Execute a trading signal."""
-        if strategy.contract_id is None:
-            log.error("no_contract_id: strategy_id=%d", strategy.id)
-            return
-
+        """Execute a trading signal via the selected broker."""
         action = signal["action"]
         # V4.0.4: Use translated quantity if available (fractional → mini)
         quantity = strategy.live_quantity or int(strategy.contract_size)
@@ -351,45 +509,43 @@ class StrategyExecutor:
         tp_ticks = int(strategy.parameters.get("tp_ticks", 0))
         sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
 
+        # Resolve instrument for order placement (mini-translated if applicable)
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+
         log.info(
-            "executing_signal: strategy_id=%d instrument=%s action=%s quantity=%d tp_ticks=%d sl_ticks=%d reason=%s",
-            strategy.id,
-            strategy.instrument_id,
-            action,
-            quantity,
-            tp_ticks,
-            sl_ticks,
-            signal["reason"],
+            "executing_signal: strategy_id=%d instrument=%s action=%s quantity=%d tp_ticks=%d sl_ticks=%d reason=%s broker=%s",
+            strategy.id, instrument, action, quantity, tp_ticks, sl_ticks,
+            signal["reason"], self.broker,
         )
 
-        if tp_ticks > 0 and sl_ticks > 0:
-            # Convert ticks to points: Tradovate bracket API expects point distances,
-            # but Ralph backtester stores TP/SL as tick counts.
-            # e.g., ES/MES: 16 ticks * 0.25 tick_size = 4.0 points
-            tp_points = tp_ticks * strategy.tick_size
-            sl_points = sl_ticks * strategy.tick_size
-            log.info(
-                "tick_to_point_conversion: tp_ticks=%d sl_ticks=%d tick_size=%f tp_points=%f sl_points=%f",
-                tp_ticks, sl_ticks, strategy.tick_size, tp_points, sl_points,
-            )
-            result = await self.trader.place_bracket(
-                account_id=strategy.tradovate_account_id,
-                contract_id=strategy.contract_id,
-                action=action,
-                quantity=quantity,
-                take_profit_points=tp_points,
-                stop_loss_points=sl_points,
-                symbol=strategy.contract_symbol,
-            )
+        if self.broker == "crosstrade":
+            result = await self._execute_crosstrade(strategy, action, quantity, tp_ticks, sl_ticks, instrument)
         else:
-            result = await self.trader.place_order(
-                account_id=strategy.tradovate_account_id,
-                contract_id=strategy.contract_id,
-                action=action,
-                order_type="Market",
-                quantity=quantity,
-                symbol=strategy.contract_symbol,
+            result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
+
+        # Check for rejection
+        if getattr(result, "status", "") == "Rejected":
+            log.error(
+                "order_rejected: strategy_id=%d error=%s",
+                strategy.id, getattr(result, "error", "unknown"),
             )
+            # Count rejections toward failure pause BEFORE _record_order
+            # (which can throw on DB errors, preventing the counter from incrementing)
+            import time as _time
+            count = self._consecutive_failures.get(strategy.id, 0) + 1
+            self._consecutive_failures[strategy.id] = count
+            if count >= 3:
+                pause_until = _time.time() + 1800  # 30 min pause
+                self._failure_pause_until[strategy.id] = pause_until
+                log.warning(
+                    "failure_pause_activated: strategy_id=%d failures=%d paused_until=%s",
+                    strategy.id, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
+                )
+            try:
+                self._record_order(strategy, signal, result)
+            except Exception as e:
+                log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            return
 
         # Update state
         if action == "Buy":
@@ -408,14 +564,16 @@ class StrategyExecutor:
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
-        if order_id and order_db_id:
+        if order_db_id:
             self._pending_orders.append({
                 "order_db_id": order_db_id,
-                "tradovate_order_id": order_id,
+                "tradovate_order_id": order_id,  # 0 for CrossTrade webhook
                 "strategy": strategy,
                 "action": action,
                 "quantity": quantity,
                 "placed_at": datetime.utcnow(),
+                "broker": self.broker,
+                "instrument": instrument,
             })
 
         # Send Telegram notification
@@ -444,10 +602,15 @@ class StrategyExecutor:
         action = signal["action"]
         emoji = "\U0001f7e2" if action == "Buy" else "\U0001f534"
 
+        # Resolve human-readable strategy name
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        account = strategy.broker_account_name or f"account-{strategy.sim_account_id}"
+
         msg = (
             f"{emoji} <b>Ralph Trade Executed</b>\n\n"
             f"<b>{action} {quantity}x {instrument}</b>\n"
-            f"Strategy: {strategy.strategy_type_id} (id={strategy.id})\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Account: {account}\n"
             f"TP: {tp_ticks} ticks | SL: {sl_ticks} ticks\n"
             f"Status: {order_status}\n"
             f"Reason: {signal.get('reason', '')}"
@@ -461,6 +624,65 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_notify_failed: %s", str(e))
+
+    async def _execute_crosstrade(
+        self, strategy: LiveStrategy, action: str, quantity: int,
+        tp_ticks: int, sl_ticks: int, instrument: str,
+    ):
+        """Execute via CrossTrade webhook. TP/SL in ticks — no conversion needed."""
+        if tp_ticks > 0 and sl_ticks > 0:
+            return await self.ct_trader.place_bracket(
+                account_name=strategy.broker_account_name,
+                instrument_id=instrument,
+                action=action,
+                quantity=quantity,
+                tp_ticks=tp_ticks,
+                sl_ticks=sl_ticks,
+            )
+        else:
+            return await self.ct_trader.place_order(
+                account_name=strategy.broker_account_name,
+                instrument_id=instrument,
+                action=action,
+                order_type="MARKET",
+                quantity=quantity,
+            )
+
+    async def _execute_tradovate(
+        self, strategy: LiveStrategy, action: str, quantity: int,
+        tp_ticks: int, sl_ticks: int,
+    ):
+        """Execute via Tradovate API. Converts ticks to points."""
+        if strategy.contract_id is None:
+            log.error("no_contract_id: strategy_id=%d", strategy.id)
+            from src.tradovate.trading import OrderResult
+            return OrderResult(order_id=0, status="Rejected", error="No contract ID")
+
+        if tp_ticks > 0 and sl_ticks > 0:
+            tp_points = tp_ticks * strategy.tick_size
+            sl_points = sl_ticks * strategy.tick_size
+            log.info(
+                "tick_to_point_conversion: tp_ticks=%d sl_ticks=%d tick_size=%f tp_points=%f sl_points=%f",
+                tp_ticks, sl_ticks, strategy.tick_size, tp_points, sl_points,
+            )
+            return await self.trader.place_bracket(
+                account_id=strategy.tradovate_account_id,
+                contract_id=strategy.contract_id,
+                action=action,
+                quantity=quantity,
+                take_profit_points=tp_points,
+                stop_loss_points=sl_points,
+                symbol=strategy.contract_symbol,
+            )
+        else:
+            return await self.trader.place_order(
+                account_id=strategy.tradovate_account_id,
+                contract_id=strategy.contract_id,
+                action=action,
+                order_type="Market",
+                quantity=quantity,
+                symbol=strategy.contract_symbol,
+            )
 
     def _save_strategy_state(self, strategy: LiveStrategy) -> None:
         """Persist strategy runtime state to database."""
@@ -520,11 +742,10 @@ class StrategyExecutor:
             return row[0] if row else None
 
     async def _check_fills(self) -> None:
-        """Check Tradovate for fill status using orderStrategy + fills APIs.
+        """Check broker for fill status.
 
-        Uses strategy status as primary detection (no race condition — status
-        persists even after position closes), with fills API for actual prices.
-        Also recovers stuck orders from DB after executor restart.
+        CrossTrade: Uses REST API position queries + IBKR bar data for fill detection.
+        Tradovate: Uses orderStrategy + fills APIs (original V4.0.5 logic).
         """
         import time as _time
 
@@ -532,6 +753,12 @@ class StrategyExecutor:
         if now - self._last_fill_check < self._fill_check_interval:
             return
         self._last_fill_check = now
+
+        if self.broker == "crosstrade":
+            await self._check_fills_crosstrade()
+            return
+
+        # === Tradovate fill checking (original logic) ===
 
         # Collect all account IDs from strategies
         account_ids = {s.tradovate_account_id for s in self.strategies}
@@ -931,8 +1158,8 @@ class StrategyExecutor:
                 continue
 
             # Get current price from IBKR feed
-            instrument = strategy.live_instrument_id or strategy.instrument_id
-            bars = self.md_feed.get_bars(instrument, limit=1)
+            # Use base instrument_id (ES.v.0) — IBKR subscribes to base, not mini (MES.v.0)
+            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
             if bars.empty:
                 continue
 
@@ -953,6 +1180,135 @@ class StrategyExecutor:
                     """),
                     {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
                 )
+
+    async def _check_fills_crosstrade(self) -> None:
+        """Check CrossTrade positions via REST API for fill detection.
+
+        CrossTrade webhook is fire-and-forget (no order IDs). Fill detection
+        uses a simpler approach:
+        1. For strategies with current_position != 0 (we think we're in a trade):
+           - Check CrossTrade REST /positions for the account+instrument
+           - If position gone → TP/SL hit, close with IBKR bar price
+        2. For strategies where we just sent an order (pending):
+           - Check if CrossTrade now shows a position → entry fill confirmed
+        """
+        # Check pending orders — did entries fill?
+        resolved = []
+        for pending in self._pending_orders:
+            strategy = pending["strategy"]
+            if not strategy:
+                resolved.append(pending)
+                continue
+
+            instrument = pending.get("instrument", strategy.instrument_id)
+            base_symbol = instrument.replace(".v.0", "")
+
+            # Check CrossTrade positions for this account
+            try:
+                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+            except Exception as e:
+                log.debug("ct_fill_check_error: %s", str(e))
+                continue
+
+            # Look for a matching position
+            has_position = False
+            fill_price = 0.0
+            for pos in ct_positions:
+                pos_instrument = pos.instrument.replace(" ", "").split(" ")[0]  # Strip month codes
+                # Match base symbol (CrossTrade may return "ES 06-26" or just "ES")
+                if pos_instrument.startswith(base_symbol) or base_symbol.startswith(pos_instrument):
+                    has_position = True
+                    fill_price = pos.avg_price
+                    break
+
+            if has_position and fill_price > 0:
+                log.info(
+                    "ct_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f",
+                    strategy.id, instrument, fill_price,
+                )
+                # Update order status
+                self._update_order_fill(
+                    pending["order_db_id"],
+                    fill_price=fill_price,
+                    quantity=pending["quantity"],
+                )
+                self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
+                self._create_position(strategy, pending, fill_price)
+
+                # Reset failure counter
+                self._consecutive_failures[strategy.id] = 0
+                resolved.append(pending)
+
+            else:
+                # Check if order was placed long enough ago to consider it failed
+                elapsed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
+                if elapsed > 60:
+                    # 60s without a fill — likely the webhook was received but NinjaTrader
+                    # couldn't fill (market closed, instrument unavailable, etc.)
+                    # Use IBKR price as approximate fill for sim accounts
+                    bars = self.md_feed.get_bars(instrument, limit=1)
+                    if not bars.empty:
+                        approx_price = float(bars.iloc[-1]["Close"])
+                        log.info(
+                            "ct_fill_assumed: strategy_id=%d instrument=%s approx_price=%.2f (no CT position after 60s)",
+                            strategy.id, instrument, approx_price,
+                        )
+                        self._update_order_fill(
+                            pending["order_db_id"],
+                            fill_price=approx_price,
+                            quantity=pending["quantity"],
+                        )
+                        self._record_fill(pending["order_db_id"], approx_price, pending["quantity"])
+                        self._create_position(strategy, pending, approx_price)
+                        resolved.append(pending)
+
+        for p in resolved:
+            if p in self._pending_orders:
+                self._pending_orders.remove(p)
+
+        # Check for TP/SL exits — strategies where we have a position
+        for strategy in self.strategies:
+            if strategy.current_position == 0:
+                continue
+
+            # Skip strategies with pending orders (still waiting for entry fill)
+            if any(p["strategy"].id == strategy.id for p in self._pending_orders if p["strategy"]):
+                continue
+
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            base_symbol = instrument.replace(".v.0", "")
+
+            try:
+                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+            except Exception:
+                continue
+
+            # Check if position still exists on CrossTrade/NinjaTrader
+            still_open = False
+            for pos in ct_positions:
+                pos_instrument = pos.instrument.replace(" ", "").split(" ")[0]
+                if pos_instrument.startswith(base_symbol) or base_symbol.startswith(pos_instrument):
+                    still_open = True
+                    break
+
+            if not still_open:
+                # Position gone — TP or SL hit. Get exit price from IBKR bars.
+                # Use base instrument_id (ES.v.0) for bar lookup, not live_instrument_id (MES.v.0),
+                # because IBKR subscribes to the base instrument only.
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+
+                log.info(
+                    "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.2f",
+                    strategy.id, strategy.current_position, exit_price,
+                )
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price)
+                strategy.current_position = 0
+                self._save_strategy_state(strategy)
+
+        # Update prices for all open positions
+        await self._update_position_prices()
 
     def _close_position(self, strategy: LiveStrategy, exit_price: float) -> None:
         """Close an open position and calculate realized P&L."""
@@ -997,6 +1353,82 @@ class StrategyExecutor:
                 strategy.id, entry_price, exit_price, realized_pnl,
             )
 
+    async def _reconcile_positions(self) -> None:
+        """Reconcile DB position state with actual NinjaTrader positions.
+
+        Runs at startup and after hot-reload. For each strategy, compares the
+        DB's current_position with what CrossTrade reports. Resolves mismatches
+        by trusting NinjaTrader as the source of truth.
+        """
+        if self.broker != "crosstrade":
+            return
+
+        from sqlalchemy import text
+
+        for strategy in self.strategies:
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            base_symbol = instrument.replace(".v.0", "")
+
+            try:
+                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+            except Exception as e:
+                log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
+                continue
+
+            # Find matching position on NinjaTrader
+            nt_pos = 0
+            nt_price = 0.0
+            for pos in ct_positions:
+                pos_inst = pos.instrument.replace(" ", "").split(" ")[0]
+                if pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst):
+                    nt_pos = pos.net_pos
+                    nt_price = pos.avg_price
+                    break
+
+            db_pos = strategy.current_position
+
+            if db_pos == nt_pos:
+                continue  # In sync
+
+            log.warning(
+                "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
+                strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
+            )
+
+            if db_pos != 0 and nt_pos == 0:
+                # DB thinks we have a position but NinjaTrader is flat
+                # Close the DB position (manual close or bracket filled)
+                log.info("reconcile_closing_db_position: strategy_id=%d db_pos=%d", strategy.id, db_pos)
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price)
+                strategy.current_position = 0
+                self._save_strategy_state(strategy)
+
+            elif db_pos == 0 and nt_pos != 0:
+                # NinjaTrader has a position but DB thinks we're flat
+                # This is an orphan position — flatten it on NinjaTrader
+                log.warning(
+                    "reconcile_flattening_orphan: strategy_id=%d account=%s nt_pos=%d",
+                    strategy.id, strategy.broker_account_name, nt_pos,
+                )
+                try:
+                    await self.ct_trader.flatten_position(strategy.broker_account_name, instrument)
+                except Exception as e:
+                    log.error("reconcile_flatten_failed: %s", str(e))
+
+            elif db_pos != 0 and nt_pos != 0 and db_pos != nt_pos:
+                # Both have positions but they disagree — trust NinjaTrader
+                log.warning(
+                    "reconcile_position_mismatch: strategy_id=%d db=%d nt=%d — trusting NinjaTrader",
+                    strategy.id, db_pos, nt_pos,
+                )
+                strategy.current_position = nt_pos
+                self._save_strategy_state(strategy)
+
+        log.info("position_reconciliation_complete")
+
     async def run(self) -> None:
         """Main execution loop."""
         self.running = True
@@ -1020,7 +1452,11 @@ class StrategyExecutor:
         # Wait briefly for IBKR to connect and load historical bars
         await asyncio.sleep(5)
 
+        # V4.1: Reconcile DB position state with actual NinjaTrader positions
+        await self._reconcile_positions()
+
         last_daily_reset = datetime.now(ET).date()
+        self._last_reload_check = _time_mod.monotonic()
 
         while self.running:
             try:
@@ -1041,6 +1477,15 @@ class StrategyExecutor:
                 # V4.0.5: Check for fills and update positions/P&L
                 await self._check_fills()
 
+                # V4.1: Hot-reload strategies from DB (picks up new/disabled strategies)
+                now = _time_mod.monotonic()
+                if now - self._last_reload_check > self._reload_interval:
+                    self._last_reload_check = now
+                    try:
+                        await self._maybe_reload_strategies()
+                    except Exception as e:
+                        log.error("strategy_reload_error: %s", str(e))
+
                 for strategy in self.strategies:
                     # Check session
                     if strategy.session and not strategy.session.can_enter():
@@ -1059,10 +1504,16 @@ class StrategyExecutor:
                             bars = self.md_feed.get_bars(instrument, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
 
-                            await self.trader.flatten_position(
-                                strategy.tradovate_account_id,
-                                strategy.contract_id,
-                            )
+                            if self.broker == "crosstrade":
+                                await self.ct_trader.flatten_position(
+                                    strategy.broker_account_name,
+                                    instrument,
+                                )
+                            else:
+                                await self.trader.flatten_position(
+                                    strategy.tradovate_account_id,
+                                    strategy.contract_id,
+                                )
                             # Close position in DB with realized P&L
                             if exit_price > 0:
                                 self._close_position(strategy, exit_price)
@@ -1112,6 +1563,8 @@ class StrategyExecutor:
         await self.md_feed.stop()
         if self._md_feed_task:
             self._md_feed_task.cancel()
+        if self.ct_client:
+            await self.ct_client.close()
         await self.client.close()
         log.info("executor_stopped")
 
@@ -1124,11 +1577,13 @@ async def start_executor():
     tick_interval = getattr(settings, "ralph_live_tick_interval_ms", 1000)
     max_positions = getattr(settings, "ralph_live_max_global_positions", 10)
     daily_limit = getattr(settings, "ralph_live_global_daily_loss_limit", 5000)
+    broker = getattr(settings, "ralph_live_broker", "crosstrade")
 
     executor = StrategyExecutor(
         tick_interval_ms=tick_interval,
         global_max_positions=max_positions,
         global_daily_loss_limit=daily_limit,
+        broker=broker,
     )
 
     await executor.run()

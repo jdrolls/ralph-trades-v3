@@ -1,0 +1,250 @@
+"""
+CrossTrade REST API Client
+
+Wraps CrossTrade HTTP calls with:
+- Bearer token auth (static secret key)
+- Rate limiting
+- Retry with exponential backoff
+- Webhook fallback for order placement
+"""
+
+import asyncio
+import logging
+import time
+from typing import Any, Optional
+
+import httpx
+
+from src.crosstrade.auth import CrossTradeAuth
+
+log = logging.getLogger(__name__)
+
+# Conservative rate limit
+MAX_REQUESTS_PER_MINUTE = 60
+REQUEST_INTERVAL = 60.0 / MAX_REQUESTS_PER_MINUTE
+
+
+class CrossTradeClient:
+    """HTTP client for CrossTrade REST API and webhook."""
+
+    def __init__(self, auth: Optional[CrossTradeAuth] = None):
+        self.auth = auth or CrossTradeAuth()
+        self._last_request_time = 0.0
+        self._request_count = 0
+        self._minute_start = 0.0
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(timeout=30)
+        return self._client
+
+    async def close(self) -> None:
+        if self._client and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    async def _rate_limit(self) -> None:
+        """Enforce rate limiting."""
+        now = time.time()
+        if now - self._minute_start >= 60:
+            self._request_count = 0
+            self._minute_start = now
+
+        if self._request_count >= MAX_REQUESTS_PER_MINUTE:
+            wait = 60 - (now - self._minute_start)
+            if wait > 0:
+                log.debug("rate_limit_waiting: wait_seconds=%s", round(wait, 1))
+                await asyncio.sleep(wait)
+                self._request_count = 0
+                self._minute_start = time.time()
+
+        elapsed = now - self._last_request_time
+        if elapsed < REQUEST_INTERVAL:
+            await asyncio.sleep(REQUEST_INTERVAL - elapsed)
+
+        self._last_request_time = time.time()
+        self._request_count += 1
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        max_retries: int = 3,
+        **kwargs: Any,
+    ) -> Any:
+        """Make an authenticated REST API request with retry logic."""
+        url = f"{self.auth.base_url}{path}"
+
+        for attempt in range(max_retries):
+            await self._rate_limit()
+
+            token = await self.auth.get_token()
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                **kwargs.pop("headers", {}),
+            }
+
+            client = await self._get_client()
+
+            try:
+                resp = await client.request(method, url, headers=headers, **kwargs)
+
+                if resp.status_code == 401:
+                    log.error("crosstrade_auth_failed: check CROSSTRADE_SECRET_KEY")
+                    raise CrossTradeAPIError("Authentication failed — invalid secret key")
+
+                if resp.status_code == 429:
+                    retry_after = int(resp.headers.get("Retry-After", 5))
+                    log.warning("crosstrade_rate_limited: retry_after=%d", retry_after)
+                    await asyncio.sleep(retry_after)
+                    continue
+
+                resp.raise_for_status()
+
+                # Some endpoints may return empty body
+                if resp.status_code == 204 or not resp.content:
+                    return {}
+                return resp.json()
+
+            except httpx.HTTPStatusError as e:
+                try:
+                    body = e.response.text[:500]
+                except Exception:
+                    body = "<unreadable>"
+                log.error(
+                    "crosstrade_api_error: status=%d path=%s body=%s",
+                    e.response.status_code, path, body,
+                )
+                if attempt < max_retries - 1 and e.response.status_code >= 500:
+                    wait = 2 ** (attempt + 1)
+                    log.warning(
+                        "crosstrade_retrying: status=%d wait=%d attempt=%d",
+                        e.response.status_code, wait, attempt,
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                raise CrossTradeAPIError(
+                    f"CrossTrade API error {e.response.status_code}: {body}"
+                )
+
+            except (httpx.ConnectError, httpx.ReadTimeout) as e:
+                if attempt < max_retries - 1:
+                    wait = 2 ** (attempt + 1)
+                    log.warning(
+                        "crosstrade_connection_error: error=%s wait=%d attempt=%d",
+                        str(e), wait, attempt,
+                    )
+                    await asyncio.sleep(wait)
+                    continue
+                raise CrossTradeAPIError(f"Connection failed after {max_retries} retries: {str(e)}")
+
+        raise CrossTradeAPIError(f"Request failed after {max_retries} retries: {path}")
+
+    async def get(self, path: str, **kwargs: Any) -> Any:
+        """HTTP GET."""
+        return await self._request("GET", path, **kwargs)
+
+    async def post(self, path: str, **kwargs: Any) -> Any:
+        """HTTP POST."""
+        return await self._request("POST", path, **kwargs)
+
+    async def delete(self, path: str, **kwargs: Any) -> Any:
+        """HTTP DELETE."""
+        return await self._request("DELETE", path, **kwargs)
+
+    async def put(self, path: str, **kwargs: Any) -> Any:
+        """HTTP PUT."""
+        return await self._request("PUT", path, **kwargs)
+
+    # -- Webhook-based signal sending --
+
+    async def send_webhook(self, signal_text: str) -> dict:
+        """Send a semicolon-delimited signal via CrossTrade webhook.
+
+        The signal_text should already include 'key={secret};' prefix
+        (built by CrossTradeTrader._build_signal).
+
+        Args:
+            signal_text: Semicolon-delimited signal (e.g., "key=xxx;command=place;account=SimRalph-1;...")
+        """
+        if not self.auth.webhook_url:
+            raise CrossTradeAPIError("No webhook URL configured — set CROSSTRADE_WEBHOOK_URL")
+
+        client = await self._get_client()
+        try:
+            resp = await client.post(
+                self.auth.webhook_url,
+                content=signal_text,
+                headers={"Content-Type": "text/plain"},
+                timeout=15,
+            )
+            # CrossTrade returns 200 even on errors — check response body
+            try:
+                result = resp.json()
+            except Exception:
+                result = {"status": "sent", "response": resp.text}
+
+            # Check for error in response
+            if isinstance(result, dict) and result.get("error"):
+                log.error("crosstrade_webhook_error_response: %s", result["error"])
+                # Don't raise — let caller handle the error field
+
+            return result
+        except httpx.HTTPStatusError as e:
+            log.error("crosstrade_webhook_http_error: status=%d", e.response.status_code)
+            raise CrossTradeAPIError(f"Webhook HTTP error {e.response.status_code}")
+        except Exception as e:
+            log.error("crosstrade_webhook_error: %s", str(e))
+            raise CrossTradeAPIError(f"Webhook send failed: {str(e)}")
+
+    # -- Convenience methods (REST API) --
+
+    async def get_accounts(self) -> list[dict]:
+        """List all NinjaTrader accounts visible to CrossTrade."""
+        result = await self.get("/accounts")
+        # Response format: {"accounts": [...], "success": true}
+        if isinstance(result, dict) and "accounts" in result:
+            return result["accounts"]
+        return result if isinstance(result, list) else []
+
+    async def get_positions(self, account: Optional[str] = None) -> list[dict]:
+        """Get open positions, optionally filtered by account name."""
+        if account:
+            result = await self.get(f"/positions?account={account}")
+        else:
+            result = await self.get("/positions")
+        # Response format: {"positions": [...], "count": N, "success": true}
+        if isinstance(result, dict) and "positions" in result:
+            return result["positions"]
+        return result if isinstance(result, list) else []
+
+    async def get_orders(self, account: Optional[str] = None) -> list[dict]:
+        """Get active orders."""
+        if account:
+            result = await self.get(f"/orders?account={account}")
+        else:
+            result = await self.get("/orders")
+        if isinstance(result, dict) and "orders" in result:
+            return result["orders"]
+        return result if isinstance(result, list) else []
+
+    async def get_order_status(self, order_id: str) -> dict:
+        """Get status of a specific order."""
+        return await self.get(f"/orders/{order_id}/status")
+
+    async def get_executions(self, account: Optional[str] = None) -> list[dict]:
+        """Get recent executions (fills)."""
+        if account:
+            result = await self.get(f"/executions?account={account}")
+        else:
+            result = await self.get("/executions")
+        if isinstance(result, dict) and "executions" in result:
+            return result["executions"]
+        return result if isinstance(result, list) else []
+
+
+class CrossTradeAPIError(Exception):
+    """Raised when a CrossTrade API request fails."""
+    pass

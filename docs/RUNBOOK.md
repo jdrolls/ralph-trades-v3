@@ -1296,3 +1296,109 @@ python ../scripts/retrospective_contract_sizing.py --limit 5000 --workers 5
 | trend | 4 |
 | orb | 3 |
 | **Total** | **20** |
+
+---
+
+## V4.1 Live Trading Operations
+
+### Live Executor Management
+```bash
+# Live executor is SYSTEM-LEVEL (requires sudo)
+sudo systemctl restart ralph-live
+sudo systemctl status ralph-live  # requires tty — use ps instead over SSH
+
+# Check executor process
+ps aux | grep 'src.live' | grep -v grep
+
+# View logs
+tail -f ~/live/ralph-trades-v3/engine/live-executor.log
+
+# Check recent signals and rejections
+grep 'executing_signal\|order_rejected' ~/live/ralph-trades-v3/engine/live-executor.log | tail -20
+```
+
+### CrossTrade Troubleshooting
+
+CrossTrade is the primary order execution broker (V4.1). Webhook-based, cloud-routed.
+
+**Test CrossTrade connectivity:**
+```bash
+# Check API (should return 200 with positions array)
+source ~/live/ralph-trades-v3/engine/.env
+curl -s 'https://app.crosstrade.io/v1/api/positions' \
+  -H "Authorization: Bearer $CROSSTRADE_SECRET_KEY"
+```
+
+**Common issues:**
+- `"Market data unavailable for '{INSTRUMENT}'"` — NinjaTrader needs an open chart for that instrument. Open a chart in the NinjaTrader sim account.
+- DNS resolution failures — transient VPS networking issue. Executor auto-retries with backoff.
+- `?account=` filter is BROKEN on CrossTrade REST API — executor filters client-side. Don't rely on server filtering.
+- `cancelallorders` webhook command is GLOBAL — cancels ALL orders on ALL accounts, not per-account.
+
+**Webhook format (semicolon-delimited key=value):**
+```
+key={secret};command=place;account=SimRalph-1;instrument=MES 06-26;action=buy;qty=1;order_type=market;tif=day;take_profit=16ticks;stop_loss=32ticks;
+```
+
+**Manual test trade:**
+```bash
+source ~/live/ralph-trades-v3/engine/.env
+curl -s -X POST "$CROSSTRADE_WEBHOOK_URL" \
+  -H 'Content-Type: text/plain' \
+  -d "key=$CROSSTRADE_SECRET_KEY;command=place;account=SimRalph-2;instrument=NG 05-26;action=buy;qty=1;order_type=market;tif=day;take_profit=20ticks;stop_loss=10ticks;"
+```
+
+### Health Check Script (V4.1)
+
+`scripts/live-trading-check.sh` runs every 30 min via cron. Checks:
+- IB Gateway container + port 4001
+- Live executor service (ralph-live) via sudo systemctl
+- IBKR bars loaded per instrument
+- CrossTrade API connectivity (Bearer auth)
+- NinjaTrader market data rejections (detects "Market data unavailable" pattern)
+- High rejection rate (>10 in 30 min)
+- Engine service + throughput (runs/hour)
+- API and dashboard services (via process check, not systemctl)
+- Open positions and per-strategy P&L
+- Stale strategies (no trades in 3 days)
+
+**Cron schedule:**
+```
+# Every 30 min Mon-Fri
+1,31 * * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
+# Sunday evening (market open prep)
+1,31 22-23 * * 0 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
+# Full report at 9 AM ET
+0 13 * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh --report
+```
+
+**Auto-fixes:** Restarts ralph-live, ralph-engine, ralph-api, ralph-dashboard, ib-gateway container if down.
+**Manual-fix alerts:** NinjaTrader data subscriptions (open charts), CrossTrade auth failures.
+
+### Enabled Live Strategies (Current)
+
+| ID | Strategy | Instrument | Account | Contract Size |
+|----|----------|------------|---------|---------------|
+| 5 | Trend MTF | ES.v.0 → MES | SimRalph-1 | 0.5 (5x MES) |
+| 7 | Grid Scalp | NG.v.0 | SimRalph-2 | 2.0 |
+| 8 | Trend Crossover | YM.v.0 → MYM | SimRalph-3 | 0.5 (5x MYM) |
+| 9 | Trend MTF | YM.v.0 | SimRalph-4 | 1.0 |
+
+### Contract Roll Schedule
+
+Executor uses NinjaTrader instrument format: `{BASE} {MM-YY}`.
+
+- **Quarterly** (ES, NQ, YM, RTY): Roll after 14th of delivery month (Mar/Jun/Sep/Dec)
+- **Monthly** (NG, CL, HG, PL): Roll after 25th of the month BEFORE delivery
+  - Example: NG April delivery expires ~March 27, so after March 25 use NG May (`NG 05-26`)
+
+### Telegram Trade Notifications
+
+The executor sends Telegram notifications on every trade execution with:
+- Action (Buy/Sell), quantity, instrument
+- Strategy name and ID
+- Account name (e.g., SimRalph-2)
+- TP/SL in ticks
+- Order status
+
+Config: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in engine/.env.

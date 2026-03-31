@@ -1,5 +1,6 @@
 # Ralph Trades V3 - Database Reference
 
+**Version:** V5.1.1 (March 2026)
 
 Quick reference for database schema, common queries, and data patterns.
 
@@ -59,6 +60,9 @@ The primary table. Every run (pass or fail) is recorded here.
 | `required_timeframes` | text[] | **V3.8** Array of timeframes used by strategy |
 | `contract_size` | real | **V3.14** Contract size multiplier (0.1=1 micro, 1.0=1 full) |
 | `optimization_mode` | varchar(10) | **V5.1** 'eval' or 'pa' — which optimization mode produced this run |
+| `optimization_score` | real | **V5.1** Mode-specific score: eval = pass_rate x speed (0-100), PA = survival_rate x avg_extraction (dollar EV) |
+
+**Dual-mode scoring (V5.1):** The `optimization_score` column stores different metrics depending on `optimization_mode`. Eval mode uses `score_for_eval()` (pass_rate x speed, range 0-100). PA mode uses `score_for_pa()` (survival_rate x avg_extraction, dollar expected value). Always filter by `optimization_mode` when comparing scores.
 
 **Key insight:** `failure_reason IS NULL` means a winner. Non-NULL means it failed a filter.
 
@@ -778,7 +782,7 @@ DROP TABLE IF EXISTS instruments_active_backup;
 | Table | Column | Change |
 |-------|--------|--------|
 | `winners` | `live_enabled` | Added BOOLEAN DEFAULT FALSE |
-| `winners` | `winner_mode` | **V5.1** Added VARCHAR(10) — 'eval' or 'pa' |
+| `winners` | `winner_mode` | **V5.1** Added VARCHAR(10) — 'eval', 'pa', or NULL (legacy pre-V5.1 winners) |
 | `instruments` | `tradovate_symbol` | Added VARCHAR(20) for Tradovate-specific symbols |
 
 **V4.0.4 Behavior:** When a live strategy is disabled via `POST /api/live/strategies/:id/disable`, both `live_strategies.is_enabled` AND `winners.live_enabled` are set to FALSE. This ensures the explorer page shows the correct button state.

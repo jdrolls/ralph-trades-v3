@@ -341,6 +341,102 @@ class IBKRFeed:
             "volume": int(bar.volume),
         }
 
+    async def subscribe_instrument(self, instrument_id: str) -> bool:
+        """Subscribe to a new instrument after initial connection.
+
+        Returns True if subscription succeeded, False otherwise.
+        Safe to call for already-subscribed instruments (no-op).
+        """
+        if instrument_id in self._contracts:
+            return True  # Already subscribed
+
+        mapping = INSTRUMENT_MAP.get(instrument_id)
+        if mapping is None:
+            log.error("ibkr_unknown_instrument: %s — no IBKR mapping", instrument_id)
+            return False
+
+        if not self._ib.isConnected():
+            log.error("ibkr_subscribe_not_connected: %s", instrument_id)
+            return False
+
+        symbol, exchange = mapping
+        contract = ContFuture(symbol=symbol, exchange=exchange)
+
+        try:
+            qualified = await self._ib.qualifyContractsAsync(contract)
+            if not qualified or qualified[0] is None:
+                log.error("ibkr_qualify_failed: instrument=%s", instrument_id)
+                return False
+
+            resolved = qualified[0]
+            if not hasattr(resolved, "symbol") or not resolved.symbol:
+                log.error("ibkr_qualify_empty: instrument=%s", instrument_id)
+                return False
+
+            self._contracts[instrument_id] = resolved
+            log.info(
+                "ibkr_contract_qualified: instrument=%s -> %s %s exp=%s",
+                instrument_id, resolved.symbol, resolved.exchange,
+                resolved.lastTradeDateOrContractMonth,
+            )
+
+            bars = await self._ib.reqHistoricalDataAsync(
+                resolved,
+                endDateTime="",
+                durationStr="3 D",
+                barSizeSetting="1 min",
+                whatToShow="TRADES",
+                useRTH=False,
+                keepUpToDate=True,
+            )
+
+            if bars is not None:
+                bars.updateEvent += lambda b, has_new, inst=instrument_id: (
+                    self._on_bar_update(inst, b, has_new)
+                )
+                self._bar_subscriptions.append(bars)
+                self._process_historical_bars(instrument_id, bars)
+                if instrument_id not in self._instruments:
+                    self._instruments.append(instrument_id)
+                return True
+            else:
+                log.error("ibkr_no_bars: instrument=%s", instrument_id)
+                return False
+
+        except Exception as e:
+            log.error("ibkr_subscribe_failed: instrument=%s error=%s", instrument_id, str(e))
+            return False
+
+    def unsubscribe_instrument(self, instrument_id: str) -> None:
+        """Unsubscribe from an instrument's market data.
+
+        Bar buffers are kept for a grace period (pending orders may reference them).
+        """
+        if instrument_id not in self._contracts:
+            return
+
+        # Cancel the bar subscription
+        new_subs = []
+        for bars in self._bar_subscriptions:
+            # ib_async bar objects have a contract attribute
+            contract = getattr(bars, "contract", None)
+            if contract and contract == self._contracts.get(instrument_id):
+                try:
+                    if self._ib.isConnected():
+                        self._ib.cancelHistoricalData(bars)
+                        log.info("ibkr_unsubscribed: instrument=%s", instrument_id)
+                except Exception:
+                    pass
+            else:
+                new_subs.append(bars)
+        self._bar_subscriptions = new_subs
+
+        # Remove from tracking (keep _bars for grace period)
+        self._contracts.pop(instrument_id, None)
+        self._history_complete.discard(instrument_id)
+        if instrument_id in self._instruments:
+            self._instruments.remove(instrument_id)
+
     def _cleanup_subscriptions(self) -> None:
         """Cancel all bar subscriptions and clear state."""
         for bars in self._bar_subscriptions:
