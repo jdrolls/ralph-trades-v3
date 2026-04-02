@@ -432,7 +432,14 @@ class StrategyExecutor:
         if not self.md_feed.is_ready(strategy.instrument_id):
             return None
 
-        df = self.md_feed.get_bars(strategy.instrument_id, limit=500)
+        # V4.1.1: Request enough 1m bars so that resampling to higher timeframes
+        # still yields >= 50 bars. 500 1m bars only gives ~33 15m bars, which
+        # fails the < 50 check and silently prevents signal generation.
+        base_tf = strategy.parameters.get("base_timeframe", "1m")
+        tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+        tf_mult = tf_minutes.get(base_tf, 1)
+        bar_limit = max(500, 100 * tf_mult)  # e.g., 15m -> 1500 1m bars -> ~100 15m bars
+        df = self.md_feed.get_bars(strategy.instrument_id, limit=bar_limit)
 
         if df.empty or len(df) < 50:
             return None
@@ -445,7 +452,6 @@ class StrategyExecutor:
         # The backtester fetches data at the base_timeframe directly, but the live
         # executor always receives 1m bars from IBKR. If a strategy's base_timeframe
         # is "15m", we must resample before passing to generate_signals.
-        base_tf = strategy.parameters.get("base_timeframe", "1m")
         data = df  # Default: single DataFrame for single-timeframe strategies
 
         if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
@@ -488,6 +494,7 @@ class StrategyExecutor:
             return None
 
         last = signals.iloc[-1]
+
         if last.get("entry_long", False):
             return {"action": "Buy", "reason": "entry_long"}
         elif last.get("entry_short", False):
@@ -1458,6 +1465,7 @@ class StrategyExecutor:
         last_daily_reset = datetime.now(ET).date()
         self._last_reload_check = _time_mod.monotonic()
 
+        log.info("executor_entering_main_loop")
         while self.running:
             try:
                 # Daily reset check
@@ -1476,6 +1484,13 @@ class StrategyExecutor:
 
                 # V4.0.5: Check for fills and update positions/P&L
                 await self._check_fills()
+
+                # Periodically touch IBKR bars to keep event loop active
+                if not hasattr(self, '_last_heartbeat') or _time_mod.monotonic() - self._last_heartbeat > 30:
+                    self._last_heartbeat = _time_mod.monotonic()
+                    for s in self.strategies:
+                        _ = self.md_feed.get_bars(s.instrument_id, limit=1)
+                    log.info("executor_heartbeat: strategies=%d", len(self.strategies))
 
                 # V4.1: Hot-reload strategies from DB (picks up new/disabled strategies)
                 now = _time_mod.monotonic()

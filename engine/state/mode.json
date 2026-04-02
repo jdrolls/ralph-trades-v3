@@ -1,8 +1,8 @@
 {
-  "eval_workers": 1,
+  "eval_workers": 7,
   "pa_workers": 8,
-  "refinement_workers": 7,
+  "refinement_workers": 1,
   "auto_robustness": true,
-  "last_update": "2026-03-29T14:30:18.803Z",
+  "last_update": "2026-04-02T12:18:59.285Z",
   "requested_by": "dashboard"
 }

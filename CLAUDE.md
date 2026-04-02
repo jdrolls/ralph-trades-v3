@@ -147,7 +147,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 18. **Monthly Contract Roll (V4.1)** - CrossTrade uses NinjaTrader instrument format `{BASE} {MM-YY}`. Roll logic differs by expiry cycle: **Quarterly** (ES, NQ, YM, RTY): roll after 14th of delivery month. **Monthly** (NG, CL, HG, PL): contract expires ~25th of the month BEFORE delivery — roll after the 25th of the prior month. E.g., NG April delivery expires ~March 27, so after March 25 use NG May (`NG 05-26`).
 
-19. **Base Timeframe Resampling (V4.1)** - IBKR always provides 1m bars. For single-TF strategies with `base_timeframe != "1m"` (e.g., `trend` on 15m), the executor resamples 1m bars to the base timeframe before passing to `generate_signals()`. Without this, a 16/42 EMA crossover runs on 1m data instead of 15m — completely different signals vs backtest.
+19. **Base Timeframe Resampling (V4.1.1)** - IBKR always provides 1m bars. For single-TF strategies with `base_timeframe != "1m"` (e.g., `trend` on 15m), the executor resamples 1m bars to the base timeframe before passing to `generate_signals()`. Without this, a 16/42 EMA crossover runs on 1m data instead of 15m — completely different signals vs backtest. **Bar limit scales with timeframe**: `bar_limit = max(500, 100 * tf_minutes)`. For 15m strategies this requests 1500 1m bars → ~100 15m bars. Previously hardcoded at 500, which only gave ~34 15m bars — below the 50-bar minimum, silently preventing ALL non-MTF 15m strategies from ever generating signals.
 
 20. **CrossTrade REST API Filtering (V4.1)** - The `/positions?account=X` and `/orders?account=X` params are **BROKEN** — they return ALL data regardless of account. The executor fetches unfiltered and filters client-side by the `account` field in each response. The `/executions` endpoint does not exist (404). The `cancelallorders` webhook command is **global** — no account/instrument params, cancels ALL orders on ALL accounts.
 
@@ -157,7 +157,11 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 23. **Failure Pause Bug Fix (V4.1)** - The executor's failure pause mechanism (3 consecutive rejections → 30 min cooldown) wasn't working because `_record_order()` was called before the `_consecutive_failures` counter increment. If `_record_order()` threw, the counter never incremented. Fixed 2026-03-31: counter increment moved before `_record_order()`, which is now wrapped in try/except.
 
-24. **Health Check V4.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
+25. **Executor Event Loop Freeze (V4.1.1)** - The executor's async main loop can freeze after the daily IBKR Gateway restart (5 AM ET / 09:00 UTC). The ib_async background task and the main loop share the asyncio event loop; without periodic activity touching the IBKR bar buffers, the loop can stall indefinitely (process alive but no log output). Fixed with a 30-second heartbeat that reads bars for all instruments, keeping the event loop responsive. The heartbeat also serves as a liveness signal in logs. `kill` sends SIGTERM which systemd treats as clean exit — won't auto-restart. Use `sudo systemctl restart ralph-live` or `kill -9` + wait for `Restart=on-failure`.
+
+26. **Executor Restart via SSH** - `sudo systemctl restart ralph-live` requires password. Use: `ssh dora 'echo "PASSWORD" | sudo -S systemctl restart ralph-live'`. The sudoers file at `/etc/sudoers.d/ralph-live` was not present as of 2026-04-01 — password is required.
+
+27. **Health Check V4.1.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
 
 ## Deployment
 
