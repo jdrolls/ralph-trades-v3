@@ -44,10 +44,16 @@ class Settings(BaseSettings):
     winner_min_trades_per_day: float = Field(default=0.5)
 
     # V3.4.3: Parallel performance settings
-    ralph_workers: int = Field(default=16, description="Number of parallel workers")
+    ralph_workers: int = Field(default=12, description="Number of parallel workers")
     # V5.1: Dual-mode worker allocation
-    ralph_eval_workers: int = Field(default=6, description="Default eval discovery workers")
-    ralph_pa_workers: int = Field(default=10, description="Default PA discovery workers")
+    ralph_eval_workers: int = Field(default=5, description="Default eval discovery workers")
+    ralph_pa_workers: int = Field(default=7, description="Default PA discovery workers")
+
+    # V5.1.3: Memory-aware worker scaling
+    ralph_memory_budget_gb: float = Field(default=24.0, description="Memory budget for all workers in GB (should be < MemoryMax)")
+    ralph_memory_high_watermark: float = Field(default=0.80, description="Shed workers above this fraction of budget")
+    ralph_memory_low_watermark: float = Field(default=0.60, description="Spawn workers below this fraction of budget (sustained)")
+    ralph_worker_spawn_delay: float = Field(default=3.0, description="Seconds between spawning workers at startup")
     ralph_tiered_eval: bool = Field(
         default=True, description="Enable tiered evaluation"
     )

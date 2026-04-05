@@ -542,23 +542,30 @@ class RalphEngine:
 
     def check_duplicate(
         self, strategy_type_id: str, instrument_id: str, params: dict, regime_id: int
-    ) -> bool:
+    ) -> Optional[float]:
         """Check if this exact configuration has been tested in this regime and mode.
         V5.1: Filter by optimization_mode so eval and PA can test the same params independently.
+
+        Returns:
+            None if no duplicate exists, or the optimization_score of the existing run.
+            This allows callers to feed the score back to the optimizer on restart
+            (when saved optimizer state lags behind actual runs).
         """
         param_hash = hash_params(strategy_type_id, instrument_id, params)
 
         with get_db() as db:
-            query = db.query(Run).filter(
+            query = db.query(Run.optimization_score).filter(
                 Run.parameter_hash == param_hash,
                 Run.regime_id == regime_id,
             )
             # V5.1: Only count duplicates within the same mode
             if self.mode:
                 query = query.filter(Run.optimization_mode == self.mode)
-            exists = query.first() is not None
+            row = query.first()
 
-        return exists
+        if row is None:
+            return None
+        return float(row[0] or 0.0)
 
     def run_backtest(self, strategy_type: dict, instrument: dict, params: dict) -> dict:
         """
@@ -1648,11 +1655,14 @@ class RalphEngine:
 
                 params = suggestion.suggested_params
 
-                # 7. Check for duplicate
-                if self.check_duplicate(
+                # 7. Check for duplicate — if found, feed existing score back to
+                # optimizer so it advances past stale saved state (V5.1.2 restart fix)
+                dup_score = self.check_duplicate(
                     strategy_type_id, instrument["id"], params, regime_id
-                ):
-                    log.debug("duplicate_skipped", strategy=strategy_type_id)
+                )
+                if dup_score is not None:
+                    optimizer.record(params, dup_score, reconciliation=True)
+                    log.debug("duplicate_reconciled", strategy=strategy_type_id, score=dup_score)
                     continue
 
                 # 8. Run backtest - V3.4.3: TIERED EVALUATION

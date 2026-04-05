@@ -5,16 +5,14 @@ Wants=postgresql.service
 
 [Service]
 Type=simple
-User=administrator
-Group=administrator
 WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
 
-# V3.14.7: Use coordinator for parallel workers (16 workers after server upgrade)
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 16
+# V5.1.3: Use coordinator for parallel workers (12 default, memory-aware scaling)
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 12
 
 # Restart policy - auto-restart on crash
 Restart=always
@@ -24,9 +22,9 @@ RestartSec=10
 StandardOutput=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 StandardError=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
 
-# Resource limits - coordinator needs memory for 16 workers (~1GB each)
+# Resource limits - 28G allows 12 workers (~2GB each) + coordinator (~4GB) with headroom
 Nice=5
-MemoryMax=20G
+MemoryMax=28G
 
 [Install]
 WantedBy=multi-user.target

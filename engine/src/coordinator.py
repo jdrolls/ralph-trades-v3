@@ -23,6 +23,7 @@ Usage:
 import argparse
 import json
 import os
+import platform
 import signal
 import sys
 import time
@@ -91,6 +92,13 @@ class WorkerCoordinator:
         self.unvalidated_threshold = 5  # Switch to refinement when N winners pending
         self.last_robustness_check = time.time()
 
+        # V5.1.3: Memory-aware scaling state
+        self._memory_budget_bytes = int(self.settings.ralph_memory_budget_gb * 1024 * 1024 * 1024)
+        self._high_watermark = self.settings.ralph_memory_high_watermark
+        self._low_watermark = self.settings.ralph_memory_low_watermark
+        self._low_watermark_sustained = 0  # consecutive checks below low watermark
+        self._is_linux = platform.system() == "Linux"
+
     def read_mode_file(self) -> Dict[str, Any]:
         """Read the mode configuration file. V5.1: Supports eval/PA worker allocation."""
         try:
@@ -128,6 +136,9 @@ class WorkerCoordinator:
         # V4.0.3: Reset any orphaned in_progress refinement records from previous run
         self._reset_stale_refinements(on_startup=True)
 
+        # V5.1.3: Clean up stale optimizer states on startup
+        self._cleanup_optimizer_states(on_startup=True)
+
         # V5.1: Spawn eval discovery workers
         for i in range(self.target_eval):
             self._spawn_eval_worker(i)
@@ -158,7 +169,7 @@ class WorkerCoordinator:
         p.start()
         self.eval_workers.append(p)
         log.info("eval_worker_started", worker_id=worker_id, pid=p.pid)
-        time.sleep(0.5)
+        time.sleep(self.settings.ralph_worker_spawn_delay)
 
     def _spawn_pa_worker(self, worker_id: int):
         """V5.1: Spawn a single PA discovery worker."""
@@ -171,7 +182,7 @@ class WorkerCoordinator:
         p.start()
         self.pa_workers.append(p)
         log.info("pa_worker_started", worker_id=worker_id, pid=p.pid)
-        time.sleep(0.5)
+        time.sleep(self.settings.ralph_worker_spawn_delay)
 
     def _spawn_discovery_worker(self, worker_id: int):
         """Legacy spawn — redirects to eval worker for backward compat."""
@@ -188,7 +199,7 @@ class WorkerCoordinator:
         p.start()
         self.refinement_workers.append(p)
         log.info("refinement_worker_started", worker_id=worker_id, pid=p.pid)
-        time.sleep(0.5)
+        time.sleep(self.settings.ralph_worker_spawn_delay)
 
     @staticmethod
     def _run_mode_worker(worker_id: int, mode: str, shutdown_event: Event):
@@ -426,8 +437,12 @@ class WorkerCoordinator:
         """Wait for all workers and periodically check for mode changes."""
         last_mode_check = time.time()
         last_stale_check = time.time()
+        last_maintenance = time.time()
+        last_memory_check = time.time()
         mode_check_interval = 10  # Check mode file every 10 seconds
         stale_check_interval = 1800  # Check for stale refinements every 30 minutes
+        maintenance_interval = 600  # V5.1.3: Run maintenance every 10 minutes
+        memory_check_interval = 60  # V5.1.3: Check memory pressure every 60 seconds
         # V3.16: Track reported dead workers to avoid log spam
         reported_dead: set = set()
 
@@ -448,6 +463,16 @@ class WorkerCoordinator:
                 if time.time() - last_stale_check >= stale_check_interval:
                     self._reset_stale_refinements(on_startup=False)
                     last_stale_check = time.time()
+
+                # V5.1.3: Periodic maintenance (optimizer state cleanup)
+                if time.time() - last_maintenance >= maintenance_interval:
+                    self._cleanup_optimizer_states(on_startup=False)
+                    last_maintenance = time.time()
+
+                # V5.1.3: Memory-aware worker scaling
+                if time.time() - last_memory_check >= memory_check_interval:
+                    self._check_memory_pressure()
+                    last_memory_check = time.time()
 
                 time.sleep(1)
 
@@ -548,6 +573,174 @@ class WorkerCoordinator:
         except Exception as e:
             log.warning("stale_refinement_reset_failed", error=str(e))
             return 0
+
+    # ========== V5.1.3: Self-Maintenance ==========
+
+    def _cleanup_optimizer_states(self, on_startup: bool = False) -> int:
+        """Clean up stale optimizer states from database.
+
+        On startup: deletes ALL empty states (observation_count=0).
+        Periodic: deletes empty states older than 1 hour.
+
+        Returns number of records deleted.
+        """
+        try:
+            from sqlalchemy import create_engine, text
+
+            settings = get_settings()
+            engine = create_engine(settings.database_url)
+            with engine.connect() as conn:
+                if on_startup:
+                    result = conn.execute(
+                        text("""
+                            DELETE FROM optimizer_state
+                            WHERE observation_count = 0
+                            RETURNING id
+                        """)
+                    )
+                else:
+                    result = conn.execute(
+                        text("""
+                            DELETE FROM optimizer_state
+                            WHERE observation_count = 0
+                            AND last_updated < NOW() - INTERVAL '1 hour'
+                            RETURNING id
+                        """)
+                    )
+                deleted = len(result.fetchall())
+                conn.commit()
+                if deleted > 0:
+                    log.info(
+                        "optimizer_states_cleaned",
+                        deleted=deleted,
+                        on_startup=on_startup,
+                    )
+                return deleted
+        except Exception as e:
+            log.warning("optimizer_state_cleanup_failed", error=str(e))
+            return 0
+
+    # V5.1.3: Cgroup memory path for the engine service
+    _CGROUP_MEMORY_PATH = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.current"
+
+    def _get_total_worker_rss_bytes(self) -> int:
+        """Get actual memory usage for the engine service cgroup in bytes.
+
+        Uses cgroup memory.current (the authoritative source that the OOM killer uses).
+        This correctly accounts for shared COW pages across forked workers, unlike
+        summing per-process VmRSS which double-counts shared pages.
+
+        Returns 0 on non-Linux or errors.
+        """
+        if not self._is_linux:
+            return 0
+
+        try:
+            with open(self._CGROUP_MEMORY_PATH) as f:
+                return int(f.read().strip())
+        except (FileNotFoundError, PermissionError, ValueError):
+            pass
+
+        return 0
+
+    def _check_memory_pressure(self):
+        """V5.1.3: Memory-aware worker scaling.
+
+        If total worker RSS exceeds high watermark, terminate youngest worker.
+        If below low watermark for 5+ consecutive checks, spawn a new worker
+        (up to configured max).
+        """
+        if not self._is_linux:
+            return
+
+        rss_bytes = self._get_total_worker_rss_bytes()
+        if rss_bytes == 0:
+            return
+
+        rss_gb = rss_bytes / (1024 ** 3)
+        budget_gb = self._memory_budget_bytes / (1024 ** 3)
+        usage_pct = rss_bytes / self._memory_budget_bytes
+
+        # High watermark — shed load
+        if usage_pct > self._high_watermark:
+            # Find the largest pool to shed from (prefer PA since they use more memory)
+            alive_pa = [p for p in self.pa_workers if p.is_alive()]
+            alive_eval = [p for p in self.eval_workers if p.is_alive()]
+
+            if len(alive_pa) > 1:
+                victim = alive_pa[-1]
+                victim_type = "pa"
+                self.target_pa = max(1, self.target_pa - 1)
+            elif len(alive_eval) > 1:
+                victim = alive_eval[-1]
+                victim_type = "eval"
+                self.target_eval = max(1, self.target_eval - 1)
+            else:
+                log.warning("memory_pressure_but_minimum_workers", rss_gb=round(rss_gb, 1))
+                return
+
+            log.warning(
+                "memory_pressure_shedding_worker",
+                rss_gb=round(rss_gb, 1),
+                budget_gb=round(budget_gb, 1),
+                usage_pct=round(usage_pct * 100, 1),
+                victim_pid=victim.pid,
+                victim_type=victim_type,
+                new_target_eval=self.target_eval,
+                new_target_pa=self.target_pa,
+            )
+            victim.terminate()
+            victim.join(timeout=10)
+            if victim.is_alive():
+                victim.kill()
+            self._low_watermark_sustained = 0
+            self.target_discovery = self.target_eval + self.target_pa
+            return
+
+        # Low watermark — can we add a worker?
+        if usage_pct < self._low_watermark:
+            self._low_watermark_sustained += 1
+        else:
+            self._low_watermark_sustained = 0
+
+        # Require 5 consecutive checks below low watermark (5 minutes at 60s interval)
+        if self._low_watermark_sustained >= 5:
+            total_alive = sum(1 for p in self.all_workers if p.is_alive())
+            max_workers = self.settings.ralph_workers
+            if total_alive < max_workers:
+                # Add to whichever pool is furthest below its default ratio
+                eval_ratio = len([p for p in self.eval_workers if p.is_alive()]) / max(1, self.settings.ralph_eval_workers)
+                pa_ratio = len([p for p in self.pa_workers if p.is_alive()]) / max(1, self.settings.ralph_pa_workers)
+
+                if eval_ratio <= pa_ratio:
+                    self.target_eval += 1
+                    log.info(
+                        "memory_headroom_adding_worker",
+                        rss_gb=round(rss_gb, 1),
+                        budget_gb=round(budget_gb, 1),
+                        worker_type="eval",
+                        new_target_eval=self.target_eval,
+                    )
+                else:
+                    self.target_pa += 1
+                    log.info(
+                        "memory_headroom_adding_worker",
+                        rss_gb=round(rss_gb, 1),
+                        budget_gb=round(budget_gb, 1),
+                        worker_type="pa",
+                        new_target_pa=self.target_pa,
+                    )
+                self.target_discovery = self.target_eval + self.target_pa
+                self._low_watermark_sustained = 0
+        elif usage_pct >= self._low_watermark:
+            # Log steady state periodically (every ~10 min based on call frequency)
+            log.info(
+                "memory_status",
+                rss_gb=round(rss_gb, 1),
+                budget_gb=round(budget_gb, 1),
+                usage_pct=round(usage_pct * 100, 1),
+                workers_alive=sum(1 for p in self.all_workers if p.is_alive()),
+            )
 
     # ========== V3.5: Auto-Robustness Mode Switching ==========
 

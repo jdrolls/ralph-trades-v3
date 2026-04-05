@@ -124,7 +124,9 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 8. **Score Fields (V5.1)** - Dual-mode scoring: eval mode uses `score_for_eval()` (pass_rate × speed, 0-100), PA mode uses `score_for_pa()` (survival_rate × avg_extraction, dollar EV). `optimization_score` stores the mode-specific score. `optimization_mode` column on `runs` table indicates 'eval' or 'pa'. `winner_mode` column on `winners` table. V5.1 stats filter to `run_timestamp >= '2026-03-15 13:46:00'`. 50K accounts (not 100K).
 
-9. **Dual-Mode Engine (V5.1)** - Engine runs two independent optimization loops: eval workers (default 6) optimize for fast eval pass, PA workers (default 10) optimize for dollar extraction. Separate TS bandits and Bayesian optimizers per mode. `mode.json` controls allocation: `{"eval_workers": 6, "pa_workers": 10, "refinement_workers": 0}`. Dashboard WorkerControl component adjusts allocation live.
+9. **Dual-Mode Engine (V5.1)** - Engine runs two independent optimization loops: eval workers (default 5) optimize for fast eval pass, PA workers (default 7) optimize for dollar extraction. Separate TS bandits and Bayesian optimizers per mode. `mode.json` controls allocation: `{"eval_workers": 5, "pa_workers": 7, "refinement_workers": 0}`. Dashboard WorkerControl component adjusts allocation live.
+
+30. **Self-Maintaining Engine (V5.1.3)** - Coordinator has three automated maintenance systems: (1) **Memory-aware worker scaling** reads cgroup `memory.current` every 60s — sheds workers above 80% of `ralph_memory_budget_gb` (24 GB default), adds workers below 60% sustained for 5 checks. Uses cgroup path NOT VmRSS sums (VmRSS double-counts COW shared pages). (2) **Optimizer state cleanup** runs every 10 minutes — deletes DB rows with `observation_count=0` older than 1 hour. On startup, deletes ALL empty states. (3) **Batched unfreezing** limits V5.1.3 exhaustion→cooldown migration to 50 per process restart via class-level counter `BayesianParamOptimizer._unfreeze_count`. Worker spawn delay is 3s (configurable via `ralph_worker_spawn_delay`). MemoryMax is 28 GB.
 
 10. **Mode-Filtering is Critical (V5.1)** - EVERY database query that partitions runs/bandits/optimizer state MUST filter by `optimization_mode` or `mode`. Missing mode filters cause silent bugs: `check_duplicate()` without mode filter made PA workers loop forever (all params already tested by eval). `count_trials()` without mode filter broke exploration floors. When adding queries, always include the mode dimension.
 
@@ -161,7 +163,11 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 26. **Executor Restart via SSH** - `sudo systemctl restart ralph-live` requires password. Use: `ssh dora 'echo "PASSWORD" | sudo -S systemctl restart ralph-live'`. The sudoers file at `/etc/sudoers.d/ralph-live` was not present as of 2026-04-01 — password is required.
 
-27. **Health Check V4.1.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
+27. **Post-Restart Optimizer Reconciliation (V5.1.2)** - After engine restart, optimizer states loaded from DB lag behind actual runs. `check_duplicate()` now returns the existing run's `optimization_score` and feeds it back to the optimizer via `record()`, advancing it past stale saved state. Without this, workers spin in duplicate loops producing zero runs. The fix uses `db.query(Run.optimization_score)` (column-only) to avoid SQLAlchemy `DetachedInstanceError`.
+
+28. **Disabled Instruments Must Be `active=false` in DB** - 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) had `active=true` despite no data, causing workers to waste cycles on `data_not_found` after every restart (missing-data blacklist is in-memory, lost on restart). Set via: `UPDATE instruments SET active = false WHERE id IN ('ZS','ZL','ZW','ZC','ZM','MET','6S');`
+
+29. **Health Check V4.1.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
 
 ## Deployment
 

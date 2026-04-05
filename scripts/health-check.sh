@@ -45,8 +45,9 @@ IN_PROGRESS=$(echo "$PIPELINE" | cut -d'|' -f2)
 COMPLETED=$(echo "$PIPELINE" | cut -d'|' -f3)
 TOTAL_WINNERS=$(echo "$PIPELINE" | cut -d'|' -f4)
 
-# 4. Workers producing runs (should be > 1)
-ACTIVE_WORKERS=$(run_query "SELECT COUNT(DISTINCT worker_id) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours'")
+# 4. Active workers: use process count minus 1 (coordinator)
+# worker_id column is always 0 (coordinator doesn't assign unique IDs), so count processes instead
+ACTIVE_WORKERS=$(( ${PROCESS_COUNT:-0} > 1 ? ${PROCESS_COUNT:-0} - 1 : 0 ))
 
 # 5. Stale in-progress refinements (claimed > 4 hours ago)
 STALE_REFINEMENTS=$(run_query "SELECT COUNT(*) FROM winners WHERE refinement_status = 'in_progress' AND refinement_claimed_at < NOW() - INTERVAL '4 hours'")
@@ -99,8 +100,8 @@ if [[ "${STALE_REFINEMENTS:-0}" -gt 0 ]]; then
     ALERTS="${ALERTS}STALE REFINEMENTS - ${STALE_REFINEMENTS} stuck >4h\n"
 fi
 
-if [[ "${ACTIVE_WORKERS:-0}" -lt 2 && "${TOTAL_24H:-0}" -gt 0 ]]; then
-    ALERTS="${ALERTS}WORKER IMBALANCE - only ${ACTIVE_WORKERS} worker(s) producing DB runs\n"
+if [[ "${ACTIVE_WORKERS:-0}" -lt 10 ]]; then
+    ALERTS="${ALERTS}WORKER IMBALANCE - only ${ACTIVE_WORKERS} worker(s) active (expect 16)\n"
 fi
 
 # Check if grid size is exploding (> 100K)

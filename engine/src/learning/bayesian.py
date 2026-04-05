@@ -8,6 +8,7 @@ V3.8: Added timeframe as a categorical hyperparameter for exploration.
 """
 
 import pickle
+from datetime import datetime, timedelta
 from typing import Optional, Any, List
 from dataclasses import dataclass, field
 
@@ -49,11 +50,20 @@ class BayesianParamOptimizer:
     V3.8: Optionally includes base_timeframe as a categorical hyperparameter.
     """
 
-    # Maximum observations before considering space exhausted
+    # Maximum observations before considering space exhausted (permanent)
     MAX_OBSERVATIONS = 500
 
     # Minimum improvement to continue (prevents endless refinement)
     MIN_IMPROVEMENT_THRESHOLD = 0.01
+
+    # No-improvement cooldown: pause for 2 hours, then reset and retry
+    NO_IMPROVEMENT_THRESHOLD = 50
+    COOLDOWN_HOURS = 2
+
+    # V5.1.3: Batch unfreezing — limit how many exhausted optimizers get
+    # migrated to cooldown per process restart to prevent memory spikes
+    MAX_UNFREEZES_PER_RESTART = 50
+    _unfreeze_count = 0  # Class-level counter, shared across all instances in a process
 
     def __init__(
         self,
@@ -108,6 +118,7 @@ class BayesianParamOptimizer:
         self.best_params: Optional[dict] = None
         self.no_improvement_count = 0
         self._exhausted = False
+        self._cooldown_until: Optional[datetime] = None
 
     # V3.15.1: Target dollar ranges for tick-scaled parameters
     TP_TARGET_MIN_USD = 50.0
@@ -199,17 +210,40 @@ class BayesianParamOptimizer:
     @property
     def is_exhausted(self) -> bool:
         """Check if the parameter space has been sufficiently explored."""
+        # Permanent exhaustion: hit the hard observation cap
         if self._exhausted:
             return True
 
-        # Too many observations
         if self.observation_count >= self.MAX_OBSERVATIONS:
             self._exhausted = True
             return True
 
-        # No improvement for too long
-        if self.no_improvement_count >= 50:
-            self._exhausted = True
+        # Cooldown: no improvement for too long — pause, don't kill
+        if self._cooldown_until is not None:
+            if datetime.now() < self._cooldown_until:
+                return True
+            # Cooldown expired — reset and let it explore again
+            log.info(
+                "cooldown_expired_resuming",
+                strategy=self.strategy_type_id,
+                instrument=self.instrument_id,
+                observation_count=self.observation_count,
+            )
+            self._cooldown_until = None
+            self.no_improvement_count = 0
+            return False
+
+        if self.no_improvement_count >= self.NO_IMPROVEMENT_THRESHOLD:
+            self._cooldown_until = datetime.now() + timedelta(
+                hours=self.COOLDOWN_HOURS
+            )
+            log.info(
+                "no_improvement_cooldown",
+                strategy=self.strategy_type_id,
+                instrument=self.instrument_id,
+                observation_count=self.observation_count,
+                cooldown_until=self._cooldown_until.isoformat(),
+            )
             return True
 
         return False
@@ -248,13 +282,15 @@ class BayesianParamOptimizer:
             best_params=self.best_params,
         )
 
-    def record(self, params: dict, score: float):
+    def record(self, params: dict, score: float, reconciliation: bool = False):
         """
         Record a backtest result to update the Gaussian Process model.
 
         Args:
             params: The parameters that were tested
             score: The performance score (higher is better, e.g., Sharpe ratio)
+            reconciliation: If True, this is a duplicate reconciliation from restart —
+                skip no_improvement_count tracking to avoid premature exhaustion.
         """
         # Convert params to list in correct order
         point = [params.get(name) for name in self.param_names]
@@ -263,17 +299,19 @@ class BayesianParamOptimizer:
         self.optimizer.tell(point, -score)
         self.observation_count += 1
 
-        # Track best
+        # Track best (skip improvement tracking for reconciliation —
+        # feeding back old scores shouldn't count against exploration budget)
         if self.best_score is None or score > self.best_score:
             improvement = score - (self.best_score or 0)
             self.best_score = score
             self.best_params = params.copy()
 
-            if improvement < self.MIN_IMPROVEMENT_THRESHOLD:
-                self.no_improvement_count += 1
-            else:
-                self.no_improvement_count = 0
-        else:
+            if not reconciliation:
+                if improvement < self.MIN_IMPROVEMENT_THRESHOLD:
+                    self.no_improvement_count += 1
+                else:
+                    self.no_improvement_count = 0
+        elif not reconciliation:
             self.no_improvement_count += 1
 
         log.debug(
@@ -292,6 +330,7 @@ class BayesianParamOptimizer:
             "best_params": self.best_params,
             "no_improvement_count": self.no_improvement_count,
             "exhausted": self._exhausted,
+            "cooldown_until": self._cooldown_until,
             # V3.8: Save timeframe exploration settings
             "enable_timeframe_exploration": self.enable_timeframe_exploration,
             "exploration_timeframes": self.exploration_timeframes,
@@ -326,6 +365,33 @@ class BayesianParamOptimizer:
         self.best_params = state["best_params"]
         self.no_improvement_count = state.get("no_improvement_count", 0)
         self._exhausted = state.get("exhausted", False)
+        self._cooldown_until = state.get("cooldown_until", None)
+
+        # V5.1.3: Migrate old permanent exhaustion to cooldown.
+        # Previously no_improvement >= 50 set _exhausted=True permanently.
+        # Now only MAX_OBSERVATIONS is permanent — convert old ones to expired cooldown.
+        # Batched: only unfreeze MAX_UNFREEZES_PER_RESTART per process to prevent
+        # memory spikes from all workers actively computing at once after restart.
+        if self._exhausted and self.observation_count < self.MAX_OBSERVATIONS:
+            if BayesianParamOptimizer._unfreeze_count < BayesianParamOptimizer.MAX_UNFREEZES_PER_RESTART:
+                self._exhausted = False
+                self.no_improvement_count = 0
+                self._cooldown_until = None
+                BayesianParamOptimizer._unfreeze_count += 1
+                log.info(
+                    "migrated_exhausted_to_cooldown",
+                    strategy=self.strategy_type_id,
+                    instrument=self.instrument_id,
+                    observation_count=self.observation_count,
+                    unfreezes_remaining=BayesianParamOptimizer.MAX_UNFREEZES_PER_RESTART - BayesianParamOptimizer._unfreeze_count,
+                )
+            else:
+                log.debug(
+                    "unfreeze_deferred_batch_limit",
+                    strategy=self.strategy_type_id,
+                    instrument=self.instrument_id,
+                    observation_count=self.observation_count,
+                )
         # V3.8: Load timeframe exploration settings (with backwards compatibility)
         self.enable_timeframe_exploration = state.get(
             "enable_timeframe_exploration", False

@@ -58,6 +58,24 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Fixed Issues
 
+### Post-Restart Optimizer Deadlock (V5.1.2)
+
+**Status:** FIXED (2026-04-02)
+
+**Symptom:** After engine restart, all discovery workers (eval and PA) produce near-zero runs despite 17 processes at 80%+ CPU. Logs show continuous `bayesian_loaded` messages but no `run_completed`. Workers cycle rapidly but never run backtests.
+
+**Root Cause:** Optimizer states are saved to DB periodically (on shutdown or save interval), but runs continue between saves. After restart, the loaded optimizer re-suggests points that were already tested after the last save. The duplicate check catches them, but the optimizer isn't told — so it suggests the same point forever, creating an infinite loop.
+
+**Contributing factors:**
+1. 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) were `active=true` in DB despite no data. Workers wasted cycles on `data_not_found` instead of productive work. Fixed: set `active=false`.
+2. Health check `Active workers` metric used `COUNT(DISTINCT worker_id)` but all workers write `worker_id=0`, causing a false "WORKER IMBALANCE" alert. Fixed: use process count instead.
+
+**Fix:** When `check_duplicate()` finds a duplicate, it now returns the existing run's `optimization_score` instead of just `True`. The caller feeds this score back to the optimizer via `record()`, advancing it past the stale point to suggest new params. Key: query only `Run.optimization_score` column (not the full ORM object) to avoid SQLAlchemy `DetachedInstanceError` outside the session context.
+
+**Key Learning:** Optimizer state persistence creates a hidden coupling between save frequency and restart recovery time. Any system with "suggest → check → record" loops must handle the case where the suggestion source is stale. The general pattern: on duplicate detection, reconcile the existing result back into the suggestion source.
+
+---
+
 ### Live Executor TP/SL, MTF, and Position Stacking (V4.0.6)
 
 **Status:** FIXED (2026-03-24)
