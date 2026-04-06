@@ -18,9 +18,9 @@ ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m sr
 Restart=always
 RestartSec=10
 
-# Logging to systemd journal (also writes to engine.log via structlog)
-StandardOutput=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
-StandardError=append:/home/administrator/live/ralph-trades-v3/engine/engine.log
+# Logging to systemd journal
+StandardOutput=journal
+StandardError=journal
 
 # Resource limits - 28G allows 12 workers (~2GB each) + coordinator (~4GB) with headroom
 Nice=5

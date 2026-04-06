@@ -128,11 +128,16 @@ class StrategyExecutor:
         # V4.0.5: Fill tracking — maps contract_id -> pending order info
         self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
         self._last_fill_check: float = 0.0
-        self._fill_check_interval: float = 10.0  # Check every 10 seconds
+        self._fill_check_interval: float = 5.0  # Check every 5 seconds (V4.1.2: reduced from 10s)
 
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
         self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
+        # V4.1.2: Gradual recovery after pause — extra cooldown on first retries
+        self._failure_recovery_until: dict[int, float] = {}  # strategy_id -> gradual retry cooldown
+        # V4.1.2: Daily rejection counter for Telegram alerts
+        self._daily_rejections: dict[int, int] = {}  # strategy_id -> rejection count today
+        self._daily_rejection_date: Optional[date] = None
 
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
@@ -532,9 +537,10 @@ class StrategyExecutor:
 
         # Check for rejection
         if getattr(result, "status", "") == "Rejected":
+            instrument = strategy.live_instrument_id or strategy.instrument_id
             log.error(
-                "order_rejected: strategy_id=%d error=%s",
-                strategy.id, getattr(result, "error", "unknown"),
+                "order_rejected: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, getattr(result, "error", "unknown"),
             )
             # Count rejections toward failure pause BEFORE _record_order
             # (which can throw on DB errors, preventing the counter from incrementing)
@@ -544,10 +550,21 @@ class StrategyExecutor:
             if count >= 3:
                 pause_until = _time.time() + 1800  # 30 min pause
                 self._failure_pause_until[strategy.id] = pause_until
+                # V4.1.2: Set gradual recovery — 60s extra cooldown after pause expires
+                self._failure_recovery_until[strategy.id] = pause_until + 60
                 log.warning(
-                    "failure_pause_activated: strategy_id=%d failures=%d paused_until=%s",
-                    strategy.id, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
+                    "failure_pause_activated: strategy_id=%d instrument=%s failures=%d paused_until=%s",
+                    strategy.id, instrument, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
                 )
+            # V4.1.2: Track daily rejections and alert at 10+
+            today = datetime.now(ET).date()
+            if self._daily_rejection_date != today:
+                self._daily_rejections = {}
+                self._daily_rejection_date = today
+            daily_count = self._daily_rejections.get(strategy.id, 0) + 1
+            self._daily_rejections[strategy.id] = daily_count
+            if daily_count == 10:
+                asyncio.ensure_future(self._notify_rejection_alert(strategy, instrument, daily_count))
             try:
                 self._record_order(strategy, signal, result)
             except Exception as e:
@@ -631,6 +648,55 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_notify_failed: %s", str(e))
+
+    async def _notify_rejection_alert(self, strategy: LiveStrategy, instrument: str, count: int) -> None:
+        """V4.1.2: Telegram alert when a strategy hits 10+ rejections in a day."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        msg = (
+            "\u26a0\ufe0f <b>Ralph Rejection Alert</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Instrument: {instrument}\n"
+            f"Rejections today: {count}+\n"
+            f"Check NinjaTrader data subscription"
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_rejection_alert_failed: %s", str(e))
+
+    async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
+        """V4.1.2: Telegram alert when session flatten fails after retries."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        msg = (
+            "\U0001f6a8 <b>Ralph ORPHANED POSITION</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Instrument: {instrument}\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Session flatten failed 3x — position still open on NinjaTrader!\n"
+            f"Manual intervention required."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_flatten_alert_failed: %s", str(e))
 
     async def _execute_crosstrade(
         self, strategy: LiveStrategy, action: str, quantity: int,
@@ -1299,15 +1365,19 @@ class StrategyExecutor:
                     break
 
             if not still_open:
-                # Position gone — TP or SL hit. Get exit price from IBKR bars.
-                # Use base instrument_id (ES.v.0) for bar lookup, not live_instrument_id (MES.v.0),
-                # because IBKR subscribes to the base instrument only.
+                # Position gone — TP or SL hit.
+                # V4.1.2: Compute exit price from known bracket levels instead of
+                # using IBKR bar close (which can be 2-15 ticks off).
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                ibkr_close = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+
+                exit_price, source = self._compute_bracket_exit_price(
+                    strategy, ibkr_close,
+                )
 
                 log.info(
-                    "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.2f",
-                    strategy.id, strategy.current_position, exit_price,
+                    "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.4f source=%s ibkr_close=%.4f",
+                    strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
                 if exit_price > 0:
                     self._close_position(strategy, exit_price)
@@ -1316,6 +1386,79 @@ class StrategyExecutor:
 
         # Update prices for all open positions
         await self._update_position_prices()
+
+    def _compute_bracket_exit_price(
+        self, strategy: LiveStrategy, ibkr_close: float,
+    ) -> tuple[float, str]:
+        """Compute exit price from known bracket TP/SL levels.
+
+        V4.1.2: When a bracket order's TP/SL fires on NinjaTrader, the fill
+        happens at a precise tick level. Instead of using the IBKR bar close
+        (which can be 2-15 ticks off), we compute the exact exit price from
+        the strategy's TP/SL parameters.
+
+        Returns (exit_price, source) where source is "computed" or "ibkr".
+        """
+        from sqlalchemy import text
+
+        if ibkr_close <= 0:
+            return 0.0, "none"
+
+        # Get the open position's entry price
+        with get_db() as db:
+            pos = db.execute(
+                text("""
+                    SELECT avg_entry_price, quantity
+                    FROM live_positions
+                    WHERE live_strategy_id = :sid AND closed_at IS NULL
+                    ORDER BY opened_at DESC LIMIT 1
+                """),
+                {"sid": strategy.id},
+            ).fetchone()
+
+        if not pos:
+            return ibkr_close, "ibkr"
+
+        entry_price = float(pos.avg_entry_price)
+        quantity = pos.quantity  # Signed: positive=long, negative=short
+        tp_ticks = int(strategy.parameters.get("tp_ticks", 0))
+        sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
+        tick_size = strategy.tick_size
+
+        if tp_ticks <= 0 or sl_ticks <= 0 or tick_size <= 0:
+            return ibkr_close, "ibkr"
+
+        # Determine if TP or SL hit based on IBKR close direction
+        is_long = quantity > 0
+        if is_long:
+            tp_price = entry_price + (tp_ticks * tick_size)
+            sl_price = entry_price - (sl_ticks * tick_size)
+            likely_tp = ibkr_close >= entry_price
+        else:
+            tp_price = entry_price - (tp_ticks * tick_size)
+            sl_price = entry_price + (sl_ticks * tick_size)
+            likely_tp = ibkr_close <= entry_price
+
+        computed_exit = tp_price if likely_tp else sl_price
+
+        # Sanity check: computed exit should be within 20 ticks of IBKR close.
+        # If not, this was likely a session flatten or manual close — use IBKR close.
+        max_delta = 20 * tick_size
+        delta = abs(computed_exit - ibkr_close)
+        if delta > max_delta:
+            log.info(
+                "exit_price_sanity_failed: strategy_id=%d computed=%.4f ibkr=%.4f delta=%.4f max=%.4f — using ibkr",
+                strategy.id, computed_exit, ibkr_close, delta, max_delta,
+            )
+            return ibkr_close, "ibkr"
+
+        delta_ticks = delta / tick_size if tick_size > 0 else 0
+        log.info(
+            "exit_price_computed: strategy_id=%d entry=%.4f computed=%.4f ibkr=%.4f delta_ticks=%.1f type=%s",
+            strategy.id, entry_price, computed_exit, ibkr_close, delta_ticks,
+            "tp" if likely_tp else "sl",
+        )
+        return computed_exit, "computed"
 
     def _close_position(self, strategy: LiveStrategy, exit_price: float) -> None:
         """Close an open position and calculate realized P&L."""
@@ -1520,10 +1663,41 @@ class StrategyExecutor:
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
 
                             if self.broker == "crosstrade":
-                                await self.ct_trader.flatten_position(
-                                    strategy.broker_account_name,
-                                    instrument,
-                                )
+                                # V4.1.2: Flatten with verification — retry up to 3 times
+                                flatten_success = False
+                                for attempt in range(3):
+                                    await self.ct_trader.flatten_position(
+                                        strategy.broker_account_name,
+                                        instrument,
+                                    )
+                                    await asyncio.sleep(3)
+                                    # Verify position actually closed
+                                    try:
+                                        ct_positions = await self.ct_trader.get_positions(
+                                            strategy.broker_account_name,
+                                        )
+                                        base_symbol = instrument.replace(".v.0", "")
+                                        still_open = any(
+                                            p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                                            for p in ct_positions
+                                        )
+                                        if not still_open:
+                                            flatten_success = True
+                                            break
+                                        log.warning(
+                                            "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
+                                            strategy.id, attempt + 1,
+                                        )
+                                    except Exception as e:
+                                        log.warning("flatten_verify_error: %s", str(e))
+                                        flatten_success = True  # Assume success if can't verify
+                                        break
+                                if not flatten_success:
+                                    log.error(
+                                        "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                                        strategy.id, instrument,
+                                    )
+                                    await self._notify_flatten_failure(strategy, instrument)
                             else:
                                 await self.trader.flatten_position(
                                     strategy.tradovate_account_id,
@@ -1552,8 +1726,13 @@ class StrategyExecutor:
 
                     # Failure pause: skip if strategy has 3+ consecutive failures
                     import time as _time
+                    now = _time.time()
                     pause_until = self._failure_pause_until.get(strategy.id, 0)
-                    if _time.time() < pause_until:
+                    if now < pause_until:
+                        continue
+                    # V4.1.2: Gradual recovery — extra cooldown after pause expires
+                    recovery_until = self._failure_recovery_until.get(strategy.id, 0)
+                    if now < recovery_until:
                         continue
 
                     # Trade cooldown: don't re-signal within 15s of last trade

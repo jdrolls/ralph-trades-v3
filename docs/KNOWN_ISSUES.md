@@ -40,23 +40,66 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ### NinjaTrader Sim Data Subscription Drops (V4.1)
 
-**Status:** DOCUMENTED — detection added, no auto-fix possible
+**Status:** MITIGATED (V4.1.2, 2026-04-06) — Market Analyzer + Telegram alerts + gradual recovery
 
 **Symptom:** Orders rejected with `"Market data unavailable for '{INSTRUMENT}'"` for instruments that previously worked. Executor retries indefinitely (prior to failure pause fix above).
 
 **Root Cause:** NinjaTrader sim accounts require an open chart or Market Analyzer per instrument to activate the data feed. When charts are closed or NinjaTrader restarts, data subscriptions drop silently with no notification to the API or executor.
 
-**Affected Instruments (2026-03-31 incident):** NG MAY26, YM JUN26, MYM JUN26. All strategies except ES (which had an active chart) were affected.
+**Affected Instruments (2026-03-31 incident):** NG MAY26, YM JUN26, MYM JUN26. All strategies except ES (which had an active chart) were affected. NG was most severely affected — 100+ rejections on 03-30, 8 rejections on 04-03.
 
-**Workaround:** Manually open a chart in NinjaTrader for each instrument that the executor trades. Keep charts open at all times. After NinjaTrader restarts, verify all instrument charts are re-opened before resuming live execution.
+**Fix (V4.1.2):**
+1. **NinjaTrader Market Analyzer** added for NG MAY26 — maintains persistent data subscription without needing a full chart window
+2. **Telegram rejection alert** at 10+ rejections per strategy per day — early warning of subscription drops
+3. **Gradual recovery** after 30-min failure pause — 60s extra cooldown before resuming, prevents rapid-fire rejection cascades when data comes back intermittently
+4. **Rejection logs now include instrument name** (previously only strategy_id)
 
-**Detection:** The `live-trading-check.sh` health check script (V4.1) now scans executor logs for the "Market data unavailable" pattern and sends Telegram alerts when detected. Runs every 30 minutes during market hours (Mon-Fri + Sunday evening).
+**Detection:** The `live-trading-check.sh` health check script (V4.1) scans executor logs for "Market data unavailable" patterns. V4.1.2 adds in-executor Telegram alerts at 10+ daily rejections for faster awareness.
 
-**Key Learning:** Sim environments have infrastructure dependencies that production may not. NinjaTrader's on-demand data loading is a sim-specific behavior — live accounts with active data subscriptions do not have this issue. Any sim-based testing pipeline must account for silent data feed drops.
+**Key Learning:** Sim environments have infrastructure dependencies that production may not. NinjaTrader's on-demand data loading is a sim-specific behavior — live accounts with active data subscriptions do not have this issue. Market Analyzer is more reliable than individual charts for maintaining subscriptions.
 
 ---
 
 ## Fixed Issues
+
+### Exit Price Inaccuracy + NG Strategy Misconfiguration (V4.1.2)
+
+**Status:** FIXED (2026-04-06)
+
+**Symptom:** Trade P&L values didn't match expected TP/SL levels. MES trades showed +$1,546 profit where TP should have capped at +$100. YM trades off by 5-15 ticks. NG positions sat for 6+ hours with trivial P&L despite having bracket TP/SL.
+
+**Root Cause (Exit Prices):** CrossTrade `/executions` endpoint returns 404 — no actual fill prices available. When bracket TP/SL fired on NinjaTrader, executor detected "position gone" and recorded IBKR bar close at time of detection (10s polling), not the actual fill price. For fast-moving instruments this caused 2-15 tick errors per trade.
+
+**Root Cause (NG):** Strategy 7 (Ultra Giant, grid_scalp on NG) had TP=211 ticks ($2,110) and SL=55 ticks ($550) — 20x outside the grid_scalp parameter schema bounds (max TP=10, SL=12). Brackets effectively never fired. Positions were session-close-flattened at random prices. Zero in-bound grid_scalp NG winners existed in DB.
+
+**Fix:**
+1. **Computed exit prices** — When position disappears, compute exit from `entry ± (tp/sl_ticks × tick_size)`. Use IBKR bar direction to determine TP vs SL hit. Sanity check: if >20 ticks from IBKR close, fall back to IBKR (indicates session flatten). Logs both prices for auditing.
+2. **Fill check interval 10s → 5s** — Reduces time gap between actual fill and detection.
+3. **Session flatten verification** — After flatten command, verify position actually closed on CrossTrade (3 retries, Telegram alert on failure). Previously fire-and-forget, which caused an orphaned NG position.
+4. **NG strategy swap** — Strategy 7 disabled. Strategy 10 (trend_mtf NG, TP=51/SL=12, 5m base, score=85.14, 92% pass rate) enabled on SimRalph-2.
+
+**Key Learning:** When actual fill prices aren't available from the broker API, bracket levels can be computed from known TP/SL parameters. The exit price is deterministic — NinjaTrader fills at exact tick levels. Only ambiguity is TP vs SL, which IBKR bar direction resolves. Also: winners with parameters far outside schema bounds should be flagged during promotion to live — they may not behave as the strategy type intends.
+
+---
+
+### OOM Kill Death Loop — No Closed-Loop Resource Management (V5.1.3)
+
+**Status:** FIXED (2026-04-05)
+
+**Symptom:** Engine enters OOM kill death loop — 159 OOM kills in 3 hours, restarting every ~60 seconds. PA mode produces 0 runs/hour (killed before completion). Eval mode trickles through because eval runs complete in <60s. Exploration diversity collapsed to 87% vwap_bands/NG.v.0.
+
+**Root Cause:** No closed-loop resource management. 16 workers × ~2 GB each exceeded 20 GB MemoryMax cgroup limit. Contributing: V5.1.3 migration unfroze all previously-exhausted optimizers at once, causing all workers to actively compute simultaneously instead of quickly skipping exhausted pairs.
+
+**Fix (3 automated maintenance systems in coordinator):**
+1. **Memory-aware worker scaling**: Reads cgroup `memory.current` every 60s (NOT VmRSS sums — those double-count COW shared pages). Sheds workers above 80% of budget, adds below 60% sustained.
+2. **Optimizer state cleanup**: Deletes `observation_count=0` rows on startup (all) and every 10 min (>1 hour old).
+3. **Batched unfreezing**: Limits exhaustion→cooldown migration to 50 per process restart via class-level counter.
+
+Also: MemoryMax 20G→28G, workers 16→12 (5 eval + 7 PA), spawn delay 0.5s→3s.
+
+**Key Learning:** The engine had no feedback loop — it consumed resources without measuring or reacting. Every manual cleanup Jonathan performed was acting as the missing feedback loop. The fix models this as a closed-loop control system with high/low watermarks, not a one-time patch. When monitoring memory in forked worker pools, use cgroup `memory.current` (what the OOM killer uses), never per-process VmRSS sums.
+
+---
 
 ### Post-Restart Optimizer Deadlock (V5.1.2)
 

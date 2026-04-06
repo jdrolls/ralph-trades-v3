@@ -36,17 +36,21 @@ The dashboard shows two different run counters:
 Before investigating any performance issue, verify system health:
 
 ```bash
-# Check process count (should be exactly 17: 1 coordinator + 16 workers)
+# Check process count (should be 13: 1 coordinator + 5 eval + 7 PA)
+# V5.1.3: Worker count is dynamic (memory-aware scaling may adjust)
 ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
 
-# Check recent throughput (should be ~250-350 runs/hour)
+# Check cgroup memory (should be < 24 GB budget)
+ssh dora "awk '{printf \"%.1f GB\n\", \$1/1024/1024/1024}' /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.current"
+
+# Check recent throughput (should be ~150-250 runs/hour with 12 workers)
 ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) as runs FROM runs WHERE run_timestamp > NOW() - INTERVAL '3 hours' GROUP BY hour ORDER BY hour DESC;\""
 
 # Check API is responding
 ssh dora "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_today}'"
 ```
 
-**If process count is not 17:** See [KNOWN_ISSUES.md#Zombie Processes](./KNOWN_ISSUES.md)
+**If process count varies:** V5.1.3 memory-aware scaling adjusts worker count automatically. Check `memory_pressure` or `memory_headroom` log entries in `engine.log`.
 
 **If throughput is <100 runs/hour:** Check for errors in logs
 

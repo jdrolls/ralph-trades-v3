@@ -108,6 +108,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 2. **System vs User Systemd** - A system-level `ralph-engine.service` exists but is DISABLED. Always use `systemctl --user` (no sudo). If you see 30+ processes instead of 17, check: `sudo systemctl status ralph-engine`
 
+2a. **Engine Logs via Journal** - `ralph-engine.service` uses `StandardOutput=journal` (changed 2026-04-06 from `append:engine.log` which bypassed journald entirely). Use `journalctl --user -u ralph-engine -f` for live logs. The old `engine.log` file no longer exists — do not recreate it.
+
 3. **Config Caching** - Workers cache settings at startup. Changes to `config.py` or environment variables require a FULL restart.
 
 4. **Atomic Restart** - Use separate SSH commands (chaining with `&&` fails on timeout):
@@ -168,6 +170,14 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 28. **Disabled Instruments Must Be `active=false` in DB** - 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) had `active=true` despite no data, causing workers to waste cycles on `data_not_found` after every restart (missing-data blacklist is in-memory, lost on restart). Set via: `UPDATE instruments SET active = false WHERE id IN ('ZS','ZL','ZW','ZC','ZM','MET','6S');`
 
 29. **Health Check V4.1.1** - `scripts/live-trading-check.sh` upgraded to check: CrossTrade API connectivity (Bearer auth), NinjaTrader "Market data unavailable" rejection patterns, engine/API/dashboard via process detection (not `systemctl --user` which fails from cron), per-strategy P&L in Telegram reports, IBKR bars per instrument. See `docs/RUNBOOK.md` V4.1 section for full details.
+
+30. **Computed Exit Prices (V4.1.2)** - CrossTrade `/executions` endpoint returns 404 — no actual fill prices available. When bracket TP/SL fires (position disappears), the executor now COMPUTES the exit price from `entry ± (tp_ticks × tick_size)` or `entry ± (sl_ticks × tick_size)`, using IBKR bar close direction to determine TP vs SL. Sanity check: if computed price is >20 ticks from IBKR close, falls back to IBKR close (indicates session flatten or manual close, not bracket exit). Logs both prices for auditing: `exit_price_computed` with `source=computed|ibkr`. Fill check interval reduced from 10s to 5s.
+
+31. **Session Flatten Verification (V4.1.2)** - After sending CrossTrade flatten command at session close, executor now verifies the position actually closed (waits 3s, re-queries /positions). Retries up to 3 times. If position still open after 3 retries, sends Telegram alert about orphaned position. Previously, flatten was fire-and-forget — orphaned positions went undetected.
+
+32. **NG Strategy Swap (V4.1.2)** - Strategy 7 (Ultra Giant, grid_scalp NG, TP=211/SL=55) disabled. Those TP/SL were 20x outside grid_scalp schema bounds — bracket orders never fired during sessions. Replaced with Strategy 10 (trend_mtf NG, TP=51/SL=12, 5m base, score=85.14, 92% pass rate). The new TP/SL will actually fire. NG requires NinjaTrader Market Analyzer chart to maintain data subscription.
+
+33. **Failure Handling Improvements (V4.1.2)** - Rejection logging now includes instrument name (not just strategy_id). Daily rejection counter with Telegram alert at 10+ rejections per strategy. Gradual recovery after 30-min pause: 60s extra cooldown before resuming normal signal generation, preventing rapid-fire rejections when data subscription is intermittent.
 
 ## Deployment
 
