@@ -130,6 +130,9 @@ class StrategyExecutor:
         self._last_fill_check: float = 0.0
         self._fill_check_interval: float = 5.0  # Check every 5 seconds (V4.1.2: reduced from 10s)
 
+        # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
+        self._flatten_pending: set[int] = set()
+
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
         self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
@@ -1360,6 +1363,10 @@ class StrategyExecutor:
             if strategy.current_position == 0:
                 continue
 
+            # V4.1.3: Skip strategies being session-flattened — flatten handler owns P&L
+            if strategy.id in self._flatten_pending:
+                continue
+
             # Skip strategies with pending orders (still waiting for entry fill)
             if any(p["strategy"].id == strategy.id for p in self._pending_orders if p["strategy"]):
                 continue
@@ -1457,9 +1464,11 @@ class StrategyExecutor:
 
         computed_exit = tp_price if likely_tp else sl_price
 
-        # Sanity check: computed exit should be within 20 ticks of IBKR close.
+        # Sanity check: computed exit should be within 50 ticks of IBKR close.
         # If not, this was likely a session flatten or manual close — use IBKR close.
-        max_delta = 20 * tick_size
+        # V4.1.3: Widened from 20 to 50 — bracket fills are exact but IBKR 1m bar
+        # close can drift 25+ ticks from fill price on volatile instruments.
+        max_delta = 50 * tick_size
         delta = abs(computed_exit - ibkr_close)
         if delta > max_delta:
             log.info(
@@ -1673,57 +1682,64 @@ class StrategyExecutor:
                                 "session_close_flattening: strategy_id=%d",
                                 strategy.id,
                             )
-                            # Get current price before flattening for P&L calculation
-                            instrument = strategy.live_instrument_id or strategy.instrument_id
-                            bars = self.md_feed.get_bars(instrument, limit=1)
-                            exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-
-                            if self.broker == "crosstrade":
-                                # V4.1.2: Flatten with verification — retry up to 3 times
-                                flatten_success = False
-                                for attempt in range(3):
-                                    await self.ct_trader.flatten_position(
-                                        strategy.broker_account_name,
-                                        instrument,
-                                    )
-                                    await asyncio.sleep(3)
-                                    # Verify position actually closed
-                                    try:
-                                        ct_positions = await self.ct_trader.get_positions(
+                            # V4.1.3: CrossTrade uses live_instrument_id (NinjaTrader name),
+                            # IBKR bar lookup uses instrument_id (base) — IBKR subscribes to base only
+                            ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                            # V4.1.3: Guard against _check_fills racing to close this position
+                            self._flatten_pending.add(strategy.id)
+                            try:
+                                if self.broker == "crosstrade":
+                                    # V4.1.2: Flatten with verification — retry up to 3 times
+                                    flatten_success = False
+                                    for attempt in range(3):
+                                        await self.ct_trader.flatten_position(
                                             strategy.broker_account_name,
+                                            ct_instrument,
                                         )
-                                        base_symbol = instrument.replace(".v.0", "")
-                                        still_open = any(
-                                            p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                            for p in ct_positions
-                                        )
-                                        if not still_open:
-                                            flatten_success = True
+                                        await asyncio.sleep(3)
+                                        # Verify position actually closed
+                                        try:
+                                            ct_positions = await self.ct_trader.get_positions(
+                                                strategy.broker_account_name,
+                                            )
+                                            base_symbol = ct_instrument.replace(".v.0", "")
+                                            still_open = any(
+                                                p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                                                for p in ct_positions
+                                            )
+                                            if not still_open:
+                                                flatten_success = True
+                                                break
+                                            log.warning(
+                                                "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
+                                                strategy.id, attempt + 1,
+                                            )
+                                        except Exception as e:
+                                            log.warning("flatten_verify_error: %s", str(e))
+                                            flatten_success = True  # Assume success if can't verify
                                             break
-                                        log.warning(
-                                            "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
-                                            strategy.id, attempt + 1,
+                                    if not flatten_success:
+                                        log.error(
+                                            "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                                            strategy.id, ct_instrument,
                                         )
-                                    except Exception as e:
-                                        log.warning("flatten_verify_error: %s", str(e))
-                                        flatten_success = True  # Assume success if can't verify
-                                        break
-                                if not flatten_success:
-                                    log.error(
-                                        "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
-                                        strategy.id, instrument,
+                                        await self._notify_flatten_failure(strategy, ct_instrument)
+                                else:
+                                    await self.trader.flatten_position(
+                                        strategy.tradovate_account_id,
+                                        strategy.contract_id,
                                     )
-                                    await self._notify_flatten_failure(strategy, instrument)
-                            else:
-                                await self.trader.flatten_position(
-                                    strategy.tradovate_account_id,
-                                    strategy.contract_id,
-                                )
-                            # Close position in DB with realized P&L
-                            if exit_price > 0:
-                                self._close_position(strategy, exit_price)
-                            strategy.current_position = 0
-                            self._save_strategy_state(strategy)
+                                # V4.1.3: Get price AFTER flatten — fresher than pre-flatten bar
+                                # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
+                                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                                # Close position in DB with realized P&L
+                                if exit_price > 0:
+                                    self._close_position(strategy, exit_price)
+                                strategy.current_position = 0
+                                self._save_strategy_state(strategy)
+                            finally:
+                                self._flatten_pending.discard(strategy.id)
                         continue
 
                     # Check risk

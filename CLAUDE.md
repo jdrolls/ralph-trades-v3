@@ -185,6 +185,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 36. **Daily Live vs Backtest Evaluation (V4.1.3)** - `scripts/daily_live_vs_backtest.py` runs daily at 00:30 UTC via `ralph-live-eval.timer`. Checks all enabled live strategies for: signal/data alignment, HTF bar adequacy, R:R ratio vs breakeven, trade count and win rate, signal density comparison. Sends Telegram alerts on issues/warnings.
 
+37. **Session Flatten Exit Pricing (V4.1.3)** - Session flatten now uses `strategy.instrument_id` (base) for IBKR bar lookup, NOT `live_instrument_id` (mini). IBKR subscribes to base instruments only — using mini returns empty bars, causing exit_price=0 and orphaned DB positions. IBKR bars are fetched AFTER the flatten+verification (3-9s fresher data), not before. A `_flatten_pending` set prevents `_check_fills()` from racing the session flatten code and using TP/SL computation (wrong for market-order flattens). The computed exit price sanity check threshold was widened from 20 to 50 ticks — bracket fills are exact but IBKR 1m bar close can drift 25+ ticks on volatile instruments.
+
 ## Deployment
 
 ```bash
