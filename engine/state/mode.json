@@ -1,8 +1,8 @@
 {
   "eval_workers": 5,
-  "pa_workers": 3,
-  "refinement_workers": 4,
+  "pa_workers": 2,
+  "refinement_workers": 2,
   "auto_robustness": true,
-  "last_update": "2026-04-05T12:33:03.000Z",
-  "requested_by": "auto_robustness"
+  "last_update": "2026-04-07T12:54:40.000Z",
+  "requested_by": "memory_headroom"
 }

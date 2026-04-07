@@ -440,10 +440,26 @@ class StrategyExecutor:
         # V4.1.1: Request enough 1m bars so that resampling to higher timeframes
         # still yields >= 50 bars. 500 1m bars only gives ~33 15m bars, which
         # fails the < 50 check and silently prevents signal generation.
+        #
+        # V4.1.3: For MTF strategies, also account for the HTF EMA warmup period.
+        # A strategy with htf_ema_period=45 on 15m needs 45+ fifteen-minute bars,
+        # which requires 675+ 1m bars. Without this, the HTF filter runs on
+        # incomplete data and produces unreliable trend signals.
         base_tf = strategy.parameters.get("base_timeframe", "1m")
         tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
         tf_mult = tf_minutes.get(base_tf, 1)
         bar_limit = max(500, 100 * tf_mult)  # e.g., 15m -> 1500 1m bars -> ~100 15m bars
+
+        # V4.1.3: Ensure enough bars for HTF EMA warmup on MTF strategies
+        if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
+            htf_minutes = max(
+                tf_minutes.get(tf, 1)
+                for tf in module.required_timeframes if tf != "1m"
+            )
+            htf_ema_period = int(strategy.parameters.get("htf_ema_period", 20))
+            # Need 3x the EMA period in HTF bars for stable warmup, converted to 1m bars
+            htf_bars_needed = htf_ema_period * 3 * htf_minutes
+            bar_limit = max(bar_limit, htf_bars_needed)
         df = self.md_feed.get_bars(strategy.instrument_id, limit=bar_limit)
 
         if df.empty or len(df) < 50:

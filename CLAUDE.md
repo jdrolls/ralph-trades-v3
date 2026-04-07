@@ -179,6 +179,12 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 33. **Failure Handling Improvements (V4.1.2)** - Rejection logging now includes instrument name (not just strategy_id). Daily rejection counter with Telegram alert at 10+ rejections per strategy. Gradual recovery after 30-min pause: 60s extra cooldown before resuming normal signal generation, preventing rapid-fire rejections when data subscription is intermittent.
 
+34. **Backtester Signal/Data Misalignment (V4.1.3 — KNOWN BUG)** - Single-timeframe strategies (e.g., `trend`) with `base_timeframe != "1m"` have misaligned signal and data arrays in the backtester. The backtester generates signals on base_tf bars (e.g., 15m → N/15 entries) but simulates trades on 1m bars (N entries). Signal indices map to wrong 1m bars. **Discovery scores for these strategies are invalid.** MTF strategies (e.g., `trend_mtf`) are NOT affected because they generate signals on the 1m index. **Do not promote single-TF winners with base_tf != "1m" to live until the backtester is fixed.** Affected strategy types: `trend`, `micro_scalp`, `session_momentum`, `keltner`, `donchian`, `bb_fade`, `bb_squeeze`, `vwap_bands`, `orb`, `mean_reversion`, `value_area`, `stoch_pop` — any single-TF strategy.
+
+35. **HTF EMA Bar Warmup (V4.1.3)** - The executor's bar_limit calculation now accounts for HTF EMA warmup in MTF strategies. A strategy with `htf_ema_period=45` on 15m needs 45+ fifteen-minute bars = 675+ 1m bars. Previously, `bar_limit` was calculated solely from `base_timeframe`, which could give insufficient 15m bars (e.g., base_tf="5m" → bar_limit=500 → only ~33 15m bars for EMA(45)). Fixed: `bar_limit = max(base_limit, htf_ema_period * 3 * htf_minutes)`.
+
+36. **Daily Live vs Backtest Evaluation (V4.1.3)** - `scripts/daily_live_vs_backtest.py` runs daily at 00:30 UTC via `ralph-live-eval.timer`. Checks all enabled live strategies for: signal/data alignment, HTF bar adequacy, R:R ratio vs breakeven, trade count and win rate, signal density comparison. Sends Telegram alerts on issues/warnings.
+
 ## Deployment
 
 ```bash
@@ -201,6 +207,7 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 **V4.0 Scheduled Jobs:**
 - `ralph-data-refresh.timer` — 23:00 UTC daily (Tradovate data fetch)
 - `ralph-winner-reeval.timer` — 23:30 UTC daily (winner degradation check)
+- `ralph-live-eval.timer` — 00:30 UTC daily (live vs backtest strategy evaluation)
 
 ## Documentation Index
 
