@@ -695,6 +695,9 @@ class WorkerCoordinator:
                 victim.kill()
             self._low_watermark_sustained = 0
             self.target_discovery = self.target_eval + self.target_pa
+            # V5.1.4: Persist reduced target to mode.json so check_and_adjust_workers()
+            # doesn't immediately respawn the shed worker on its next 10s poll.
+            self._save_mode_file(requested_by="memory_pressure")
             return
 
         # Low watermark — can we add a worker?
@@ -732,6 +735,8 @@ class WorkerCoordinator:
                     )
                 self.target_discovery = self.target_eval + self.target_pa
                 self._low_watermark_sustained = 0
+                # V5.1.4: Persist increased target to mode.json
+                self._save_mode_file(requested_by="memory_headroom")
         elif usage_pct >= self._low_watermark:
             # Log steady state periodically (every ~10 min based on call frequency)
             log.info(
@@ -814,7 +819,7 @@ class WorkerCoordinator:
                 self.current_mode = "refinement"
                 self._save_mode_file()
 
-    def _save_mode_file(self):
+    def _save_mode_file(self, requested_by: str = "auto_robustness"):
         """Save current mode to file for external visibility. V5.1: eval/PA/refinement format."""
         from datetime import datetime
 
@@ -827,7 +832,7 @@ class WorkerCoordinator:
                     "refinement_workers": self.target_refinement,
                     "auto_robustness": self.auto_robustness,
                     "last_update": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-                    "requested_by": "auto_robustness",
+                    "requested_by": requested_by,
                 },
                 f,
                 indent=2,
