@@ -12,10 +12,10 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 | SSH to VPS | `ssh dora` |
 | Check if running | `ps aux \| grep coordinator \| grep -v grep` |
 | **Health Check** | See "Health Check" below |
-| Start engine | See "Starting Engine" below |
-| Stop engine | `pkill -9 -f 'src.coordinator'` |
+| Start engine | `systemctl --user start ralph-engine` |
+| Stop engine | `systemctl --user stop ralph-engine` |
 | **Atomic Restart** | See "Atomic Restart" below |
-| View engine logs | `tail -f ~/live/ralph-trades-v3/engine/engine.log` |
+| View engine logs | `journalctl --user -u ralph-engine -f` |
 | Check API | `systemctl --user status ralph-api` |
 | Start API | `systemctl --user start ralph-api` |
 | DB connect | `PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph` |

@@ -82,6 +82,25 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ---
 
+### Optimizer State Pickle Bloat — 6 GB Table, Workers Shed (V5.1.4)
+
+**Status:** FIXED (2026-04-07)
+
+**Symptom:** Engine memory at 15.3 GB with only 6 workers (memory-aware scaling shed from 12). `optimizer_save_failed` errors for pickles exceeding PostgreSQL's 1 GB allocation limit. `optimizer_state` table grew to 5,982 MB (972 rows, largest pickle 252 MB at 363 observations).
+
+**Root Cause:** scikit-optimize's Gaussian Process stores all tested points (`Xi`) and scores (`yi`). The GP kernel matrix is O(n²) — at 363 observations the kernel alone is 132K entries. With `MAX_OBSERVATIONS=500`, mature optimizers would reach 700 MB+ per pickle. No pruning mechanism existed.
+
+**Fix:**
+1. **Observation window pruning** — `_prune_optimizer()` in `BayesianParamOptimizer.save_state()` keeps best 20% by score + most recent 80% up to `PRUNE_THRESHOLD=100` total points. Rebuilds a fresh `skopt.Optimizer` with pruned data on every checkpoint.
+2. **MAX_OBSERVATIONS reduced 500→200** — GP doesn't benefit meaningfully beyond 150 for 5-12 dimension parameter spaces. Exhaustion kicks in sooner, forcing exploration of other combos.
+3. **One-time migration** (`scripts/prune_optimizer_states.py`) — Pruned all 73 bloated rows in production. `VACUUM FULL` reclaimed disk space.
+
+**Result:** Table 5,982 MB → 496 MB (92% reduction). Average pickle 6 MB → 771 KB. Engine RSS 15.3 GB → 6.8 GB. Workers auto-scaled back to full capacity.
+
+**Key Learning:** When persisting ML model state, always bound the serialized size. GP models grow quadratically — even a "reasonable" cap of 500 observations produces 250K-entry kernel matrices. The pruning approach (keep best + recent, rebuild fresh) is safe because GP suggestions are dominated by nearby points in the search space.
+
+---
+
 ### OOM Kill Death Loop — No Closed-Loop Resource Management (V5.1.3)
 
 **Status:** FIXED (2026-04-05)
