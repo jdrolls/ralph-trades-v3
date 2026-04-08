@@ -12,6 +12,7 @@ Architecture: IBKR provides data only. Tradovate handles order execution.
 
 import asyncio
 import logging
+import time as _time
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional
@@ -123,6 +124,9 @@ class IBKRFeed:
 
         # Active bar subscriptions for cleanup
         self._bar_subscriptions: list = []
+
+        # V4.1.5: Bar staleness tracking — monotonic timestamp of last update per instrument
+        self._last_bar_update: dict[str, float] = {}
 
     def set_instruments(self, instrument_ids: list[str]) -> None:
         """Set the instruments to subscribe to.
@@ -311,6 +315,7 @@ class IBKRFeed:
             self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
 
         self._history_complete.add(instrument_id)
+        self._last_bar_update[instrument_id] = _time.monotonic()
         log.info(
             "ibkr_bars_loaded: instrument=%s bars=%d",
             instrument_id, len(self._bars[instrument_id]),
@@ -320,6 +325,8 @@ class IBKRFeed:
         """Callback for real-time bar updates from keepUpToDate."""
         if not bars:
             return
+
+        self._last_bar_update[instrument_id] = _time.monotonic()
 
         if has_new_bar:
             # A new completed bar — append it
@@ -469,6 +476,60 @@ class IBKRFeed:
         self._contracts.clear()
         self._history_complete.clear()
         # Keep bar buffers — they'll be refreshed on reconnect
+
+    def get_stale_instruments(self, max_age_seconds: int = 300) -> list[str]:
+        """V4.1.5: Return instruments whose bar data hasn't updated recently.
+
+        Only checks instruments that have completed initial history load.
+        Returns empty list if no instruments are stale.
+        """
+        now = _time.monotonic()
+        stale = []
+        for instrument_id in self._history_complete:
+            last_update = self._last_bar_update.get(instrument_id)
+            if last_update is None:
+                continue
+            age = now - last_update
+            if age > max_age_seconds:
+                stale.append(instrument_id)
+        return stale
+
+    async def resubscribe_instrument(self, instrument_id: str) -> bool:
+        """V4.1.5: Cancel stale subscription and re-subscribe to fresh bars.
+
+        Returns True if resubscribe succeeded.
+        """
+        if not self._ib.isConnected():
+            log.warning("ibkr_resubscribe_not_connected: %s", instrument_id)
+            return False
+
+        # Cancel existing subscription for this instrument
+        contract = self._contracts.get(instrument_id)
+        if contract:
+            new_subs = []
+            for bars in self._bar_subscriptions:
+                bar_contract = getattr(bars, "contract", None)
+                if bar_contract and bar_contract == contract:
+                    try:
+                        self._ib.cancelHistoricalData(bars)
+                    except Exception:
+                        pass
+                else:
+                    new_subs.append(bars)
+            self._bar_subscriptions = new_subs
+
+        # Clear old state so subscribe_instrument treats it as new
+        self._contracts.pop(instrument_id, None)
+        self._history_complete.discard(instrument_id)
+        # Keep existing bars as fallback until new ones arrive
+
+        # Re-subscribe (reuses the existing subscribe_instrument logic)
+        success = await self.subscribe_instrument(instrument_id)
+        if success:
+            log.info("ibkr_resubscribed: instrument=%s", instrument_id)
+        else:
+            log.error("ibkr_resubscribe_failed: instrument=%s", instrument_id)
+        return success
 
     async def stop(self) -> None:
         """Stop the IBKR feed and disconnect."""

@@ -1109,9 +1109,9 @@ ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"
 
 ---
 
-## Live Executor Service (V4.0.4+)
+## Live Executor Service (V4.1.4+)
 
-The live executor runs enabled strategies against Tradovate's API in real-time.
+The live executor runs enabled strategies against CrossTrade/NinjaTrader in real-time, using IBKR for market data.
 
 ### Service Details
 
@@ -1122,42 +1122,95 @@ The live executor runs enabled strategies against Tradovate's API in real-time.
 | Location | `/etc/systemd/system/ralph-live.service` |
 | Entry point | `python -m src.live` |
 | User | `administrator` |
+| Restart | `on-failure`, RestartSec=30 |
+| Log file | `~/live/ralph-trades-v3/engine/live-executor.log` |
 
 > **⚠️ CRITICAL:** Unlike all other ralph services (engine, API, dashboard) which are **user-level**, `ralph-live.service` is a **system-level** service. You MUST use `sudo systemctl` (not `systemctl --user`).
 
 ### Commands
 
 ```bash
-# Check status
-ssh dora "sudo systemctl status ralph-live"
+# Restart over SSH (password required — use echo | sudo -S)
+ssh dora 'echo "Acidfree1!" | sudo -S systemctl restart ralph-live'
 
-# Start/stop/restart
-ssh dora "sudo systemctl start ralph-live"
-ssh dora "sudo systemctl stop ralph-live"
-ssh dora "sudo systemctl restart ralph-live"
+# Check process (sudo status requires tty, so use ps instead)
+ssh dora "ps aux | grep 'src.live' | grep -v grep"
 
-# View logs
-ssh dora "sudo journalctl -u ralph-live -f"
+# View recent logs
+ssh dora "tail -20 ~/live/ralph-trades-v3/engine/live-executor.log"
+
+# Check heartbeat (should show loop_age < 30s)
+ssh dora "grep 'executor_heartbeat' ~/live/ralph-trades-v3/engine/live-executor.log | tail -3"
 ```
-
-### SSH Sudo Gotcha
-
-The sudo password contains special characters (`!`) that cause shell escaping issues when piped via SSH. **You must run sudo commands manually** — SSH piped sudo like `ssh dora "echo 'pass' | sudo -S ..."` won't work reliably.
 
 ### When to Restart
 
-- After enabling/disabling strategies via the dashboard (executor caches strategies at startup)
+- After enabling/disabling strategies via the dashboard (executor hot-reloads every 60s, but restart is faster)
 - After deploying code changes to `engine/src/live/`
-- If the executor exits cleanly with 0 enabled strategies (it won't auto-restart for clean exits)
+- If the executor exits cleanly with 0 enabled strategies
+- If heartbeat `loop_age` exceeds 300s (watchdog should auto-restart, but check)
+
+### Watchdog & Heartbeat (V4.1.4)
+
+The executor has an independent watchdog task (`_watchdog_loop`) that runs as a separate asyncio task from the main trading loop:
+
+1. **Heartbeat** — logs `executor_heartbeat: strategies=N loop_age=Xs` every 30s
+2. **IBKR keepalive** — touches IBKR bar buffers each heartbeat to prevent event loop stalls
+3. **Stall detection** — if main loop hasn't iterated in 5 minutes, sends SIGKILL (systemd restarts in 30s)
+4. **Bar staleness detection (V4.1.5)** — checks for instruments with no bar update in 5 min, auto-resubscribes
+
+The `loop_age` field shows seconds since the main loop last completed an iteration. Normal is 1-2s. If you see `loop_age` climbing past 30s, the main loop is lagging (likely CrossTrade API slowness or ib_async issues).
+
+### Signal Pipeline Diagnostics (V4.1.5)
+
+The executor logs `signal_pipeline` every 5 minutes showing why signals were or weren't generated:
+
+```
+signal_pipeline: total=39 session_blocked=0 risk_blocked=7 pause_blocked=0 cooldown_blocked=0 checked=32 has_position=0 no_signal=30 signal_found=2
+```
+
+| Field | Meaning |
+|-------|---------|
+| `total` | Total enabled strategies |
+| `session_blocked` | Blocked by session window (outside RTH or near close) |
+| `risk_blocked` | Blocked by risk manager (daily loss, max drawdown, or **global position limit**) |
+| `pause_blocked` | In failure pause (3+ consecutive order rejections) |
+| `cooldown_blocked` | Within 15s trade cooldown |
+| `checked` | Made it to `generate_signal()` |
+| `has_position` | Already in a position (flat-position gate) |
+| `no_signal` | Strategy evaluated but no entry condition |
+| `signal_found` | Entry signal generated and order placed |
+
+**Troubleshooting with pipeline log:**
+- `risk_blocked = total` → Global position limit hit. Check `RALPH_LIVE_MAX_GLOBAL_POSITIONS` in `.env` (default 10, should be 200).
+- `session_blocked = total` → Outside trading hours or wrong day. Check VPS clock.
+- `checked = N` but `signal_found = 0` for extended periods → Bars may be stale. Check for `ibkr_stale_bars_detected` in logs.
+- No `signal_pipeline` logs at all → Main loop not running. Check heartbeat.
+
+### Global Risk Limits
+
+Configured in `.env` on VPS:
+
+| Setting | Default | Current | Purpose |
+|---------|---------|---------|---------|
+| `RALPH_LIVE_MAX_GLOBAL_POSITIONS` | 10 | **200** | Max total contracts across all strategies. Counts `sum(abs(current_position))`, not strategy count. |
+| `RALPH_LIVE_GLOBAL_DAILY_LOSS_LIMIT` | 5000 | 5000 | Emergency shutoff if aggregate daily P&L hits -$5,000 |
+
+> **WARNING:** `max_global_positions` counts CONTRACTS, not strategies. A strategy trading qty=2 counts as 2. With 39 strategies averaging qty=1.5, the theoretical max is ~60. Set high enough to never interfere during normal operation.
 
 ### Behavior
 
-1. Authenticates with Tradovate API (demo or live environment)
-2. Resolves current front-month contract symbols (e.g., `PLH6`)
-3. Loads all enabled strategies from `live_strategies JOIN winners`
+1. Connects to IBKR Gateway for market data (1m bars, all subscribed instruments)
+2. Loads all enabled strategies from `live_strategies JOIN winners`
+3. Reconciles DB position state with CrossTrade positions
 4. Runs strategies with their **original discovery parameters** (faithful execution)
 5. Generates signals on a 1-second tick loop
-6. Places orders via Tradovate REST API when signals trigger
+6. Places orders via CrossTrade webhook (semicolon-delimited key=value pairs)
+7. Detects fills via CrossTrade REST API position queries
+
+### Default Session Windows
+
+Strategies with NULL `session_start`/`session_end` in DB default to **RTH: 09:30-16:00 ET**. Outside this window, `can_enter()` returns False and no signals are generated. Session flatten fires at 15:59 ET for any open positions.
 
 ### Score & Parameter Semantics
 

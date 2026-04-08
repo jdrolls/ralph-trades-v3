@@ -10,6 +10,8 @@ No special handling, no interference, no "improvements."
 
 import asyncio
 import logging
+import os
+import signal
 import time as _time_mod
 from dataclasses import dataclass, field
 from datetime import datetime, date, time
@@ -124,6 +126,14 @@ class StrategyExecutor:
         # IBKR provides data only; broker handles order execution
         self.md_feed = IBKRFeed()
         self._md_feed_task: Optional[asyncio.Task] = None
+        self._watchdog_task: Optional[asyncio.Task] = None
+
+        # V4.1.4: Independent watchdog — tracks main loop liveness.
+        # If main loop hasn't completed an iteration in WATCHDOG_STALL_SECONDS,
+        # the watchdog kills the process so systemd restarts it.
+        self._last_loop_iteration: float = _time_mod.monotonic()
+        WATCHDOG_STALL_SECONDS = 300  # 5 minutes
+        self._watchdog_stall_limit = WATCHDOG_STALL_SECONDS
 
         # V4.0.5: Fill tracking — maps contract_id -> pending order info
         self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
@@ -1630,6 +1640,10 @@ class StrategyExecutor:
         # V4.1: Reconcile DB position state with actual NinjaTrader positions
         await self._reconcile_positions()
 
+        # V4.1.4: Start independent watchdog/heartbeat task
+        self._last_loop_iteration = _time_mod.monotonic()
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
         last_daily_reset = datetime.now(ET).date()
         self._last_reload_check = _time_mod.monotonic()
 
@@ -1653,12 +1667,9 @@ class StrategyExecutor:
                 # V4.0.5: Check for fills and update positions/P&L
                 await self._check_fills()
 
-                # Periodically touch IBKR bars to keep event loop active
-                if not hasattr(self, '_last_heartbeat') or _time_mod.monotonic() - self._last_heartbeat > 30:
-                    self._last_heartbeat = _time_mod.monotonic()
-                    for s in self.strategies:
-                        _ = self.md_feed.get_bars(s.instrument_id, limit=1)
-                    log.info("executor_heartbeat: strategies=%d", len(self.strategies))
+                # V4.1.4: Update watchdog timestamp — proves main loop is alive.
+                # Heartbeat moved to independent _watchdog_loop task.
+                self._last_loop_iteration = _time_mod.monotonic()
 
                 # V4.1: Hot-reload strategies from DB (picks up new/disabled strategies)
                 now = _time_mod.monotonic()
@@ -1668,6 +1679,16 @@ class StrategyExecutor:
                         await self._maybe_reload_strategies()
                     except Exception as e:
                         log.error("strategy_reload_error: %s", str(e))
+
+                # V4.1.5: Debug counters for signal pipeline diagnosis
+                _dbg_session_blocked = 0
+                _dbg_risk_blocked = 0
+                _dbg_pause_blocked = 0
+                _dbg_cooldown_blocked = 0
+                _dbg_has_position = 0
+                _dbg_signal_checked = 0
+                _dbg_signal_none = 0
+                _dbg_signal_found = 0
 
                 for strategy in self.strategies:
                     # Check session
@@ -1740,6 +1761,7 @@ class StrategyExecutor:
                                 self._save_strategy_state(strategy)
                             finally:
                                 self._flatten_pending.discard(strategy.id)
+                        _dbg_session_blocked += 1
                         continue
 
                     # Check risk
@@ -1754,6 +1776,7 @@ class StrategyExecutor:
                     )
 
                     if not can_trade:
+                        _dbg_risk_blocked += 1
                         continue
 
                     # Failure pause: skip if strategy has 3+ consecutive failures
@@ -1761,32 +1784,117 @@ class StrategyExecutor:
                     now = _time.time()
                     pause_until = self._failure_pause_until.get(strategy.id, 0)
                     if now < pause_until:
+                        _dbg_pause_blocked += 1
                         continue
                     # V4.1.2: Gradual recovery — extra cooldown after pause expires
                     recovery_until = self._failure_recovery_until.get(strategy.id, 0)
                     if now < recovery_until:
+                        _dbg_pause_blocked += 1
                         continue
 
                     # Trade cooldown: don't re-signal within 15s of last trade
                     if strategy.last_signal_time:
                         elapsed = (datetime.utcnow() - strategy.last_signal_time).total_seconds()
                         if elapsed < 15:
+                            _dbg_cooldown_blocked += 1
                             continue
 
                     # Generate signal
                     signal = await self.generate_signal(strategy)
+                    _dbg_signal_checked += 1
                     if signal:
+                        _dbg_signal_found += 1
                         await self.execute_signal(strategy, signal)
+                    elif strategy.current_position != 0:
+                        _dbg_has_position += 1
+                    else:
+                        _dbg_signal_none += 1
+
+                # V4.1.5: Log pipeline stats every 5 minutes for diagnosis
+                if not hasattr(self, '_last_pipeline_log'):
+                    self._last_pipeline_log = 0.0
+                _now_pl = _time_mod.monotonic()
+                if _now_pl - self._last_pipeline_log >= 300:
+                    self._last_pipeline_log = _now_pl
+                    log.info(
+                        "signal_pipeline: total=%d session_blocked=%d risk_blocked=%d "
+                        "pause_blocked=%d cooldown_blocked=%d checked=%d "
+                        "has_position=%d no_signal=%d signal_found=%d",
+                        len(self.strategies), _dbg_session_blocked, _dbg_risk_blocked,
+                        _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_signal_checked,
+                        _dbg_has_position, _dbg_signal_none, _dbg_signal_found,
+                    )
 
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
 
             await asyncio.sleep(self.tick_interval)
 
+    async def _watchdog_loop(self) -> None:
+        """V4.1.4: Independent heartbeat + watchdog task.
+
+        Runs as a SEPARATE asyncio task from the main loop so it can detect
+        and recover from main loop freezes. Previous heartbeat was embedded
+        in the main loop — if the loop hung, the heartbeat hung too.
+
+        Two functions:
+        1. Heartbeat: logs every 30s + touches IBKR bars to keep event loop active
+        2. Watchdog: if main loop hasn't iterated in 5 minutes, kills the process
+           so systemd's Restart=on-failure brings us back
+        """
+        while self.running:
+            try:
+                await asyncio.sleep(30)
+
+                # Heartbeat: touch IBKR bars + log
+                for s in self.strategies:
+                    try:
+                        _ = self.md_feed.get_bars(s.instrument_id, limit=1)
+                    except Exception:
+                        pass
+                stall_seconds = _time_mod.monotonic() - self._last_loop_iteration
+                log.info(
+                    "executor_heartbeat: strategies=%d loop_age=%.0fs",
+                    len(self.strategies), stall_seconds,
+                )
+
+                # V4.1.5: Check for stale IBKR bar subscriptions and resubscribe.
+                # keepUpToDate can silently stop delivering updates — without this,
+                # bars go stale and no signals are generated for hours.
+                try:
+                    stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
+                    if stale:
+                        log.warning(
+                            "ibkr_stale_bars_detected: instruments=%s — resubscribing",
+                            ",".join(stale),
+                        )
+                        for instrument_id in stale:
+                            await self.md_feed.resubscribe_instrument(instrument_id)
+                except Exception as e:
+                    log.error("ibkr_staleness_check_error: %s", str(e))
+
+                # Watchdog: detect main loop stall
+                if stall_seconds > self._watchdog_stall_limit:
+                    log.error(
+                        "WATCHDOG: main loop stalled for %.0fs (limit=%ds) — "
+                        "killing process for systemd restart. strategies=%d",
+                        stall_seconds, self._watchdog_stall_limit,
+                        len(self.strategies),
+                    )
+                    # SIGKILL ourselves — systemd Restart=on-failure will bring us back
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.error("watchdog_error: %s", str(e))
+
     async def stop(self) -> None:
         """Stop the execution loop."""
         self.running = False
         await self.md_feed.stop()
+        if self._watchdog_task:
+            self._watchdog_task.cancel()
         if self._md_feed_task:
             self._md_feed_task.cancel()
         if self.ct_client:

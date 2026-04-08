@@ -22,6 +22,27 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ---
 
+### Executor Event Loop Freeze (V4.1.1 → V4.1.4)
+
+**Status:** FIXED (2026-04-08) — Independent watchdog with auto-restart
+
+**Symptom:** Executor process alive but no log output for hours. Heartbeat stops, no signals generated, no fills detected. Process continues using CPU (ib_async background tasks) but the main trading loop is frozen.
+
+**Root Cause:** The asyncio event loop shared between ib_async (IBKR market data) and the main executor loop can deadlock, particularly around the IBKR daily restart (5 AM ET / 09:00 UTC) or maintenance window (11:45 PM - 12:15 AM ET). The V4.1.1 heartbeat fix was insufficient because **the heartbeat ran inside the main loop** — when the loop froze, the heartbeat froze too.
+
+**2026-04-08 Incident:** Executor froze at 02:11 UTC. Process alive (PID visible, using CPU) but zero log output for 10+ hours. No trades missed because all strategies default to RTH (09:30-16:00 ET) and the freeze occurred outside trading hours.
+
+**Fix (V4.1.4):** Heartbeat moved to independent `_watchdog_loop()` asyncio task. The watchdog:
+1. Logs `executor_heartbeat: strategies=N loop_age=Xs` every 30s (regardless of main loop state)
+2. Touches IBKR bar buffers to keep event loop responsive
+3. If main loop hasn't iterated in 5 minutes: sends SIGKILL → systemd restarts in 30s
+
+**Maximum downtime:** 5 min (detection) + 30s (restart) = ~5.5 min, vs unbounded previously.
+
+**How to verify:** Check `loop_age` in heartbeat logs. Normal: 1-2s. >30s: main loop lagging. >300s: watchdog triggers auto-restart.
+
+---
+
 ### Failure Pause Mechanism Not Working (V4.1)
 
 **Status:** FIXED (2026-03-31)
@@ -61,6 +82,42 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 ---
 
 ## Fixed Issues
+
+### Global Position Limit Blocking All Signals (V4.1.5)
+
+**Status:** FIXED (2026-04-08)
+
+**Symptom:** Executor process healthy (heartbeat every 30s, main loop cycling normally), but zero signals generated for 5+ hours. No errors in logs. IBKR connected, bars loaded, all 32 flat strategies evaluated but none produced trades.
+
+**Root Cause:** `RALPH_LIVE_MAX_GLOBAL_POSITIONS=10` in `.env`. The risk manager's global position limit counts total contracts across ALL strategies (not just strategy count). With 7 strategies holding positions of qty=1-2, total was 11 contracts — exceeding the limit of 10. This blocked ALL 39 strategies from trading, not just the ones with positions. The risk check returned `"global_position_limit"` silently with no log message.
+
+**Why it took so long to diagnose:** The executor had zero observability into why signals weren't generated. Every gate (session, risk, pause, cooldown) silently continued to the next strategy with no logging. The only log output was for successful signals and explicit errors. With 0 signals and 0 errors, the pipeline appeared healthy.
+
+**Fix:**
+1. Increased `RALPH_LIVE_MAX_GLOBAL_POSITIONS` to 200 in VPS `.env` — allows scaling to 100+ strategies without hitting this limit again.
+2. Added `signal_pipeline` debug log every 5 minutes showing gate breakdown: `total=39 session_blocked=0 risk_blocked=7 checked=32 no_signal=30 signal_found=2`. This makes ANY future blocking gate immediately visible.
+
+**Prevention:** The `signal_pipeline` log now runs permanently. If all strategies show `risk_blocked=N` or `session_blocked=N`, the cause is immediately identifiable without code changes or restarts.
+
+---
+
+### IBKR keepUpToDate Bar Subscription Silently Dies (V4.1.5)
+
+**Status:** FIXED (2026-04-08) — Auto-detection + resubscribe
+
+**Symptom:** Executor loads fresh bars on startup, generates signals initially, then stops generating any new signals. IBKR Gateway is healthy (fresh bars available via new connections), but the executor's in-memory bar buffer stops updating. The `keepUpToDate=True` subscription silently stops delivering callbacks.
+
+**Root Cause:** The ib_async `keepUpToDate` subscription on `reqHistoricalDataAsync` can silently die without disconnecting the main IB connection. The `_on_bar_update` callback stops being called, but `isConnected()` still returns True. The executor has no mechanism to detect stale bars — it just keeps running strategies on the same static data, which produces no new entry signals.
+
+**Fix:**
+1. `IBKRFeed` tracks `_last_bar_update` per instrument (monotonic timestamp) — updated on every `_on_bar_update` callback and initial bar load.
+2. Watchdog checks `get_stale_instruments(max_age_seconds=300)` every 30s — instruments with no bar update in 5 minutes are flagged.
+3. Stale instruments automatically resubscribed via `resubscribe_instrument()` — cancels old subscription, creates fresh `reqHistoricalDataAsync` with new `keepUpToDate`.
+4. Logs `ibkr_stale_bars_detected: instruments=X — resubscribing` when triggered.
+
+**Prevention:** Fully automatic — no operator intervention needed. The staleness threshold of 5 minutes is conservative (bars should update every ~5 seconds during market hours).
+
+---
 
 ### Exit Price Inaccuracy + NG Strategy Misconfiguration (V4.1.2)
 

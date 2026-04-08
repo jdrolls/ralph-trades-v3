@@ -830,6 +830,26 @@ class ApexPhaseSimulator:
             "fee": 0.67,
             "slippage_ticks": 2,
         },
+        "6A": {
+            "tick_value": 10.0,
+            "point_value": 100000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+            "micro_equivalent": "M6A",
+        },
+        "6J": {
+            "tick_value": 6.25,
+            "point_value": 12500000.0,
+            "fee": 1.77,
+            "slippage_ticks": 2,
+        },
+        # Crypto
+        "MBT": {
+            "tick_value": 0.5,
+            "point_value": 0.1,
+            "fee": 2.50,
+            "slippage_ticks": 2,
+        },
         # Treasuries (Rates)
         "ZB": {
             "tick_value": 31.25,
