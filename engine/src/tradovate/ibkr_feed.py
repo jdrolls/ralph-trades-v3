@@ -43,23 +43,39 @@ MAX_RECONNECT_DELAY = 60.0
 # Ralph instrument ID -> IBKR (symbol, exchange) mapping
 # All use front-month continuous futures via ib_async's Future() qualifier
 INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
+    # Index futures
     "ES.v.0": ("ES", "CME"),
     "NQ.v.0": ("NQ", "CME"),
     "YM.v.0": ("YM", "CBOT"),
     "RTY.v.0": ("RTY", "CME"),
+    # Energy
+    "CL.v.0": ("CL", "NYMEX"),
+    "NG.v.0": ("NG", "NYMEX"),
+    "QM.v.0": ("QM", "NYMEX"),
+    # Metals (suspended on Apex but keep mapping for backtesting)
     "GC.v.0": ("GC", "COMEX"),
     "SI.v.0": ("SI", "COMEX"),
     "PL.v.0": ("PL", "NYMEX"),
-    "CL.v.0": ("CL", "NYMEX"),
-    "NG.v.0": ("NG", "NYMEX"),
+    # Bonds / Rates
+    "ZN.v.0": ("ZN", "CBOT"),
+    "ZB.v.0": ("ZB", "CBOT"),
+    "ZF.v.0": ("ZF", "CBOT"),
+    "ZT.v.0": ("ZT", "CBOT"),
+    "UB.v.0": ("UB", "CBOT"),
+    # Agriculture
     "ZC.v.0": ("ZC", "CBOT"),
     "ZS.v.0": ("ZS", "CBOT"),
     "ZW.v.0": ("ZW", "CBOT"),
+    # Currencies — IBKR uses 3-letter ISO codes, not CME 6-letter codes
     "6E.v.0": ("EUR", "CME"),
     "6J.v.0": ("JPY", "CME"),
-    "ZN.v.0": ("ZN", "CBOT"),
-    "ZB.v.0": ("ZB", "CBOT"),
-    # Mini instruments (V4.0.4 fractional contract support)
+    "6B": ("GBP", "CME"),
+    "6C.v.0": ("CAD", "CME"),
+    "6A.v.0": ("AUD", "CME"),
+    "6S": ("CHF", "CME"),
+    # Crypto
+    "MBT": ("MBT", "CME"),
+    # Mini / Micro instruments
     "MES.v.0": ("MES", "CME"),
     "MNQ.v.0": ("MNQ", "CME"),
     "MYM.v.0": ("MYM", "CBOT"),
@@ -67,6 +83,9 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     "MGC.v.0": ("MGC", "COMEX"),
     "MCL.v.0": ("MCL", "NYMEX"),
     "SIL.v.0": ("SIL", "COMEX"),
+    "MNG.v.0": ("MNG", "NYMEX"),
+    "M6E.v.0": ("M6E", "CME"),
+    "M6A.v.0": ("M6A", "CME"),
 }
 
 

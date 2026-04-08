@@ -719,6 +719,14 @@ class RalphEngine:
                 # Fallback: inline legacy logic for unregistered strategies
                 signals = self._generate_legacy_signals(df, st_id, params)
 
+            # V5.1.4 FIX: Align signals to 1m index for single-TF strategies
+            # Single-TF strategies with base_tf != "1m" generate signals on
+            # base_tf bars (e.g., 15m → N/15 entries), but the backtester
+            # simulates on 1m bars (N entries). Reindex signals to 1m so
+            # signal timestamps map to the correct 1m bars.
+            if len(signals) != len(df) and not df.empty:
+                signals = signals.reindex(df.index, fill_value=False)
+
             # 4. Run Backtest
             # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)
             tp = int(params.get("tp_ticks", params.get("tp", 40)))

@@ -51,7 +51,12 @@ class BayesianParamOptimizer:
     """
 
     # Maximum observations before considering space exhausted (permanent)
-    MAX_OBSERVATIONS = 500
+    MAX_OBSERVATIONS = 200
+
+    # V5.1.4: Prune optimizer history to cap pickle size.
+    # GP kernel matrix is O(n²) — 100 obs ≈ 5 MB pickle, 300 obs ≈ 150 MB.
+    # Keep best 20 + most recent 80 = 100 max points for save.
+    PRUNE_THRESHOLD = 100
 
     # Minimum improvement to continue (prevents endless refinement)
     MIN_IMPROVEMENT_THRESHOLD = 0.01
@@ -321,8 +326,69 @@ class BayesianParamOptimizer:
             best_score=self.best_score,
         )
 
+    def _prune_optimizer(self):
+        """V5.1.4: Prune optimizer history to cap pickle size.
+
+        The skopt Optimizer stores all tested points (Xi) and scores (yi).
+        The GP kernel matrix is O(n²), so 300 observations → 150 MB pickle.
+        This keeps the best 20% + most recent 80% up to PRUNE_THRESHOLD total,
+        then rebuilds the optimizer on the pruned data.
+        """
+        if not hasattr(self.optimizer, 'Xi') or not self.optimizer.Xi:
+            return
+
+        n_points = len(self.optimizer.Xi)
+        if n_points <= self.PRUNE_THRESHOLD:
+            return
+
+        Xi = list(self.optimizer.Xi)
+        yi = list(self.optimizer.yi)
+
+        # Keep top 20% by score (yi is negated — lower is better in skopt)
+        n_best = max(1, self.PRUNE_THRESHOLD // 5)  # 20 for threshold=100
+        n_recent = self.PRUNE_THRESHOLD - n_best
+
+        # Indices sorted by score (best first = lowest yi since negated)
+        score_order = sorted(range(n_points), key=lambda i: yi[i])
+        best_indices = set(score_order[:n_best])
+
+        # Most recent indices (excluding any already in best set)
+        recent_candidates = [i for i in range(n_points - 1, -1, -1) if i not in best_indices]
+        recent_indices = set(recent_candidates[:n_recent])
+
+        keep_indices = sorted(best_indices | recent_indices)
+
+        Xi_pruned = [Xi[i] for i in keep_indices]
+        yi_pruned = [yi[i] for i in keep_indices]
+
+        # Rebuild optimizer with pruned data
+        acq_func = "LCB" if self.use_ucb_acquisition else "EI"
+        new_optimizer = Optimizer(
+            dimensions=self.space,
+            base_estimator="GP",
+            acq_func=acq_func,
+            acq_func_kwargs={"kappa": self.ucb_kappa} if self.use_ucb_acquisition else None,
+            n_initial_points=0,  # No random points — we have real data
+            random_state=42,
+        )
+        new_optimizer.tell(Xi_pruned, yi_pruned)
+        self.optimizer = new_optimizer
+
+        log.info(
+            "optimizer_pruned",
+            strategy=self.strategy_type_id,
+            instrument=self.instrument_id,
+            before=n_points,
+            after=len(Xi_pruned),
+        )
+
     def save_state(self) -> bytes:
-        """Serialize optimizer state for database storage."""
+        """Serialize optimizer state for database storage.
+
+        V5.1.4: Prunes history before serializing to cap pickle size.
+        """
+        self._prune_optimizer()
+
         state = {
             "optimizer": self.optimizer,
             "observation_count": self.observation_count,
