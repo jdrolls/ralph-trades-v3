@@ -101,6 +101,22 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ---
 
+### Session Flatten Race Condition — Positions Orphaned (V4.1.6)
+
+**Status:** FIXED (2026-04-08)
+
+**Symptom:** Strategies with higher IDs (45, 46, 48) retained open positions overnight despite session flatten running at 15:59 ET. Dashboard showed 3 Long positions on SimRalph-18/19 that should have been closed at session end.
+
+**Root Cause:** The session flatten window is exactly 1 minute (15:59-16:00 ET). Each flatten takes ~3 seconds (webhook + 3s wait + verification). The flatten loop iterates strategies sequentially, re-evaluating `is_active()` and `should_flatten()` against wall clock for each one. With 14 strategies needing flattening (47 seconds total), later strategies were reached after 16:00 ET — both checks returned False due to strict `< end_time` comparison, silently skipping them.
+
+**Fix:**
+1. **Snapshot before loop** — `_strategies_to_flatten` set built once using current time, before iterating. The flatten decision is decoupled from wall clock during execution. Logs `session_flatten_snapshot: strategies=[...]`.
+2. **Post-session sweep** — After the main strategy loop, any strategy with `!is_active() && current_position != 0` gets flattened with full verification (3 retries, Telegram alert on failure). Logs `post_session_sweep_flattening`. This catches positions entered during the flatten loop or any other edge case.
+
+**Prevention:** Fully automatic. Both layers are always-on with no configuration needed.
+
+---
+
 ### IBKR keepUpToDate Bar Subscription Silently Dies (V4.1.5)
 
 **Status:** FIXED (2026-04-08) — Auto-detection + resubscribe

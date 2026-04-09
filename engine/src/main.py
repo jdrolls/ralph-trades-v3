@@ -2319,9 +2319,10 @@ class RalphEngine:
                         JOIN instruments i ON i.id = w.instrument_id
                         JOIN runs r ON r.id = w.run_id
                         WHERE w.refinement_status = 'pending'
-                          AND w.status NOT IN ('invalid_contract_size')
+                          AND w.status NOT IN ('invalid_contract_size', 'archived')
                           AND i.active = true
                           AND w.created_at >= '2026-03-15 13:46:00'
+                          AND COALESCE(r.optimization_score, 0) >= 30
                           AND COALESCE(w.winner_mode, 'eval') = (SELECT mode FROM next_mode)
                         ORDER BY r.optimization_score DESC NULLS LAST
                         LIMIT 1
@@ -2494,6 +2495,22 @@ class RalphEngine:
                     if i % 10 == 0:
                         await asyncio.sleep(0.1)
 
+                # V4.1.7: If shutdown interrupted the grid, reset to pending and retry later
+                if shutdown_requested:
+                    log.info(
+                        "refinement_interrupted_by_shutdown",
+                        winner_id=winner["id"],
+                        tests_completed=len(results),
+                        grid_total=len(grid),
+                        worker_id=getattr(self, "worker_id", 0),
+                    )
+                    with get_db() as db:
+                        db.query(Winner).filter(Winner.id == winner["id"]).update(
+                            {"refinement_status": "pending"}
+                        )
+                        db.commit()
+                    break
+
                 # 5. Analyze results
                 original_score = winner.get("sharpe_ratio", 0) or 0
                 analysis = optimizer.analyze_results(results, original_score)
@@ -2509,6 +2526,7 @@ class RalphEngine:
                     update_data = {
                         "refinement_status": "completed",
                         "robustness_validated": True,
+                        "robustness_completed_at": sa_func.now(),
                         "status": "validated",
                         "sensitivity_scores": analysis.sensitivity,
                         "robustness_score": float(analysis.robustness_score)

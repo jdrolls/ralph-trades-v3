@@ -47,8 +47,8 @@ class RefinementOptimizer:
     # Default refinement range (percentage of original value)
     DEFAULT_RANGE_PCT = 0.30
 
-    # Number of points per parameter dimension
-    DEFAULT_RESOLUTION = 7
+    # Number of points per parameter dimension (reduced from 7 in V4.1.7 for throughput)
+    DEFAULT_RESOLUTION = 5
 
     # Maximum grid combinations before auto-reducing resolution
     MAX_COMBINATIONS = 20_000

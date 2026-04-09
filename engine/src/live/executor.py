@@ -82,6 +82,11 @@ class LiveStrategy:
     live_instrument_id: Optional[str] = None
     live_quantity: Optional[int] = None
 
+    # V4.1.7: Signal warmup state — tracks simulated position from replaying
+    # today's signal history on startup. Prevents opposite-direction entries.
+    warmup_position: int = 0  # 0=flat, 1=long, -1=short
+    warmup_entry_price: float = 0.0
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -217,6 +222,32 @@ class StrategyExecutor:
                         text("UPDATE live_strategies SET daily_pnl = 0 WHERE id = :id"),
                         {"id": row.id},
                     )
+            elif row.last_trade_date and row.last_trade_date == today and daily_pnl != 0:
+                # V4.1.7: Same-day restart — reconcile daily_pnl against actual
+                # closed positions in DB rather than trusting stale in-memory values.
+                # Prevents global_daily_loss_limit from blocking all strategies on restart.
+                with get_db() as db2:
+                    reconciled = db2.execute(
+                        text("""
+                            SELECT COALESCE(SUM(realized_pnl), 0) as actual_pnl
+                            FROM live_positions
+                            WHERE live_strategy_id = :sid
+                              AND closed_at IS NOT NULL
+                              AND opened_at::date = :today
+                        """),
+                        {"sid": row.id, "today": today},
+                    ).fetchone()
+                    actual_pnl = float(reconciled[0]) if reconciled else 0.0
+                    if abs(actual_pnl - daily_pnl) > 0.01:
+                        log.warning(
+                            "startup_daily_pnl_reconciled: strategy_id=%d stale=%.2f actual=%.2f",
+                            row.id, daily_pnl, actual_pnl,
+                        )
+                        daily_pnl = actual_pnl
+                        db2.execute(
+                            text("UPDATE live_strategies SET daily_pnl = :pnl WHERE id = :id"),
+                            {"pnl": daily_pnl, "id": row.id},
+                        )
 
             strat = LiveStrategy(
                 id=row.id,
@@ -442,6 +473,49 @@ class StrategyExecutor:
         if strategy.current_position != 0:
             return None
 
+        # V4.1.7: Warmup position suppression — if signal replay determined
+        # we "should" be in a position, suppress new entries. Check if the
+        # simulated position would have exited (TP/SL hit) on recent bars.
+        if strategy.warmup_position != 0:
+            # Check if the warmup position has exited
+            if self.md_feed.is_ready(strategy.instrument_id):
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=5)
+                if not bars.empty:
+                    tp_ticks = int(strategy.parameters.get("tp_ticks", 0))
+                    sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
+                    tp_dist = tp_ticks * strategy.tick_size
+                    sl_dist = sl_ticks * strategy.tick_size
+                    ep = strategy.warmup_entry_price
+
+                    for _, bar in bars.iterrows():
+                        h, l = float(bar["High"]), float(bar["Low"])
+                        if strategy.warmup_position == 1:
+                            if (tp_dist > 0 and h >= ep + tp_dist) or (sl_dist > 0 and l <= ep - sl_dist):
+                                log.info(
+                                    "warmup_position_exited: strategy_id=%d tp_or_sl_hit",
+                                    strategy.id,
+                                )
+                                strategy.warmup_position = 0
+                                strategy.warmup_entry_price = 0.0
+                                break
+                        elif strategy.warmup_position == -1:
+                            if (tp_dist > 0 and l <= ep - tp_dist) or (sl_dist > 0 and h >= ep + sl_dist):
+                                log.info(
+                                    "warmup_position_exited: strategy_id=%d tp_or_sl_hit",
+                                    strategy.id,
+                                )
+                                strategy.warmup_position = 0
+                                strategy.warmup_entry_price = 0.0
+                                break
+
+                # Also clear warmup if session is no longer active
+                if strategy.session and not strategy.session.is_active():
+                    strategy.warmup_position = 0
+                    strategy.warmup_entry_price = 0.0
+
+            if strategy.warmup_position != 0:
+                return None  # Still in simulated position, suppress signals
+
         module = self._get_strategy_module(strategy.strategy_type_id)
         if module is None:
             return None
@@ -523,16 +597,31 @@ class StrategyExecutor:
             )
             return None
 
-        # Check the latest bar for a signal
+        # V4.1.7: Check recent bars for a signal (not just the last bar).
+        # On startup or after bar-boundary delays, a signal from 1-2 bars ago
+        # would be lost if we only check iloc[-1]. Lookback scales with timeframe.
         if signals.empty:
             return None
 
-        last = signals.iloc[-1]
+        lookback = 3 if base_tf == "1m" else 2
+        lookback = min(lookback, len(signals))
+        recent = signals.iloc[-lookback:]
+        now_utc = pd.Timestamp.utcnow()
+        max_age = pd.Timedelta(minutes=5)
 
-        if last.get("entry_long", False):
-            return {"action": "Buy", "reason": "entry_long"}
-        elif last.get("entry_short", False):
-            return {"action": "Sell", "reason": "entry_short"}
+        for i in range(len(recent) - 1, -1, -1):  # Most recent first
+            bar_time = recent.index[i]
+            if hasattr(bar_time, 'tzinfo') and bar_time.tzinfo is not None:
+                if now_utc - bar_time > max_age:
+                    continue  # Signal too old
+            bar = recent.iloc[i]
+            bars_ago = len(recent) - 1 - i
+            if bar.get("entry_long", False):
+                reason = f"entry_long (bars_ago={bars_ago})" if bars_ago > 0 else "entry_long"
+                return {"action": "Buy", "reason": reason}
+            elif bar.get("entry_short", False):
+                reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
+                return {"action": "Sell", "reason": reason}
 
         return None
 
@@ -1538,6 +1627,168 @@ class StrategyExecutor:
                 strategy.id, entry_price, exit_price, realized_pnl,
             )
 
+    async def _warmup_position_state(self) -> None:
+        """Replay today's signal history to determine simulated position state.
+
+        V4.1.7: On mid-session restart, the executor starts flat (NinjaTrader
+        has no positions). But the backtester would have entered positions based
+        on earlier signals. This method replays the signal history to determine
+        what position each strategy SHOULD be in, preventing opposite-direction
+        entries that cause direction mismatches.
+
+        Does NOT place orders — only sets warmup_position/warmup_entry_price.
+        """
+        today_et = datetime.now(ET).date()
+        # Only warmup during trading hours (not overnight restarts)
+        now_et = datetime.now(ET)
+        session_start_hour = 9
+        session_start_min = 30
+        if now_et.hour < session_start_hour or (
+            now_et.hour == session_start_hour and now_et.minute < session_start_min
+        ):
+            log.info("warmup_skipped: before session start")
+            return
+
+        warmed_up = 0
+        for strategy in self.strategies:
+            # Only warmup flat strategies in active sessions
+            if strategy.current_position != 0:
+                continue
+            if strategy.session and not strategy.session.can_enter():
+                continue
+            if not self.md_feed.is_ready(strategy.instrument_id):
+                continue
+
+            module = self._get_strategy_module(strategy.strategy_type_id)
+            if module is None:
+                continue
+
+            # Fetch bars (same logic as generate_signal)
+            base_tf = strategy.parameters.get("base_timeframe", "1m")
+            tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+            tf_mult = tf_minutes.get(base_tf, 1)
+            bar_limit = max(500, 100 * tf_mult)
+
+            if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
+                htf_minutes = max(
+                    tf_minutes.get(tf, 1)
+                    for tf in module.required_timeframes if tf != "1m"
+                )
+                htf_ema_period = int(strategy.parameters.get("htf_ema_period", 20))
+                htf_bars_needed = htf_ema_period * 3 * htf_minutes
+                bar_limit = max(bar_limit, htf_bars_needed)
+
+            df = self.md_feed.get_bars(strategy.instrument_id, limit=bar_limit)
+            if df.empty or len(df) < 50:
+                continue
+
+            # Build data for signal generation (same as generate_signal)
+            is_mtf = hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1
+            data = df
+
+            if is_mtf:
+                data = {"1m": df}
+                for tf in module.required_timeframes:
+                    if tf == "1m":
+                        continue
+                    offset = self._TF_TO_OFFSET.get(tf)
+                    if offset:
+                        resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                        if not resampled.empty:
+                            data[tf] = resampled
+            elif base_tf != "1m":
+                offset = self._TF_TO_OFFSET.get(base_tf)
+                if offset:
+                    data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    if data.empty or len(data) < 50:
+                        continue
+
+            # Generate signals for all bars
+            try:
+                signals = module.generate_signals(data, strategy.parameters)
+            except Exception:
+                continue
+
+            if signals.empty:
+                continue
+
+            # Get today's session start in UTC
+            from datetime import timezone as tz_mod
+            session_start_utc = pd.Timestamp(
+                datetime(today_et.year, today_et.month, today_et.day,
+                         session_start_hour, session_start_min, tzinfo=ET)
+            ).tz_convert("UTC")
+
+            # Filter signals to today's session only
+            today_signals = signals[signals.index >= session_start_utc]
+            today_bars = df[df.index >= session_start_utc]
+
+            if today_signals.empty or today_bars.empty:
+                continue
+
+            # Replay position state
+            tp_ticks = int(strategy.parameters.get("tp_ticks", 0))
+            sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
+            tick_size = strategy.tick_size
+            tp_dist = tp_ticks * tick_size
+            sl_dist = sl_ticks * tick_size
+
+            position = 0  # 0=flat, 1=long, -1=short
+            entry_price = 0.0
+
+            # Walk through today's 1m bars to replay position state
+            for bar_idx in range(len(today_bars) - 1):  # Skip last bar (current)
+                bar_time = today_bars.index[bar_idx]
+                high = float(today_bars.iloc[bar_idx]["High"])
+                low = float(today_bars.iloc[bar_idx]["Low"])
+                close = float(today_bars.iloc[bar_idx]["Close"])
+
+                if position != 0 and entry_price > 0:
+                    # Check for exit (TP/SL)
+                    if position == 1:
+                        if tp_dist > 0 and high >= entry_price + tp_dist:
+                            position = 0
+                            entry_price = 0.0
+                        elif sl_dist > 0 and low <= entry_price - sl_dist:
+                            position = 0
+                            entry_price = 0.0
+                    elif position == -1:
+                        if tp_dist > 0 and low <= entry_price - tp_dist:
+                            position = 0
+                            entry_price = 0.0
+                        elif sl_dist > 0 and high >= entry_price + sl_dist:
+                            position = 0
+                            entry_price = 0.0
+
+                if position == 0:
+                    # Check for entry signal on this bar
+                    if bar_time in today_signals.index:
+                        sig_row = today_signals.loc[bar_time]
+                        if isinstance(sig_row, pd.DataFrame):
+                            sig_row = sig_row.iloc[0]
+                        if sig_row.get("entry_long", False):
+                            position = 1
+                            # Entry on next bar's open (matching backtester)
+                            next_open = float(today_bars.iloc[bar_idx + 1]["Open"])
+                            entry_price = next_open
+                        elif sig_row.get("entry_short", False):
+                            position = -1
+                            next_open = float(today_bars.iloc[bar_idx + 1]["Open"])
+                            entry_price = next_open
+
+            if position != 0:
+                strategy.warmup_position = position
+                strategy.warmup_entry_price = entry_price
+                warmed_up += 1
+                log.info(
+                    "warmup_simulated_position: strategy_id=%d instrument=%s "
+                    "position=%s entry_price=%.4f",
+                    strategy.id, strategy.instrument_id,
+                    "Long" if position == 1 else "Short", entry_price,
+                )
+
+        log.info("warmup_complete: strategies_with_simulated_positions=%d", warmed_up)
+
     async def _reconcile_positions(self) -> None:
         """Reconcile DB position state with actual NinjaTrader positions.
 
@@ -1640,12 +1891,25 @@ class StrategyExecutor:
         # V4.1: Reconcile DB position state with actual NinjaTrader positions
         await self._reconcile_positions()
 
+        # V4.1.7: Replay today's signal history to set warmup position state
+        await self._warmup_position_state()
+
         # V4.1.4: Start independent watchdog/heartbeat task
         self._last_loop_iteration = _time_mod.monotonic()
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
         last_daily_reset = datetime.now(ET).date()
         self._last_reload_check = _time_mod.monotonic()
+
+        # V4.1.7: Log startup risk state so operators can see if risk gate will fire
+        _startup_pnl = sum(s.daily_pnl for s in self.strategies)
+        _startup_limit = self.risk.global_limits.global_daily_loss_limit
+        log.info(
+            "startup_risk_state: strategies=%d global_daily_pnl=%.2f "
+            "global_limit=%.2f headroom=%.2f",
+            len(self.strategies), _startup_pnl,
+            -_startup_limit, _startup_limit + _startup_pnl,
+        )
 
         log.info("executor_entering_main_loop")
         while self.running:
@@ -1687,18 +1951,36 @@ class StrategyExecutor:
                 _dbg_cooldown_blocked = 0
                 _dbg_has_position = 0
                 _dbg_signal_checked = 0
+                # V4.1.7: Track which risk gate blocked each strategy
+                _dbg_risk_reasons: dict[int, str] = {}
                 _dbg_signal_none = 0
                 _dbg_signal_found = 0
+
+                # V4.1.6: Snapshot strategies needing flatten BEFORE iterating.
+                # The flatten window is 1 minute (15:59-16:00 ET). Each flatten takes ~3s
+                # with verification. With 14+ strategies, the loop can blow past 16:00,
+                # causing is_active()/should_flatten() to return False for later strategies.
+                # Snapshot once so the decision is time-independent.
+                _strategies_to_flatten = set()
+                for s in self.strategies:
+                    if (
+                        s.session
+                        and s.session.is_active()
+                        and s.session.should_flatten()
+                        and s.current_position != 0
+                    ):
+                        _strategies_to_flatten.add(s.id)
+                if _strategies_to_flatten:
+                    log.info(
+                        "session_flatten_snapshot: strategies=%s",
+                        sorted(_strategies_to_flatten),
+                    )
 
                 for strategy in self.strategies:
                     # Check session
                     if strategy.session and not strategy.session.can_enter():
-                        # If session is active but near close, flatten
-                        if (
-                            strategy.session.is_active()
-                            and strategy.session.should_flatten()
-                            and strategy.current_position != 0
-                        ):
+                        # V4.1.6: Use snapshot to decide flatten, not wall clock
+                        if strategy.id in _strategies_to_flatten:
                             log.info(
                                 "session_close_flattening: strategy_id=%d",
                                 strategy.id,
@@ -1777,6 +2059,7 @@ class StrategyExecutor:
 
                     if not can_trade:
                         _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = reason
                         continue
 
                     # Failure pause: skip if strategy has 3+ consecutive failures
@@ -1824,6 +2107,91 @@ class StrategyExecutor:
                         _dbg_pause_blocked, _dbg_cooldown_blocked, _dbg_signal_checked,
                         _dbg_has_position, _dbg_signal_none, _dbg_signal_found,
                     )
+                    # V4.1.7: Log risk gate breakdown when strategies are blocked
+                    if _dbg_risk_blocked > 0 and _dbg_risk_reasons:
+                        from collections import Counter
+                        reason_counts = Counter(_dbg_risk_reasons.values())
+                        log.info(
+                            "risk_block_breakdown: %s",
+                            dict(reason_counts),
+                        )
+                        # Highlight global blocks — they affect all strategies
+                        global_blocked = [
+                            sid for sid, r in _dbg_risk_reasons.items()
+                            if r == "global_daily_loss_limit"
+                        ]
+                        if global_blocked:
+                            log.warning(
+                                "global_daily_loss_limit_blocking: count=%d global_pnl=%.2f limit=%.2f",
+                                len(global_blocked),
+                                self.risk._global_daily_pnl,
+                                -self.risk.global_limits.global_daily_loss_limit,
+                            )
+
+                # V4.1.6: Post-session sweep — catch any positions that should have
+                # been flattened but were missed (e.g., entered during flatten loop,
+                # or clock raced past window). Runs every tick — cheap when nothing to do.
+                for strategy in self.strategies:
+                    if (
+                        strategy.session
+                        and not strategy.session.is_active()
+                        and strategy.current_position != 0
+                        and strategy.id not in self._flatten_pending
+                    ):
+                        log.warning(
+                            "post_session_sweep_flattening: strategy_id=%d position=%d — missed by timed flatten",
+                            strategy.id, strategy.current_position,
+                        )
+                        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                        self._flatten_pending.add(strategy.id)
+                        try:
+                            if self.broker == "crosstrade":
+                                flatten_success = False
+                                for attempt in range(3):
+                                    await self.ct_trader.flatten_position(
+                                        strategy.broker_account_name,
+                                        ct_instrument,
+                                    )
+                                    await asyncio.sleep(3)
+                                    try:
+                                        ct_positions = await self.ct_trader.get_positions(
+                                            strategy.broker_account_name,
+                                        )
+                                        base_symbol = ct_instrument.replace(".v.0", "")
+                                        still_open = any(
+                                            p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                                            for p in ct_positions
+                                        )
+                                        if not still_open:
+                                            flatten_success = True
+                                            break
+                                        log.warning(
+                                            "post_sweep_flatten_verify_failed: strategy_id=%d attempt=%d",
+                                            strategy.id, attempt + 1,
+                                        )
+                                    except Exception as e:
+                                        log.warning("post_sweep_flatten_verify_error: %s", str(e))
+                                        flatten_success = True
+                                        break
+                                if not flatten_success:
+                                    log.error(
+                                        "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                        strategy.id, ct_instrument,
+                                    )
+                                    await self._notify_flatten_failure(strategy, ct_instrument)
+                            else:
+                                await self.trader.flatten_position(
+                                    strategy.tradovate_account_id,
+                                    strategy.contract_id,
+                                )
+                            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                            exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                            if exit_price > 0:
+                                self._close_position(strategy, exit_price)
+                            strategy.current_position = 0
+                            self._save_strategy_state(strategy)
+                        finally:
+                            self._flatten_pending.discard(strategy.id)
 
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
