@@ -30,7 +30,7 @@ _MONTH_CODES = {
 }
 
 # Futures expiry cycles per instrument family
-_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "SR3", "PA", "HE", "LE", "GF"}
+_QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
 _BIMONTHLY = {"GC", "MGC", "SI", "SIL"}
 # All others are monthly (CL, MCL, NG, HG, PL, etc.)
 

@@ -174,6 +174,52 @@ class IBKRFeed:
             and len(self._bars.get(instrument_id, [])) >= 50
         )
 
+    @staticmethod
+    def _check_gateway_health(port: int = DEFAULT_PORT, threshold: int = 10) -> bool:
+        """Check for CLOSE-WAIT zombie connections on the IBKR Gateway port.
+
+        Returns True if healthy, False if CLOSE-WAIT count exceeds threshold.
+        V4.1.8: Prevents connection failures from zombie socket saturation.
+        """
+        import subprocess
+        try:
+            result = subprocess.run(
+                ["ss", "-tn", "state", "close-wait", f"dst :{port}"],
+                capture_output=True, text=True, timeout=5,
+            )
+            close_wait_count = len([
+                l for l in result.stdout.strip().splitlines()
+                if l.strip() and not l.startswith("State") and not l.startswith("Recv-Q")
+            ])
+            if close_wait_count > 0:
+                log.warning("ibkr_close_wait_detected: count=%d threshold=%d", close_wait_count, threshold)
+            if close_wait_count >= threshold:
+                return False
+            return True
+        except Exception as e:
+            log.warning("ibkr_health_check_failed: %s", e)
+            return True  # Assume healthy if check fails
+
+    @staticmethod
+    def _restart_gateway(container_name: str = "ib-gateway") -> bool:
+        """Restart the IBKR Gateway Docker container to clear zombie connections."""
+        import subprocess
+        try:
+            log.warning("ibkr_gateway_restart: clearing CLOSE-WAIT zombies by restarting %s", container_name)
+            result = subprocess.run(
+                ["docker", "restart", container_name],
+                capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode == 0:
+                log.info("ibkr_gateway_restarted: container=%s", container_name)
+                return True
+            else:
+                log.error("ibkr_gateway_restart_failed: %s", result.stderr.strip())
+                return False
+        except Exception as e:
+            log.error("ibkr_gateway_restart_error: %s", e)
+            return False
+
     async def connect(self) -> None:
         """Connect to IB Gateway and subscribe to market data.
 
@@ -182,6 +228,11 @@ class IBKRFeed:
         """
         self._running = True
         reconnect_delay = INITIAL_RECONNECT_DELAY
+
+        # V4.1.8: Check for CLOSE-WAIT zombie saturation before connecting
+        if not self._check_gateway_health(self.port):
+            if self._restart_gateway():
+                await asyncio.sleep(15)  # Wait for gateway to accept connections
 
         while self._running:
             try:

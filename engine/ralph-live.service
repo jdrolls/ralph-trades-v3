@@ -15,6 +15,11 @@ Environment=POSTGRES_DB=ralph
 
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.live
 
+# V4.1.8: Graceful shutdown — SIGTERM first, SIGKILL after 15s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
 # Restart on crash but not immediately (avoid rapid-fire trading on error)
 Restart=on-failure
 RestartSec=30

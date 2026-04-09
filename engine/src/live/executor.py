@@ -44,6 +44,13 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 
 
+def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
+    """Normalize a Timestamp to tz-naive UTC for safe comparison with IBKR bars."""
+    if ts.tzinfo is not None:
+        return ts.tz_convert("UTC").tz_localize(None)
+    return ts  # Already tz-naive, assume UTC
+
+
 @dataclass
 class LiveStrategy:
     """A strategy enabled for live trading."""
@@ -1712,12 +1719,17 @@ class StrategyExecutor:
             if signals.empty:
                 continue
 
-            # Get today's session start in UTC
-            from datetime import timezone as tz_mod
-            session_start_utc = pd.Timestamp(
+            # Get today's session start in UTC (tz-naive to match IBKR bar index)
+            session_start_utc = _ensure_tz_naive_utc(pd.Timestamp(
                 datetime(today_et.year, today_et.month, today_et.day,
                          session_start_hour, session_start_min, tzinfo=ET)
-            ).tz_convert("UTC")
+            ))
+
+            # Defensive: normalize indices to tz-naive UTC regardless of source
+            if hasattr(signals.index, 'tz') and signals.index.tz is not None:
+                signals.index = signals.index.tz_convert("UTC").tz_localize(None)
+            if hasattr(df.index, 'tz') and df.index.tz is not None:
+                df.index = df.index.tz_convert("UTC").tz_localize(None)
 
             # Filter signals to today's session only
             today_signals = signals[signals.index >= session_start_utc]
@@ -1865,9 +1877,28 @@ class StrategyExecutor:
 
         log.info("position_reconciliation_complete")
 
+    async def _graceful_shutdown(self, sig: signal.Signals) -> None:
+        """Handle SIGTERM/SIGINT for clean IBKR disconnection."""
+        log.info("graceful_shutdown_received: signal=%s", sig.name)
+        self.running = False
+        try:
+            await asyncio.wait_for(self.stop(), timeout=10.0)
+        except asyncio.TimeoutError:
+            log.warning("graceful_shutdown_timeout: stop() took >10s")
+        except Exception as e:
+            log.error("graceful_shutdown_error: %s", e)
+
     async def run(self) -> None:
         """Main execution loop."""
         self.running = True
+
+        # V4.1.8: Register signal handlers for graceful IBKR disconnection
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(
+                sig, lambda s=sig: asyncio.create_task(self._graceful_shutdown(s))
+            )
+
         await self.load_strategies()
 
         if not self.strategies:
@@ -2245,11 +2276,15 @@ class StrategyExecutor:
                 if stall_seconds > self._watchdog_stall_limit:
                     log.error(
                         "WATCHDOG: main loop stalled for %.0fs (limit=%ds) — "
-                        "killing process for systemd restart. strategies=%d",
+                        "sending SIGTERM for graceful shutdown. strategies=%d",
                         stall_seconds, self._watchdog_stall_limit,
                         len(self.strategies),
                     )
-                    # SIGKILL ourselves — systemd Restart=on-failure will bring us back
+                    # V4.1.8: SIGTERM first for graceful IBKR disconnect
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    # If still alive after 12s, SIGKILL as fallback
+                    await asyncio.sleep(12)
+                    log.error("WATCHDOG: graceful shutdown failed — SIGKILL")
                     os.kill(os.getpid(), signal.SIGKILL)
 
             except asyncio.CancelledError:
