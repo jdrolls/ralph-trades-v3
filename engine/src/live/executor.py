@@ -2192,12 +2192,18 @@ class StrategyExecutor:
                             _dbg_session_blocked += 1
                             continue
 
-                    # Generate signal
-                    signal = await self.generate_signal(strategy)
+                    # Generate signal.
+                    # IMPORTANT: Do NOT name this local variable `signal` — that
+                    # shadows the stdlib `signal` module imported at the top of
+                    # the file, and Python will treat every `signal.SIGTERM` /
+                    # `signal.SIGKILL` reference inside run() as an unbound
+                    # local (UnboundLocalError on startup). Use trade_signal
+                    # instead. Bug found during V4.1.10 deploy on 2026-04-10.
+                    trade_signal = await self.generate_signal(strategy)
                     _dbg_signal_checked += 1
-                    if signal:
+                    if trade_signal:
                         _dbg_signal_found += 1
-                        await self.execute_signal(strategy, signal)
+                        await self.execute_signal(strategy, trade_signal)
                     elif strategy.current_position != 0:
                         _dbg_has_position += 1
                     else:
