@@ -94,6 +94,11 @@ class LiveStrategy:
     warmup_position: int = 0  # 0=flat, 1=long, -1=short
     warmup_entry_price: float = 0.0
 
+    # V4.1.9: Daily entry counter — prevents churning strategies from
+    # racking up excessive round-trips (commission drag). Reset at session start.
+    entries_today: int = 0
+    max_entries_per_day: int = 10  # Default cap; overridable per strategy
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -146,6 +151,11 @@ class StrategyExecutor:
         self._last_loop_iteration: float = _time_mod.monotonic()
         WATCHDOG_STALL_SECONDS = 300  # 5 minutes
         self._watchdog_stall_limit = WATCHDOG_STALL_SECONDS
+
+        # V4.1.10: IBKR stuck-reconnect alert dedupe.
+        # The watchdog pages once per stuck episode (not every 30s). Set to
+        # True after the first alert fires, reset when the feed recovers.
+        self._ibkr_alert_sent: bool = False
 
         # V4.0.5: Fill tracking — maps contract_id -> pending order info
         self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
@@ -705,6 +715,9 @@ class StrategyExecutor:
         strategy.last_signal_time = datetime.utcnow()
         strategy.last_trade_date = datetime.now(ET).date()
 
+        # V4.1.9: Increment daily entry counter
+        strategy.entries_today += 1
+
         # Persist state to DB
         self._save_strategy_state(strategy)
 
@@ -797,6 +810,52 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_rejection_alert_failed: %s", str(e))
+
+    async def _notify_ibkr_stuck(self, age_seconds: float, failures: int) -> None:
+        """V4.1.10: Telegram alert when the IBKR feed has been disconnected
+        for >2 minutes with active reconnect failures.
+
+        Fires once per stuck episode (deduped via self._ibkr_alert_sent).
+        Paired with _notify_ibkr_recovered() which resets the flag.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        minutes = int(age_seconds / 60)
+        msg = (
+            "\u26a0\ufe0f <b>Ralph IBKR Feed Stuck</b>\n\n"
+            f"Last successful connect: {minutes}m ago\n"
+            f"Consecutive failures: {failures}\n"
+            f"Auto-recovery will trigger at 5 failures (~5 min).\n"
+            f"No signals will be generated until the feed recovers."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_ibkr_stuck_alert_failed: %s", str(e))
+
+    async def _notify_ibkr_recovered(self) -> None:
+        """V4.1.10: Telegram notice when the IBKR feed reconnects after a stuck episode."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = "\u2705 <b>Ralph IBKR Feed Recovered</b>\n\nSignals resuming normally."
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_ibkr_recovered_failed: %s", str(e))
 
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries."""
@@ -1951,6 +2010,7 @@ class StrategyExecutor:
                     self.risk.reset_daily()
                     for s in self.strategies:
                         s.daily_pnl = 0.0
+                        s.entries_today = 0  # V4.1.9: Reset daily entry counter
                         self._save_strategy_state(s)
                     last_daily_reset = today
 
@@ -2113,6 +2173,25 @@ class StrategyExecutor:
                             _dbg_cooldown_blocked += 1
                             continue
 
+                    # V4.1.9: Max entries per day — prevent churning
+                    if strategy.entries_today >= strategy.max_entries_per_day:
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "max_entries_per_day"
+                        continue
+
+                    # V4.1.9: Close window — no new entries within 30 min of session end.
+                    # Reduces session flatten losses from late entries that never hit TP/SL.
+                    if strategy.session and strategy.session.is_active():
+                        _et = ZoneInfo("America/New_York")
+                        _now_et = datetime.now(_et)
+                        _sess_end = strategy.session.session_end or time(16, 0)
+                        _mins_to_close = (
+                            _sess_end.hour * 60 + _sess_end.minute
+                        ) - (_now_et.hour * 60 + _now_et.minute)
+                        if 0 < _mins_to_close <= 30 and strategy.current_position == 0:
+                            _dbg_session_blocked += 1
+                            continue
+
                     # Generate signal
                     signal = await self.generate_signal(strategy)
                     _dbg_signal_checked += 1
@@ -2224,10 +2303,68 @@ class StrategyExecutor:
                         finally:
                             self._flatten_pending.discard(strategy.id)
 
+                # V4.1.9: Export daily bars once after session close
+                # All strategies flat + session not active = safe to export
+                if not hasattr(self, '_bars_exported_date'):
+                    self._bars_exported_date = None
+                _today = datetime.now(ET).date()
+                if (
+                    self._bars_exported_date != _today
+                    and any(s.session and not s.session.is_active() for s in self.strategies)
+                    and all(s.current_position == 0 for s in self.strategies)
+                ):
+                    self._export_daily_bars()
+                    self._bars_exported_date = _today
+
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
 
             await asyncio.sleep(self.tick_interval)
+
+    def _export_daily_bars(self) -> None:
+        """V4.1.9: Export IBKR in-memory 1m bars to parquet for post-session analysis.
+
+        Saves today's bars for each instrument to the data loader's cache directory.
+        This enables next-day backtest verification and keeps the parquet cache fresh
+        between weekly IBKR backfills.
+        """
+        from pathlib import Path
+        import pytz
+
+        export_dir = Path(__file__).parent.parent.parent / "data" / "daily_bars"
+        export_dir.mkdir(parents=True, exist_ok=True)
+
+        today_str = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d")
+        exported = 0
+
+        # Get unique instrument IDs from strategies
+        instrument_ids = set(s.instrument_id for s in self.strategies)
+
+        for instrument_id in instrument_ids:
+            try:
+                bars = self.md_feed.get_bars(instrument_id, limit=2000)
+                if bars is None or bars.empty:
+                    continue
+
+                # Filter to today's bars only (UTC)
+                today_utc = datetime.utcnow().date()
+                if hasattr(bars.index, 'date'):
+                    today_bars = bars[bars.index.date == today_utc]
+                else:
+                    today_bars = bars
+
+                if today_bars.empty:
+                    continue
+
+                symbol = instrument_id.split(".")[0]
+                filepath = export_dir / f"{today_str}_{symbol}.parquet"
+                today_bars.to_parquet(filepath)
+                exported += 1
+            except Exception as e:
+                log.warning("daily_bar_export_failed: instrument=%s error=%s", instrument_id, str(e))
+
+        if exported > 0:
+            log.info("daily_bars_exported: count=%d date=%s path=%s", exported, today_str, str(export_dir))
 
     async def _watchdog_loop(self) -> None:
         """V4.1.4: Independent heartbeat + watchdog task.
@@ -2260,17 +2397,52 @@ class StrategyExecutor:
                 # V4.1.5: Check for stale IBKR bar subscriptions and resubscribe.
                 # keepUpToDate can silently stop delivering updates — without this,
                 # bars go stale and no signals are generated for hours.
+                # V4.1.9: Only check during trading hours. After session close (21:00 UTC /
+                # 5 PM ET), futures maintenance stops bar delivery — resubscribing is
+                # futile and generates noisy log spam every 5 minutes all night.
                 try:
-                    stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
-                    if stale:
-                        log.warning(
-                            "ibkr_stale_bars_detected: instruments=%s — resubscribing",
-                            ",".join(stale),
-                        )
-                        for instrument_id in stale:
-                            await self.md_feed.resubscribe_instrument(instrument_id)
+                    _et_tz = ZoneInfo("America/New_York")
+                    _now_et = datetime.now(_et_tz)
+                    _in_session = 8 <= _now_et.hour < 18  # 8 AM - 6 PM ET covers all RTH + extended
+                    if _in_session:
+                        stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
+                        if stale:
+                            log.warning(
+                                "ibkr_stale_bars_detected: instruments=%s — resubscribing",
+                                ",".join(stale),
+                            )
+                            for instrument_id in stale:
+                                await self.md_feed.resubscribe_instrument(instrument_id)
                 except Exception as e:
                     log.error("ibkr_staleness_check_error: %s", str(e))
+
+                # V4.1.10: Stuck-reconnect detection and alerting.
+                # The IBKRFeed's own self-healing (auto-restart gateway at 5
+                # consecutive failures) handles recovery. The watchdog's job
+                # here is human visibility: page once when the feed goes down,
+                # page once when it recovers. See incident 2026-04-10 where
+                # 22 hours of "ibkr_reconnecting" went undetected.
+                try:
+                    since_last = self.md_feed.seconds_since_last_connect()
+                    failures = self.md_feed.consecutive_connect_failures()
+
+                    if since_last is not None and since_last > 120 and failures > 0:
+                        # Feed is stuck. Alert once per episode.
+                        if not self._ibkr_alert_sent:
+                            log.warning(
+                                "ibkr_feed_stuck: %.0fs since last connect, %d consecutive failures",
+                                since_last, failures,
+                            )
+                            await self._notify_ibkr_stuck(since_last, failures)
+                            self._ibkr_alert_sent = True
+                    elif since_last is not None and since_last < 60 and failures == 0:
+                        # Feed is healthy. If we previously alerted, send recovery notice.
+                        if self._ibkr_alert_sent:
+                            log.info("ibkr_feed_recovered: resuming normal operation")
+                            await self._notify_ibkr_recovered()
+                            self._ibkr_alert_sent = False
+                except Exception as e:
+                    log.error("ibkr_stuck_check_error: %s", str(e))
 
                 # Watchdog: detect main loop stall
                 if stall_seconds > self._watchdog_stall_limit:

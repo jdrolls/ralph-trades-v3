@@ -16,6 +16,7 @@ import time as _time
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -40,6 +41,29 @@ DEFAULT_CLIENT_ID = 10  # Avoid conflict with other IB connections
 # Reconnect backoff
 INITIAL_RECONNECT_DELAY = 2.0
 MAX_RECONNECT_DELAY = 60.0
+
+# V4.1.10: Stuck-reconnect auto-recovery.
+# After N consecutive failed reconnects (~5 minutes at 60s delay), restart
+# the IBKR Gateway container to clear wedged clientId slots. See incident
+# 2026-04-10: the gateway's 09:00 UTC daily restart left clientId=10
+# registered as "in use," causing 22 hours of silent reconnect failures.
+STUCK_RECONNECT_THRESHOLD = 5
+
+
+def _in_ibkr_maintenance_window() -> bool:
+    """True if the current time falls inside the IBKR Gateway nightly
+    maintenance window (23:45–00:15 ET).
+
+    Brief disconnects during this window are expected as IBKR cycles
+    internal state. Auto-restart should be skipped so we don't thrash
+    the container while the gateway is doing its own housekeeping.
+    """
+    now_et = datetime.now(ZoneInfo("America/New_York"))
+    if now_et.hour == 23 and now_et.minute >= 45:
+        return True
+    if now_et.hour == 0 and now_et.minute <= 15:
+        return True
+    return False
 
 # Ralph instrument ID -> IBKR (symbol, exchange) mapping
 # All use front-month continuous futures via ib_async's Future() qualifier
@@ -127,6 +151,13 @@ class IBKRFeed:
 
         # V4.1.5: Bar staleness tracking — monotonic timestamp of last update per instrument
         self._last_bar_update: dict[str, float] = {}
+
+        # V4.1.10: Stuck-reconnect tracking.
+        # _last_successful_connect is set after a full qualify+subscribe cycle
+        # (not just after connectAsync), so it reflects a usable feed, not a
+        # bare TCP handshake. None until the first successful connection.
+        self._last_successful_connect: Optional[float] = None
+        self._consecutive_connect_failures: int = 0
 
     def set_instruments(self, instrument_ids: list[str]) -> None:
         """Set the instruments to subscribe to.
@@ -250,6 +281,13 @@ class IBKRFeed:
                 # Qualify contracts and subscribe to bars
                 await self._qualify_and_subscribe()
 
+                # V4.1.10: Mark successful connection AFTER qualify+subscribe
+                # completes, not just after the bare TCP handshake. This ensures
+                # _last_successful_connect reflects a usable feed, not a slot
+                # that will immediately reject the next request.
+                self._last_successful_connect = _time.monotonic()
+                self._consecutive_connect_failures = 0
+
                 # Reset reconnect delay on successful connection
                 reconnect_delay = INITIAL_RECONNECT_DELAY
 
@@ -263,22 +301,55 @@ class IBKRFeed:
 
             except ConnectionRefusedError:
                 if self._running:
+                    self._consecutive_connect_failures += 1
                     log.warning(
-                        "ibkr_connection_refused: host=%s port=%d — is IB Gateway running?",
-                        self.host, self.port,
+                        "ibkr_connection_refused: host=%s port=%d — is IB Gateway running? (consecutive=%d)",
+                        self.host, self.port, self._consecutive_connect_failures,
                     )
             except asyncio.TimeoutError:
                 if self._running:
-                    log.warning("ibkr_connection_timeout")
+                    self._consecutive_connect_failures += 1
+                    log.warning(
+                        "ibkr_connection_timeout (consecutive=%d)",
+                        self._consecutive_connect_failures,
+                    )
             except Exception as e:
                 if self._running:
-                    log.error("ibkr_error: %s", str(e))
+                    self._consecutive_connect_failures += 1
+                    log.error(
+                        "ibkr_error: %s (consecutive=%d)",
+                        str(e), self._consecutive_connect_failures,
+                    )
             finally:
                 self._cleanup_subscriptions()
                 if self._ib.isConnected():
                     self._ib.disconnect()
 
             if self._running:
+                # V4.1.10: Self-healing — if we've been failing for ~5 minutes
+                # straight, the gateway's clientId slot is likely wedged (see
+                # incident 2026-04-10). Restart the container to clear it.
+                # Skip during the 23:45-00:15 ET nightly maintenance window
+                # where brief disconnects are expected.
+                if self._consecutive_connect_failures >= STUCK_RECONNECT_THRESHOLD:
+                    if _in_ibkr_maintenance_window():
+                        log.warning(
+                            "ibkr_stuck_reconnecting_during_maintenance: failures=%d "
+                            "— skipping auto-restart (23:45-00:15 ET window)",
+                            self._consecutive_connect_failures,
+                        )
+                    else:
+                        log.error(
+                            "ibkr_stuck_reconnecting: failures=%d — auto-restarting gateway",
+                            self._consecutive_connect_failures,
+                        )
+                        if self._restart_gateway():
+                            # Reset so we don't thrash: give the fresh gateway
+                            # a full THRESHOLD cycles to prove it before
+                            # restarting again.
+                            self._consecutive_connect_failures = 0
+                            await asyncio.sleep(15)  # Wait for gateway startup
+
                 log.info("ibkr_reconnecting: delay=%ss", reconnect_delay)
                 await asyncio.sleep(reconnect_delay)
                 reconnect_delay = min(reconnect_delay * 2, MAX_RECONNECT_DELAY)
@@ -544,6 +615,25 @@ class IBKRFeed:
             if age > max_age_seconds:
                 stale.append(instrument_id)
         return stale
+
+    def seconds_since_last_connect(self) -> Optional[float]:
+        """V4.1.10: Seconds since the last successful IBKR connection.
+
+        "Successful" means the full qualify+subscribe path completed, not
+        just a bare TCP handshake. Returns None if the feed has never
+        connected successfully (first startup or persistent failure).
+        """
+        if self._last_successful_connect is None:
+            return None
+        return _time.monotonic() - self._last_successful_connect
+
+    def consecutive_connect_failures(self) -> int:
+        """V4.1.10: Number of failed connect attempts since the last success.
+
+        Reset to 0 after each successful qualify+subscribe cycle. Used by
+        the executor's watchdog to decide whether to alert on a stuck feed.
+        """
+        return self._consecutive_connect_failures
 
     async def resubscribe_instrument(self, instrument_id: str) -> bool:
         """V4.1.5: Cancel stale subscription and re-subscribe to fresh bars.
