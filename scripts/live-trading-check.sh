@@ -97,8 +97,14 @@ fi
 BARS_LOADED=0
 BARS_DETAIL=""
 if [[ -f "$LOG_FILE" ]]; then
-    # Check which instruments have bars in the last 200 log lines
-    BARS_LOADED=$(tail -200 "$LOG_FILE" | grep -c "ibkr_bars_loaded" || echo "0")
+    # Check which instruments have bars in the last 200 log lines.
+    # Note: grep -c prints "0" and exits 1 on no-match, so the || echo "0"
+    # appends a second "0" → BARS_LOADED becomes "0\n0" and the [[ -eq ]]
+    # test on line ~117 errors with a syntax error, silently falling through
+    # to "All systems OK". Sanitize explicitly (same pattern as IBKR_CONN_REFUSED).
+    BARS_LOADED=$(tail -200 "$LOG_FILE" | grep -c "ibkr_bars_loaded" 2>/dev/null || true)
+    BARS_LOADED="${BARS_LOADED//[^0-9]/}"
+    BARS_LOADED="${BARS_LOADED:-0}"
 
     # Get per-instrument bar status from most recent startup
     LAST_START_LINE=$(grep -n "executor_starting" "$LOG_FILE" | tail -1 | cut -d: -f1)
@@ -114,18 +120,52 @@ if [[ -f "$LOG_FILE" ]]; then
         ALL_OK=false
     fi
 
-    # Check for IBKR connection errors in last 30 min
+    # Check for IBKR connection errors in last 30 min.
+    # Broadened 2026-04-10 to cover all three observed failure modes:
+    #   - ibkr_connection_refused  (gateway process down / port closed)
+    #   - ibkr_connection_timeout  (TCP ok but API handshake times out)
+    #   - "clientId N already in use" (wedged slot inside gateway — see incident
+    #     2026-04-10 where 211 of these went undetected for 22 hours because
+    #     only "refused" was checked)
+    IBKR_ERR_PATTERN='ibkr_connection_refused|ibkr_connection_timeout|clientId [0-9]+ already in use'
     if [[ -n "$THIRTY_MIN_AGO" ]]; then
-        IBKR_CONN_REFUSED=$(awk -v cutoff="$THIRTY_MIN_AGO" '$0 >= cutoff' "$LOG_FILE" | grep -c "ibkr_connection_refused" || echo "0")
-    IBKR_CONN_REFUSED="${IBKR_CONN_REFUSED//[^0-9]/}"
-    IBKR_CONN_REFUSED="${IBKR_CONN_REFUSED:-0}"
+        IBKR_CONN_ERRORS=$(awk -v cutoff="$THIRTY_MIN_AGO" '$0 >= cutoff' "$LOG_FILE" | grep -cE "$IBKR_ERR_PATTERN" 2>/dev/null || true)
     else
-        IBKR_CONN_REFUSED=$(tail -200 "$LOG_FILE" | grep -c "ibkr_connection_refused" || echo "0")
+        IBKR_CONN_ERRORS=$(tail -200 "$LOG_FILE" | grep -cE "$IBKR_ERR_PATTERN" 2>/dev/null || true)
+    fi
+    IBKR_CONN_ERRORS="${IBKR_CONN_ERRORS//[^0-9]/}"
+    IBKR_CONN_ERRORS="${IBKR_CONN_ERRORS:-0}"
+
+    if [[ "$IBKR_CONN_ERRORS" -gt 10 ]]; then
+        ALERTS="${ALERTS}IBKR connection errors ${IBKR_CONN_ERRORS}x (last 30min) — feed may be stuck, check gateway\n"
+        ALL_OK=false
     fi
 
-    if [[ "$IBKR_CONN_REFUSED" -gt 10 ]]; then
-        ALERTS="${ALERTS}IBKR connection refused ${IBKR_CONN_REFUSED}x (last 30min) — gateway may be restarting\n"
-        ALL_OK=false
+    # Stuck-reconnect detector: if the most recent ibkr_connected is older than
+    # 2 hours AND there's been a recent ibkr_reconnecting, the executor is blind.
+    # Skip during the IBKR maintenance window (23:45-00:15 ET) where brief
+    # disconnects are expected.
+    NOW_ET_HOUR=$(TZ='America/New_York' date +%H)
+    NOW_ET_MIN=$(TZ='America/New_York' date +%M)
+    IN_MAINT_WINDOW=false
+    if [[ "$NOW_ET_HOUR" == "23" && "$NOW_ET_MIN" -ge 45 ]]; then IN_MAINT_WINDOW=true; fi
+    if [[ "$NOW_ET_HOUR" == "00" && "$NOW_ET_MIN" -le 15 ]]; then IN_MAINT_WINDOW=true; fi
+
+    if [[ "$IN_MAINT_WINDOW" == false ]]; then
+        LAST_CONNECTED_EPOCH=$(grep "ibkr_connected:" "$LOG_FILE" 2>/dev/null | tail -1 | awk '{print $1" "$2}' | xargs -I{} date -u -d "{}" +%s 2>/dev/null || echo 0)
+        RECENT_RECONNECTING=$(tail -200 "$LOG_FILE" 2>/dev/null | grep -c "ibkr_reconnecting" || true)
+        RECENT_RECONNECTING="${RECENT_RECONNECTING//[^0-9]/}"
+        RECENT_RECONNECTING="${RECENT_RECONNECTING:-0}"
+
+        if [[ "${LAST_CONNECTED_EPOCH:-0}" -gt 0 && "$RECENT_RECONNECTING" -gt 0 ]]; then
+            NOW_EPOCH=$(date -u +%s)
+            AGE_SECONDS=$(( NOW_EPOCH - LAST_CONNECTED_EPOCH ))
+            if (( AGE_SECONDS > 7200 )); then
+                AGE_HOURS=$(( AGE_SECONDS / 3600 ))
+                ALERTS="${ALERTS}IBKR feed STUCK — last connected ${AGE_HOURS}h ago, ${RECENT_RECONNECTING} reconnecting attempts in log. Executor is blind. Fix: docker restart ib-gateway\n"
+                ALL_OK=false
+            fi
+        fi
     fi
 else
     ALERTS="${ALERTS}Executor log file missing: ${LOG_FILE}\n"
@@ -259,6 +299,73 @@ RUNS_24H=$(run_query "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - IN
 if [[ "${RUNS_1H:-0}" -lt 10 && "$ENGINE_ACTIVE" == "active" ]]; then
     ALERTS="${ALERTS}Engine throughput low: only ${RUNS_1H} runs in last hour\n"
     ALL_OK=false
+fi
+
+# ============================================================
+# 7b. Historical data freshness (V4.1.9)
+# ============================================================
+# Verify the parquet cache used by DataLoader is fresh. A stale cache
+# means engine workers are optimizing against outdated data and newly
+# discovered winners may be mismatched to current market regime.
+# Only check instruments currently used by live strategies.
+STALE_DATA_DETAIL=""
+STALE_DATA_COUNT=0
+DATA_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
+if [[ -d "$DATA_CACHE_DIR" ]]; then
+    # Get live instruments (strip .v.0 suffix)
+    LIVE_INSTRUMENTS=$(run_query_full "
+        SELECT DISTINCT split_part(w.instrument_id, '.', 1)
+        FROM live_strategies ls
+        JOIN winners w ON ls.winner_id = w.id
+        WHERE ls.is_enabled = true
+    " 2>/dev/null | grep -v '^$' | tr -d ' ')
+
+    # Check each parquet file's mtime (proxy for data freshness; precise check
+    # would require Python read, but mtime is good enough for daily alerting)
+    STALE_THRESHOLD_DAYS=10
+    NOW_EPOCH=$(date +%s)
+    STALE_EPOCH=$((NOW_EPOCH - STALE_THRESHOLD_DAYS * 86400))
+
+    while IFS= read -r sym; do
+        [[ -z "$sym" ]] && continue
+        PARQUET_FILE="$DATA_CACHE_DIR/${sym}_stitched.parquet"
+        if [[ ! -f "$PARQUET_FILE" ]]; then
+            STALE_DATA_DETAIL="${STALE_DATA_DETAIL}  ${sym}: MISSING parquet cache\n"
+            STALE_DATA_COUNT=$((STALE_DATA_COUNT + 1))
+            continue
+        fi
+        FILE_MTIME=$(stat -c %Y "$PARQUET_FILE" 2>/dev/null || stat -f %m "$PARQUET_FILE" 2>/dev/null || echo "0")
+        FILE_MTIME="${FILE_MTIME:-0}"
+        if (( FILE_MTIME < STALE_EPOCH )); then
+            AGE_DAYS=$(( (NOW_EPOCH - FILE_MTIME) / 86400 ))
+            STALE_DATA_DETAIL="${STALE_DATA_DETAIL}  ${sym}: ${AGE_DAYS}d old\n"
+            STALE_DATA_COUNT=$((STALE_DATA_COUNT + 1))
+        fi
+    done <<< "$LIVE_INSTRUMENTS"
+
+    if [[ "$STALE_DATA_COUNT" -gt 0 ]]; then
+        ALERTS="${ALERTS}Stale historical data (${STALE_DATA_COUNT} instruments > ${STALE_THRESHOLD_DAYS}d old):\n${STALE_DATA_DETAIL}Fix: Run scripts/ibkr_backfill.py --days 90\n"
+        ALL_OK=false
+    fi
+else
+    ALERTS="${ALERTS}Data cache directory missing: $DATA_CACHE_DIR\n"
+    ALL_OK=false
+fi
+
+# Check if last Sunday IBKR backfill succeeded
+BACKFILL_LOG="$ENGINE_DIR/ibkr_backfill.log"
+if [[ -f "$BACKFILL_LOG" ]]; then
+    # Look for "Backfill complete" in last 8 days
+    LAST_BACKFILL_LINE=$(tail -200 "$BACKFILL_LOG" | grep "Backfill complete" | tail -1)
+    if [[ -z "$LAST_BACKFILL_LINE" ]]; then
+        BACKFILL_MTIME=$(stat -c %Y "$BACKFILL_LOG" 2>/dev/null || stat -f %m "$BACKFILL_LOG" 2>/dev/null || echo "0")
+        BACKFILL_MTIME="${BACKFILL_MTIME:-0}"
+        BACKFILL_AGE_DAYS=$(( (NOW_EPOCH - BACKFILL_MTIME) / 86400 ))
+        if (( BACKFILL_AGE_DAYS > 8 )); then
+            ALERTS="${ALERTS}IBKR backfill log silent for ${BACKFILL_AGE_DAYS}d — Sunday cron may be failing\n"
+            ALL_OK=false
+        fi
+    fi
 fi
 
 # ============================================================
