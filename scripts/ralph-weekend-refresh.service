@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph V4.1.9 Weekend Winner Refresh (IBKR backfill + bulk score refresh)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/weekend_winner_refresh.sh
+TimeoutStartSec=21600
+# Generous timeout: up to 6 hours total (backfill 3h + refresh 2h + slack)
+
+[Install]
+WantedBy=default.target

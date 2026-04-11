@@ -40,7 +40,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).parent.parent / "engine"))
 
 try:
-    from ib_async import IB, ContFuture
+    from ib_async import IB, ContFuture, Future
 except ImportError:
     print("ERROR: ib_async not installed. Run: pip install ib_async")
     sys.exit(1)
@@ -59,6 +59,14 @@ IB_CLIENT_ID = 50  # Unique client ID for backfill (avoid conflict with executor
 # IBKR rate limit: max 60 historical data requests per 10 minutes
 # We add a small delay between requests to stay safe
 REQUEST_DELAY_SECONDS = 3
+
+# IBKR historical data limit: 1-minute bars can only be fetched ~20 days
+# at a time (account/subscription dependent). We chunk into this window size.
+CHUNK_DAYS = 20
+
+# Default ib_async timeout is 60s, which is too short for large 1-min bar
+# requests (~26k bars per 20-day chunk). 300s is generous but safe.
+HISTORICAL_DATA_TIMEOUT = 300
 
 # Cache directory (matches DataLoader expectations)
 CACHE_DIR = Path(__file__).parent.parent / "engine" / "data" / "nt_exports" / "cache"
@@ -154,69 +162,117 @@ async def fetch_historical_bars(
     ibkr_symbol, exchange = mapping
     base_symbol = get_base_symbol(instrument_id)
 
-    # Create continuous front-month contract
-    contract = ContFuture(symbol=ibkr_symbol, exchange=exchange)
+    # Resolve to a concrete Future contract (not ContFuture) so we can set
+    # endDateTime for chunked requests. ContFuture gives error 10339 when
+    # endDateTime is non-empty.
+    cont_contract = ContFuture(symbol=ibkr_symbol, exchange=exchange)
 
     try:
-        qualified = await ib.qualifyContractsAsync(contract)
+        qualified = await ib.qualifyContractsAsync(cont_contract)
         if not qualified or qualified[0] is None:
             log.error(f"Failed to qualify {instrument_id} ({ibkr_symbol} on {exchange})")
             return pd.DataFrame()
 
-        resolved = qualified[0]
+        cont = qualified[0]
         log.info(
-            f"Qualified {instrument_id} -> {resolved.symbol} {resolved.exchange} "
-            f"exp={resolved.lastTradeDateOrContractMonth}"
+            f"Qualified {instrument_id} -> {cont.symbol} {cont.exchange} "
+            f"exp={cont.lastTradeDateOrContractMonth}"
         )
 
-        # IBKR limits: max "1 Y" for 1-min bars
-        # For >6 months, we may need to chunk requests
-        if days <= 365:
-            duration = f"{days} D" if days <= 365 else "1 Y"
-        else:
-            duration = "1 Y"
-
-        bars = await ib.reqHistoricalDataAsync(
-            resolved,
-            endDateTime="",
-            durationStr=duration,
-            barSizeSetting="1 min",
-            whatToShow="TRADES",
-            useRTH=False,  # Include overnight/extended hours
-            formatDate=2,  # UTC timestamps
+        # Build a concrete Future from the resolved ContFuture fields
+        resolved = Future(
+            conId=cont.conId,
+            symbol=cont.symbol,
+            lastTradeDateOrContractMonth=cont.lastTradeDateOrContractMonth,
+            multiplier=cont.multiplier,
+            exchange=cont.exchange,
+            currency=cont.currency,
+            localSymbol=cont.localSymbol,
+            tradingClass=cont.tradingClass,
         )
 
-        if not bars:
-            log.warning(f"No bars returned for {instrument_id} ({ibkr_symbol})")
+        # IBKR limits for 1-minute bars: ~20 days max per request.
+        # Chunk into CHUNK_DAYS windows, walking backwards from now.
+        all_records: list[dict] = []
+        remaining_days = days
+        end_dt = ""  # Empty string = now
+
+        chunk_num = 0
+        while remaining_days > 0:
+            chunk_size = min(remaining_days, CHUNK_DAYS)
+            duration = f"{chunk_size} D"
+            chunk_num += 1
+
+            log.info(
+                f"  Chunk {chunk_num}: requesting {duration} "
+                f"(remaining: {remaining_days}d, endDateTime={end_dt or 'now'})"
+            )
+
+            bars = await ib.reqHistoricalDataAsync(
+                resolved,
+                endDateTime=end_dt,
+                durationStr=duration,
+                barSizeSetting="1 min",
+                whatToShow="TRADES",
+                useRTH=False,  # Include overnight/extended hours
+                formatDate=2,  # UTC timestamps
+                timeout=HISTORICAL_DATA_TIMEOUT,
+            )
+
+            if not bars:
+                if chunk_num == 1:
+                    log.warning(f"No bars returned for {instrument_id} ({ibkr_symbol})")
+                else:
+                    log.info(
+                        f"  No more bars available for {instrument_id} after chunk {chunk_num} "
+                        f"({len(all_records)} bars total so far)"
+                    )
+                break
+
+            for bar in bars:
+                ts = bar.date
+                if hasattr(ts, "timestamp"):
+                    if ts.tzinfo is not None:
+                        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+                else:
+                    ts = pd.Timestamp(ts).tz_localize(None)
+
+                all_records.append({
+                    "DateTime": ts,
+                    "Open": bar.open,
+                    "High": bar.high,
+                    "Low": bar.low,
+                    "Close": bar.close,
+                    "Volume": int(bar.volume),
+                })
+
+            log.info(f"  Chunk {chunk_num}: got {len(bars)} bars")
+
+            # Move endDateTime to the earliest bar in this chunk for the next request
+            earliest_bar = bars[0]
+            earliest_ts = earliest_bar.date
+            if hasattr(earliest_ts, "strftime"):
+                end_dt = earliest_ts.strftime("%Y%m%d-%H:%M:%S")
+            else:
+                end_dt = str(earliest_ts).replace("-", "").replace(" ", "-").replace(":", "")
+
+            remaining_days -= chunk_size
+
+            # Rate limit between chunks
+            if remaining_days > 0:
+                await asyncio.sleep(REQUEST_DELAY_SECONDS)
+
+        if not all_records:
             return pd.DataFrame()
 
-        # Convert to DataFrame matching engine format
-        records = []
-        for bar in bars:
-            ts = bar.date
-            if hasattr(ts, "timestamp"):
-                if ts.tzinfo is not None:
-                    ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
-            else:
-                ts = pd.Timestamp(ts).tz_localize(None)
-
-            records.append({
-                "DateTime": ts,
-                "Open": bar.open,
-                "High": bar.high,
-                "Low": bar.low,
-                "Close": bar.close,
-                "Volume": int(bar.volume),
-            })
-
-        df = pd.DataFrame(records)
+        df = pd.DataFrame(all_records)
         df.set_index("DateTime", inplace=True)
         df.index = pd.to_datetime(df.index, utc=True)
         df.sort_index(inplace=True)
         df = df[~df.index.duplicated(keep="last")]
 
         log.info(
-            f"Fetched {instrument_id}: {len(df)} bars, "
+            f"Fetched {instrument_id}: {len(df)} bars across {chunk_num} chunks, "
             f"{df.index[0]} to {df.index[-1]}"
         )
         return df

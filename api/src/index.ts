@@ -1603,47 +1603,53 @@ app.get('/api/categories', async (c) => {
   const paFilter = isPaPhase ? 'AND phase2_score IS NOT NULL' : '';
   // For PA phase, override best_winner columns with PA winner data
   const winnerColumns = isPaPhase
-    ? `COALESCE(best_pa_winner_id, best_winner_id) AS best_winner_id,
-       COALESCE(best_pa_winner_name, best_winner_name) AS best_winner_name,
-       best_winner_params,
-       apex_pass_rate, apex_phase,
-       COALESCE(pa_profit_factor, profit_factor) AS profit_factor,
-       COALESCE(pa_max_drawdown, max_drawdown) AS max_drawdown`
-    : `best_winner_id, best_winner_name, best_winner_params,
-       apex_pass_rate, apex_phase, profit_factor, max_drawdown`;
+    ? `COALESCE(c.best_pa_winner_id, c.best_winner_id) AS best_winner_id,
+       COALESCE(c.best_pa_winner_name, c.best_winner_name) AS best_winner_name,
+       c.best_winner_params,
+       c.apex_pass_rate, c.apex_phase,
+       COALESCE(c.pa_profit_factor, c.profit_factor) AS profit_factor,
+       COALESCE(c.pa_max_drawdown, c.max_drawdown) AS max_drawdown`
+    : `c.best_winner_id, c.best_winner_name, c.best_winner_params,
+       c.apex_pass_rate, c.apex_phase, c.profit_factor, c.max_drawdown`;
+  // V4.1.9: Join winner's fresh score (use best winner for the active phase)
+  const bestWinnerIdExpr = isPaPhase
+    ? 'COALESCE(c.best_pa_winner_id, c.best_winner_id)'
+    : 'c.best_winner_id';
 
   try {
     const categories = await sql.unsafe(`
       SELECT
-        strategy_type_id, instrument_id, timeframe, category_key,
-        variant_count, refined_count, best_score, avg_score,
-        phase1_score, phase1_pass_rate, phase1_avg_days,
-        phase2_score, phase2_pass_rate, phase2_avg_days,
-        phase3_score, phase3_pass_rate, phase3_avg_days,
-        first_discovered, last_discovered,
+        c.strategy_type_id, c.instrument_id, c.timeframe, c.category_key,
+        c.variant_count, c.refined_count, c.best_score, c.avg_score,
+        c.phase1_score, c.phase1_pass_rate, c.phase1_avg_days,
+        c.phase2_score, c.phase2_pass_rate, c.phase2_avg_days,
+        c.phase3_score, c.phase3_pass_rate, c.phase3_avg_days,
+        c.first_discovered, c.last_discovered,
         ${winnerColumns},
-        refinement_status, confidence_tier
-      FROM ${categoryView}
+        c.refinement_status, c.confidence_tier,
+        w.fresh_score, w.fresh_score_at, w.recent_score, w.forward_score
+      FROM ${categoryView} c
+      LEFT JOIN winners w ON w.id = ${bestWinnerIdExpr}
       WHERE 1=1
-      ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
-      ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
-      ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
-      ${minScore ? `AND best_score >= ${minScore}` : ''}
-      ${passRateFilter}
-      ${paFilter}
-      ORDER BY ${sortColumn} ${sortOrder} NULLS LAST
+      ${strategy ? `AND c.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+      ${instrument ? `AND c.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+      ${minVariants ? `AND c.variant_count >= ${minVariants}` : ''}
+      ${minScore ? `AND c.best_score >= ${minScore}` : ''}
+      ${passRateFilter.replace(/phase1_pass_rate/g, 'c.phase1_pass_rate').replace(/phase2_pass_rate/g, 'c.phase2_pass_rate').replace(/phase3_pass_rate/g, 'c.phase3_pass_rate')}
+      ${paFilter.replace(/phase2_score/g, 'c.phase2_score')}
+      ORDER BY c.${sortColumn} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
     `);
 
     const countResult = await sql.unsafe(`
-      SELECT COUNT(*) as count FROM ${categoryView}
+      SELECT COUNT(*) as count FROM ${categoryView} c
       WHERE 1=1
-      ${strategy ? `AND strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
-      ${instrument ? `AND instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
-      ${minVariants ? `AND variant_count >= ${minVariants}` : ''}
-      ${minScore ? `AND best_score >= ${minScore}` : ''}
-      ${passRateFilter}
-      ${paFilter}
+      ${strategy ? `AND c.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
+      ${instrument ? `AND c.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
+      ${minVariants ? `AND c.variant_count >= ${minVariants}` : ''}
+      ${minScore ? `AND c.best_score >= ${minScore}` : ''}
+      ${passRateFilter.replace(/phase1_pass_rate/g, 'c.phase1_pass_rate').replace(/phase2_pass_rate/g, 'c.phase2_pass_rate').replace(/phase3_pass_rate/g, 'c.phase3_pass_rate')}
+      ${paFilter.replace(/phase2_score/g, 'c.phase2_score')}
     `);
     
     const total = parseInt(countResult[0].count);
@@ -2133,10 +2139,14 @@ app.get('/api/live/status', async (c) => {
 });
 
 // GET /api/live/strategies - List all live-enabled strategies
+// V4.1.9: Includes fresh_score / forward_score / recent_score for degradation tracking
 app.get('/api/live/strategies', async (c) => {
   const strategies = await sql`
     SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
            w.parameters, w.sharpe_ratio, w.apex_potential_score,
+           w.fresh_score, w.fresh_score_at, w.forward_score, w.recent_score,
+           w.fresh_net_profit, w.fresh_total_trades, w.fresh_win_rate,
+           w.fresh_profit_factor, w.fresh_max_drawdown,
            sa.name as account_name, sa.tradovate_account_id
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
@@ -2144,6 +2154,22 @@ app.get('/api/live/strategies', async (c) => {
     ORDER BY ls.is_enabled DESC, ls.created_at DESC
   `;
   return c.json(strategies);
+});
+
+// GET /api/live/strategies/:winnerId/score-history - Score trajectory over time
+// V4.1.9: Returns history of fresh/forward/recent scores for trajectory analysis
+app.get('/api/live/winners/:winnerId/score-history', async (c) => {
+  const winnerId = c.req.param('winnerId');
+  const history = await sql`
+    SELECT computed_at, fresh_score, forward_score, recent_score,
+           net_profit, total_trades, win_rate, profit_factor, max_drawdown,
+           data_start, data_end, data_days, trigger_type
+    FROM winner_score_history
+    WHERE winner_id = ${winnerId}
+    ORDER BY computed_at ASC
+    LIMIT 100
+  `;
+  return c.json(history);
 });
 
 // V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)

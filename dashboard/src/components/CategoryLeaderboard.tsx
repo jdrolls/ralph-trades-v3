@@ -176,6 +176,12 @@ export default function CategoryLeaderboard({
                 align="right"
                 tooltip={phase === '2' ? 'Average payout cycles completed' : 'Average trading days to reach profit target'}
               />
+              <th
+                className="px-3 py-3 text-right text-xs font-semibold uppercase tracking-wider text-ralph-muted"
+                title="Most recent refresh score on current data. Green = holds up, yellow = degraded, red = stale. Blank = not yet refreshed."
+              >
+                Fresh
+              </th>
               <SortableHeader
                 label="Variants"
                 sortKey="variant_count"

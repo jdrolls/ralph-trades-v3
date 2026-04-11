@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph V4.1.9 Weekly Winner Score Refresh Timer
+
+[Timer]
+# Monday 11:00 UTC (7 AM ET) — after Sunday 22:30 UTC IBKR backfill completes
+# and before Monday 13:30 UTC market open. Validates that all live winners
+# still hold up on fresh data before the trading week begins.
+OnCalendar=Mon *-*-* 11:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

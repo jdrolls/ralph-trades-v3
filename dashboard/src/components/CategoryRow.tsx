@@ -168,11 +168,31 @@ export default function CategoryRow({ category, rank, isExpanded, onToggle, phas
         </span>
       </td>
       
+      {/* V4.1.9: Fresh score (from weekly refresh) — absolute 0-100 thresholds */}
+      <td className="px-3 py-3 text-right">
+        {(() => {
+          const fresh = category.fresh_score;
+          if (fresh === null || fresh === undefined) {
+            return <span className="text-zinc-600 font-mono text-sm">—</span>;
+          }
+          const freshNum = Number(fresh);
+          const recent = category.recent_score != null ? Number(category.recent_score) : null;
+          // Green >= 60, yellow >= 30, red < 30
+          const color = freshNum >= 60 ? 'text-green-400' : freshNum >= 30 ? 'text-yellow-400' : 'text-red-400';
+          const recentTag = recent !== null ? ` · 30d: ${recent.toFixed(0)}` : '';
+          return (
+            <span className={`font-mono text-sm tabular-nums ${color}`} title={`Fresh score on current data: ${freshNum.toFixed(1)}${recentTag}`}>
+              {freshNum.toFixed(0)}
+            </span>
+          );
+        })()}
+      </td>
+
       {/* Variant count with heat indicator */}
       <td className="px-3 py-3">
-        <VariantHeatIndicator 
-          count={Number(category.variant_count)} 
-          tier={category.confidence_tier} 
+        <VariantHeatIndicator
+          count={Number(category.variant_count)}
+          tier={category.confidence_tier}
         />
       </td>
       

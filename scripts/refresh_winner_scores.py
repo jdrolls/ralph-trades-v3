@@ -1,0 +1,545 @@
+#!/usr/bin/env python3
+"""
+Weekly Winner Score Refresh — V4.1.9
+
+Computes three scores for each active winner on current data:
+  fresh_score   — All available data (original + post-discovery)
+  forward_score — Out-of-sample data only (from winner.created_at forward)
+  recent_score  — Last 30 days only (regime sensitivity)
+
+Stores scores + raw metrics in winners table and appends to winner_score_history
+for trajectory analysis.
+
+Runs weekly via ralph-winner-refresh.timer (Monday 11:00 UTC, after Sunday IBKR
+backfill). Also runnable manually.
+
+Usage:
+    cd ~/live/ralph-trades-v3/engine
+    python ../scripts/refresh_winner_scores.py                  # All active winners
+    python ../scripts/refresh_winner_scores.py --live           # Only live-enabled
+    python ../scripts/refresh_winner_scores.py --strategy-id 14 # Single winner (by live strategy id)
+    python ../scripts/refresh_winner_scores.py --trigger manual --no-telegram
+"""
+
+import sys
+import os
+import argparse
+import json
+import requests
+from datetime import datetime, timedelta, date
+from typing import Optional
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+
+import pandas as pd
+import numpy as np
+from sqlalchemy import text
+
+from src.database.connection import get_db
+from src.data.loader import DataLoader
+from src.strategies import get_strategy
+from src.backtest.vectorized import VectorizedBacktester
+from src.core.apex import ApexPhaseSimulator
+
+# Telegram
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+# Degradation thresholds
+DEGRADATION_RATIO_ALERT = 0.5   # fresh_score < 50% of apex_potential_score
+LIVE_MIN_SCORE = 30.0           # minimum acceptable fresh_score for live strategies
+
+
+def send_telegram(message: str, disable_notification: bool = False):
+    """Send message via Telegram bot."""
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[Telegram not configured, skipping]")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": message,
+            "parse_mode": "HTML",
+            "disable_notification": disable_notification,
+        }, timeout=10)
+    except Exception as e:
+        print(f"[Telegram error: {e}]")
+
+
+def get_instrument_config(symbol: str) -> Optional[dict]:
+    """Get backtester config from ApexPhaseSimulator."""
+    base = symbol.split(".")[0]
+    apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
+    if not apex_cfg:
+        return None
+    try:
+        from src.config import SLIPPAGE_TIERS
+        eta = SLIPPAGE_TIERS.get("standard", 0.1)
+    except Exception:
+        eta = 0.1
+    return {
+        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
+        "point_value": apex_cfg["point_value"],
+        "fee": apex_cfg["fee"],
+        "slippage_eta": eta,
+    }
+
+
+def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: int) -> float:
+    """Compute a 0-100 proxy score from raw metrics.
+
+    Formula: min(100, (net_profit / max_drawdown) * 20) with thresholds.
+    This is a consistent, interpretable proxy — NOT directly comparable to
+    apex_potential_score (which uses the full Apex phase simulator), but
+    captures the same core signal: does this strategy make more than it loses?
+    """
+    if total_trades < 10:
+        return 0.0
+    if max_drawdown <= 0:
+        return 100.0 if net_profit > 0 else 0.0
+    ratio = net_profit / max_drawdown
+    return float(max(0.0, min(100.0, ratio * 20)))
+
+
+def run_backtest_on_window(
+    strategy_type_id: str,
+    instrument_id: str,
+    params: dict,
+    data_start: Optional[datetime] = None,
+    data_end: Optional[datetime] = None,
+) -> dict:
+    """Run a backtest within an optional date window.
+
+    Returns dict with raw metrics or {"error": str}.
+    """
+    symbol = instrument_id.split(".")[0]
+    inst_config = get_instrument_config(symbol)
+    if not inst_config:
+        return {"error": f"No instrument config for {symbol}"}
+
+    try:
+        strategy = get_strategy(strategy_type_id)
+    except ValueError as e:
+        return {"error": f"Strategy not found: {e}"}
+
+    loader = DataLoader()
+    params_copy = params.copy()
+    params_copy.pop("contract_size", None)
+
+    base_tf = params_copy.get("base_timeframe", "1m")
+    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
+
+    try:
+        if is_mtf or base_tf != "1m":
+            tfs = list(set((strategy.required_timeframes if is_mtf else [base_tf]) + ["1m"]))
+            data = loader.get_multi_timeframe_data(symbol, tfs)
+            df_1m = data.get("1m", pd.DataFrame())
+        else:
+            df_1m = loader.get_data(symbol)
+            data = df_1m
+    except Exception as e:
+        return {"error": f"Data load: {e}"}
+
+    if df_1m.empty:
+        return {"error": f"No data for {symbol}"}
+
+    # Apply date window if specified
+    if data_start is not None or data_end is not None:
+        def make_ts(dt, idx):
+            ts = pd.Timestamp(dt)
+            if hasattr(idx, 'tz') and idx.tz is not None and ts.tz is None:
+                ts = ts.tz_localize(idx.tz)
+            return ts
+
+        if isinstance(data, dict):
+            data_filtered = {}
+            for tf, df in data.items():
+                mask = pd.Series(True, index=df.index)
+                if data_start is not None:
+                    mask &= df.index >= make_ts(data_start, df.index)
+                if data_end is not None:
+                    mask &= df.index <= make_ts(data_end, df.index)
+                data_filtered[tf] = df.loc[mask]
+            df_1m_filtered = data_filtered.get("1m", pd.DataFrame())
+        else:
+            mask = pd.Series(True, index=df_1m.index)
+            if data_start is not None:
+                mask &= df_1m.index >= make_ts(data_start, df_1m.index)
+            if data_end is not None:
+                mask &= df_1m.index <= make_ts(data_end, df_1m.index)
+            df_1m_filtered = df_1m.loc[mask]
+            data_filtered = df_1m_filtered
+    else:
+        df_1m_filtered = df_1m
+        data_filtered = data
+
+    if df_1m_filtered.empty:
+        return {"error": "No data in window"}
+
+    # Generate signals
+    try:
+        signals = strategy.generate_signals(data_filtered, params_copy)
+    except Exception as e:
+        return {"error": f"Signal gen: {e}"}
+
+    # V5.1.4: Reindex signals to 1m if needed
+    if len(signals) != len(df_1m_filtered):
+        signals = signals.reindex(df_1m_filtered.index, fill_value=False)
+
+    # Run backtest
+    tp_ticks = int(params.get("tp_ticks", 40))
+    sl_ticks = int(params.get("sl_ticks", 20))
+
+    bt = VectorizedBacktester(inst_config)
+    try:
+        trades_df = bt.run(df_1m_filtered, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+    except Exception as e:
+        return {"error": f"Backtest: {e}"}
+
+    if trades_df is None or trades_df.empty:
+        return {
+            "total_trades": 0,
+            "net_profit": 0.0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown": 0.0,
+            "avg_trade": 0.0,
+            "data_start": df_1m_filtered.index[0] if not df_1m_filtered.empty else None,
+            "data_end": df_1m_filtered.index[-1] if not df_1m_filtered.empty else None,
+            "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days if not df_1m_filtered.empty else 0,
+        }
+
+    total_trades = len(trades_df)
+    wins_mask = trades_df["Profit"] > 0
+    losses_mask = trades_df["Profit"] < 0
+    wins_sum = float(trades_df.loc[wins_mask, "Profit"].sum())
+    losses_sum = float(abs(trades_df.loc[losses_mask, "Profit"].sum()))
+
+    net_profit = float(trades_df["Profit"].sum())
+    win_rate = float(wins_mask.mean())
+    profit_factor = float(wins_sum / losses_sum) if losses_sum > 0 else float('inf')
+    avg_trade = float(net_profit / total_trades)
+
+    cumsum = trades_df["Profit"].cumsum()
+    running_max = cumsum.cummax()
+    drawdown_series = running_max - cumsum
+    max_drawdown = float(drawdown_series.max()) if not drawdown_series.empty else 0.0
+
+    return {
+        "total_trades": total_trades,
+        "net_profit": net_profit,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor if profit_factor != float('inf') else 999.0,
+        "max_drawdown": max_drawdown,
+        "avg_trade": avg_trade,
+        "data_start": df_1m_filtered.index[0],
+        "data_end": df_1m_filtered.index[-1],
+        "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days,
+    }
+
+
+def refresh_winner(db, winner: dict, trigger: str) -> dict:
+    """Compute fresh/forward/recent scores for a single winner and persist."""
+    wid = str(winner["id"])
+    stype = winner["strategy_type_id"]
+    instrument = winner["instrument_id"]
+    params = winner["parameters"]
+    created_at = winner["created_at"]
+    old_score = float(winner.get("apex_potential_score") or 0)
+
+    result = {
+        "winner_id": wid,
+        "strategy_type": stype,
+        "instrument": instrument,
+        "old_score": old_score,
+        "error": None,
+    }
+
+    # 1. FRESH — all available data
+    fresh = run_backtest_on_window(stype, instrument, params)
+    if "error" in fresh:
+        result["error"] = f"fresh: {fresh['error']}"
+        return result
+
+    fresh_score = compute_proxy_score(
+        fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
+    )
+
+    # 2. FORWARD — from winner's discovery date forward (pure OOS)
+    forward = run_backtest_on_window(
+        stype, instrument, params, data_start=created_at
+    )
+    forward_score = None
+    if "error" not in forward:
+        forward_score = compute_proxy_score(
+            forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
+        )
+
+    # 3. RECENT — last 30 days
+    recent_start = datetime.now(tz=None).replace(tzinfo=None) - timedelta(days=30)
+    recent = run_backtest_on_window(
+        stype, instrument, params, data_start=recent_start
+    )
+    recent_score = None
+    if "error" not in recent:
+        recent_score = compute_proxy_score(
+            recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
+        )
+
+    now = datetime.now(tz=None).replace(tzinfo=None)
+
+    # Update winners table
+    db.execute(text("""
+        UPDATE winners SET
+            fresh_score = :fresh_score,
+            fresh_score_at = :now,
+            fresh_data_end = :fresh_data_end,
+            fresh_net_profit = :fresh_net_profit,
+            fresh_total_trades = :fresh_total_trades,
+            fresh_win_rate = :fresh_win_rate,
+            fresh_profit_factor = :fresh_profit_factor,
+            fresh_max_drawdown = :fresh_max_drawdown,
+            forward_score = :forward_score,
+            forward_score_at = :now,
+            recent_score = :recent_score,
+            recent_score_at = :now
+        WHERE id = :wid
+    """), {
+        "wid": wid,
+        "now": now,
+        "fresh_score": fresh_score,
+        "fresh_data_end": fresh["data_end"],
+        "fresh_net_profit": fresh["net_profit"],
+        "fresh_total_trades": fresh["total_trades"],
+        "fresh_win_rate": fresh["win_rate"],
+        "fresh_profit_factor": min(fresh["profit_factor"], 999.0),
+        "fresh_max_drawdown": fresh["max_drawdown"],
+        "forward_score": forward_score,
+        "recent_score": recent_score,
+    })
+
+    # Append to history
+    db.execute(text("""
+        INSERT INTO winner_score_history (
+            winner_id, computed_at, fresh_score, forward_score, recent_score,
+            net_profit, total_trades, win_rate, profit_factor, max_drawdown, avg_trade,
+            data_start, data_end, data_days, trigger_type
+        ) VALUES (
+            :winner_id, :computed_at, :fresh_score, :forward_score, :recent_score,
+            :net_profit, :total_trades, :win_rate, :profit_factor, :max_drawdown, :avg_trade,
+            :data_start, :data_end, :data_days, :trigger_type
+        )
+    """), {
+        "winner_id": wid,
+        "computed_at": now,
+        "fresh_score": fresh_score,
+        "forward_score": forward_score,
+        "recent_score": recent_score,
+        "net_profit": fresh["net_profit"],
+        "total_trades": fresh["total_trades"],
+        "win_rate": fresh["win_rate"],
+        "profit_factor": min(fresh["profit_factor"], 999.0),
+        "max_drawdown": fresh["max_drawdown"],
+        "avg_trade": fresh["avg_trade"],
+        "data_start": fresh["data_start"],
+        "data_end": fresh["data_end"],
+        "data_days": fresh["data_days"],
+        "trigger_type": trigger,
+    })
+
+    result.update({
+        "fresh_score": fresh_score,
+        "forward_score": forward_score,
+        "recent_score": recent_score,
+        "net_profit": fresh["net_profit"],
+        "total_trades": fresh["total_trades"],
+        "win_rate": fresh["win_rate"],
+        "data_end": fresh["data_end"],
+    })
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Refresh winner scores on current data")
+    parser.add_argument("--live", action="store_true", help="Only live-enabled winners")
+    parser.add_argument("--strategy-id", type=int, default=None, help="Single live_strategy.id")
+    parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
+    parser.add_argument("--limit", type=int, default=None, help="Max winners to process")
+    parser.add_argument("--trigger", type=str, default="manual",
+                        choices=["weekly", "manual", "post_backfill", "pre_enable"])
+    parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
+    args = parser.parse_args()
+
+    print("=" * 80)
+    print(f"WINNER SCORE REFRESH — trigger={args.trigger}")
+    print("=" * 80)
+
+    with get_db() as db:
+        # Get winners to process
+        if args.winner_id:
+            query = text("""
+                SELECT id, strategy_type_id, instrument_id, parameters,
+                       apex_potential_score, created_at, status
+                FROM winners WHERE id = :wid
+            """)
+            rows = db.execute(query, {"wid": args.winner_id}).fetchall()
+        elif args.strategy_id:
+            query = text("""
+                SELECT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
+                       w.apex_potential_score, w.created_at, w.status
+                FROM winners w
+                JOIN live_strategies ls ON ls.winner_id = w.id
+                WHERE ls.id = :sid
+            """)
+            rows = db.execute(query, {"sid": args.strategy_id}).fetchall()
+        elif args.live:
+            query = text("""
+                SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
+                                w.apex_potential_score, w.created_at, w.status
+                FROM winners w
+                JOIN live_strategies ls ON ls.winner_id = w.id
+                WHERE ls.is_enabled = true AND w.status != 'archived'
+                ORDER BY w.apex_potential_score DESC NULLS LAST
+            """)
+            rows = db.execute(query).fetchall()
+        else:
+            query = text("""
+                SELECT id, strategy_type_id, instrument_id, parameters,
+                       apex_potential_score, created_at, status
+                FROM winners
+                WHERE status != 'archived'
+                ORDER BY apex_potential_score DESC NULLS LAST
+            """)
+            rows = db.execute(query).fetchall()
+
+        cols = ["id", "strategy_type_id", "instrument_id", "parameters",
+                "apex_potential_score", "created_at", "status"]
+        winners = [dict(zip(cols, row)) for row in rows]
+
+        if args.limit:
+            winners = winners[:args.limit]
+
+        if not winners:
+            print("No winners found")
+            return
+
+        print(f"\nProcessing {len(winners)} winner(s)...")
+
+        results = []
+        errors = 0
+        degraded = []
+        critical_live = []
+
+        for i, w in enumerate(winners, 1):
+            wid_short = str(w["id"])[:8]
+            stype = w["strategy_type_id"]
+            instrument = w["instrument_id"]
+            old = float(w.get("apex_potential_score") or 0)
+
+            print(f"\n[{i}/{len(winners)}] {wid_short} {stype} {instrument} (old={old:.1f})")
+
+            try:
+                r = refresh_winner(db, w, args.trigger)
+            except Exception as e:
+                print(f"  ERROR: {e}")
+                errors += 1
+                continue
+
+            if r.get("error"):
+                print(f"  ERROR: {r['error']}")
+                errors += 1
+                continue
+
+            results.append(r)
+            fresh = r["fresh_score"]
+            forward = r.get("forward_score")
+            recent = r.get("recent_score")
+
+            f_str = f"{fresh:.1f}" if fresh is not None else "?"
+            fw_str = f"{forward:.1f}" if forward is not None else "?"
+            rc_str = f"{recent:.1f}" if recent is not None else "?"
+
+            print(f"  fresh={f_str} forward={fw_str} recent={rc_str} "
+                  f"trades={r['total_trades']} wr={r.get('win_rate', 0)*100:.0f}% "
+                  f"pnl=${r.get('net_profit', 0):.0f}")
+
+            # Degradation check
+            ratio = fresh / old if old > 0 else 1.0
+            if ratio < DEGRADATION_RATIO_ALERT:
+                degraded.append({**r, "ratio": ratio})
+                print(f"  ⚠ DEGRADED: fresh/original={ratio*100:.0f}%")
+
+        # Commit all updates
+        db.commit()
+
+        # Check for critical live strategies (fresh_score below threshold)
+        live_check = db.execute(text("""
+            SELECT ls.id, w.id as winner_id, w.strategy_type_id, w.instrument_id,
+                   w.apex_potential_score, w.fresh_score, w.recent_score, sa.name
+            FROM live_strategies ls
+            JOIN winners w ON ls.winner_id = w.id
+            JOIN sim_accounts sa ON ls.sim_account_id = sa.id
+            WHERE ls.is_enabled = true
+              AND w.fresh_score IS NOT NULL
+              AND w.fresh_score < :threshold
+            ORDER BY w.fresh_score ASC
+        """), {"threshold": LIVE_MIN_SCORE}).fetchall()
+
+        for row in live_check:
+            critical_live.append({
+                "live_id": row[0],
+                "winner_id": str(row[1]),
+                "strategy": row[2],
+                "instrument": row[3],
+                "old_score": float(row[4] or 0),
+                "fresh_score": float(row[5] or 0),
+                "recent_score": float(row[6] or 0) if row[6] is not None else None,
+                "account": row[7],
+            })
+
+        # Summary
+        print(f"\n{'=' * 80}")
+        print(f"SUMMARY")
+        print(f"{'=' * 80}")
+        print(f"  Processed: {len(results)}")
+        print(f"  Errors: {errors}")
+        print(f"  Degraded (< {int(DEGRADATION_RATIO_ALERT*100)}% of original): {len(degraded)}")
+        print(f"  Critical live (fresh_score < {LIVE_MIN_SCORE}): {len(critical_live)}")
+
+        if critical_live:
+            print(f"\n{'─' * 60}")
+            print("CRITICAL LIVE STRATEGIES (consider disabling):")
+            for c in critical_live:
+                print(f"  live_id={c['live_id']} {c['strategy']} {c['instrument']} ({c['account']}): "
+                      f"old={c['old_score']:.1f} -> fresh={c['fresh_score']:.1f}")
+
+        # Telegram
+        if not args.no_telegram:
+            lines = [
+                f"<b>📊 Weekly Winner Refresh — {args.trigger}</b>",
+                f"Processed: {len(results)}  Errors: {errors}",
+                f"Degraded: {len(degraded)}  Critical live: {len(critical_live)}",
+            ]
+            if critical_live:
+                lines.append("")
+                lines.append("<b>⚠ Critical Live Strategies:</b>")
+                for c in critical_live[:10]:
+                    lines.append(
+                        f"• #{c['live_id']} {c['strategy']} {c['instrument']} "
+                        f"({c['account']}): {c['old_score']:.0f}→{c['fresh_score']:.0f}"
+                    )
+            elif degraded:
+                lines.append("")
+                lines.append("<b>Degraded (not live):</b>")
+                for d in degraded[:5]:
+                    lines.append(
+                        f"• {str(d['winner_id'])[:8]} {d['strategy_type']} {d['instrument']}: "
+                        f"{d['old_score']:.0f}→{d['fresh_score']:.0f}"
+                    )
+
+            send_telegram("\n".join(lines), disable_notification=(len(critical_live) == 0))
+
+
+if __name__ == "__main__":
+    main()

@@ -267,6 +267,11 @@ export interface Category {
   max_drawdown: number | null;
   refinement_status: string;
   confidence_tier: 'emerging' | 'validated' | 'confident' | 'converged';
+  // V4.1.9: Best winner's fresh score from weekly refresh
+  fresh_score: number | null;
+  fresh_score_at: string | null;
+  forward_score: number | null;
+  recent_score: number | null;
 }
 
 export interface CategoryVariant {
@@ -509,6 +514,8 @@ export const api = {
   // V4.0: Live Trading
   liveStatus: () => fetchAPI<LiveStatus>('/api/live/status'),
   liveStrategies: () => fetchAPI<LiveStrategyEntry[]>('/api/live/strategies'),
+  liveWinnerScoreHistory: (winnerId: string) =>
+    fetchAPI<WinnerScoreHistoryEntry[]>(`/api/live/winners/${winnerId}/score-history`),
   livePositions: () => fetchAPI<LivePosition[]>('/api/live/positions'),
   liveOrders: (limit = 50, strategyId?: number) => {
     const params = new URLSearchParams({ limit: String(limit) });
@@ -571,6 +578,16 @@ export interface LiveStrategyEntry {
   parameters: Record<string, unknown>;
   sharpe_ratio: number | null;
   apex_potential_score: number | null;
+  // V4.1.9: Score tracking for degradation detection
+  fresh_score: number | null;
+  fresh_score_at: string | null;
+  forward_score: number | null;
+  recent_score: number | null;
+  fresh_net_profit: number | null;
+  fresh_total_trades: number | null;
+  fresh_win_rate: number | null;
+  fresh_profit_factor: number | null;
+  fresh_max_drawdown: number | null;
   account_name: string;
   tradovate_account_id: number;
   sim_account_id: number;
@@ -584,6 +601,22 @@ export interface LiveStrategyEntry {
   total_pnl: number;
   last_signal_time: string | null;
   created_at: string;
+}
+
+export interface WinnerScoreHistoryEntry {
+  computed_at: string;
+  fresh_score: number | null;
+  forward_score: number | null;
+  recent_score: number | null;
+  net_profit: number | null;
+  total_trades: number | null;
+  win_rate: number | null;
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  data_start: string | null;
+  data_end: string | null;
+  data_days: number | null;
+  trigger_type: string | null;
 }
 
 export interface LivePosition {

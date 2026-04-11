@@ -90,43 +90,79 @@ export default function StrategyManagement() {
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-ralph-border">
           <h2 className="text-lg font-semibold text-ralph-text">Live Strategies ({liveStrategies.filter(s => s.is_enabled).length})</h2>
+          <p className="text-xs text-ralph-muted mt-1">
+            Scores refreshed weekly (Mon 11:00 UTC). Color: <span className="text-green-400">held</span> / <span className="text-yellow-400">degraded</span> / <span className="text-red-400">stale</span>
+          </p>
         </div>
         {liveStrategies.filter(s => s.is_enabled).length === 0 ? (
           <div className="p-6 text-center text-ralph-muted">No strategies are currently live.</div>
         ) : (
+          <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                <th className="px-4 py-2">Strategy</th>
-                <th className="px-4 py-2">Instrument</th>
-                <th className="px-4 py-2">Account</th>
-                <th className="px-4 py-2 text-right">P&L</th>
-                <th className="px-4 py-2 text-right">Actions</th>
+                <th className="px-3 py-2">Strategy</th>
+                <th className="px-3 py-2">Instrument</th>
+                <th className="px-3 py-2">Account</th>
+                <th className="px-3 py-2 text-right" title="Discovery score (apex_potential_score)">Orig</th>
+                <th className="px-3 py-2 text-right" title="Score on all data as of last refresh">Fresh</th>
+                <th className="px-3 py-2 text-right" title="Score on data from discovery date forward (out-of-sample)">Fwd</th>
+                <th className="px-3 py-2 text-right" title="Score on last 30 days only (regime sensitivity)">30d</th>
+                <th className="px-3 py-2 text-right" title="Total P&L from live trading">P&L</th>
+                <th className="px-3 py-2 text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
-              {liveStrategies.filter(s => s.is_enabled).map((s) => (
-                <tr key={s.id} className="border-b border-ralph-border/50">
-                  <td className="px-4 py-2 font-medium text-ralph-text">{s.winner_name}</td>
-                  <td className="px-4 py-2 text-ralph-muted">{s.instrument_id}</td>
-                  <td className="px-4 py-2 text-ralph-muted">{s.account_name}</td>
-                  <td className="px-4 py-2 text-right font-mono">
-                    <span className={Number(s.total_pnl) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
-                      ${Number(s.total_pnl).toFixed(2)}
-                    </span>
-                  </td>
-                  <td className="px-4 py-2 text-right">
-                    <button
-                      onClick={() => handleDisable(s.id)}
-                      className="px-2 py-1 text-xs text-red-400 border border-red-400/30 rounded hover:bg-red-400/10"
-                    >
-                      Disable
-                    </button>
-                  </td>
-                </tr>
-              ))}
+              {liveStrategies.filter(s => s.is_enabled).map((s) => {
+                const orig = s.apex_potential_score ?? 0;
+                const fresh = s.fresh_score;
+                const forward = s.forward_score;
+                const recent = s.recent_score;
+
+                // Color based on fresh/orig ratio
+                const scoreColor = (score: number | null): string => {
+                  if (score === null) return 'text-ralph-muted';
+                  if (orig === 0) return 'text-ralph-text';
+                  const ratio = score / orig;
+                  if (ratio >= 0.8) return 'text-green-400';
+                  if (ratio >= 0.5) return 'text-yellow-400';
+                  return 'text-red-400';
+                };
+
+                const fmt = (n: number | null) => n === null ? '—' : n.toFixed(0);
+
+                return (
+                  <tr key={s.id} className="border-b border-ralph-border/50">
+                    <td className="px-3 py-2 font-medium text-ralph-text">
+                      <Link href={`/live/strategy/${s.id}`} className="hover:text-ralph-accent">
+                        {s.winner_name}
+                      </Link>
+                    </td>
+                    <td className="px-3 py-2 text-ralph-muted">{s.instrument_id}</td>
+                    <td className="px-3 py-2 text-ralph-muted">{s.account_name}</td>
+                    <td className="px-3 py-2 text-right font-mono text-ralph-text">{orig.toFixed(0)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${scoreColor(fresh)}`}>{fmt(fresh)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${scoreColor(forward)}`}>{fmt(forward)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${scoreColor(recent)}`}>{fmt(recent)}</td>
+                    <td className="px-3 py-2 text-right font-mono">
+                      <span className={Number(s.total_pnl) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
+                        ${Number(s.total_pnl).toFixed(0)}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <button
+                        onClick={() => handleDisable(s.id)}
+                        className="px-2 py-1 text-xs text-red-400 border border-red-400/30 rounded hover:bg-red-400/10"
+                      >
+                        Disable
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
+          </div>
         )}
       </div>
 
