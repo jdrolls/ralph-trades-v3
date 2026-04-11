@@ -2,6 +2,7 @@
 
 import { Category } from '@/lib/api';
 import VariantHeatIndicator from './VariantHeatIndicator';
+import { formatRelativeTime } from '@/lib/relativeTime';
 
 const STRATEGY_ICONS: Record<string, string> = {
   donchian: '🎯',
@@ -168,21 +169,27 @@ export default function CategoryRow({ category, rank, isExpanded, onToggle, phas
         </span>
       </td>
       
-      {/* V4.1.9: Fresh score (from weekly refresh) — absolute 0-100 thresholds */}
+      {/* V4.1.10: Updated timestamp (last validation against current data).
+          Replaced the V4.1.9 Fresh score column — dates are a cleaner freshness
+          signal and newly discovered winners are fresh by construction. */}
       <td className="px-3 py-3 text-right">
         {(() => {
-          const fresh = category.fresh_score;
-          if (fresh === null || fresh === undefined) {
+          const rel = formatRelativeTime(category.fresh_score_at);
+          if (!rel) {
             return <span className="text-zinc-600 font-mono text-sm">—</span>;
           }
-          const freshNum = Number(fresh);
-          const recent = category.recent_score != null ? Number(category.recent_score) : null;
-          // Green >= 60, yellow >= 30, red < 30
-          const color = freshNum >= 60 ? 'text-green-400' : freshNum >= 30 ? 'text-yellow-400' : 'text-red-400';
-          const recentTag = recent !== null ? ` · 30d: ${recent.toFixed(0)}` : '';
+          // Tooltip: exact timestamp + fresh_score number (if present) for diagnostic context.
+          const freshNum = category.fresh_score != null ? Number(category.fresh_score) : null;
+          const recentNum = category.recent_score != null ? Number(category.recent_score) : null;
+          const tooltipParts = [new Date(category.fresh_score_at!).toLocaleString()];
+          if (freshNum !== null) tooltipParts.push(`fresh score: ${freshNum.toFixed(1)}`);
+          if (recentNum !== null) tooltipParts.push(`30d: ${recentNum.toFixed(0)}`);
           return (
-            <span className={`font-mono text-sm tabular-nums ${color}`} title={`Fresh score on current data: ${freshNum.toFixed(1)}${recentTag}`}>
-              {freshNum.toFixed(0)}
+            <span
+              className={`font-mono text-sm tabular-nums ${rel.colorClass}`}
+              title={tooltipParts.join(' · ')}
+            >
+              {rel.label}
             </span>
           );
         })()}

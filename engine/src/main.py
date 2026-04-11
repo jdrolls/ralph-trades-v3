@@ -1408,6 +1408,22 @@ class RalphEngine:
             except Exception:
                 pass  # Column may not exist yet (pre-Phase 0 migration)
 
+            # V4.1.10: Seed fresh_score_at with created_at so this newly discovered
+            # winner counts as "validated" for the leaderboard Updated column.
+            # The engine just backtested it against the current parquet cache, so it
+            # IS fresh by construction. The bulk_refresh script will only reprocess
+            # winners where fresh_score_at < NOW() - INTERVAL '1 day'.
+            try:
+                db.execute(
+                    __import__("sqlalchemy").text(
+                        "UPDATE winners SET fresh_score_at = created_at WHERE id = :wid"
+                    ),
+                    {"wid": str(winner.id)},
+                )
+                db.commit()
+            except Exception:
+                pass  # fresh_score_at may not exist yet (pre-V4.1.9 schema)
+
             log.info(
                 "winner_saved",
                 strategy=strategy_type["id"],

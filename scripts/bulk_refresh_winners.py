@@ -485,6 +485,11 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Max winners (for testing)")
     parser.add_argument("--dry-run", action="store_true", help="No DB writes")
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
+    parser.add_argument(
+        "--stale-days", type=int, default=1,
+        help="Only refresh winners whose fresh_score_at is older than N days (default: 1). "
+             "Use 0 to force refresh everything (bypass stale filter).",
+    )
     args = parser.parse_args()
 
     if not args.all and not args.live:
@@ -503,22 +508,36 @@ def main():
     from src.database.connection import get_db
     from sqlalchemy import text
 
+    # V4.1.10: Stale-only filter — skip winners that are already fresh.
+    # With engine setting fresh_score_at=created_at at discovery time, a winner
+    # born in the last N days is already validated against current data.
+    stale_clause = ""
+    if args.stale_days > 0:
+        stale_clause = (
+            " AND (w.fresh_score_at IS NULL "
+            f"OR w.fresh_score_at < NOW() - INTERVAL '{int(args.stale_days)} days')"
+        )
+
     with get_db() as db:
         if args.live:
-            query = text("""
+            query = text(f"""
                 SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
                                 w.apex_potential_score, w.created_at
                 FROM winners w
                 JOIN live_strategies ls ON ls.winner_id = w.id
                 WHERE ls.is_enabled = true AND w.status != 'archived'
+                {stale_clause}
                 ORDER BY w.apex_potential_score DESC NULLS LAST
             """)
         else:
-            query = text("""
+            # Note: bare table query uses 'fresh_score_at' without 'w.' alias
+            stale_clause_bare = stale_clause.replace("w.fresh_score_at", "fresh_score_at")
+            query = text(f"""
                 SELECT id, strategy_type_id, instrument_id, parameters,
                        apex_potential_score, created_at
-                FROM winners
+                FROM winners w
                 WHERE status != 'archived'
+                {stale_clause_bare}
                 ORDER BY apex_potential_score DESC NULLS LAST
             """)
 
@@ -561,12 +580,16 @@ def main():
         tasks.append((i, wkr["instruments"], task_winners, args.trigger, args.dry_run))
 
     if not args.no_telegram:
+        stale_note = (
+            f"Stale filter: &gt;{args.stale_days}d" if args.stale_days > 0 else "Stale filter: off (forced full)"
+        )
         _telegram(
             f"<b>🔄 Bulk Winner Refresh Started</b>\n"
             f"Winners: {len(all_winners)}\n"
             f"Instruments: {len(by_instrument)}\n"
             f"Workers: {n_workers}\n"
-            f"Trigger: {args.trigger}",
+            f"Trigger: {args.trigger}\n"
+            f"{stale_note}",
             disable_notification=True,
         )
 

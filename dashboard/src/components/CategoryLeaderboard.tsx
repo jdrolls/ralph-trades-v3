@@ -178,9 +178,9 @@ export default function CategoryLeaderboard({
               />
               <th
                 className="px-3 py-3 text-right text-xs font-semibold uppercase tracking-wider text-ralph-muted"
-                title="Most recent refresh score on current data. Green = holds up, yellow = degraded, red = stale. Blank = not yet refreshed."
+                title="When this category's best winner was last validated against current data. Green < 24h, yellow < 7d, amber < 30d, red older. Newly discovered winners are fresh by construction."
               >
-                Fresh
+                Updated
               </th>
               <SortableHeader
                 label="Variants"
