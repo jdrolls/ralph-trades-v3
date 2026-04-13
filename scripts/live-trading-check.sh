@@ -97,20 +97,18 @@ fi
 BARS_LOADED=0
 BARS_DETAIL=""
 if [[ -f "$LOG_FILE" ]]; then
-    # Check which instruments have bars in the last 200 log lines.
-    # Note: grep -c prints "0" and exits 1 on no-match, so the || echo "0"
-    # appends a second "0" → BARS_LOADED becomes "0\n0" and the [[ -eq ]]
-    # test on line ~117 errors with a syntax error, silently falling through
-    # to "All systems OK". Sanitize explicitly (same pattern as IBKR_CONN_REFUSED).
-    BARS_LOADED=$(tail -200 "$LOG_FILE" | grep -c "ibkr_bars_loaded" 2>/dev/null || true)
-    BARS_LOADED="${BARS_LOADED//[^0-9]/}"
-    BARS_LOADED="${BARS_LOADED:-0}"
-
-    # Get per-instrument bar status from most recent startup
+    # Get per-instrument bar status from most recent startup (anchored to
+    # executor_starting, not tail -N which scrolls out after a few hours of
+    # heartbeat logs — caused false "NO bars loaded" alerts on 2026-04-13).
     LAST_START_LINE=$(grep -n "executor_starting" "$LOG_FILE" | tail -1 | cut -d: -f1)
     if [[ -n "$LAST_START_LINE" ]]; then
         BARS_DETAIL=$(tail -n +"$LAST_START_LINE" "$LOG_FILE" | grep "ibkr_bars_loaded" | sed 's/.*instrument=\([^ ]*\) bars=\([0-9]*\)/\1: \2 bars/' | sort -u)
+        BARS_LOADED=$(tail -n +"$LAST_START_LINE" "$LOG_FILE" | grep -c "ibkr_bars_loaded" 2>/dev/null || true)
+    else
+        BARS_LOADED=$(grep -c "ibkr_bars_loaded" "$LOG_FILE" 2>/dev/null || true)
     fi
+    BARS_LOADED="${BARS_LOADED//[^0-9]/}"
+    BARS_LOADED="${BARS_LOADED:-0}"
 
     # Get expected instruments from executor startup
     EXPECTED_INSTRUMENTS=$(tail -n +"${LAST_START_LINE:-1}" "$LOG_FILE" | grep "executor_starting" | tail -1 | grep -oP "instruments=\[.*?\]" || echo "")

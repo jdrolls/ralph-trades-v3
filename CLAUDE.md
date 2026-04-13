@@ -263,6 +263,12 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 
 63. **CrossTrade Account Names Must Exactly Match NinjaTrader** — The executor sends `broker_account_name` in CrossTrade webhook orders. If the name doesn't exist in NinjaTrader, orders are rejected with "Account not found." NinjaTrader forces a `Sim` prefix on sim accounts — if you name one `SimCT-Tradeify-1`, NinjaTrader may create `SimSimCT-Tradeify-1`. Always verify the actual account name in CrossTrade `/accounts` API matches `sim_accounts.name` in the DB. PreMarketCheck Step 2.5i now validates this.
 
+64. **Signal-Bar Deduplication (V4.1.12)** — The executor now tracks `_last_entry_bar_time` per strategy. After a trade exits (TP/SL), the executor skips the same signal bar on subsequent iterations. Previously, strategies with tight SL (e.g., CL sl_ticks=6 = $0.06) would exit in 9 seconds and re-enter 4x on the same signal bar within 90 seconds — the backtester only takes one trade per signal bar. The dedup field resets on daily reset and session flatten.
+
+65. **Trade Cooldown Matches Base Timeframe (V4.1.12)** — The post-trade cooldown was hardcoded at 15 seconds. Now it matches the strategy's base_timeframe: 60s for 1m, 300s for 5m, 900s for 15m/30m/60m. This prevents the executor from re-signaling within the same bar window where the previous trade occurred, matching backtester behavior.
+
+66. **Daily Bar Export Now Saves Full IBKR Buffer (V4.1.12)** — The daily bar export previously filtered bars by `bars.index.date == today_utc`, which dropped bars when the IBKR index timezone didn't match UTC. Now exports the full 2000-bar buffer without date filtering. Analysis tools handle date filtering downstream.
+
 ## Documentation Index
 
 | Document | Purpose |

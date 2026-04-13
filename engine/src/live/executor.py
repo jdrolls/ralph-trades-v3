@@ -99,6 +99,11 @@ class LiveStrategy:
     entries_today: int = 0
     max_entries_per_day: int = 10  # Default cap; overridable per strategy
 
+    # V4.1.12: Signal-bar deduplication — prevents re-entry on the same signal
+    # bar after a fast SL exit. The backtester takes one trade per signal bar;
+    # without this, the executor re-enters 4x in 90 seconds on tight-SL strategies.
+    _last_entry_bar_time: Optional[datetime] = None
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -633,18 +638,46 @@ class StrategyExecutor:
                     continue  # Signal too old
             bar = recent.iloc[i]
             bars_ago = len(recent) - 1 - i
-            if bar.get("entry_long", False):
-                reason = f"entry_long (bars_ago={bars_ago})" if bars_ago > 0 else "entry_long"
-                return {"action": "Buy", "reason": reason}
-            elif bar.get("entry_short", False):
-                reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
-                return {"action": "Sell", "reason": reason}
+            if bar.get("entry_long", False) or bar.get("entry_short", False):
+                # V4.1.12: Signal-bar deduplication — skip if this bar already
+                # triggered an entry. Prevents re-entering 4x in 90s on tight-SL
+                # strategies (e.g., CL sl_ticks=6 = $0.06 stop, exited in 9s).
+                # The backtester only takes one trade per signal bar.
+                if strategy._last_entry_bar_time is not None:
+                    # Compare bar timestamps, handling tz-naive vs tz-aware
+                    last_ts = pd.Timestamp(strategy._last_entry_bar_time)
+                    curr_ts = pd.Timestamp(bar_time)
+                    if last_ts.tzinfo is not None and curr_ts.tzinfo is None:
+                        last_ts = last_ts.tz_localize(None)
+                    elif last_ts.tzinfo is None and curr_ts.tzinfo is not None:
+                        curr_ts = curr_ts.tz_localize(None)
+                    if last_ts == curr_ts:
+                        log.debug(
+                            "signal_bar_dedup_skip: strategy_id=%d bar_time=%s "
+                            "— already traded this signal bar",
+                            strategy.id, bar_time,
+                        )
+                        continue  # Skip this bar, try older bars in lookback
+
+                if bar.get("entry_long", False):
+                    reason = f"entry_long (bars_ago={bars_ago})" if bars_ago > 0 else "entry_long"
+                    return {"action": "Buy", "reason": reason, "_bar_time": bar_time}
+                elif bar.get("entry_short", False):
+                    reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
+                    return {"action": "Sell", "reason": reason, "_bar_time": bar_time}
 
         return None
 
     async def execute_signal(self, strategy: LiveStrategy, signal: dict) -> None:
         """Execute a trading signal via the selected broker."""
         action = signal["action"]
+
+        # V4.1.12: Record signal bar time for deduplication BEFORE placing order.
+        # This prevents re-entry on the same signal bar if the SL exits in seconds.
+        bar_time = signal.pop("_bar_time", None)
+        if bar_time is not None:
+            strategy._last_entry_bar_time = bar_time
+
         # V4.0.4: Use translated quantity if available (fractional → mini)
         quantity = strategy.live_quantity or int(strategy.contract_size)
         if quantity <= 0:
@@ -2011,6 +2044,7 @@ class StrategyExecutor:
                     for s in self.strategies:
                         s.daily_pnl = 0.0
                         s.entries_today = 0  # V4.1.9: Reset daily entry counter
+                        s._last_entry_bar_time = None  # V4.1.12: Reset signal dedup
                         self._save_strategy_state(s)
                     last_daily_reset = today
 
@@ -2131,6 +2165,7 @@ class StrategyExecutor:
                                 if exit_price > 0:
                                     self._close_position(strategy, exit_price)
                                 strategy.current_position = 0
+                                strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                 self._save_strategy_state(strategy)
                             finally:
                                 self._flatten_pending.discard(strategy.id)
@@ -2166,10 +2201,16 @@ class StrategyExecutor:
                         _dbg_pause_blocked += 1
                         continue
 
-                    # Trade cooldown: don't re-signal within 15s of last trade
+                    # V4.1.12: Trade cooldown matches base_timeframe bar duration.
+                    # Previously hardcoded at 15s — too short for tight-SL strategies
+                    # that exit in seconds and re-enter on the same signal.
+                    # Now uses 1 bar of the strategy's base timeframe (min 15s, max 900s).
                     if strategy.last_signal_time:
+                        _tf_secs = {"1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 900, "60m": 900}
+                        _base_tf = strategy.parameters.get("base_timeframe", "1m")
+                        _cooldown = _tf_secs.get(_base_tf, 60)
                         elapsed = (datetime.utcnow() - strategy.last_signal_time).total_seconds()
-                        if elapsed < 15:
+                        if elapsed < _cooldown:
                             _dbg_cooldown_blocked += 1
                             continue
 
@@ -2348,24 +2389,22 @@ class StrategyExecutor:
 
         for instrument_id in instrument_ids:
             try:
+                # V4.1.12: Request full buffer (2000 bars) without date filter.
+                # The old date filter used UTC date comparison on bars that may
+                # be tz-naive ET, causing the last hour of session to be dropped.
+                # Export the full buffer — analysis tools handle date filtering.
                 bars = self.md_feed.get_bars(instrument_id, limit=2000)
                 if bars is None or bars.empty:
                     continue
 
-                # Filter to today's bars only (UTC)
-                today_utc = datetime.utcnow().date()
-                if hasattr(bars.index, 'date'):
-                    today_bars = bars[bars.index.date == today_utc]
-                else:
-                    today_bars = bars
-
-                if today_bars.empty:
-                    continue
-
                 symbol = instrument_id.split(".")[0]
                 filepath = export_dir / f"{today_str}_{symbol}.parquet"
-                today_bars.to_parquet(filepath)
+                bars.to_parquet(filepath)
                 exported += 1
+                log.debug(
+                    "daily_bar_exported: instrument=%s bars=%d first=%s last=%s",
+                    instrument_id, len(bars), bars.index[0], bars.index[-1],
+                )
             except Exception as e:
                 log.warning("daily_bar_export_failed: instrument=%s error=%s", instrument_id, str(e))
 
