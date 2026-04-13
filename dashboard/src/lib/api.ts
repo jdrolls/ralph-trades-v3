@@ -545,6 +545,63 @@ export const api = {
   performanceHistory: (winnerId: string, days = 90) =>
     fetchAPI<WinnerPerformanceEntry[]>(`/api/performance/${winnerId}?days=${days}`),
   performanceDegraded: () => fetchAPI<DegradedWinner[]>('/api/performance/degraded'),
+
+  // Prop Farm Tracking
+  propFarmAccounts: (params?: { status?: string; firm?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.set('status', params.status);
+    if (params?.firm) searchParams.set('firm', params.firm);
+    const qs = searchParams.toString();
+    return fetchAPI<PropFarmAccount[]>(`/api/prop-farm/accounts${qs ? `?${qs}` : ''}`);
+  },
+  propFarmCreateAccount: (data: Partial<PropFarmAccount>) =>
+    fetchAPI<PropFarmAccount>('/api/prop-farm/accounts', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  propFarmUpdateAccount: (id: number, data: Partial<PropFarmAccount>) =>
+    fetchAPI<PropFarmAccount>(`/api/prop-farm/accounts/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  propFarmSummary: () => fetchAPI<PropFarmSummary>('/api/prop-farm/summary'),
+  propFarmPayouts: () => fetchAPI<PropFarmPayout[]>('/api/prop-farm/payouts'),
+  propFarmCreatePayout: (data: { account_id: number; amount: number; payout_date: string; processing_days?: number; notes?: string }) =>
+    fetchAPI<PropFarmPayout>('/api/prop-farm/payouts', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  propFarmDecisions: () => fetchAPI<PropFarmDecision[]>('/api/prop-farm/decisions'),
+  propFarmCreateDecision: (data: Partial<PropFarmDecision>) =>
+    fetchAPI<PropFarmDecision>('/api/prop-farm/decisions', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  // Multi-Firm Scoring
+  firmCategories: (params: { firm: string; phase?: string; limit?: number; offset?: number; sort?: string; order?: string }) => {
+    const searchParams = new URLSearchParams();
+    if (params.phase) searchParams.set('phase', params.phase);
+    if (params.limit) searchParams.set('limit', String(params.limit));
+    if (params.offset) searchParams.set('offset', String(params.offset));
+    if (params.sort) searchParams.set('sort', params.sort);
+    if (params.order) searchParams.set('order', params.order);
+    return fetchAPI<{ categories: any[]; firm: string; phase: string; pagination: { total: number; limit: number; offset: number; page: number; totalPages: number; hasMore: boolean } }>(
+      `/api/categories/firm/${params.firm}?${searchParams}`
+    );
+  },
+  winnerFirmScores: (winnerId: string) =>
+    fetchAPI<WinnerFirmScore[]>(`/api/winners/${winnerId}/firm-scores`),
+  propFarmCandidates: (params?: { firm?: string; phase?: string; limit?: number; offset?: number }) => {
+    const searchParams = new URLSearchParams();
+    if (params?.firm) searchParams.set('firm', params.firm);
+    if (params?.phase) searchParams.set('phase', params.phase);
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.offset) searchParams.set('offset', String(params.offset));
+    return fetchAPI<{ candidates: PropFarmCandidate[]; pagination: { total: number; limit: number; offset: number; hasMore: boolean } }>(
+      `/api/prop-farm/candidates?${searchParams}`
+    );
+  },
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -778,4 +835,132 @@ export interface DegradedWinner {
   degradation_reason: string;
   current_sharpe: number | null;
   current_apex_score: number | null;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Prop Farm Types
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface PropFarmAccount {
+  id: number;
+  firm: 'apex' | 'tradeify' | 'mffu' | 'bulenox';
+  account_name: string | null;
+  account_size: number;
+  drawdown_type: 'trailing' | 'eod' | null;
+  winner_id: string | null;
+  winner_name: string | null;
+  sim_account_id: number | null;
+  strategy_type: string | null;
+  instrument: string | null;
+  status: 'eval' | 'eval_passed' | 'pa_pending' | 'pa_active' | 'funded' | 'blown' | 'payout_received' | 'closed';
+  eval_cost: number | null;
+  activation_cost: number | null;
+  eval_start_date: string | null;
+  eval_pass_date: string | null;
+  pa_activation_date: string | null;
+  first_payout_date: string | null;
+  blown_date: string | null;
+  current_balance: number | null;
+  total_payouts: number;
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PropFarmSummary {
+  total_invested: number;
+  total_payouts: number;
+  net_pnl: number;
+  roi_pct: number;
+  total_accounts: number;
+  active_accounts: number;
+  eval_accounts: number;
+  pa_accounts: number;
+  funded_accounts: number;
+  blown_accounts: number;
+  firm_breakdown: Array<{
+    firm: string;
+    invested: number;
+    payouts: number;
+    net_pnl: number;
+    total_accounts: number;
+    active_accounts: number;
+  }>;
+}
+
+export interface PropFarmPayout {
+  id: number;
+  account_id: number;
+  account_name: string;
+  firm: string;
+  amount: number;
+  payout_date: string;
+  processing_days: number | null;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface PropFarmDecision {
+  id: number;
+  decision_date: string;
+  accounts_purchased: number;
+  total_spent: number;
+  strategies_selected: unknown;
+  rationale: string | null;
+  portfolio_status: unknown;
+  created_at: string;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Multi-Firm Scoring Types
+// ═══════════════════════════════════════════════════════════════════════════
+
+export type PropFirm = 'apex' | 'tradeify' | 'bulenox' | 'mffu';
+
+export interface WinnerFirmScore {
+  id: number;
+  winner_id: string;
+  firm: string;
+  eval_score: number | null;
+  eval_pass_rate: number | null;
+  eval_avg_days: number | null;
+  pa_score: number | null;
+  pa_survival_rate: number | null;
+  pa_avg_cycles: number | null;
+  compatible: boolean;
+  scored_at: string | null;
+  // Apex baseline scores from winners/runs tables (joined by API)
+  apex_potential_score: number | null;
+  apex_pass_rate: number | null;
+  apex_eval_score: number | null;
+  apex_pa_score: number | null;
+  apex_payout_score: number | null;
+  contract_size: number | null;
+}
+
+export interface PropFarmCandidate {
+  id: string;
+  name: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  parameters: Record<string, unknown>;
+  apex_potential_score: number | null;
+  apex_pass_rate: number | null;
+  optimization_score: number;
+  base_timeframe: string;
+  contract_size: number;
+  max_drawdown: number | null;
+  phase1_score: number | null;
+  phase2_score: number | null;
+  phase3_score: number | null;
+  // Firm-specific fields (present when ?firm= is set)
+  firm?: string;
+  firm_eval_score?: number | null;
+  firm_eval_pass_rate?: number | null;
+  firm_eval_avg_days?: number | null;
+  firm_pa_score?: number | null;
+  firm_pa_survival_rate?: number | null;
+  firm_pa_avg_cycles?: number | null;
+  firm_compatible?: boolean;
+  firm_scored_at?: string | null;
 }

@@ -1,0 +1,699 @@
+"""
+Multi-Firm Scoring System — V4.1.11
+
+Post-discovery validation layer that scores existing Apex winners against
+different prop firm rule sets (Tradeify, Bulenox, MFFU). Apex remains the
+core discovery engine; this module re-simulates winners under alternate rules.
+
+Key differences from Apex:
+  - Tradeify: 40% consistency rule DURING eval, EOD drawdown, no daily loss limit
+  - Bulenox:  40% consistency rule during PA (stricter than Apex 50%), EOD drawdown
+  - MFFU:    No consistency rule at all, EOD drawdown, simplest rules
+
+Architecture:
+  - FirmConfig extends ApexAccountConfig with firm-specific fields
+  - run_eval_sim_firm() wraps run_eval_sim_batch() + post-check consistency
+  - run_pa_sim_firm() wraps run_pa_sim_batch() with firm-specific thresholds
+  - score_winner_for_firm() is the top-level entry point for batch scoring
+"""
+
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from src.core.apex import (
+    ApexAccountConfig,
+    run_eval_sim_batch,
+    run_pa_sim_batch,
+    calculate_market_edge,
+    score_for_eval,
+    score_for_pa,
+    ApexPhaseSimulator,
+)
+
+
+# ==============================================================================
+# FirmConfig — extends ApexAccountConfig with firm-specific fields
+# ==============================================================================
+
+@dataclass
+class FirmConfig(ApexAccountConfig):
+    """Configuration for a specific prop firm account size and type.
+
+    Extends ApexAccountConfig so it can be passed directly to existing
+    simulation functions that accept ApexAccountConfig fields.
+    """
+    firm_name: str = ""
+    eval_consistency_threshold: float = 0.0   # 0.0 = no rule, 0.40 = 40% rule
+    lock_drawdown_after: float = 0.0          # 0 = never lock, 100 = lock at start+$100
+    pa_consistency_threshold: float = 0.0     # Separate from eval consistency
+    max_accounts: int = 1
+    activation_fee: float = 0.0
+    suspended_instruments: set = field(default_factory=set)
+    payout_split_first: float = 1.0           # 1.0 = 100% first payout
+    payout_split_after: float = 0.9           # 0.9 = 90% thereafter
+    payout_first_cap: float = 0.0             # Max first payout (0 = uncapped)
+
+
+# ==============================================================================
+# Firm Configurations — April 2026 rules
+# ==============================================================================
+
+TRADEIFY_SELECT_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="tradeify",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=4,             # 4 standard / 40 micros during eval
+        pa_max_contracts=4,               # Progressive scaling in funded (starts lower)
+        pa_scaling_start_contracts=2,     # Funded starts with reduced contracts
+        safety_net_buffer=100,
+        consistency_threshold=0.40,      # Used by PA sim (Apex field)
+        eval_consistency_threshold=0.40,  # 40% rule during eval
+        pa_consistency_threshold=0.0,     # Flex path — no PA consistency
+        lock_drawdown_after=100,          # Lock once balance > start + $100
+        payout_qualifying_days=5,
+        payout_min_day_profit=100,
+        activation_fee=0,
+        max_accounts=5,
+        suspended_instruments=set(),
+        # NOTE: Cannot trade mini AND micro of same instrument simultaneously
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=1250,
+    ),
+    100000: FirmConfig(
+        firm_name="tradeify",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=8,             # 8 standard / 80 micros during eval
+        pa_max_contracts=8,
+        pa_scaling_start_contracts=4,
+        safety_net_buffer=100,
+        consistency_threshold=0.40,
+        eval_consistency_threshold=0.40,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=100,
+        payout_qualifying_days=5,
+        payout_min_day_profit=200,
+        activation_fee=0,
+        max_accounts=5,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=2500,
+    ),
+}
+
+BULENOX_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="bulenox",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=6,
+        pa_max_contracts=6,
+        pa_scaling_start_contracts=6,
+        safety_net_buffer=100,
+        consistency_threshold=0.40,       # Apex field — used by PA sim
+        eval_consistency_threshold=0.0,   # No eval consistency rule
+        pa_consistency_threshold=0.40,    # Stricter than Apex 50%
+        lock_drawdown_after=0,            # No drawdown locking
+        payout_qualifying_days=10,
+        payout_min_day_profit=100,
+        activation_fee=148,
+        max_accounts=11,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=2000,
+    ),
+    100000: FirmConfig(
+        firm_name="bulenox",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=10,
+        pa_max_contracts=10,
+        pa_scaling_start_contracts=10,
+        safety_net_buffer=100,
+        consistency_threshold=0.40,
+        eval_consistency_threshold=0.0,
+        pa_consistency_threshold=0.40,
+        lock_drawdown_after=0,
+        payout_qualifying_days=10,
+        payout_min_day_profit=200,
+        activation_fee=248,
+        max_accounts=11,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=4000,
+    ),
+}
+
+MFFU_CORE_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="mffu",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=5,
+        pa_max_contracts=5,
+        pa_scaling_start_contracts=5,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,        # No consistency at all
+        eval_consistency_threshold=0.0,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=0,
+        payout_qualifying_days=5,
+        payout_min_day_profit=100,
+        activation_fee=0,
+        max_accounts=10,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.8,
+        payout_first_cap=1500,
+    ),
+}
+
+
+# ==============================================================================
+# Unified lookup
+# ==============================================================================
+
+ALL_FIRM_CONFIGS = {
+    "tradeify": TRADEIFY_SELECT_ACCOUNTS,
+    "bulenox": BULENOX_ACCOUNTS,
+    "mffu": MFFU_CORE_ACCOUNTS,
+}
+
+
+def get_firm_config(firm: str, account_size: int) -> FirmConfig:
+    """Get firm config by name and account size.
+
+    Raises KeyError if firm or account_size not found.
+    """
+    firm_lower = firm.lower()
+    if firm_lower not in ALL_FIRM_CONFIGS:
+        raise KeyError(f"Unknown firm: {firm!r}. Available: {list(ALL_FIRM_CONFIGS.keys())}")
+    accounts = ALL_FIRM_CONFIGS[firm_lower]
+    if account_size not in accounts:
+        raise KeyError(
+            f"No {firm} config for account_size={account_size}. "
+            f"Available: {list(accounts.keys())}"
+        )
+    return accounts[account_size]
+
+
+# ==============================================================================
+# Firm-specific eval simulation wrapper
+# ==============================================================================
+
+def _check_eval_consistency(
+    profits: np.ndarray,
+    dates: np.ndarray,
+    successes: np.ndarray,
+    start_indices: np.ndarray,
+    target_profit: float,
+    consistency_threshold: float,
+) -> np.ndarray:
+    """Post-check consistency rule on successful eval sims.
+
+    For each successful sim, reconstruct daily P&L and verify no single day
+    contributed more than consistency_threshold of total profit.
+
+    Returns adjusted successes array (1.0 or 0.0 per sim).
+    """
+    if consistency_threshold <= 0:
+        return successes  # No consistency rule
+
+    adjusted = successes.copy()
+    n_trades = len(profits)
+
+    for s in range(len(start_indices)):
+        if successes[s] <= 0:
+            continue  # Already failed
+
+        start_idx = start_indices[s]
+        # Reconstruct daily P&L until profit target hit
+        daily_pnl = {}
+        cumulative = 0.0
+
+        for i in range(start_idx, n_trades):
+            d = int(dates[i])
+            pnl = float(profits[i])
+            cumulative += pnl
+
+            if d not in daily_pnl:
+                daily_pnl[d] = 0.0
+            daily_pnl[d] += pnl
+
+            if cumulative >= target_profit:
+                break
+
+        if cumulative <= 0:
+            adjusted[s] = 0.0
+            continue
+
+        # Check: no single day > threshold of total profit
+        max_day = max(daily_pnl.values()) if daily_pnl else 0.0
+        if max_day > cumulative * consistency_threshold:
+            adjusted[s] = 0.0
+
+    return adjusted
+
+
+def run_eval_sim_firm(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    firm_config: FirmConfig,
+    lookback_days: int = 90,
+) -> dict:
+    """Run eval simulation with firm-specific rules.
+
+    Wraps the existing Numba run_eval_sim_batch() and applies:
+    - Firm's drawdown_type (EOD for all non-Apex firms)
+    - Eval consistency threshold post-check (Tradeify 40%)
+
+    Returns dict matching _run_eval_simulation output format.
+    """
+    if trades_df is None or trades_df.empty or len(trades_df) < 10:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    df = trades_df.copy()
+    df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
+    df = df.sort_values("CloseTime")
+    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+
+    if "MAE" not in df.columns:
+        df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
+
+    end_date = df["CloseTime"].max()
+    start_limit = end_date - timedelta(days=lookback_days)
+    sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
+
+    if sim_data.empty:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
+    if len(unique_dates) == 0:
+        return {"pass_rate": 0.0, "avg_days_to_pass": 0.0, "passes_eval": False}
+
+    profits_arr = sim_data["Profit"].values.astype(np.float64)
+    dates_arr = sim_data["DateInt"].values.astype(np.int64)
+    mae_arr = sim_data["MAE"].values.astype(np.float64)
+
+    start_indices = np.array(
+        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
+    )
+
+    dd_type = 0 if firm_config.drawdown_type == "intraday" else 1
+
+    successes, durations, _ = run_eval_sim_batch(
+        profits_arr, dates_arr, mae_arr, start_indices,
+        float(firm_config.account_size),
+        firm_config.profit_target,
+        firm_config.trailing_drawdown,
+        dd_type,
+        firm_config.daily_loss_limit,
+    )
+
+    # Post-check: eval consistency rule (e.g., Tradeify 40%)
+    if firm_config.eval_consistency_threshold > 0:
+        successes = _check_eval_consistency(
+            profits_arr, dates_arr, successes, start_indices,
+            firm_config.profit_target,
+            firm_config.eval_consistency_threshold,
+        )
+
+    passes = int(np.sum(successes))
+    count = len(unique_dates)
+    pass_rate = passes / count if count > 0 else 0.0
+
+    avg_days = 0.0
+    if passes > 0:
+        passed_mask = successes > 0
+        avg_days = float(np.mean(durations[passed_mask]))
+
+    return {
+        "pass_rate": pass_rate,
+        "avg_days_to_pass": avg_days,
+        "passes_eval": pass_rate >= 0.50,
+    }
+
+
+# ==============================================================================
+# Firm-specific PA simulation wrapper
+# ==============================================================================
+
+def run_pa_sim_firm(
+    trades_df: pd.DataFrame,
+    instrument: str,
+    firm_config: FirmConfig,
+    strategy_contracts: float = 1.0,
+    lookback_days: int = 90,
+) -> dict:
+    """Run PA simulation with firm-specific rules.
+
+    Uses the firm's pa_consistency_threshold instead of the Apex default.
+    For locked drawdown firms (Tradeify), the EOD drawdown is actually MORE
+    favorable than Apex intraday — so Apex scores are a conservative lower bound.
+
+    Returns dict matching _run_pa_simulation output format.
+    """
+    if trades_df is None or trades_df.empty or len(trades_df) < 10:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    df = trades_df.copy()
+    df["CloseTime"] = pd.to_datetime(df["CloseTime"], utc=True)
+    df = df.sort_values("CloseTime")
+    df["DateInt"] = df["CloseTime"].dt.date.apply(lambda x: x.toordinal())
+
+    if "MAE" not in df.columns:
+        df["MAE"] = df["Profit"].apply(lambda x: abs(x) if x < 0 else 0.0)
+
+    end_date = df["CloseTime"].max()
+    start_limit = end_date - timedelta(days=lookback_days)
+    sim_data = df[df["CloseTime"] >= (start_limit - timedelta(days=30))]
+
+    if sim_data.empty:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    unique_dates = sim_data[sim_data["CloseTime"] >= start_limit]["DateInt"].unique()
+    if len(unique_dates) == 0:
+        return {
+            "survival_rate": 0.0, "avg_payout_cycles": 0.0,
+            "avg_total_extracted": 0.0, "consistency_violation_rate": 0.0,
+            "pa_score": 0.0,
+        }
+
+    profits_arr = sim_data["Profit"].values.astype(np.float64)
+    dates_arr = sim_data["DateInt"].values.astype(np.int64)
+    mae_arr = sim_data["MAE"].values.astype(np.float64)
+
+    start_indices = np.array(
+        [np.searchsorted(dates_arr, d) for d in unique_dates], dtype=np.int64
+    )
+
+    # Contract scaling ratios
+    pa_max = firm_config.pa_max_contracts
+    pa_start = firm_config.pa_scaling_start_contracts
+    effective_contracts = max(strategy_contracts, 0.1)
+    max_ratio = min(1.0, pa_max / effective_contracts)
+    start_ratio = min(max_ratio, pa_start / effective_contracts)
+
+    safety_net = float(
+        firm_config.account_size - firm_config.trailing_drawdown
+        + firm_config.safety_net_buffer
+    )
+    dd_type = 0 if firm_config.drawdown_type == "intraday" else 1
+
+    # Use the firm's PA consistency threshold
+    pa_consistency = firm_config.pa_consistency_threshold
+    if pa_consistency <= 0:
+        # No consistency rule — use 1.0 so the check never triggers
+        pa_consistency = 1.0
+
+    survived_arr, cycles_arr, extracted_arr, violations_arr = run_pa_sim_batch(
+        profits_arr, dates_arr, mae_arr, start_indices,
+        float(firm_config.account_size),
+        firm_config.trailing_drawdown,
+        safety_net,
+        max_ratio,
+        start_ratio,
+        pa_consistency,
+        firm_config.payout_qualifying_days,
+        firm_config.payout_min_day_profit,
+        dd_type,
+        firm_config.daily_loss_limit,
+    )
+
+    count = len(unique_dates)
+    survival_rate = float(np.sum(survived_arr)) / count if count > 0 else 0.0
+    avg_cycles = float(np.mean(cycles_arr))
+    avg_extracted = float(np.mean(extracted_arr))
+
+    total_violations = float(np.sum(violations_arr))
+    total_cycles_attempted = float(np.sum(cycles_arr)) + total_violations
+    violation_rate = (
+        total_violations / total_cycles_attempted
+        if total_cycles_attempted > 0
+        else 0.0
+    )
+
+    # PA composite score (same formula as Apex for comparability)
+    survival_score = survival_rate * 50
+    cycle_score = min(30, avg_cycles * 10)
+    consistency_score = max(0, 20 * (1.0 - violation_rate))
+    pa_score = survival_score + cycle_score + consistency_score
+
+    return {
+        "survival_rate": survival_rate,
+        "avg_payout_cycles": avg_cycles,
+        "avg_total_extracted": avg_extracted,
+        "consistency_violation_rate": violation_rate,
+        "pa_score": pa_score,
+    }
+
+
+# ==============================================================================
+# Contract compatibility check
+# ==============================================================================
+
+def check_contract_compatibility(
+    instrument_id: str,
+    contract_size: float,
+    firm_config: FirmConfig,
+) -> bool:
+    """Check if a winner's contract size is compatible with a firm's limits.
+
+    Returns True if the strategy can trade within the firm's contract limits.
+    Also checks suspended instruments.
+    """
+    base_symbol = instrument_id.split(".")[0]
+
+    # Check suspended instruments
+    if base_symbol in firm_config.suspended_instruments:
+        return False
+
+    # Contract size must be <= firm's eval max contracts
+    if contract_size > firm_config.eval_max_contracts:
+        return False
+
+    return True
+
+
+# ==============================================================================
+# Top-level scoring entry point
+# ==============================================================================
+
+def score_winner_for_firm(
+    winner_id: str,
+    firm: str,
+    account_size: int,
+    db_session,
+) -> dict:
+    """Score a winner against a specific firm's rules.
+
+    Loads the winner's parameters and strategy, generates trades via backtest,
+    then runs eval and PA simulations with firm-specific configs.
+
+    Args:
+        winner_id: UUID of the winner
+        firm: Firm name ("tradeify", "bulenox", "mffu")
+        account_size: Account size (50000, 100000)
+        db_session: SQLAlchemy session
+
+    Returns:
+        Dict with eval and PA results, or error info.
+    """
+    from sqlalchemy import text
+    from src.data.loader import DataLoader
+    from src.strategies import get_strategy
+    from src.backtest.vectorized import VectorizedBacktester
+    from src.config import SLIPPAGE_TIERS
+
+    firm_config = get_firm_config(firm, account_size)
+
+    # Load winner from DB
+    row = db_session.execute(
+        text("""
+            SELECT w.strategy_type_id, w.instrument_id, w.parameters,
+                   w.apex_potential_score, w.winner_mode
+            FROM winners w
+            WHERE w.id = :wid
+        """),
+        {"wid": winner_id},
+    ).fetchone()
+
+    if row is None:
+        return {"error": f"Winner {winner_id} not found"}
+
+    strategy_type_id = row[0]
+    instrument_id = row[1]
+    params = row[2] if isinstance(row[2], dict) else {}
+    apex_score = float(row[3] or 0)
+    winner_mode = row[4] or "eval"
+
+    base_symbol = instrument_id.split(".")[0]
+
+    # Contract compatibility check
+    contract_size = float(params.get("contract_size", 1.0))
+    compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
+
+    if not compatible:
+        return {
+            "error": None,
+            "contract_compatible": False,
+            "eval_pass_rate": 0.0,
+            "eval_avg_days": 0.0,
+            "eval_score": 0.0,
+            "pa_survival_rate": 0.0,
+            "pa_avg_cycles": 0.0,
+            "pa_avg_extracted": 0.0,
+            "pa_score": 0.0,
+            "apex_score": apex_score,
+            "winner_mode": winner_mode,
+        }
+
+    # Get instrument config for backtesting
+    apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
+    if not apex_cfg:
+        return {"error": f"No instrument config for {base_symbol}"}
+
+    inst_config = {
+        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
+        "point_value": apex_cfg["point_value"],
+        "fee": apex_cfg["fee"],
+        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
+    }
+
+    # Load strategy and data
+    try:
+        strategy = get_strategy(strategy_type_id)
+    except ValueError as e:
+        return {"error": str(e)}
+
+    loader = DataLoader()
+    params_copy = params.copy()
+    params_copy.pop("contract_size", None)
+
+    base_tf = params_copy.get("base_timeframe", "1m")
+    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
+
+    try:
+        if is_mtf or base_tf != "1m":
+            tfs = list(set((strategy.required_timeframes if is_mtf else [base_tf]) + ["1m"]))
+            data = loader.get_multi_timeframe_data(base_symbol, tfs)
+            df_1m = data.get("1m", pd.DataFrame())
+        else:
+            df_1m = loader.get_data(base_symbol)
+            data = df_1m
+    except Exception as e:
+        return {"error": f"Data load: {e}"}
+
+    if df_1m.empty:
+        return {"error": f"No data for {base_symbol}"}
+
+    # Generate signals
+    try:
+        signals = strategy.generate_signals(data, params_copy)
+    except Exception as e:
+        return {"error": f"Signal gen: {e}"}
+
+    # V5.1.4: Reindex signals to 1m if needed
+    if len(signals) != len(df_1m):
+        signals = signals.reindex(df_1m.index, fill_value=False)
+
+    # Run backtest
+    tp_ticks = int(params.get("tp_ticks", 40))
+    sl_ticks = int(params.get("sl_ticks", 20))
+
+    bt = VectorizedBacktester(inst_config)
+    try:
+        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+    except Exception as e:
+        return {"error": f"Backtest: {e}"}
+
+    if trades_df is None or trades_df.empty:
+        return {
+            "error": None,
+            "contract_compatible": compatible,
+            "eval_pass_rate": 0.0,
+            "eval_avg_days": 0.0,
+            "eval_score": 0.0,
+            "pa_survival_rate": 0.0,
+            "pa_avg_cycles": 0.0,
+            "pa_avg_extracted": 0.0,
+            "pa_score": 0.0,
+            "apex_score": apex_score,
+            "winner_mode": winner_mode,
+        }
+
+    # Scale trades by contract size
+    if contract_size != 1.0:
+        trades_df = trades_df.copy()
+        trades_df["Profit"] = trades_df["Profit"] * contract_size
+        if "MAE" in trades_df.columns:
+            trades_df["MAE"] = trades_df["MAE"] * contract_size
+
+    # Run firm-specific eval simulation
+    eval_result = run_eval_sim_firm(
+        trades_df, instrument_id, firm_config, lookback_days=90,
+    )
+
+    # Run firm-specific PA simulation
+    pa_result = run_pa_sim_firm(
+        trades_df, instrument_id, firm_config,
+        strategy_contracts=contract_size, lookback_days=90,
+    )
+
+    # Compute market edge for eval scoring
+    market_edge = calculate_market_edge(trades_df)
+
+    # Compute scores using the standard scoring functions
+    eval_score = score_for_eval(
+        {"pass_rate_90d": eval_result["pass_rate"], "avg_days_to_pass": eval_result["avg_days_to_pass"]},
+        market_edge,
+    )
+    pa_score_val = score_for_pa(
+        {"survival_rate_90d": pa_result["survival_rate"], "avg_total_extracted": pa_result["avg_total_extracted"]},
+    )
+
+    return {
+        "error": None,
+        "contract_compatible": compatible,
+        "eval_pass_rate": eval_result["pass_rate"],
+        "eval_avg_days": eval_result["avg_days_to_pass"],
+        "eval_score": eval_score,
+        "pa_survival_rate": pa_result["survival_rate"],
+        "pa_avg_cycles": pa_result["avg_payout_cycles"],
+        "pa_avg_extracted": pa_result["avg_total_extracted"],
+        "pa_score": pa_score_val,
+        "apex_score": apex_score,
+        "winner_mode": winner_mode,
+    }

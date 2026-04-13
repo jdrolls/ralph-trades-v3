@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, Category } from '@/lib/api';
+import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
@@ -82,7 +82,14 @@ export default function LeaderboardPage() {
   
   // View mode state
   const [viewMode, setViewMode] = useState<ViewMode>('category');
-  
+
+  // Firm selector state
+  const [selectedFirm, setSelectedFirm] = useState<PropFirm>('apex');
+  const [firmCandidates, setFirmCandidates] = useState<PropFarmCandidate[]>([]);
+  const [firmTotal, setFirmTotal] = useState(0);
+  const [firmCategories, setFirmCategories] = useState<any[]>([]);
+  const [firmCategoriesTotal, setFirmCategoriesTotal] = useState(0);
+
   // Individual view state
   const [winners, setWinners] = useState<LeaderboardEntry[]>([]);
   
@@ -119,17 +126,34 @@ export default function LeaderboardPage() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      if (viewMode === 'category') {
-        // Map sort key for category view
-        const categorySortMap: Record<string, 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days'> = {
-          'optimization_score': 'score',
-          'variant_count': 'variants',
-          'last_discovered': 'newest',
-          'strategy_type_id': 'name',
-          'pass_rate': 'pass_rate',
-          'avg_days': 'avg_days',
-        };
-        
+      // Map sort key for category view
+      const categorySortMap: Record<string, 'score' | 'variants' | 'newest' | 'name' | 'pass_rate' | 'avg_days'> = {
+        'optimization_score': 'score',
+        'variant_count': 'variants',
+        'last_discovered': 'newest',
+        'strategy_type_id': 'name',
+        'pass_rate': 'pass_rate',
+        'avg_days': 'avg_days',
+      };
+
+      if (viewMode === 'category' && selectedFirm !== 'apex') {
+        // Firm-specific categories view
+        const phaseForFirm = categoryPhase === '2' ? 'pa' : 'eval';
+        const result = await api.firmCategories({
+          firm: selectedFirm,
+          phase: phaseForFirm,
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+          sort: categorySortMap[sortConfig.key] || 'score',
+          order: sortConfig.order,
+        });
+        setFirmCategories(result.categories || []);
+        setFirmCategoriesTotal(result.pagination?.total || 0);
+        setTotal(result.pagination?.total || 0);
+        setCategories([]); // clear Apex categories
+      } else if (viewMode === 'category') {
+        // Standard Apex categories
+        setFirmCategories([]); // clear firm categories
         const result = await api.categories({
           limit: pageSize,
           offset: (page - 1) * pageSize,
@@ -143,8 +167,22 @@ export default function LeaderboardPage() {
         });
         setCategories(result.categories);
         setTotal(result.pagination.total);
+      } else if (selectedFirm !== 'apex') {
+        // Firm-specific view - use prop-farm/candidates endpoint
+        const phaseForFirm = activeTab === '2' ? 'pa' : 'eval';
+        const result = await api.propFarmCandidates({
+          firm: selectedFirm,
+          phase: phaseForFirm,
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+        });
+        setFirmCandidates(result.candidates);
+        setFirmTotal(result.pagination.total);
+        setTotal(result.pagination.total);
+        setWinners([]); // clear individual winners
       } else {
-        // Individual view - existing logic
+        // Individual view - existing Apex logic
+        setFirmCandidates([]); // clear firm candidates
         const result = await api.leaderboard({
           limit: pageSize,
           offset: (page - 1) * pageSize,
@@ -166,7 +204,7 @@ export default function LeaderboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, selectedFirm]);
 
   useEffect(() => {
     loadData();
@@ -483,6 +521,28 @@ export default function LeaderboardPage() {
           </div>
         )}
 
+        {/* Firm Selector */}
+        <div className="flex items-center gap-2">
+          <select
+              value={selectedFirm}
+              onChange={(e) => {
+                setSelectedFirm(e.target.value as PropFirm);
+                setPage(1);
+              }}
+              className="bg-ralph-bg border border-ralph-border rounded px-3 py-1.5 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+            >
+              <option value="apex">Apex (Default)</option>
+              <option value="tradeify">Tradeify</option>
+              <option value="bulenox">Bulenox</option>
+              <option value="mffu">MFFU</option>
+            </select>
+            {selectedFirm !== 'apex' && (
+              <span className="text-xs px-2 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium">
+                {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} Scores
+              </span>
+            )}
+          </div>
+
         {/* Basic Filters */}
         <div className="flex gap-2 ml-auto flex-wrap">
           <select
@@ -615,7 +675,61 @@ export default function LeaderboardPage() {
       )}
 
       {/* Table / Category View */}
-      {viewMode === 'category' ? (
+      {viewMode === 'category' && selectedFirm !== 'apex' ? (
+        /* Firm-specific categories table */
+        <>
+          <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-ralph-border text-ralph-muted text-left">
+                  <th className="px-4 py-3 font-medium">#</th>
+                  <th className="px-4 py-3 font-medium">Category</th>
+                  <th className="px-4 py-3 font-medium">Best Strategy</th>
+                  <th className="px-4 py-3 font-medium">Score ({selectedFirm})</th>
+                  <th className="px-4 py-3 font-medium">Pass Rate</th>
+                  <th className="px-4 py-3 font-medium">Avg Days</th>
+                  <th className="px-4 py-3 font-medium">Variants</th>
+                  <th className="px-4 py-3 font-medium">Compatible</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">Loading...</td></tr>
+                ) : firmCategories.length === 0 ? (
+                  <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.</td></tr>
+                ) : firmCategories.map((cat, idx) => (
+                  <tr key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                    <td className="px-4 py-3 text-ralph-muted">{(page - 1) * pageSize + idx + 1}</td>
+                    <td className="px-4 py-3">
+                      <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>
+                      <span className="text-ralph-accent ml-2">{cat.instrument_id?.replace('.v.0', '')}</span>
+                      <span className="text-ralph-muted ml-2 text-xs">{cat.timeframe}</span>
+                    </td>
+                    <td className="px-4 py-3">
+                      {cat.best_winner_id ? (
+                        <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">{cat.best_winner_name || 'View'}</a>
+                      ) : '-'}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-ralph-text">{Number(cat.best_score || 0).toFixed(1)}</td>
+                    <td className="px-4 py-3">
+                      <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
+                        {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-ralph-muted">{Number(cat.avg_days || 0).toFixed(1)}d</td>
+                    <td className="px-4 py-3 text-ralph-muted">{cat.variant_count}</td>
+                    <td className="px-4 py-3">
+                      <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
+                        {cat.compatible_count}/{cat.variant_count}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : viewMode === 'category' ? (
         <>
           <CategoryLeaderboard
             categories={categories}
@@ -657,6 +771,130 @@ export default function LeaderboardPage() {
             </div>
           )}
         </>
+      ) : selectedFirm !== 'apex' ? (
+        /* Firm-specific candidates table */
+        <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-ralph-border bg-ralph-bg/50">
+                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">#</th>
+                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Name</th>
+                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Strategy</th>
+                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Instrument</th>
+                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Apex Score</th>
+                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
+                  {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} Eval
+                </th>
+                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
+                  {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} PA
+                </th>
+                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Pass Rate</th>
+                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Avg Days</th>
+                <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Compatible</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={10} className="text-center py-12 text-ralph-muted">
+                    <div className="flex items-center justify-center gap-2">
+                      <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
+                      Loading firm scores...
+                    </div>
+                  </td>
+                </tr>
+              ) : firmCandidates.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="text-center py-12 text-ralph-muted">
+                    No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet
+                  </td>
+                </tr>
+              ) : (
+                firmCandidates.map((c, idx) => (
+                  <tr
+                    key={c.id}
+                    onClick={() => router.push(`/explorer/${c.id}`)}
+                    className="border-b border-ralph-border/30 hover:bg-ralph-bg/50 cursor-pointer transition-colors"
+                  >
+                    <td className="px-4 py-3 text-ralph-muted font-mono">
+                      {(page - 1) * pageSize + idx + 1}
+                    </td>
+                    <td className="px-4 py-3 font-medium text-ralph-text">
+                      {c.name || c.strategy_type_id}
+                    </td>
+                    <td className="px-4 py-3 text-ralph-muted">{c.strategy_type_id}</td>
+                    <td className="px-4 py-3 text-ralph-muted">{c.instrument_id.replace('.v.0', '')}</td>
+                    <td className="px-4 py-3 text-right font-mono text-ralph-accent">
+                      {c.optimization_score?.toFixed(1) || '-'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {c.firm_eval_score != null ? (
+                        <span className={c.firm_eval_score >= (c.phase1_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                          {Number(c.firm_eval_score).toFixed(1)}
+                        </span>
+                      ) : (
+                        <span className="text-ralph-muted/50">Not scored</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {c.firm_pa_score != null ? (
+                        <span className={c.firm_pa_score >= (c.phase2_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                          {Number(c.firm_pa_score).toFixed(1)}
+                        </span>
+                      ) : (
+                        <span className="text-ralph-muted/50">Not scored</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono">
+                      {c.firm_eval_pass_rate != null ? (
+                        <span className={Number(c.firm_eval_pass_rate) >= 0.7 ? 'text-green-400' : Number(c.firm_eval_pass_rate) >= 0.5 ? 'text-yellow-400' : 'text-red-400'}>
+                          {(Number(c.firm_eval_pass_rate) * 100).toFixed(0)}%
+                        </span>
+                      ) : '-'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-ralph-muted">
+                      {c.firm_eval_avg_days != null ? Number(c.firm_eval_avg_days).toFixed(1) : '-'}
+                    </td>
+                    <td className="px-4 py-3 text-center">
+                      {c.firm_compatible === true ? (
+                        <span className="text-green-400">Yes</span>
+                      ) : c.firm_compatible === false ? (
+                        <span className="text-red-400">No</span>
+                      ) : (
+                        <span className="text-ralph-muted/50">-</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+          {/* Pagination */}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-3 border-t border-ralph-border">
+              <div className="text-sm text-ralph-muted">
+                Showing {(page - 1) * pageSize + 1} - {Math.min(page * pageSize, firmTotal)} of {firmTotal}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setPage(page - 1)}
+                  disabled={page <= 1}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Previous
+                </button>
+                <span className="text-sm text-ralph-muted">Page {page} of {totalPages}</span>
+                <button
+                  onClick={() => setPage(page + 1)}
+                  disabled={page >= totalPages}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       ) : (
         <DataTable
           data={winners}

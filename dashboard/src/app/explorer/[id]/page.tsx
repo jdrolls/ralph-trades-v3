@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig } from '@/lib/api';
+import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig, WinnerFirmScore } from '@/lib/api';
 import EnableLiveModal from '@/components/EnableLiveModal';
 import PhaseIndicators from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
@@ -35,6 +35,8 @@ export default function ExplorerDetailPage() {
   const [loading, setLoading] = useState(true);
   const [refining, setRefining] = useState(false);
   const [accounts, setAccounts] = useState<SimAccountEntry[]>([]);
+  const [firmScores, setFirmScores] = useState<WinnerFirmScore[]>([]);
+  const [firmScoresLoading, setFirmScoresLoading] = useState(false);
   const [showEnableModal, setShowEnableModal] = useState(false);
   const [isLive, setIsLive] = useState(false);
   const [enableError, setEnableError] = useState<string | null>(null);
@@ -55,6 +57,13 @@ export default function ExplorerDetailPage() {
       setRefinement(refinementData);
       setAccounts(accountsData);
       setIsLive(!!winnerData.live_enabled);
+
+      // Load firm scores in background (non-blocking)
+      setFirmScoresLoading(true);
+      api.winnerFirmScores(id)
+        .then((scores) => setFirmScores(scores))
+        .catch(() => setFirmScores([]))
+        .finally(() => setFirmScoresLoading(false));
     } catch (error) {
       console.error('Failed to load winner:', error);
     } finally {
@@ -284,6 +293,13 @@ export default function ExplorerDetailPage() {
           {/* About Strategy - Phase 2 */}
           <AboutStrategy winner={winner} />
 
+          {/* Firm Scores Comparison */}
+          <FirmScoresCard
+            firmScores={firmScores}
+            loading={firmScoresLoading}
+            winner={winner}
+          />
+
           {/* Sensitivity Analysis */}
           {refinement?.sensitivity_scores && Object.keys(refinement.sensitivity_scores).length > 0 && (
             <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
@@ -494,6 +510,136 @@ function MetricRow({
           <span className="text-xs text-yellow-400" title={warning}>⚠</span>
         )}
       </div>
+    </div>
+  );
+}
+
+// Firm Scores comparison card
+function FirmScoresCard({
+  firmScores,
+  loading,
+  winner,
+}: {
+  firmScores: WinnerFirmScore[];
+  loading: boolean;
+  winner: Winner;
+}) {
+  const FIRMS = ['apex', 'tradeify', 'bulenox', 'mffu'] as const;
+  const FIRM_LABELS: Record<string, string> = {
+    apex: 'Apex',
+    tradeify: 'Tradeify',
+    bulenox: 'Bulenox',
+    mffu: 'MFFU',
+  };
+
+  // Build lookup by firm
+  const scoresByFirm: Record<string, WinnerFirmScore | undefined> = {};
+  for (const s of firmScores) {
+    scoresByFirm[s.firm] = s;
+  }
+
+  // Apex baseline from the winner itself
+  const apexEvalPassRate = winner.phase1_score != null ? winner.phase1_score / 100 : null;
+  const apexPaScore = winner.phase2_score ?? null;
+
+  function scoreColor(firmVal: number | null, apexVal: number | null): string {
+    if (firmVal == null) return 'text-ralph-muted/50';
+    if (apexVal == null) return 'text-ralph-text';
+    if (firmVal >= apexVal) return 'text-green-400';
+    if (firmVal >= apexVal * 0.8) return 'text-yellow-400';
+    return 'text-red-400';
+  }
+
+  return (
+    <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+      <h3 className="text-sm font-semibold text-ralph-text mb-4">Firm Scores Comparison</h3>
+
+      {loading ? (
+        <div className="flex items-center justify-center py-6 text-ralph-muted">
+          <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin mr-2" />
+          Loading firm scores...
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="border-b border-ralph-border">
+                <th className="text-left py-2 pr-4 text-xs text-ralph-muted uppercase tracking-wide">Firm</th>
+                <th className="text-right py-2 px-3 text-xs text-ralph-muted uppercase tracking-wide">Eval Pass Rate</th>
+                <th className="text-right py-2 px-3 text-xs text-ralph-muted uppercase tracking-wide">Eval Days</th>
+                <th className="text-right py-2 px-3 text-xs text-ralph-muted uppercase tracking-wide">PA Survival</th>
+                <th className="text-right py-2 px-3 text-xs text-ralph-muted uppercase tracking-wide">PA Cycles</th>
+                <th className="text-center py-2 pl-3 text-xs text-ralph-muted uppercase tracking-wide">Compatible</th>
+              </tr>
+            </thead>
+            <tbody>
+              {/* Apex row (always from winner data) */}
+              <tr className="border-b border-ralph-border/30">
+                <td className="py-2.5 pr-4 font-medium text-ralph-text">Apex</td>
+                <td className="py-2.5 px-3 text-right font-mono text-ralph-accent">
+                  {apexEvalPassRate != null ? `${(apexEvalPassRate * 100).toFixed(0)}%` : '-'}
+                </td>
+                <td className="py-2.5 px-3 text-right font-mono text-ralph-muted">
+                  {winner.apex_phase1_avg_days != null ? Number(winner.apex_phase1_avg_days).toFixed(1) : '-'}
+                </td>
+                <td className="py-2.5 px-3 text-right font-mono text-ralph-accent">
+                  {apexPaScore != null ? `${Number(apexPaScore).toFixed(0)}%` : '-'}
+                </td>
+                <td className="py-2.5 px-3 text-right font-mono text-ralph-muted">
+                  {winner.phase3_score != null ? (Number(winner.phase3_score) / 10).toFixed(1) : '-'}
+                </td>
+                <td className="py-2.5 pl-3 text-center text-green-400">Yes</td>
+              </tr>
+
+              {/* Other firms */}
+              {FIRMS.filter((f) => f !== 'apex').map((firm) => {
+                const s = scoresByFirm[firm];
+                if (!s) {
+                  return (
+                    <tr key={firm} className="border-b border-ralph-border/30">
+                      <td className="py-2.5 pr-4 font-medium text-ralph-text">{FIRM_LABELS[firm]}</td>
+                      <td colSpan={4} className="py-2.5 px-3 text-center text-ralph-muted/50">Not scored</td>
+                      <td className="py-2.5 pl-3 text-center text-ralph-muted/50">-</td>
+                    </tr>
+                  );
+                }
+                return (
+                  <tr key={firm} className="border-b border-ralph-border/30">
+                    <td className="py-2.5 pr-4 font-medium text-ralph-text">{FIRM_LABELS[firm]}</td>
+                    <td className={`py-2.5 px-3 text-right font-mono ${scoreColor(s.eval_pass_rate, apexEvalPassRate)}`}>
+                      {s.eval_pass_rate != null ? `${(Number(s.eval_pass_rate) * 100).toFixed(0)}%` : '-'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono text-ralph-muted">
+                      {s.eval_avg_days != null ? Number(s.eval_avg_days).toFixed(1) : '-'}
+                    </td>
+                    <td className={`py-2.5 px-3 text-right font-mono ${scoreColor(s.pa_survival_rate, apexPaScore != null ? apexPaScore / 100 : null)}`}>
+                      {s.pa_survival_rate != null ? `${(Number(s.pa_survival_rate) * 100).toFixed(0)}%` : '-'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono text-ralph-muted">
+                      {s.pa_avg_cycles != null ? Number(s.pa_avg_cycles).toFixed(1) : '-'}
+                    </td>
+                    <td className="py-2.5 pl-3 text-center">
+                      {s.compatible === true ? (
+                        <span className="text-green-400">Yes</span>
+                      ) : s.compatible === false ? (
+                        <span className="text-red-400">No</span>
+                      ) : (
+                        <span className="text-ralph-muted/50">-</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {!loading && firmScores.length === 0 && (
+        <p className="text-xs text-ralph-muted mt-2">
+          No alternative firm scores available yet. Scores will appear once the multi-firm simulator runs.
+        </p>
+      )}
     </div>
   );
 }

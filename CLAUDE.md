@@ -247,6 +247,14 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 
 55. **NEVER name a local variable `signal` inside `executor.py:run()` (V4.1.10)** — `engine/src/live/executor.py` does `import signal` at the top to register SIGTERM/SIGINT handlers (V4.1.8 graceful shutdown) at the start of `run()`. Python binds names lexically per function, so any local assignment to `signal` anywhere in `run()` makes Python treat **every** `signal.SIGTERM` / `signal.SIGKILL` reference in that function as an unbound local — `UnboundLocalError: cannot access local variable 'signal' where it is not associated with a value` at process startup, before reaching the main loop. The V4.1.9 staged code introduced `signal = await self.generate_signal(strategy)` and was un-deployable until renamed to `trade_signal` on 2026-04-10. The bug stayed hidden because the running executor was on V4.1.7 (no signal handler) — it was only triggered when V4.1.10 was deployed. **Rule: in `run()`, the signal-generation result variable MUST be `trade_signal` or any name other than `signal`.** A warning comment is in the code at the assignment site. The same rule applies to any other method in this file that imports/uses the stdlib `signal` module — currently `_watchdog_loop` uses `signal.SIGTERM` in its watchdog kill path.
 
+56. **Prop Farm Tracking (V4.1.11)** — `prop_farm_accounts`, `prop_farm_payouts`, `prop_farm_decisions` tables track multi-firm prop farming portfolio. Dashboard at `/prop-farm`. API: `/api/prop-farm/*` (9 endpoints). Sim account naming: `SimCT-{Firm}-N` (NinjaTrader forces `Sim` prefix). Each prop farm account maps to a `sim_accounts` row + `live_strategies` row + `prop_farm_accounts` row.
+
+57. **Multi-Firm Scoring (V4.1.11)** — `winner_firm_scores` table stores per-winner, per-firm eval/PA scores. `engine/src/core/firm_configs.py` defines `FirmConfig` (extends `ApexAccountConfig`) with Tradeify, Bulenox, MFFU rules. Key difference: Tradeify has 40% eval consistency rule that drops orb strategies from 90%+ to <10% eval pass. Batch scoring: `scripts/score_winners_for_firms.py --top 100`. Dashboard: firm selector on Leaderboard (both Categories and Individual views), firm scores on Explorer detail page. API: `/api/categories/firm/:firm`, `/api/winners/:id/firm-scores`, `/api/prop-farm/candidates?firm=X`.
+
+58. **Tradeify Select Rules (V4.1.11)** — 50K: profit_target=$3K, trailing_drawdown=$2K (EOD, not intraday), 40% eval consistency rule, 4 standard / 40 micro contracts, no min trading days (but consistency forces 3+), unlimited eval time. Funded (Flex path): NO consistency rule, locked drawdown (stops trailing once balance > start+$100), progressive scaling, 90/10 split from dollar one, $0 activation fee. CRITICAL: Cannot trade mini AND micro of same instrument simultaneously.
+
+59. **Contract Size 0.2 = 2 Micro Contracts** — Ralph's `contract_size` field uses fractions: 0.1 = 1 micro, 0.2 = 2 micros, 0.5 = 5 micros, 1.0 = 1 standard. Tradeify 50K allows 40 micros (= contract_size 4.0 in micro terms). When deploying to NinjaTrader, use the micro instrument (MCL, MES, MNQ, MYM, M2K) with the corresponding quantity.
+
 ## Documentation Index
 
 | Document | Purpose |
@@ -257,3 +265,4 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 | [docs/RUNBOOK.md](docs/RUNBOOK.md) | Operations playbook |
 | [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md) | Bug tracker with fixes |
 | [docs/DATABASE_REFERENCE.md](docs/DATABASE_REFERENCE.md) | Schema reference |
+| [docs/prop-farming/](docs/prop-farming/) | Prop farming plan, firm comparison, PA data, dashboard spec |

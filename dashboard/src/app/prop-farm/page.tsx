@@ -1,0 +1,327 @@
+'use client';
+
+import { useEffect, useState, useCallback } from 'react';
+import { api, PropFarmAccount, PropFarmSummary } from '@/lib/api';
+
+type SortField = 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
+type SortOrder = 'asc' | 'desc';
+
+const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox'] as const;
+const STATUSES = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'blown', 'payout_received', 'closed'] as const;
+
+const FIRM_COLORS: Record<string, string> = {
+  apex: 'bg-blue-500/20 text-blue-400 border-blue-500/30',
+  tradeify: 'bg-purple-500/20 text-purple-400 border-purple-500/30',
+  mffu: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
+  bulenox: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
+};
+
+const STATUS_COLORS: Record<string, string> = {
+  eval: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
+  eval_passed: 'bg-green-500/20 text-green-400 border-green-500/30',
+  pa_pending: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+  pa_active: 'bg-blue-500/20 text-blue-400 border-blue-500/30',
+  funded: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
+  blown: 'bg-red-500/20 text-red-400 border-red-500/30',
+  payout_received: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
+  closed: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+};
+
+function formatStatus(status: string): string {
+  return status.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
+function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
+  return (
+    <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+      <div className="text-ralph-muted text-xs uppercase tracking-wide">{label}</div>
+      <div className={`text-2xl font-bold mt-1 ${color || 'text-ralph-text'}`}>{value}</div>
+      {subValue && <div className="text-ralph-muted text-sm mt-1">{subValue}</div>}
+    </div>
+  );
+}
+
+function Badge({ text, colorClass }: { text: string; colorClass: string }) {
+  return (
+    <span className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${colorClass}`}>
+      {text}
+    </span>
+  );
+}
+
+function FirmCard({ firm, invested, payouts, net_pnl, total_accounts, active_accounts }: {
+  firm: string; invested: number; payouts: number; net_pnl: number; total_accounts: number; active_accounts: number;
+}) {
+  const pnlColor = net_pnl >= 0 ? 'text-ralph-success' : 'text-red-400';
+  return (
+    <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+      <div className="flex items-center justify-between mb-3">
+        <Badge text={firm.toUpperCase()} colorClass={FIRM_COLORS[firm] || 'bg-gray-500/20 text-gray-400 border-gray-500/30'} />
+        <span className="text-ralph-muted text-xs">{active_accounts}/{total_accounts} active</span>
+      </div>
+      <div className="grid grid-cols-3 gap-2 text-sm">
+        <div>
+          <div className="text-ralph-muted text-xs">Invested</div>
+          <div className="text-ralph-text font-medium">${invested.toLocaleString()}</div>
+        </div>
+        <div>
+          <div className="text-ralph-muted text-xs">Payouts</div>
+          <div className="text-ralph-text font-medium">${payouts.toLocaleString()}</div>
+        </div>
+        <div>
+          <div className="text-ralph-muted text-xs">Net P&L</div>
+          <div className={`font-medium ${pnlColor}`}>
+            {net_pnl >= 0 ? '+' : ''}${net_pnl.toLocaleString()}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SortableHeader({ label, field, sortField, sortOrder, onSort }: {
+  label: string; field: SortField; sortField: SortField; sortOrder: SortOrder;
+  onSort: (field: SortField) => void;
+}) {
+  const isActive = sortField === field;
+  return (
+    <th
+      className="px-4 py-2 cursor-pointer hover:text-ralph-text select-none"
+      onClick={() => onSort(field)}
+    >
+      <div className="flex items-center gap-1">
+        {label}
+        {isActive && (
+          <span className="text-ralph-accent">{sortOrder === 'asc' ? '\u25B2' : '\u25BC'}</span>
+        )}
+      </div>
+    </th>
+  );
+}
+
+export default function PropFarmPage() {
+  const [summary, setSummary] = useState<PropFarmSummary | null>(null);
+  const [accounts, setAccounts] = useState<PropFarmAccount[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [filterFirm, setFilterFirm] = useState<string>('');
+  const [filterStatus, setFilterStatus] = useState<string>('');
+  const [sortField, setSortField] = useState<SortField>('eval_start_date');
+  const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+
+  const fetchData = useCallback(async () => {
+    try {
+      const [summaryData, accountsData] = await Promise.all([
+        api.propFarmSummary(),
+        api.propFarmAccounts({ status: filterStatus || undefined, firm: filterFirm || undefined }),
+      ]);
+      setSummary(summaryData);
+      setAccounts(accountsData);
+    } catch (error) {
+      console.error('Failed to fetch prop farm data:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, [filterFirm, filterStatus]);
+
+  useEffect(() => {
+    fetchData();
+    const interval = setInterval(fetchData, 30000);
+    return () => clearInterval(interval);
+  }, [fetchData]);
+
+  const handleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc');
+    } else {
+      setSortField(field);
+      setSortOrder('desc');
+    }
+  };
+
+  const sortedAccounts = [...accounts].sort((a, b) => {
+    const mult = sortOrder === 'asc' ? 1 : -1;
+    const aVal = getFieldValue(a, sortField);
+    const bVal = getFieldValue(b, sortField);
+
+    if (aVal === null || aVal === undefined) return 1;
+    if (bVal === null || bVal === undefined) return -1;
+    if (typeof aVal === 'string' && typeof bVal === 'string') {
+      return mult * aVal.localeCompare(bVal);
+    }
+    return mult * ((aVal as number) - (bVal as number));
+  });
+
+  if (loading) {
+    return <div className="text-ralph-muted">Loading prop farm data...</div>;
+  }
+
+  return (
+    <div className="space-y-6">
+      <h1 className="text-2xl font-bold text-ralph-text">Prop Farm Portfolio</h1>
+
+      {/* Summary Cards */}
+      {summary && (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+            <StatCard
+              label="Total Invested"
+              value={`$${summary.total_invested.toLocaleString()}`}
+            />
+            <StatCard
+              label="Total Payouts"
+              value={`$${summary.total_payouts.toLocaleString()}`}
+              color="text-ralph-success"
+            />
+            <StatCard
+              label="Net P&L"
+              value={`${summary.net_pnl >= 0 ? '+' : ''}$${summary.net_pnl.toLocaleString()}`}
+              color={summary.net_pnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
+            />
+            <StatCard
+              label="ROI"
+              value={`${summary.roi_pct >= 0 ? '+' : ''}${summary.roi_pct.toFixed(1)}%`}
+              color={summary.roi_pct >= 0 ? 'text-ralph-success' : 'text-red-400'}
+            />
+            <StatCard
+              label="Active Accounts"
+              value={summary.active_accounts}
+              subValue={`${summary.total_accounts} total`}
+            />
+          </div>
+
+          {/* Per-Firm Breakdown */}
+          {summary.firm_breakdown.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {summary.firm_breakdown.map((fb) => (
+                <FirmCard key={fb.firm} {...fb} />
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {/* Filters */}
+      <div className="flex items-center gap-4">
+        <div>
+          <label className="text-xs text-ralph-muted uppercase tracking-wide mr-2">Firm</label>
+          <select
+            value={filterFirm}
+            onChange={(e) => { setFilterFirm(e.target.value); setLoading(true); }}
+            className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+          >
+            <option value="">All Firms</option>
+            {FIRMS.map(f => <option key={f} value={f}>{f.toUpperCase()}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="text-xs text-ralph-muted uppercase tracking-wide mr-2">Status</label>
+          <select
+            value={filterStatus}
+            onChange={(e) => { setFilterStatus(e.target.value); setLoading(true); }}
+            className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+          >
+            <option value="">All Statuses</option>
+            {STATUSES.map(s => <option key={s} value={s}>{formatStatus(s)}</option>)}
+          </select>
+        </div>
+        <div className="text-ralph-muted text-sm ml-auto">
+          {accounts.length} account{accounts.length !== 1 ? 's' : ''}
+        </div>
+      </div>
+
+      {/* Account Table */}
+      <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                <SortableHeader label="Name" field="account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Firm" field="firm" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Size" field="account_size" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Strategy" field="strategy_type" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Instrument" field="instrument" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Status" field="status" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Cost" field="eval_cost" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Payouts" field="total_payouts" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <th className="px-4 py-2">Net P&L</th>
+                <SortableHeader label="Start" field="eval_start_date" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+              </tr>
+            </thead>
+            <tbody>
+              {sortedAccounts.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="px-4 py-8 text-center text-ralph-muted">
+                    No prop farm accounts found. Add your first account to get started.
+                  </td>
+                </tr>
+              ) : (
+                sortedAccounts.map((acct) => {
+                  const totalCost = (Number(acct.eval_cost) || 0) + (Number(acct.activation_cost) || 0);
+                  const netPnl = Number(acct.total_payouts) - totalCost;
+                  const pnlColor = netPnl > 0 ? 'text-ralph-success' : netPnl < 0 ? 'text-red-400' : 'text-ralph-muted';
+
+                  return (
+                    <tr key={acct.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                      <td className="px-4 py-2 text-ralph-text font-medium">
+                        {acct.account_name || `#${acct.id}`}
+                      </td>
+                      <td className="px-4 py-2">
+                        <Badge text={acct.firm.toUpperCase()} colorClass={FIRM_COLORS[acct.firm] || ''} />
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text">
+                        ${acct.account_size.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-2">
+                        {acct.winner_id ? (
+                          <a href={`/explorer/${acct.winner_id}`} className="text-ralph-accent hover:underline">
+                            {acct.winner_name || acct.strategy_type || '-'}
+                          </a>
+                        ) : (
+                          <span className="text-ralph-muted">{acct.strategy_type || '-'}</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted">
+                        {acct.instrument || '-'}
+                      </td>
+                      <td className="px-4 py-2">
+                        <Badge text={formatStatus(acct.status)} colorClass={STATUS_COLORS[acct.status] || ''} />
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text">
+                        {totalCost > 0 ? `$${totalCost.toFixed(0)}` : '-'}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text">
+                        {Number(acct.total_payouts) > 0 ? `$${Number(acct.total_payouts).toLocaleString()}` : '-'}
+                      </td>
+                      <td className={`px-4 py-2 font-medium ${pnlColor}`}>
+                        {totalCost > 0 ? `${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(0)}` : '-'}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted">
+                        {acct.eval_start_date ? new Date(acct.eval_start_date).toLocaleDateString() : '-'}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function getFieldValue(account: PropFarmAccount, field: SortField): string | number | null {
+  switch (field) {
+    case 'account_name': return account.account_name || '';
+    case 'firm': return account.firm;
+    case 'account_size': return account.account_size;
+    case 'strategy_type': return account.strategy_type || '';
+    case 'instrument': return account.instrument || '';
+    case 'status': return account.status;
+    case 'eval_cost': return (Number(account.eval_cost) || 0) + (Number(account.activation_cost) || 0);
+    case 'total_payouts': return Number(account.total_payouts) || 0;
+    case 'net_pnl': return (Number(account.total_payouts) || 0) - ((Number(account.eval_cost) || 0) + (Number(account.activation_cost) || 0));
+    case 'eval_start_date': return account.eval_start_date || '';
+    default: return null;
+  }
+}

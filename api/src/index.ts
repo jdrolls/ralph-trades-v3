@@ -2545,6 +2545,386 @@ app.get('/api/live/winners-available', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// PROP FARM TRACKING
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/prop-farm/accounts - List all prop farm accounts
+app.get('/api/prop-farm/accounts', async (c) => {
+  const status = c.req.query('status');
+  const firm = c.req.query('firm');
+
+  let query;
+  if (status && firm) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      WHERE pfa.status = ${status} AND pfa.firm = ${firm}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else if (status) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      WHERE pfa.status = ${status}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else if (firm) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      WHERE pfa.firm = ${firm}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      ORDER BY pfa.created_at DESC
+    `;
+  }
+
+  const accounts = await query;
+  return c.json(accounts);
+});
+
+// POST /api/prop-farm/accounts - Create new prop farm account
+app.post('/api/prop-farm/accounts', async (c) => {
+  const body = await c.req.json();
+  const {
+    firm, account_name, account_size, drawdown_type, winner_id,
+    sim_account_id, strategy_type, instrument, status = 'eval',
+    eval_cost, activation_cost, eval_start_date, current_balance, notes
+  } = body;
+
+  if (!firm || !account_size) {
+    return c.json({ error: 'firm and account_size are required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO prop_farm_accounts (
+      firm, account_name, account_size, drawdown_type, winner_id,
+      sim_account_id, strategy_type, instrument, status,
+      eval_cost, activation_cost, eval_start_date, current_balance, notes
+    ) VALUES (
+      ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
+      ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
+      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${current_balance || null}, ${notes || null}
+    )
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// PUT /api/prop-farm/accounts/:id - Update prop farm account
+app.put('/api/prop-farm/accounts/:id', async (c) => {
+  const id = parseInt(c.req.param('id'));
+  const body = await c.req.json();
+
+  const allowedFields = [
+    'firm', 'account_name', 'account_size', 'drawdown_type', 'winner_id',
+    'sim_account_id', 'strategy_type', 'instrument', 'status',
+    'eval_cost', 'activation_cost', 'eval_start_date', 'eval_pass_date',
+    'pa_activation_date', 'first_payout_date', 'blown_date',
+    'current_balance', 'total_payouts', 'notes'
+  ];
+
+  const updates: Record<string, unknown> = {};
+  for (const field of allowedFields) {
+    if (field in body) {
+      updates[field] = body[field];
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return c.json({ error: 'No fields to update' }, 400);
+  }
+
+  const result = await sql`
+    UPDATE prop_farm_accounts
+    SET ${sql(updates as Record<string, string | number | boolean | null>, ...Object.keys(updates))},
+        updated_at = NOW()
+    WHERE id = ${id}
+    RETURNING *
+  `;
+
+  if (result.length === 0) {
+    return c.json({ error: 'Account not found' }, 404);
+  }
+
+  return c.json(result[0]);
+});
+
+// GET /api/prop-farm/summary - Portfolio summary
+app.get('/api/prop-farm/summary', async (c) => {
+  const summary = await sql`
+    SELECT
+      COALESCE(SUM(COALESCE(eval_cost, 0) + COALESCE(activation_cost, 0)), 0) as total_invested,
+      COALESCE(SUM(total_payouts), 0) as total_payouts,
+      COUNT(*) as total_accounts,
+      COUNT(*) FILTER (WHERE status NOT IN ('blown', 'closed')) as active_accounts,
+      COUNT(*) FILTER (WHERE status = 'eval') as eval_accounts,
+      COUNT(*) FILTER (WHERE status IN ('pa_active', 'pa_pending')) as pa_accounts,
+      COUNT(*) FILTER (WHERE status = 'funded') as funded_accounts,
+      COUNT(*) FILTER (WHERE status = 'blown') as blown_accounts
+    FROM prop_farm_accounts
+  `;
+
+  const firmBreakdown = await sql`
+    SELECT
+      firm,
+      COALESCE(SUM(COALESCE(eval_cost, 0) + COALESCE(activation_cost, 0)), 0) as invested,
+      COALESCE(SUM(total_payouts), 0) as payouts,
+      COUNT(*) as total_accounts,
+      COUNT(*) FILTER (WHERE status NOT IN ('blown', 'closed')) as active_accounts
+    FROM prop_farm_accounts
+    GROUP BY firm
+    ORDER BY firm
+  `;
+
+  const row = summary[0];
+  const totalInvested = Number(row.total_invested);
+  const totalPayouts = Number(row.total_payouts);
+  const netPnl = totalPayouts - totalInvested;
+  const roi = totalInvested > 0 ? (netPnl / totalInvested) * 100 : 0;
+
+  return c.json({
+    total_invested: totalInvested,
+    total_payouts: totalPayouts,
+    net_pnl: netPnl,
+    roi_pct: roi,
+    total_accounts: Number(row.total_accounts),
+    active_accounts: Number(row.active_accounts),
+    eval_accounts: Number(row.eval_accounts),
+    pa_accounts: Number(row.pa_accounts),
+    funded_accounts: Number(row.funded_accounts),
+    blown_accounts: Number(row.blown_accounts),
+    firm_breakdown: firmBreakdown.map((f: any) => ({
+      firm: f.firm,
+      invested: Number(f.invested),
+      payouts: Number(f.payouts),
+      net_pnl: Number(f.payouts) - Number(f.invested),
+      total_accounts: Number(f.total_accounts),
+      active_accounts: Number(f.active_accounts),
+    })),
+  });
+});
+
+// GET /api/prop-farm/payouts - List all payouts
+app.get('/api/prop-farm/payouts', async (c) => {
+  const payouts = await sql`
+    SELECT p.*, pfa.account_name, pfa.firm
+    FROM prop_farm_payouts p
+    JOIN prop_farm_accounts pfa ON pfa.id = p.account_id
+    ORDER BY p.payout_date DESC
+  `;
+  return c.json(payouts);
+});
+
+// POST /api/prop-farm/payouts - Record new payout
+app.post('/api/prop-farm/payouts', async (c) => {
+  const body = await c.req.json();
+  const { account_id, amount, payout_date, processing_days, notes } = body;
+
+  if (!account_id || !amount || !payout_date) {
+    return c.json({ error: 'account_id, amount, and payout_date are required' }, 400);
+  }
+
+  const payout = await sql`
+    INSERT INTO prop_farm_payouts (account_id, amount, payout_date, processing_days, notes)
+    VALUES (${account_id}, ${amount}, ${payout_date}, ${processing_days || null}, ${notes || null})
+    RETURNING *
+  `;
+
+  await sql`
+    UPDATE prop_farm_accounts
+    SET total_payouts = COALESCE(total_payouts, 0) + ${amount},
+        updated_at = NOW()
+    WHERE id = ${account_id}
+  `;
+
+  return c.json(payout[0]);
+});
+
+// GET /api/prop-farm/decisions - List weekly decisions
+app.get('/api/prop-farm/decisions', async (c) => {
+  const decisions = await sql`
+    SELECT * FROM prop_farm_decisions
+    ORDER BY decision_date DESC
+    LIMIT 50
+  `;
+  return c.json(decisions);
+});
+
+// POST /api/prop-farm/decisions - Log new decision
+app.post('/api/prop-farm/decisions', async (c) => {
+  const body = await c.req.json();
+  const { decision_date, accounts_purchased, total_spent, strategies_selected, rationale, portfolio_status } = body;
+
+  if (!decision_date) {
+    return c.json({ error: 'decision_date is required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO prop_farm_decisions (
+      decision_date, accounts_purchased, total_spent,
+      strategies_selected, rationale, portfolio_status
+    ) VALUES (
+      ${decision_date}, ${accounts_purchased || 0}, ${total_spent || 0},
+      ${JSON.stringify(strategies_selected) || null}, ${rationale || null},
+      ${JSON.stringify(portfolio_status) || null}
+    )
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// GET /api/prop-farm/candidates - Candidates sorted by firm-specific scores
+app.get('/api/prop-farm/candidates', async (c) => {
+  const firm = c.req.query('firm');
+  const phase = c.req.query('phase') || 'eval';
+  const limit = parseInt(c.req.query('limit') || '50');
+  const offset = parseInt(c.req.query('offset') || '0');
+
+  if (firm && firm !== 'apex') {
+    // Firm-specific scoring: join winner_firm_scores
+    const scoreCol = phase === 'pa' ? 'wfs.pa_score' : 'wfs.eval_score';
+    const candidates = await sql`
+      SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
+             w.apex_potential_score, w.apex_pass_rate,
+             r.base_timeframe, r.contract_size, r.max_drawdown,
+             wfs.firm, wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
+             wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_score as firm_pa_score,
+             wfs.pa_survival_rate as firm_pa_survival_rate, wfs.pa_avg_cycles as firm_pa_avg_cycles,
+             wfs.contract_compatible as firm_compatible, wfs.scored_at as firm_scored_at
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      JOIN winner_firm_scores wfs ON wfs.winner_id = w.id AND wfs.firm = ${firm}
+      WHERE w.status IN ('discovered', 'validated')
+      ORDER BY ${sql.unsafe(scoreCol)} DESC NULLS LAST
+      LIMIT ${limit} OFFSET ${offset}
+    `;
+    return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+  }
+
+  // Default Apex scoring (backwards compatible)
+  const candidates = await sql`
+    SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
+           w.apex_pass_rate, w.apex_potential_score, w.apex_phase,
+           w.fresh_score, w.fresh_score_at, w.forward_score, w.recent_score,
+           r.base_timeframe, r.contract_size,
+           r.net_profit, r.max_drawdown, r.win_rate, r.profit_factor
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.status IN ('discovered', 'validated')
+      AND w.apex_pass_rate >= 0.70
+      AND w.fresh_score_at >= NOW() - INTERVAL '14 days'
+    ORDER BY w.apex_potential_score DESC
+    LIMIT ${limit} OFFSET ${offset}
+  `;
+  return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MULTI-FIRM SCORING
+// ═══════════════════════════════════════════════════════════════════════════
+
+// GET /api/categories/firm/:firm - Categories aggregated from firm scores
+app.get('/api/categories/firm/:firm', async (c) => {
+  const firm = c.req.param('firm');
+  const phase = c.req.query('phase') || 'eval';
+  const sort = c.req.query('sort') || 'score';
+  const order = c.req.query('order') || 'desc';
+  const limit = parseInt(c.req.query('limit') || '25');
+  const offset = parseInt(c.req.query('offset') || '0');
+
+  const scoreCol = phase === 'pa' ? 'wfs.pa_score' : 'wfs.eval_score';
+  const passRateCol = phase === 'pa' ? 'wfs.pa_survival_rate' : 'wfs.eval_pass_rate';
+  const daysCol = 'wfs.eval_avg_days';
+
+  const sortMap: Record<string, string> = {
+    'score': `MAX(${scoreCol})`,
+    'pass_rate': `AVG(${passRateCol})`,
+    'variants': 'COUNT(*)',
+  };
+  const sortExpr = sortMap[sort] || sortMap['score'];
+  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
+
+  try {
+    const categories = await sql.unsafe(`
+      SELECT
+        w.strategy_type_id,
+        w.instrument_id,
+        r.base_timeframe as timeframe,
+        COUNT(*) as variant_count,
+        MAX(${scoreCol}) as best_score,
+        AVG(${scoreCol}) as avg_score,
+        AVG(${passRateCol}) as avg_pass_rate,
+        MAX(${passRateCol}) as best_pass_rate,
+        AVG(${daysCol}) as avg_days,
+        MAX(w.name) as best_winner_name,
+        (ARRAY_AGG(w.id ORDER BY ${scoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
+        MAX(wfs.scored_at) as last_scored,
+        COUNT(*) FILTER (WHERE wfs.contract_compatible = true) as compatible_count
+      FROM winner_firm_scores wfs
+      JOIN winners w ON w.id = wfs.winner_id
+      JOIN runs r ON r.id = w.run_id
+      WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+        AND w.status IN ('discovered', 'validated')
+      GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
+      HAVING MAX(${scoreCol}) > 0
+      ORDER BY ${sortExpr} ${sortOrder} NULLS LAST
+      LIMIT ${limit} OFFSET ${offset}
+    `);
+
+    const countResult = await sql.unsafe(`
+      SELECT COUNT(*) as count FROM (
+        SELECT w.strategy_type_id, w.instrument_id, r.base_timeframe
+        FROM winner_firm_scores wfs
+        JOIN winners w ON w.id = wfs.winner_id
+        JOIN runs r ON r.id = w.run_id
+        WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+          AND w.status IN ('discovered', 'validated')
+        GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
+        HAVING MAX(${scoreCol}) > 0
+      ) sub
+    `);
+
+    const total = parseInt(countResult[0].count);
+
+    return c.json({
+      categories,
+      firm,
+      phase,
+      pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + categories.length < total }
+    });
+  } catch (error) {
+    console.error('Firm categories error:', error);
+    return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
+  }
+});
+
+// GET /api/winners/:id/firm-scores - All firm scores for a winner
+app.get('/api/winners/:id/firm-scores', async (c) => {
+  const id = c.req.param('id');
+  const scores = await sql`
+    SELECT wfs.*,
+           w.apex_potential_score,
+           w.apex_pass_rate,
+           r.contract_size
+    FROM winner_firm_scores wfs
+    JOIN winners w ON w.id = wfs.winner_id
+    JOIN runs r ON r.id = w.run_id
+    WHERE wfs.winner_id = ${id}
+    ORDER BY wfs.firm
+  `;
+  return c.json(scores);
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // START SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 
