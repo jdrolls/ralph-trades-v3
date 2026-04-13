@@ -257,6 +257,12 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 
 60. **`tradovate_account_id` is `str`, Not `int` (V4.1.11)** — `LiveStrategy.tradovate_account_id` was changed from `int` to `str` after adding Tradeify sim account `SimCT-Tradeify-1` with string ID `TDFYSL50386091176`. The old `int()` cast at strategy loading crashed on this string, silently blocking 28 of 34 strategies from loading (only the 6 strategies loaded before the error remained active). The executor heartbeat showed `strategies=6` but the health check didn't detect the mismatch. When adding new sim accounts with non-numeric `tradovate_account_id` values, no code changes are needed — the field is now `str` throughout.
 
+61. **`SessionConfig` Field is `end_time`, Not `session_end` (V4.1.12 — FIXED)** — `SessionConfig` dataclass in `engine/src/live/session.py` uses `start_time`/`end_time` fields, NOT `session_start`/`session_end`. The V4.1.9 close-window code at `executor.py:2187` referenced `strategy.session.session_end` which threw `AttributeError` on every main loop iteration — a crash-loop of 730+ errors at 1/sec. The watchdog heartbeat was unaffected (independent asyncio task), so the process appeared healthy. Health check and PreMarketCheck both passed. Fixed: `session_end` → `end_time`. **When accessing SessionConfig fields, always use `start_time`/`end_time`, never `session_start`/`session_end`.**
+
+62. **Tradeify Live Strategy (V4.1.12)** — Strategy 54: Vortex Giant (ORB RTY→M2K x2) on `SimCT-Tradeify-1`. Winner `26be3393`. TP=91/SL=16 ticks, range_period=13, 5m base. 88% Tradeify eval pass rate, 11.5d avg. Tradeify's 40% consistency rule kills high-frequency/big-TP strategies (e.g., ORB RTY at full contract = 4.1% pass). Always check `winner_firm_scores` for Tradeify-specific pass rates before deploying — Apex scores are NOT comparable due to consistency rule.
+
+63. **CrossTrade Account Names Must Exactly Match NinjaTrader** — The executor sends `broker_account_name` in CrossTrade webhook orders. If the name doesn't exist in NinjaTrader, orders are rejected with "Account not found." NinjaTrader forces a `Sim` prefix on sim accounts — if you name one `SimCT-Tradeify-1`, NinjaTrader may create `SimSimCT-Tradeify-1`. Always verify the actual account name in CrossTrade `/accounts` API matches `sim_accounts.name` in the DB. PreMarketCheck Step 2.5i now validates this.
+
 ## Documentation Index
 
 | Document | Purpose |

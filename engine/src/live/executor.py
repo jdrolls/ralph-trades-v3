@@ -2184,7 +2184,7 @@ class StrategyExecutor:
                     if strategy.session and strategy.session.is_active():
                         _et = ZoneInfo("America/New_York")
                         _now_et = datetime.now(_et)
-                        _sess_end = strategy.session.session_end or time(16, 0)
+                        _sess_end = strategy.session.end_time or time(16, 0)
                         _mins_to_close = (
                             _sess_end.hour * 60 + _sess_end.minute
                         ) - (_now_et.hour * 60 + _now_et.minute)
