@@ -61,7 +61,7 @@ class LiveStrategy:
     instrument_id: str
     parameters: dict
     sim_account_id: int
-    tradovate_account_id: int
+    tradovate_account_id: str
     broker_account_name: str = ""  # CrossTrade: NinjaTrader sim account name (e.g., "SimRalph-1")
     contract_size: float = 1.0
     max_positions: Optional[int] = None
@@ -273,7 +273,7 @@ class StrategyExecutor:
                 instrument_id=row.instrument_id,
                 parameters=row.parameters or {},
                 sim_account_id=row.sim_account_id,
-                tradovate_account_id=int(row.tradovate_account_id),
+                tradovate_account_id=str(row.tradovate_account_id or "0"),
                 broker_account_name=row.broker_account_name or "",
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)

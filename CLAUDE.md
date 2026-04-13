@@ -255,6 +255,8 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 
 59. **Contract Size 0.2 = 2 Micro Contracts** — Ralph's `contract_size` field uses fractions: 0.1 = 1 micro, 0.2 = 2 micros, 0.5 = 5 micros, 1.0 = 1 standard. Tradeify 50K allows 40 micros (= contract_size 4.0 in micro terms). When deploying to NinjaTrader, use the micro instrument (MCL, MES, MNQ, MYM, M2K) with the corresponding quantity.
 
+60. **`tradovate_account_id` is `str`, Not `int` (V4.1.11)** — `LiveStrategy.tradovate_account_id` was changed from `int` to `str` after adding Tradeify sim account `SimCT-Tradeify-1` with string ID `TDFYSL50386091176`. The old `int()` cast at strategy loading crashed on this string, silently blocking 28 of 34 strategies from loading (only the 6 strategies loaded before the error remained active). The executor heartbeat showed `strategies=6` but the health check didn't detect the mismatch. When adding new sim accounts with non-numeric `tradovate_account_id` values, no code changes are needed — the field is now `str` throughout.
+
 ## Documentation Index
 
 | Document | Purpose |
