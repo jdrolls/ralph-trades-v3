@@ -2,9 +2,9 @@
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 5.1.0 (Dual-Mode Engine — Independent Eval + PA Optimization)
-> **Updated:** 2026-03-15
-> **Status:** DEPLOYED - Dual-mode engine (6 eval + 10 PA workers), 50K accounts, independent Thompson Sampling + Bayesian optimization per mode, mode-specific winner criteria, dashboard worker allocation control, safety net fix, 32 active instruments (6 metals suspended)
+> **Version:** 5.1.4 / V4.1.13 live executor (Post-session fill gate + log buffering fix)
+> **Updated:** 2026-04-14
+> **Status:** DEPLOYED - Engine: dual-mode (eval + PA workers), 50K accounts, 32 active instruments. Live executor: 34 strategies, CrossTrade execution, V4.1.13 post-session fill gate, PYTHONUNBUFFERED=1 in service. Dashboard: explorer backtest link on strategy detail pages.
 
 ---
 

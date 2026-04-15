@@ -176,6 +176,13 @@ export default function StrategyDetailPage() {
               <span className="text-ralph-text">
                 {strategy.contract_size} contract{strategy.contract_size !== 1 ? 's' : ''}
               </span>
+              {' '}&middot;{' '}
+              <Link
+                href={`/explorer/${strategy.winner_id}`}
+                className="text-blue-400 hover:text-blue-300 hover:underline"
+              >
+                View Backtest &rarr;
+              </Link>
             </div>
           </div>
           <div className="flex items-center gap-2">

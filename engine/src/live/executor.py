@@ -1493,6 +1493,39 @@ class StrategyExecutor:
             instrument = pending.get("instrument", strategy.instrument_id)
             base_symbol = instrument.replace(".v.0", "")
 
+            # V4.1.13: Session gate — if session has ended, don't create post-session positions.
+            # Orders placed near close may still be pending when the session window closes;
+            # we must not let fill detection silently open new DB positions outside RTH.
+            if strategy.session and not strategy.session.is_active():
+                # Check CT to see if a real position actually opened (requires flatten)
+                try:
+                    ct_check = await self.ct_trader.get_positions(strategy.broker_account_name)
+                    post_session_ct_pos = any(
+                        p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                        or base_symbol.startswith(p.instrument.replace(" ", "").split(" ")[0])
+                        for p in ct_check
+                    )
+                except Exception:
+                    post_session_ct_pos = False
+
+                if post_session_ct_pos:
+                    log.warning(
+                        "post_session_fill_detected_flattening: strategy_id=%d instrument=%s — session ended, flattening real position",
+                        strategy.id, instrument,
+                    )
+                    try:
+                        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                        await self.ct_trader.flatten_position(strategy.broker_account_name, ct_instrument)
+                    except Exception as e:
+                        log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
+                else:
+                    log.warning(
+                        "post_session_pending_order_discarded: strategy_id=%d instrument=%s — session ended, no CT position",
+                        strategy.id, instrument,
+                    )
+                resolved.append(pending)
+                continue
+
             # Check CrossTrade positions for this account
             try:
                 ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
