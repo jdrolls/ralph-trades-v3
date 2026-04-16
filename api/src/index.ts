@@ -20,21 +20,38 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '5.1.1' }));
 // STATS
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Cache stats for 60s — the runs table is 46GB and grows constantly; hitting it with
+// 6 independent sub-queries on every dashboard poll causes 12s+ timeouts under engine load.
+let _statsCache: { data: Record<string, unknown>; ts: number } | null = null;
+const STATS_CACHE_TTL = 60_000;
+
 app.get('/api/stats', async (c) => {
+  const now = Date.now();
+  if (_statsCache && now - _statsCache.ts < STATS_CACHE_TTL) {
+    return c.json(_statsCache.data);
+  }
+
   // V5.1: Only count V5.1 runs (dual-mode engine, 50K accounts, safety net fix)
-  // V5.1 reset timestamp — when bandits/optimizer were truncated and engine restarted
+  // Single-pass aggregation — was 6 independent sub-queries, each scanning the full table.
   const V5_RESET = '2026-03-15 13:46:00';
-  const stats = await sql`
-    SELECT
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp) as total_runs,
-      (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
-      (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
-      (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= ${V5_RESET}::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
-      (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
-      (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= ${V5_RESET}::timestamp) as total_winners,
-      (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as runs_today
-  `;
-  return c.json(stats[0]);
+  const [runsRow, winnersRow] = await Promise.all([
+    sql`
+      SELECT
+        COUNT(*)                                                              AS total_runs,
+        COALESCE(MAX(phase1_score) FILTER (WHERE phase1_score > 0) / 100.0, 0) AS apex_phase1_pass_rate,
+        COALESCE(MAX(phase2_score) FILTER (WHERE phase2_score > 0) / 100.0, 0) AS apex_phase2_pass_rate,
+        COALESCE(MAX(phase3_score) FILTER (WHERE phase3_score > 0) / 100.0, 0) AS apex_phase3_pass_rate,
+        COUNT(*) FILTER (WHERE passed_filter = true)                         AS total_winners,
+        COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') AS runs_today
+      FROM runs
+      WHERE run_timestamp >= ${V5_RESET}::timestamp
+    `,
+    sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`,
+  ]);
+
+  const data = { ...runsRow[0], ...winnersRow[0] };
+  _statsCache = { data, ts: now };
+  return c.json(data);
 });
 
 app.get('/api/trades/:runId', async (c) => {

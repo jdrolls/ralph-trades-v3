@@ -8,6 +8,30 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Open Issues
 
+### /api/stats Slow Query — Grows With Table Size (2026-04-16)
+
+**Status:** MITIGATED — 60s cache + single-pass query deployed. Long-term: materialized view.
+
+**Symptom:** Overview dashboard shows Total Runs = 0, all metrics N/A. `/api/stats` returns 000 (connection reset) after 12+ seconds.
+
+**Root Cause:** The `runs` table is 46GB and growing. The original endpoint fired 6 independent sub-queries (`SELECT COUNT(*) FROM runs WHERE ...`), each doing a full index scan. Under engine load (12 workers also querying postgres), concurrent queries cause 12s+ timeouts — above the dashboard fetch threshold.
+
+**Fix applied (2026-04-16):**
+- Combined 6 sub-queries into a single-pass aggregation using `FILTER` clauses
+- Added 60-second in-memory cache in the API (`_statsCache`) — dashboard polls every 30-60s so cache hit rate is ~95%+
+- Cold query now ~4s (was 12s+), cached 0.2s
+
+**Long-term fix needed:** As `runs` grows past 1M rows, even a single-pass query will slow down. Add a materialized view refreshed every 5 minutes:
+```sql
+CREATE MATERIALIZED VIEW runs_stats_cache AS
+  SELECT COUNT(*) as total_runs, MAX(phase1_score) FILTER (...) ... 
+  FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00';
+CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refresh
+-- Refresh via cron: SELECT refresh_materialized_view_concurrently('runs_stats_cache');
+```
+
+---
+
 ### Tradovate Demo Has No API Market Data (V4.0.5)
 
 **Status:** KNOWN LIMITATION — fix in progress (see [IBKR_DATA_INTEGRATION.md](IBKR_DATA_INTEGRATION.md))
