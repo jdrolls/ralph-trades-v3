@@ -332,7 +332,23 @@ def restart_engine() -> None:
             ["systemctl", "--user", "stop", "ralph-engine"],
             timeout=120, check=False,
         )
-        time.sleep(3)
+        # Wait for coordinator processes to fully exit — systemctl stop can return before
+        # all workers have terminated, leaving zombies that the next start will stack on.
+        for _ in range(30):
+            result = subprocess.run(
+                ["pgrep", "-u", "administrator", "-f", "src.coordinator"],
+                capture_output=True,
+            )
+            if result.returncode != 0:
+                break
+            time.sleep(2)
+        else:
+            log.warning("Coordinators still running after 60s — sending SIGKILL")
+            subprocess.run(
+                ["pkill", "-9", "-u", "administrator", "-f", "src.coordinator"],
+                check=False,
+            )
+            time.sleep(2)
         subprocess.run(
             ["systemctl", "--user", "start", "ralph-engine"],
             timeout=30, check=True,

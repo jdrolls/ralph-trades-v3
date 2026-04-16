@@ -5,8 +5,12 @@
 set -e
 
 echo "Stopping all services..."
+# NOTE: This script starts processes outside systemd (no cgroup tracking).
+# For production use, prefer: systemctl --user restart ralph-engine ralph-api ralph-dashboard
+# Kill coordinator processes before starting — prevents zombie accumulation on repeated runs.
+pkill -f 'src.coordinator' || true
 pkill -f 'python3 -m src.main' || true
-pkill -f 'bun run src/index.ts' || true  
+pkill -f 'bun run src/index.ts' || true
 pkill -f 'next dev' || true
 pkill -f 'next-server' || true
 fuser -k 3000/tcp 2>/dev/null || true

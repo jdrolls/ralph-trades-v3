@@ -12,11 +12,18 @@ Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
 
 # V5.1.3: Use coordinator for parallel workers (12 default, memory-aware scaling)
+# Kill any stray coordinators that escaped cgroup tracking (e.g. started outside systemd)
+# before spawning a new one — prevents zombie accumulation on repeated restarts.
+ExecStartPre=/bin/bash -c 'pkill -u administrator -f "src.coordinator" 2>/dev/null; sleep 5; pkill -9 -u administrator -f "src.coordinator" 2>/dev/null; exit 0'
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 12
 
 # Restart policy - auto-restart on crash
 Restart=always
 RestartSec=10
+
+# Ensure ALL processes in the cgroup are killed on stop (not just main PID)
+KillMode=control-group
+TimeoutStopSec=120
 
 # Logging to systemd journal
 StandardOutput=journal

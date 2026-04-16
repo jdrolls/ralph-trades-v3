@@ -430,38 +430,51 @@ journalctl --user -u ralph-data-refresh.service --since '5 min ago' --no-pager |
 
 ---
 
-### Zombie Processes Causing 10x Throughput Drop (V3.15.3)
+### Zombie Processes Causing 10x Throughput Drop (V3.15.3 / re-occurred 2026-04-16)
 
-**Status:** FIXED (2026-02-12)
+**Status:** FIXED with structural prevention (2026-04-16)
 
 **Symptom:**
-- Dashboard "+X today" counter decreasing every few seconds
-- Throughput drops from ~300 runs/hour to ~30 runs/hour
-- 32+ coordinator processes instead of 17 (1 coordinator + 16 workers)
+- Dashboard loads slowly (8+ second API timeouts, ECONNRESET errors in Next.js logs)
+- Load average 20+ on a 16-core machine
+- Multiple coordinator processes with **different start dates** (not the same session)
 - No errors in logs, engine appears to be running
 
 **Root Cause:**
-Multiple zombie coordinator processes from incomplete restarts. When processes accumulate, they compete for resources and database connections, causing severe performance degradation.
+Coordinator processes started outside systemd's cgroup tracking (via `nohup`, `restart_all.sh`, or `&&`-chained restarts where stop timed out) are invisible to subsequent `systemctl stop` — they survive and stack on every restart.
+
+**Disambiguation — coordinator vs workers:**
+`ps aux | grep src.coordinator | wc -l` always shows N+1 (1 coordinator + N workers with same cmdline via fork). Check PPIDs to distinguish:
+```bash
+# PPID=systemd = coordinator; PPID=coordinator_PID = worker. All same PPID = healthy.
+ssh dora "ps -o pid,ppid,cmd \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
+```
 
 **Diagnosis:**
 ```bash
-# Check process count (should be exactly 17)
-ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+# Multiple different start dates = zombie coordinators (each has its own workers)
+ssh dora "ps aux | grep 'src.coordinator' | grep -v grep | awk '{print \$9, \$2}'"
 
-# Check hourly throughput (should be ~250-350 runs/hour)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '6 hours' GROUP BY hour ORDER BY hour DESC;\""
+# API timing — live/strategies > 2s indicates DB contention from zombie workers
+ssh dora "time curl -s -o /dev/null -w '%{http_code} %{time_total}s' http://localhost:4000/api/live/strategies"
 ```
 
 **Fix:**
-Use the atomic restart command:
 ```bash
-ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine"
+# Kill all stray coordinators (NEVER use && on engine stop — it can timeout silently)
+ssh dora 'pkill -u administrator -f "src.coordinator"'
+# Wait, then restart cleanly (ExecStartPre in service file handles any remaining strays)
+ssh dora 'systemctl --user start ralph-engine'
+# Verify: 1 coordinator + 12 workers, all with same PPID
+ssh dora "ps -o pid,ppid \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
 ```
 
-**Prevention:**
-- Always use systemd for restarts: `systemctl --user restart ralph-engine`
-- After any restart, verify: `ps aux | grep coordinator | grep -v grep | wc -l` should show 17
-- Never mix manual `nohup` with systemd
+**Prevention (structural — in place since 2026-04-16):**
+- `ExecStartPre` in `ralph-engine.service` pkills any escaped coordinators before starting
+- `KillMode=control-group` + `TimeoutStopSec=120` ensures systemd kills all cgroup members on stop
+- `ibkr_backfill.py restart_engine()` uses pgrep wait loop instead of `sleep(3)`
+- `restart_all.sh` now pkills coordinators before starting
+- `systemctl --user restart ralph-engine` is safe — ExecStartPre covers any escaped processes
 
 ---
 
@@ -1016,5 +1029,86 @@ Add to this document and commit.
 2. Update `CHANGELOG.md` with the fix
 3. Bump version in `docs/INDEX.md` and `AGENTS.md` if doing a release
 4. Commit both docs and code changes together
+
+---
+
+## Historical Fix Log (Moved from CLAUDE.md 2026-04-15)
+
+These fixes are baked into the codebase. Kept here for root-cause archaeology.
+
+### Failure Pause Counter Not Incrementing (V4.1 — FIXED 2026-03-31)
+
+**Symptom:** Executor's failure pause (3 consecutive rejections → 30 min cooldown) never triggered. Strategies spammed rejected webhooks indefinitely.
+
+**Root Cause:** `_record_order()` was called before `_consecutive_failures` counter increment. If `_record_order()` threw, the counter never incremented.
+
+**Fix:** Counter increment moved before `_record_order()`, which is now wrapped in `try/except`.
+
+---
+
+### Post-Restart Optimizer Duplicate Loop (V5.1.2 — FIXED)
+
+**Symptom:** After engine restart, workers spun at 80% CPU producing zero new runs. All Bayesian suggestions were immediately flagged as duplicates.
+
+**Root Cause:** Optimizer states loaded from DB lagged behind actual run history. `check_duplicate()` found every suggestion already tested — infinite loop.
+
+**Fix:** `check_duplicate()` now returns the existing run's `optimization_score` and feeds it back to the optimizer via `record()`, advancing past stale saved state. Uses `db.query(Run.optimization_score)` (column-only) to avoid SQLAlchemy `DetachedInstanceError`.
+
+---
+
+### NG Strategy Swap (V4.1.2 — DONE)
+
+**What happened:** Strategy 7 (Ultra Giant, grid_scalp NG, TP=211/SL=55) had TP/SL 20× outside schema bounds — bracket orders never fired. Disabled and replaced with Strategy 10 (trend_mtf NG, TP=51/SL=12, 5m base, score=85.14, 92% pass rate).
+
+---
+
+### Backtester Signal/Data Misalignment (V5.1.4 — FIXED 2026-04-07)
+
+**Symptom:** Single-TF strategies with `base_timeframe != "1m"` had garbage scores. Signals generated on base_tf index (e.g., 15m → N/15 entries) but backtester simulated on 1m bars (N entries) — signal index 10 mapped to 1m bar #10 instead of 15m bar #10.
+
+**Fix:** `run_backtest()` calls `signals.reindex(df.index, fill_value=False)` after `generate_signals()` when lengths don't match. MTF strategies unaffected.
+
+**Cleanup:** 1,064 invalid winners archived, 714 `optimizer_state` rows purged for the 14 affected strategy types.
+
+---
+
+### Session Flatten Exit Pricing Bugs (V4.1.3 — FIXED)
+
+Three bugs caused $5,089 in phantom losses on 2026-04-07:
+1. Session flatten used `live_instrument_id` for IBKR bars (empty for MES → orphaned DB position). **Fix:** Split into `ct_instrument`/`instrument_id`.
+2. IBKR bars fetched BEFORE flatten (stale data). **Fix:** Moved bar fetch after flatten+verification.
+3. `_check_fills` could race session flatten and use TP/SL computation (wrong for market-order flattens). **Fix:** Added `_flatten_pending` guard set.
+
+---
+
+### IBKR Backfill Silent Failure (V4.1.9 — FIXED)
+
+**Symptom:** `scripts/ibkr_backfill.py` had always failed silently since creation. Historical data ended at 2026-01-29 for 10+ weeks.
+
+**Root Causes:** (1) 60s timeout too short for large requests. (2) Single request for 365 days exceeds IBKR per-request limits.
+
+**Fix:** Chunks into 20-day windows with 300s timeout each, resolves ContFuture to concrete Future for endDateTime pagination. Cache path: `engine/data/nt_exports/cache/{SYMBOL}_stitched.parquet`.
+
+---
+
+### Historical Data Stale Since Jan 29 (FIXED 2026-04-10)
+
+All NinjaTrader CSV exports and parquet cache ended at 2026-01-29. IBKR backfill cron ran weekly but always failed (see bug above). All 357,035 engine runs and 2,868 winners were optimized against stale data. Live execution was unaffected (uses IBKR streaming bars). Run `scripts/revalidate_winners.py --archive --live` after backfill to identify stale winners.
+
+---
+
+### `tradovate_account_id` is `str`, Not `int` (V4.1.11 — FIXED)
+
+**Symptom:** Adding Tradeify sim account with string ID `TDFYSL50386091176` caused `int()` cast to crash at strategy loading — silently blocked 28 of 34 strategies from loading.
+
+**Fix:** `LiveStrategy.tradovate_account_id` changed from `int` to `str` throughout. Field is now `str` — no code changes needed for future string IDs.
+
+---
+
+### Daily Bar Export Date Filter Bug (V4.1.12 — FIXED)
+
+**Symptom:** Daily IBKR bar export dropped bars when IBKR bar index timezone didn't match UTC, leaving partial files.
+
+**Fix:** Removed date filter (`bars.index.date == today_utc`). Now exports full 2000-bar buffer. Analysis tools handle date filtering downstream.
 
 This prevents knowledge loss and helps future debugging.

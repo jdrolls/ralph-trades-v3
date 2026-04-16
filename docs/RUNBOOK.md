@@ -109,23 +109,21 @@ ssh dora "systemctl --user restart ralph-engine"
 
 **Manual Fallback (if systemd fails)**
 ```bash
-ssh dora
-cd ~/live/ralph-trades-v3/engine
-pkill -9 -f 'src.coordinator'  # Stop if running
-nohup .venv/bin/python -m src.coordinator --workers 16 > engine.log 2>&1 &
+# Kill stray coordinators first, then let systemd start cleanly
+ssh dora 'pkill -u administrator -f "src.coordinator"; true'
+ssh dora 'systemctl --user start ralph-engine'
 ```
 
-> **⚠️ WARNING: NEVER use system-level systemd (`sudo systemctl`) for ralph-engine!**
-> 
-> A system-level service exists at `/etc/systemd/system/ralph-engine.service` but is **DISABLED**.
-> Using it creates duplicate processes that consume double memory and cause zombie workers.
-> 
-> **Always use:** `systemctl --user` (no sudo)
-> 
-> If you see 30+ processes instead of 17, check: `sudo systemctl status ralph-engine`
-> If it's running, disable it: `sudo systemctl stop ralph-engine && sudo systemctl disable ralph-engine`
+> **⚠️ NEVER use `nohup` to start the engine manually** — processes started outside systemd escape
+> cgroup tracking and will NOT be killed by future `systemctl stop` or `restart` commands,
+> causing zombie accumulation (13 coordinators = load avg 22+, dashboard timeouts). This occurred
+> on 2026-04-16. The service now has `ExecStartPre` to clean up strays, but the safest path is
+> always `systemctl --user restart ralph-engine`.
+>
+> **Also NEVER** use system-level systemd (`sudo systemctl`) for ralph-engine — a disabled system
+> service exists at `/etc/systemd/system/ralph-engine.service`. Always use `systemctl --user`.
 
-**Note:** User-level systemd does NOT require a password and is preferred for AI agents. Current config: 16 workers.
+**Note:** User-level systemd does NOT require a password. Current config: 12 workers.
 
 ---
 
