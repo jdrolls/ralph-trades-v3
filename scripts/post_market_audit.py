@@ -5,14 +5,17 @@ PostMarketCheck audit script — compares live trades vs backtested signals.
 Usage:
     cd ~/live/ralph-trades-v3/engine
     source .venv/bin/activate
-    python ../scripts/post_market_audit.py [--date YYYY-MM-DD]
+    python ../scripts/post_market_audit.py [--date YYYY-MM-DD] [--run-backtests]
 
-Output: Structured report on stdout, categorizing each strategy's divergence
-as MATCH, DATA-SOURCE, FLAT-GATE, RISK-GATE, DEDUP, EXECUTION-LOGIC-BUG,
-DATA-QUALITY, or PARAMETER-RACE.
+Default mode: log-based classification using executor logs + DB (~5 seconds).
+--run-backtests: also generates backtest signals for each strategy to enable
+    full A/B/C/D/E/F/G/H divergence classification (slow, ~3-5 minutes).
+
+Output: Structured report on stdout, categorizing each strategy's divergence.
 """
 import sys
 import os
+import re
 import argparse
 import json
 from datetime import datetime, date, timedelta, time as dtime
@@ -25,8 +28,8 @@ import pytz
 from sqlalchemy import text
 
 from src.database.connection import SyncSessionLocal
-from src.strategies import get_strategy
-from src.core.apex import ApexPhaseSimulator
+# NOTE: src.strategies and src.core.apex are lazy-imported inside
+# generate_signals_for_strategy() — only loaded when --run-backtests is passed.
 
 ET = pytz.timezone("America/New_York")
 RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
@@ -66,7 +69,12 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
 
 
 def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, target_date):
-    """Run strategy.generate_signals() on combined data, return session entries."""
+    """Run strategy.generate_signals() on combined data, return session entries.
+
+    Lazy-imports src.strategies — only runs when --run-backtests is passed.
+    """
+    from src.strategies import get_strategy  # lazy import for performance
+
     symbol = instrument_id.split(".")[0]
     strategy = get_strategy(strategy_type_id)
     params = parameters.copy()
@@ -152,7 +160,7 @@ def load_live_data(db, target_date):
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     orders = db.execute(text("""
-        SELECT live_strategy_id, status, error_message, created_at
+        SELECT live_strategy_id, status, error_message, created_at, signal_reason
         FROM live_orders
         WHERE created_at >= :start AND created_at < :end_dt
         ORDER BY live_strategy_id, created_at
@@ -162,7 +170,7 @@ def load_live_data(db, target_date):
 
 
 def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val):
-    """Classify the divergence into categories A-H."""
+    """Classify the divergence into categories A-H (requires backtest signals)."""
     bt_count = len(bt_entries) if bt_entries else 0
     live_count = len(live_trades)
 
@@ -218,10 +226,46 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     return "UNKNOWN", f"BT={bt_count} Live={live_count} uncategorized"
 
 
+def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, live_trades, rejections, log_info):
+    """Log-based classification — uses executor logs + DB, no backtest signal generation.
+
+    Less precise than full backtest comparison but runs in milliseconds per strategy.
+    Use --run-backtests for A/B/C/D/E/F/G/H classification.
+    """
+    live_count = len(live_trades)
+    total_pnl = sum(t["pnl"] for t in live_trades)
+
+    # G: persistent data quality issues
+    data_unavail_count = sum(1 for r in rejections if r and "Market data unavailable" in r)
+    if data_unavail_count >= 2 and live_count == 0:
+        return "G_DATA_QUALITY", f"Market data unavailable ({data_unavail_count} rejections, 0 fills)"
+
+    # D: emergency_disabled (max_drawdown) from log
+    if strategy_id in log_info.get("emergency_disabled_strategy_ids", set()):
+        return "D_RISK_GATE", "emergency_disabled — max_drawdown exceeded at session open"
+
+    # D: daily_loss_limit from log
+    if strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+        if live_count == 0:
+            return "D_RISK_GATE", "daily_loss_limit hit (no new entries)"
+        return "D_RISK_GATE", f"daily_loss_limit hit mid-session after {live_count} trade(s)"
+
+    if live_count == 0:
+        return "D_RISK_GATE", "no trades — max_positions or session gate (no log evidence of bug)"
+
+    # Strategy had trades — summarize but note no BT comparison available
+    avg_dur = sum(t["duration_secs"] for t in live_trades) / live_count if live_count else 0
+    return "LIVE_NO_BT", (
+        f"{live_count} trade(s), pnl=${total_pnl:,.2f}, avg_dur={avg_dur:.0f}s "
+        f"(pass --run-backtests for A/B/C/D/E/F/G/H classification)"
+    )
+
+
 def parse_executor_logs(ssh_date_str):
     """Parse today's executor logs for gate/dedup/rejection events.
 
     This runs on the VPS where the script is executed, so the log file is local.
+    Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
     """
     import subprocess
     log_file = os.path.expanduser("~/live/ralph-trades-v3/engine/live-executor.log")
@@ -238,6 +282,9 @@ def parse_executor_logs(ssh_date_str):
         "flatten_failed_after_retries": 0,
         "daily_loss_limit_hit": [],
         "max_drawdown_hit": [],
+        # Per-strategy ID sets — used for log-based classification
+        "emergency_disabled_strategy_ids": set(),
+        "daily_loss_limit_strategy_ids": set(),
     }
 
     try:
@@ -262,8 +309,14 @@ def parse_executor_logs(ssh_date_str):
                 patterns["flatten_failed_after_retries"] += 1
             elif "daily_loss_limit_hit" in line:
                 patterns["daily_loss_limit_hit"].append(line)
-            elif "max_drawdown_hit" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["daily_loss_limit_strategy_ids"].add(int(m.group(1)))
+            elif "max_drawdown_hit_disabling" in line:
                 patterns["max_drawdown_hit"].append(line)
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["emergency_disabled_strategy_ids"].add(int(m.group(1)))
     except Exception as e:
         print(f"Log parse failed: {e}", file=sys.stderr)
 
@@ -327,14 +380,19 @@ def check_preflight(target_date):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--date", type=str, default=None)
+    parser = argparse.ArgumentParser(description="PostMarketCheck audit script")
+    parser.add_argument("--date", type=str, default=None,
+                        help="Audit date YYYY-MM-DD (default: today)")
+    parser.add_argument("--run-backtests", action="store_true",
+                        help="Run backtest signal generation per strategy for full A/B/C/D/E/F/G/H "
+                             "classification. Slow (~3-5 min). Default: log-based classification only.")
     args = parser.parse_args()
 
     target_date = date.fromisoformat(args.date) if args.date else date.today()
+    mode_label = "FULL (backtests)" if args.run_backtests else "LOG-BASED (fast)"
 
     print("=" * 80)
-    print(f"POST-MARKET AUDIT — {target_date}")
+    print(f"POST-MARKET AUDIT — {target_date}  [{mode_label}]")
     print("=" * 80)
 
     # Preflight
@@ -374,6 +432,10 @@ def main():
     # Parse executor logs
     log_info = parse_executor_logs(target_date.isoformat())
 
+    if args.run_backtests:
+        print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
+        print(f"   (this may take 3-5 minutes — use without --run-backtests for fast mode)")
+
     print(f"\nSESSION SUMMARY")
     print(f"  Enabled strategies: {len(strats)}")
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
@@ -384,6 +446,13 @@ def main():
     print(f"  Session flattens: {log_info.get('session_close_flattening', 0)}")
     print(f"  Post-session sweep flattens: {log_info.get('post_session_sweep_flattening', 0)}")
     print(f"  Flatten failures: {log_info.get('flatten_failed_after_retries', 0)}")
+
+    if log_info.get("emergency_disabled_strategy_ids"):
+        ids = sorted(log_info["emergency_disabled_strategy_ids"])
+        print(f"  Emergency-disabled strategies: {ids}")
+    if log_info.get("daily_loss_limit_strategy_ids"):
+        ids = sorted(log_info["daily_loss_limit_strategy_ids"])
+        print(f"  Daily-loss-limit-hit strategies: {ids}")
 
     risk_reasons = log_info.get("_risk_reasons_aggregate", {})
     if risk_reasons:
@@ -402,26 +471,34 @@ def main():
         live_trades = pos_map.get(sid, [])
         rejections = rej_map.get(sid, [])
 
-        try:
-            entries, error = generate_signals_for_strategy(stype, instr, params, target_date)
-        except Exception as e:
-            error = str(e)[:60]
-            entries = None
+        if args.run_backtests:
+            # Full mode: generate backtest signals and compare
+            try:
+                entries, error = generate_signals_for_strategy(stype, instr, params, target_date)
+            except Exception as e:
+                error = str(e)[:60]
+                entries = None
 
-        if error and "No data" in error:
-            cat = "G_DATA_QUALITY"
-            explanation = error
-        elif error:
-            cat = "ERROR"
-            explanation = f"BT failed: {error}"
+            if error and "No data" in error:
+                cat = "G_DATA_QUALITY"
+                explanation = error
+            elif error:
+                cat = "ERROR"
+                explanation = f"BT failed: {error}"
+            else:
+                base_tf = params.get("base_timeframe", "1m")
+                tf_mins = TF_MINUTES.get(base_tf, 1)
+                cat, explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
         else:
-            base_tf = params.get("base_timeframe", "1m")
-            tf_mins = TF_MINUTES.get(base_tf, 1)
-            cat, explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
+            # Log-based mode: fast classification from logs + DB
+            entries = None
+            cat, explanation = classify_strategy_log_based(
+                sid, stype, instr, live_trades, rejections, log_info
+            )
 
         categories[cat].append({
             "id": sid, "type": stype, "instr": instr, "account": account,
-            "bt_count": len(entries) if entries else 0,
+            "bt_count": len(entries) if entries else None,
             "live_count": len(live_trades),
             "live_pnl": sum(t["pnl"] for t in live_trades),
             "rejections": len(rejections),
@@ -431,13 +508,20 @@ def main():
         })
 
     # Summary
-    for cat in ["A_MATCH", "B_DATA_SOURCE", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
-                "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
-                "G_DATA_QUALITY", "H_PARAMETER_RACE", "UNKNOWN", "ERROR"]:
+    all_cats = [
+        "A_MATCH", "B_DATA_SOURCE", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
+        "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
+        "G_DATA_QUALITY", "H_PARAMETER_RACE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
+    ]
+    for cat in all_cats:
         count = len(categories.get(cat, []))
         if count > 0:
             marker = "⚠" if cat.startswith("F_") or cat == "UNKNOWN" else " "
             print(f"  {marker} {cat:30} {count} strategies")
+
+    if not args.run_backtests and categories.get("LIVE_NO_BT"):
+        print(f"\n  ℹ {len(categories['LIVE_NO_BT'])} strategies classified as LIVE_NO_BT.")
+        print(f"    Run with --run-backtests for full divergence analysis.")
 
     # Bugs (Category F) detail
     bug_cats = [c for c in categories if c.startswith("F_")]
@@ -473,7 +557,21 @@ def main():
         for sid, errors in rej_map.items():
             error_counts = Counter(errors)
             for err, cnt in error_counts.items():
-                print(f"  Strategy {sid}: {cnt}x — {err}")
+                cat_label = "G_DATA_QUALITY" if err and "Market data unavailable" in err else "transient"
+                print(f"  Strategy {sid}: {cnt}x — {err}  [{cat_label}]")
+
+    # Per-strategy P&L table
+    print(f"\nPER-STRATEGY SUMMARY")
+    print(f"  {'ID':>4}  {'Type':<16}  {'Instrument':<12}  {'Trades':>6}  {'P&L':>10}  {'Rejections':>10}  Category")
+    print(f"  {'-'*4}  {'-'*16}  {'-'*12}  {'-'*6}  {'-'*10}  {'-'*10}  {'-'*20}")
+    for cat_list in categories.values():
+        for item in sorted(cat_list, key=lambda x: x["id"]):
+            bt_label = f"bt={item['bt_count']}" if item["bt_count"] is not None else "no-bt"
+            print(
+                f"  {item['id']:>4}  {item['type']:<16}  {item['instr']:<12}  "
+                f"{item['live_count']:>6}  {item['live_pnl']:>10.2f}  {item['rejections']:>10}  "
+                f"{item['explanation'][:45]}"
+            )
 
     # Recommendations
     print(f"\nRECOMMENDATIONS")
@@ -493,6 +591,9 @@ def main():
 
     if log_info.get("flatten_failed_after_retries", 0) > 0:
         recs.append(f"CRITICAL: {log_info['flatten_failed_after_retries']} flatten failures — orphaned positions possible")
+
+    for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
+        recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")
 
     if not recs:
         recs.append("No actionable issues found — executor is running faithfully")

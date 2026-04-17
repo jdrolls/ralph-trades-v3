@@ -71,6 +71,13 @@ HISTORICAL_DATA_TIMEOUT = 300
 # Cache directory (matches DataLoader expectations)
 CACHE_DIR = Path(__file__).parent.parent / "engine" / "data" / "nt_exports" / "cache"
 
+# Instruments where ContFuture resolution is unreliable (thin front-month volume or
+# missing micro permissions). Lists explicit YYYYMM contract months to try in order
+# when ContFuture fails. Silver months: Mar(H) May(K) Jul(N) Sep(U) Dec(Z).
+CONTFUT_FALLBACK_MONTHS: dict[str, list[str]] = {
+    "SIL.v.0": ["202605", "202607", "202609", "202612", "202703", "202705", "202707"],
+}
+
 # Complete instrument mapping: Ralph ID -> (IBKR symbol, exchange)
 # Uses ContFuture (continuous front-month) for all instruments
 INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
@@ -170,8 +177,16 @@ async def fetch_historical_bars(
     try:
         qualified = await ib.qualifyContractsAsync(cont_contract)
         if not qualified or qualified[0] is None:
-            log.error(f"Failed to qualify {instrument_id} ({ibkr_symbol} on {exchange})")
-            return pd.DataFrame()
+            fallback_months = CONTFUT_FALLBACK_MONTHS.get(instrument_id, [])
+            for month in fallback_months:
+                fallback = Future(symbol=ibkr_symbol, exchange=exchange, lastTradeDateOrContractMonth=month)
+                qualified = await ib.qualifyContractsAsync(fallback)
+                if qualified and qualified[0] is not None:
+                    log.info(f"ContFuture failed for {instrument_id}, using explicit month {month}")
+                    break
+            else:
+                log.error(f"Failed to qualify {instrument_id} ({ibkr_symbol} on {exchange})")
+                return pd.DataFrame()
 
         cont = qualified[0]
         log.info(

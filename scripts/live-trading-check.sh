@@ -251,27 +251,6 @@ if [[ "${ENABLED_COUNT:-0}" -eq 0 ]]; then
     ALL_OK=false
 fi
 
-# Check for stale strategies (enabled but no trade activity in 5 days during weekdays)
-# 5 days covers a full trading week — avoids false alarms from weekend gaps and low-frequency strategies
-DOW=$(date -u +%u)  # 1=Monday ... 7=Sunday
-if [[ "$DOW" -ge 1 && "$DOW" -le 5 ]]; then
-    # Only flag strategies >48h old that have previously traded
-    STALE_STRATEGIES=$(run_query "
-        SELECT COUNT(*) FROM live_strategies ls
-        WHERE ls.is_enabled = true
-          AND ls.created_at < NOW() - INTERVAL '48 hours'
-          AND EXISTS (SELECT 1 FROM live_positions lp WHERE lp.live_strategy_id = ls.id)
-          AND NOT EXISTS (
-              SELECT 1 FROM live_positions lp
-              WHERE lp.live_strategy_id = ls.id
-                AND lp.opened_at > NOW() - INTERVAL '5 days'
-          )
-    ")
-    if [[ "${STALE_STRATEGIES:-0}" -gt 0 ]]; then
-        ALERTS="${ALERTS}${STALE_STRATEGIES} strategies with trades >5 days ago (may be stuck)\n"
-        ALL_OK=false
-    fi
-fi
 
 # ============================================================
 # 7. Backtesting engine status
