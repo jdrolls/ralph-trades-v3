@@ -2,13 +2,16 @@
 Multi-Firm Scoring System — V4.1.11
 
 Post-discovery validation layer that scores existing Apex winners against
-different prop firm rule sets (Tradeify, Bulenox, MFFU). Apex remains the
-core discovery engine; this module re-simulates winners under alternate rules.
+different prop firm rule sets (Tradeify, Bulenox, MFFU, Lucid). Apex remains
+the core discovery engine; this module re-simulates winners under alternate
+rules.
 
 Key differences from Apex:
   - Tradeify: 40% consistency rule DURING eval, EOD drawdown, no daily loss limit
   - Bulenox:  40% consistency rule during PA (stricter than Apex 50%), EOD drawdown
   - MFFU:    No consistency rule at all, EOD drawdown, simplest rules
+  - Lucid:   LucidFlex — 50% eval consistency, EOD drawdown, NO daily loss limit,
+             90/10 split from dollar one, $0 activation fee
 
 Architecture:
   - FirmConfig extends ApexAccountConfig with firm-specific fields
@@ -165,6 +168,57 @@ BULENOX_ACCOUNTS = {
     ),
 }
 
+LUCIDFLEX_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="lucid",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=0,               # Lucid's USP: NO daily loss limit (LucidFlex)
+        eval_max_contracts=4,             # 4 minis / 40 micros
+        pa_max_contracts=4,               # No documented PA scaling down on LucidFlex
+        pa_scaling_start_contracts=4,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,        # Apex field — not used (no PA consistency)
+        eval_consistency_threshold=0.50,  # 50% rule in eval
+        pa_consistency_threshold=0.0,     # Removed in funded
+        lock_drawdown_after=100,          # Locks at MLL + $100
+        payout_qualifying_days=5,
+        payout_min_day_profit=150,
+        activation_fee=0,                 # $0 activation — Lucid USP
+        max_accounts=5,                   # 5 funded accounts across all Lucid products
+        suspended_instruments=set(),
+        payout_split_first=0.9,           # 90/10 from dollar one (no 100% first tier)
+        payout_split_after=0.9,
+        payout_first_cap=2000,            # 50% of profit up to $2,000 first payout
+    ),
+    100000: FirmConfig(
+        firm_name="lucid",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=6,             # 6 minis / 60 micros
+        pa_max_contracts=6,
+        pa_scaling_start_contracts=6,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.50,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=100,
+        payout_qualifying_days=5,
+        payout_min_day_profit=200,
+        activation_fee=0,
+        max_accounts=5,
+        suspended_instruments=set(),
+        payout_split_first=0.9,
+        payout_split_after=0.9,
+        payout_first_cap=2500,
+    ),
+}
+
 MFFU_CORE_ACCOUNTS = {
     50000: FirmConfig(
         firm_name="mffu",
@@ -201,6 +255,7 @@ ALL_FIRM_CONFIGS = {
     "tradeify": TRADEIFY_SELECT_ACCOUNTS,
     "bulenox": BULENOX_ACCOUNTS,
     "mffu": MFFU_CORE_ACCOUNTS,
+    "lucid": LUCIDFLEX_ACCOUNTS,
 }
 
 

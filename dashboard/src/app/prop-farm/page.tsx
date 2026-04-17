@@ -6,7 +6,7 @@ import { api, PropFarmAccount, PropFarmSummary } from '@/lib/api';
 type SortField = 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
 type SortOrder = 'asc' | 'desc';
 
-const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox'] as const;
+const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox', 'lucid'] as const;
 const STATUSES = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'blown', 'payout_received', 'closed'] as const;
 
 const FIRM_COLORS: Record<string, string> = {
@@ -14,6 +14,7 @@ const FIRM_COLORS: Record<string, string> = {
   tradeify: 'bg-purple-500/20 text-purple-400 border-purple-500/30',
   mffu: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
   bulenox: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
+  lucid: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
 };
 
 const STATUS_COLORS: Record<string, string> = {

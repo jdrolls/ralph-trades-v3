@@ -843,7 +843,7 @@ export interface DegradedWinner {
 
 export interface PropFarmAccount {
   id: number;
-  firm: 'apex' | 'tradeify' | 'mffu' | 'bulenox';
+  firm: 'apex' | 'tradeify' | 'mffu' | 'bulenox' | 'lucid';
   account_name: string | null;
   account_size: number;
   drawdown_type: 'trailing' | 'eod' | null;
@@ -915,7 +915,7 @@ export interface PropFarmDecision {
 // Multi-Firm Scoring Types
 // ═══════════════════════════════════════════════════════════════════════════
 
-export type PropFirm = 'apex' | 'tradeify' | 'bulenox' | 'mffu';
+export type PropFirm = 'apex' | 'tradeify' | 'bulenox' | 'mffu' | 'lucid';
 
 export interface WinnerFirmScore {
   id: number;

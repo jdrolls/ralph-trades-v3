@@ -524,12 +524,13 @@ function FirmScoresCard({
   loading: boolean;
   winner: Winner;
 }) {
-  const FIRMS = ['apex', 'tradeify', 'bulenox', 'mffu'] as const;
+  const FIRMS = ['apex', 'tradeify', 'bulenox', 'mffu', 'lucid'] as const;
   const FIRM_LABELS: Record<string, string> = {
     apex: 'Apex',
     tradeify: 'Tradeify',
     bulenox: 'Bulenox',
     mffu: 'MFFU',
+    lucid: 'Lucid',
   };
 
   // Build lookup by firm

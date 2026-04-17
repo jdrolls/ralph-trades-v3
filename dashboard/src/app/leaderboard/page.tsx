@@ -535,6 +535,7 @@ export default function LeaderboardPage() {
               <option value="tradeify">Tradeify</option>
               <option value="bulenox">Bulenox</option>
               <option value="mffu">MFFU</option>
+              <option value="lucid">Lucid</option>
             </select>
             {selectedFirm !== 'apex' && (
               <span className="text-xs px-2 py-0.5 bg-yellow-500/20 text-yellow-400 rounded font-medium">
