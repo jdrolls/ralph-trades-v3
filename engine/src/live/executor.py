@@ -73,6 +73,7 @@ class LiveStrategy:
     current_position: int = 0
     daily_pnl: float = 0.0
     total_pnl: float = 0.0
+    unrealized_pnl: float = 0.0  # V4.1.14: refreshed each tick by _update_position_prices; used for daily_loss_limit check
     last_signal_time: Optional[datetime] = None
     last_trade_date: Optional[date] = None
 
@@ -1423,6 +1424,12 @@ class StrategyExecutor:
         """Update current prices and P&L for all open positions using IBKR market data."""
         from sqlalchemy import text
 
+        # V4.1.14: Reset unrealized P&L for all strategies before recomputing.
+        # This ensures closed positions don't leave stale unrealized values that
+        # would false-trigger the mid-session daily_loss_limit force-flatten.
+        for s in self.strategies:
+            s.unrealized_pnl = 0.0
+
         with get_db() as db:
             open_positions = db.execute(
                 text("""
@@ -1470,6 +1477,7 @@ class StrategyExecutor:
                     """),
                     {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
                 )
+            strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
 
     async def _check_fills_crosstrade(self) -> None:
         """Check CrossTrade positions via REST API for fill detection.
@@ -2134,6 +2142,46 @@ class StrategyExecutor:
                         sorted(_strategies_to_flatten),
                     )
 
+                # V4.1.14: Mid-session force-flatten when unrealized + realized P&L
+                # breaches daily_loss_limit. Without this, an open position accumulates
+                # unrealized losses all session without triggering the limit, since
+                # daily_pnl only increments on position close. Incident: strategy 33
+                # (bb_fade MNQ) lost $740.50 against a $700 limit on 2026-04-15.
+                for _s in list(self.strategies):
+                    if (
+                        _s.current_position != 0
+                        and _s.daily_loss_limit is not None
+                        and (_s.daily_pnl + _s.unrealized_pnl) <= -_s.daily_loss_limit
+                        and _s.id not in self._flatten_pending
+                    ):
+                        log.warning(
+                            "daily_loss_limit_unrealized_hit: strategy_id=%d "
+                            "daily_pnl=%.2f unrealized=%.2f limit=%.2f — flattening",
+                            _s.id, _s.daily_pnl, _s.unrealized_pnl, _s.daily_loss_limit,
+                        )
+                        _ct_instr = _s.live_instrument_id or _s.instrument_id
+                        self._flatten_pending.add(_s.id)
+                        try:
+                            if self.broker == "crosstrade":
+                                await self.ct_trader.flatten_position(_s.broker_account_name, _ct_instr)
+                                await asyncio.sleep(3)
+                            else:
+                                await self.trader.flatten_position(_s.tradovate_account_id, _s.contract_id)
+                            _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
+                            _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
+                            if _exit > 0:
+                                self._close_position(_s, _exit)
+                            _s.current_position = 0
+                            _s._last_entry_bar_time = None
+                            self._save_strategy_state(_s)
+                        except Exception as _e:
+                            log.error(
+                                "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
+                                _s.id, str(_e),
+                            )
+                        finally:
+                            self._flatten_pending.discard(_s.id)
+
                 for strategy in self.strategies:
                     # Check session
                     if strategy.session and not strategy.session.can_enter():
@@ -2209,7 +2257,7 @@ class StrategyExecutor:
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
                         current_position=strategy.current_position,
-                        daily_pnl=strategy.daily_pnl,
+                        daily_pnl=strategy.daily_pnl + strategy.unrealized_pnl,  # V4.1.14: include open position unrealized loss
                         total_pnl=strategy.total_pnl,
                         max_positions=strategy.max_positions,
                         daily_loss_limit=strategy.daily_loss_limit,
@@ -2481,7 +2529,7 @@ class StrategyExecutor:
                 try:
                     _et_tz = ZoneInfo("America/New_York")
                     _now_et = datetime.now(_et_tz)
-                    _in_session = 8 <= _now_et.hour < 18  # 8 AM - 6 PM ET covers all RTH + extended
+                    _in_session = 8 <= _now_et.hour < 16  # 8 AM - 4 PM ET (RTH only; after close bars go stale naturally)
                     if _in_session:
                         stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
                         if stale:
