@@ -2807,23 +2807,44 @@ app.get('/api/prop-farm/candidates', async (c) => {
   const offset = parseInt(c.req.query('offset') || '0');
 
   if (firm && firm !== 'apex') {
-    // Firm-specific scoring: join winner_firm_scores
+    // Firm-specific scoring: LEFT JOIN winner_firm_scores so unscored
+    // winners stay visible with firm_score_status='pending' instead of
+    // silently disappearing.
     const scoreCol = phase === 'pa' ? 'wfs.pa_score' : 'wfs.eval_score';
-    const candidates = await sql`
+    const candidates = await sql.unsafe(`
+      WITH latest_data AS (
+        SELECT MAX(data_end_timestamp) AS latest
+        FROM winner_firm_scores
+        WHERE firm = '${firm.replace(/'/g, "''")}'
+          AND error_message IS NULL
+      )
       SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
              w.apex_potential_score, w.apex_pass_rate,
              r.base_timeframe, r.contract_size, r.max_drawdown,
-             wfs.firm, wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
+             '${firm.replace(/'/g, "''")}' as firm,
+             wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
              wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_score as firm_pa_score,
              wfs.pa_survival_rate as firm_pa_survival_rate, wfs.pa_avg_cycles as firm_pa_avg_cycles,
-             wfs.contract_compatible as firm_compatible, wfs.scored_at as firm_scored_at
+             wfs.contract_compatible as firm_compatible, wfs.scored_at as firm_scored_at,
+             wfs.data_end_timestamp as firm_data_end, wfs.error_message as firm_error,
+             CASE
+               WHEN wfs.id IS NULL                        THEN 'pending'
+               WHEN wfs.error_message IS NOT NULL         THEN 'error'
+               WHEN wfs.contract_compatible = false       THEN 'incompatible'
+               WHEN (SELECT latest FROM latest_data) IS NOT NULL
+                    AND wfs.data_end_timestamp IS NOT NULL
+                    AND wfs.data_end_timestamp < (SELECT latest FROM latest_data) - interval '1 day'
+                                                          THEN 'stale'
+               ELSE 'scored'
+             END as firm_score_status
       FROM winners w
       JOIN runs r ON r.id = w.run_id
-      JOIN winner_firm_scores wfs ON wfs.winner_id = w.id AND wfs.firm = ${firm}
+      LEFT JOIN winner_firm_scores wfs
+        ON wfs.winner_id = w.id AND wfs.firm = '${firm.replace(/'/g, "''")}'
       WHERE w.status IN ('discovered', 'validated')
-      ORDER BY ${sql.unsafe(scoreCol)} DESC NULLS LAST
+      ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
-    `;
+    `);
     return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
   }
 
@@ -2922,6 +2943,77 @@ app.get('/api/categories/firm/:firm', async (c) => {
     console.error('Firm categories error:', error);
     return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
   }
+});
+
+// GET /api/firm-score/coverage - Coverage stats + last run telemetry
+// Used by dashboard header: "Scored X of Y winners (Z%)"
+app.get('/api/firm-score/coverage', async (c) => {
+  const totalRow = await sql`
+    SELECT COUNT(*)::int as total
+    FROM winners
+    WHERE status != 'archived' AND winner_mode IS NOT NULL
+  `;
+  const total = totalRow[0]?.total || 0;
+
+  const byFirm = await sql`
+    WITH latest_data AS (
+      SELECT firm, MAX(data_end_timestamp) AS latest
+      FROM winner_firm_scores
+      WHERE error_message IS NULL
+      GROUP BY firm
+    )
+    SELECT
+      wfs.firm,
+      wfs.account_size,
+      COUNT(*)::int as scored,
+      COUNT(*) FILTER (WHERE wfs.error_message IS NOT NULL)::int as errors,
+      COUNT(*) FILTER (WHERE wfs.contract_compatible = false)::int as incompatible,
+      COUNT(*) FILTER (
+        WHERE ld.latest IS NOT NULL
+          AND wfs.data_end_timestamp IS NOT NULL
+          AND wfs.data_end_timestamp < ld.latest - interval '1 day'
+      )::int as stale,
+      MAX(wfs.scored_at) as last_scored
+    FROM winner_firm_scores wfs
+    LEFT JOIN latest_data ld ON ld.firm = wfs.firm
+    GROUP BY wfs.firm, wfs.account_size
+    ORDER BY wfs.firm, wfs.account_size
+  `;
+
+  const lastRun = await sql`
+    SELECT id, started_at, finished_at, scored, errors, skipped,
+           time_budget_hit, unscored_remaining, run_mode,
+           EXTRACT(EPOCH FROM (finished_at - started_at))/60 as duration_min
+    FROM firm_score_runs
+    WHERE finished_at IS NOT NULL
+    ORDER BY started_at DESC
+    LIMIT 1
+  `;
+
+  const recentRuns = await sql`
+    SELECT started_at, scored, errors, unscored_remaining, run_mode
+    FROM firm_score_runs
+    WHERE finished_at IS NOT NULL
+    ORDER BY started_at DESC
+    LIMIT 14
+  `;
+
+  return c.json({
+    total_active_winners: total,
+    by_firm: byFirm.map((r: any) => ({
+      firm: r.firm,
+      account_size: r.account_size,
+      scored: r.scored,
+      errors: r.errors,
+      incompatible: r.incompatible,
+      stale: r.stale,
+      pending: Math.max(total - r.scored, 0),
+      coverage_pct: total > 0 ? +(r.scored * 100 / total).toFixed(1) : 0,
+      last_scored: r.last_scored,
+    })),
+    last_run: lastRun[0] || null,
+    recent_runs: recentRuns,
+  });
 });
 
 // GET /api/winners/:id/firm-scores - All firm scores for a winner

@@ -602,6 +602,8 @@ export const api = {
       `/api/prop-farm/candidates?${searchParams}`
     );
   },
+  firmScoreCoverage: () =>
+    fetchAPI<FirmScoreCoverage>('/api/firm-score/coverage'),
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -963,4 +965,41 @@ export interface PropFarmCandidate {
   firm_pa_avg_cycles?: number | null;
   firm_compatible?: boolean;
   firm_scored_at?: string | null;
+  firm_data_end?: string | null;
+  firm_error?: string | null;
+  firm_score_status?: 'pending' | 'scored' | 'stale' | 'error' | 'incompatible';
+}
+
+export interface FirmScoreCoverage {
+  total_active_winners: number;
+  by_firm: Array<{
+    firm: string;
+    account_size: number;
+    scored: number;
+    pending: number;
+    stale: number;
+    errors: number;
+    incompatible: number;
+    coverage_pct: number;
+    last_scored: string | null;
+  }>;
+  last_run: {
+    id: number;
+    started_at: string;
+    finished_at: string;
+    scored: number;
+    errors: number;
+    skipped: number;
+    time_budget_hit: boolean;
+    unscored_remaining: number;
+    run_mode: string;
+    duration_min: number;
+  } | null;
+  recent_runs: Array<{
+    started_at: string;
+    scored: number;
+    errors: number;
+    unscored_remaining: number;
+    run_mode: string;
+  }>;
 }

@@ -2,7 +2,7 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate } from '@/lib/api';
+import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate, FirmScoreCoverage } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
@@ -89,6 +89,7 @@ export default function LeaderboardPage() {
   const [firmTotal, setFirmTotal] = useState(0);
   const [firmCategories, setFirmCategories] = useState<any[]>([]);
   const [firmCategoriesTotal, setFirmCategoriesTotal] = useState(0);
+  const [firmCoverage, setFirmCoverage] = useState<FirmScoreCoverage | null>(null);
 
   // Individual view state
   const [winners, setWinners] = useState<LeaderboardEntry[]>([]);
@@ -209,6 +210,18 @@ export default function LeaderboardPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  // Fetch firm-score coverage when a non-Apex firm is selected
+  useEffect(() => {
+    if (selectedFirm === 'apex') {
+      setFirmCoverage(null);
+      return;
+    }
+    api.firmScoreCoverage().then(setFirmCoverage).catch((err) => {
+      console.error('firm coverage failed', err);
+      setFirmCoverage(null);
+    });
+  }, [selectedFirm]);
 
   // Reset page when view mode changes
   useEffect(() => {
@@ -774,6 +787,48 @@ export default function LeaderboardPage() {
         </>
       ) : selectedFirm !== 'apex' ? (
         /* Firm-specific candidates table */
+        <>
+        {/* Coverage header — shows how much of the winner universe has been
+            scored for this firm at each account size. */}
+        {firmCoverage && (
+          (() => {
+            const rows = firmCoverage.by_firm.filter((r) => r.firm === selectedFirm);
+            if (rows.length === 0) return (
+              <div className="bg-ralph-card border border-ralph-border rounded-lg px-4 py-3 text-sm text-ralph-muted">
+                No {selectedFirm.toUpperCase()} scores yet — backfill in progress. Unscored winners appear below with status <b className="text-yellow-400">Pending</b>.
+              </div>
+            );
+            const total = firmCoverage.total_active_winners;
+            const lr = firmCoverage.last_run;
+            return (
+              <div className="bg-ralph-card border border-ralph-border rounded-lg px-4 py-3 flex flex-wrap items-center gap-4">
+                <span className="text-sm text-ralph-muted">
+                  <span className="text-ralph-text font-medium">{selectedFirm.toUpperCase()}</span> coverage across <span className="font-mono">{total.toLocaleString()}</span> active winners:
+                </span>
+                {rows.map((r) => (
+                  <span key={`${r.firm}-${r.account_size}`} className="text-sm">
+                    <span className="text-ralph-muted">${r.account_size.toLocaleString()}:</span>{' '}
+                    <span className="font-mono text-ralph-text">{r.scored.toLocaleString()}</span>
+                    <span className="text-ralph-muted">/</span>
+                    <span className="font-mono text-ralph-muted">{total.toLocaleString()}</span>{' '}
+                    <span className={r.coverage_pct >= 95 ? 'text-green-400' : r.coverage_pct >= 50 ? 'text-yellow-400' : 'text-red-400'}>
+                      ({r.coverage_pct}%)
+                    </span>
+                    {r.stale > 0 && <span className="text-orange-400 ml-1">· {r.stale} stale</span>}
+                    {r.errors > 0 && <span className="text-red-400 ml-1">· {r.errors} err</span>}
+                  </span>
+                ))}
+                {lr && (
+                  <span className="text-xs text-ralph-muted ml-auto">
+                    Last sweep: {new Date(lr.started_at).toLocaleString()} ·{' '}
+                    {lr.scored} scored · {lr.unscored_remaining?.toLocaleString() ?? '?'} remaining
+                    {lr.time_budget_hit && <span className="text-yellow-400 ml-1">(time cap hit)</span>}
+                  </span>
+                )}
+              </div>
+            );
+          })()
+        )}
         <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
           <table className="w-full text-sm">
             <thead>
@@ -792,12 +847,13 @@ export default function LeaderboardPage() {
                 <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Pass Rate</th>
                 <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Avg Days</th>
                 <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Compatible</th>
+                <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Status</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={10} className="text-center py-12 text-ralph-muted">
+                  <td colSpan={11} className="text-center py-12 text-ralph-muted">
                     <div className="flex items-center justify-center gap-2">
                       <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
                       Loading firm scores...
@@ -806,8 +862,8 @@ export default function LeaderboardPage() {
                 </tr>
               ) : firmCandidates.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="text-center py-12 text-ralph-muted">
-                    No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet
+                  <td colSpan={11} className="text-center py-12 text-ralph-muted">
+                    No winners found
                   </td>
                 </tr>
               ) : (
@@ -865,6 +921,27 @@ export default function LeaderboardPage() {
                         <span className="text-ralph-muted/50">-</span>
                       )}
                     </td>
+                    <td className="px-4 py-3 text-center">
+                      {(() => {
+                        const s = c.firm_score_status ?? 'pending';
+                        const classes: Record<string, string> = {
+                          scored: 'bg-green-500/20 text-green-400 border-green-500/30',
+                          pending: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
+                          stale: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+                          error: 'bg-red-500/20 text-red-400 border-red-500/30',
+                          incompatible: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+                        };
+                        const label = s.charAt(0).toUpperCase() + s.slice(1);
+                        return (
+                          <span
+                            title={c.firm_error || (s === 'stale' ? 'Scored against older data' : '')}
+                            className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${classes[s] || classes.pending}`}
+                          >
+                            {label}
+                          </span>
+                        );
+                      })()}
+                    </td>
                   </tr>
                 ))
               )}
@@ -896,6 +973,7 @@ export default function LeaderboardPage() {
             </div>
           )}
         </div>
+        </>
       ) : (
         <DataTable
           data={winners}

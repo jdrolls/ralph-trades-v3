@@ -1,0 +1,423 @@
+#!/usr/bin/env python3
+"""
+Firm Score Worker — PRD 06
+
+Nightly sweep (and one-time backfill) that keeps winner_firm_scores fresh
+for every non-archived winner × every configured firm × every account size.
+
+Priority order:
+  1. Unscored rows (winner has no row for a firm/size pair yet)
+  2. Version mismatch (score_version < CURRENT_SCORE_VERSION)
+  3. Stale data (data_end_timestamp < latest bar - 1 day)
+
+Batched: loads data + backtests ONCE per winner, then runs firm-specific
+eval/PA sims per (firm, size). Shared backtest cuts per-op cost ~6x vs.
+score_winner_for_firm() called serially.
+
+CPU-polite: wrap via scripts/run-firm-score.sh with nice + ionice.
+
+Usage:
+    python scripts/firm_score_worker.py \
+        --max-hours 4 \
+        --account-sizes 50000,100000 \
+        [--firm tradeify]
+        [--run-mode nightly|backfill|manual]
+        [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Iterable
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
+
+from sqlalchemy import text
+
+from src.database.connection import get_db
+from src.core.firm_configs import (
+    ALL_FIRM_CONFIGS,
+    CURRENT_SCORE_VERSION,
+    get_firm_config,
+    score_winner_all_firms_batched,
+)
+
+
+DEFAULT_ACCOUNT_SIZES = [50000, 100000]
+STALE_DATA_THRESHOLD_DAYS = 1  # Re-score if data_end older than latest - N days
+DEFAULT_MAX_HOURS = 4.0
+
+
+def latest_data_date() -> datetime | None:
+    """Proxy for 'how fresh is the backtester's input data.'
+
+    engine/data/daily_bars/ gets a new YYYYMMDD_SYMBOL.parquet after every
+    session close, so max filename date is a cheap freshness signal that
+    does not require loading any data.
+    """
+    daily_dir = Path(__file__).resolve().parent.parent / "engine" / "data" / "daily_bars"
+    if not daily_dir.exists():
+        return None
+    max_d = None
+    for p in daily_dir.glob("*.parquet"):
+        try:
+            d = datetime.strptime(p.name.split("_", 1)[0], "%Y%m%d")
+        except (ValueError, IndexError):
+            continue
+        if max_d is None or d > max_d:
+            max_d = d
+    return max_d
+
+
+def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tuple[str, int]]:
+    """Keep only (firm, size) pairs that actually exist in ALL_FIRM_CONFIGS."""
+    pairs = []
+    for f in firms:
+        accounts = ALL_FIRM_CONFIGS.get(f, {})
+        for s in account_sizes:
+            if s in accounts:
+                pairs.append((f, s))
+    return pairs
+
+
+def build_priority_queue(
+    db, firms: list[str], account_sizes: list[int],
+    latest_bar_date: datetime | None,
+) -> list[tuple[str, str, int, int]]:
+    """Return list of (winner_id, firm, account_size, priority) needing work.
+
+    priority: 0=unscored, 1=version mismatch, 2=stale data
+    """
+    stale_cutoff = None
+    if latest_bar_date is not None:
+        stale_cutoff = latest_bar_date - timedelta(days=STALE_DATA_THRESHOLD_DAYS)
+
+    # Build the cross-join of (winner × firm × size) we ought to have,
+    # then LEFT JOIN to find what's missing / stale / version-mismatched.
+    # NOTE: SQLAlchemy text() gets confused mixing :name binds with ::cast
+    #       syntax, so we format stale_cutoff literally (as a safe SQL
+    #       literal or NULL) instead of binding it.
+    stale_sql = (
+        f"'{stale_cutoff.strftime('%Y-%m-%d %H:%M:%S')}'::timestamp"
+        if stale_cutoff is not None else "NULL::timestamp"
+    )
+
+    # Build valid (firm, size) pairs as a VALUES list so we don't cross-join
+    # impossible combos (e.g., MFFU has 50K only; Tradeify has 50K+100K).
+    pairs = valid_firm_size_pairs(firms, account_sizes)
+    if not pairs:
+        return []
+    pair_values_sql = ",\n                ".join(
+        f"('{f}', {s})" for f, s in pairs
+    )
+
+    sql = f"""
+        WITH winner_list AS (
+            SELECT w.id::text AS winner_id, w.apex_potential_score
+            FROM winners w
+            WHERE w.status != 'archived'
+              AND w.winner_mode IS NOT NULL
+        ),
+        firm_sizes AS (
+            SELECT firm, account_size FROM (VALUES
+                {pair_values_sql}
+            ) AS fs(firm, account_size)
+        ),
+        needed AS (
+            SELECT wl.winner_id, fs.firm, fs.account_size, wl.apex_potential_score
+            FROM winner_list wl
+            CROSS JOIN firm_sizes fs
+        )
+        SELECT n.winner_id, n.firm, n.account_size,
+               CASE
+                 WHEN wfs.id IS NULL THEN 0
+                 WHEN wfs.score_version < :current_version THEN 1
+                 WHEN {stale_sql} IS NOT NULL
+                      AND wfs.data_end_timestamp IS NOT NULL
+                      AND wfs.data_end_timestamp < {stale_sql} THEN 2
+                 ELSE -1
+               END AS priority,
+               n.apex_potential_score
+        FROM needed n
+        LEFT JOIN winner_firm_scores wfs
+          ON wfs.winner_id::text = n.winner_id
+         AND wfs.firm = n.firm
+         AND wfs.account_size = n.account_size
+        WHERE
+          wfs.id IS NULL
+          OR wfs.score_version < :current_version
+          OR ({stale_sql} IS NOT NULL
+              AND wfs.data_end_timestamp IS NOT NULL
+              AND wfs.data_end_timestamp < {stale_sql})
+        ORDER BY priority ASC, n.apex_potential_score DESC NULLS LAST
+    """
+
+    rows = db.execute(text(sql), {
+        "current_version": CURRENT_SCORE_VERSION,
+    }).fetchall()
+
+    return [(r[0], r[1], r[2], int(r[3])) for r in rows]
+
+
+def upsert_score(
+    db, winner_id: str, firm: str, account_size: int,
+    result: dict, data_end_ts, duration_ms: int,
+):
+    """Upsert one (winner, firm, size) row with full metadata."""
+    if result.get("error") and "contract_compatible" not in result:
+        # Pure error — preserve any existing score row; record the error only
+        db.execute(text("""
+            INSERT INTO winner_firm_scores
+                (winner_id, firm, account_size, contract_compatible,
+                 error_message, score_version, scoring_duration_ms, scored_at)
+            VALUES
+                (:wid, :firm, :acct, false, :err, :ver, :dur, NOW())
+            ON CONFLICT (winner_id, firm, account_size)
+            DO UPDATE SET
+                error_message = EXCLUDED.error_message,
+                score_version = EXCLUDED.score_version,
+                scoring_duration_ms = EXCLUDED.scoring_duration_ms,
+                scored_at = NOW()
+        """), {
+            "wid": winner_id, "firm": firm, "acct": account_size,
+            "err": str(result["error"])[:500],
+            "ver": CURRENT_SCORE_VERSION, "dur": duration_ms,
+        })
+        return
+
+    db.execute(text("""
+        INSERT INTO winner_firm_scores
+            (winner_id, firm, account_size, eval_pass_rate, eval_avg_days,
+             eval_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
+             pa_score, contract_compatible, data_end_timestamp,
+             score_version, error_message, scoring_duration_ms, scored_at)
+        VALUES
+            (:wid, :firm, :acct, :epr, :ead, :es, :psr, :pac, :pae, :ps,
+             :cc, :det, :ver, NULL, :dur, NOW())
+        ON CONFLICT (winner_id, firm, account_size)
+        DO UPDATE SET
+            eval_pass_rate = EXCLUDED.eval_pass_rate,
+            eval_avg_days = EXCLUDED.eval_avg_days,
+            eval_score = EXCLUDED.eval_score,
+            pa_survival_rate = EXCLUDED.pa_survival_rate,
+            pa_avg_cycles = EXCLUDED.pa_avg_cycles,
+            pa_avg_extracted = EXCLUDED.pa_avg_extracted,
+            pa_score = EXCLUDED.pa_score,
+            contract_compatible = EXCLUDED.contract_compatible,
+            data_end_timestamp = EXCLUDED.data_end_timestamp,
+            score_version = EXCLUDED.score_version,
+            error_message = NULL,
+            scoring_duration_ms = EXCLUDED.scoring_duration_ms,
+            scored_at = NOW()
+    """), {
+        "wid": winner_id, "firm": firm, "acct": account_size,
+        "epr": result["eval_pass_rate"], "ead": result["eval_avg_days"],
+        "es": result["eval_score"], "psr": result["pa_survival_rate"],
+        "pac": result["pa_avg_cycles"], "pae": result["pa_avg_extracted"],
+        "ps": result["pa_score"], "cc": bool(result["contract_compatible"]),
+        "det": data_end_ts, "ver": CURRENT_SCORE_VERSION, "dur": duration_ms,
+    })
+
+
+def main():
+    p = argparse.ArgumentParser(description="Nightly firm-score sweep")
+    p.add_argument("--max-hours", type=float, default=DEFAULT_MAX_HOURS,
+                   help=f"Wall-clock cap in hours (default {DEFAULT_MAX_HOURS})")
+    p.add_argument("--account-sizes", type=str,
+                   default=",".join(str(s) for s in DEFAULT_ACCOUNT_SIZES),
+                   help="Comma-separated account sizes")
+    p.add_argument("--firm", type=str, default=None,
+                   help="Single firm only (default: all configured)")
+    p.add_argument("--run-mode", type=str, default="nightly",
+                   choices=["nightly", "backfill", "manual"])
+    p.add_argument("--dry-run", action="store_true",
+                   help="Score but don't persist")
+    p.add_argument("--limit", type=int, default=0,
+                   help="Cap total winners processed (0 = no cap)")
+    args = p.parse_args()
+
+    sizes = [int(s) for s in args.account_sizes.split(",") if s.strip()]
+    if args.firm:
+        if args.firm.lower() not in ALL_FIRM_CONFIGS:
+            print(f"ERROR: unknown firm {args.firm!r}. Known: {list(ALL_FIRM_CONFIGS)}")
+            sys.exit(1)
+        firms = [args.firm.lower()]
+    else:
+        firms = sorted(ALL_FIRM_CONFIGS.keys())
+
+    # Validate firm × size combos
+    for f in firms:
+        for s in sizes:
+            try:
+                get_firm_config(f, s)
+            except KeyError as e:
+                print(f"WARN: {e}")
+
+    deadline = time.monotonic() + args.max_hours * 3600
+
+    data_end_date = latest_data_date()
+    print(f"Run mode: {args.run_mode}")
+    print(f"Firms: {firms}")
+    print(f"Account sizes: {sizes}")
+    print(f"Latest data date (from daily_bars): {data_end_date}")
+    print(f"Max hours: {args.max_hours}")
+    print(f"Score version: {CURRENT_SCORE_VERSION}")
+    print()
+
+    run_id = None
+    started_at = datetime.now()
+
+    with get_db() as db:
+        if not args.dry_run:
+            result = db.execute(text("""
+                INSERT INTO firm_score_runs (started_at, run_mode, data_end_timestamp)
+                VALUES (:s, :m, :d)
+                RETURNING id
+            """), {"s": started_at, "m": args.run_mode, "d": data_end_date})
+            run_id = result.scalar()
+            db.commit()
+
+        queue = build_priority_queue(db, firms, sizes, data_end_date)
+        total_needed = len(queue)
+        print(f"Queue: {total_needed} (winner × firm × size) slots need scoring")
+        if total_needed == 0:
+            print("Nothing to do. Exiting.")
+            if run_id:
+                db.execute(text("""
+                    UPDATE firm_score_runs
+                    SET finished_at = NOW(), scored = 0, errors = 0,
+                        skipped = 0, unscored_remaining = 0,
+                        time_budget_hit = false
+                    WHERE id = :r
+                """), {"r": run_id})
+                db.commit()
+            return
+
+        # Group queue by winner so we batch all (firm, size) for one winner
+        from collections import defaultdict
+        by_winner: dict[str, list[tuple[str, int]]] = defaultdict(list)
+        winner_order: list[str] = []
+        for winner_id, firm, size, _prio in queue:
+            if winner_id not in by_winner:
+                winner_order.append(winner_id)
+            by_winner[winner_id].append((firm, size))
+
+        print(f"Grouped into {len(winner_order)} unique winners")
+        print()
+
+        scored = 0
+        errors = 0
+        skipped = 0
+        time_budget_hit = False
+        processed_winners = 0
+
+        for winner_id in winner_order:
+            if time.monotonic() >= deadline:
+                time_budget_hit = True
+                print(f"\n[TIME CAP] {args.max_hours}h reached; stopping")
+                break
+
+            if args.limit and processed_winners >= args.limit:
+                print(f"\n[LIMIT] --limit {args.limit} reached; stopping")
+                break
+
+            pairs = by_winner[winner_id]
+            wid_short = winner_id[:8]
+            print(f"[{processed_winners+1}/{len(winner_order)}] {wid_short}"
+                  f" — {len(pairs)} slot(s): {pairs}")
+
+            t0 = time.time()
+            try:
+                batch = score_winner_all_firms_batched(winner_id, pairs, db)
+            except Exception as e:
+                print(f"  BATCH ERROR: {e}")
+                errors += len(pairs)
+                for firm, size in pairs:
+                    if not args.dry_run:
+                        try:
+                            upsert_score(
+                                db, winner_id, firm, size,
+                                {"error": str(e)[:500]}, None, 0,
+                            )
+                        except Exception as ue:
+                            print(f"    upsert-on-error failed: {ue}")
+                if not args.dry_run:
+                    db.commit()
+                processed_winners += 1
+                continue
+
+            meta = batch.pop("__meta__", {})
+            data_end_ts = meta.get("data_end_timestamp")
+            elapsed_ms = int((time.time() - t0) * 1000)
+            per_pair_ms = elapsed_ms // max(len(pairs), 1)
+
+            for (firm, size) in pairs:
+                result = batch.get((firm, size), {"error": "missing from batch"})
+                if result.get("error") is not None:
+                    errors += 1
+                    print(f"  {firm}/{size}: ERROR - {result['error']}")
+                else:
+                    scored += 1
+                    compat = result["contract_compatible"]
+                    tag = "" if compat else " [incompat]"
+                    print(f"  {firm}/{size}: eval={result['eval_pass_rate']*100:.0f}%"
+                          f" (score={result['eval_score']:.1f})"
+                          f" pa_surv={result['pa_survival_rate']*100:.0f}%"
+                          f" pa_score={result['pa_score']:.1f}{tag}")
+
+                if not args.dry_run:
+                    try:
+                        upsert_score(
+                            db, winner_id, firm, size,
+                            result, data_end_ts, per_pair_ms,
+                        )
+                    except Exception as e:
+                        print(f"    upsert failed: {e}")
+
+            if not args.dry_run:
+                try:
+                    db.commit()
+                except Exception as e:
+                    print(f"  commit failed: {e}")
+
+            processed_winners += 1
+            print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
+
+        finished_at = datetime.now()
+
+        # Close telemetry row
+        remaining = max(total_needed - (scored + errors), 0)
+        if run_id:
+            db.execute(text("""
+                UPDATE firm_score_runs
+                SET finished_at = :f, scored = :s, errors = :e,
+                    skipped = :sk, unscored_remaining = :r,
+                    time_budget_hit = :t
+                WHERE id = :id
+            """), {
+                "f": finished_at, "s": scored, "e": errors,
+                "sk": skipped, "r": remaining, "t": time_budget_hit,
+                "id": run_id,
+            })
+            db.commit()
+
+        print()
+        print("=" * 60)
+        print(f"RUN SUMMARY ({args.run_mode})")
+        print("=" * 60)
+        print(f"  Duration:        {(finished_at - started_at).total_seconds()/60:.1f} min")
+        print(f"  Winners:         {processed_winners}/{len(winner_order)}")
+        print(f"  Scored:          {scored}")
+        print(f"  Errors:          {errors}")
+        print(f"  Time cap hit:    {time_budget_hit}")
+        print(f"  Slots remaining: {remaining}")
+        if args.dry_run:
+            print("  (dry-run — no changes persisted)")
+
+
+if __name__ == "__main__":
+    main()

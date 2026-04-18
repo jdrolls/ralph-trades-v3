@@ -39,6 +39,15 @@ from src.core.apex import (
 
 
 # ==============================================================================
+# Score versioning
+# ==============================================================================
+# Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
+# scoring math changes. The nightly sweep re-scores rows where
+# score_version < CURRENT_SCORE_VERSION.
+CURRENT_SCORE_VERSION = 1
+
+
+# ==============================================================================
 # FirmConfig — extends ApexAccountConfig with firm-specific fields
 # ==============================================================================
 
@@ -752,3 +761,209 @@ def score_winner_for_firm(
         "apex_score": apex_score,
         "winner_mode": winner_mode,
     }
+
+
+# ==============================================================================
+# Batched scoring — share data load + backtest across firms × account sizes
+# ==============================================================================
+
+def score_winner_all_firms_batched(
+    winner_id: str,
+    firm_size_pairs: list,  # [(firm, account_size), ...]
+    db_session,
+) -> dict:
+    """Score a winner against many (firm, account_size) pairs with a shared
+    backtest. The expensive work (data load, signal generation, backtest) runs
+    once; per-pair work is just the eval/PA Numba sims.
+
+    Returns: {(firm, account_size): result_dict}, plus a special key
+    "__meta__": {"data_end_timestamp": Timestamp, "trade_count": int}.
+    """
+    from sqlalchemy import text
+    from src.data.loader import DataLoader
+    from src.strategies import get_strategy
+    from src.backtest.vectorized import VectorizedBacktester
+    from src.config import SLIPPAGE_TIERS
+
+    results = {}
+
+    # Resolve firm configs up front so an unknown firm errors immediately
+    configs = {}
+    for firm, size in firm_size_pairs:
+        try:
+            configs[(firm, size)] = get_firm_config(firm, size)
+        except KeyError as e:
+            results[(firm, size)] = {"error": str(e)}
+    valid_pairs = [p for p in firm_size_pairs if p in configs]
+    if not valid_pairs:
+        return results
+
+    # Load winner
+    row = db_session.execute(
+        text("""
+            SELECT w.strategy_type_id, w.instrument_id, w.parameters,
+                   w.apex_potential_score, w.winner_mode
+            FROM winners w
+            WHERE w.id = :wid
+        """),
+        {"wid": winner_id},
+    ).fetchone()
+    if row is None:
+        for p in valid_pairs:
+            results[p] = {"error": f"Winner {winner_id} not found"}
+        return results
+
+    strategy_type_id = row[0]
+    instrument_id = row[1]
+    params = row[2] if isinstance(row[2], dict) else {}
+    apex_score = float(row[3] or 0)
+    winner_mode = row[4] or "eval"
+    base_symbol = instrument_id.split(".")[0]
+    contract_size = float(params.get("contract_size", 1.0))
+
+    # Instrument config for backtester
+    apex_cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base_symbol, {})
+    if not apex_cfg:
+        for p in valid_pairs:
+            results[p] = {"error": f"No instrument config for {base_symbol}"}
+        return results
+
+    inst_config = {
+        "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
+        "point_value": apex_cfg["point_value"],
+        "fee": apex_cfg["fee"],
+        "slippage_eta": SLIPPAGE_TIERS.get("standard", 0.1),
+    }
+
+    # Load strategy
+    try:
+        strategy = get_strategy(strategy_type_id)
+    except ValueError as e:
+        for p in valid_pairs:
+            results[p] = {"error": str(e)}
+        return results
+
+    # Load data + backtest ONCE
+    loader = DataLoader()
+    params_copy = params.copy()
+    params_copy.pop("contract_size", None)
+
+    base_tf = params_copy.get("base_timeframe", "1m")
+    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
+    try:
+        if is_mtf or base_tf != "1m":
+            tfs = list(set((strategy.required_timeframes if is_mtf else [base_tf]) + ["1m"]))
+            data = loader.get_multi_timeframe_data(base_symbol, tfs)
+            df_1m = data.get("1m", pd.DataFrame())
+        else:
+            df_1m = loader.get_data(base_symbol)
+            data = df_1m
+    except Exception as e:
+        for p in valid_pairs:
+            results[p] = {"error": f"Data load: {e}"}
+        return results
+
+    if df_1m is None or df_1m.empty:
+        for p in valid_pairs:
+            results[p] = {"error": f"No data for {base_symbol}"}
+        return results
+
+    data_end_timestamp = df_1m.index.max()
+
+    try:
+        signals = strategy.generate_signals(data, params_copy)
+    except Exception as e:
+        for p in valid_pairs:
+            results[p] = {"error": f"Signal gen: {e}"}
+        return results
+
+    if len(signals) != len(df_1m):
+        signals = signals.reindex(df_1m.index, fill_value=False)
+
+    tp_ticks = int(params.get("tp_ticks", 40))
+    sl_ticks = int(params.get("sl_ticks", 20))
+    bt = VectorizedBacktester(inst_config)
+    try:
+        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+    except Exception as e:
+        for p in valid_pairs:
+            results[p] = {"error": f"Backtest: {e}"}
+        return results
+
+    if trades_df is None or trades_df.empty:
+        empty = {
+            "error": None,
+            "contract_compatible": True,
+            "eval_pass_rate": 0.0, "eval_avg_days": 0.0, "eval_score": 0.0,
+            "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
+            "pa_avg_extracted": 0.0, "pa_score": 0.0,
+            "apex_score": apex_score, "winner_mode": winner_mode,
+        }
+        for p in valid_pairs:
+            results[p] = dict(empty)
+        results["__meta__"] = {
+            "data_end_timestamp": data_end_timestamp, "trade_count": 0,
+        }
+        return results
+
+    # Scale trades once by the winner's contract_size
+    if contract_size != 1.0:
+        trades_df = trades_df.copy()
+        trades_df["Profit"] = trades_df["Profit"] * contract_size
+        if "MAE" in trades_df.columns:
+            trades_df["MAE"] = trades_df["MAE"] * contract_size
+
+    market_edge = calculate_market_edge(trades_df)
+
+    # Per (firm, size): check compatibility, then run eval + PA sims
+    for (firm, size) in valid_pairs:
+        firm_config = configs[(firm, size)]
+        compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
+
+        if not compatible:
+            results[(firm, size)] = {
+                "error": None,
+                "contract_compatible": False,
+                "eval_pass_rate": 0.0, "eval_avg_days": 0.0, "eval_score": 0.0,
+                "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
+                "pa_avg_extracted": 0.0, "pa_score": 0.0,
+                "apex_score": apex_score, "winner_mode": winner_mode,
+            }
+            continue
+
+        try:
+            eval_result = run_eval_sim_firm(trades_df, instrument_id, firm_config, lookback_days=90)
+            pa_result = run_pa_sim_firm(
+                trades_df, instrument_id, firm_config,
+                strategy_contracts=contract_size, lookback_days=90,
+            )
+            eval_score = score_for_eval(
+                {"pass_rate_90d": eval_result["pass_rate"],
+                 "avg_days_to_pass": eval_result["avg_days_to_pass"]},
+                market_edge,
+            )
+            pa_score_val = score_for_pa(
+                {"survival_rate_90d": pa_result["survival_rate"],
+                 "avg_total_extracted": pa_result["avg_total_extracted"]},
+            )
+            results[(firm, size)] = {
+                "error": None,
+                "contract_compatible": True,
+                "eval_pass_rate": eval_result["pass_rate"],
+                "eval_avg_days": eval_result["avg_days_to_pass"],
+                "eval_score": eval_score,
+                "pa_survival_rate": pa_result["survival_rate"],
+                "pa_avg_cycles": pa_result["avg_payout_cycles"],
+                "pa_avg_extracted": pa_result["avg_total_extracted"],
+                "pa_score": pa_score_val,
+                "apex_score": apex_score,
+                "winner_mode": winner_mode,
+            }
+        except Exception as e:
+            results[(firm, size)] = {"error": f"Sim: {e}"}
+
+    results["__meta__"] = {
+        "data_end_timestamp": data_end_timestamp,
+        "trade_count": int(len(trades_df)),
+    }
+    return results

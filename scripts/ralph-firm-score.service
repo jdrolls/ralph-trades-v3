@@ -1,0 +1,25 @@
+[Unit]
+Description=Ralph multi-firm winner scoring (nightly sweep)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
+# can silently fail to expose POSTGRES_* to child processes.
+Environment=POSTGRES_HOST=localhost
+Environment=POSTGRES_PORT=5432
+Environment=POSTGRES_USER=ralph
+Environment=POSTGRES_PASSWORD=ralph
+Environment=POSTGRES_DB=ralph
+Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+# Wrapper applies nice + ionice for CPU politeness
+ExecStart=/home/administrator/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly
+# Hard ceiling: never run longer than 5 hours even if --max-hours slips
+TimeoutStartSec=18000
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
