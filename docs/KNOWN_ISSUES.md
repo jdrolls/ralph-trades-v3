@@ -107,6 +107,34 @@ CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refr
 
 ## Fixed Issues
 
+### Compound Outage: ExecStartPre Self-Kill + CrossTrade CLOSE-WAIT + IBKR Exit Fallback (V4.1.14)
+
+**Status:** FIXED (2026-04-17)
+
+**Symptom:** Multiple seemingly-unrelated failures on the same Friday:
+1. Alpha Monk strategy 56 (donchian CL) leaderboard showed $5,170 P&L on its first trade; actual NT copytrader fill was ~$500
+2. Live executor stopped firing new orders at 14:49 ET (~71 min before close); no Telegram alerts after that point
+3. 14 "ORPHANED POSITION" Telegram alerts fired at session close; manual NT flatten required
+4. Weekend refresh at 22:00 UTC failed with exit 143 (SIGTERM) → tried to restart ralph-engine → engine entered 83+ restart crash loop
+
+**Root Causes (five independent bugs):**
+
+1. **`pkill -f "src.coordinator"` in ExecStartPre bash wrapper** — the bash process's own `/proc/PID/cmdline` contained the literal string `src.coordinator`, so `pkill -f` matched and SIGTERM'd its own parent. Every start retry killed itself.
+2. **CrossTrade HTTPS socket in CLOSE-WAIT for hours** — httpx pool kept dead keepalive connection after silent Cloudflare-side close. All subsequent order/flatten API calls hung or failed.
+3. **`StandardOutput=append:/path` in `ralph-live.service` left stdout FD orphaned** — an external file replacement at ~12:07 UTC Apr 17 meant Python kept writing to a deleted inode for 16+ hours. Zero log visibility when the CrossTrade issue manifested.
+4. **`_compute_bracket_exit_price` trusted IBKR fallback even when IBKR was clearly wrong** — IBKR 1m close returned 80.2 for CL when market was 83.27 (stale/bad bar). 50-tick sanity check rejected the correct computed TP (82.535) because |82.535 - 80.2| > 0.5, so the bogus IBKR value was stored → phantom $5,170 P&L.
+5. **Weekend refresh `TimeoutStartSec=21600` (6h) fired mid-refresh** at exactly 04:00 UTC, SIGTERM'd the script.
+
+**Fixes:**
+- `scripts/cleanup-stray-coordinators.sh` — new script, invoked by path; pattern never appears in shell argv. `ralph-engine.service` ExecStartPre updated to call it.
+- `engine/src/crosstrade/client.py` — `httpx.Limits(keepalive_expiry=30)` + `_recycle_client()` on any `ConnectError/ReadTimeout/RemoteProtocolError/ReadError/WriteError`. Dead sockets flushed from pool on first failure.
+- `/etc/systemd/system/ralph-live.service` — `StandardOutput=journal` + `StandardError=journal`. Logs via `journalctl -u ralph-live`.
+- `engine/src/live/executor.py:_compute_bracket_exit_price` — additional sanity check: if `|ibkr_close - entry| > max(tp_ticks, sl_ticks) × 10 ticks`, reject IBKR fallback and use computed bracket exit.
+- `~/.config/systemd/user/ralph-weekend-refresh.service` — `TimeoutStartSec=43200` (12h). Internal bash `timeout` values raised: backfill 14400 → 21600 (6h), bulk refresh 18000 → 36000 (10h).
+- Position 681 `realized_pnl` manually corrected from 5170.0 → 500.0; strategy 56 `total_pnl` adjusted accordingly.
+
+---
+
 ### Global Position Limit Blocking All Signals (V4.1.5)
 
 **Status:** FIXED (2026-04-08)

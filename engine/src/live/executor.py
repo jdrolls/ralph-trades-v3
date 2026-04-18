@@ -1703,6 +1703,21 @@ class StrategyExecutor:
 
         computed_exit = tp_price if likely_tp else sl_price
 
+        # V4.1.14: Reject wildly-wrong IBKR close before trusting the fallback.
+        # A stale/bogus IBKR bar (e.g. stuck subscription returning last week's
+        # price) can sit hundreds of ticks from entry. If so, the IBKR close is
+        # more suspect than the computed TP/SL, so prefer computed. Threshold:
+        # 10x the bracket's wider side — legitimate session-flatten drift can
+        # exceed TP/SL by ~3x, 10x is deliberately conservative.
+        max_sane_move_ticks = max(tp_ticks, sl_ticks) * 10
+        entry_to_ibkr_ticks = abs(ibkr_close - entry_price) / tick_size
+        if entry_to_ibkr_ticks > max_sane_move_ticks:
+            log.warning(
+                "exit_price_ibkr_suspect: strategy_id=%d entry=%.4f ibkr=%.4f ticks_off=%.0f max=%d — using computed",
+                strategy.id, entry_price, ibkr_close, entry_to_ibkr_ticks, max_sane_move_ticks,
+            )
+            return computed_exit, "computed_ibkr_rejected"
+
         # Sanity check: computed exit should be within 50 ticks of IBKR close.
         # If not, this was likely a session flatten or manual close — use IBKR close.
         # V4.1.3: Widened from 20 to 50 — bracket fills are exact but IBKR 1m bar

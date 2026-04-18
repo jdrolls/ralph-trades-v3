@@ -12,9 +12,11 @@ Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
 
 # V5.1.3: Use coordinator for parallel workers (12 default, memory-aware scaling)
-# Kill any stray coordinators that escaped cgroup tracking (e.g. started outside systemd)
-# before spawning a new one — prevents zombie accumulation on repeated restarts.
-ExecStartPre=/bin/bash -c 'pkill -u administrator -f "src.coordinator" 2>/dev/null; sleep 5; pkill -9 -u administrator -f "src.coordinator" 2>/dev/null; exit 0'
+# V4.1.14: Kill stray coordinators via external script — the previous inline bash
+# wrapper's own cmdline contained "src.coordinator", so `pkill -f` matched its
+# own parent and crash-looped. The script is invoked by path, so the pattern
+# never appears in the shell's argv.
+ExecStartPre=/home/administrator/live/ralph-trades-v3/scripts/cleanup-stray-coordinators.sh
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 12
 
 # Restart policy - auto-restart on crash

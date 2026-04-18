@@ -160,7 +160,7 @@ source .venv/bin/activate
 BACKFILL_START=$(date +%s)
 log "Starting IBKR backfill (90 days, 20-day chunks)"
 
-if timeout 14400 python3 "$SCRIPT_DIR/ibkr_backfill.py" \
+if timeout 21600 python3 "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 90 \
     2>&1 | tee -a "$BACKFILL_LOG" | tail -200 >> "$WORK_LOG"; then
@@ -187,7 +187,7 @@ log "Starting bulk refresh with $WORKERS parallel workers"
 REFRESH_START=$(date +%s)
 REFRESH_LOG="$ENGINE_DIR/weekend_refresh_output.log"
 
-if timeout 18000 python3 "$SCRIPT_DIR/bulk_refresh_winners.py" \
+if timeout 36000 python3 "$SCRIPT_DIR/bulk_refresh_winners.py" \
     --all \
     --workers "$WORKERS" \
     --trigger weekly \

@@ -108,13 +108,13 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 4. **Config Caching** - Workers cache settings at startup. `.env` or `config.py` changes require FULL restart.
 
-5. **Atomic Restart + Zombie Prevention** - `&&` chaining fails on engine stop timeout. Always use separate SSH commands: `ssh dora 'systemctl --user stop ralph-engine'` then `ssh dora 'systemctl --user start ralph-engine'`. The engine service now has `ExecStartPre` that kills any escaped coordinator processes before starting — so a clean `systemctl --user restart ralph-engine` is also safe. **Never use `restart_all.sh` for the engine** — it starts processes outside systemd's cgroup, which can escape future stop/kill commands. Root cause of 2026-04-16 zombie incident: 13 coordinators accumulated (Apr 11–13) from repeated restarts without proper stop-wait. Fix: `ExecStartPre` pkill in service file + `KillMode=control-group` + `TimeoutStopSec=120`.
+5. **Atomic Restart + Zombie Prevention (V4.1.14)** - `&&` chaining fails on engine stop timeout. Always use separate SSH commands: `ssh dora 'systemctl --user stop ralph-engine'` then `ssh dora 'systemctl --user start ralph-engine'`. The engine service calls `scripts/cleanup-stray-coordinators.sh` via `ExecStartPre` to kill any escaped coordinator processes before starting. **NEVER put `pkill -f "src.coordinator"` inline in an ExecStartPre bash wrapper** — the wrapper's own cmdline contains that literal string, so `pkill -f` matches it and SIGTERMs its own parent → crash loop. 2026-04-17 incident hit this for 83+ restart attempts. The cleanup script is invoked by path so the pattern never appears in the shell's argv. **Never use `restart_all.sh` for the engine** — it starts processes outside systemd's cgroup. Service also has `KillMode=control-group` + `TimeoutStopSec=120`.
 
 6. **rsync .env** - ALWAYS `--exclude '.env'`. VPS has production credentials that differ from local.
 
 7. **Dashboard Rebuilds** - Changes invisible until `bun run build` on VPS + restart. `bun` not in PATH for non-interactive SSH — prefix with `export PATH=$HOME/.bun/bin:$PATH`.
 
-8. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `--user`). Check status: `ps aux | grep src.live` and `tail ~/live/ralph-trades-v3/engine/live-executor.log`.
+8. **Live Executor is System-Level** - `ralph-live.service` requires `sudo systemctl` (NOT `--user`). Check status: `ps aux | grep src.live` and `journalctl -u ralph-live -f` (V4.1.14: switched from file-append to journal). The old `live-executor.log` file is no longer being written by the service — do not rely on it. File-append mode caused a silent failure mode where an external file replacement orphaned the process's stdout FD (pointed to deleted inode), hiding 4+ hours of execution diagnostics.
 
 9. **Score Fields (V5.1)** - Dual-mode: eval uses `score_for_eval()` (pass_rate × speed), PA uses `score_for_pa()` (survival_rate × avg_extraction). `optimization_score` stores mode-specific score. `optimization_mode` on `runs`, `winner_mode` on `winners`. V5.1 stats: `run_timestamp >= '2026-03-15 13:46:00'`. 50K accounts.
 
@@ -154,7 +154,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 27. **Health Check + Data Freshness** - `scripts/live-trading-check.sh`: CrossTrade API connectivity, NinjaTrader data rejection patterns, IBKR bar staleness per instrument (alert if >10 days old or backfill >8 days stale), stuck-reconnect detection (2h threshold). Runs every 30 min Mon-Fri + Sunday evening.
 
-28. **Computed Exit Prices (V4.1.2)** - CrossTrade `/executions` returns 404. Executor computes exit from `entry ± (tp/sl_ticks × tick_size)`, uses IBKR bar direction to determine TP vs SL. If >50 ticks from IBKR close, falls back to IBKR close.
+28. **Computed Exit Prices (V4.1.2 / V4.1.14)** - CrossTrade `/executions` returns 404. Executor computes exit from `entry ± (tp/sl_ticks × tick_size)`, uses IBKR bar direction to determine TP vs SL. If >50 ticks from IBKR close, falls back to IBKR close — **UNLESS** `|ibkr_close - entry| > max(tp_ticks, sl_ticks) × 10` ticks (V4.1.14), in which case the IBKR bar is treated as stale/bogus and the computed TP/SL is used instead. This prevents phantom P&L from a single bad IBKR bar (root cause of the 2026-04-17 Alpha Monk $5170 phantom — IBKR returned 80.2 on CL while market was at 83.27, fallback wrote $5170 into DB).
 
 29. **Session Flatten: Snapshot + Sweep (V4.1.6)** - Executor builds `_strategies_to_flatten` snapshot before the loop (time-independent). Post-session sweep catches any `!is_active() && current_position != 0`. After flatten, verifies closed (3s, retries 3×, Telegram alert if still open).
 
@@ -180,7 +180,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 40. **Winner Score Tracking (V4.1.9)** — Four scores: `apex_potential_score` (original, never overwritten), `fresh_score`, `forward_score`, `recent_score` (30d). Score is `min(100, (net_profit/max_drawdown)*20)` — NOT comparable to `apex_potential_score`. Weekly refresh via `ralph-winner-refresh.timer` (Monday 11:00 UTC).
 
-41. **Weekend Bulk Refresh** — Every Friday 22:00 UTC: stops engine, IBKR backfill, `bulk_refresh_winners.py --stale-days 1`, restarts engine via EXIT trap. Services must use explicit `Environment=POSTGRES_HOST/PORT/USER/PASSWORD/DB` directives — EnvironmentFile alone silently fails to expose DB vars.
+41. **Weekend Bulk Refresh (V4.1.14 timeouts)** — Every Friday 22:00 UTC: stops engine, IBKR backfill (`timeout 21600` = 6h), `bulk_refresh_winners.py --stale-days 1` (`timeout 36000` = 10h), restarts engine via EXIT trap. Service `TimeoutStartSec=43200` (12h). Earlier 6h service timeout + 4h/5h internal timeouts were too tight — hit mid-refresh on 2026-04-17. Bulk refresh partitions by instrument (one worker per instrument); big-winner instruments (NG 517, 6J 414) can still hit the 10h cap — daily `ralph-winner-reeval.timer` covers stragglers. Services must use explicit `Environment=POSTGRES_HOST/PORT/USER/PASSWORD/DB` directives — EnvironmentFile alone silently fails to expose DB vars.
 
 42. **IBKR Stuck-Reconnect Self-Healing (V4.1.10)** — After `STUCK_RECONNECT_THRESHOLD=5` failures (~5 min), `connect()` auto-restarts Docker gateway and resets counter. Suppressed during maintenance window (23:45-00:15 ET). One-time Telegram alert per stuck episode.
 

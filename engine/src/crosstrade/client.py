@@ -36,8 +36,32 @@ class CrossTradeClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=30)
+            # V4.1.14: Short keepalive_expiry (30s) forces the pool to drop idle
+            # connections before they go CLOSE-WAIT on the Cloudflare edge. Without
+            # this, a silent server-side close leaves a dead socket in the pool
+            # that hangs subsequent order submissions indefinitely.
+            self._client = httpx.AsyncClient(
+                timeout=30,
+                limits=httpx.Limits(
+                    max_keepalive_connections=5,
+                    max_connections=10,
+                    keepalive_expiry=30,
+                ),
+            )
         return self._client
+
+    async def _recycle_client(self, reason: str) -> None:
+        """V4.1.14: Tear down the HTTP client so the next request opens fresh
+        connections. Call when a connection error suggests the pool holds dead
+        sockets (e.g. CLOSE-WAIT zombies from silent remote closes)."""
+        log.warning("crosstrade_client_recycling: reason=%s", reason)
+        try:
+            if self._client and not self._client.is_closed:
+                await self._client.aclose()
+        except Exception as e:
+            log.warning("crosstrade_client_recycle_error: %s", str(e))
+        finally:
+            self._client = None
 
     async def close(self) -> None:
         if self._client and not self._client.is_closed:
@@ -129,7 +153,18 @@ class CrossTradeClient:
                     f"CrossTrade API error {e.response.status_code}: {body}"
                 )
 
-            except (httpx.ConnectError, httpx.ReadTimeout) as e:
+            except (
+                httpx.ConnectError,
+                httpx.ReadTimeout,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+                httpx.WriteError,
+            ) as e:
+                # V4.1.14: Recycle the client on any connection-level failure —
+                # a dead keepalive socket in the pool will keep failing until it
+                # is physically closed. aclose() flushes the pool so the next
+                # request dials fresh TCP + TLS.
+                await self._recycle_client(reason=type(e).__name__)
                 if attempt < max_retries - 1:
                     wait = 2 ** (attempt + 1)
                     log.warning(

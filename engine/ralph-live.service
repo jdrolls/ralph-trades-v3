@@ -9,6 +9,7 @@ User=administrator
 Group=administrator
 WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 Environment=POSTGRES_PASSWORD=ralph
+Environment=PYTHONUNBUFFERED=1
 Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_DB=ralph
@@ -24,9 +25,13 @@ TimeoutStopSec=15
 Restart=on-failure
 RestartSec=30
 
-# Logging
-StandardOutput=append:/home/administrator/live/ralph-trades-v3/engine/live-executor.log
-StandardError=append:/home/administrator/live/ralph-trades-v3/engine/live-executor.log
+# Logging — V4.1.14: journal instead of file-append. The previous
+# `append:/path` mode kept the process's stdout FD bound to the inode opened
+# at service start; if the file was replaced on disk externally, Python kept
+# writing to the orphaned inode and all logs went to /dev/null. Journal
+# survives file operations and supports `journalctl -u ralph-live`.
+StandardOutput=journal
+StandardError=journal
 
 # Low resource usage - single async loop, not compute-intensive
 Nice=0

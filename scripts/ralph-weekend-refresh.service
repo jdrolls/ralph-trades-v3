@@ -8,8 +8,9 @@ WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
 EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/weekend_winner_refresh.sh
-TimeoutStartSec=21600
-# Generous timeout: up to 6 hours total (backfill 3h + refresh 2h + slack)
+TimeoutStartSec=43200
+# V4.1.14: 12h timeout — original 6h was too tight (backfill 4h + refresh 5h
+# exceeded the window and triggered a mid-refresh SIGTERM on 2026-04-17).
 
 [Install]
 WantedBy=default.target
