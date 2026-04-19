@@ -11,20 +11,37 @@ set -euo pipefail
 REPO="/home/administrator/live/ralph-trades-v3"
 PYTHON="${REPO}/engine/.venv/bin/python"
 SCRIPT="${REPO}/scripts/firm_score_worker.py"
-LOCKFILE="/tmp/ralph-firm-score.lock"
 
-# If a backfill (or another scorer) is already running, skip this invocation.
-# flock -n: non-blocking; exits immediately if someone else holds the lock.
-# Used so the nightly timer doesn't collide with a long-running tmux backfill.
+# Parse --shard from args (if present) to choose lockfile + skip pgrep.
+# With --shard, we EXPECT parallel siblings; without, we don't.
+SHARD_VAL=""
+for arg in "$@"; do
+    case "${SHARD_VAL}" in
+        expect) SHARD_VAL="$(echo "$arg" | tr '/' '_')"; break ;;
+    esac
+    case "$arg" in
+        --shard) SHARD_VAL="expect" ;;
+        --shard=*) SHARD_VAL="$(echo "${arg#--shard=}" | tr '/' '_')"; break ;;
+    esac
+done
+[ "${SHARD_VAL}" = "expect" ] && SHARD_VAL=""  # bad CLI — fall through to single-scorer lock
+
+if [ -n "${SHARD_VAL}" ]; then
+    LOCKFILE="/tmp/ralph-firm-score-shard-${SHARD_VAL}.lock"
+else
+    LOCKFILE="/tmp/ralph-firm-score.lock"
+fi
+
+# If a backfill (or another scorer) is already running this shard, skip.
 exec 9>"${LOCKFILE}"
 if ! flock -n 9; then
     echo "[$(date -u +%FT%TZ)] firm-score: another run holds ${LOCKFILE}, skipping"
     exit 0
 fi
 
-# Defense in depth: also reject if a firm_score_worker.py is already running
-# under a different lock (e.g. a backfill kicked off before lockfile was added).
-if pgrep -f 'firm_score_worker\.py' > /dev/null; then
+# Defense in depth: reject if a single-scorer is already running (no shard mode).
+# Skipped when we're a shard, since parallel shards should coexist.
+if [ -z "${SHARD_VAL}" ] && pgrep -f 'firm_score_worker\.py' > /dev/null; then
     echo "[$(date -u +%FT%TZ)] firm-score: pgrep found running worker, skipping"
     exit 0
 fi

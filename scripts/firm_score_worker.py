@@ -87,6 +87,7 @@ def valid_firm_size_pairs(firms: list[str], account_sizes: list[int]) -> list[tu
 def build_priority_queue(
     db, firms: list[str], account_sizes: list[int],
     latest_bar_date: datetime | None,
+    shard: tuple[int, int] | None = None,
 ) -> list[tuple[str, str, int, int]]:
     """Return list of (winner_id, firm, account_size, priority) needing work.
 
@@ -115,12 +116,20 @@ def build_priority_queue(
         f"('{f}', {s})" for f, s in pairs
     )
 
+    # Shard filter: deterministic partition by hash(winner_id) % M == N.
+    # Lets N parallel workers split the queue with zero coordination.
+    shard_filter = ""
+    if shard is not None:
+        n, m = shard
+        shard_filter = f"AND (abs(hashtext(w.id::text)) % {m}) = {n}"
+
     sql = f"""
         WITH winner_list AS (
             SELECT w.id::text AS winner_id, w.apex_potential_score
             FROM winners w
             WHERE w.status != 'archived'
               AND w.winner_mode IS NOT NULL
+              {shard_filter}
         ),
         firm_sizes AS (
             SELECT firm, account_size FROM (VALUES
@@ -238,7 +247,21 @@ def main():
                    help="Score but don't persist")
     p.add_argument("--limit", type=int, default=0,
                    help="Cap total winners processed (0 = no cap)")
+    p.add_argument("--shard", type=str, default=None,
+                   help="Run only shard N/M (e.g. '0/8' through '7/8'). "
+                        "Partitions by hash(winner_id). Lets N workers run in parallel.")
     args = p.parse_args()
+
+    shard: tuple[int, int] | None = None
+    if args.shard:
+        try:
+            n_str, m_str = args.shard.split("/")
+            shard = (int(n_str), int(m_str))
+            if not (0 <= shard[0] < shard[1]):
+                raise ValueError("N must be in [0, M)")
+        except Exception as e:
+            print(f"ERROR: bad --shard '{args.shard}': {e}")
+            sys.exit(1)
 
     sizes = [int(s) for s in args.account_sizes.split(",") if s.strip()]
     if args.firm:
@@ -281,9 +304,10 @@ def main():
             run_id = result.scalar()
             db.commit()
 
-        queue = build_priority_queue(db, firms, sizes, data_end_date)
+        queue = build_priority_queue(db, firms, sizes, data_end_date, shard=shard)
         total_needed = len(queue)
-        print(f"Queue: {total_needed} (winner × firm × size) slots need scoring")
+        shard_tag = f" [shard {shard[0]}/{shard[1]}]" if shard else ""
+        print(f"Queue{shard_tag}: {total_needed} (winner × firm × size) slots need scoring")
         if total_needed == 0:
             print("Nothing to do. Exiting.")
             if run_id:
