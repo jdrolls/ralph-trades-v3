@@ -79,19 +79,12 @@ export default function LiveOverview() {
         />
       </div>
 
-      {/* Active Strategies Table */}
-      <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-ralph-border">
-          <h2 className="text-lg font-semibold text-ralph-text">Active Strategies</h2>
-        </div>
-        {status.strategies.length === 0 ? (
-          <div className="p-8 text-center text-ralph-muted">
-            No strategies enabled for live trading.{' '}
-            <Link href="/live/strategies" className="text-ralph-accent hover:underline">
-              Enable one from the leaderboard
-            </Link>
-          </div>
-        ) : (
+      {/* Active Strategies — split by category */}
+      {(() => {
+        const copyTrade = status.strategies.filter((s) => s.account?.startsWith('SimCT-'));
+        const forward = status.strategies.filter((s) => !s.account?.startsWith('SimCT-'));
+
+        const renderTable = (rows: typeof status.strategies) => (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
@@ -106,7 +99,7 @@ export default function LiveOverview() {
                 </tr>
               </thead>
               <tbody>
-                {status.strategies.map((s) => (
+                {rows.map((s) => (
                   <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
                     <td className="px-4 py-2 font-medium">
                       <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
@@ -138,8 +131,49 @@ export default function LiveOverview() {
               </tbody>
             </table>
           </div>
-        )}
-      </div>
+        );
+
+        if (status.strategies.length === 0) {
+          return (
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="p-8 text-center text-ralph-muted">
+                No strategies enabled for live trading.{' '}
+                <Link href="/live/strategies" className="text-ralph-accent hover:underline">
+                  Enable one from the leaderboard
+                </Link>
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <>
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between">
+                <h2 className="text-lg font-semibold text-ralph-text">Copy Trade ({copyTrade.length})</h2>
+                <span className="text-xs text-ralph-muted">Live to prop firm PA accounts</span>
+              </div>
+              {copyTrade.length === 0 ? (
+                <div className="p-6 text-center text-ralph-muted text-sm">No copy-trade strategies enabled.</div>
+              ) : (
+                renderTable(copyTrade)
+              )}
+            </div>
+
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between">
+                <h2 className="text-lg font-semibold text-ralph-text">Forward Testing ({forward.length})</h2>
+                <span className="text-xs text-ralph-muted">Warm-up phase before going to a PA account</span>
+              </div>
+              {forward.length === 0 ? (
+                <div className="p-6 text-center text-ralph-muted text-sm">No forward-testing strategies enabled.</div>
+              ) : (
+                renderTable(forward)
+              )}
+            </div>
+          </>
+        );
+      })()}
 
       {/* Quick Links */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

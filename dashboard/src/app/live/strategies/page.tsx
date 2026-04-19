@@ -86,17 +86,13 @@ export default function StrategyManagement() {
         </div>
       )}
 
-      {/* Currently Live Strategies */}
-      <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-ralph-border">
-          <h2 className="text-lg font-semibold text-ralph-text">Live Strategies ({liveStrategies.filter(s => s.is_enabled).length})</h2>
-          <p className="text-xs text-ralph-muted mt-1">
-            Scores refreshed weekly (Mon 11:00 UTC). Color: <span className="text-green-400">held</span> / <span className="text-yellow-400">degraded</span> / <span className="text-red-400">stale</span>
-          </p>
-        </div>
-        {liveStrategies.filter(s => s.is_enabled).length === 0 ? (
-          <div className="p-6 text-center text-ralph-muted">No strategies are currently live.</div>
-        ) : (
+      {/* Currently Live Strategies — split by category */}
+      {(() => {
+        const enabled = liveStrategies.filter((s) => s.is_enabled);
+        const copyTrade = enabled.filter((s) => s.account_name?.startsWith('SimCT-'));
+        const forward = enabled.filter((s) => !s.account_name?.startsWith('SimCT-'));
+
+        const renderRows = (rows: typeof enabled) => (
           <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
@@ -113,10 +109,10 @@ export default function StrategyManagement() {
               </tr>
             </thead>
             <tbody>
-              {liveStrategies.filter(s => s.is_enabled).map((s) => {
+              {rows.map((s) => {
                 const orig = s.apex_potential_score ?? 0;
                 const fresh = s.fresh_score;
-                const forward = s.forward_score;
+                const forwardScore = s.forward_score;
                 const recent = s.recent_score;
 
                 // Color based on fresh/orig ratio
@@ -142,7 +138,7 @@ export default function StrategyManagement() {
                     <td className="px-3 py-2 text-ralph-muted">{s.account_name}</td>
                     <td className="px-3 py-2 text-right font-mono text-ralph-text">{orig.toFixed(0)}</td>
                     <td className={`px-3 py-2 text-right font-mono ${scoreColor(fresh)}`}>{fmt(fresh)}</td>
-                    <td className={`px-3 py-2 text-right font-mono ${scoreColor(forward)}`}>{fmt(forward)}</td>
+                    <td className={`px-3 py-2 text-right font-mono ${scoreColor(forwardScore)}`}>{fmt(forwardScore)}</td>
                     <td className={`px-3 py-2 text-right font-mono ${scoreColor(recent)}`}>{fmt(recent)}</td>
                     <td className="px-3 py-2 text-right font-mono">
                       <span className={Number(s.total_pnl) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
@@ -163,8 +159,55 @@ export default function StrategyManagement() {
             </tbody>
           </table>
           </div>
-        )}
-      </div>
+        );
+
+        if (enabled.length === 0) {
+          return (
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border">
+                <h2 className="text-lg font-semibold text-ralph-text">Live Strategies (0)</h2>
+                <p className="text-xs text-ralph-muted mt-1">
+                  Scores refreshed weekly (Mon 11:00 UTC). Color: <span className="text-green-400">held</span> / <span className="text-yellow-400">degraded</span> / <span className="text-red-400">stale</span>
+                </p>
+              </div>
+              <div className="p-6 text-center text-ralph-muted">No strategies are currently live.</div>
+            </div>
+          );
+        }
+
+        return (
+          <>
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-semibold text-ralph-text">Copy Trade ({copyTrade.length})</h2>
+                  <p className="text-xs text-ralph-muted mt-1">Live to prop firm PA accounts via SimCT-* sims.</p>
+                </div>
+                <span className="text-xs text-ralph-muted">
+                  Color: <span className="text-green-400">held</span> / <span className="text-yellow-400">degraded</span> / <span className="text-red-400">stale</span>
+                </span>
+              </div>
+              {copyTrade.length === 0 ? (
+                <div className="p-6 text-center text-ralph-muted text-sm">No copy-trade strategies enabled.</div>
+              ) : (
+                renderRows(copyTrade)
+              )}
+            </div>
+
+            <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-ralph-border">
+                <h2 className="text-lg font-semibold text-ralph-text">Forward Testing ({forward.length})</h2>
+                <p className="text-xs text-ralph-muted mt-1">Warm-up phase. Best 1–2 candidates per prop firm before promoting to a real PA account.</p>
+              </div>
+              {forward.length === 0 ? (
+                <div className="p-6 text-center text-ralph-muted text-sm">No forward-testing strategies enabled.</div>
+              ) : (
+                renderRows(forward)
+              )}
+            </div>
+          </>
+        );
+      })()}
 
       {/* Available Winners */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">

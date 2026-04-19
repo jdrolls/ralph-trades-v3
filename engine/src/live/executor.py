@@ -42,6 +42,7 @@ from src.crosstrade.trading import CrossTradeTrader
 log = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
+MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
 
 
 def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
@@ -57,6 +58,7 @@ class LiveStrategy:
 
     id: int  # live_strategies.id
     winner_id: str  # UUID
+    winner_name: str  # winners.name (e.g., "Alpha Monk")
     strategy_type_id: str
     instrument_id: str
     parameters: dict
@@ -206,7 +208,7 @@ class StrategyExecutor:
             rows = db.execute(
                 text("""
                     SELECT ls.id, ls.winner_id, w.strategy_type_id, w.instrument_id,
-                           w.parameters, ls.sim_account_id, sa.tradovate_account_id,
+                           w.parameters, w.name as winner_name, ls.sim_account_id, sa.tradovate_account_id,
                            COALESCE(sa.broker_account_name, sa.name) as broker_account_name,
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
@@ -275,6 +277,7 @@ class StrategyExecutor:
             strat = LiveStrategy(
                 id=row.id,
                 winner_id=str(row.winner_id),
+                winner_name=row.winner_name or "",
                 strategy_type_id=row.strategy_type_id,
                 instrument_id=row.instrument_id,
                 parameters=row.parameters or {},
@@ -699,6 +702,17 @@ class StrategyExecutor:
             signal["reason"], self.broker,
         )
 
+        # Capture send-time and entry-price estimate (latest IBKR bar close).
+        # IBKR subscribes to the base instrument (e.g., ES.v.0) not the mini.
+        sent_time = datetime.now(MT)
+        entry_price: Optional[float] = None
+        try:
+            _bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            if not _bars.empty:
+                entry_price = float(_bars.iloc[-1]["Close"])
+        except Exception as _e:
+            log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
+
         if self.broker == "crosstrade":
             result = await self._execute_crosstrade(strategy, action, quantity, tp_ticks, sl_ticks, instrument)
         else:
@@ -774,7 +788,10 @@ class StrategyExecutor:
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
-        await self._notify_trade(strategy, signal, quantity, tp_ticks, sl_ticks, order_status)
+        await self._notify_trade(
+            strategy, signal, quantity, tp_ticks, sl_ticks, order_status,
+            sent_time=sent_time, entry_price=entry_price,
+        )
 
     async def _notify_trade(
         self,
@@ -784,6 +801,8 @@ class StrategyExecutor:
         tp_ticks: int,
         sl_ticks: int,
         order_status: str,
+        sent_time: Optional[datetime] = None,
+        entry_price: Optional[float] = None,
     ) -> None:
         """Send a Telegram notification about an executed trade."""
         from src.config import get_settings
@@ -798,18 +817,41 @@ class StrategyExecutor:
         action = signal["action"]
         emoji = "\U0001f7e2" if action == "Buy" else "\U0001f534"
 
-        # Resolve human-readable strategy name
-        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        # Strategy-type display name (e.g., "Donchian Breakout")
+        type_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        # Per-winner display name (e.g., "Alpha Monk"); fall back to type name
+        winner_display = strategy.winner_name or type_name
         account = strategy.broker_account_name or f"account-{strategy.sim_account_id}"
+
+        # Sent time in Mountain Time ("MST" label per user preference)
+        _st = sent_time if sent_time is not None else datetime.now(MT)
+        if _st.tzinfo is None:
+            _st = _st.replace(tzinfo=MT)
+        else:
+            _st = _st.astimezone(MT)
+        sent_str = _st.strftime("%H:%M")
+
+        # Entry price estimate (latest IBKR bar close at submit time)
+        if entry_price is not None:
+            # Decimals based on tick_size: 0.01 -> 2, 0.1 -> 1, 1.0 -> 0
+            import math
+            try:
+                decimals = max(0, -int(math.floor(math.log10(strategy.tick_size))))
+            except Exception:
+                decimals = 2
+            entry_str = f"{entry_price:.{decimals}f}"
+        else:
+            entry_str = "n/a"
 
         msg = (
             f"{emoji} <b>Ralph Trade Executed</b>\n\n"
             f"<b>{action} {quantity}x {instrument}</b>\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
             f"Account: {account}\n"
-            f"TP: {tp_ticks} ticks | SL: {sl_ticks} ticks\n"
-            f"Status: {order_status}\n"
-            f"Reason: {signal.get('reason', '')}"
+            f"Strategy: {winner_display} (id={strategy.id})\n"
+            f"Type: {type_name}\n"
+            f"Sent Time: {sent_str} (MST)\n"
+            f"Entry Price: {entry_str}\n"
+            f"TP: {tp_ticks} ticks | SL: {sl_ticks} ticks"
         )
 
         url = f"https://api.telegram.org/bot{token}/sendMessage"
