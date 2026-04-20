@@ -1861,29 +1861,48 @@ app.get('/api/learning/activity', async (c) => {
 });
 
 // Enhanced stats with score distribution (V3.4.5 - Enhanced histogram with percentages)
+// Cache for 60s — the runs table is 46GB and was being scanned 11 times per request
+// (9 sub-queries in stats + 2 in improvement), each independent full-table scan.
+// Under engine load the 10s statement_timeout canceled them, so the catch block
+// returned a stub with hard-coded `runs_today: 0`. Single-pass FILTER aggregation
+// computes every metric in one scan.
+let _enhancedStatsCache: { data: Record<string, unknown>; ts: number } | null = null;
+const ENHANCED_STATS_CACHE_TTL = 60_000;
+
 app.get('/api/stats/enhanced', async (c) => {
-  // V3.14.1: Removed apex_potential_score filter - show all runs
+  const now = Date.now();
+  if (_enhancedStatsCache && now - _enhancedStatsCache.ts < ENHANCED_STATS_CACHE_TTL) {
+    return c.json(_enhancedStatsCache.data);
+  }
+
+  const V5_RESET = '2026-03-15 13:46:00';
   try {
-    const [stats, distribution, topPerformers, improvement] = await Promise.all([
+    const [statsRow, winnersRow, distribution, topPerformers] = await Promise.all([
       sql`
         SELECT
-          (SELECT COUNT(*) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp) as total_runs,
-          (SELECT COALESCE(MAX(phase1_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase1_score > 0) as apex_phase1_pass_rate,
-          (SELECT COALESCE(MAX(phase2_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase2_score > 0) as apex_phase2_pass_rate,
-          (SELECT COALESCE(MAX(phase3_score) / 100.0, 0) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND phase3_score > 0) as apex_phase3_pass_rate,
-          (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
-          (SELECT COUNT(*) FROM runs WHERE passed_filter = true AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as total_winners,
-          (SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '24 hours' AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as runs_today,
-          (SELECT AVG(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND optimization_score > 0) as avg_score,
-          (SELECT MAX(optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp) as max_score,
-          (SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score) FROM runs WHERE run_timestamp >= '2026-03-15 13:46:00'::timestamp AND optimization_score > 0) as median_score
+          COUNT(*)                                                                            AS total_runs,
+          COALESCE(MAX(phase1_score) FILTER (WHERE phase1_score > 0) / 100.0, 0)              AS apex_phase1_pass_rate,
+          COALESCE(MAX(phase2_score) FILTER (WHERE phase2_score > 0) / 100.0, 0)              AS apex_phase2_pass_rate,
+          COALESCE(MAX(phase3_score) FILTER (WHERE phase3_score > 0) / 100.0, 0)              AS apex_phase3_pass_rate,
+          COUNT(*) FILTER (WHERE passed_filter = true)                                        AS total_winners,
+          COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours')                 AS runs_today,
+          AVG(optimization_score) FILTER (WHERE optimization_score > 0)                       AS avg_score,
+          MAX(optimization_score)                                                             AS max_score,
+          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score)
+            FILTER (WHERE optimization_score > 0)                                             AS median_score,
+          AVG(optimization_score) FILTER (
+            WHERE optimization_score > 0 AND run_timestamp > NOW() - INTERVAL '30 days'
+          )                                                                                   AS avg_30d
+        FROM runs
+        WHERE run_timestamp >= ${V5_RESET}::timestamp
       `,
+      sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`,
       // V5: Score distribution using optimization_score (0-100), post-reset only
       sql`
         WITH total AS (
           SELECT COUNT(*) as cnt FROM runs
           WHERE optimization_score IS NOT NULL
-            AND run_timestamp >= '2026-03-15 13:46:00'::timestamp
+            AND run_timestamp >= ${V5_RESET}::timestamp
             AND run_timestamp > NOW() - INTERVAL '30 days'
         )
         SELECT
@@ -1892,7 +1911,7 @@ app.get('/api/stats/enhanced', async (c) => {
           ROUND((count(*) * 100.0 / NULLIF(t.cnt, 0))::numeric, 1) as percentage
         FROM runs, total t
         WHERE optimization_score IS NOT NULL
-          AND run_timestamp >= '2026-03-15 13:46:00'::timestamp
+          AND run_timestamp >= ${V5_RESET}::timestamp
           AND run_timestamp > NOW() - INTERVAL '30 days'
         GROUP BY floor(LEAST(optimization_score, 100) / 10) * 10, t.cnt
         ORDER BY bucket
@@ -1910,45 +1929,46 @@ app.get('/api/stats/enhanced', async (c) => {
         ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC NULLS LAST
         LIMIT 5
       `,
-      // V5: Compare 30-day avg to all-time avg (post-reset only)
-      sql`
-        SELECT
-          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-15 13:46:00'::timestamp AND run_timestamp > NOW() - INTERVAL '30 days') as avg_30d,
-          (SELECT AVG(optimization_score) FROM runs WHERE optimization_score > 0 AND run_timestamp >= '2026-03-15 13:46:00'::timestamp) as avg_all_time
-      `
     ]);
 
-    // Calculate improvement percentage
-    const avg30d = Number(improvement[0]?.avg_30d) || 0;
-    const avgAllTime = Number(improvement[0]?.avg_all_time) || 0;
+    const row = (statsRow[0] || {}) as Record<string, unknown>;
+    const avgAllTime = Number(row.avg_score) || 0;
+    const avg30d = Number(row.avg_30d) || 0;
     const improvementPct = avgAllTime > 0 ? ((avg30d - avgAllTime) / avgAllTime * 100) : 0;
-    
-    return c.json({
-      ...stats[0],
+
+    const data = {
+      ...row,
+      ...winnersRow[0],
       score_distribution: distribution.map((r: { bucket: number; count: number; percentage: number }) => ({
         bucket: Number(r.bucket),
         count: Number(r.count),
         percentage: Number(r.percentage) || 0
       })),
       score_metadata: {
-        median_score: Number(stats[0]?.median_score) || 0,
+        median_score: Number(row.median_score) || 0,
         avg_30d: avg30d,
         avg_all_time: avgAllTime,
         improvement_pct: Math.round(improvementPct * 10) / 10,
         period: '30d'
       },
       top_performers: topPerformers
-    });
+    };
+    _enhancedStatsCache = { data, ts: now };
+    return c.json(data);
   } catch (error) {
     console.error('Enhanced stats error:', error);
-    // Fallback to basic stats
-    const stats = await sql`
-      SELECT 
-        (SELECT COUNT(*) FROM runs) as total_runs,
-        (SELECT COUNT(*) FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')) as apex_winners,
-        0 as runs_today
+    // Fallback: use the same single-pass shape so runs_today is honest even when the
+    // distribution/top-performers queries fail. Never hard-code runs_today to 0.
+    const fallback = await sql`
+      SELECT
+        COUNT(*)                                                              AS total_runs,
+        COUNT(*) FILTER (WHERE passed_filter = true)                          AS total_winners,
+        COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours')   AS runs_today
+      FROM runs
+      WHERE run_timestamp >= ${V5_RESET}::timestamp
     `;
-    return c.json({ ...stats[0], score_distribution: [], score_metadata: null, top_performers: [] });
+    const winners = await sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`;
+    return c.json({ ...fallback[0], ...winners[0], score_distribution: [], score_metadata: null, top_performers: [] });
   }
 });
 
@@ -2573,33 +2593,37 @@ app.get('/api/prop-farm/accounts', async (c) => {
   let query;
   if (status && firm) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.status = ${status} AND pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else if (status) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.status = ${status}
       ORDER BY pfa.created_at DESC
     `;
   } else if (firm) {
     query = sql`
-      SELECT pfa.*, w.name as winner_name
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       WHERE pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else {
     query = sql`
-      SELECT pfa.*, w.name as winner_name
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
       ORDER BY pfa.created_at DESC
     `;
   }
@@ -2840,7 +2864,9 @@ app.get('/api/prop-farm/candidates', async (c) => {
       FROM winners w
       JOIN runs r ON r.id = w.run_id
       LEFT JOIN winner_firm_scores wfs
-        ON wfs.winner_id = w.id AND wfs.firm = '${firm.replace(/'/g, "''")}'
+        ON wfs.winner_id = w.id
+       AND wfs.firm = '${firm.replace(/'/g, "''")}'
+       AND wfs.account_size = 50000
       WHERE w.status IN ('discovered', 'validated')
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
@@ -2911,6 +2937,7 @@ app.get('/api/categories/firm/:firm', async (c) => {
       JOIN winners w ON w.id = wfs.winner_id
       JOIN runs r ON r.id = w.run_id
       WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+        AND wfs.account_size = 50000
         AND w.status IN ('discovered', 'validated')
       GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
       HAVING MAX(${scoreCol}) > 0
@@ -2925,6 +2952,7 @@ app.get('/api/categories/firm/:firm', async (c) => {
         JOIN winners w ON w.id = wfs.winner_id
         JOIN runs r ON r.id = w.run_id
         WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+          AND wfs.account_size = 50000
           AND w.status IN ('discovered', 'validated')
         GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
         HAVING MAX(${scoreCol}) > 0

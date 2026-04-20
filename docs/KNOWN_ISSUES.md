@@ -8,18 +8,24 @@ This document tracks known issues, their root causes, and fixes. Reference this 
 
 ## Open Issues
 
-### /api/stats Slow Query — Grows With Table Size (2026-04-16)
+### /api/stats* Slow Queries — Grows With Table Size (2026-04-16, 2026-04-20)
 
-**Status:** MITIGATED — 60s cache + single-pass query deployed. Long-term: materialized view.
+**Status:** MITIGATED — `/api/stats` and `/api/stats/enhanced` both deployed with 60s cache + single-pass query. Long-term: materialized view. Other endpoints (`/api/learning/score-distribution`, `/api/refinement/stats`) still show the same symptoms and will need the same fix.
 
-**Symptom:** Overview dashboard shows Total Runs = 0, all metrics N/A. `/api/stats` returns 000 (connection reset) after 12+ seconds.
+**Symptom:** Dashboard Overview shows Total Runs = 396,139 (all-time instead of V5.1), "+0 today", all phase rates N/A, "No winners yet". API returns 000 (connection reset) after 10s. Logs show `PostgresError: canceling statement due to statement timeout`.
 
-**Root Cause:** The `runs` table is 46GB and growing. The original endpoint fired 6 independent sub-queries (`SELECT COUNT(*) FROM runs WHERE ...`), each doing a full index scan. Under engine load (12 workers also querying postgres), concurrent queries cause 12s+ timeouts — above the dashboard fetch threshold.
+**Root Cause:** The `runs` table is 46GB and growing. `api/src/db.ts` sets `statement_timeout: 10000`. Endpoints were firing 6–11 independent sub-queries, each doing a full-index scan of the post-V5-reset runs. Under engine load (12 coordinator workers hammering the same DB), the cumulative time exceeded the 10s timeout. Worse, the `/api/stats/enhanced` catch block hard-coded `0 as runs_today` and empty `top_performers: []` — so the dashboard silently displayed fallback lies for days.
 
-**Fix applied (2026-04-16):**
+**Fix applied (2026-04-16, `/api/stats` at `api/src/index.ts:28`):**
 - Combined 6 sub-queries into a single-pass aggregation using `FILTER` clauses
-- Added 60-second in-memory cache in the API (`_statsCache`) — dashboard polls every 30-60s so cache hit rate is ~95%+
-- Cold query now ~4s (was 12s+), cached 0.2s
+- Added 60-second in-memory cache (`_statsCache`) — dashboard polls every 30-60s so cache hit rate ~95%+
+- Cold query ~4s (was 12s+), cached 0.2s
+
+**Fix applied (2026-04-20, `/api/stats/enhanced` at `api/src/index.ts:1863`):**
+- Folded 11 sub-queries (9 stats + 2 improvement) into 1 single-pass scan. `avg_all_time` and `avg_score` were computing the same thing; reused via `FILTER`. `PERCENTILE_CONT(0.5) WITHIN GROUP (...) FILTER (WHERE ...)` works in PG 10+.
+- Added separate 60s cache (`_enhancedStatsCache`)
+- Rewrote the error fallback to run the same honest single-pass query instead of hard-coding `runs_today: 0`
+- Cold 6.4s, cached 0.13s
 
 **Long-term fix needed:** As `runs` grows past 1M rows, even a single-pass query will slow down. Add a materialized view refreshed every 5 minutes:
 ```sql
@@ -29,6 +35,8 @@ CREATE MATERIALIZED VIEW runs_stats_cache AS
 CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refresh
 -- Refresh via cron: SELECT refresh_materialized_view_concurrently('runs_stats_cache');
 ```
+
+**Anti-pattern to avoid in future endpoints:** error-path fallbacks that return fake values (`0 as runs_today`, empty arrays). If the complex query fails, run a simpler HONEST query — never silently substitute a lie the dashboard can't distinguish from real data.
 
 ---
 
