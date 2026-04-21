@@ -2929,7 +2929,7 @@ app.get('/api/categories/firm/:firm', async (c) => {
         AVG(${passRateCol}) as avg_pass_rate,
         MAX(${passRateCol}) as best_pass_rate,
         AVG(${daysCol}) as avg_days,
-        MAX(w.name) as best_winner_name,
+        (ARRAY_AGG(w.name ORDER BY ${scoreCol} DESC NULLS LAST))[1] as best_winner_name,
         (ARRAY_AGG(w.id ORDER BY ${scoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
         MAX(wfs.scored_at) as last_scored,
         COUNT(*) FILTER (WHERE wfs.contract_compatible = true) as compatible_count
