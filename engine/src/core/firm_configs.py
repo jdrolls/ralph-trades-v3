@@ -44,7 +44,7 @@ from src.core.apex import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 1
+CURRENT_SCORE_VERSION = 2
 
 
 # ==============================================================================
@@ -68,6 +68,10 @@ class FirmConfig(ApexAccountConfig):
     payout_split_first: float = 1.0           # 1.0 = 100% first payout
     payout_split_after: float = 0.9           # 0.9 = 90% thereafter
     payout_first_cap: float = 0.0             # Max first payout (0 = uncapped)
+    # Pre-market gating — catches firm-specific rejections before market open
+    near_expiry_buffer_days: int = 3          # Firm rejects contracts within N days of expiry
+    requires_tradovate_live_data: bool = False  # Account needs Tradovate live-data agreement
+    known_rejection_errors: tuple = field(default_factory=tuple)  # Exact NT error fragments to alert on
 
 
 # ==============================================================================
@@ -99,6 +103,8 @@ TRADEIFY_SELECT_ACCOUNTS = {
         payout_split_first=1.0,
         payout_split_after=0.9,
         payout_first_cap=1250,
+        near_expiry_buffer_days=2,        # Tradeify accepted CL MAY 5 days pre-expiry today
+        requires_tradovate_live_data=False,
     ),
     100000: FirmConfig(
         firm_name="tradeify",
@@ -228,6 +234,10 @@ LUCIDFLEX_ACCOUNTS = {
     ),
 }
 
+# Updated 2026-04-19: switched from old "Core" plan modeling to actual Flex Plan 50K rules.
+# Verified against MFFU help center articles (Flex Plan: 50% eval consistency, EOD drawdown,
+# MLL locks at $100 after first payout, 80/20 split from dollar one, $5K per-cycle cap,
+# $150 min-day profit for payout qualifying days, sim-funded contract scaling starts at 2 mini).
 MFFU_CORE_ACCOUNTS = {
     50000: FirmConfig(
         firm_name="mffu",
@@ -238,20 +248,23 @@ MFFU_CORE_ACCOUNTS = {
         daily_loss_limit=0,
         eval_max_contracts=5,
         pa_max_contracts=5,
-        pa_scaling_start_contracts=5,
+        pa_scaling_start_contracts=2,     # Flex sim-funded starts at 2 mini below $1500 balance
         safety_net_buffer=100,
-        consistency_threshold=0.0,        # No consistency at all
-        eval_consistency_threshold=0.0,
+        consistency_threshold=0.0,        # PA phase has no consistency
+        eval_consistency_threshold=0.50,  # Flex eval: 50% rule (no day > 50% of total profit)
         pa_consistency_threshold=0.0,
-        lock_drawdown_after=0,
+        lock_drawdown_after=100,          # MLL drops to $100 after first payout
         payout_qualifying_days=5,
-        payout_min_day_profit=100,
+        payout_min_day_profit=150,        # Flex requires $150/day to count toward 5 qualifying days
         activation_fee=0,
         max_accounts=10,
         suspended_instruments=set(),
-        payout_split_first=1.0,
+        payout_split_first=0.8,           # Flex is 80/20 from dollar one (no 100% first tier)
         payout_split_after=0.8,
-        payout_first_cap=1500,
+        payout_first_cap=5000,            # Flex per-cycle max payout $5,000
+        near_expiry_buffer_days=3,        # Conservative default; not observed rejecting
+        requires_tradovate_live_data=True,  # 2026-04-20: MFFU rejected MNQ pre-entitlement
+        known_rejection_errors=("Real-time market data required to trade this contract",),
     ),
 }
 
@@ -266,6 +279,99 @@ ALL_FIRM_CONFIGS = {
     "mffu": MFFU_CORE_ACCOUNTS,
     "lucid": LUCIDFLEX_ACCOUNTS,
 }
+
+
+# ==============================================================================
+# Pre-market rules — used by PreMarketCheck skill to catch firm-specific
+# rejections before market open. Apex is NOT in the firm-scoring system
+# (it's the native discovery target) so its pre-market rules live here.
+# ==============================================================================
+
+PROP_FIRM_PREMARKET_RULES = {
+    "apex": {
+        "near_expiry_buffer_days": 7,      # 2026-04-20: Apex rejected CL MAY 5 days pre-expiry
+        "requires_tradovate_live_data": False,  # Apex uses Tradovate but data is firm-included
+        "known_rejection_errors": (
+            "Liquidation only contract is about to be expired",
+        ),
+        "account_prefix": "APEX",
+    },
+    "tradeify": {
+        "near_expiry_buffer_days": 2,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "TDFYSL",
+    },
+    "mffu": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": True,
+        "known_rejection_errors": (
+            "Real-time market data required to trade this contract",
+        ),
+        "account_prefix": "MFFUEVFLX",
+    },
+    "bulenox": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "BLXEVFLX",
+    },
+    "lucid": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "LCDEVFLX",
+    },
+}
+
+
+def get_premarket_rules_for_account(account_name: str) -> Optional[dict]:
+    """Map a prop-firm account name to its pre-market rule set.
+
+    Uses the `account_prefix` field in PROP_FIRM_PREMARKET_RULES to match.
+    Returns None if the account is not a prop-firm account (e.g. SimRalph-*).
+    """
+    for firm_key, rules in PROP_FIRM_PREMARKET_RULES.items():
+        prefix = rules.get("account_prefix", "")
+        if prefix and account_name.startswith(prefix):
+            return {**rules, "firm_name": firm_key}
+    return None
+
+
+def days_until_contract_expiry(base_symbol: str, mmyy: str, ref_date=None) -> int:
+    """Approximate days until the given contract expires.
+
+    Expiry conventions (approximate — intentionally conservative for alerts):
+      - Quarterly (ES/NQ/YM/RTY indices, currencies, bonds): ~14th of delivery month
+      - Bimonthly (GC, SI): ~14th of delivery month
+      - Monthly (CL, MCL, NG, etc.): ~25th of month BEFORE delivery month
+    """
+    from datetime import datetime, date as _date
+    if ref_date is None:
+        ref_date = datetime.utcnow().date()
+    elif isinstance(ref_date, datetime):
+        ref_date = ref_date.date()
+
+    mm, yy = mmyy.split("-")
+    delivery_month = int(mm)
+    delivery_year = 2000 + int(yy)
+
+    _QUARTERLY_SET = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD",
+                      "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF",
+                      "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M",
+                      "M6A", "M6B", "M6E"}
+    _BIMONTHLY_SET = {"GC", "MGC", "SI", "SIL"}
+
+    if base_symbol in _QUARTERLY_SET or base_symbol in _BIMONTHLY_SET:
+        expiry = _date(delivery_year, delivery_month, 14)
+    else:
+        # Monthly: expires ~25th of PRIOR month
+        if delivery_month == 1:
+            expiry = _date(delivery_year - 1, 12, 25)
+        else:
+            expiry = _date(delivery_year, delivery_month - 1, 25)
+
+    return (expiry - ref_date).days
 
 
 def get_firm_config(firm: str, account_size: int) -> FirmConfig:

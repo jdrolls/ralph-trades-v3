@@ -37,6 +37,15 @@ _BIMONTHLY = {"GC", "MGC", "SI", "SIL"}
 _QUARTERLY_MONTHS = {3, 6, 9, 12}
 _BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}
 
+# Per-instrument early-roll offsets (days before standard expiry).
+# Prop firms may flag near-expiry contracts as "Liquidation only" before
+# the natural expiry (e.g., Apex rejects CL MAY from ~Apr 18). Setting
+# N here rolls the contract N days earlier than the standard rule.
+_MONTHLY_EARLY_ROLL_DAYS = {
+    "CL": 7,
+    "MCL": 7,
+}
+
 
 def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None) -> str:
     """Get NinjaTrader-style 'MM-YY' for the front-month contract.
@@ -67,16 +76,17 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     is_monthly = base_symbol not in _QUARTERLY and base_symbol not in _BIMONTHLY
 
     # Find the first contract that hasn't expired yet
+    roll_day = 25 - _MONTHLY_EARLY_ROLL_DAYS.get(base_symbol, 0)
     for vm in valid_months:
         if is_monthly:
-            # Monthly: contract for delivery month vm expires ~25th of month vm-1.
-            # E.g., NG April delivery expires ~March 25-28.
+            # Monthly: contract for delivery month vm expires ~roll_day of month vm-1.
+            # E.g., NG April delivery expires ~March 25-28 (or earlier per early-roll).
             if vm == 1:
                 # January delivery expires ~Dec 25 of prior year
                 expired = month >= 1  # If we're in Jan+, Dec 25 has passed
             else:
                 exp_month = vm - 1
-                expired = month > exp_month or (month == exp_month and day > 25)
+                expired = month > exp_month or (month == exp_month and day > roll_day)
         else:
             # Quarterly/bimonthly: expires ~14th of delivery month
             expired = month > vm or (month == vm and day > 14)

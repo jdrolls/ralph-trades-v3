@@ -379,6 +379,80 @@ def check_preflight(target_date):
     return warnings
 
 
+def load_crosstrade_rejections_by_account(target_date: date) -> dict:
+    """Query CrossTrade for rejected orders and group by account.
+
+    Distinct from DB rejections (which only capture Ralph's direct sim-account
+    orders). CrossTrade sees ALL copy-trade rejections on prop firm accounts,
+    which the DB never records. This is what caught today's silent Apex/MFFU
+    failures invisible to the sim-account audit.
+
+    Returns {account_name: [{instrument, error, action, time}, ...]}
+    """
+    try:
+        import asyncio
+        from src.crosstrade.client import CrossTradeClient
+        from dotenv import load_dotenv
+        load_dotenv()
+        client = CrossTradeClient()
+
+        async def _fetch():
+            return await client.get_orders()
+
+        orders = asyncio.run(_fetch())
+    except Exception as e:
+        return {"__error__": str(e)[:200]}
+
+    by_acct = defaultdict(list)
+    target_str = target_date.isoformat()
+    for o in orders:
+        if o.get("orderState") != "Rejected":
+            continue
+        t = o.get("time", "")
+        # CrossTrade returns ISO format like "2026-04-20T15:30:00Z"
+        if not t.startswith(target_str):
+            continue
+        acct = o.get("account", "?")
+        by_acct[acct].append({
+            "instrument": o.get("instrument", ""),
+            "action": o.get("orderAction", ""),
+            "native_error": o.get("nativeError", "")[:200],
+            "time": t,
+        })
+    return dict(by_acct)
+
+
+def detect_contract_roll_days(target_date: date, instruments: list) -> list:
+    """Flag instruments that rolled (or are rolling) within ±2 days of target_date.
+
+    Compares _get_front_month_mmyy output across a 5-day window. Roll-day
+    divergence in live-vs-BT is expected — don't treat as a bug.
+    """
+    try:
+        from src.crosstrade.trading import _get_front_month_mmyy
+    except Exception:
+        return []
+
+    from datetime import datetime as _dt, timedelta as _td
+    rolls = []
+    for base in set(i.split(".")[0] for i in instruments):
+        prev_mmyy = None
+        prev_day = None
+        for offset in range(-2, 3):
+            check = _dt.combine(target_date + _td(days=offset), dtime.min)
+            mmyy = _get_front_month_mmyy(base, check)
+            if prev_mmyy is not None and mmyy != prev_mmyy:
+                rolls.append({
+                    "base": base,
+                    "from_contract": prev_mmyy,
+                    "to_contract": mmyy,
+                    "roll_between": f"{prev_day.isoformat()} -> {(target_date + _td(days=offset)).isoformat()}",
+                })
+            prev_mmyy = mmyy
+            prev_day = target_date + _td(days=offset)
+    return rolls
+
+
 def main():
     parser = argparse.ArgumentParser(description="PostMarketCheck audit script")
     parser.add_argument("--date", type=str, default=None,
@@ -403,6 +477,26 @@ def main():
             print(f"  ⚠ {w}")
     else:
         print("\nPREFLIGHT: All checks passed ✓")
+
+    # Contract-roll awareness — G flag: divergence on roll days is expected
+    db_pre = SyncSessionLocal()
+    try:
+        active_instruments = [r[0] for r in db_pre.execute(text(
+            "SELECT DISTINCT w.instrument_id FROM live_strategies ls "
+            "JOIN winners w ON ls.winner_id = w.id WHERE ls.is_enabled = true"
+        )).fetchall()]
+    finally:
+        db_pre.close()
+
+    roll_events = detect_contract_roll_days(target_date, active_instruments)
+    if roll_events:
+        print("\nCONTRACT ROLL EVENTS (±2 days)")
+        print("  ℹ Signal divergence on these instruments is EXPECTED, not a bug:")
+        for r in roll_events:
+            print(f"    {r['base']}: {r['from_contract']} -> {r['to_contract']} ({r['roll_between']})")
+        rolled_instruments = {r['base'] for r in roll_events}
+    else:
+        rolled_instruments = set()
 
     db = SyncSessionLocal()
     try:
@@ -489,6 +583,12 @@ def main():
                 base_tf = params.get("base_timeframe", "1m")
                 tf_mins = TF_MINUTES.get(base_tf, 1)
                 cat, explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
+                # G: downgrade F_BUG to B_DATA_SOURCE if the instrument rolled today
+                # (contract-roll divergence is expected, not an executor bug)
+                base_sym = instr.split(".")[0]
+                if base_sym in rolled_instruments and cat.startswith("F_"):
+                    cat = "B_DATA_SOURCE"
+                    explanation = f"[ROLL DAY] {explanation} — expected divergence across contract change"
         else:
             # Log-based mode: fast classification from logs + DB
             entries = None
@@ -550,15 +650,37 @@ def main():
     if not churn_found:
         print(f"  ✓ No tight-SL churn detected")
 
-    # Rejection summary
+    # Rejection summary (DB-side — sim accounts only)
     total_rejections = sum(len(rej_map.get(s[0], [])) for s in strats)
     if total_rejections > 0:
-        print(f"\nREJECTIONS ({total_rejections} total)")
+        print(f"\nREJECTIONS — DB (sim-account orders, {total_rejections} total)")
         for sid, errors in rej_map.items():
             error_counts = Counter(errors)
             for err, cnt in error_counts.items():
                 cat_label = "G_DATA_QUALITY" if err and "Market data unavailable" in err else "transient"
                 print(f"  Strategy {sid}: {cnt}x — {err}  [{cat_label}]")
+
+    # CrossTrade-side rejections — catches silent copy failures on prop accounts
+    # that the DB never sees (Apex CL MAY, MFFU MNQ, etc.)
+    ct_rej = load_crosstrade_rejections_by_account(target_date)
+    if "__error__" in ct_rej:
+        print(f"\nREJECTIONS — CrossTrade fetch failed: {ct_rej['__error__']}")
+    elif ct_rej:
+        total_ct = sum(len(v) for v in ct_rej.values())
+        print(f"\nREJECTIONS — CrossTrade (BY ACCOUNT, {total_ct} total)")
+        prop_prefixes = ("APEX", "MFFU", "TDFY", "BLX", "LCDEV")
+        for acct, rejs in sorted(ct_rej.items(), key=lambda x: -len(x[1])):
+            is_prop = any(acct.startswith(p) for p in prop_prefixes)
+            flag = "🚨 PROP-FIRM" if is_prop else "sim"
+            print(f"  [{flag}] {acct}: {len(rejs)} rejections")
+            # Show distinct error messages
+            by_err = defaultdict(int)
+            for r in rejs:
+                by_err[(r['instrument'], r['native_error'][:80])] += 1
+            for (instr, err), cnt in sorted(by_err.items(), key=lambda x: -x[1])[:3]:
+                print(f"      {cnt}x {instr} — {err}")
+    else:
+        print(f"\nREJECTIONS — CrossTrade: none today ✓")
 
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
