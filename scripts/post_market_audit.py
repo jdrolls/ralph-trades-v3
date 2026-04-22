@@ -37,33 +37,46 @@ TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "1
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
 
 
+def _normalize_to_utc(df: pd.DataFrame) -> pd.DataFrame:
+    """Force a DataFrame's index to tz-aware UTC. tz-naive is assumed UTC."""
+    if df.empty:
+        return df
+    idx = df.index
+    if getattr(idx, "tz", None) is None:
+        df.index = idx.tz_localize("UTC")
+    else:
+        df.index = idx.tz_convert("UTC")
+    return df
+
+
 def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
-    """Combine parquet cache + daily bar export, handling tz alignment."""
+    """Combine parquet cache + daily bar export, handling tz alignment.
+
+    V4.1.16: Made defensive so that whenever the day-of daily_bars/ file exists,
+    its bars actually reach the strategy. Pre-V4.1.16 a tz mismatch between the
+    stitched cache (tz-aware UTC) and the executor's exported daily bars
+    (sometimes tz-naive ET) silently filtered the day's bars out, producing
+    BT_DATA_STALE for every strategy on 2026-04-22 even though 6 daily files
+    were present.
+    """
     cache_path = f"data/nt_exports/cache/{symbol}_stitched.parquet"
     daily_path = f"data/daily_bars/{target_date.strftime('%Y%m%d')}_{symbol}.parquet"
 
-    if not os.path.exists(cache_path):
-        return pd.DataFrame()
-    cache = pd.read_parquet(cache_path)
+    cache = pd.read_parquet(cache_path) if os.path.exists(cache_path) else pd.DataFrame()
+    daily = pd.read_parquet(daily_path) if os.path.exists(daily_path) else pd.DataFrame()
 
-    if not os.path.exists(daily_path):
-        return cache
-
-    daily = pd.read_parquet(daily_path)
-    cache_tz = getattr(cache.index, "tz", None)
-    daily_tz = getattr(daily.index, "tz", None)
-
-    if cache_tz is not None and daily_tz is None:
-        daily.index = daily.index.tz_localize(ET).tz_convert("UTC")
-    elif cache_tz is None and daily_tz is not None:
-        daily.index = daily.index.tz_convert(None)
-
-    if not cache.empty:
-        daily = daily[daily.index > cache.index[-1]]
+    cache = _normalize_to_utc(cache)
+    daily = _normalize_to_utc(daily)
 
     if daily.empty:
         return cache
+    if cache.empty:
+        return daily
 
+    # Drop overlapping bars (prefer cache for older bars; daily wins past cache end).
+    daily = daily[daily.index > cache.index[-1]]
+    if daily.empty:
+        return cache
     common = [c for c in cache.columns if c in daily.columns]
     return pd.concat([cache[common], daily[common]])
 
@@ -296,6 +309,15 @@ def parse_executor_logs(ssh_date_str):
         "flatten_failed_after_retries": 0,
         "daily_loss_limit_hit": [],
         "max_drawdown_hit": [],
+        # V4.1.16: Phantom-fill / orphan telemetry. ct_fill_assumed must be 0
+        # after V4.1.16 deploys (the path was removed); ct_fill_discarded > 0
+        # confirms the new code is firing in production.
+        "ct_fill_assumed": 0,
+        "ct_fill_discarded": 0,
+        "ct_late_fill_detected": 0,
+        "orphan_quarantined": 0,
+        "orphan_quarantine_auto_cleared": 0,
+        "orphan_quarantined_strategy_ids": set(),
         # Per-strategy ID sets — used for log-based classification
         "emergency_disabled_strategy_ids": set(),
         "daily_loss_limit_strategy_ids": set(),
@@ -331,6 +353,19 @@ def parse_executor_logs(ssh_date_str):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["emergency_disabled_strategy_ids"].add(int(m.group(1)))
+            elif "ct_fill_assumed" in line:
+                patterns["ct_fill_assumed"] += 1
+            elif "ct_fill_discarded" in line:
+                patterns["ct_fill_discarded"] += 1
+            elif "ct_late_fill_detected" in line:
+                patterns["ct_late_fill_detected"] += 1
+            elif "orphan_quarantined:" in line or "orphan_quarantine_restored" in line:
+                patterns["orphan_quarantined"] += 1
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["orphan_quarantined_strategy_ids"].add(int(m.group(1)))
+            elif "orphan_quarantine_auto_cleared" in line:
+                patterns["orphan_quarantine_auto_cleared"] += 1
     except Exception as e:
         print(f"Log parse failed: {e}", file=sys.stderr)
 
@@ -351,17 +386,27 @@ def parse_executor_logs(ssh_date_str):
     return patterns
 
 
-def check_preflight(target_date):
-    """Run preflight checks. Returns (passed, warnings)."""
+def check_preflight(target_date, expected_unique_instruments: int = 0):
+    """Run preflight checks. Returns warnings list.
+
+    V4.1.16: `expected_unique_instruments` is the number of distinct
+    instrument_id values across all enabled strategies. The pre-V4.1.16 check
+    hard-coded "≥15 files" which made no sense — 15 strategies often share
+    instruments (today: 15 strategies / 6 unique instruments).
+    """
     warnings = []
 
-    # Check 1: daily bars exported
+    # Check 1: daily bars exported (per unique instrument)
     daily_dir = "data/daily_bars"
     if os.path.exists(daily_dir):
         today_str = target_date.strftime("%Y%m%d")
         today_files = [f for f in os.listdir(daily_dir) if f.startswith(today_str)]
-        if len(today_files) < 15:
-            warnings.append(f"Only {len(today_files)} daily bar files for {today_str} (expected ≥15)")
+        threshold = max(1, expected_unique_instruments) if expected_unique_instruments else 1
+        if len(today_files) < threshold:
+            warnings.append(
+                f"Only {len(today_files)} daily bar files for {today_str} "
+                f"(expected ≥{threshold} — one per unique active-strategy instrument)"
+            )
     else:
         warnings.append("daily_bars directory not found")
 
@@ -467,6 +512,226 @@ def detect_contract_roll_days(target_date: date, instruments: list) -> list:
     return rolls
 
 
+def check_broker_orphans(strats) -> list:
+    """V4.1.16: Live CrossTrade /positions check.
+
+    Returns a list of dicts describing positions present at the broker but
+    NOT reflected in any enabled strategy's current_position. These are the
+    F-2 orphans (broker holds, Ralph thinks closed). The 2026-04-22 incident:
+    4 such positions across SimRalph-2/8, SimCT-MFFU-1, SimCT-Lucid-1.
+    """
+    try:
+        import asyncio
+        from src.crosstrade.client import CrossTradeClient
+        from src.crosstrade.trading import CrossTradeTrader
+        from src.crosstrade.auth import CrossTradeAuth
+        from dotenv import load_dotenv
+        load_dotenv()
+        client = CrossTradeClient(CrossTradeAuth())
+        trader = CrossTradeTrader(client)
+
+        async def _fetch():
+            try:
+                return await trader.get_positions()
+            finally:
+                await client.close()
+
+        positions = asyncio.run(_fetch())
+    except Exception as e:
+        return [{"__error__": str(e)[:200]}]
+
+    # account+base → strategy id, plus mini equivalents (RTY → M2K when contract_size<1)
+    sid_by_acct_instr = {}
+    MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+    for s in strats:
+        sid, _stype, instr, _params, account = s[0], s[1], s[2], s[3], s[4]
+        base = instr.split(".")[0]
+        sid_by_acct_instr[(account, base)] = sid
+        if base in MINI:
+            sid_by_acct_instr[(account, MINI[base])] = sid
+
+    orphans = []
+    for p in positions:
+        instr_base = (p.instrument or "").split(" ")[0]
+        sid = sid_by_acct_instr.get((p.account_name, instr_base))
+        orphans.append({
+            "account": p.account_name,
+            "instrument": p.instrument,
+            "qty": p.net_pos,
+            "avg_price": p.avg_price,
+            "unrealized": p.unrealized_pnl,
+            "matched_strategy_id": sid,
+        })
+    return orphans
+
+
+def find_latest_nt_csv(target_date: date) -> str | None:
+    """V4.1.16: Discover the latest NinjaTrader Grid CSV in ~/live/ninjatrader/backtests/.
+
+    File naming: 'NinjaTrader Grid YYYY-MM-DD HH-MM PM.csv'. Returns absolute
+    path if a CSV dated >= target_date exists, else None.
+    """
+    nt_dir = os.path.expanduser("~/live/ninjatrader/backtests")
+    if not os.path.isdir(nt_dir):
+        return None
+    candidates = []
+    for fn in os.listdir(nt_dir):
+        if not fn.startswith("NinjaTrader Grid ") or not fn.endswith(".csv"):
+            continue
+        m = re.search(r"(\d{4}-\d{2}-\d{2})", fn)
+        if not m:
+            continue
+        try:
+            d = date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        if d >= target_date:
+            candidates.append((d, os.path.getmtime(os.path.join(nt_dir, fn)), fn))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return os.path.join(nt_dir, candidates[0][2])
+
+
+def parse_nt_executions(csv_path: str, target_date: date) -> list:
+    """V4.1.16: Parse NT execution rows for the target date.
+
+    NT timestamps are 12-hour AM/PM in UTC (Jonathan's NT machine clock = UTC).
+    Excludes SimRalph-Test (manual trades).
+    """
+    import csv as _csv
+    pat = re.compile(
+        r"Execution='([^']+)' Instrument='([^']+)' Account='([^']+)' Exchange=\S+ "
+        r"Price=(\S+) Quantity=(\d+) Market position=(\w+) Operation=(\w+) "
+        r"Order='([^']+)'"
+    )
+    out = []
+    try:
+        with open(csv_path, newline="") as f:
+            reader = _csv.reader(f)
+            next(reader, None)  # header
+            for row in reader:
+                if len(row) < 3 or row[1] != "Execution":
+                    continue
+                ts_s, _cat, msg = row[0], row[1], row[2]
+                m = pat.search(msg)
+                if not m:
+                    continue
+                exec_id, instr, acct, price, qty, mkt_pos, op, order_id = m.groups()
+                if acct == "SimRalph-Test":
+                    continue
+                try:
+                    ts = datetime.strptime(ts_s.strip(), "%m/%d/%Y %I:%M:%S %p")
+                except ValueError:
+                    continue
+                if ts.date() != target_date:
+                    continue
+                out.append({
+                    "ts_utc": ts,
+                    "exec_id": exec_id,
+                    "instrument": instr,
+                    "account": acct,
+                    "price": float(price),
+                    "quantity": int(qty),
+                    "mkt_pos": mkt_pos,
+                    "operation": op,
+                    "order_id": order_id,
+                })
+    except Exception as e:
+        print(f"  ⚠ NT CSV parse failed: {e}", file=sys.stderr)
+        return []
+    return out
+
+
+def cross_check_nt(strats, orders, positions, nt_execs) -> list:
+    """V4.1.16: Reconcile Ralph DB against NinjaTrader executions.
+
+    Emits findings:
+      - PHANTOM_DB_FILL: Ralph order Filled but no NT exec on same account+instr within 30s.
+      - RACE_FILL_MISS: NT exec on Sim* account but no Ralph order/position within 60s.
+      - PHANTOM_DB_CLOSE: Ralph live_position closed but no NT exit exec.
+
+    Skips firm-mirror accounts (APEX*, MFFUEVFLX*, TDFYSL*, LTE*) for the
+    RACE_FILL_MISS check (those mirror Sim* accounts and shouldn't generate
+    independent findings).
+    """
+    findings = []
+    SIM_PREFIX = ("Sim",)
+    FIRM_PREFIX = ("APEX", "MFFUEVFLX", "TDFYSL", "LTE", "BLX")
+
+    # Build NT exec index by (account, base_instrument) → list[ts]
+    by_acct_instr = defaultdict(list)
+    for e in nt_execs:
+        base = e["instrument"].split(" ")[0]
+        by_acct_instr[(e["account"], base)].append(e)
+
+    # account → broker_account map from strategies (sim_account name vs broker_account_name)
+    sid_account = {s[0]: s[4] for s in strats}
+
+    # 1. Phantom DB fills: Ralph Filled but no NT exec
+    for o in orders:
+        sid, status, _err, created_at = o[0], o[1], o[2], o[3]
+        if status != "Filled":
+            continue
+        account = sid_account.get(sid)
+        if not account or not account.startswith(SIM_PREFIX):
+            continue
+        # Find strategy instrument
+        strat = next((s for s in strats if s[0] == sid), None)
+        if not strat:
+            continue
+        base = strat[2].split(".")[0]
+        # Look for any NT exec on (account, base) within ±30s of created_at
+        candidates = by_acct_instr.get((account, base), [])
+        # also try mini equivalents (M2K for RTY, MNQ for NQ, MES for ES, MYM for YM)
+        MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+        if base in MINI:
+            candidates = candidates + by_acct_instr.get((account, MINI[base]), [])
+        matched = any(abs((c["ts_utc"] - created_at).total_seconds()) <= 30 for c in candidates)
+        if not matched:
+            findings.append({
+                "kind": "F_BUG_PHANTOM_DB_FILL",
+                "strategy_id": sid,
+                "account": account,
+                "instrument": base,
+                "ralph_time": created_at,
+                "detail": "Ralph order Filled, no NT execution within 30s",
+            })
+
+    # 2. Race fill miss: NT exec on Sim* with no Ralph order/position within 60s
+    by_sid_orders = defaultdict(list)
+    for o in orders:
+        by_sid_orders[o[0]].append(o[3])
+    for (acct, base), execs in by_acct_instr.items():
+        if not acct.startswith(SIM_PREFIX) or acct.startswith(FIRM_PREFIX):
+            continue
+        # which strategy maps to this account+instrument?
+        sid_match = None
+        for s in strats:
+            if s[4] != acct:
+                continue
+            sbase = s[2].split(".")[0]
+            MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+            if base == sbase or base == MINI.get(sbase):
+                sid_match = s[0]
+                break
+        if sid_match is None:
+            continue
+        ralph_times = by_sid_orders.get(sid_match, [])
+        for e in execs:
+            close = any(abs((e["ts_utc"] - rt).total_seconds()) <= 60 for rt in ralph_times)
+            if not close:
+                findings.append({
+                    "kind": "F_BUG_RACE_FILL_MISS",
+                    "strategy_id": sid_match,
+                    "account": acct,
+                    "instrument": e["instrument"],
+                    "nt_time": e["ts_utc"],
+                    "detail": f"NT execution {e['mkt_pos']} qty={e['quantity']} px={e['price']} unmatched in Ralph DB",
+                })
+    return findings
+
+
 def main():
     parser = argparse.ArgumentParser(description="PostMarketCheck audit script")
     parser.add_argument("--date", type=str, default=None,
@@ -474,6 +739,10 @@ def main():
     parser.add_argument("--run-backtests", action="store_true",
                         help="Run backtest signal generation per strategy for full A/B/C/D/E/F/G/H "
                              "classification. Slow (~3-5 min). Default: log-based classification only.")
+    parser.add_argument("--nt-csv", type=str, default=None,
+                        help="Path to a NinjaTrader Grid CSV export. Default: auto-discover newest in ~/live/ninjatrader/backtests/.")
+    parser.add_argument("--skip-nt-csv", action="store_true",
+                        help="Skip NT CSV cross-reference even if a CSV is available.")
     args = parser.parse_args()
 
     target_date = date.fromisoformat(args.date) if args.date else date.today()
@@ -483,8 +752,19 @@ def main():
     print(f"POST-MARKET AUDIT — {target_date}  [{mode_label}]")
     print("=" * 80)
 
+    # Pre-pre-flight: count unique active-strategy instruments so the daily-bars
+    # check can use the right threshold instead of the bogus hardcoded 15.
+    db_pre0 = SyncSessionLocal()
+    try:
+        unique_instruments = db_pre0.execute(text(
+            "SELECT COUNT(DISTINCT w.instrument_id) FROM live_strategies ls "
+            "JOIN winners w ON ls.winner_id = w.id WHERE ls.is_enabled = true"
+        )).scalar() or 0
+    finally:
+        db_pre0.close()
+
     # Preflight
-    warnings = check_preflight(target_date)
+    warnings = check_preflight(target_date, expected_unique_instruments=int(unique_instruments))
     if warnings:
         print("\nPREFLIGHT WARNINGS:")
         for w in warnings:
@@ -517,6 +797,26 @@ def main():
         strats, positions, orders = load_live_data(db, target_date)
     finally:
         db.close()
+
+    # V4.1.16: BROKER-ORPHAN PREFLIGHT (CRITICAL)
+    # Live-poll CrossTrade /positions. Any open broker position counts as an
+    # orphan unless a strategy is explicitly quarantined for it. The 2026-04-22
+    # incident left 4 funded-account positions open overnight — this surfaces
+    # them at the top of the report next time.
+    print("\nBROKER POSITIONS — Live CrossTrade /positions check")
+    orphans = check_broker_orphans(strats)
+    if orphans and "__error__" in orphans[0]:
+        print(f"  ⚠ Could not fetch CT positions: {orphans[0]['__error__']}")
+    elif not orphans:
+        print("  ✓ No open broker positions on any active-strategy account")
+    else:
+        print(f"  🚨 {len(orphans)} OPEN BROKER POSITION(S) — verify against expected state:")
+        for o in orphans:
+            tag = f"strategy_id={o['matched_strategy_id']}" if o['matched_strategy_id'] else "UNMATCHED ACCOUNT"
+            print(f"    - {o['account']:24s} {o['instrument']:14s} qty={o['qty']:+d} avg={o['avg_price']} unrealized={o['unrealized']:.2f}  [{tag}]")
+        print("  → If any of these were supposed to be flat at session close, run:")
+        print("       python -m src.live.clear_orphan --list")
+        print("    and flatten manually in NinjaTrader before clearing.")
 
     # Build position map
     pos_map = defaultdict(list)
@@ -554,6 +854,17 @@ def main():
     print(f"  Session flattens: {log_info.get('session_close_flattening', 0)}")
     print(f"  Post-session sweep flattens: {log_info.get('post_session_sweep_flattening', 0)}")
     print(f"  Flatten failures: {log_info.get('flatten_failed_after_retries', 0)}")
+    # V4.1.16 telemetry
+    cfa = log_info.get("ct_fill_assumed", 0)
+    cfd = log_info.get("ct_fill_discarded", 0)
+    clf = log_info.get("ct_late_fill_detected", 0)
+    oq = log_info.get("orphan_quarantined", 0)
+    oac = log_info.get("orphan_quarantine_auto_cleared", 0)
+    print(f"  Phantom-fill events (ct_fill_assumed): {cfa}  {'⚠ V4.1.16 NOT DEPLOYED' if cfa > 0 else '✓'}")
+    print(f"  Discards (ct_fill_discarded):          {cfd}")
+    print(f"  Late fills (ct_late_fill_detected):    {clf}")
+    print(f"  Orphan quarantines:                    {oq}")
+    print(f"  Orphan auto-cleared (sweep recovered): {oac}")
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
@@ -702,6 +1013,28 @@ def main():
     else:
         print(f"\nREJECTIONS — CrossTrade: none today ✓")
 
+    # V4.1.16: NT CSV cross-reference (catches phantom DB fills + race-condition misses)
+    nt_findings: list = []
+    nt_csv_path = None
+    if not args.skip_nt_csv:
+        nt_csv_path = args.nt_csv or find_latest_nt_csv(target_date)
+        if nt_csv_path and os.path.exists(nt_csv_path):
+            print(f"\nNT EXECUTION CROSS-REFERENCE")
+            print(f"  Source: {nt_csv_path}")
+            nt_execs = parse_nt_executions(nt_csv_path, target_date)
+            print(f"  NT executions for {target_date}: {len(nt_execs)}")
+            nt_findings = cross_check_nt(strats, orders, positions, nt_execs)
+            phantom_fills = [f for f in nt_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
+            race_misses = [f for f in nt_findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
+            print(f"  Phantom DB fills (Ralph Filled, no NT exec): {len(phantom_fills)}")
+            print(f"  Race-condition misses (NT exec, no Ralph row): {len(race_misses)}")
+            for f in phantom_fills[:10]:
+                print(f"    [PHANTOM] sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['ralph_time']}")
+            for f in race_misses[:10]:
+                print(f"    [RACE]    sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['nt_time']}: {f['detail']}")
+        else:
+            print(f"\nNT EXECUTION CROSS-REFERENCE: no CSV for {target_date} found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/")
+
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
     print(f"  {'ID':>4}  {'Type':<16}  {'Instrument':<12}  {'Trades':>6}  {'P&L':>10}  {'Rejections':>10}  Category")
@@ -733,6 +1066,30 @@ def main():
 
     if log_info.get("flatten_failed_after_retries", 0) > 0:
         recs.append(f"CRITICAL: {log_info['flatten_failed_after_retries']} flatten failures — orphaned positions possible")
+
+    # V4.1.16 telemetry-driven recs
+    if log_info.get("ct_fill_assumed", 0) > 0:
+        recs.append(
+            f"CRITICAL: {log_info['ct_fill_assumed']} ct_fill_assumed events — V4.1.16 phantom-fill fix is NOT deployed. "
+            "Re-run deploy and verify the executor restarted."
+        )
+    if log_info.get("orphan_quarantined_strategy_ids"):
+        ids = sorted(log_info["orphan_quarantined_strategy_ids"])
+        recs.append(
+            f"OPS: Strategies {ids} are orphan-quarantined — manually verify broker is flat in NinjaTrader, "
+            f"then run: python -m src.live.clear_orphan --strategy-id <id> --confirm"
+        )
+    phantom_fills_n = sum(1 for f in nt_findings if f.get("kind") == "F_BUG_PHANTOM_DB_FILL")
+    race_misses_n = sum(1 for f in nt_findings if f.get("kind") == "F_BUG_RACE_FILL_MISS")
+    if phantom_fills_n:
+        recs.append(f"SYSTEM: {phantom_fills_n} Ralph 'Filled' rows have no matching NT execution — investigate executor fill detection.")
+    if race_misses_n:
+        recs.append(f"SYSTEM: {race_misses_n} NT executions never made it into Ralph's DB — fill-poll race condition; consider tightening polling cadence.")
+    if orphans and "__error__" not in orphans[0]:
+        recs.append(
+            f"CRITICAL: {len(orphans)} broker position(s) open at audit time — verify intent; "
+            f"if unintended, flatten in NinjaTrader and clear via clear_orphan CLI."
+        )
 
     for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
         recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")

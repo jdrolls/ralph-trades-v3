@@ -107,6 +107,12 @@ class LiveStrategy:
     # without this, the executor re-enters 4x in 90 seconds on tight-SL strategies.
     _last_entry_bar_time: Optional[datetime] = None
 
+    # V4.1.16: Orphan-quarantine state. Set when a flatten fails after retries —
+    # the broker still holds the position but Ralph cannot close it. Cleared
+    # only by clear_orphan CLI after operator verifies broker is flat. While
+    # set, risk.disable_strategy keeps new entries blocked.
+    orphan_quarantined_at: Optional[datetime] = None
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -214,7 +220,8 @@ class StrategyExecutor:
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
                            ls.total_pnl, ls.last_trade_date, i.point_value,
-                           i.tick_value, st.name as strategy_name
+                           i.tick_value, st.name as strategy_name,
+                           ls.orphan_quarantined_at
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -294,7 +301,19 @@ class StrategyExecutor:
                 current_position=row.current_position or 0,
                 daily_pnl=daily_pnl,
                 total_pnl=float(row.total_pnl or 0),
+                orphan_quarantined_at=row.orphan_quarantined_at,
             )
+
+            # V4.1.16: Note orphan-quarantine state at startup.
+            # The strategy-loop gate (search "orphan_quarantined") refuses new
+            # entries while orphan_quarantined_at is set. We do NOT touch
+            # risk._disabled_strategies here — that set is for max_drawdown
+            # circuit-breaker (a separate concern).
+            if row.orphan_quarantined_at is not None:
+                log.warning(
+                    "orphan_quarantine_restored: strategy_id=%d quarantined_at=%s",
+                    row.id, row.orphan_quarantined_at,
+                )
 
             # V4.0.4: Translate fractional contract_size to mini instrument
             # V4.0.6: Also update point_value/tick_size to match the mini instrument
@@ -954,7 +973,9 @@ class StrategyExecutor:
             f"Instrument: {instrument}\n"
             f"Account: {strategy.broker_account_name}\n"
             f"Session flatten failed 3x — position still open on NinjaTrader!\n"
-            f"Manual intervention required."
+            f"Strategy is now quarantined; new entries are blocked.\n"
+            f"Manually flatten in NinjaTrader, then run:\n"
+            f"  python -m src.live.clear_orphan --strategy-id {strategy.id} --confirm"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
@@ -963,6 +984,130 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_flatten_alert_failed: %s", str(e))
+
+    async def _flatten_with_verify(
+        self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
+    ) -> bool:
+        """V4.1.16: Flatten + verify the broker actually closed the position.
+
+        Returns True only if a follow-up CT /positions check shows the position
+        gone. Webhook success is fire-and-forget on CrossTrade — verification is
+        the only way to know it actually executed.
+        """
+        base_symbol = ct_instrument.replace(".v.0", "")
+        for attempt in range(retries):
+            try:
+                await self.ct_trader.flatten_position(
+                    strategy.broker_account_name, ct_instrument,
+                )
+            except Exception as e:
+                log.warning(
+                    "flatten_send_error: strategy_id=%d attempt=%d error=%s",
+                    strategy.id, attempt + 1, str(e),
+                )
+            await asyncio.sleep(sleep_s)
+            try:
+                ct_positions = await self.ct_trader.get_positions(
+                    strategy.broker_account_name,
+                )
+                still_open = any(
+                    p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
+                    for p in ct_positions
+                )
+                if not still_open:
+                    return True
+                log.warning(
+                    "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
+                    strategy.id, attempt + 1,
+                )
+            except Exception as e:
+                # If we can't verify, treat as failure rather than silently
+                # assuming success (the V4.1.16 lesson — never trust the
+                # webhook ack alone).
+                log.warning(
+                    "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
+                    strategy.id, attempt + 1, str(e),
+                )
+        return False
+
+    def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
+        """V4.1.16: Mark a strategy orphaned after a failed flatten.
+
+        Idempotent. Sets orphan_quarantined_at in DB + on the in-memory object.
+        The strategy-loop gate refuses new entries while this is set; the
+        post-session sweep keeps retrying with backoff (see _orphan_retry_due).
+
+        Cleared by `python -m src.live.clear_orphan --strategy-id N --confirm`
+        after the operator verifies the broker is flat.
+        """
+        from sqlalchemy import text
+
+        if strategy.orphan_quarantined_at is None:
+            now = datetime.utcnow()
+            strategy.orphan_quarantined_at = now
+            try:
+                with get_db() as db:
+                    db.execute(
+                        text("""
+                            UPDATE live_strategies
+                            SET orphan_quarantined_at = :ts
+                            WHERE id = :id AND orphan_quarantined_at IS NULL
+                        """),
+                        {"id": strategy.id, "ts": now},
+                    )
+            except Exception as e:
+                log.error(
+                    "orphan_quarantine_persist_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+            log.error(
+                "orphan_quarantined: strategy_id=%d instrument=%s position=%d — manual clear required",
+                strategy.id, ct_instrument, strategy.current_position,
+            )
+
+    def _orphan_retry_due(self, strategy_id: int) -> bool:
+        """V4.1.16: Throttled retry schedule for quarantined orphans.
+
+        First retry at +60s, then +5m, +15m, +1h, then hourly. Avoids spamming
+        CT every executor tick (~1s) while still attempting auto-recovery if
+        broker comes back.
+        """
+        import time as _t
+        if not hasattr(self, "_orphan_retry_state"):
+            self._orphan_retry_state: dict[int, tuple[float, int]] = {}
+        last, attempts = self._orphan_retry_state.get(strategy_id, (0.0, 0))
+        backoffs = (60, 300, 900, 3600)
+        wait = backoffs[min(attempts, len(backoffs) - 1)]
+        now = _t.time()
+        if now - last >= wait:
+            self._orphan_retry_state[strategy_id] = (now, attempts + 1)
+            return True
+        return False
+
+    def _clear_orphan_state(self, strategy: LiveStrategy) -> None:
+        """V4.1.16: Clear orphan quarantine after successful auto-recovery.
+
+        Called from the post-session sweep when a previously failed flatten
+        finally succeeds. Manual clear (operator confirms broker is flat after
+        a hand-flatten in NinjaTrader) goes through the clear_orphan CLI
+        instead, which adds DB-side verification of broker state.
+        """
+        from sqlalchemy import text
+
+        strategy.orphan_quarantined_at = None
+        if hasattr(self, "_orphan_retry_state"):
+            self._orphan_retry_state.pop(strategy.id, None)
+        try:
+            with get_db() as db:
+                db.execute(
+                    text("UPDATE live_strategies SET orphan_quarantined_at = NULL WHERE id = :id"),
+                    {"id": strategy.id},
+                )
+        except Exception as e:
+            log.error(
+                "orphan_clear_persist_failed: strategy_id=%d error=%s",
+                strategy.id, str(e),
+            )
 
     async def _execute_crosstrade(
         self, strategy: LiveStrategy, action: str, quantity: int,
@@ -1415,6 +1560,27 @@ class StrategyExecutor:
                 {"id": order_db_id, "status": status},
             )
 
+    def _mark_order_discarded(self, order_db_id: int) -> None:
+        """V4.1.16: Mark a live_order as discarded after CT confirms no fill within 60s.
+
+        Replaces the old ct_fill_assumed → fake-position path. Status='Discarded'
+        is distinct from 'Rejected' (broker actively rejected) and 'Failed'
+        (Ralph couldn't send) — it means we sent successfully but no broker
+        execution occurred.
+        """
+        from sqlalchemy import text
+
+        with get_db() as db:
+            db.execute(
+                text("""
+                    UPDATE live_orders
+                    SET status = 'Discarded',
+                        error_message = COALESCE(error_message, 'no_ct_fill_within_60s')
+                    WHERE id = :id AND status NOT IN ('Filled', 'Rejected')
+                """),
+                {"id": order_db_id},
+            )
+
     def _record_fill(self, order_db_id: int, price: float, quantity: int) -> None:
         """Record a fill in the live_fills table."""
         from sqlalchemy import text
@@ -1677,27 +1843,56 @@ class StrategyExecutor:
                 # Check if order was placed long enough ago to consider it failed
                 elapsed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
                 if elapsed > 60:
-                    # 60s without a fill — likely the webhook was received but NinjaTrader
-                    # couldn't fill (market closed, instrument unavailable, etc.)
-                    # Use IBKR price as approximate fill for sim accounts.
-                    # V4.1.15: Use strategy.instrument_id (base) not pending["instrument"]
-                    # (possibly micro-routed). IBKR subscribes to base instruments only
-                    # (CLAUDE.md #19) — passing M2K to get_bars returns empty and the
-                    # fallback silently skipped for micro-routed strategies (s54 incident).
-                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                    if not bars.empty:
-                        approx_price = float(bars.iloc[-1]["Close"])
+                    # V4.1.16: Re-poll CT one more time. If no broker position
+                    # exists, the webhook ack ("success: True") was meaningless —
+                    # NinjaTrader never executed. Discard the order. NEVER write
+                    # a phantom position from the IBKR bar.
+                    #
+                    # The previous behavior (ct_fill_assumed) wrote a fake
+                    # live_positions row at IBKR-bar Close, corrupting every
+                    # downstream stat. 24 events on 2026-04-22 produced 13
+                    # phantom positions across s49/s54/s59/s65 with zero broker
+                    # executions in the NinjaTrader CSV.
+                    try:
+                        ct_recheck = await self.ct_trader.get_positions(
+                            strategy.broker_account_name,
+                        )
+                    except Exception as e:
+                        log.warning(
+                            "ct_fill_recheck_error: strategy_id=%d error=%s — leaving pending another tick",
+                            strategy.id, str(e),
+                        )
+                        continue
+                    late_pos = None
+                    for pos in ct_recheck:
+                        pi = pos.instrument.replace(" ", "").split(" ")[0]
+                        if pi.startswith(base_symbol) or base_symbol.startswith(pi):
+                            late_pos = pos
+                            break
+                    if late_pos is not None and late_pos.avg_price > 0:
+                        # Genuine late fill — record at the real CT price, not IBKR.
                         log.info(
-                            "ct_fill_assumed: strategy_id=%d instrument=%s approx_price=%.2f (no CT position after 60s)",
-                            strategy.id, instrument, approx_price,
+                            "ct_late_fill_detected: strategy_id=%d instrument=%s fill_price=%.4f elapsed=%.1fs",
+                            strategy.id, instrument, late_pos.avg_price, elapsed,
                         )
                         self._update_order_fill(
                             pending["order_db_id"],
-                            fill_price=approx_price,
+                            fill_price=late_pos.avg_price,
                             quantity=pending["quantity"],
                         )
-                        self._record_fill(pending["order_db_id"], approx_price, pending["quantity"])
-                        self._create_position(strategy, pending, approx_price)
+                        self._record_fill(
+                            pending["order_db_id"], late_pos.avg_price, pending["quantity"],
+                        )
+                        self._create_position(strategy, pending, late_pos.avg_price)
+                        self._consecutive_failures[strategy.id] = 0
+                        resolved.append(pending)
+                    else:
+                        # Real discard — no broker fill, no phantom row.
+                        log.info(
+                            "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
+                            strategy.id, instrument,
+                        )
+                        self._mark_order_discarded(pending["order_db_id"])
                         resolved.append(pending)
 
         for p in resolved:
@@ -2288,17 +2483,29 @@ class StrategyExecutor:
                         self._flatten_pending.add(_s.id)
                         try:
                             if self.broker == "crosstrade":
-                                await self.ct_trader.flatten_position(_s.broker_account_name, _ct_instr)
-                                await asyncio.sleep(3)
+                                _flatten_ok = await self._flatten_with_verify(_s, _ct_instr)
                             else:
                                 await self.trader.flatten_position(_s.tradovate_account_id, _s.contract_id)
-                            _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
-                            _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
-                            if _exit > 0:
-                                self._close_position(_s, _exit)
-                            _s.current_position = 0
-                            _s._last_entry_bar_time = None
-                            self._save_strategy_state(_s)
+                                _flatten_ok = True
+
+                            if _flatten_ok:
+                                _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
+                                _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
+                                if _exit > 0:
+                                    self._close_position(_s, _exit)
+                                _s.current_position = 0
+                                _s._last_entry_bar_time = None
+                                self._save_strategy_state(_s)
+                            else:
+                                # V4.1.16: DLL-triggered flatten failed at the broker.
+                                # Quarantine — DO NOT zero current_position or write
+                                # phantom close. Sweep will retry with backoff.
+                                log.error(
+                                    "daily_loss_limit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                    _s.id, _ct_instr,
+                                )
+                                self._quarantine_orphan(_s, _ct_instr)
+                                await self._notify_flatten_failure(_s, _ct_instr)
                         except Exception as _e:
                             log.error(
                                 "daily_loss_limit_flatten_error: strategy_id=%d error=%s",
@@ -2323,59 +2530,53 @@ class StrategyExecutor:
                             self._flatten_pending.add(strategy.id)
                             try:
                                 if self.broker == "crosstrade":
-                                    # V4.1.2: Flatten with verification — retry up to 3 times
-                                    flatten_success = False
-                                    for attempt in range(3):
-                                        await self.ct_trader.flatten_position(
-                                            strategy.broker_account_name,
-                                            ct_instrument,
-                                        )
-                                        await asyncio.sleep(3)
-                                        # Verify position actually closed
-                                        try:
-                                            ct_positions = await self.ct_trader.get_positions(
-                                                strategy.broker_account_name,
-                                            )
-                                            base_symbol = ct_instrument.replace(".v.0", "")
-                                            still_open = any(
-                                                p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                                for p in ct_positions
-                                            )
-                                            if not still_open:
-                                                flatten_success = True
-                                                break
-                                            log.warning(
-                                                "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
-                                                strategy.id, attempt + 1,
-                                            )
-                                        except Exception as e:
-                                            log.warning("flatten_verify_error: %s", str(e))
-                                            flatten_success = True  # Assume success if can't verify
-                                            break
-                                    if not flatten_success:
-                                        log.error(
-                                            "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
-                                            strategy.id, ct_instrument,
-                                        )
-                                        await self._notify_flatten_failure(strategy, ct_instrument)
+                                    flatten_success = await self._flatten_with_verify(
+                                        strategy, ct_instrument,
+                                    )
                                 else:
+                                    # Tradovate path — older code, no verify loop yet.
+                                    # Treat as success since we don't have a CT-equivalent
+                                    # position-poll abstraction here. (V4.1.16 stays
+                                    # focused on CrossTrade — primary broker.)
                                     await self.trader.flatten_position(
                                         strategy.tradovate_account_id,
                                         strategy.contract_id,
                                     )
-                                # V4.1.3: Get price AFTER flatten — fresher than pre-flatten bar
-                                # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
-                                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-                                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
-                                # Close position in DB with realized P&L
-                                if exit_price > 0:
-                                    self._close_position(strategy, exit_price)
-                                strategy.current_position = 0
-                                strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
-                                self._save_strategy_state(strategy)
+                                    flatten_success = True
+
+                                if flatten_success:
+                                    # V4.1.3: Get price AFTER flatten — fresher than pre-flatten bar
+                                    # Use instrument_id (base) for IBKR lookup, not live_instrument_id (mini)
+                                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                                    exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                                    if exit_price > 0:
+                                        self._close_position(strategy, exit_price)
+                                    strategy.current_position = 0
+                                    strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
+                                    self._save_strategy_state(strategy)
+                                else:
+                                    # V4.1.16: ORPHANED. Do NOT close the DB position.
+                                    # Do NOT zero current_position. The broker still has
+                                    # the position; lying to ourselves causes the daily
+                                    # phantom-exit incident from 2026-04-22.
+                                    log.error(
+                                        "flatten_failed_after_retries: strategy_id=%d instrument=%s — ORPHANED POSITION",
+                                        strategy.id, ct_instrument,
+                                    )
+                                    self._quarantine_orphan(strategy, ct_instrument)
+                                    await self._notify_flatten_failure(strategy, ct_instrument)
                             finally:
                                 self._flatten_pending.discard(strategy.id)
                         _dbg_session_blocked += 1
+                        continue
+
+                    # V4.1.16: Orphan-quarantine gate. Tracked separately from
+                    # risk._disabled_strategies (which is for max_drawdown);
+                    # cleared by clear_orphan CLI after operator verifies the
+                    # broker is flat.
+                    if strategy.orphan_quarantined_at is not None:
+                        _dbg_risk_blocked += 1
+                        _dbg_risk_reasons[strategy.id] = "orphan_quarantined"
                         continue
 
                     # Check risk
@@ -2495,79 +2696,77 @@ class StrategyExecutor:
                 # been flattened but were missed (e.g., entered during flatten loop,
                 # or clock raced past window). Runs every tick — cheap when nothing to do.
                 for strategy in self.strategies:
-                    if (
+                    if not (
                         strategy.session
                         and not strategy.session.is_active()
                         and strategy.current_position != 0
                         and strategy.id not in self._flatten_pending
                     ):
-                        log.warning(
-                            "post_session_sweep_flattening: strategy_id=%d position=%d — missed by timed flatten",
-                            strategy.id, strategy.current_position,
-                        )
-                        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
-                        self._flatten_pending.add(strategy.id)
-                        try:
-                            if self.broker == "crosstrade":
-                                flatten_success = False
-                                for attempt in range(3):
-                                    await self.ct_trader.flatten_position(
-                                        strategy.broker_account_name,
-                                        ct_instrument,
-                                    )
-                                    await asyncio.sleep(3)
-                                    try:
-                                        ct_positions = await self.ct_trader.get_positions(
-                                            strategy.broker_account_name,
-                                        )
-                                        base_symbol = ct_instrument.replace(".v.0", "")
-                                        still_open = any(
-                                            p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
-                                            for p in ct_positions
-                                        )
-                                        if not still_open:
-                                            flatten_success = True
-                                            break
-                                        log.warning(
-                                            "post_sweep_flatten_verify_failed: strategy_id=%d attempt=%d",
-                                            strategy.id, attempt + 1,
-                                        )
-                                    except Exception as e:
-                                        log.warning("post_sweep_flatten_verify_error: %s", str(e))
-                                        flatten_success = True
-                                        break
-                                if not flatten_success:
-                                    log.error(
-                                        "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
-                                        strategy.id, ct_instrument,
-                                    )
-                                    await self._notify_flatten_failure(strategy, ct_instrument)
-                            else:
-                                await self.trader.flatten_position(
-                                    strategy.tradovate_account_id,
-                                    strategy.contract_id,
-                                )
+                        continue
+                    # V4.1.16: Throttle retries on already-quarantined strategies
+                    # so we don't hammer CT every executor tick (~1s).
+                    if (
+                        strategy.orphan_quarantined_at is not None
+                        and not self._orphan_retry_due(strategy.id)
+                    ):
+                        continue
+                    log.warning(
+                        "post_session_sweep_flattening: strategy_id=%d position=%d — missed by timed flatten",
+                        strategy.id, strategy.current_position,
+                    )
+                    ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                    self._flatten_pending.add(strategy.id)
+                    try:
+                        if self.broker == "crosstrade":
+                            flatten_success = await self._flatten_with_verify(
+                                strategy, ct_instrument,
+                            )
+                        else:
+                            await self.trader.flatten_position(
+                                strategy.tradovate_account_id,
+                                strategy.contract_id,
+                            )
+                            flatten_success = True
+
+                        if flatten_success:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                             if exit_price > 0:
                                 self._close_position(strategy, exit_price)
                             strategy.current_position = 0
+                            strategy._last_entry_bar_time = None
                             self._save_strategy_state(strategy)
-                        finally:
-                            self._flatten_pending.discard(strategy.id)
+                            # V4.1.16: Sweep recovered the orphan (broker came back).
+                            # Clear quarantine so the strategy can resume next session.
+                            if strategy.orphan_quarantined_at is not None:
+                                self._clear_orphan_state(strategy)
+                                log.warning(
+                                    "orphan_quarantine_auto_cleared: strategy_id=%d — sweep flatten succeeded",
+                                    strategy.id,
+                                )
+                        else:
+                            # V4.1.16: Sweep also failed. Quarantine (idempotent)
+                            # and keep retrying with backoff.
+                            log.error(
+                                "post_sweep_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                strategy.id, ct_instrument,
+                            )
+                            self._quarantine_orphan(strategy, ct_instrument)
+                            await self._notify_flatten_failure(strategy, ct_instrument)
+                    finally:
+                        self._flatten_pending.discard(strategy.id)
 
-                # V4.1.9: Export daily bars once after session close
-                # All strategies flat + session not active = safe to export
-                if not hasattr(self, '_bars_exported_date'):
-                    self._bars_exported_date = None
-                _today = datetime.now(ET).date()
-                if (
-                    self._bars_exported_date != _today
-                    and any(s.session and not s.session.is_active() for s in self.strategies)
-                    and all(s.current_position == 0 for s in self.strategies)
-                ):
-                    self._export_daily_bars()
-                    self._bars_exported_date = _today
+                # V4.1.9 / V4.1.16: Export daily bars per-instrument after session close.
+                # Per-instrument so an orphaned strategy on one symbol does NOT
+                # block tomorrow's backtest data on every other symbol. Each
+                # instrument is exported as soon as every strategy on it is
+                # flat AND off-session. (Pre-V4.1.16 the trigger was all-or-
+                # nothing: a single orphan blocked the entire export — which
+                # was exactly the situation on 2026-04-22.)
+                if not hasattr(self, '_bars_exported_today'):
+                    self._bars_exported_today: dict[str, str] = {}  # instrument -> YYYY-MM-DD
+                _today_str = datetime.now(ET).date().isoformat()
+                self._export_daily_bars_per_instrument(_today_str)
 
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
@@ -2616,6 +2815,64 @@ class StrategyExecutor:
 
         if exported > 0:
             log.info("daily_bars_exported: count=%d date=%s path=%s", exported, today_str, str(export_dir))
+
+    def _export_daily_bars_per_instrument(self, today_iso: str) -> None:
+        """V4.1.16: Per-instrument bar export, decoupled from global flat state.
+
+        For each unique active-strategy instrument: if every strategy on that
+        instrument is flat AND off-session AND we haven't exported it today,
+        write today's parquet. Skips instruments that still have an open or
+        active strategy. Idempotent within a session (won't re-export the
+        same instrument the same day).
+        """
+        from collections import defaultdict
+        from pathlib import Path
+
+        # Group strategies by instrument
+        by_instr: dict[str, list[LiveStrategy]] = defaultdict(list)
+        for s in self.strategies:
+            by_instr[s.instrument_id].append(s)
+
+        export_dir = Path(__file__).parent.parent.parent / "data" / "daily_bars"
+        export_dir.mkdir(parents=True, exist_ok=True)
+        today_str = today_iso.replace("-", "")
+        exported_now = []
+
+        for instrument_id, strats in by_instr.items():
+            if self._bars_exported_today.get(instrument_id) == today_iso:
+                continue
+            # Only export when every strategy on this instrument is flat AND
+            # past its own session window. Active strategies still need their
+            # IBKR buffer; orphaned strategies must NOT block other instruments.
+            ready = all(
+                s.session
+                and not s.session.is_active()
+                and (s.current_position == 0 or s.orphan_quarantined_at is not None)
+                for s in strats
+            )
+            if not ready:
+                continue
+            try:
+                bars = self.md_feed.get_bars(instrument_id, limit=2000)
+                if bars is None or bars.empty:
+                    continue
+                symbol = instrument_id.split(".")[0]
+                filepath = export_dir / f"{today_str}_{symbol}.parquet"
+                bars.to_parquet(filepath)
+                self._bars_exported_today[instrument_id] = today_iso
+                exported_now.append(symbol)
+                log.debug(
+                    "daily_bar_exported: instrument=%s bars=%d first=%s last=%s",
+                    instrument_id, len(bars), bars.index[0], bars.index[-1],
+                )
+            except Exception as e:
+                log.warning("daily_bar_export_failed: instrument=%s error=%s", instrument_id, str(e))
+
+        if exported_now:
+            log.info(
+                "daily_bars_exported: count=%d symbols=%s date=%s path=%s",
+                len(exported_now), ",".join(sorted(exported_now)), today_str, str(export_dir),
+            )
 
     async def _watchdog_loop(self) -> None:
         """V4.1.4: Independent heartbeat + watchdog task.
