@@ -85,6 +85,20 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
     if df_1m.empty:
         return None, f"No data for {symbol}"
 
+    # V4.1.15: BT data freshness guard. If the combined feed doesn't extend past
+    # the live session close for target_date, we cannot fairly classify any
+    # live trade as a "phantom signal" — the BT literally has no bars for it.
+    # The 2026-04-21 audit hit this: parquet cache ended 04-17 and today's
+    # daily_bars export only covered MNQ/NQ through session; strategies on
+    # YM/RTY/MES/CL got 0 BT signals and were falsely flagged as phantom_trades.
+    _session_close = ET.localize(datetime.combine(target_date, dtime(16, 0))).astimezone(pytz.utc)
+    _last_bar = df_1m.index[-1]
+    if getattr(_last_bar, "tzinfo", None) is None:
+        _session_close = _session_close.replace(tzinfo=None)
+    if _last_bar < _session_close:
+        hours_short = (_session_close - _last_bar).total_seconds() / 3600.0
+        return None, f"BT_DATA_STALE: last bar {_last_bar} is {hours_short:.1f}h before session close ({_session_close})"
+
     is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
     if is_mtf:
         data = {"1m": df_1m}
@@ -574,6 +588,12 @@ def main():
                 entries = None
 
             if error and "No data" in error:
+                cat = "G_DATA_QUALITY"
+                explanation = error
+            elif error and error.startswith("BT_DATA_STALE"):
+                # V4.1.15: BT feed doesn't cover today's session — cannot classify.
+                # Prevents false "phantom_trades" reports when weekly backfill is
+                # behind. Surface loudly so the operator knows to backfill.
                 cat = "G_DATA_QUALITY"
                 explanation = error
             elif error:

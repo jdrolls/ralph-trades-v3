@@ -785,6 +785,12 @@ class StrategyExecutor:
                 "broker": self.broker,
                 "instrument": instrument,
             })
+            # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
+            # that open and close inside one regular (5s) poll cycle. Addresses
+            # 2026-04-21 s54 Tradeify-1 miss where trade opened at T and SL'd at
+            # T+5, leaving Ralph with no record of the fill.
+            if self.broker == "crosstrade":
+                asyncio.create_task(self._fast_poll_after_send(self._pending_orders[-1]))
 
         # Send Telegram notification
         order_status = getattr(result, "status", "Unknown")
@@ -1521,6 +1527,61 @@ class StrategyExecutor:
                 )
             strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
 
+    async def _fast_poll_after_send(self, pending: dict) -> None:
+        """V4.1.15: Aggressive post-send polling for CrossTrade fill detection.
+
+        The regular _check_fills_crosstrade loop runs every 5s. A tight-SL trade
+        can open and close entirely inside that window (e.g., 2026-04-21 s54
+        Tradeify-1: entry and SL-out in 5 seconds, both events missed). This
+        task fires at T+1.0, T+2.5, T+4.0 after bracket_order_sent for a SINGLE
+        pending order. First match claims the entry and records the fill.
+
+        The main poll's exit-detection path will subsequently see
+        current_position != 0 and close the position once CT shows flat.
+        """
+        strategy = pending.get("strategy")
+        if not strategy:
+            return
+        instrument = pending.get("instrument", strategy.instrument_id)
+        base_symbol = instrument.replace(".v.0", "")
+        for delay in (1.0, 1.5, 1.5):
+            await asyncio.sleep(delay)
+            if pending not in self._pending_orders:
+                return  # resolved by regular poll or earlier fast-poll tick
+            try:
+                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+            except Exception as e:
+                log.debug("fast_poll_positions_error: strategy_id=%d error=%s", strategy.id, str(e))
+                continue
+            fill_price = 0.0
+            for pos in ct_positions:
+                pos_instrument = pos.instrument.replace(" ", "").split(" ")[0]
+                if pos_instrument.startswith(base_symbol) or base_symbol.startswith(pos_instrument):
+                    if pos.avg_price > 0:
+                        fill_price = pos.avg_price
+                        break
+            if fill_price <= 0:
+                continue
+            # Claim the pending before DB writes so regular poll skips it
+            try:
+                self._pending_orders.remove(pending)
+            except ValueError:
+                return
+            log.info(
+                "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f",
+                strategy.id, instrument, fill_price,
+            )
+            try:
+                self._update_order_fill(
+                    pending["order_db_id"], fill_price=fill_price, quantity=pending["quantity"],
+                )
+                self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
+                self._create_position(strategy, pending, fill_price)
+                self._consecutive_failures[strategy.id] = 0
+            except Exception as e:
+                log.error("fast_poll_record_error: strategy_id=%d error=%s", strategy.id, str(e))
+            return
+
     async def _check_fills_crosstrade(self) -> None:
         """Check CrossTrade positions via REST API for fill detection.
 
@@ -1618,8 +1679,12 @@ class StrategyExecutor:
                 if elapsed > 60:
                     # 60s without a fill — likely the webhook was received but NinjaTrader
                     # couldn't fill (market closed, instrument unavailable, etc.)
-                    # Use IBKR price as approximate fill for sim accounts
-                    bars = self.md_feed.get_bars(instrument, limit=1)
+                    # Use IBKR price as approximate fill for sim accounts.
+                    # V4.1.15: Use strategy.instrument_id (base) not pending["instrument"]
+                    # (possibly micro-routed). IBKR subscribes to base instruments only
+                    # (CLAUDE.md #19) — passing M2K to get_bars returns empty and the
+                    # fallback silently skipped for micro-routed strategies (s54 incident).
+                    bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                     if not bars.empty:
                         approx_price = float(bars.iloc[-1]["Close"])
                         log.info(
@@ -1749,9 +1814,12 @@ class StrategyExecutor:
         # A stale/bogus IBKR bar (e.g. stuck subscription returning last week's
         # price) can sit hundreds of ticks from entry. If so, the IBKR close is
         # more suspect than the computed TP/SL, so prefer computed. Threshold:
-        # 10x the bracket's wider side — legitimate session-flatten drift can
-        # exceed TP/SL by ~3x, 10x is deliberately conservative.
-        max_sane_move_ticks = max(tp_ticks, sl_ticks) * 10
+        # 4x the bracket's wider side — legitimate session-flatten drift can
+        # exceed TP/SL by ~3x, so 4x gives a safe margin while catching bad bars.
+        # V4.1.14 used 10x which was too loose: 2026-04-17 phantom ($5170, IBKR
+        # 80.2 vs actual 83.27 = 307 ticks, caught) but 2026-04-20 phantom ($3570,
+        # IBKR 85.52 vs actual 87.31 = 179 ticks) slipped under the 250-tick cap.
+        max_sane_move_ticks = max(tp_ticks, sl_ticks) * 4
         entry_to_ibkr_ticks = abs(ibkr_close - entry_price) / tick_size
         if entry_to_ibkr_ticks > max_sane_move_ticks:
             log.warning(
