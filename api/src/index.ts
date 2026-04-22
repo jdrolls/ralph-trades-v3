@@ -2586,6 +2586,8 @@ app.get('/api/live/winners-available', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 // GET /api/prop-farm/accounts - List all prop farm accounts
+// Excludes ids 1,2 (PA-APEX-257369-08/09): evals passed pre-Ralph, PA failures
+// were pre-fix system bugs — not representative of Ralph prop-farming performance.
 app.get('/api/prop-farm/accounts', async (c) => {
   const status = c.req.query('status');
   const firm = c.req.query('firm');
@@ -2597,7 +2599,7 @@ app.get('/api/prop-farm/accounts', async (c) => {
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
-      WHERE pfa.status = ${status} AND pfa.firm = ${firm}
+      WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status} AND pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else if (status) {
@@ -2606,7 +2608,7 @@ app.get('/api/prop-farm/accounts', async (c) => {
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
-      WHERE pfa.status = ${status}
+      WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status}
       ORDER BY pfa.created_at DESC
     `;
   } else if (firm) {
@@ -2615,7 +2617,7 @@ app.get('/api/prop-farm/accounts', async (c) => {
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
-      WHERE pfa.firm = ${firm}
+      WHERE pfa.id NOT IN (1, 2) AND pfa.firm = ${firm}
       ORDER BY pfa.created_at DESC
     `;
   } else {
@@ -2624,6 +2626,7 @@ app.get('/api/prop-farm/accounts', async (c) => {
       FROM prop_farm_accounts pfa
       LEFT JOIN winners w ON w.id = pfa.winner_id
       LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+      WHERE pfa.id NOT IN (1, 2)
       ORDER BY pfa.created_at DESC
     `;
   }
@@ -2700,6 +2703,8 @@ app.put('/api/prop-farm/accounts/:id', async (c) => {
 });
 
 // GET /api/prop-farm/summary - Portfolio summary
+// Excludes ids 1,2 (PA-APEX-257369-08/09): evals passed pre-Ralph, PA failures
+// were pre-fix system bugs — not representative of Ralph prop-farming performance.
 app.get('/api/prop-farm/summary', async (c) => {
   const summary = await sql`
     SELECT
@@ -2712,6 +2717,7 @@ app.get('/api/prop-farm/summary', async (c) => {
       COUNT(*) FILTER (WHERE status = 'funded') as funded_accounts,
       COUNT(*) FILTER (WHERE status = 'blown') as blown_accounts
     FROM prop_farm_accounts
+    WHERE id NOT IN (1, 2)
   `;
 
   const firmBreakdown = await sql`
@@ -2722,6 +2728,7 @@ app.get('/api/prop-farm/summary', async (c) => {
       COUNT(*) as total_accounts,
       COUNT(*) FILTER (WHERE status NOT IN ('blown', 'closed')) as active_accounts
     FROM prop_farm_accounts
+    WHERE id NOT IN (1, 2)
     GROUP BY firm
     ORDER BY firm
   `;
