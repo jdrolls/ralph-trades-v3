@@ -1,13 +1,53 @@
-# Prop Farming Plan v1.0
+# Prop Farming Plan v1.1
+
+**Revised:** 2026-04-23 — Added flywheel policy reference, firm list update, Topstep/TPT/TradeDay/E2T exclusion memo.
 
 ## Guiding Principles
 
 1. **Expected value over win rate** — A 15% end-to-end success rate is profitable if cost-per-shot is low enough. With real data showing ~60% end-to-end, it's strongly positive.
 2. **Validate in parallel** — Run PA survival analysis on existing strategies while starting first purchases.
 3. **Dynamic reinvestment** — 90/10 reinvest/save at $1K, tapering to 50/50 at $15K+.
-4. **One instrument per firm** — Eliminates directional conflict risk entirely.
-5. **Staggered starts** — Never start two accounts on the same day.
+4. **One instrument-class per firm per strategy** — Don't stack NQ + ES + RTY + YM at same firm; mix classes (one index, one energy, one bond, one FX) to eliminate hedge-detection risk regardless of direction divergence.
+5. **Staggered starts** — Never start two accounts on the same day, same strategy, same firm (see 2026-04-16 dual-blow incident).
 6. **The monoculture hedge** — Accept that Ralph is a single point of failure; mitigate via strategy diversity and instrument diversity.
+7. **Flywheel withdrawals** — Every eligible dollar above the firm's safety-net floor gets withdrawn on first eligibility. See [08-FLYWHEEL-POLICY.md](08-FLYWHEEL-POLICY.md).
+8. **Firm verification gate** — No firm is trusted until $500+ has hit the bank from that firm. See [09-FIRM-VERIFICATION-GATE.md](09-FIRM-VERIFICATION-GATE.md).
+
+## Active Firms (2026-04-23)
+
+- ✅ **Apex** — 3 accounts (2 blown, 1 replacement eval). EOD trailing on new eval.
+- ✅ **Tradeify** — 2 Select accounts in eval.
+- ✅ **MFFU** — 1 Flex account in eval.
+- ✅ **Lucid** — 1 LucidFlex v2 account in eval.
+
+Next firm to add: Bulenox (Rithmic platform diversification) — only after 2+ of current firms verify.
+
+## Excluded Firms (Algo-incompatible — verified 2026-04-23)
+
+Full per-firm research with exact-quote evidence in [10-FIRM-EXPANSION-RESEARCH.md](10-FIRM-EXPANSION-RESEARCH.md).
+
+| Firm | Reason | Source |
+|------|--------|--------|
+| **Topstep** | VPS/VPN/remote servers prohibited (Ralph runs on VPS); TopstepX-only for new accounts | help.topstep.com — verified 2026-04-23 |
+| **Topstep Futures** | Same firm as Topstep (confirmed); same exclusion | help.topstep.com — verified 2026-04-23 |
+| **Take Profit Trader** | Homepage: "No trading bots" (explicit on 50K rules card) | takeprofittrader.com — verified 2026-04-23 |
+| **Alpha Futures** | "AI, bots, and other automated trading mechanisms strictly prohibited across all account types" | help.alpha-futures.com — verified 2026-04-23 |
+| **E8 Markets** | "Automation isn't allowed on E8's futures model" | 2026 third-party reviews (site was Cloudflare-gated) |
+| **FundedNext** | Firm terms: "Using automated trading bots, artificial intelligence...is not allowed" | fundednext.com/futures-challenge-terms — verified 2026-04-23 |
+| **Hola Prime** (Kyle's "Ola Prime") | Tradovate + NinjaTrader both "Coming Soon" (not live); futures EA policy contradictory | holaprime.com — verified 2026-04-23 |
+| **Funded-C** | No verifiable online presence (13 domain variants tested) | DNS/WHOIS negative across variants |
+| **Earn2Trade** | All copiers forbidden | docs/prop-farming/03-FIRM-COMPARISON.md |
+
+**Conditional firms (viable but gated — see doc 10 for full dossier):**
+- **Trade Day** — own-built algos OK, but "We do not make platform APIs available" → CrossTrade→NT→Tradovate bridge requires written approval from TradeDay support before purchase
+- **Blue Guardian** — same TradeDay infrastructure; inherits Trade Day approval/rejection status; $55 eval is cheapest in set
+- **Goat Funded Futures** — EAs explicitly permitted, 30% funded consistency rule, 2×/month payout windows; Phase 3+
+- **Bulenox** — Rithmic only (NOT Tradovate — our existing firm_configs.py is wrong); algos require management approval
+
+**SCALE-TO candidate (verified algo-friendly):**
+- **BluSky Premium 50K** — first green-light from today's research; algos explicitly welcomed; daily payouts from real brokerage; 90/10 split; $160/mo ($80 promo); next firm to add after verification gate opens.
+
+These are hard excludes regardless of reputation, promo pricing, or community endorsement. Do not revisit without a material policy change from the firm.
 
 ---
 
