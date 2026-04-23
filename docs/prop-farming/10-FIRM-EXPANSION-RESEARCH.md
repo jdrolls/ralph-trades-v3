@@ -443,16 +443,16 @@ Same automation policy as Trade Day. If Trade Day approves Ralph's CrossTrade �
 
 ---
 
-### ❌ FundedNext — EXCLUDED (Firm's Own Terms Ban Automation)
+### ❌ FundedNext — EXCLUDED (Two Independent Grounds)
 
-**Note:** Resolved via direct WebFetch to fundednext.com/futures-challenge-terms since the BrowserAgent was still running. Third-party reviews (proptradingvibes, damnpropfirms, etc.) claimed FundedNext "permits automated strategies through Tradovate and NinjaTrader" — **those reviews are WRONG** per the firm's own terms document.
+**Note:** Resolved first via WebFetch to fundednext.com/futures-challenge-terms; then BrowserAgent returned with additional platform data. Third-party reviews (proptradingvibes, damnpropfirms) claimed FundedNext Futures "permits automated strategies through Tradovate" — **both claims wrong.** Automation is banned AND Tradovate is not supported.
 
-**Product Lineup:** 3 challenge types for futures at 50K:
+**Product Lineup:** FundedNext Futures is a SEPARATE product from their CFD business, newly-launched (2026), accessed at `fundednext.com/usa` (geo-redirected for US). Three challenge types:
 - **Rapid Challenge** (~$200)
 - **Legacy Challenge** (~$150)
-- **Bolt Challenge** (~$70)
+- **Bolt Challenge** ($99.99 one-time fee)
 
-All three have $3,000 profit target.
+Bolt is 2-step eval: Phase 1 8% ($4K target), Phase 2 5% ($2.5K target). Max loss 10% = $5,000. Daily loss 5% = $2,500.
 
 **50K Rules:**
 | Field | Rapid | Legacy | Bolt |
@@ -471,13 +471,25 @@ All three have $3,000 profit target.
 > "Replicating trades from another trader or coordinating trading activities among multiple accounts is strictly forbidden."
 > Source: https://fundednext.com/futures-challenge-terms
 
-**Fit for Ralph:** ❌ **EXCLUDED** — firm's own terms explicitly prohibit automated trading bots AND AI strategies. Copy-trading between accounts is also banned. Hard disqualification on two independent grounds.
+**Platform Support (BrowserAgent finding):**
+FundedNext Futures uses: **Match-Trader (primary), MT4, MT5, cTrader**
+- Tradovate: ❌ NOT supported
+- NinjaTrader: ❌ NOT supported
+- Rithmic: ❌ not mentioned
 
-**Important data-quality note:** Multiple third-party prop firm review sites (proptradingvibes.com, damnpropfirms.com) state FundedNext Futures allows automation. **They are wrong.** This is a reminder that Jonathan's dual-source methodology requirement (firm's own site is authoritative, third-party reviews are cross-checks) is load-bearing — blind reliance on review sites would have added a firm Ralph cannot legally use.
+This alone is a platform-tripwire exclusion regardless of automation policy.
+
+**Fit for Ralph:** ❌ **EXCLUDED** — Two independent, sufficient disqualifiers:
+1. **Automation ban (firm's own terms):** "Using automated trading bots, artificial intelligence...is not allowed."
+2. **Platform tripwire:** No Tradovate or NinjaTrader support for futures. Uses Match-Trader/MT4/MT5/cTrader exclusively.
+
+**Important data-quality note:** Multiple third-party prop firm review sites (proptradingvibes.com, damnpropfirms.com) claim FundedNext Futures supports Tradovate AND allows automation. **Both claims are wrong** per the firm's own documentation. Browser-verifying against the firm's own site is load-bearing in this methodology — relying on third-party reviews would have added an unusable firm to the list.
 
 **Sources:**
-- https://fundednext.com/futures-challenge-terms (PRIMARY — firm's own terms)
-- proptradingvibes.com/blog/fundednext-rules (outdated/wrong — cited for contrast)
+- https://fundednext.com/futures-challenge-terms (PRIMARY — firm's own terms, automation ban)
+- https://fundednext.com/futures/bolt (PRIMARY — Bolt Challenge rules, $99.99 pricing)
+- https://fundednext.com/usa (PRIMARY — US region, futures product landing)
+- proptradingvibes.com/blog/fundednext-rules (OUTDATED/WRONG — cited for contrast)
 
 ---
 
