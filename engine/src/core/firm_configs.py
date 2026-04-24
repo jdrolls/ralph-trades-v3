@@ -270,6 +270,263 @@ MFFU_CORE_ACCOUNTS = {
 
 
 # ==============================================================================
+# BluSky Premium — added 2026-04-23 (✅ SCALE-TO verdict)
+# Source: blusky.pro/attention-prop-firm-traders/ + help.blusky.pro
+# Automation: "Automated trading with bots are allowed" (explicit)
+# Platforms: Tradovate + NinjaTrader + Rithmic
+# Eval path → BluLive → Sim Funded → LIVE BROKERAGE (real broker) at 90/10
+# Consistency rule: 30% eval ONLY inflates the target (does not fail) — we model
+# it as Option B fail-at-0.30 (safer/more pessimistic estimate).
+# ==============================================================================
+
+BLUSKY_PREMIUM_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="blusky",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",               # EOD Trailing — does not trail intraday
+        daily_loss_limit=1000,             # eval only; removed in BluLive/brokerage
+        eval_max_contracts=4,
+        pa_max_contracts=4,
+        pa_scaling_start_contracts=4,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,         # Apex-field; not used
+        eval_consistency_threshold=0.30,   # Option B: model inflate-target as fail-at-30%
+        pa_consistency_threshold=0.0,      # None once funded
+        lock_drawdown_after=100,           # Typical trailing-DD lock once above start+$100
+        payout_qualifying_days=1,          # Any day above starting balance qualifies
+        payout_min_day_profit=0,           # No $ threshold on qualifying day
+        activation_fee=0,                  # Premium path; Launch plan adds $99
+        max_accounts=7,                    # 5 eval/BluLive + 2 Sim/Brokerage per household
+        suspended_instruments=set(),
+        payout_split_first=0.9,            # 90/10 from $1 (real brokerage path)
+        payout_split_after=0.9,
+        payout_first_cap=400,              # Max first payout on 50K
+        near_expiry_buffer_days=3,
+        requires_tradovate_live_data=False,
+    ),
+    100000: FirmConfig(
+        firm_name="blusky",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=2000,
+        eval_max_contracts=8,
+        pa_max_contracts=8,
+        pa_scaling_start_contracts=8,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.30,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=100,
+        payout_qualifying_days=1,
+        payout_min_day_profit=0,
+        activation_fee=0,
+        max_accounts=7,
+        suspended_instruments=set(),
+        payout_split_first=0.9,
+        payout_split_after=0.9,
+        payout_first_cap=800,
+    ),
+}
+
+
+# ==============================================================================
+# Goat Funded Futures — added 2026-04-23 (⚠️ CONDITIONAL verdict)
+# Source: help.goatfundedfutures.com
+# Automation: "Personal automated strategies and EAs are allowed, as long as
+# they are consistent with your trading style..." (explicit)
+# Platforms: Tradovate + NinjaTrader + DxFeed/CQG (Rithmic unconfirmed)
+# Payout windows: twice/month (5th-8th, 20th-23rd). Min 2-minute hold.
+# Firm stability: 2024 platform launch, $18M+ paid, futures product since 2025.
+# ==============================================================================
+
+GOAT_EOD_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="goat",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=1250,             # Funded soft-breach threshold
+        eval_max_contracts=5,
+        pa_max_contracts=5,
+        pa_scaling_start_contracts=5,
+        safety_net_buffer=100,
+        consistency_threshold=0.30,        # Apex-field; tighter than Apex default
+        eval_consistency_threshold=0.50,   # 50% eval (≥50% day fails)
+        pa_consistency_threshold=0.30,     # 30% funded — stricter than most firms
+        lock_drawdown_after=0,             # No documented DD lock
+        payout_qualifying_days=7,          # 7 winning days per cycle
+        payout_min_day_profit=100,         # ≥0.2% of account = $100 on 50K
+        activation_fee=0,
+        max_accounts=5,                    # 5 EOD + 3 Instant combinable
+        suspended_instruments=set(),
+        payout_split_first=1.0,            # 100% first $10K
+        payout_split_after=0.9,
+        payout_first_cap=10000,            # 100% split applies up to $10K lifetime
+        near_expiry_buffer_days=3,
+        requires_tradovate_live_data=False,
+    ),
+    100000: FirmConfig(
+        firm_name="goat",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=2500,
+        eval_max_contracts=10,
+        pa_max_contracts=10,
+        pa_scaling_start_contracts=10,
+        safety_net_buffer=100,
+        consistency_threshold=0.30,
+        eval_consistency_threshold=0.50,
+        pa_consistency_threshold=0.30,
+        lock_drawdown_after=0,
+        payout_qualifying_days=7,
+        payout_min_day_profit=200,
+        activation_fee=0,
+        max_accounts=5,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=10000,
+    ),
+}
+
+
+# ==============================================================================
+# Trade Day EOD — added 2026-04-23 (⚠️ CONDITIONAL — CrossTrade bridge TBD)
+# Source: tradeday.freshdesk.com + tradeday.com
+# Automation: Own-built algos OK on supported platforms; "Algos and Bots
+# purchased from a third party...are forbidden"; "We do not make platform
+# APIs available" — CrossTrade webhook bridge needs written support approval.
+# Platforms: Tradovate + NinjaTrader (CQG feed; Rithmic not available)
+# Payout: Day-1 post-eval eligible; EOD type with DD freezing at starting balance.
+# Consistency rule: 30% inflate-target (Option B → fail-at-30% pessimistic).
+# ==============================================================================
+
+TRADEDAY_EOD_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="tradeday",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=5,
+        pa_max_contracts=5,
+        pa_scaling_start_contracts=5,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.30,   # Option B: inflate-target modeled as fail-at-30%
+        pa_consistency_threshold=0.0,      # None funded
+        lock_drawdown_after=1,             # DD freezes at starting balance ($50K → DD floor $48K)
+        payout_qualifying_days=5,          # 5 min trading days for eval; funded day-1
+        payout_min_day_profit=0,
+        activation_fee=0,                  # "No Activation Fee!" confirmed on homepage
+        max_accounts=6,                    # 3 Funded Sim + 1 Funded Live + overhead
+        suspended_instruments=set(),
+        payout_split_first=0.8,            # 80% first $50K
+        payout_split_after=0.9,             # 90% $50K-$100K; 95% $100K+ (simplified to 90)
+        payout_first_cap=50000,            # Tiered split transitions at $50K
+        near_expiry_buffer_days=3,
+        requires_tradovate_live_data=False,
+    ),
+    100000: FirmConfig(
+        firm_name="tradeday",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3000,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=10,
+        pa_max_contracts=10,
+        pa_scaling_start_contracts=10,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.30,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=1,
+        payout_qualifying_days=5,
+        payout_min_day_profit=0,
+        activation_fee=0,
+        max_accounts=6,
+        suspended_instruments=set(),
+        payout_split_first=0.8,
+        payout_split_after=0.9,
+        payout_first_cap=50000,
+    ),
+}
+
+
+# ==============================================================================
+# Blue Guardian Standard 1-Step — added 2026-04-23 (⚠️ CONDITIONAL)
+# Source: blueguardian.com/futures/ (powered by TradeDay LLC)
+# Automation policy: Same as Trade Day (inherits TradeDay LLC governance)
+# Platforms: Tradovate only (NinjaTrader NOT listed for BG futures; Rithmic ✗)
+# Key delta vs peers: $2,500 DD (tighter than $2K standard), 3-mini contract cap
+# Split: 100% of first $15,000 earned (best-in-class first-tier)
+# Fit gated on Trade Day approval (same governing rules).
+# ==============================================================================
+
+BLUEGUARDIAN_STANDARD_ACCOUNTS = {
+    50000: FirmConfig(
+        firm_name="blueguardian",
+        account_size=50000,
+        profit_target=3000,
+        trailing_drawdown=2500,            # Tighter than most ($2,500 vs $2,000)
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=3,              # 3 mini / 30 micro — tighter than peers
+        pa_max_contracts=3,
+        pa_scaling_start_contracts=3,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.30,   # TradeDay inherited 30% rule
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=1,             # TradeDay inherited freeze-at-starting-balance
+        payout_qualifying_days=5,
+        payout_min_day_profit=0,
+        activation_fee=0,
+        max_accounts=6,                    # TradeDay inherited (3 Funded Sim, 1 Live)
+        suspended_instruments=set(),
+        payout_split_first=1.0,            # 100% first $15K — BG's USP
+        payout_split_after=0.9,
+        payout_first_cap=15000,
+        near_expiry_buffer_days=3,
+        requires_tradovate_live_data=False,
+    ),
+    100000: FirmConfig(
+        firm_name="blueguardian",
+        account_size=100000,
+        profit_target=6000,
+        trailing_drawdown=3500,
+        drawdown_type="eod",
+        daily_loss_limit=0,
+        eval_max_contracts=6,
+        pa_max_contracts=6,
+        pa_scaling_start_contracts=6,
+        safety_net_buffer=100,
+        consistency_threshold=0.0,
+        eval_consistency_threshold=0.30,
+        pa_consistency_threshold=0.0,
+        lock_drawdown_after=1,
+        payout_qualifying_days=5,
+        payout_min_day_profit=0,
+        activation_fee=0,
+        max_accounts=6,
+        suspended_instruments=set(),
+        payout_split_first=1.0,
+        payout_split_after=0.9,
+        payout_first_cap=15000,
+    ),
+}
+
+
+# ==============================================================================
 # Unified lookup
 # ==============================================================================
 
@@ -278,6 +535,10 @@ ALL_FIRM_CONFIGS = {
     "bulenox": BULENOX_ACCOUNTS,
     "mffu": MFFU_CORE_ACCOUNTS,
     "lucid": LUCIDFLEX_ACCOUNTS,
+    "blusky": BLUSKY_PREMIUM_ACCOUNTS,
+    "goat": GOAT_EOD_ACCOUNTS,
+    "tradeday": TRADEDAY_EOD_ACCOUNTS,
+    "blueguardian": BLUEGUARDIAN_STANDARD_ACCOUNTS,
 }
 
 
@@ -321,6 +582,31 @@ PROP_FIRM_PREMARKET_RULES = {
         "requires_tradovate_live_data": False,
         "known_rejection_errors": (),
         "account_prefix": "LCDEVFLX",
+    },
+    # Added 2026-04-23: 4 new firms from Power Trading Group video research
+    "blusky": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "BLSKY",        # Placeholder — verify actual prefix post-purchase
+    },
+    "goat": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "GFF",           # Placeholder — verify actual prefix post-purchase
+    },
+    "tradeday": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "TRDAY",         # Placeholder — verify actual prefix post-purchase
+    },
+    "blueguardian": {
+        "near_expiry_buffer_days": 3,
+        "requires_tradovate_live_data": False,
+        "known_rejection_errors": (),
+        "account_prefix": "BLGRD",         # Placeholder — verify actual prefix post-purchase
     },
 }
 

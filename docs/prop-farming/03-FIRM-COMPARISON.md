@@ -1,21 +1,32 @@
 # Prop Firm Comparison (April 2026)
 
+**Last updated:** 2026-04-23 — added BluSky, Goat Funded Futures, Trade Day, Blue Guardian from firm expansion research (doc 10). Bulenox figures pending separate correction commit (8 deltas).
+
 ## Cost Comparison — Total Cost to Funded Account
 
-| Firm            | Eval (50K)    | Eval (100K)   | Activation Fee                            | Total to Funded (50K) | Total to Funded (100K) |
-| --------------- | ------------- | ------------- | ----------------------------------------- | --------------------- | ---------------------- |
-| **MFFU Core**   | $77/mo        | N/A           | $0                                        | **$77**               | $199/mo (Rapid)        |
-| **Tradeify**    | $99 one-time  | $199 one-time | $0                                        | **$99**               | **$199**               |
-| **LucidFlex**   | $130 one-time | $225 one-time | $0                                        | **$130** ($65 promo)  | **$225** ($158 promo)  |
-| **Apex (sale)** | ~$35          | ~$40          | $130-160 (Rithmic) / $150-240 (Tradovate) | **$175**              | **$260**               |
-| **Bulenox**     | $175/mo       | $275/mo       | $148 / $248                               | **$323**              | **$523**               |
+| Firm                 | Eval (50K)    | Eval (100K)   | Activation Fee                            | Total to Funded (50K) | Total to Funded (100K) |
+| -------------------- | ------------- | ------------- | ----------------------------------------- | --------------------- | ---------------------- |
+| **Blue Guardian**    | **$55** one-time | $85-ish one-time | $0                                   | **$55**               | **~$85**               |
+| **Goat Funded Fut.** | $59 promo ($124 list) one-time | ~$119 est. | $0                                | **$59**               | **~$119**              |
+| **MFFU Core**        | $77/mo        | N/A           | $0                                        | **$77**               | $199/mo (Rapid)        |
+| **Tradeify**         | $99 one-time  | $199 one-time | $0                                        | **$99**               | **$199**               |
+| **Trade Day EOD**    | $122.50/mo (SAVE30) | ~$175/mo | $0                                        | **$122.50/mo**        | **$175/mo**            |
+| **LucidFlex**        | $130 one-time | $225 one-time | $0                                        | **$130** ($65 promo)  | **$225** ($158 promo)  |
+| **BluSky Premium**   | $160/mo ($80 promo) | ~$260/mo | $0                                        | **$160/mo**           | **$260/mo**            |
+| **Apex (sale)**      | ~$35          | ~$40          | $130-160 (Rithmic) / $150-240 (Tradovate) | **$175**              | **$260**               |
+| **Bulenox**          | $175/mo       | $275/mo       | $148 / $248                               | **$323**              | **$523**               |
 
 ### Ranking by Total Value (accounting for activation fees)
 
-1. **MFFU Core 50K** — $77 total if you pass quickly. Best if fast eval.
-2. **Tradeify 50K** — $99 total, one-time fee (no time pressure). Best overall value.
-3. **Apex 50K (sale)** — $35 eval but $140+ activation. Cheapest first shot for experimentation.
-4. **Bulenox 50K** — $323+. Phase 3 only when you need Rithmic diversification.
+1. **Blue Guardian 50K** — $55 one-time total. Cheapest in the set. TradeDay LLC infrastructure. (Conditional: algo approval required from TradeDay support.)
+2. **Goat Funded Futures 50K** — $59 promo total. Algos explicitly permitted. 18M+ paid out.
+3. **MFFU Core 50K** — $77 total if you pass quickly. Monthly rebill risk.
+4. **Tradeify 50K** — $99 total, one-time fee (no time pressure). Best overall value for no-subscription.
+5. **BluSky Premium 50K** — $160/mo ($80 promo) + $0 activation. ✅ SCALE-TO verdict. Daily payouts from real brokerage. 90/10 split.
+6. **Apex 50K (sale)** — $35 eval but $140+ activation. Cheapest Apex shot.
+7. **Trade Day EOD 50K** — $122.50/mo (SAVE30). Own-built algos OK (no third-party bots). CrossTrade bridge approval needed.
+8. **LucidFlex 50K** — $130 ($65 promo). Fastest payout processing (~15 min).
+9. **Bulenox 50K** — $323+. Rithmic diversification play. Not Tradovate-compatible.
 
 ---
 

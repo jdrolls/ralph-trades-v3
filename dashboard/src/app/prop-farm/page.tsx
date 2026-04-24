@@ -3,10 +3,10 @@
 import { useEffect, useState, useCallback } from 'react';
 import { api, PropFarmAccount, PropFarmSummary } from '@/lib/api';
 
-type SortField = 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
+type SortField = 'sim_account_name' | 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
 type SortOrder = 'asc' | 'desc';
 
-const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox', 'lucid'] as const;
+const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox', 'lucid', 'blusky', 'goat', 'tradeday', 'blueguardian'] as const;
 const STATUSES = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'blown', 'payout_received', 'closed'] as const;
 
 const FIRM_COLORS: Record<string, string> = {
@@ -15,6 +15,10 @@ const FIRM_COLORS: Record<string, string> = {
   mffu: 'bg-amber-500/20 text-amber-400 border-amber-500/30',
   bulenox: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30',
   lucid: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30',
+  blusky: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/30',
+  goat: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+  tradeday: 'bg-teal-500/20 text-teal-400 border-teal-500/30',
+  blueguardian: 'bg-rose-500/20 text-rose-400 border-rose-500/30',
 };
 
 const STATUS_COLORS: Record<string, string> = {
@@ -236,7 +240,8 @@ export default function PropFarmPage() {
           <table className="w-full text-sm">
             <thead>
               <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                <SortableHeader label="Name" field="account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Copy From (Sim)" field="sim_account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <SortableHeader label="Copy To (Firm Account)" field="account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <SortableHeader label="Firm" field="firm" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <SortableHeader label="Size" field="account_size" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <SortableHeader label="Strategy" field="strategy_type" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
@@ -251,7 +256,7 @@ export default function PropFarmPage() {
             <tbody>
               {sortedAccounts.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="px-4 py-8 text-center text-ralph-muted">
+                  <td colSpan={11} className="px-4 py-8 text-center text-ralph-muted">
                     No prop farm accounts found. Add your first account to get started.
                   </td>
                 </tr>
@@ -263,7 +268,10 @@ export default function PropFarmPage() {
 
                   return (
                     <tr key={acct.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                      <td className="px-4 py-2 text-ralph-text font-medium">
+                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
+                        {acct.sim_account_name || <span className="text-ralph-muted">—</span>}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
                         {acct.account_name || `#${acct.id}`}
                       </td>
                       <td className="px-4 py-2">
@@ -313,6 +321,7 @@ export default function PropFarmPage() {
 
 function getFieldValue(account: PropFarmAccount, field: SortField): string | number | null {
   switch (field) {
+    case 'sim_account_name': return account.sim_account_name || '';
     case 'account_name': return account.account_name || '';
     case 'firm': return account.firm;
     case 'account_size': return account.account_size;
