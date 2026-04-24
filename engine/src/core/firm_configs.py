@@ -44,7 +44,7 @@ from src.core.apex import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 2
+CURRENT_SCORE_VERSION = 3  # Bumped 2026-04-23 — Bulenox 50K DD $2,000 → $2,500 + payout_first_cap $2,000 → $1,500 per browser-verified research (doc 10)
 
 
 # ==============================================================================
@@ -133,11 +133,18 @@ TRADEIFY_SELECT_ACCOUNTS = {
 }
 
 BULENOX_ACCOUNTS = {
+    # 2026-04-23 VERIFIED via browser research against bulenox.com:
+    # - Trailing DD is $2,500 (not $2,000 as previously coded)
+    # - Tradovate is NOT supported (Rithmic R|TRADER + NinjaTrader 8 only)
+    # - Reset fee $78, min payout $1,000, max first 3 payouts $1,500 each
+    # - Algos require Bulenox management pre-approval (not enforceable in sim;
+    #   flag for ops when purchasing accounts)
+    # - 11 Master accounts max (unlimited Qualification accounts)
     50000: FirmConfig(
         firm_name="bulenox",
         account_size=50000,
         profit_target=3000,
-        trailing_drawdown=2000,
+        trailing_drawdown=2500,           # 2026-04-23 DELTA: was 2000 — verified $2,500 trailing
         drawdown_type="eod",
         daily_loss_limit=0,
         eval_max_contracts=6,
@@ -155,7 +162,7 @@ BULENOX_ACCOUNTS = {
         suspended_instruments=set(),
         payout_split_first=1.0,
         payout_split_after=0.9,
-        payout_first_cap=2000,
+        payout_first_cap=1500,            # 2026-04-23 DELTA: was 2000 — verified $1,500 cap for first 3 payouts
     ),
     100000: FirmConfig(
         firm_name="bulenox",
