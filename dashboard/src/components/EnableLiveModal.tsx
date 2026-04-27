@@ -2,6 +2,7 @@
 
 import { useState, useMemo } from 'react';
 import { SimAccountEntry, EnableStrategyConfig } from '@/lib/api';
+import DiversificationCheck from './DiversificationCheck';
 
 // V4.0.4: Instrument contract size categories
 const HAS_MINI_INSTRUMENTS = new Set([
@@ -85,7 +86,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
 
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-      <div className="bg-ralph-card border border-ralph-border rounded-lg p-6 max-w-md w-full mx-4">
+      <div className="bg-ralph-card border border-ralph-border rounded-lg p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto">
         <h3 className="text-lg font-semibold text-ralph-text mb-4">
           Enable &quot;{winner.name || 'Strategy'}&quot; for Live Trading
         </h3>
@@ -103,6 +104,10 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
               ))}
             </select>
           </div>
+
+          {accountId > 0 && winner.id && (
+            <DiversificationCheck winnerId={winner.id} accountId={accountId} />
+          )}
 
           <div>
             <label className="block text-sm text-ralph-muted mb-1">Contract Size</label>
