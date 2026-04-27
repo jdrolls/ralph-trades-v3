@@ -566,6 +566,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(config),
     }),
+  liveDiversificationCheck: (winnerId: string, accountId: number) =>
+    fetchAPI<DiversificationCheckResult>(
+      `/api/live/diversification-check?winner_id=${encodeURIComponent(winnerId)}&account_id=${accountId}`,
+    ),
   liveDisableStrategy: (id: number) =>
     fetchAPI<{ ok: boolean }>(`/api/live/strategies/${id}/disable`, { method: 'POST' }),
   liveAddAccount: (name: string, tradovateAccountId: string, environment = 'demo') =>
@@ -841,6 +845,49 @@ export interface EnableStrategyConfig {
   max_drawdown?: number;
   daily_loss_limit?: number;
   max_positions?: number;
+}
+
+// Issue #41: diversification check at deploy time
+export type DiversificationMatchType = 'exact' | 'instrument' | 'strategy_type';
+export type DiversificationLevel = 'exact' | 'high' | 'medium' | 'none';
+export type DiversificationSeverity = 'critical' | 'warning' | 'info';
+
+export interface DiversificationMatch {
+  live_strategy_id: number;
+  sim_account_id: number;
+  winner_id: string;
+  winner_name: string;
+  strategy_type: string;
+  instrument: string;
+  account_name: string;
+  match_type: DiversificationMatchType;
+}
+
+export interface DiversificationWarning {
+  severity: DiversificationSeverity;
+  message: string;
+  reference?: string;
+}
+
+export interface DiversificationCheckResult {
+  winner: {
+    id: string;
+    name: string;
+    strategy_type: string;
+    instrument: string;
+  };
+  similarity: {
+    level: DiversificationLevel;
+    matches: DiversificationMatch[];
+  };
+  account_exposure: {
+    account_id: number;
+    account_name: string;
+    enabled_count: number;
+    instruments: string[];
+    strategy_types: string[];
+  } | null;
+  warnings: DiversificationWarning[];
 }
 
 export interface WinnerPerformanceEntry {

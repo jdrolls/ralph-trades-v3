@@ -2420,6 +2420,194 @@ app.post('/api/live/strategies/:id/disable', async (c) => {
   return c.json({ ok: true });
 });
 
+// GET /api/live/diversification-check - Diversification analysis at deploy time
+// Issue #41: warn before enabling a winner that's similar to one already live
+//
+// Two Apex blowouts (Golden Eagle 2026-04-16, Alpha Monk 2026-04-23) were both
+// donchian-CL. Memory feedback_no_winner_concentration_across_pa.md exists but the
+// dashboard doesn't enforce it — this endpoint surfaces the diversification picture
+// to the modal so the human can see it before clicking "Enable Trading".
+app.get('/api/live/diversification-check', async (c) => {
+  const winnerId = c.req.query('winner_id');
+  const accountIdRaw = c.req.query('account_id');
+  if (!winnerId || !accountIdRaw) {
+    return c.json({ error: 'winner_id and account_id are required' }, 400);
+  }
+  const accountId = parseInt(accountIdRaw, 10);
+  if (!Number.isFinite(accountId)) {
+    return c.json({ error: 'account_id must be an integer' }, 400);
+  }
+  // winner_id is a uuid — postgres throws on malformed input before we can return 404.
+  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(winnerId)) {
+    return c.json({ error: 'winner_id must be a uuid' }, 400);
+  }
+
+  const winnerRows = await sql`
+    SELECT id, name, strategy_type_id, instrument_id
+    FROM winners WHERE id = ${winnerId}
+  `;
+  if (winnerRows.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  const winner = winnerRows[0];
+
+  const accountRows = await sql`SELECT id, name FROM sim_accounts WHERE id = ${accountId}`;
+  const account = accountRows[0] ?? null;
+
+  // Pull every currently-enabled live strategy with its winner + account info.
+  // Set is small (active strategies usually <30) — no need for SQL-side filtering.
+  // Includes the same winner if it's already live elsewhere — that's the case
+  // the test plan exercises ("a winner that's already on an account").
+  const enabled = await sql`
+    SELECT ls.id AS live_strategy_id,
+           ls.sim_account_id,
+           ls.winner_id,
+           w.name           AS winner_name,
+           w.strategy_type_id,
+           w.instrument_id,
+           sa.name          AS account_name
+    FROM live_strategies ls
+    JOIN winners w     ON w.id  = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+  `;
+
+  type Match = {
+    live_strategy_id: number;
+    sim_account_id: number;
+    winner_id: string;
+    winner_name: string;
+    strategy_type: string;
+    instrument: string;
+    account_name: string;
+    match_type: 'exact' | 'instrument' | 'strategy_type';
+  };
+
+  const matches: Match[] = [];
+  for (const row of enabled) {
+    const sameType = row.strategy_type_id === winner.strategy_type_id;
+    const sameInstr = row.instrument_id === winner.instrument_id;
+    if (!sameType && !sameInstr) continue;
+    matches.push({
+      live_strategy_id: row.live_strategy_id,
+      sim_account_id: row.sim_account_id,
+      winner_id: row.winner_id,
+      winner_name: row.winner_name,
+      strategy_type: row.strategy_type_id,
+      instrument: row.instrument_id,
+      account_name: row.account_name,
+      match_type: sameType && sameInstr ? 'exact' : sameInstr ? 'instrument' : 'strategy_type',
+    });
+  }
+
+  let level: 'exact' | 'high' | 'medium' | 'none' = 'none';
+  if (matches.some((m) => m.match_type === 'exact')) level = 'exact';
+  else if (matches.some((m) => m.match_type === 'instrument')) level = 'high';
+  else if (matches.some((m) => m.match_type === 'strategy_type')) level = 'medium';
+
+  // Account exposure — current state of the chosen account.
+  const onAccount = enabled.filter((r: any) => r.sim_account_id === accountId);
+  const account_exposure = account
+    ? {
+        account_id: account.id,
+        account_name: account.name,
+        enabled_count: onAccount.length,
+        instruments: Array.from(new Set(onAccount.map((r: any) => r.instrument_id))),
+        strategy_types: Array.from(new Set(onAccount.map((r: any) => r.strategy_type_id))),
+      }
+    : null;
+
+  // Warnings — referencing past blowouts when the danger pattern is present.
+  // KNOWN_BLOWOUTS captures incidents recorded in project memory; expand as new
+  // ones happen so the dashboard always speaks from history, not abstraction.
+  const KNOWN_BLOWOUTS: Array<{
+    strategy_type: string;
+    instrument: string;
+    description: string;
+  }> = [
+    {
+      strategy_type: 'donchian',
+      instrument: 'CL.v.0',
+      description:
+        'donchian-CL caused 2 Apex blowouts (Golden Eagle 2026-04-16, Alpha Monk 2026-04-23) — same signal source on multiple PA accounts is correlated risk, not diversification',
+    },
+  ];
+
+  type Warning = { severity: 'critical' | 'warning' | 'info'; message: string; reference?: string };
+  const warnings: Warning[] = [];
+
+  const exactOnAccount = matches.find(
+    (m) => m.match_type === 'exact' && m.sim_account_id === accountId,
+  );
+  if (exactOnAccount) {
+    warnings.push({
+      severity: 'critical',
+      message: `Already enabled: ${exactOnAccount.winner_name} on ${exactOnAccount.account_name} is the same strategy type and instrument. Enable will be blocked by /enable's per-account instrument conflict check.`,
+    });
+  }
+
+  const exactElsewhere = matches.filter(
+    (m) => m.match_type === 'exact' && m.sim_account_id !== accountId,
+  );
+  if (exactElsewhere.length > 0) {
+    const names = exactElsewhere
+      .map((m) => `${m.winner_name} on ${m.account_name}`)
+      .join(', ');
+    warnings.push({
+      severity: 'critical',
+      message: `Same strategy type + instrument already live elsewhere: ${names}. Identical signal source means correlated blowout risk across accounts.`,
+      reference: 'feedback_no_winner_concentration_across_pa.md',
+    });
+  }
+
+  for (const blowout of KNOWN_BLOWOUTS) {
+    if (
+      winner.strategy_type_id === blowout.strategy_type &&
+      winner.instrument_id === blowout.instrument
+    ) {
+      warnings.push({
+        severity: 'critical',
+        message: blowout.description,
+        reference: 'project_alpha_monk_apex_53.md',
+      });
+    }
+  }
+
+  if (warnings.length === 0 && level === 'high') {
+    const m = matches.find((x) => x.match_type === 'instrument')!;
+    warnings.push({
+      severity: 'warning',
+      message: `Same instrument already live: ${m.winner_name} (${m.strategy_type}) on ${m.account_name}. Consider whether two strategies on ${m.instrument} compounds correlated drawdown.`,
+    });
+  }
+  if (warnings.length === 0 && level === 'medium') {
+    const m = matches.find((x) => x.match_type === 'strategy_type')!;
+    warnings.push({
+      severity: 'info',
+      message: `Same strategy type already live: ${m.winner_name} (${m.instrument}) on ${m.account_name}.`,
+    });
+  }
+
+  if (account_exposure && account_exposure.enabled_count >= 3) {
+    warnings.push({
+      severity: 'warning',
+      message: `${account_exposure.account_name} already runs ${account_exposure.enabled_count} enabled strategies (${account_exposure.instruments.join(', ')}). Adding another concentrates account exposure.`,
+    });
+  }
+
+  return c.json({
+    winner: {
+      id: winner.id,
+      name: winner.name,
+      strategy_type: winner.strategy_type_id,
+      instrument: winner.instrument_id,
+    },
+    similarity: { level, matches },
+    account_exposure,
+    warnings,
+  });
+});
+
 // PATCH /api/live/strategies/:id - Update strategy config
 app.patch('/api/live/strategies/:id', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
