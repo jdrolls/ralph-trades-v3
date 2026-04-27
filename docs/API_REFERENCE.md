@@ -811,6 +811,61 @@ Disable a live strategy.
 
 ---
 
+### GET /api/live/diversification-check
+Diversification analysis at deploy time. Surfaces overlap between a winner about to be enabled and currently-enabled live strategies, plus the chosen account's existing exposure. Backs the warning banner in `EnableLiveModal`.
+
+**Query parameters:**
+- `winner_id` (uuid, required) — the winner being considered
+- `account_id` (int, required) — the sim account being chosen in the modal
+
+**Response:**
+```json
+{
+  "winner": { "id": "...", "name": "...", "strategy_type": "donchian", "instrument": "CL.v.0" },
+  "similarity": {
+    "level": "exact" | "high" | "medium" | "none",
+    "matches": [
+      {
+        "live_strategy_id": 61,
+        "sim_account_id": 3,
+        "winner_id": "...",
+        "winner_name": "Silent Dragon",
+        "strategy_type": "donchian",
+        "instrument": "CL.v.0",
+        "account_name": "SimRalph-5",
+        "match_type": "exact" | "instrument" | "strategy_type"
+      }
+    ]
+  },
+  "account_exposure": {
+    "account_id": 4,
+    "account_name": "SimRalph-1",
+    "enabled_count": 1,
+    "instruments": ["RTY.v.0"],
+    "strategy_types": ["orb"]
+  },
+  "warnings": [
+    { "severity": "critical" | "warning" | "info", "message": "...", "reference": "feedback_no_winner_concentration_across_pa.md" }
+  ]
+}
+```
+
+**Match levels:**
+- `exact` — same `strategy_type` AND same `instrument` as an enabled strategy
+- `high` — same `instrument` only
+- `medium` — same `strategy_type` only
+- `none` — no overlap
+
+**Known-blowout warnings:** the endpoint maintains a `KNOWN_BLOWOUTS` list in `api/src/index.ts`. Append a new entry whenever an incident matches a `(strategy_type, instrument)` pattern — the dashboard immediately reflects it via this endpoint without a code change elsewhere. Initial entry: `donchian` + `CL.v.0` (Golden Eagle 2026-04-16, Alpha Monk 2026-04-23).
+
+**Read-only.** Does NOT mutate state. The actual /enable still has the per-account instrument conflict check (409) for hard blocking.
+
+**Errors:**
+- `400` — missing params, non-uuid `winner_id`, non-integer `account_id`
+- `404` — `winner_id` is a valid uuid but not found
+
+---
+
 ### GET /api/live/positions
 Get all currently open positions across all live strategies.
 
