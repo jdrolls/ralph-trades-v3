@@ -210,6 +210,10 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 53. **ORB Strategy Fires All Day** — `orb` entries continue throughout the full session (not just at open). `range_period × base_timeframe` establishes bias only. s54 fires ~25 trades/day. Verify win rate + R:R vs backtest, not entry timing.
 
+54. **pgrep gate before `systemctl --user restart ralph-dashboard`** — A restart while a parallel `bun run build` / `next build` is rewriting `dashboard/.next/` will pick up an in-progress build (no `BUILD_ID`), and Next.js crashloops via systemd's `Restart=always`. The hazard is not just two builds racing; it's a service restart catching an in-flight build. Always pre-flight: `ssh dora 'pgrep -f "bun run build|next build"'` — if anything matches, wait. Same gate applies before any manual `bun run build`. 2026-04-27 #19 crashlooped 50× via build race; #32 crashlooped 9× via restart-during-build (~7 min degraded). API restarts are always safe (Bun runs TS at runtime, no `.next/` involvement).
+
+55. **`pgrep -f PATTERN` self-matches its own argv inside polling loops** — When using `Bash run_in_background` to wait on a process exit via `until ssh dora 'pgrep -f "X" > /dev/null'`, the polling command's zsh `-c` wrapper carries `"X"` in its argv (inside the grep filter) → pgrep always finds itself → loop never exits. Same family as `pkill -f "src.coordinator"` self-killing in ExecStartPre wrappers (gotcha #5). **Capture the PID first**, then poll with `kill -0 $PID 2>/dev/null` — exits cleanly when the process is gone, doesn't match anything else. Or use `pgrep -fx EXACT_CMD` with a pattern narrow enough to exclude any plausible diagnostic command.
+
 ## Deployment
 
 ```bash
