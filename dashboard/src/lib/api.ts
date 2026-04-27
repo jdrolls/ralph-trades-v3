@@ -431,9 +431,17 @@ export const api = {
   
   regimes: () => fetchAPI<Regime[]>('/api/regimes'),
   
-  regimesCurrent: () => fetchAPI<Array<{ instrument_id: string; regime_name: string; color: string }>>(
-    '/api/regimes/current'
-  ),
+  regimesCurrent: () => fetchAPI<{
+    status: 'ok' | 'no_data';
+    message?: string;
+    data: Array<{
+      instrument_id: string;
+      regime_id: number;
+      regime_name: string;
+      color: string;
+      detected_at: string;
+    }>;
+  }>('/api/regimes/current'),
   
   instruments: () => fetchAPI<Array<{ id: string; symbol: string; description: string }>>(
     '/api/instruments'
