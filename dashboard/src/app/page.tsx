@@ -7,6 +7,7 @@ import ScoreHistogram from '@/components/ScoreHistogram';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 import RefinementControl from '@/components/RefinementControl';
 import WorkerControl from '@/components/WorkerControl';
+import TodayCard from '@/components/TodayCard';
 
 function StatCard({ label, value, subValue }: { label: string; value: string | number; subValue?: string }) {
   return (
@@ -149,6 +150,12 @@ export default function Overview() {
 
   return (
     <div className="space-y-8">
+      {/* Issues #40 + #37: pinned Today rollup — yesterday P&L per account, open
+          positions, today's session, alerts, tomorrow's expected. The 3-card row
+          from #37 (today's P&L / open positions / active strategies) lives inside
+          this card as a subset row. */}
+      <TodayCard />
+
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>

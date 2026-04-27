@@ -352,10 +352,62 @@ export interface LeaderboardParams {
   hide_stale?: boolean;
 }
 
+// Issues #40 + #37: Today card rollup. Single round-trip that powers the
+// pinned "Today" card on the home dashboard so the user can answer
+// "what happened yesterday and what's open right now?" without page-hopping.
+export interface HomeToday {
+  generated_at: string;
+  yesterday: {
+    date: string;
+    total_pnl: number;
+    trade_count: number;
+    wins: number;
+    losses: number;
+    per_account: Array<{ account_name: string; pnl: number; trades: number }>;
+  };
+  open: {
+    count: number;
+    notional: number;
+    unrealized_pnl: number;
+  };
+  today: {
+    date: string;
+    pnl: number;
+    realized_pnl: number;
+    unrealized_pnl: number;
+    trade_count: number;
+    active_strategies: number;
+  };
+  session: {
+    start: string | null;
+    end: string | null;
+    seconds_to_close: number;
+    is_open: boolean;
+    timezone: string;
+    pre_market_check: {
+      status: 'not_persisted' | 'pass' | 'fail' | 'unknown';
+      last_run_at: string | null;
+      note: string;
+    };
+  };
+  alerts: {
+    last_24h: number;
+    blown_accounts_24h: number;
+    near_blow_24h: number;
+    source: 'derived' | 'persisted';
+    note: string;
+  };
+  tomorrow: {
+    active_strategies: number;
+    accounts_in_eval: number;
+  };
+}
+
 // API Functions
 export const api = {
   stats: () => fetchAPI<Stats>('/api/stats'),
   statsEnhanced: () => fetchAPI<EnhancedStats>('/api/stats/enhanced'),
+  homeToday: () => fetchAPI<HomeToday>('/api/home/today'),
   
   runs: (params?: { limit?: number; offset?: number; strategy?: string; instrument?: string }) => {
     const searchParams = new URLSearchParams();
