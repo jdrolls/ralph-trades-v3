@@ -3277,10 +3277,11 @@ app.get('/api/winners/:id/firm-scores', async (c) => {
 
 const port = parseInt(process.env.PORT || '4000');
 
-console.log(`Ralph API starting on port ${port}`);
+console.log(`Ralph API starting on 127.0.0.1:${port}`);
 console.log(`DB URL set: ${!!process.env.DATABASE_URL}`);
 
 export default {
   port,
+  hostname: '127.0.0.1',
   fetch: app.fetch,
 };

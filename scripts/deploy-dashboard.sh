@@ -23,9 +23,10 @@ sleep 2
 echo "Building production bundle..."
 ~/.bun/bin/bun run build
 
-# Start production server
+# Start production server (bind to localhost — cloudflared tunnels via http://localhost:3000)
 echo "Starting production server..."
-NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' \
+HOSTNAME='127.0.0.1' \
+  NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' \
   nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
 
 sleep 3
