@@ -10,7 +10,15 @@ import { sql } from './db';
 const app = new Hono();
 
 // Middleware
-app.use('*', cors());
+const allowedOrigins = [
+  'https://ralph.rhds.dev',
+  ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:3000'] : []),
+];
+app.use('*', cors({
+  origin: allowedOrigins,
+  credentials: true,
+  allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+}));
 app.use('*', logger());
 
 // Health check
