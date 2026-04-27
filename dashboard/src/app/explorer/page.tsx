@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { api, Winner } from '@/lib/api';
 import { PhaseIndicatorsCompact } from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
+import ScoreAgeBadge from '@/components/ScoreAgeBadge';
 
 export default function ExplorerPage() {
   const router = useRouter();
@@ -107,11 +108,14 @@ export default function ExplorerPage() {
                   </span>
                 </p>
               </div>
-              <PhaseIndicatorsCompact
-                phase1={(winner.phase1_score ?? 0) >= 50}
-                phase2={(winner.phase2_score ?? 0) >= 30}
-                phase3={(winner.phase3_score ?? 0) >= 10}
-              />
+              <div className="flex flex-col items-end gap-1">
+                <PhaseIndicatorsCompact
+                  phase1={(winner.phase1_score ?? 0) >= 50}
+                  phase2={(winner.phase2_score ?? 0) >= 30}
+                  phase3={(winner.phase3_score ?? 0) >= 10}
+                />
+                <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} size="xs" />
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3 mb-3">
@@ -120,6 +124,16 @@ export default function ExplorerPage() {
                 <div className="text-lg font-bold text-ralph-accent font-mono">
                   {winner.optimization_score?.toFixed(1) || winner.apex_potential_score?.toFixed(1) || '-'}
                 </div>
+                {winner.fresh_score != null && (
+                  <div className="text-[10px] text-ralph-muted mt-0.5">
+                    Fresh: <span className={`font-mono ${
+                      winner.fresh_score < 30 ? 'text-red-400'
+                        : winner.fresh_score < 50 ? 'text-orange-400'
+                        : winner.fresh_score < 70 ? 'text-yellow-400'
+                        : 'text-green-400'
+                    }`}>{winner.fresh_score.toFixed(1)}</span>
+                  </div>
+                )}
               </div>
               <div>
                 <div className="text-xs text-ralph-muted">Profit</div>

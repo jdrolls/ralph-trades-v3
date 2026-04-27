@@ -57,6 +57,16 @@ export interface EnhancedStats extends Stats {
     apex_phase: number;
     optimization_score: number;
   }>;
+  // V6: Databento-era score tiers across active winners
+  score_tiers?: {
+    critical: number;       // fresh_score < 30
+    degraded: number;       // 30 <= fresh_score < 50
+    passing: number;        // 50 <= fresh_score < 70
+    strong: number;         // fresh_score >= 70
+    stale: number;          // fresh_score NULL or fresh_score_at < cutoff
+    total_active: number;
+    fresh_cutoff: string;   // ISO timestamp marking the Databento data boundary
+  };
 }
 
 export interface Run {
@@ -152,6 +162,18 @@ export interface Winner {
   // V4.0 Live trading
   live_enabled?: boolean;
   contract_size?: number;
+
+  // V6: Databento-era weekly refresh scores. fresh_score_at >= 2026-04-26 15:11 UTC = post-migration.
+  fresh_score?: number | null;
+  fresh_score_at?: string | null;
+  fresh_data_end?: string | null;
+  forward_score?: number | null;
+  recent_score?: number | null;
+  fresh_net_profit?: number | null;
+  fresh_total_trades?: number | null;
+  fresh_win_rate?: number | null;
+  fresh_profit_factor?: number | null;
+  fresh_max_drawdown?: number | null;
 }
 
 export interface LeaderboardEntry extends Winner {
@@ -172,6 +194,8 @@ export interface LeaderboardEntry extends Winner {
   // V3.8 Timeframe exploration
   base_timeframe: string;
   required_timeframes: string[];
+  // V6: surfaced via /api/leaderboard CTE
+  winner_apex_potential_score?: number | null;
 }
 
 export interface HeatmapCell {
@@ -324,6 +348,8 @@ export interface LeaderboardParams {
   max_drawdown?: number;
   min_profit_factor?: number;
   max_profit_factor?: number;
+  // V6: hide winners with stale (pre-Databento or NULL) fresh_score_at
+  hide_stale?: boolean;
 }
 
 // API Functions
@@ -373,6 +399,7 @@ export const api = {
     if (params?.min_profit_factor !== undefined) searchParams.set('min_profit_factor', String(params.min_profit_factor));
     if (params?.max_profit_factor !== undefined) searchParams.set('max_profit_factor', String(params.max_profit_factor));
     if (params?.include_legacy) searchParams.set('include_legacy', params.include_legacy);
+    if (params?.hide_stale) searchParams.set('hide_stale', 'true');
     return fetchAPI<{ winners: LeaderboardEntry[] } & PaginatedResponse<LeaderboardEntry>>(
       `/api/leaderboard?${searchParams}`
     );
@@ -852,6 +879,7 @@ export interface PropFarmAccount {
   winner_id: string | null;
   winner_name: string | null;
   sim_account_id: number | null;
+  sim_account_name: string | null;
   strategy_type: string | null;
   instrument: string | null;
   status: 'eval' | 'eval_passed' | 'pa_pending' | 'pa_active' | 'funded' | 'blown' | 'payout_received' | 'closed';
