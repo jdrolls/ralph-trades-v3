@@ -44,6 +44,7 @@ export default function Navigation() {
     { name: 'Learning', href: '/learning' },
     { name: 'Explorer', href: '/explorer' },
     { name: 'Prop Farm', href: '/prop-farm' },
+    { name: 'Health', href: '/health' },
     { name: 'About', href: '/about' },
   ];
 
