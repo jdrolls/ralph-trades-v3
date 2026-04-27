@@ -883,22 +883,32 @@ app.get('/api/regimes', async (c) => {
 });
 
 app.get('/api/regimes/current', async (c) => {
-  // Get most recent regime for each instrument
+  // Source: most recent run per instrument. The regime_history table is an
+  // unpopulated cache layer (no writer ever shipped); runs.regime_id is what
+  // the engine actually persists every cycle, so it's the authoritative
+  // "current regime" signal. See issue #27.
   const current = await sql`
-    SELECT DISTINCT ON (instrument_id)
-      rh.instrument_id,
-      rh.regime_id,
-      rh.date,
-      r.name as regime_name,
-      r.color,
-      rh.atr_pct,
-      rh.adx_14d
-    FROM regime_history rh
-    JOIN regimes r ON r.id = rh.regime_id
-    ORDER BY instrument_id, date DESC
+    SELECT DISTINCT ON (r.instrument_id)
+      r.instrument_id,
+      r.regime_id,
+      r.run_timestamp AS detected_at,
+      reg.name AS regime_name,
+      reg.color
+    FROM runs r
+    JOIN regimes reg ON reg.id = r.regime_id
+    WHERE r.regime_id IS NOT NULL
+    ORDER BY r.instrument_id, r.run_timestamp DESC
   `;
-  
-  return c.json(current);
+
+  if (current.length === 0) {
+    return c.json({
+      status: 'no_data',
+      message: 'No regime detections found. Engine may not be running, or no runs have completed yet.',
+      data: [],
+    });
+  }
+
+  return c.json({ status: 'ok', data: current });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
