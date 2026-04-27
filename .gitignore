@@ -86,6 +86,9 @@ htmlcov/
 *.temp
 .cache/
 
+# Syncthing/Resilio sync-conflict copies
+*.sync-conflict-*
+
 # OS
 Thumbs.db
 Desktop.ini
