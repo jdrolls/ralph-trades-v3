@@ -22,7 +22,9 @@ app.use('*', cors({
 app.use('*', logger());
 
 // Health check
-app.get('/health', (c) => c.json({ status: 'ok', version: '5.1.1' }));
+const healthHandler = (c: any) => c.json({ status: 'ok', version: '5.1.1' });
+app.get('/health', healthHandler);
+app.get('/api/health', healthHandler);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // STATS
