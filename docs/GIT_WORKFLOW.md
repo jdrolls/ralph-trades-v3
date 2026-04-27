@@ -10,11 +10,29 @@ Conventions for working in this repo, especially when multiple agents are operat
 
 When tackling an audit issue (or any branch work) while other agents are simultaneously working on the same checkout, **spawn the agent in an isolated git worktree**.
 
+### Pre-flight detection (mandatory before any branch op)
+
+Before `git checkout -b`, `git reset`, `git rebase`, `git branch -d`, or any other branch-level operation, run this check first:
+
+```bash
+git branch -a | grep -E 'worktree-agent-|isolation/' | head
+```
+
+If matches exist, another agent is active in this repo. Pivot to your own worktree before doing anything that mutates `.git/HEAD` or branch refs:
+
+```bash
+git worktree add ../$(basename $PWD)-issue<N> -b <type>/<N>-<description> origin/main
+cd ../$(basename $PWD)-issue<N>
+```
+
+`origin/main` is the right base — branching off the main checkout's `HEAD` is unsafe because a sibling agent's `checkout` may have moved it since you last looked. Hit this 2026-04-27 on issue #41: started a session on `fix/21-api-auth-bearer` (stale uncommitted changes from a prior session) with four `worktree-agent-*` branches active; without the pre-flight check, a `git checkout -b` would have either cross-contaminated branches or clobbered another agent's WIP. Running the grep + worktree-add catches this in seconds.
+
 ### When this rule applies
 
 - Any time you delegate work via the `Agent` tool and another agent is already running against this repo
 - Audit-issue sweeps where multiple `fix/<issue>-*` branches are open at once
 - Any session where `git branch -a` shows other `worktree-agent-*` branches
+- Any session where `git status` shows uncommitted changes you didn't make — they likely belong to a sibling agent's branch
 
 ### How
 

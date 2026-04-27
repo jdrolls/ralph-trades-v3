@@ -6,6 +6,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Read [AGENTS.md](AGENTS.md) first** - It's the authoritative entry point with complete context on V5.1 features, architecture, and common tasks.
 
+**Multi-agent repo — pre-flight worktree check.** Before any branch op (`checkout -b`, `reset --hard`, `rebase`, `branch -d`), run `git branch -a | grep -E 'worktree-agent-|isolation/' | head`. If matches exist, branch a worktree off `origin/main` (`git worktree add ../$(basename $PWD)-issue<N> -b <type>/<N>-<desc> origin/main`) before mutating refs. Full rules: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md).
+
+**Verifying dashboard changes against real VPS data — use the render-proof pattern.** Pages hang through `ssh -L` tunnels because they fan out to many slow endpoints. Curl the endpoint via the dashboard proxy, write a static HTML that renders the JSON, screenshot. Procedure: [docs/VPS_VERIFICATION.md](docs/VPS_VERIFICATION.md).
+
 ## Build & Run Commands
 
 ### Engine (Python 3.11+)
