@@ -2387,14 +2387,22 @@ app.get('/api/live/positions', async (c) => {
   return c.json(positions);
 });
 
-// POST /api/live/positions/:id/flatten - Flatten a position
+// POST /api/live/positions/:id/flatten - DISABLED (issue #17)
+// The previous implementation only updated the DB row (closed_at, quantity=0)
+// without sending a flatten order to CrossTrade or NinjaTrader. The DB would
+// show the position closed while the broker position remained open, leading
+// to phantom flattens, P&L drift, and risk-limit miscalculation.
+// Re-enable only after wiring this to the live executor's flatten path
+// (engine/src/crosstrade/trading.py) with fill verification.
 app.post('/api/live/positions/:id/flatten', async (c) => {
-  const id = c.req.param('id');
-  // Mark position as closed in DB (actual order sent by engine)
-  await sql`
-    UPDATE live_positions SET closed_at = NOW(), quantity = 0 WHERE id = ${id}
-  `;
-  return c.json({ ok: true, message: 'Position flatten requested' });
+  return c.json(
+    {
+      error: 'disabled',
+      message:
+        'Flatten the broker position manually in NinjaTrader. The dashboard button was removed because it only closed the DB row, leaving the broker position open.',
+    },
+    410,
+  );
 });
 
 // GET /api/live/orders - Order history

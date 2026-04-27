@@ -565,8 +565,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ name, tradovate_account_id: tradovateAccountId, environment }),
     }),
-  liveFlattenPosition: (id: number) =>
-    fetchAPI<{ ok: boolean }>(`/api/live/positions/${id}/flatten`, { method: 'POST' }),
 
   // V4.0: Performance Monitoring
   performanceHistory: (winnerId: string, days = 90) =>

@@ -30,16 +30,6 @@ export default function PositionMonitor() {
     return () => clearInterval(interval);
   }, [fetchData]);
 
-  const handleFlatten = async (positionId: number) => {
-    if (!confirm('Flatten this position? This will close it at market.')) return;
-    try {
-      await api.liveFlattenPosition(positionId);
-      await fetchData();
-    } catch (error) {
-      console.error('Failed to flatten:', error);
-    }
-  };
-
   if (loading) return <div className="text-ralph-muted">Loading positions...</div>;
 
   return (
@@ -51,8 +41,11 @@ export default function PositionMonitor() {
 
       {/* Open Positions */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-ralph-border">
+        <div className="px-4 py-3 border-b border-ralph-border flex items-baseline justify-between gap-3">
           <h2 className="text-lg font-semibold text-ralph-text">Open Positions ({positions.length})</h2>
+          <span className="text-xs text-ralph-muted">
+            To flatten, close the position in NinjaTrader.
+          </span>
         </div>
         {positions.length === 0 ? (
           <div className="p-6 text-center text-ralph-muted">No open positions</div>
@@ -67,7 +60,6 @@ export default function PositionMonitor() {
                 <th className="px-4 py-2 text-right">Current</th>
                 <th className="px-4 py-2 text-right">Unrealized P&L</th>
                 <th className="px-4 py-2">Opened</th>
-                <th className="px-4 py-2 text-right">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -89,14 +81,6 @@ export default function PositionMonitor() {
                   </td>
                   <td className="px-4 py-2 text-ralph-muted text-xs">
                     {new Date(p.opened_at).toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2 text-right">
-                    <button
-                      onClick={() => handleFlatten(p.id)}
-                      className="px-2 py-1 text-xs text-red-400 border border-red-400/30 rounded hover:bg-red-400/10"
-                    >
-                      Flatten
-                    </button>
                   </td>
                 </tr>
               ))}
