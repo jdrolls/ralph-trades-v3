@@ -138,7 +138,7 @@ export default function EnableLiveModal({ winner, accounts, onClose, onEnable }:
             Apex Risk Limits (50K Account)
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs text-ralph-muted mb-1">Trailing Drawdown</label>
               <input

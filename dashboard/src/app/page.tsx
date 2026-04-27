@@ -150,15 +150,15 @@ export default function Overview() {
   return (
     <div className="space-y-8">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-ralph-text">Overview</h1>
           <p className="text-ralph-muted mt-1">Real-time Strategy Discovery & Validation</p>
         </div>
         <div className="flex items-center gap-3">
           <span className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm ${
-            engineStatus.running 
-              ? 'bg-green-900/30 text-green-400' 
+            engineStatus.running
+              ? 'bg-green-900/30 text-green-400'
               : 'bg-gray-800 text-gray-400'
           }`}>
             <span className={`w-2 h-2 rounded-full ${engineStatus.running ? 'bg-green-400 animate-pulse' : 'bg-gray-500'}`} />

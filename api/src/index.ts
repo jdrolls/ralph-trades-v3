@@ -3460,6 +3460,101 @@ app.get('/api/winners/:id/firm-scores', async (c) => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// NOTIFICATIONS — Issue #43
+// ═══════════════════════════════════════════════════════════════════════════
+// Web-push subscription endpoint. Stub for now: validates the payload shape
+// (Push API spec) and persists to push_subscriptions if the table exists, else
+// 503. Real fan-out (sending payloads via web-push) is a follow-up — Telegram
+// already covers the critical path via scripts/notification_dispatcher.py.
+
+interface PushKeys {
+  p256dh: string;
+  auth: string;
+}
+interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: PushKeys;
+  expirationTime?: number | null;
+}
+
+function isValidPushSubscription(value: unknown): value is PushSubscriptionPayload {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  if (typeof v.endpoint !== 'string' || !v.endpoint.startsWith('https://')) return false;
+  const keys = v.keys as Record<string, unknown> | undefined;
+  if (!keys || typeof keys !== 'object') return false;
+  if (typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') return false;
+  return true;
+}
+
+app.post('/api/notifications/subscribe', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'invalid-json' }, 400);
+  }
+
+  if (!isValidPushSubscription(body)) {
+    return c.json(
+      { error: 'invalid-subscription', detail: 'expected { endpoint, keys: { p256dh, auth } }' },
+      400,
+    );
+  }
+
+  const sub = body as PushSubscriptionPayload;
+  try {
+    // Best-effort persistence. If the table doesn't exist yet we don't fail
+    // the subscribe — Telegram remains the primary delivery channel.
+    await sql`
+      CREATE TABLE IF NOT EXISTS push_subscriptions (
+        endpoint TEXT PRIMARY KEY,
+        p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL,
+        expiration_time BIGINT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `;
+    await sql`
+      INSERT INTO push_subscriptions (endpoint, p256dh, auth, expiration_time)
+      VALUES (${sub.endpoint}, ${sub.keys.p256dh}, ${sub.keys.auth}, ${sub.expirationTime ?? null})
+      ON CONFLICT (endpoint) DO UPDATE
+        SET p256dh = EXCLUDED.p256dh,
+            auth = EXCLUDED.auth,
+            expiration_time = EXCLUDED.expiration_time,
+            updated_at = NOW()
+    `;
+    return c.json({ ok: true, status: 'subscribed' });
+  } catch (err) {
+    console.error('[notifications/subscribe] persistence failed:', err);
+    // Caller still gets a 202 — subscription was accepted at the wire, just
+    // not stored. Avoids a hard failure for an opt-in feature.
+    return c.json({ ok: true, status: 'accepted-not-persisted' }, 202);
+  }
+});
+
+app.delete('/api/notifications/subscribe', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'invalid-json' }, 400);
+  }
+  const endpoint = (body as { endpoint?: unknown })?.endpoint;
+  if (typeof endpoint !== 'string' || !endpoint.startsWith('https://')) {
+    return c.json({ error: 'invalid-endpoint' }, 400);
+  }
+  try {
+    await sql`DELETE FROM push_subscriptions WHERE endpoint = ${endpoint}`;
+    return c.json({ ok: true });
+  } catch (err) {
+    console.error('[notifications/subscribe DELETE] failed:', err);
+    return c.json({ ok: true, status: 'no-op' });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // START SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 

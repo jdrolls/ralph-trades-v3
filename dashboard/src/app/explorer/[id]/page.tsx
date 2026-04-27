@@ -467,8 +467,8 @@ function DataTruthCard({ winner }: { winner: Winner }) {
   // No fresh score → render a quiet "not yet re-scored" notice instead of dead space
   if (fresh == null || discovery == null) {
     return (
-      <div className="bg-ralph-card border border-ralph-border/50 rounded-lg p-4 flex items-center justify-between">
-        <div className="flex items-center gap-3">
+      <div className="bg-ralph-card border border-ralph-border/50 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} />
           <span className="text-sm text-ralph-muted">
             {fresh == null
@@ -477,7 +477,7 @@ function DataTruthCard({ winner }: { winner: Winner }) {
           </span>
         </div>
         {discovery != null && (
-          <div className="text-right">
+          <div className="text-left sm:text-right">
             <div className="text-xs text-ralph-muted">Discovery (NT-era)</div>
             <div className="font-mono text-ralph-text">{Number(discovery).toFixed(1)}</div>
           </div>
@@ -514,7 +514,7 @@ function DataTruthCard({ winner }: { winner: Winner }) {
         <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} />
       </div>
 
-      <div className="grid grid-cols-3 gap-4 items-center">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-center">
         {/* Discovery (contaminated) */}
         <div>
           <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">
@@ -529,7 +529,7 @@ function DataTruthCard({ winner }: { winner: Winner }) {
         </div>
 
         {/* Delta */}
-        <div className="text-center border-l border-r border-ralph-border/40 px-2">
+        <div className="sm:text-center sm:border-l sm:border-r border-ralph-border/40 sm:px-2 border-t border-b sm:border-t-0 sm:border-b-0 py-2 sm:py-0">
           <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">Δ</div>
           <div className={`text-2xl font-mono font-bold ${deltaTone}`}>
             {arrow} {delta > 0 ? '+' : ''}{delta.toFixed(1)}
@@ -540,7 +540,7 @@ function DataTruthCard({ winner }: { winner: Winner }) {
         </div>
 
         {/* Databento (fresh) */}
-        <div className="text-right">
+        <div className="sm:text-right">
           <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">
             Databento
           </div>
