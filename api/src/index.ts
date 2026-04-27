@@ -2408,6 +2408,8 @@ app.get('/api/live/diversification-check', async (c) => {
 
   // Pull every currently-enabled live strategy with its winner + account info.
   // Set is small (active strategies usually <30) — no need for SQL-side filtering.
+  // Includes the same winner if it's already live elsewhere — that's the case
+  // the test plan exercises ("a winner that's already on an account").
   const enabled = await sql`
     SELECT ls.id AS live_strategy_id,
            ls.sim_account_id,
@@ -2420,7 +2422,6 @@ app.get('/api/live/diversification-check', async (c) => {
     JOIN winners w     ON w.id  = ls.winner_id
     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
     WHERE ls.is_enabled = TRUE
-      AND ls.winner_id <> ${winnerId}
   `;
 
   type Match = {
