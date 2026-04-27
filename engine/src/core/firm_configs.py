@@ -44,7 +44,7 @@ from src.core.apex import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 3  # Bumped 2026-04-23 — Bulenox 50K DD $2,000 → $2,500 + payout_first_cap $2,000 → $1,500 per browser-verified research (doc 10)
+CURRENT_SCORE_VERSION = 4  # Databento migration 2026-04-26 — full re-score on clean post-migration data; clean audit boundary for downstream analysis
 
 
 # ==============================================================================

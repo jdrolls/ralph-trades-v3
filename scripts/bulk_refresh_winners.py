@@ -146,7 +146,7 @@ def _worker_process_instruments(args):
     for instrument_id in instruments:
         symbol = instrument_id.split(".")[0]
         try:
-            df = loader.get_data(symbol)
+            df = loader.get_data(symbol, years_back=3.0)
             if df is not None and not df.empty:
                 preloaded[instrument_id] = symbol
         except Exception as e:
@@ -209,10 +209,10 @@ def _worker_process_instruments(args):
                                 + ["1m"]
                             )
                         )
-                        data = loader.get_multi_timeframe_data(symbol, tfs)
+                        data = loader.get_multi_timeframe_data(symbol, tfs, years_back=3.0)
                         df_1m = data.get("1m", pd.DataFrame())
                     else:
-                        df_1m = loader.get_data(symbol)
+                        df_1m = loader.get_data(symbol, years_back=3.0)
                         data = df_1m
                 except Exception as e:
                     summary["errors"] += 1

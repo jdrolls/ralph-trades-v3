@@ -1,6 +1,6 @@
 [project]
 name = "ralph-engine"
-version = "4.0.0"
+version = "6.0.0"
 description = "Self-learning strategy discovery engine"
 readme = "README.md"
 requires-python = ">=3.11"
