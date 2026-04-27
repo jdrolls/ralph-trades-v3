@@ -1,10 +1,16 @@
 import './globals.css'
-import type { Metadata } from 'next'
+import type { Metadata, Viewport } from 'next'
 import Navigation from '@/components/Navigation'
 
 export const metadata: Metadata = {
   title: 'Ralph Trades V6.0',
   description: 'Self-Learning Strategy Discovery Engine - Learning Observatory',
+}
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  maximumScale: 5,
 }
 
 export default function RootLayout({
@@ -16,7 +22,7 @@ export default function RootLayout({
     <html lang="en">
       <body className="min-h-screen bg-ralph-bg text-ralph-text">
         <Navigation />
-        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
           {children}
         </main>
       </body>

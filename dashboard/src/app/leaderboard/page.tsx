@@ -473,7 +473,7 @@ export default function LeaderboardPage() {
           </p>
         </div>
         
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 flex-wrap">
         {/* V6: Hide Stale toggle — default ON. Pre-2026-04-26 fresh_score_at = NT-era contaminated data. */}
         <label className="flex items-center gap-2 cursor-pointer" title="Hide winners scored on pre-Databento data (NT-era, contaminated). Default ON.">
           <span className="text-xs text-ralph-muted">Hide Stale</span>

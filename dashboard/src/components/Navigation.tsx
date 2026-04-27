@@ -10,6 +10,7 @@ export default function Navigation() {
     running: true,
   });
   const [toggling, setToggling] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     const checkStatus = async () => {
@@ -28,6 +29,11 @@ export default function Navigation() {
     const interval = setInterval(checkStatus, 2000);
     return () => clearInterval(interval);
   }, []);
+
+  // Close mobile menu on route change
+  useEffect(() => {
+    setMenuOpen(false);
+  }, [pathname]);
 
   const toggleEngine = async () => {
     setToggling(true);
@@ -56,44 +62,55 @@ export default function Navigation() {
     { name: 'About', href: '/about' },
   ];
 
+  const renderLink = (link: { name: string; href: string }, mobile: boolean) => {
+    const isActive =
+      pathname === link.href || (link.href !== '/' && pathname.startsWith(link.href));
+    const base = mobile
+      ? 'block px-4 py-3 text-base rounded transition-colors'
+      : 'px-3 py-2 text-sm rounded transition-colors';
+    return (
+      <Link
+        key={link.name}
+        href={link.href}
+        className={`${base} ${
+          isActive
+            ? 'text-ralph-accent font-semibold bg-ralph-accent/10'
+            : 'text-ralph-muted hover:text-ralph-text hover:bg-ralph-bg'
+        }`}
+      >
+        {link.name}
+      </Link>
+    );
+  };
+
   return (
     <nav className="border-b border-ralph-border bg-ralph-card">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-14">
-          <div className="flex items-center space-x-8">
-            <Link href="/" className="text-lg font-bold text-ralph-text flex items-center gap-2 hover:text-ralph-accent transition-colors">
+          <div className="flex items-center gap-4 lg:gap-8 min-w-0">
+            <Link
+              href="/"
+              className="text-lg font-bold text-ralph-text flex items-center gap-2 hover:text-ralph-accent transition-colors shrink-0"
+            >
               <span className="text-xl">🐕</span>
-              RALPH V6.0
+              <span className="hidden sm:inline">RALPH V6.0</span>
+              <span className="sm:hidden">RALPH</span>
             </Link>
-            <div className="flex space-x-1">
-              {navLinks.map((link) => {
-                const isActive = pathname === link.href || 
-                  (link.href !== '/' && pathname.startsWith(link.href));
-                return (
-                  <Link
-                    key={link.name}
-                    href={link.href}
-                    className={`px-3 py-2 text-sm transition-colors rounded ${
-                      isActive
-                        ? 'text-ralph-accent font-semibold bg-ralph-accent/10'
-                        : 'text-ralph-muted hover:text-ralph-text hover:bg-ralph-bg'
-                    }`}
-                  >
-                    {link.name}
-                  </Link>
-                );
-              })}
+            {/* Desktop nav links — hidden below lg */}
+            <div className="hidden lg:flex space-x-1">
+              {navLinks.map((link) => renderLink(link, false))}
             </div>
           </div>
-          
-          <div className="flex items-center space-x-4">
-            <div className="text-xs text-ralph-muted hidden md:block w-48 text-right truncate">
+
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+            <div className="text-xs text-ralph-muted hidden xl:block w-48 text-right truncate">
               {engineStatus.current_task || 'Idle'}
             </div>
-            
+
             <button
               onClick={toggleEngine}
               disabled={toggling}
+              aria-label="Toggle engine"
               className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-ralph-accent focus:ring-offset-2 focus:ring-offset-ralph-bg ${
                 engineStatus.running ? 'bg-ralph-success' : 'bg-gray-700'
               }`}
@@ -105,11 +122,43 @@ export default function Navigation() {
                 }`}
               />
             </button>
-            <span className="text-sm font-medium text-ralph-text w-16">
+            <span className="text-sm font-medium text-ralph-text w-8 sm:w-12 text-left">
               {engineStatus.running ? 'ON' : 'OFF'}
             </span>
+
+            {/* Mobile hamburger — visible below lg */}
+            <button
+              onClick={() => setMenuOpen((v) => !v)}
+              aria-label="Toggle navigation menu"
+              aria-expanded={menuOpen}
+              className="lg:hidden inline-flex items-center justify-center h-9 w-9 rounded text-ralph-text hover:bg-ralph-bg transition-colors"
+            >
+              {menuOpen ? (
+                // Close icon
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M5 5L15 15M15 5L5 15" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+              ) : (
+                // Hamburger icon
+                <svg width="20" height="20" viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <path d="M3 6H17M3 10H17M3 14H17" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+              )}
+            </button>
           </div>
         </div>
+
+        {/* Mobile menu drawer */}
+        {menuOpen && (
+          <div className="lg:hidden border-t border-ralph-border py-2 space-y-1">
+            {navLinks.map((link) => renderLink(link, true))}
+            {engineStatus.current_task && (
+              <div className="px-4 pt-3 pb-1 text-xs text-ralph-muted">
+                <span className="uppercase tracking-wide">Engine</span>: {engineStatus.current_task}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </nav>
   );

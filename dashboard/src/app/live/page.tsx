@@ -51,9 +51,9 @@ export default function LiveOverview() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <h1 className="text-2xl font-bold text-ralph-text">Live Trading</h1>
-        <div className="flex space-x-2">
+        <div className="flex flex-wrap gap-2">
           <Link href="/live/strategies" className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80">
             Manage Strategies
           </Link>
