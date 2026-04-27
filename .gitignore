@@ -91,6 +91,9 @@ htmlcov/
 *.bak.*
 *.bak2
 
+# Syncthing/Resilio sync-conflict copies
+*.sync-conflict-*
+
 # OS
 Thumbs.db
 Desktop.ini
@@ -127,5 +130,12 @@ engine/.venv-local/
 .dora/
 
 # Stale root-level copies (debug artifacts)
+# Canonical homes:
+#   /config.py, /main.py — engine/src/
+#   *.sh below — scripts/
 /config.py
 /main.py
+/cleanup_mock_data.sh
+/deploy_apex_integration.sh
+/install-engine-service.sh
+/restart_all.sh

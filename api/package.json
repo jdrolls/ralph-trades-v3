@@ -1,6 +1,6 @@
 {
   "name": "ralph-api",
-  "version": "3.0.0",
+  "version": "6.0.0",
   "description": "Ralph Trades V3 REST API",
   "type": "module",
   "scripts": {

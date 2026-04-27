@@ -1,5 +1,83 @@
 # Ralph Trades - Changelog
 
+## [6.0.0] - 2026-04-26 - Databento Data Migration + Three-Track Reset
+
+### Major changes (data architecture)
+
+- **Backtest data source switched from NT-stitched cache to Databento `ohlcv-1m`** for all 39 instruments, full 16-year history (~2.1 GB total). Driven by audit findings on 2026-04-24:
+  - NT historical exports were missing 10–50× the volume during news-driven minutes
+  - NT-stitched cache had a stale manifest pointing at MAR26 contracts (expired Mar 2026) — every audit since the roll was comparing live to broken-contract data
+  - IBKR `reqHistoricalData` (ContFuture) and IBKR `keepUpToDate=True` real-time disagree on per-bar OHLC by ~$20 for MES — independent aggregations of the tape
+  - Databento validated at 100% OHLCV match vs live's `daily_bars` for MES Apr 22 (1038/1038 bars exact, including volume)
+
+- **New cache layout**:
+  - `engine/data/nt_exports/cache/` — symlink → `cache_databento/` (active engine read path)
+  - `engine/data/nt_exports/cache_databento/` — Databento ohlcv-1m, 39 instruments
+  - `engine/data/nt_exports/cache_databento_bbo1m/` — top-of-book BBO @ 1m, 39 instruments × 12 months (135 MB)
+  - `engine/data/nt_exports/cache_databento_tbbo/` — trade + BBO at trade time, 7 indices × 12 months (~5 GB) [CL pending]
+  - `engine/data/nt_exports/cache_databento_trades/` — full trade tape, 8 active instruments × 3 months (~1.1 GB)
+  - `engine/data/nt_exports/cache_nt_archive/` — preserved old NT cache for rollback
+
+- **Stitching algorithm**: switched from "3rd Friday of contract month" expiry-based rolls (correct only for quarterly index futures) to **volume-based contract selection** (highest-volume contract per day = active contract). Works for all instrument families. CL specifically uses Databento `c.0` continuous series with -4h NYMEX shift (~95% annual match to IBKR ContFuture; 5-day-per-quarter divergence during roll periods).
+
+### Validation
+
+- Active live instruments (7 indices) all validated at **99–100% exact OHLCV match** against `daily_bars/`:
+  - MES 99.71%, NQ 99.42%, MNQ 99.37%, RTY 99.85%, YM 99.66%, MYM 100.00%
+  - M2K (no daily_bars to compare; same trade tape as RTY)
+- CL at 62% (mismatches confined to 5-day quarterly roll windows; data quality outside rolls is identical)
+
+### Live-strategy decisions (Track 1 — re-evaluated 13 winners on clean data)
+
+- **Disqualified and paused** (`is_enabled=false`):
+  - sid=58, 71 — orb MES (forward_score 54.5 → 1.2 on clean data)
+- **Marginal — flagged for monitoring**:
+  - sid=70 — orb MNQ (forward 100 → 56.1)
+  - sid=49 — trend_mtf YM (recent 100 → 82.4)
+  - One of sid=54/57/65 — orb RTY (forward 100 → 79.7)
+- **Hold** — all 9 other live strategies passed at 100/100/100 on clean data
+
+### Pipeline / infrastructure
+
+- New scripts:
+  - `scripts/build_databento_ohlcv.py` — streaming chunk-write, volume-based stitch
+  - `scripts/build_databento_bbo1m.py` — same approach for L1 quotes
+  - `scripts/build_databento_tbbo.py` — trade-with-BBO for slippage modeling
+  - `scripts/build_databento_trades.py` — raw trade tape
+  - `scripts/build_databento_cl_continuous.py` — CL-specific via Databento c.0
+  - `scripts/convert_v3_fast.py` — post-process to engine format (DateTime index + is_session_close)
+  - `scripts/validate_active_fast.py` — sampling-based validation against daily_bars
+- Killed services: `ralph-engine.service` (coordinator) + bulk_refresh_winners run that was generating new winners from contaminated NT data
+- Disabled timers: `ralph-winner-reeval.timer`, `ralph-winner-refresh.timer`
+
+### DB snapshots (forensic preservation)
+
+- `winners_pre_databento_20260426` — full winners table snapshot before any re-evaluation (13,865 rows)
+- Pending Track 2: archive `bandit_weights`, `optimizer_state`, `regime_history`, `space_exhaustion`
+
+### Storage
+
+- Archived `engine/data/results/` (20 GB contaminated-era trial outputs) to Jarvis at `~/dora-archive/2026-04-25-pre-databento-reset/`
+- Net dora disk impact post-migration: +~9 GB (Databento data) - 20 GB (results to Jarvis after delete) = ~-11 GB net free
+
+### Track plan (in progress)
+
+- **Track 1** (re-evaluate live winners on clean data): COMPLETE for 13/13 active. See above.
+- **Track 1b** (re-evaluate ALL ~13,865 winners on clean data): in progress, ~4–8 hr ETA.
+- **Track 2** (reset learning state + parallel discovery): scheduled to start after Track 1b completes. Will TRUNCATE bandit_weights/optimizer_state/regime_history/space_exhaustion and restart coordinator on clean data.
+- **Track 3** (compare contaminated-era vs clean-era winners): 4–8 weeks out.
+
+### Pending follow-ups
+
+- TBBO CL re-pull using c.0 approach (currently last instrument, was using broken expiry rule)
+- Trades CL re-pull (same)
+- BBO1M validation across all 39 instruments
+- Dashboard / leaderboard audit for new cache + Track 2 reset state
+
+---
+
+# Ralph Trades - Changelog
+
 ## [4.0.6] - 2026-03-24 - Live Executor Faithful Execution
 
 ### Fixed
