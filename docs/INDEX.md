@@ -465,6 +465,7 @@ systemctl --user restart ralph-api
 | [DATABASE_REFERENCE.md](DATABASE_REFERENCE.md) | Schema reference, common queries, views |
 | [API_REFERENCE.md](API_REFERENCE.md) | Full API endpoint documentation |
 | [WINNER_MODEL.md](WINNER_MODEL.md) | Winner field definitions (status vs refinement_status) |
+| [GIT_WORKFLOW.md](GIT_WORKFLOW.md) | **Git best practices** — worktrees for parallel agents, pre-merge checklist, push hygiene |
 
 ### Dashboard
 | Document | Purpose |

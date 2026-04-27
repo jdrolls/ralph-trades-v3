@@ -12,6 +12,7 @@
 
 1. **Current Version:** See header above for current version
 2. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
+3. **Parallel work:** When sibling agents are running on this repo, spawn agents with `isolation: "worktree"` — see [`docs/GIT_WORKFLOW.md`](./docs/GIT_WORKFLOW.md)
 
 ---
 

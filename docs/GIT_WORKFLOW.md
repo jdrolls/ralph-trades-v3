@@ -1,0 +1,79 @@
+# Git Workflow Best Practices
+
+Conventions for working in this repo, especially when multiple agents are operating in parallel.
+
+> **Updated:** 2026-04-27
+
+---
+
+## Use a worktree when sibling agents are mid-flight
+
+When tackling an audit issue (or any branch work) while other agents are simultaneously working on the same checkout, **spawn the agent in an isolated git worktree**.
+
+### When this rule applies
+
+- Any time you delegate work via the `Agent` tool and another agent is already running against this repo
+- Audit-issue sweeps where multiple `fix/<issue>-*` branches are open at once
+- Any session where `git branch -a` shows other `worktree-agent-*` branches
+
+### How
+
+When invoking the `Agent` tool, pass `isolation: "worktree"`:
+
+```
+Agent({
+  description: "Fix audit issue #N",
+  prompt: "...",
+  isolation: "worktree"
+})
+```
+
+The harness creates a temporary git worktree, runs the agent in isolation, and returns the path + branch when done. If the agent makes no changes the worktree is auto-cleaned up.
+
+### Why this matters
+
+A shared checkout cross-contaminates branches when multiple agents commit to it concurrently:
+
+- **2026-04-27 incident.** Four parallel agents were fixing dashboard-audit issues #22–#25 in the same checkout. PR #48 (intended for #22 only) ended up bundling an unrelated CORS commit (`870e040`) authored by the sibling agent on `fix/24-cors-origin-allowlist`. Mid-session `git status` also showed `HEAD` had switched from the working branch to `fix/23-sql-injection`. The PR still merged cleanly — the bundled commit happened to be a correct, scoped fix — but the bundling was *accidental*, not intentional.
+- The same conditions can produce the inverse: a partial commit landing on the wrong branch, a stale rebase target, or a lost edit.
+
+---
+
+## Pre-merge checklist
+
+Before merging any PR, run these three checks:
+
+```bash
+gh pr view <N> --json commits,mergeStateStatus,mergeable
+gh pr diff <N>
+git log origin/main..origin/<branch> --oneline
+```
+
+If commits appear that you didn't author, decide before merging:
+
+- **Keep them?** Update the PR title/body so the bundled fix's issue auto-closes (`Closes #X`).
+- **Drop them?** `git rebase -i origin/main` on the branch and force-push, OR open a fresh branch off `origin/main` and cherry-pick only the commits you want.
+
+---
+
+## Push hygiene
+
+- Always create the PR immediately after the first push so the diff on GitHub matches your local state.
+- Before a follow-up push, `git pull --rebase origin <branch>` to absorb anything a sibling agent may have pushed to the same branch.
+- For pushes to `main` (e.g., a quick docs commit), `git pull --rebase origin main` first — `origin/main` moves quickly during audit sweeps.
+
+---
+
+## Commit messages
+
+- Reference the issue in the subject (`fix(api): /api/health alias (#22)`).
+- Use `Closes #N` in the body for any issue the commit fully resolves — GitHub auto-closes on merge.
+- For squash-merged PRs, the **PR title and body** become the commit — make sure the body lists every issue closed (e.g., `Closes #22, #24` when commits were bundled).
+
+---
+
+## See also
+
+- [`AGENTS.md`](../AGENTS.md) — AI agent entry point
+- [`docs/RUNBOOK.md`](RUNBOOK.md) — operations playbook (deploy procedures)
+- [`CLAUDE.md`](../CLAUDE.md) — Gotcha #6 (rsync `--exclude '.env'`) and other deploy hazards
