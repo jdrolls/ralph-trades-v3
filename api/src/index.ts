@@ -1602,8 +1602,8 @@ app.get('/api/categories', async (c) => {
   const order = c.req.query('order') || 'desc';
   const phase = c.req.query('phase') || 'combined'; // 'combined', '1', '2', '3'
   const includeLegacy = c.req.query('include_legacy') === 'true';
-  const categoryView = includeLegacy ? 'category_leaderboard_all' : 'category_leaderboard';
-  
+  const categoryView = includeLegacy ? sql`category_leaderboard_all` : sql`category_leaderboard`;
+
   // Map sort param to column based on phase
   const phaseScoreMap: Record<string, string> = {
     'combined': 'best_score',
@@ -1611,7 +1611,7 @@ app.get('/api/categories', async (c) => {
     '2': 'phase2_score',
     '3': 'phase3_score'
   };
-  
+
   const sortMap: Record<string, string> = {
     'score': phaseScoreMap[phase] || 'best_score',
     'variants': 'variant_count',
@@ -1620,40 +1620,48 @@ app.get('/api/categories', async (c) => {
     'pass_rate': phase === '1' ? 'phase1_pass_rate' : phase === '2' ? 'phase2_pass_rate' : phase === '3' ? 'phase3_pass_rate' : 'phase1_pass_rate',
     'avg_days': phase === '1' ? 'phase1_avg_days' : phase === '2' ? 'phase2_avg_days' : phase === '3' ? 'phase3_avg_days' : 'phase1_avg_days'
   };
-  
+
   const sortColumn = sortMap[sort] || phaseScoreMap[phase] || 'best_score';
-  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
-  
+  const sortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
+
   // V3.14.3: Filter by phase pass rate when phase tab selected
   // Only show categories that actually PASS the selected phase (>= 30%)
-  const phasePassRateFilter: Record<string, string> = {
-    '1': 'AND phase1_pass_rate >= 30',
-    '2': 'AND phase2_pass_rate >= 30',
-    '3': 'AND phase3_pass_rate >= 30',
-    'combined': '', // No filter for combined view
+  const phasePassRateFilter: Record<string, ReturnType<typeof sql>> = {
+    '1': sql`AND c.phase1_pass_rate >= 30`,
+    '2': sql`AND c.phase2_pass_rate >= 30`,
+    '3': sql`AND c.phase3_pass_rate >= 30`,
+    'combined': sql``,
   };
-  const passRateFilter = phasePassRateFilter[phase] || '';
-  
+  const passRateFilter = phasePassRateFilter[phase] || sql``;
+
   // V5.1: For PA phase, use PA-specific best winner and filter out categories with no PA winners
   const isPaPhase = phase === '2' || phase === '3';
-  const paFilter = isPaPhase ? 'AND phase2_score IS NOT NULL' : '';
+  const paFilter = isPaPhase ? sql`AND c.phase2_score IS NOT NULL` : sql``;
   // For PA phase, override best_winner columns with PA winner data
   const winnerColumns = isPaPhase
-    ? `COALESCE(c.best_pa_winner_id, c.best_winner_id) AS best_winner_id,
-       COALESCE(c.best_pa_winner_name, c.best_winner_name) AS best_winner_name,
-       c.best_winner_params,
-       c.apex_pass_rate, c.apex_phase,
-       COALESCE(c.pa_profit_factor, c.profit_factor) AS profit_factor,
-       COALESCE(c.pa_max_drawdown, c.max_drawdown) AS max_drawdown`
-    : `c.best_winner_id, c.best_winner_name, c.best_winner_params,
-       c.apex_pass_rate, c.apex_phase, c.profit_factor, c.max_drawdown`;
+    ? sql`COALESCE(c.best_pa_winner_id, c.best_winner_id) AS best_winner_id,
+          COALESCE(c.best_pa_winner_name, c.best_winner_name) AS best_winner_name,
+          c.best_winner_params,
+          c.apex_pass_rate, c.apex_phase,
+          COALESCE(c.pa_profit_factor, c.profit_factor) AS profit_factor,
+          COALESCE(c.pa_max_drawdown, c.max_drawdown) AS max_drawdown`
+    : sql`c.best_winner_id, c.best_winner_name, c.best_winner_params,
+          c.apex_pass_rate, c.apex_phase, c.profit_factor, c.max_drawdown`;
   // V4.1.9: Join winner's fresh score (use best winner for the active phase)
   const bestWinnerIdExpr = isPaPhase
-    ? 'COALESCE(c.best_pa_winner_id, c.best_winner_id)'
-    : 'c.best_winner_id';
+    ? sql`COALESCE(c.best_pa_winner_id, c.best_winner_id)`
+    : sql`c.best_winner_id`;
+
+  // User-controlled filters — fragments parameterize the value via tagged template
+  const strategyFilter = strategy ? sql`AND c.strategy_type_id = ${strategy}` : sql``;
+  const instrumentFilter = instrument ? sql`AND c.instrument_id = ${instrument}` : sql``;
+  const minVariantsFilter = minVariants !== null && Number.isFinite(minVariants)
+    ? sql`AND c.variant_count >= ${minVariants}` : sql``;
+  const minScoreFilter = minScore !== null && Number.isFinite(minScore)
+    ? sql`AND c.best_score >= ${minScore}` : sql``;
 
   try {
-    const categories = await sql.unsafe(`
+    const categories = await sql`
       SELECT
         c.strategy_type_id, c.instrument_id, c.timeframe, c.category_key,
         c.variant_count, c.refined_count, c.best_score, c.avg_score,
@@ -1667,26 +1675,26 @@ app.get('/api/categories', async (c) => {
       FROM ${categoryView} c
       LEFT JOIN winners w ON w.id = ${bestWinnerIdExpr}
       WHERE 1=1
-      ${strategy ? `AND c.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
-      ${instrument ? `AND c.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
-      ${minVariants ? `AND c.variant_count >= ${minVariants}` : ''}
-      ${minScore ? `AND c.best_score >= ${minScore}` : ''}
-      ${passRateFilter.replace(/phase1_pass_rate/g, 'c.phase1_pass_rate').replace(/phase2_pass_rate/g, 'c.phase2_pass_rate').replace(/phase3_pass_rate/g, 'c.phase3_pass_rate')}
-      ${paFilter.replace(/phase2_score/g, 'c.phase2_score')}
-      ORDER BY c.${sortColumn} ${sortOrder} NULLS LAST
+      ${strategyFilter}
+      ${instrumentFilter}
+      ${minVariantsFilter}
+      ${minScoreFilter}
+      ${passRateFilter}
+      ${paFilter}
+      ORDER BY c.${sql(sortColumn)} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
-    `);
+    `;
 
-    const countResult = await sql.unsafe(`
+    const countResult = await sql`
       SELECT COUNT(*) as count FROM ${categoryView} c
       WHERE 1=1
-      ${strategy ? `AND c.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
-      ${instrument ? `AND c.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
-      ${minVariants ? `AND c.variant_count >= ${minVariants}` : ''}
-      ${minScore ? `AND c.best_score >= ${minScore}` : ''}
-      ${passRateFilter.replace(/phase1_pass_rate/g, 'c.phase1_pass_rate').replace(/phase2_pass_rate/g, 'c.phase2_pass_rate').replace(/phase3_pass_rate/g, 'c.phase3_pass_rate')}
-      ${paFilter.replace(/phase2_score/g, 'c.phase2_score')}
-    `);
+      ${strategyFilter}
+      ${instrumentFilter}
+      ${minVariantsFilter}
+      ${minScoreFilter}
+      ${passRateFilter}
+      ${paFilter}
+    `;
     
     const total = parseInt(countResult[0].count);
     
@@ -2350,23 +2358,23 @@ app.post('/api/live/strategies/:id/disable', async (c) => {
 
 // PATCH /api/live/strategies/:id - Update strategy config
 app.patch('/api/live/strategies/:id', async (c) => {
-  const id = c.req.param('id');
+  const id = parseInt(c.req.param('id'), 10);
+  if (!Number.isFinite(id)) {
+    return c.json({ error: 'Invalid strategy id' }, 400);
+  }
   const body = await c.req.json();
 
-  const updates: string[] = [];
-  const values: any = { id };
+  const allowed = ['contract_size', 'max_positions', 'daily_loss_limit', 'max_drawdown'] as const;
+  const updates: Record<string, unknown> = {};
+  for (const f of allowed) {
+    if (body[f] !== undefined) updates[f] = body[f];
+  }
 
-  if (body.contract_size !== undefined) { updates.push('contract_size'); values.contract_size = body.contract_size; }
-  if (body.max_positions !== undefined) { updates.push('max_positions'); values.max_positions = body.max_positions; }
-  if (body.daily_loss_limit !== undefined) { updates.push('daily_loss_limit'); values.daily_loss_limit = body.daily_loss_limit; }
-  if (body.max_drawdown !== undefined) { updates.push('max_drawdown'); values.max_drawdown = body.max_drawdown; }
-
-  if (updates.length === 0) {
+  if (Object.keys(updates).length === 0) {
     return c.json({ error: 'No fields to update' }, 400);
   }
 
-  const setClauses = updates.map(f => `${f} = ${values[f]}`).join(', ');
-  await sql.unsafe(`UPDATE live_strategies SET ${setClauses}, updated_at = NOW() WHERE id = ${id}`);
+  await sql`UPDATE live_strategies SET ${sql(updates)}, updated_at = NOW() WHERE id = ${id}`;
   return c.json({ ok: true });
 });
 
@@ -2403,10 +2411,12 @@ app.post('/api/live/positions/:id/flatten', async (c) => {
 
 // GET /api/live/orders - Order history
 app.get('/api/live/orders', async (c) => {
-  const limit = parseInt(c.req.query('limit') || '50');
-  const strategyId = c.req.query('strategy_id');
+  const limit = parseInt(c.req.query('limit') || '50', 10);
+  const strategyIdRaw = c.req.query('strategy_id');
+  const strategyId = strategyIdRaw !== undefined ? parseInt(strategyIdRaw, 10) : NaN;
+  const hasStrategyFilter = Number.isFinite(strategyId);
 
-  let query = `
+  const orders = await sql`
     SELECT lo.*, w.name as winner_name, w.strategy_type_id,
            w.parameters->>'tp_ticks' as tp_ticks,
            w.parameters->>'sl_ticks' as sl_ticks,
@@ -2423,15 +2433,9 @@ app.get('/api/live/orders', async (c) => {
     FROM live_orders lo
     JOIN live_strategies ls ON ls.id = lo.live_strategy_id
     JOIN winners w ON w.id = ls.winner_id
+    ${hasStrategyFilter ? sql`WHERE lo.live_strategy_id = ${strategyId}` : sql``}
+    ORDER BY lo.created_at DESC LIMIT ${Number.isFinite(limit) ? limit : 50}
   `;
-
-  if (strategyId) {
-    query += ` WHERE lo.live_strategy_id = ${parseInt(strategyId)}`;
-  }
-
-  query += ` ORDER BY lo.created_at DESC LIMIT ${limit}`;
-
-  const orders = await sql.unsafe(query);
   return c.json(orders);
 });
 
@@ -2908,18 +2912,18 @@ app.get('/api/prop-farm/candidates', async (c) => {
     // Firm-specific scoring: LEFT JOIN winner_firm_scores so unscored
     // winners stay visible with firm_score_status='pending' instead of
     // silently disappearing.
-    const scoreCol = phase === 'pa' ? 'wfs.pa_score' : 'wfs.eval_score';
-    const candidates = await sql.unsafe(`
+    const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+    const candidates = await sql`
       WITH latest_data AS (
         SELECT MAX(data_end_timestamp) AS latest
         FROM winner_firm_scores
-        WHERE firm = '${firm.replace(/'/g, "''")}'
+        WHERE firm = ${firm}
           AND error_message IS NULL
       )
       SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
              w.apex_potential_score, w.apex_pass_rate,
              r.base_timeframe, r.contract_size, r.max_drawdown,
-             '${firm.replace(/'/g, "''")}' as firm,
+             ${firm} as firm,
              wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
              wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_score as firm_pa_score,
              wfs.pa_survival_rate as firm_pa_survival_rate, wfs.pa_avg_cycles as firm_pa_avg_cycles,
@@ -2939,12 +2943,12 @@ app.get('/api/prop-farm/candidates', async (c) => {
       JOIN runs r ON r.id = w.run_id
       LEFT JOIN winner_firm_scores wfs
         ON wfs.winner_id = w.id
-       AND wfs.firm = '${firm.replace(/'/g, "''")}'
+       AND wfs.firm = ${firm}
        AND wfs.account_size = 50000
       WHERE w.status IN ('discovered', 'validated')
       ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
-    `);
+    `;
     return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
   }
 
@@ -2979,20 +2983,20 @@ app.get('/api/categories/firm/:firm', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
 
-  const scoreCol = phase === 'pa' ? 'wfs.pa_score' : 'wfs.eval_score';
-  const passRateCol = phase === 'pa' ? 'wfs.pa_survival_rate' : 'wfs.eval_pass_rate';
-  const daysCol = 'wfs.eval_avg_days';
+  const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+  const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
+  const daysCol = sql`wfs.eval_avg_days`;
 
-  const sortMap: Record<string, string> = {
-    'score': `MAX(${scoreCol})`,
-    'pass_rate': `AVG(${passRateCol})`,
-    'variants': 'COUNT(*)',
+  const sortExprMap: Record<string, ReturnType<typeof sql>> = {
+    'score': sql`MAX(${scoreCol})`,
+    'pass_rate': sql`AVG(${passRateCol})`,
+    'variants': sql`COUNT(*)`,
   };
-  const sortExpr = sortMap[sort] || sortMap['score'];
-  const sortOrder = order === 'asc' ? 'ASC' : 'DESC';
+  const sortExpr = sortExprMap[sort] || sortExprMap['score'];
+  const sortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
 
   try {
-    const categories = await sql.unsafe(`
+    const categories = await sql`
       SELECT
         w.strategy_type_id,
         w.instrument_id,
@@ -3010,28 +3014,28 @@ app.get('/api/categories/firm/:firm', async (c) => {
       FROM winner_firm_scores wfs
       JOIN winners w ON w.id = wfs.winner_id
       JOIN runs r ON r.id = w.run_id
-      WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+      WHERE wfs.firm = ${firm}
         AND wfs.account_size = 50000
         AND w.status IN ('discovered', 'validated')
       GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
       HAVING MAX(${scoreCol}) > 0
       ORDER BY ${sortExpr} ${sortOrder} NULLS LAST
       LIMIT ${limit} OFFSET ${offset}
-    `);
+    `;
 
-    const countResult = await sql.unsafe(`
+    const countResult = await sql`
       SELECT COUNT(*) as count FROM (
         SELECT w.strategy_type_id, w.instrument_id, r.base_timeframe
         FROM winner_firm_scores wfs
         JOIN winners w ON w.id = wfs.winner_id
         JOIN runs r ON r.id = w.run_id
-        WHERE wfs.firm = '${firm.replace(/'/g, "''")}'
+        WHERE wfs.firm = ${firm}
           AND wfs.account_size = 50000
           AND w.status IN ('discovered', 'validated')
         GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
         HAVING MAX(${scoreCol}) > 0
       ) sub
-    `);
+    `;
 
     const total = parseInt(countResult[0].count);
 
