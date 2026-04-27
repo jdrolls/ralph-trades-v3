@@ -456,6 +456,7 @@ systemctl --user restart ralph-api
 |----------|---------|
 | [RUNBOOK.md](RUNBOOK.md) | **Operations playbook** - start/stop/monitor/troubleshoot |
 | [INFRASTRUCTURE.md](INFRASTRUCTURE.md) | VPS setup, Cloudflare tunnel, services |
+| [CLOUDFLARE_RATE_LIMITING.md](CLOUDFLARE_RATE_LIMITING.md) | CF rate-limit + Bot Fight Mode runbook for `ralph.rhds.dev` (issue #28) |
 | [KNOWN_ISSUES.md](KNOWN_ISSUES.md) | Bug tracker with fixes and workarounds |
 
 ### Development
