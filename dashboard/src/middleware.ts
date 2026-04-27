@@ -1,22 +1,77 @@
 import { NextResponse } from 'next/server'
 import type { NextRequest } from 'next/server'
+import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose'
 
-const PASSWORD = process.env.RALPH_SITE_PASSWORD || 'ralphrocks'
+const CF_ACCESS_ENABLED = process.env.CF_ACCESS_ENABLED === 'true'
+const CF_ACCESS_TEAM = process.env.CF_ACCESS_TEAM ?? ''
+const CF_ACCESS_AUD = process.env.CF_ACCESS_AUD ?? ''
+const CF_ACCESS_ALLOWED_EMAILS = (process.env.CF_ACCESS_ALLOWED_EMAILS ?? '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase())
+  .filter(Boolean)
+const RALPH_SITE_PASSWORD = process.env.RALPH_SITE_PASSWORD ?? ''
 
-export function middleware(request: NextRequest) {
-  const authHeader = request.headers.get('authorization')
+const teamIssuer =
+  CF_ACCESS_ENABLED && CF_ACCESS_TEAM ? `https://${CF_ACCESS_TEAM}.cloudflareaccess.com` : ''
 
-  if (authHeader) {
-    const base64 = authHeader.split(' ')[1]
-    if (base64) {
-      const decoded = Buffer.from(base64, 'base64').toString()
-      const password = decoded.includes(':') ? decoded.split(':').slice(1).join(':') : decoded
-      if (password === PASSWORD) {
-        return NextResponse.next()
+const jwks =
+  CF_ACCESS_ENABLED && CF_ACCESS_TEAM
+    ? createRemoteJWKSet(new URL(`${teamIssuer}/cdn-cgi/access/certs`))
+    : null
+
+type VerifyResult = { ok: true; payload: JWTPayload } | { ok: false; reason: string }
+
+async function verifyCfAccess(token: string): Promise<VerifyResult> {
+  if (!jwks || !CF_ACCESS_AUD) {
+    return { ok: false, reason: 'cf-access-misconfigured' }
+  }
+  try {
+    const { payload } = await jwtVerify(token, jwks, {
+      issuer: teamIssuer,
+      audience: CF_ACCESS_AUD,
+    })
+    if (CF_ACCESS_ALLOWED_EMAILS.length > 0) {
+      const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : ''
+      if (!CF_ACCESS_ALLOWED_EMAILS.includes(email)) {
+        return { ok: false, reason: 'email-not-in-allowlist' }
       }
     }
+    return { ok: true, payload }
+  } catch {
+    return { ok: false, reason: 'jwt-verify-failed' }
+  }
+}
+
+function basicAuthOk(authHeader: string | null): boolean {
+  // Defense in depth: even with the build-time guard, refuse the legacy default at runtime.
+  if (!RALPH_SITE_PASSWORD || RALPH_SITE_PASSWORD === 'ralphrocks') return false
+  if (!authHeader) return false
+  const parts = authHeader.split(' ')
+  if (parts.length !== 2 || parts[0].toLowerCase() !== 'basic') return false
+  let decoded: string
+  try {
+    decoded = atob(parts[1])
+  } catch {
+    return false
+  }
+  const idx = decoded.indexOf(':')
+  const password = idx === -1 ? decoded : decoded.slice(idx + 1)
+  return password === RALPH_SITE_PASSWORD
+}
+
+export async function middleware(request: NextRequest) {
+  if (CF_ACCESS_ENABLED) {
+    const token = request.headers.get('cf-access-jwt-assertion')
+    if (token) {
+      const result = await verifyCfAccess(token)
+      if (result.ok) return NextResponse.next()
+    }
+    return new NextResponse('Cloudflare Access required', { status: 401 })
   }
 
+  if (basicAuthOk(request.headers.get('authorization'))) {
+    return NextResponse.next()
+  }
   return new NextResponse('Authentication required', {
     status: 401,
     headers: {
