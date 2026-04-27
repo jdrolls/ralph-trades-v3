@@ -242,7 +242,8 @@ The same vars must be exported in the shell that runs `bun run build` (the prebu
 `dashboard/scripts/check-env.js` runs as the `prebuild` npm script and refuses to build when:
 - `CF_ACCESS_ENABLED=true` but `CF_ACCESS_TEAM` or `CF_ACCESS_AUD` is unset
 - `RALPH_SITE_PASSWORD` equals `'ralphrocks'` (any environment)
-- `NODE_ENV=production` and `RALPH_SITE_PASSWORD` is unset or < 16 chars
+- `NODE_ENV=production` and `RALPH_SITE_PASSWORD` is unset or < 16 chars (Basic-auth mode only)
+- `NODE_ENV=production` and `RALPH_API_INTERNAL_SECRET` is unset or < 32 chars (always — API auth boundary, see below)
 
 ### Verification probes
 
@@ -261,6 +262,86 @@ ssh dora "curl -sI -H 'Cf-Access-Jwt-Assertion: bogus' http://127.0.0.1:3000/"
 
 - CF Access app: Cloudflare Zero Trust → Applications → "Ralph Dashboard" (Self-hosted, scoped to `ralph.rhds.dev`)
 - Issue + PR: closed P0 issue #19 via PR #45 (2026-04-27)
+
+## API Authentication (internal bearer)
+
+The Hono API at `api/src/index.ts` rejects mutating requests (`POST/PUT/PATCH/DELETE`) without `Authorization: Bearer $RALPH_API_INTERNAL_SECRET`. Read-only `GET`s and `/health` are unauthenticated — they're already gated by CF Access on the dashboard side and the blast radius of a leaked GET is bounded.
+
+### How requests are authenticated end-to-end
+
+```
+Browser ─[CF Access JWT]─▶ ralph.rhds.dev ─▶ Next.js (port 3000)
+                                              │
+                                              ├─ middleware.ts verifies JWT
+                                              └─ for /api/* paths, replaces
+                                                 Authorization with
+                                                 "Bearer $RALPH_API_INTERNAL_SECRET"
+                                                 ▼
+                            next.config.js rewrite ─▶ http://localhost:4000 (Hono API)
+                                                      │
+                                                      └─ middleware checks bearer,
+                                                         401 if missing/wrong on
+                                                         POST/PUT/PATCH/DELETE
+```
+
+The browser never sees the secret. Direct hits to `localhost:4000` (e.g., from a leaked-port scenario) lack the bearer and 401 on mutation.
+
+### Required environment variables
+
+Add to **both** services on dora:
+
+`~/.config/systemd/user/ralph-api.service`:
+```ini
+Environment=RALPH_API_INTERNAL_SECRET=<32+ char hex>
+Environment=NODE_ENV=production
+```
+
+`~/.config/systemd/user/ralph-dashboard.service`:
+```ini
+Environment=RALPH_API_INTERNAL_SECRET=<same value as ralph-api>
+```
+
+The same `RALPH_API_INTERNAL_SECRET` must also be exported in the shell that runs `bun run build` for the dashboard.
+
+### Build-time guard
+
+`dashboard/scripts/check-env.js` refuses to build a production bundle if `RALPH_API_INTERNAL_SECRET` is unset or under 32 chars.
+
+### Runtime guard (API)
+
+`api/src/index.ts` `process.exit(1)` at startup in production if `RALPH_API_INTERNAL_SECRET` is unset or under 32 chars. Systemd will keep restarting until you fix it — that's intentional, the alternative is silent unauthenticated production.
+
+### Verification probes
+
+```bash
+# Mutating with no auth — should 401
+ssh dora "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'content-type: application/json' -d '{}'"
+# → {"error":"unauthorized"}
+
+# Mutating with bogus bearer — should 401
+ssh dora "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'authorization: Bearer wrong' -H 'content-type: application/json' -d '{}'"
+# → {"error":"unauthorized"}
+
+# Read-only — should still 200 (unauthenticated GETs are intentional)
+ssh dora "curl -s http://127.0.0.1:4000/api/health"
+# → {"status":"ok",...}
+```
+
+### Rotating the secret
+
+1. Generate: `openssl rand -hex 32`
+2. Update both systemd unit env directives
+3. Reload + restart both services in this order (API first so the dashboard never sees a window where it knows the new secret but the API still wants the old):
+   ```bash
+   ssh dora 'systemctl --user daemon-reload && \
+             systemctl --user restart ralph-api && \
+             systemctl --user restart ralph-dashboard'
+   ```
+4. Re-run the verification probes above.
+
+### Issue + PR
+
+Closes P0 issue #21 (2026-04-27 audit).
 
 ### Configuration Files
 
