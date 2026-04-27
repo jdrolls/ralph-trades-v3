@@ -31,14 +31,18 @@ interface EnableLiveModalProps {
   accounts: SimAccountEntry[];
   onClose: () => void;
   onEnable: (winnerId: string, config: EnableStrategyConfig) => void;
+  defaultAccountId?: number | null;
 }
 
-export default function EnableLiveModal({ winner, accounts, onClose, onEnable }: EnableLiveModalProps) {
+export default function EnableLiveModal({ winner, accounts, onClose, onEnable, defaultAccountId }: EnableLiveModalProps) {
   const instrumentId = winner.instrument_id || '';
   const hasMini = HAS_MINI_INSTRUMENTS.has(instrumentId);
   const requiresInteger = !hasMini; // no-mini and is-mini instruments need integer sizes
 
-  const [accountId, setAccountId] = useState(accounts[0]?.id || 0);
+  const initialAccountId = defaultAccountId && accounts.some((a) => a.id === defaultAccountId)
+    ? defaultAccountId
+    : accounts[0]?.id || 0;
+  const [accountId, setAccountId] = useState(initialAccountId);
   const [contractSize, setContractSize] = useState(() => {
     const backtest = winner.contract_size || 1;
     // If instrument requires integer and backtest was fractional, default to 1

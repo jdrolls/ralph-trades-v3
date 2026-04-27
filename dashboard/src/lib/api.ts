@@ -629,6 +629,8 @@ export const api = {
   },
   winnerFirmScores: (winnerId: string) =>
     fetchAPI<WinnerFirmScore[]>(`/api/winners/${winnerId}/firm-scores`),
+  winnerBestFirm: (winnerId: string) =>
+    fetchAPI<BestFirmResponse>(`/api/winners/${winnerId}/best-firm`),
   propFarmCandidates: (params?: { firm?: string; phase?: string; limit?: number; offset?: number }) => {
     const searchParams = new URLSearchParams();
     if (params?.firm) searchParams.set('firm', params.firm);
@@ -1019,6 +1021,72 @@ export interface WinnerFirmScore {
   apex_pa_score: number | null;
   apex_payout_score: number | null;
   contract_size: number | null;
+}
+
+// Issue #42: best-firm-for-winner recommendation payload
+export interface BestFirmCost {
+  eval: number;
+  activation: number;
+  monthly: number;
+  first_payout_cap: number;
+  total_to_funded: number;
+  structure: 'one-time' | 'monthly';
+}
+
+export interface BestFirmAccountRef {
+  sim_account_id: number;
+  sim_account_name: string;
+  account_name: string;
+  status: string;
+  account_size?: number;
+}
+
+export interface BestFirmRanking {
+  firm: string;
+  firm_label: string;
+  account_size: number;
+  score: number;
+  ranking_score: number;
+  eval_pass_rate: number | null;
+  eval_avg_days: number | null;
+  pa_survival_rate: number | null;
+  compatible: boolean;
+  headroom_enabled: number;
+  open_account_count: number;
+  cost: BestFirmCost | null;
+  blocked_reason: string | null;
+}
+
+export interface BestFirmResponse {
+  winner: {
+    id: string;
+    name: string;
+    strategy_type: string;
+    instrument: string;
+    contract_size: number | null;
+  };
+  recommendation: {
+    firm: string;
+    firm_label: string;
+    account_size: number;
+    score: number;
+    ranking_score: number;
+    eval_pass_rate: number | null;
+    eval_avg_days: number | null;
+    pa_survival_rate: number | null;
+    pa_avg_cycles: number | null;
+    cost: BestFirmCost | null;
+    reasons: string[];
+    diversification: {
+      enabled_count: number;
+      open_account_count: number;
+      recommended_account: BestFirmAccountRef | null;
+      all_available_accounts: BestFirmAccountRef[];
+      pivot_reason: string | null;
+    };
+    blocked_reason: string | null;
+  };
+  ranking: BestFirmRanking[];
 }
 
 export interface PropFarmCandidate {

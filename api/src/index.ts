@@ -3459,6 +3459,374 @@ app.get('/api/winners/:id/firm-scores', async (c) => {
   return c.json(scores);
 });
 
+// GET /api/winners/:id/best-firm — synthesizes "best firm to deploy this winner on"
+// Issue #42: cross-references winner_firm_scores + diversification headroom + cost matrix
+// so the operator doesn't have to mentally join three tables before clicking Enable.
+//
+// Apex baseline comes from the winner row directly (it's the discovery target, not a
+// re-simulation). Other firms come from winner_firm_scores. Headroom is computed by
+// counting currently-enabled live_strategies whose sim_account is mapped to that firm
+// via prop_farm_accounts. A firm with active strategies gets a diversification
+// penalty so the recommendation pivots — matches feedback_no_winner_concentration_across_pa.md.
+const FIRM_COSTS: Record<string, Record<number, {
+  eval: number; activation: number; monthly: number;
+  first_payout_cap: number; total_to_funded: number; structure: 'one-time' | 'monthly';
+}>> = {
+  apex:         { 50000: { eval: 35,    activation: 140, monthly: 85,    first_payout_cap: 2500,  total_to_funded: 175,    structure: 'monthly'  },
+                  100000:{ eval: 85,    activation: 220, monthly: 85,    first_payout_cap: 4000,  total_to_funded: 305,    structure: 'monthly'  } },
+  tradeify:     { 50000: { eval: 99,    activation: 0,   monthly: 0,     first_payout_cap: 1250,  total_to_funded: 99,     structure: 'one-time' },
+                  100000:{ eval: 199,   activation: 0,   monthly: 0,     first_payout_cap: 2500,  total_to_funded: 199,    structure: 'one-time' } },
+  bulenox:      { 50000: { eval: 175,   activation: 148, monthly: 175,   first_payout_cap: 1500,  total_to_funded: 323,    structure: 'monthly'  },
+                  100000:{ eval: 275,   activation: 248, monthly: 275,   first_payout_cap: 4000,  total_to_funded: 523,    structure: 'monthly'  } },
+  mffu:         { 50000: { eval: 77,    activation: 0,   monthly: 77,    first_payout_cap: 5000,  total_to_funded: 77,     structure: 'monthly'  } },
+  lucid:        { 50000: { eval: 130,   activation: 0,   monthly: 0,     first_payout_cap: 2000,  total_to_funded: 130,    structure: 'one-time' },
+                  100000:{ eval: 225,   activation: 0,   monthly: 0,     first_payout_cap: 2500,  total_to_funded: 225,    structure: 'one-time' } },
+  blusky:       { 50000: { eval: 80,    activation: 0,   monthly: 80,    first_payout_cap: 400,   total_to_funded: 80,     structure: 'monthly'  },
+                  100000:{ eval: 160,   activation: 0,   monthly: 160,   first_payout_cap: 800,   total_to_funded: 160,    structure: 'monthly'  } },
+  goat:         { 50000: { eval: 59,    activation: 0,   monthly: 0,     first_payout_cap: 10000, total_to_funded: 59,     structure: 'one-time' },
+                  100000:{ eval: 119,   activation: 0,   monthly: 0,     first_payout_cap: 10000, total_to_funded: 119,    structure: 'one-time' } },
+  tradeday:     { 50000: { eval: 122.5, activation: 0,   monthly: 122.5, first_payout_cap: 50000, total_to_funded: 122.5,  structure: 'monthly'  },
+                  100000:{ eval: 175,   activation: 0,   monthly: 175,   first_payout_cap: 50000, total_to_funded: 175,    structure: 'monthly'  } },
+  blueguardian: { 50000: { eval: 55,    activation: 30,  monthly: 0,     first_payout_cap: 15000, total_to_funded: 85,     structure: 'one-time' },
+                  100000:{ eval: 85,    activation: 30,  monthly: 0,     first_payout_cap: 15000, total_to_funded: 115,    structure: 'one-time' } },
+};
+
+const FIRM_LABELS: Record<string, string> = {
+  apex: 'Apex', tradeify: 'Tradeify', bulenox: 'Bulenox', mffu: 'MFFU',
+  lucid: 'Lucid', blusky: 'BluSky', goat: 'Goat Funded Futures',
+  tradeday: 'Trade Day', blueguardian: 'Blue Guardian',
+};
+
+// Why-this-firm reasoning — derived from engine/src/core/firm_configs.py FirmConfig fields.
+// Pulled out as a function so the test suite can pin it without spinning up the API.
+function buildFirmReasons(
+  firm: string,
+  pass: number | null,
+  paSurv: number | null,
+  hasConsistency: boolean,
+): string[] {
+  const reasons: string[] = [];
+  switch (firm) {
+    case 'apex':
+      reasons.push('Native discovery target — original signal, not re-simulated');
+      reasons.push('100% split on first $25K then 90/10 (best first-tier among standard firms)');
+      reasons.push('Trailing intraday drawdown (strictest); scaling unlocks at start + DD + $100');
+      break;
+    case 'tradeify':
+      if (hasConsistency) reasons.push('Passes Tradeify 40% eval consistency rule');
+      reasons.push('$99 one-time eval, $0 activation, EOD drawdown (no time pressure)');
+      reasons.push('Cannot run mini AND micro of same instrument simultaneously');
+      break;
+    case 'mffu':
+      reasons.push('No PA consistency rule — simplest funded rules in the set');
+      reasons.push('$77/mo eval, $0 activation, 80/20 split from $1');
+      reasons.push('Requires Tradovate live-data agreement (one-time signup)');
+      break;
+    case 'bulenox':
+      if (paSurv != null && paSurv >= 0.4) {
+        reasons.push('Survives Bulenox 40% PA consistency rule (stricter than Apex 50%)');
+      }
+      reasons.push('11-account limit allows portfolio-style diversification');
+      reasons.push('Rithmic-only — diversifies broker risk away from Tradovate');
+      break;
+    case 'lucid':
+      reasons.push('NO daily loss limit (LucidFlex USP)');
+      reasons.push('90/10 split from dollar one, $0 activation fee');
+      reasons.push('5 funded accounts cap, ~15 min payout processing');
+      break;
+    case 'blusky':
+      reasons.push('Eval → BluLive → real brokerage at 90/10 from $1');
+      reasons.push('Daily payouts available, automated trading explicitly allowed');
+      break;
+    case 'goat':
+      reasons.push('100% split on first $10K, $18M+ paid out historically');
+      reasons.push('Twice-monthly payout windows (5–8th, 20–23rd)');
+      reasons.push('30% PA consistency (stricter than most)');
+      break;
+    case 'tradeday':
+      reasons.push('Day-1 funded payout eligibility, EOD drawdown freezes at start');
+      reasons.push('100% split on first $50K — exceptional first-tier');
+      reasons.push('CrossTrade bridge requires written approval from support');
+      break;
+    case 'blueguardian':
+      reasons.push('100% split on first $15K — best mid-tier ratio');
+      reasons.push('TradeDay LLC infrastructure, $2,500 trailing DD (tighter)');
+      reasons.push('Tradovate-only platform (no NinjaTrader)');
+      break;
+  }
+  if (pass != null) {
+    reasons.unshift(`Eval pass rate: ${(pass * 100).toFixed(0)}% on this winner`);
+  }
+  return reasons;
+}
+
+app.get('/api/winners/:id/best-firm', async (c) => {
+  const id = c.req.param('id');
+  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(id)) {
+    return c.json({ error: 'winner id must be a uuid' }, 400);
+  }
+
+  const winnerRows = await sql`
+    SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
+           w.apex_potential_score, w.apex_pass_rate,
+           w.phase1_score, w.phase2_score, w.phase3_score,
+           r.apex_phase1_avg_days,
+           r.contract_size
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.id = ${id}
+  `;
+  if (winnerRows.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  const winner = winnerRows[0];
+
+  // Pull every firm score for this winner, prefer 50K (default deployment size).
+  const firmScoreRows = await sql`
+    SELECT firm, account_size, eval_score, eval_pass_rate, eval_avg_days,
+           pa_score, pa_survival_rate, pa_avg_cycles, pa_avg_extracted,
+           contract_compatible, error_message
+    FROM winner_firm_scores
+    WHERE winner_id = ${id}
+    ORDER BY firm, account_size
+  `;
+
+  // Headroom: how many strategies this winner's potential firm already runs.
+  const headroomRows = await sql`
+    SELECT pfa.firm,
+           COUNT(*) FILTER (WHERE ls.is_enabled = TRUE) AS enabled_count,
+           COUNT(*) FILTER (WHERE pfa.status NOT IN ('blown', 'closed')) AS open_account_count
+    FROM prop_farm_accounts pfa
+    LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+    LEFT JOIN live_strategies ls ON ls.sim_account_id = sa.id
+    GROUP BY pfa.firm
+  `;
+  const headroom: Record<string, { enabled: number; openAccounts: number }> = {};
+  for (const r of headroomRows as any[]) {
+    headroom[r.firm] = {
+      enabled: parseInt(r.enabled_count ?? 0, 10) || 0,
+      openAccounts: parseInt(r.open_account_count ?? 0, 10) || 0,
+    };
+  }
+
+  // Account suggestions: prefer non-blown, non-closed prop-farm accounts per firm.
+  const accountRows = await sql`
+    SELECT sa.id AS sim_account_id, sa.name AS sim_account_name,
+           pfa.firm, pfa.account_name, pfa.status, pfa.account_size
+    FROM sim_accounts sa
+    JOIN prop_farm_accounts pfa ON pfa.sim_account_id = sa.id
+    WHERE sa.is_active = TRUE
+    ORDER BY pfa.firm, pfa.id
+  `;
+  const accountsByFirm: Record<string, Array<{
+    sim_account_id: number; sim_account_name: string;
+    account_name: string; status: string; account_size: number;
+  }>> = {};
+  for (const a of accountRows as any[]) {
+    if (a.status === 'blown' || a.status === 'closed') continue;
+    if (!accountsByFirm[a.firm]) accountsByFirm[a.firm] = [];
+    accountsByFirm[a.firm].push({
+      sim_account_id: a.sim_account_id,
+      sim_account_name: a.sim_account_name,
+      account_name: a.account_name,
+      status: a.status,
+      account_size: a.account_size,
+    });
+  }
+
+  // Build the candidate list.
+  type Candidate = {
+    firm: string;
+    firm_label: string;
+    account_size: number;
+    score: number;            // composite used for ranking
+    eval_pass_rate: number | null;
+    eval_avg_days: number | null;
+    pa_survival_rate: number | null;
+    pa_avg_cycles: number | null;
+    compatible: boolean;
+    cost: typeof FIRM_COSTS[string][number] | null;
+    headroom_enabled: number;
+    open_account_count: number;
+    available_accounts: Array<{
+      sim_account_id: number; sim_account_name: string;
+      account_name: string; status: string;
+    }>;
+    reasons: string[];
+    ranking_score: number;    // score with diversification penalty applied
+    blocked_reason: string | null;
+  };
+
+  const candidates: Candidate[] = [];
+
+  // Apex baseline candidate — synthesized from the winner row.
+  const apexSize = 50000;
+  const apexCost = FIRM_COSTS.apex[apexSize];
+  const apexHead = headroom.apex ?? { enabled: 0, openAccounts: 0 };
+  const apexEvalPass = winner.phase1_score != null ? Number(winner.phase1_score) / 100 : null;
+  const apexPaSurv = winner.phase2_score != null ? Number(winner.phase2_score) / 100 : null;
+  const apexScore = winner.apex_potential_score != null ? Number(winner.apex_potential_score) : 0;
+  candidates.push({
+    firm: 'apex',
+    firm_label: FIRM_LABELS.apex,
+    account_size: apexSize,
+    score: apexScore,
+    eval_pass_rate: apexEvalPass,
+    eval_avg_days: winner.apex_phase1_avg_days != null ? Number(winner.apex_phase1_avg_days) : null,
+    pa_survival_rate: apexPaSurv,
+    pa_avg_cycles: winner.phase3_score != null ? Number(winner.phase3_score) / 10 : null,
+    compatible: true,
+    cost: apexCost,
+    headroom_enabled: apexHead.enabled,
+    open_account_count: apexHead.openAccounts,
+    available_accounts: accountsByFirm.apex ?? [],
+    reasons: buildFirmReasons('apex', apexEvalPass, apexPaSurv, false),
+    ranking_score: 0,           // filled below
+    blocked_reason: null,       // filled below
+  });
+
+  // One row per (firm, account_size) from winner_firm_scores. Keep 50K when both exist
+  // (most deployments), but include 100K as alternates.
+  const seenFirmSize = new Set<string>();
+  for (const r of firmScoreRows as any[]) {
+    const firm = r.firm;
+    const size: number = parseInt(r.account_size, 10);
+    const key = `${firm}:${size}`;
+    if (seenFirmSize.has(key)) continue;
+    seenFirmSize.add(key);
+
+    const cost = FIRM_COSTS[firm]?.[size] ?? null;
+    const evalPass = r.eval_pass_rate != null ? Number(r.eval_pass_rate) : null;
+    const paSurv = r.pa_survival_rate != null ? Number(r.pa_survival_rate) : null;
+    const evalScore = r.eval_score != null ? Number(r.eval_score) : 0;
+    const compatible = r.contract_compatible !== false;
+    const head = headroom[firm] ?? { enabled: 0, openAccounts: 0 };
+
+    // Tradeify/Lucid eval consistency thresholds — already baked into eval_pass_rate
+    // (firm_configs.py applies the post-check) so a non-zero pass rate means rule passed.
+    const hasConsistency = (firm === 'tradeify' || firm === 'lucid' || firm === 'mffu')
+      && evalPass != null && evalPass > 0;
+
+    candidates.push({
+      firm,
+      firm_label: FIRM_LABELS[firm] ?? firm,
+      account_size: size,
+      score: evalScore,
+      eval_pass_rate: evalPass,
+      eval_avg_days: r.eval_avg_days != null ? Number(r.eval_avg_days) : null,
+      pa_survival_rate: paSurv,
+      pa_avg_cycles: r.pa_avg_cycles != null ? Number(r.pa_avg_cycles) : null,
+      compatible,
+      cost,
+      headroom_enabled: head.enabled,
+      open_account_count: head.openAccounts,
+      available_accounts: accountsByFirm[firm] ?? [],
+      reasons: buildFirmReasons(firm, evalPass, paSurv, hasConsistency),
+      ranking_score: 0,
+      blocked_reason: r.error_message ?? null,
+    });
+  }
+
+  // Apply diversification penalty + compatibility filter.
+  // Penalty: each existing enabled strategy on that firm reduces ranking_score by 10%,
+  // floored at 50% of base. This pivots the recommendation away from already-loaded firms
+  // without erasing genuinely-better matches.
+  for (const cand of candidates) {
+    const penalty = Math.max(0.5, 1 - 0.1 * cand.headroom_enabled);
+    cand.ranking_score = cand.score * penalty;
+    if (!cand.compatible) {
+      cand.blocked_reason = cand.blocked_reason ?? 'Contract size or instrument incompatible with firm limits';
+      cand.ranking_score = 0;
+    }
+    if (cand.score === 0 && cand.firm !== 'apex') {
+      // Unscored or zero-score firm — exclude from ranking but keep in payload.
+      cand.blocked_reason = cand.blocked_reason ?? 'Not yet scored against this firm';
+    }
+  }
+
+  // Rank: highest ranking_score wins. Ties broken by lower total_to_funded.
+  const ranked = [...candidates].sort((a, b) => {
+    if (b.ranking_score !== a.ranking_score) return b.ranking_score - a.ranking_score;
+    const aCost = a.cost?.total_to_funded ?? Infinity;
+    const bCost = b.cost?.total_to_funded ?? Infinity;
+    return aCost - bCost;
+  });
+
+  // Track raw-score leader (pre-penalty) so we can explain "we pivoted because…"
+  // when the diversification penalty rerouted the recommendation.
+  const rawLeader = [...candidates]
+    .filter((c) => c.compatible && c.score > 0)
+    .sort((a, b) => b.score - a.score)[0];
+
+  const top = ranked.find((c) => c.ranking_score > 0 && c.compatible) ?? ranked[0];
+
+  // Recommendation account: prefer an open prop-farm account on that firm; if none,
+  // signal that one needs to be purchased.
+  const recommendedAccount = top.available_accounts.find(
+    (a) => a.status === 'eval' || a.status === 'pa_pending' || a.status === 'pa_active' || a.status === 'eval_passed',
+  ) ?? top.available_accounts[0] ?? null;
+
+  return c.json({
+    winner: {
+      id: winner.id,
+      name: winner.name,
+      strategy_type: winner.strategy_type_id,
+      instrument: winner.instrument_id,
+      contract_size: winner.contract_size != null ? Number(winner.contract_size) : null,
+    },
+    recommendation: {
+      firm: top.firm,
+      firm_label: top.firm_label,
+      account_size: top.account_size,
+      score: top.score,
+      ranking_score: top.ranking_score,
+      eval_pass_rate: top.eval_pass_rate,
+      eval_avg_days: top.eval_avg_days,
+      pa_survival_rate: top.pa_survival_rate,
+      pa_avg_cycles: top.pa_avg_cycles,
+      cost: top.cost,
+      reasons: top.reasons,
+      diversification: {
+        enabled_count: top.headroom_enabled,
+        open_account_count: top.open_account_count,
+        recommended_account: recommendedAccount,
+        all_available_accounts: top.available_accounts,
+        pivot_reason: (() => {
+          // Only call it a pivot when the diversification penalty actually moved the
+          // recommendation off the raw-score leader. Cost tie-breaks aren't pivots.
+          if (
+            rawLeader && rawLeader.firm !== top.firm &&
+            rawLeader.headroom_enabled > 0 &&
+            rawLeader.score > top.score
+          ) {
+            return `Highest raw score was ${rawLeader.firm_label} (${rawLeader.score.toFixed(0)}) but it already runs ${rawLeader.headroom_enabled} live ${rawLeader.headroom_enabled === 1 ? 'strategy' : 'strategies'} — diversifying to ${top.firm_label} (raw ${top.score.toFixed(0)}) avoids correlated blowout risk.`;
+          }
+          if (top.headroom_enabled > 0) {
+            return `Already running ${top.headroom_enabled} live ${top.headroom_enabled === 1 ? 'strategy' : 'strategies'} on ${top.firm_label} — still ranks first after penalty, but consider a less-loaded firm.`;
+          }
+          return null;
+        })(),
+      },
+      blocked_reason: top.blocked_reason,
+    },
+    ranking: ranked.map((c) => ({
+      firm: c.firm,
+      firm_label: c.firm_label,
+      account_size: c.account_size,
+      score: c.score,
+      ranking_score: c.ranking_score,
+      eval_pass_rate: c.eval_pass_rate,
+      eval_avg_days: c.eval_avg_days,
+      pa_survival_rate: c.pa_survival_rate,
+      compatible: c.compatible,
+      headroom_enabled: c.headroom_enabled,
+      open_account_count: c.open_account_count,
+      cost: c.cost,
+      blocked_reason: c.blocked_reason,
+    })),
+  });
+});
+
 // ═══════════════════════════════════════════════════════════════════════════
 // START SERVER
 // ═══════════════════════════════════════════════════════════════════════════

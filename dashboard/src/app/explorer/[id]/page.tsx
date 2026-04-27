@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig, WinnerFirmScore } from '@/lib/api';
 import EnableLiveModal from '@/components/EnableLiveModal';
+import BestFirmRecommendation from '@/components/BestFirmRecommendation';
 import PhaseIndicators from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
 import SensitivityBars, { SensitivityIndicator } from '@/components/SensitivityBars';
@@ -39,6 +40,7 @@ export default function ExplorerDetailPage() {
   const [firmScores, setFirmScores] = useState<WinnerFirmScore[]>([]);
   const [firmScoresLoading, setFirmScoresLoading] = useState(false);
   const [showEnableModal, setShowEnableModal] = useState(false);
+  const [preselectedAccountId, setPreselectedAccountId] = useState<number | null>(null);
   const [isLive, setIsLive] = useState(false);
   const [enableError, setEnableError] = useState<string | null>(null);
 
@@ -203,6 +205,17 @@ export default function ExplorerDetailPage() {
 
       {/* V6: Discovery vs Databento gap — shows what cleaning the data changed */}
       <DataTruthCard winner={winner} />
+
+      {/* Issue #42: best firm recommendation — placed above Enable Live so the
+          one-click deploy button is the first thing the operator sees. */}
+      <BestFirmRecommendation
+        winnerId={winner.id}
+        isLive={isLive}
+        onDeploy={(accountId) => {
+          setPreselectedAccountId(accountId);
+          setShowEnableModal(true);
+        }}
+      />
 
       {/* Hero Score Card - Redesigned for Phase 4 */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
@@ -447,7 +460,11 @@ export default function ExplorerDetailPage() {
         <EnableLiveModal
           winner={{ id: winner.id, name: winner.name, contract_size: winner.contract_size, instrument_id: winner.instrument_id, max_drawdown: winner.max_drawdown }}
           accounts={accounts}
-          onClose={() => setShowEnableModal(false)}
+          defaultAccountId={preselectedAccountId}
+          onClose={() => {
+            setShowEnableModal(false);
+            setPreselectedAccountId(null);
+          }}
           onEnable={handleEnableLive}
         />
       )}
