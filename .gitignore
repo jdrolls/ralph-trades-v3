@@ -86,6 +86,11 @@ htmlcov/
 *.temp
 .cache/
 
+# Editor / manual backup copies
+*.bak
+*.bak.*
+*.bak2
+
 # Syncthing/Resilio sync-conflict copies
 *.sync-conflict-*
 
