@@ -1,0 +1,47 @@
+name: Dependency audit
+
+on:
+  pull_request:
+    paths:
+      - 'api/**'
+      - 'dashboard/**'
+      - '.github/workflows/audit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'api/**'
+      - 'dashboard/**'
+      - '.github/workflows/audit.yml'
+  schedule:
+    # Weekly Monday 12:00 UTC — surface advisories published since last PR
+    - cron: '0 12 * * 1'
+
+jobs:
+  audit:
+    name: bun audit (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [api, dashboard]
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      # Threshold is `high` — moderate/low advisories are reported but don't fail.
+      # `continue-on-error: true` keeps known pre-existing high findings (hono in api/,
+      # next 14.x + dev tooling in dashboard/) from blocking unrelated PRs while we
+      # remediate them in dedicated issues. Flip to false once api/ + dashboard/ are
+      # clean at high severity.
+      - name: bun audit --audit-level=high
+        run: bun audit --audit-level=high
+        continue-on-error: true
