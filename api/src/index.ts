@@ -2985,6 +2985,8 @@ app.get('/api/prop-farm/candidates', async (c) => {
 // ═══════════════════════════════════════════════════════════════════════════
 
 // GET /api/categories/firm/:firm - Categories aggregated from firm scores
+// Apex is special-cased: it is the native discovery target and has zero rows
+// in winner_firm_scores. Apex categories are aggregated from winners.apex_*.
 app.get('/api/categories/firm/:firm', async (c) => {
   const firm = c.req.param('firm');
   const phase = c.req.query('phase') || 'eval';
@@ -2992,6 +2994,72 @@ app.get('/api/categories/firm/:firm', async (c) => {
   const order = c.req.query('order') || 'desc';
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
+
+  if (firm === 'apex') {
+    const winnerMode = phase === 'pa' ? 'pa' : 'eval';
+    const apexScoreCol = sql`w.apex_potential_score`;
+    const apexPassRateCol = sql`w.apex_pass_rate`;
+    const apexDaysCol = sql`w.apex_avg_days`;
+
+    const apexSortExprMap: Record<string, ReturnType<typeof sql>> = {
+      'score': sql`MAX(${apexScoreCol})`,
+      'pass_rate': sql`AVG(${apexPassRateCol})`,
+      'variants': sql`COUNT(*)`,
+    };
+    const apexSortExpr = apexSortExprMap[sort] || apexSortExprMap['score'];
+    const apexSortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
+
+    try {
+      const categories = await sql`
+        SELECT
+          w.strategy_type_id,
+          w.instrument_id,
+          r.base_timeframe as timeframe,
+          COUNT(*) as variant_count,
+          MAX(${apexScoreCol}) as best_score,
+          AVG(${apexScoreCol}) as avg_score,
+          AVG(${apexPassRateCol}) as avg_pass_rate,
+          MAX(${apexPassRateCol}) as best_pass_rate,
+          AVG(${apexDaysCol}) as avg_days,
+          (ARRAY_AGG(w.name ORDER BY ${apexScoreCol} DESC NULLS LAST))[1] as best_winner_name,
+          (ARRAY_AGG(w.id ORDER BY ${apexScoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
+          MAX(w.fresh_score_at) as last_scored,
+          COUNT(*) as compatible_count
+        FROM winners w
+        JOIN runs r ON r.id = w.run_id
+        WHERE w.winner_mode = ${winnerMode}
+          AND w.status IN ('discovered', 'validated')
+        GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
+        HAVING MAX(${apexScoreCol}) > 0
+        ORDER BY ${apexSortExpr} ${apexSortOrder} NULLS LAST
+        LIMIT ${limit} OFFSET ${offset}
+      `;
+
+      const countResult = await sql`
+        SELECT COUNT(*) as count FROM (
+          SELECT w.strategy_type_id, w.instrument_id, r.base_timeframe
+          FROM winners w
+          JOIN runs r ON r.id = w.run_id
+          WHERE w.winner_mode = ${winnerMode}
+            AND w.status IN ('discovered', 'validated')
+          GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
+          HAVING MAX(${apexScoreCol}) > 0
+        ) sub
+      `;
+
+      const total = parseInt(countResult[0].count);
+
+      return c.json({
+        categories,
+        firm,
+        phase,
+        pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + categories.length < total }
+      });
+    } catch (error) {
+      console.error('Firm categories error (apex):', error);
+      return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
+    }
+  }
 
   const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
