@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect, useState, useCallback } from 'react';
-import { api, PropFarmAccount, PropFarmSummary } from '@/lib/api';
+import { api, PropFarmAccount, PropFarmSummary, PropFarmPayout, PropFarmDecision } from '@/lib/api';
+import AddPayoutModal from '@/components/AddPayoutModal';
+import AddDecisionModal from '@/components/AddDecisionModal';
 
 type SortField = 'sim_account_name' | 'account_name' | 'firm' | 'account_size' | 'strategy_type' | 'instrument' | 'status' | 'eval_cost' | 'total_payouts' | 'net_pnl' | 'eval_start_date';
 type SortOrder = 'asc' | 'desc';
@@ -107,26 +109,64 @@ function SortableHeader({ label, field, sortField, sortOrder, onSort }: {
 export default function PropFarmPage() {
   const [summary, setSummary] = useState<PropFarmSummary | null>(null);
   const [accounts, setAccounts] = useState<PropFarmAccount[]>([]);
+  const [payouts, setPayouts] = useState<PropFarmPayout[]>([]);
+  const [decisions, setDecisions] = useState<PropFarmDecision[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterFirm, setFilterFirm] = useState<string>('');
   const [filterStatus, setFilterStatus] = useState<string>('');
   const [sortField, setSortField] = useState<SortField>('eval_start_date');
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
+  const [showPayoutModal, setShowPayoutModal] = useState(false);
+  const [showDecisionModal, setShowDecisionModal] = useState(false);
 
   const fetchData = useCallback(async () => {
     try {
-      const [summaryData, accountsData] = await Promise.all([
+      const [summaryData, accountsData, payoutsData, decisionsData] = await Promise.all([
         api.propFarmSummary(),
         api.propFarmAccounts({ status: filterStatus || undefined, firm: filterFirm || undefined }),
+        api.propFarmPayouts(),
+        api.propFarmDecisions(),
       ]);
       setSummary(summaryData);
       setAccounts(accountsData);
+      setPayouts(payoutsData);
+      setDecisions(decisionsData);
     } catch (error) {
       console.error('Failed to fetch prop farm data:', error);
     } finally {
       setLoading(false);
     }
   }, [filterFirm, filterStatus]);
+
+  // Fetch all accounts (unfiltered) for the payout modal's account dropdown
+  // so users can record payouts against any account regardless of current filter.
+  const [allAccounts, setAllAccounts] = useState<PropFarmAccount[]>([]);
+  useEffect(() => {
+    api.propFarmAccounts().then(setAllAccounts).catch((e) => console.error('Failed to fetch all accounts:', e));
+  }, []);
+
+  const handleCreatePayout = useCallback(async (data: {
+    account_id: number;
+    amount: number;
+    payout_date: string;
+    processing_days?: number;
+    notes?: string;
+  }) => {
+    await api.propFarmCreatePayout(data);
+    await fetchData();
+  }, [fetchData]);
+
+  const handleCreateDecision = useCallback(async (data: {
+    decision_date: string;
+    accounts_purchased: number;
+    total_spent: number;
+    strategies_selected: unknown;
+    rationale?: string;
+    portfolio_status: unknown;
+  }) => {
+    await api.propFarmCreateDecision(data as Partial<PropFarmDecision>);
+    await fetchData();
+  }, [fetchData]);
 
   useEffect(() => {
     fetchData();
@@ -162,7 +202,23 @@ export default function PropFarmPage() {
 
   return (
     <div className="space-y-6">
-      <h1 className="text-2xl font-bold text-ralph-text">Prop Farm Portfolio</h1>
+      <div className="flex items-center justify-between gap-4 flex-wrap">
+        <h1 className="text-2xl font-bold text-ralph-text">Prop Farm Portfolio</h1>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowPayoutModal(true)}
+            className="px-3 py-1.5 text-sm bg-ralph-accent text-white rounded hover:bg-ralph-accent/80"
+          >
+            + Add Payout
+          </button>
+          <button
+            onClick={() => setShowDecisionModal(true)}
+            className="px-3 py-1.5 text-sm bg-ralph-bg border border-ralph-border text-ralph-text rounded hover:bg-ralph-border/40"
+          >
+            + Add Decision
+          </button>
+        </div>
+      </div>
 
       {/* Summary Cards */}
       {summary && (
@@ -315,6 +371,126 @@ export default function PropFarmPage() {
           </table>
         </div>
       </div>
+
+      {/* Payouts Section */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-ralph-text">Payouts</h2>
+          <span className="text-ralph-muted text-sm">
+            {payouts.length} record{payouts.length !== 1 ? 's' : ''}
+          </span>
+        </div>
+        <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                  <th className="px-4 py-2">Date</th>
+                  <th className="px-4 py-2">Firm</th>
+                  <th className="px-4 py-2">Account</th>
+                  <th className="px-4 py-2">Amount</th>
+                  <th className="px-4 py-2">Processing Days</th>
+                  <th className="px-4 py-2">Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payouts.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-ralph-muted">
+                      No payouts recorded yet. Click &quot;Add Payout&quot; to log one.
+                    </td>
+                  </tr>
+                ) : (
+                  payouts.map((p) => (
+                    <tr key={p.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                      <td className="px-4 py-2 text-ralph-text">
+                        {new Date(p.payout_date).toLocaleDateString()}
+                      </td>
+                      <td className="px-4 py-2">
+                        <Badge text={p.firm.toUpperCase()} colorClass={FIRM_COLORS[p.firm] || ''} />
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
+                        {p.account_name || `#${p.account_id}`}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-success font-medium">
+                        ${Number(p.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted">
+                        {p.processing_days != null ? `${p.processing_days}d` : '-'}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted text-xs max-w-md truncate">
+                        {p.notes || '-'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {/* Decisions Section */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-ralph-text">Weekly Decisions</h2>
+          <span className="text-ralph-muted text-sm">
+            {decisions.length} record{decisions.length !== 1 ? 's' : ''}
+          </span>
+        </div>
+        <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                  <th className="px-4 py-2">Date</th>
+                  <th className="px-4 py-2">Accounts</th>
+                  <th className="px-4 py-2">Spent</th>
+                  <th className="px-4 py-2">Rationale</th>
+                </tr>
+              </thead>
+              <tbody>
+                {decisions.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-8 text-center text-ralph-muted">
+                      No decisions logged yet. Click &quot;Add Decision&quot; to log one.
+                    </td>
+                  </tr>
+                ) : (
+                  decisions.map((d) => (
+                    <tr key={d.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 align-top">
+                      <td className="px-4 py-2 text-ralph-text">
+                        {new Date(d.decision_date).toLocaleDateString()}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-text">{d.accounts_purchased}</td>
+                      <td className="px-4 py-2 text-ralph-text">
+                        ${Number(d.total_spent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted text-xs whitespace-pre-wrap max-w-2xl">
+                        {d.rationale || '-'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      {showPayoutModal && (
+        <AddPayoutModal
+          accounts={allAccounts}
+          onClose={() => setShowPayoutModal(false)}
+          onSubmit={handleCreatePayout}
+        />
+      )}
+      {showDecisionModal && (
+        <AddDecisionModal
+          onClose={() => setShowDecisionModal(false)}
+          onSubmit={handleCreateDecision}
+        />
+      )}
     </div>
   );
 }
