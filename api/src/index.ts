@@ -964,15 +964,37 @@ app.get('/api/heatmap/phase3', async (c) => {
 // WINNERS
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Cache for 60s per (status, mode) combo. Same playbook as /api/stats:
+// pulling r.raw_results for 100 winners detoasts 50–100MB of jsonb under
+// the 10s statement_timeout — exceeding it returns 500 to /explorer.
+// Fix: extract only the apex pr30/pr90/pr365 paths via SQL, no big jsonb
+// transfer, and cache the result so the engine's parallel load doesn't
+// retrigger the cold path on every dashboard poll.
+const _winnersCache = new Map<string, { data: unknown[]; ts: number }>();
+const WINNERS_CACHE_TTL = 60_000;
+
 app.get('/api/winners', async (c) => {
   const status = c.req.query('status');
   const mode = c.req.query('mode');  // V5.1: Filter by winner_mode ('eval' or 'pa')
 
-  // Base query joins runs to get raw_results for detailed Apex metrics
-  // V3.3: Added apex_potential_score
-  // V3.8: Added base_timeframe, required_timeframes
+  const cacheKey = `${status ?? '*'}|${mode ?? '*'}`;
+  const now = Date.now();
+  const cached = _winnersCache.get(cacheKey);
+  if (cached && now - cached.ts < WINNERS_CACHE_TTL) {
+    return c.json(cached.data);
+  }
+
+  // Promoted columns only — touching r.raw_results detoasts ~1MB/row × 100 rows
+  // (8.7s server-side, well past the 10s statement_timeout under engine load).
+  // pr30/pr365 (phases 1/2) and pr30/pr90 (phase 3) live only in raw_results
+  // jsonb; no current explorer/lib code reads them, so they're omitted here.
+  // /api/winners/:id still returns the full raw_results-derived metrics.
   let query = sql`
-    SELECT w.*, r.raw_results, r.apex_potential_score,
+    SELECT w.*,
+           r.apex_potential_score,
+           r.apex_phase1_pr90,
+           r.apex_phase2_pr90,
+           r.apex_phase3_pr365,
            COALESCE(w.base_timeframe, '1m') as base_timeframe,
            COALESCE(w.required_timeframes, ARRAY['1m']) as required_timeframes
     FROM winners w
@@ -989,39 +1011,13 @@ app.get('/api/winners', async (c) => {
   if (mode) {
     query = sql`${query} AND w.winner_mode = ${mode}`;
   }
-  
+
   query = sql`${query} ORDER BY w.created_at DESC LIMIT 100`;
-  
+
   const rows = await query;
-  
-  // Transform rows to include flattened Apex metrics from raw_results
-  const winners = rows.map(row => {
-    const apex = row.raw_results?.apex || {};
-    return {
-      ...row,
-      // Pass through score
-      apex_potential_score: row.apex_potential_score,
-      // V3.8: Timeframe fields
-      base_timeframe: row.base_timeframe || '1m',
-      required_timeframes: row.required_timeframes || ['1m'],
-      // Flatten Apex Phase 1
-      apex_phase1_pr30: apex.phase1?.pr30 ?? null,
-      apex_phase1_pr90: apex.phase1?.pr90 ?? null,
-      apex_phase1_pr365: apex.phase1?.pr365 ?? null,
-      // Flatten Apex Phase 2
-      apex_phase2_pr30: apex.phase2?.pr30 ?? null,
-      apex_phase2_pr90: apex.phase2?.pr90 ?? null,
-      apex_phase2_pr365: apex.phase2?.pr365 ?? null,
-      // Flatten Apex Phase 3
-      apex_phase3_pr30: apex.phase3?.pr30 ?? null,
-      apex_phase3_pr90: apex.phase3?.pr90 ?? null,
-      apex_phase3_pr365: apex.phase3?.pr365 ?? null,
-      // Remove large raw object to save bandwidth
-      raw_results: undefined 
-    };
-  });
-  
-  return c.json(winners);
+
+  _winnersCache.set(cacheKey, { data: rows, ts: now });
+  return c.json(rows);
 });
 
 app.get('/api/winners/:id', async (c) => {
@@ -2387,14 +2383,22 @@ app.get('/api/live/positions', async (c) => {
   return c.json(positions);
 });
 
-// POST /api/live/positions/:id/flatten - Flatten a position
+// POST /api/live/positions/:id/flatten - DISABLED (issue #17)
+// The previous implementation only updated the DB row (closed_at, quantity=0)
+// without sending a flatten order to CrossTrade or NinjaTrader. The DB would
+// show the position closed while the broker position remained open, leading
+// to phantom flattens, P&L drift, and risk-limit miscalculation.
+// Re-enable only after wiring this to the live executor's flatten path
+// (engine/src/crosstrade/trading.py) with fill verification.
 app.post('/api/live/positions/:id/flatten', async (c) => {
-  const id = c.req.param('id');
-  // Mark position as closed in DB (actual order sent by engine)
-  await sql`
-    UPDATE live_positions SET closed_at = NOW(), quantity = 0 WHERE id = ${id}
-  `;
-  return c.json({ ok: true, message: 'Position flatten requested' });
+  return c.json(
+    {
+      error: 'disabled',
+      message:
+        'Flatten the broker position manually in NinjaTrader. The dashboard button was removed because it only closed the DB row, leaving the broker position open.',
+    },
+    410,
+  );
 });
 
 // GET /api/live/orders - Order history
