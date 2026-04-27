@@ -18,6 +18,46 @@ function StatCard({ label, value, subValue }: { label: string; value: string | n
   );
 }
 
+// V6: Tier card for Databento-era fresh_score breakdown. Tone matches severity.
+function TierCard({
+  label,
+  count,
+  total,
+  tone,
+  hint,
+}: {
+  label: string;
+  count: number;
+  total: number;
+  tone: 'critical' | 'degraded' | 'passing' | 'strong' | 'stale';
+  hint: string;
+}) {
+  const toneStyles = {
+    critical: { value: 'text-red-400', accent: 'bg-red-500/40', border: 'border-red-500/20' },
+    degraded: { value: 'text-orange-400', accent: 'bg-orange-500/40', border: 'border-orange-500/20' },
+    passing: { value: 'text-yellow-400', accent: 'bg-yellow-500/40', border: 'border-yellow-500/20' },
+    strong: { value: 'text-green-400', accent: 'bg-green-500/40', border: 'border-green-500/20' },
+    stale: { value: 'text-gray-400', accent: 'bg-gray-500/40', border: 'border-gray-500/20' },
+  }[tone];
+
+  const pct = total > 0 ? (count / total) * 100 : 0;
+  return (
+    <div className={`bg-ralph-card border ${toneStyles.border} rounded-lg p-4`}>
+      <div className="flex items-center justify-between">
+        <div className="text-ralph-muted text-xs uppercase tracking-wide">{label}</div>
+        <span className={`text-xs font-mono ${toneStyles.value}`}>{pct.toFixed(1)}%</span>
+      </div>
+      <div className={`text-2xl font-bold font-mono mt-1 ${toneStyles.value}`}>
+        {count.toLocaleString()}
+      </div>
+      <div className="text-ralph-muted text-xs mt-1">{hint}</div>
+      <div className="mt-2 h-1 bg-gray-800 rounded-full overflow-hidden">
+        <div className={`h-full ${toneStyles.accent}`} style={{ width: `${Math.min(pct, 100)}%` }} />
+      </div>
+    </div>
+  );
+}
+
 export default function Overview() {
   const [stats, setStats] = useState<EnhancedStats | null>(null);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
@@ -149,12 +189,61 @@ export default function Overview() {
           value={stats?.apex_phase3_pass_rate ? `${(stats.apex_phase3_pass_rate * 100).toFixed(1)}%` : 'N/A'}
           subValue="Best Payout Score"
         />
-        <StatCard 
-          label="Winners Found" 
+        <StatCard
+          label="Winners Found"
           value={parseInt(String(stats?.apex_winners || 0)).toLocaleString()}
           subValue="Apex Validated"
         />
       </div>
+
+      {/* V6: Databento-era Score Tiers — counts active winners by fresh_score band.
+          fresh_score_at >= cutoff = re-scored on clean data; older/null = stale. */}
+      {stats?.score_tiers && (
+        <div className="space-y-3">
+          <div className="flex items-baseline justify-between">
+            <h2 className="text-sm font-semibold text-ralph-text">
+              Fresh Score Tiers
+              <span className="ml-2 text-xs font-normal text-ralph-muted">
+                Databento-era · {stats.score_tiers.total_active.toLocaleString()} active winners
+              </span>
+            </h2>
+            <span className="text-xs text-ralph-muted">
+              {stats.score_tiers.stale.toLocaleString()} stale
+              <span className="text-ralph-muted/60 ml-1">(pre-{new Date(stats.score_tiers.fresh_cutoff).toLocaleDateString()})</span>
+            </span>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <TierCard
+              label="Critical"
+              count={stats.score_tiers.critical}
+              total={stats.score_tiers.total_active}
+              tone="critical"
+              hint="Score < 30"
+            />
+            <TierCard
+              label="Degraded"
+              count={stats.score_tiers.degraded}
+              total={stats.score_tiers.total_active}
+              tone="degraded"
+              hint="Score 30 – 50"
+            />
+            <TierCard
+              label="Passing"
+              count={stats.score_tiers.passing}
+              total={stats.score_tiers.total_active}
+              tone="passing"
+              hint="Score 50 – 70"
+            />
+            <TierCard
+              label="Strong"
+              count={stats.score_tiers.strong}
+              total={stats.score_tiers.total_active}
+              tone="strong"
+              hint="Score ≥ 70"
+            />
+          </div>
+        </div>
+      )}
 
       {/* V5.1: Worker Allocation Control + Refinement */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

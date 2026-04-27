@@ -6,6 +6,7 @@ import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate, FirmScore
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
+import ScoreAgeBadge from '@/components/ScoreAgeBadge';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
@@ -108,6 +109,9 @@ export default function LeaderboardPage() {
   const [instruments, setInstruments] = useState<Array<{ id: string; symbol: string }>>([]);
   const [filters, setFilters] = useState({ strategy: '', instrument: '', status: '' });
   const [showLegacy, setShowLegacy] = useState(false);
+  // V6: Default ON — pre-Databento (NT-era) scores were contaminated. The data-truth
+  // posture is to show only post-2026-04-26 fresh-scored winners by default.
+  const [hideStale, setHideStale] = useState(true);
   const [advancedFilters, setAdvancedFilters] = useState<AdvancedFilters>({});
   const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('90');
   const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({
@@ -196,6 +200,7 @@ export default function LeaderboardPage() {
           profit_period: profitPeriod,
           ...advancedFilters,
           ...(showLegacy ? { include_legacy: 'true' } : {}),
+          hide_stale: hideStale,
         });
         setWinners(result.winners);
         setTotal(result.pagination.total);
@@ -205,7 +210,7 @@ export default function LeaderboardPage() {
     } finally {
       setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, selectedFirm]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, selectedFirm]);
 
   useEffect(() => {
     loadData();
@@ -317,6 +322,28 @@ export default function LeaderboardPage() {
           {Number(value)?.toFixed(1) || '-'}
         </span>
       ),
+    },
+    {
+      key: 'fresh_score',
+      label: 'Fresh',
+      align: 'right',
+      render: (value, row) => {
+        const v = value as number | null | undefined;
+        return (
+          <div className="flex items-center justify-end gap-2">
+            <span className={`font-mono ${
+              v == null ? 'text-ralph-muted/40'
+                : v < 30 ? 'text-red-400'
+                : v < 50 ? 'text-orange-400'
+                : v < 70 ? 'text-yellow-400'
+                : 'text-green-400'
+            }`}>
+              {v != null ? Number(v).toFixed(1) : '-'}
+            </span>
+            <ScoreAgeBadge freshScoreAt={row.fresh_score_at} size="xs" showLabel={false} />
+          </div>
+        );
+      },
     },
     {
       key: 'apex_pass_rate',
@@ -447,6 +474,17 @@ export default function LeaderboardPage() {
         </div>
         
         <div className="flex items-center gap-4">
+        {/* V6: Hide Stale toggle — default ON. Pre-2026-04-26 fresh_score_at = NT-era contaminated data. */}
+        <label className="flex items-center gap-2 cursor-pointer" title="Hide winners scored on pre-Databento data (NT-era, contaminated). Default ON.">
+          <span className="text-xs text-ralph-muted">Hide Stale</span>
+          <div
+            onClick={() => { setHideStale(!hideStale); setPage(1); }}
+            className={`w-9 h-5 rounded-full transition-colors relative ${hideStale ? 'bg-ralph-accent' : 'bg-ralph-border'}`}
+          >
+            <div className={`w-3.5 h-3.5 bg-white rounded-full absolute top-0.5 transition-transform ${hideStale ? 'translate-x-4' : 'translate-x-0.5'}`} />
+          </div>
+        </label>
+
         {/* Show Legacy Toggle */}
         <label className="flex items-center gap-2 cursor-pointer" title="Show archived winners from the pre-V5 engine">
           <span className="text-xs text-ralph-muted">Show Legacy</span>

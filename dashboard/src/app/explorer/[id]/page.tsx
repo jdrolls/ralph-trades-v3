@@ -11,6 +11,7 @@ import SensitivityBars, { SensitivityIndicator } from '@/components/SensitivityB
 import AboutStrategy from '@/components/AboutStrategy';
 import TrustBanner from '@/components/TrustBanner';
 import ActionRecommendations from '@/components/ActionRecommendations';
+import ScoreAgeBadge, { classifyScoreAge } from '@/components/ScoreAgeBadge';
 import { SimpleTooltip } from '@/components/Tooltip';
 import { METRIC_TOOLTIPS } from '@/lib/tooltips';
 
@@ -200,6 +201,9 @@ export default function ExplorerDetailPage() {
       {/* Trust Banner - Phase 3 */}
       <TrustBanner winner={winner} />
 
+      {/* V6: Discovery vs Databento gap — shows what cleaning the data changed */}
+      <DataTruthCard winner={winner} />
+
       {/* Hero Score Card - Redesigned for Phase 4 */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
         <div className="flex flex-col lg:flex-row lg:items-center gap-6">
@@ -216,7 +220,7 @@ export default function ExplorerDetailPage() {
                 Range: 0-100
               </div>
             </div>
-            
+
             <div className="h-16 w-px bg-ralph-border hidden lg:block" />
           </div>
 
@@ -446,6 +450,121 @@ export default function ExplorerDetailPage() {
           onClose={() => setShowEnableModal(false)}
           onEnable={handleEnableLive}
         />
+      )}
+    </div>
+  );
+}
+
+// V6: Data Truth Card — surfaces the gap between the original NT-era discovery score
+// and the Databento-era fresh re-score. Same 0-100 scale, same formula, different data
+// (clean vs. contaminated). The delta tells you whether the strategy held up after
+// the data migration. Skipped entirely when there's no fresh score yet.
+function DataTruthCard({ winner }: { winner: Winner }) {
+  const discovery = winner.apex_potential_score;
+  const fresh = winner.fresh_score;
+  const ageStatus = classifyScoreAge(winner.fresh_score_at);
+
+  // No fresh score → render a quiet "not yet re-scored" notice instead of dead space
+  if (fresh == null || discovery == null) {
+    return (
+      <div className="bg-ralph-card border border-ralph-border/50 rounded-lg p-4 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} />
+          <span className="text-sm text-ralph-muted">
+            {fresh == null
+              ? 'No Databento re-score yet for this winner'
+              : 'Discovery score unavailable for comparison'}
+          </span>
+        </div>
+        {discovery != null && (
+          <div className="text-right">
+            <div className="text-xs text-ralph-muted">Discovery (NT-era)</div>
+            <div className="font-mono text-ralph-text">{Number(discovery).toFixed(1)}</div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const delta = fresh - discovery;
+  const deltaPct = discovery !== 0 ? (delta / discovery) * 100 : 0;
+  const deltaTone =
+    delta > 2 ? 'text-green-400'
+    : delta < -10 ? 'text-red-400'
+    : delta < -2 ? 'text-orange-400'
+    : 'text-ralph-muted';
+  const arrow = delta > 0 ? '↑' : delta < 0 ? '↓' : '→';
+
+  function tierColor(score: number): string {
+    if (score < 30) return 'text-red-400';
+    if (score < 50) return 'text-orange-400';
+    if (score < 70) return 'text-yellow-400';
+    return 'text-green-400';
+  }
+
+  return (
+    <div className="bg-ralph-card border border-ralph-border rounded-lg p-5">
+      <div className="flex items-center justify-between mb-4">
+        <div>
+          <h3 className="text-sm font-semibold text-ralph-text">Data Truth: Discovery vs Databento</h3>
+          <p className="text-xs text-ralph-muted mt-0.5">
+            Same V5 formula, two data eras — the delta is what cleaning the data changed.
+          </p>
+        </div>
+        <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} />
+      </div>
+
+      <div className="grid grid-cols-3 gap-4 items-center">
+        {/* Discovery (contaminated) */}
+        <div>
+          <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">
+            Discovery
+          </div>
+          <div className={`text-3xl font-mono font-bold ${tierColor(Number(discovery))}`}>
+            {Number(discovery).toFixed(1)}
+          </div>
+          <div className="text-[10px] text-ralph-muted mt-1">
+            NT-era data · original score, never overwritten
+          </div>
+        </div>
+
+        {/* Delta */}
+        <div className="text-center border-l border-r border-ralph-border/40 px-2">
+          <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">Δ</div>
+          <div className={`text-2xl font-mono font-bold ${deltaTone}`}>
+            {arrow} {delta > 0 ? '+' : ''}{delta.toFixed(1)}
+          </div>
+          <div className={`text-[10px] mt-1 ${deltaTone}`}>
+            {deltaPct > 0 ? '+' : ''}{deltaPct.toFixed(1)}% vs discovery
+          </div>
+        </div>
+
+        {/* Databento (fresh) */}
+        <div className="text-right">
+          <div className="text-xs text-ralph-muted uppercase tracking-wide mb-1">
+            Databento
+          </div>
+          <div className={`text-3xl font-mono font-bold ${tierColor(Number(fresh))}`}>
+            {Number(fresh).toFixed(1)}
+          </div>
+          <div className="text-[10px] text-ralph-muted mt-1">
+            {winner.fresh_score_at
+              ? `Re-scored ${new Date(winner.fresh_score_at).toLocaleDateString()}`
+              : 'Post-migration fresh score'}
+          </div>
+        </div>
+      </div>
+
+      {ageStatus === 'stale' && (
+        <div className="mt-3 pt-3 border-t border-orange-500/20 text-xs text-orange-400">
+          ⚠ Fresh score is from before the Databento migration cutoff. Treat as suspect until re-scored.
+        </div>
+      )}
+      {delta < -20 && (
+        <div className="mt-3 pt-3 border-t border-red-500/20 text-xs text-red-400">
+          ⚠ Score dropped {Math.abs(delta).toFixed(1)} points on clean data — strategy may have been
+          overfit to artifacts in the NT-era feed.
+        </div>
       )}
     </div>
   );

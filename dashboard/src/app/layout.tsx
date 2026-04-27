@@ -3,7 +3,7 @@ import type { Metadata } from 'next'
 import Navigation from '@/components/Navigation'
 
 export const metadata: Metadata = {
-  title: 'Ralph Trades V5.1',
+  title: 'Ralph Trades V6.0',
   description: 'Self-Learning Strategy Discovery Engine - Learning Observatory',
 }
 

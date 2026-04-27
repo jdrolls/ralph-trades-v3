@@ -1296,14 +1296,19 @@ app.get('/api/leaderboard', async (c) => {
   const maxProfitFactor = c.req.query('max_profit_factor') ? parseFloat(c.req.query('max_profit_factor')!) : null;
   const minAvgDays = c.req.query('min_avg_days') ? parseFloat(c.req.query('min_avg_days')!) : null;
   const maxAvgDays = c.req.query('max_avg_days') ? parseFloat(c.req.query('max_avg_days')!) : null;
-  
+
+  // V6: hide_stale=true filters to fresh_score_at >= Databento cutoff. Defaults OFF here;
+  // the dashboard sets it ON by default. Stale = NULL fresh_score_at OR older than cutoff.
+  const hideStale = c.req.query('hide_stale') === 'true';
+  const FRESH_CUTOFF = '2026-04-26 15:11:00';
+
   // Whitelist valid sort columns to prevent SQL injection
-  // Note: Column names must NOT have table prefixes (w., r.) because the 
+  // Note: Column names must NOT have table prefixes (w., r.) because the
   // ORDER BY operates on the CTE result, not the inner tables
   const validSortColumns: Record<string, string> = {
     'optimization_score': 'optimization_score',
     'phase1_score': 'phase1_score',
-    'phase2_score': 'phase2_score', 
+    'phase2_score': 'phase2_score',
     'phase3_score': 'phase3_score',
     'net_profit': 'net_profit',
     'apex_pass_rate': 'apex_pass_rate',
@@ -1315,7 +1320,9 @@ app.get('/api/leaderboard', async (c) => {
     'strategy_type_id': 'strategy_type_id',
     'instrument_id': 'instrument_id',
     'created_at': 'created_at',
-    'refinement_status': 'refinement_status'
+    'refinement_status': 'refinement_status',
+    'fresh_score': 'fresh_score',
+    'fresh_score_at': 'fresh_score_at'
   };
   
   const sortColumn = validSortColumns[sort] || 'optimization_score';
@@ -1377,12 +1384,17 @@ app.get('/api/leaderboard', async (c) => {
           COALESCE(r.phase1_score, r.apex_potential_score) as phase1_score,
           COALESCE(r.phase2_score, r.apex_potential_score * 0.9) as phase2_score,
           COALESCE(r.phase3_score, r.apex_potential_score * 0.8) as phase3_score,
+          w.fresh_score,
+          w.fresh_score_at,
+          w.apex_potential_score as winner_apex_potential_score,
+          w.live_enabled,
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
+        ${hideStale ? `AND w.fresh_score_at >= '${FRESH_CUTOFF}'::timestamp` : ''}
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1435,6 +1447,7 @@ app.get('/api/leaderboard', async (c) => {
         JOIN runs r ON r.id = w.run_id
         WHERE r.apex_potential_score IS NOT NULL
           AND w.status NOT IN ('disqualified', 'invalid_contract_size'${includeLegacy ? '' : ", 'archived'"})
+        ${hideStale ? `AND w.fresh_score_at >= '${FRESH_CUTOFF}'::timestamp` : ''}
         ${strategy ? `AND w.strategy_type_id = '${strategy.replace(/'/g, "''")}'` : ''}
         ${instrument ? `AND w.instrument_id = '${instrument.replace(/'/g, "''")}'` : ''}
         ${status ? `AND w.refinement_status = '${status.replace(/'/g, "''")}'` : ''}
@@ -1876,8 +1889,10 @@ app.get('/api/stats/enhanced', async (c) => {
   }
 
   const V5_RESET = '2026-03-15 13:46:00';
+  // V6: Databento data cutoff. fresh_score_at >= this timestamp means re-scored on clean data.
+  const FRESH_CUTOFF = '2026-04-26 15:11:00';
   try {
-    const [statsRow, winnersRow, distribution, topPerformers] = await Promise.all([
+    const [statsRow, winnersRow, distribution, topPerformers, tierRow] = await Promise.all([
       sql`
         SELECT
           COUNT(*)                                                                            AS total_runs,
@@ -1929,6 +1944,19 @@ app.get('/api/stats/enhanced', async (c) => {
         ORDER BY COALESCE(r.optimization_score, r.apex_potential_score) DESC NULLS LAST
         LIMIT 5
       `,
+      // V6: Score tiers based on Databento-era fresh_score, active winners only.
+      // Stale = fresh_score_at older than FRESH_CUTOFF (or null) — counted separately.
+      sql`
+        SELECT
+          COUNT(*) FILTER (WHERE fresh_score IS NOT NULL AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp AND fresh_score < 30) AS critical,
+          COUNT(*) FILTER (WHERE fresh_score IS NOT NULL AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp AND fresh_score >= 30 AND fresh_score < 50) AS degraded,
+          COUNT(*) FILTER (WHERE fresh_score IS NOT NULL AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp AND fresh_score >= 50 AND fresh_score < 70) AS passing,
+          COUNT(*) FILTER (WHERE fresh_score IS NOT NULL AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp AND fresh_score >= 70) AS strong,
+          COUNT(*) FILTER (WHERE fresh_score IS NULL OR fresh_score_at < ${FRESH_CUTOFF}::timestamp) AS stale,
+          COUNT(*) AS total_active
+        FROM winners
+        WHERE status NOT IN ('disqualified', 'invalid_contract_size', 'archived')
+      `,
     ]);
 
     const row = (statsRow[0] || {}) as Record<string, unknown>;
@@ -1936,6 +1964,7 @@ app.get('/api/stats/enhanced', async (c) => {
     const avg30d = Number(row.avg_30d) || 0;
     const improvementPct = avgAllTime > 0 ? ((avg30d - avgAllTime) / avgAllTime * 100) : 0;
 
+    const tier = (tierRow[0] || {}) as Record<string, unknown>;
     const data = {
       ...row,
       ...winnersRow[0],
@@ -1951,7 +1980,17 @@ app.get('/api/stats/enhanced', async (c) => {
         improvement_pct: Math.round(improvementPct * 10) / 10,
         period: '30d'
       },
-      top_performers: topPerformers
+      top_performers: topPerformers,
+      // V6: Databento-era score tiers across active winners. fresh_cutoff is the migration timestamp.
+      score_tiers: {
+        critical: Number(tier.critical) || 0,
+        degraded: Number(tier.degraded) || 0,
+        passing: Number(tier.passing) || 0,
+        strong: Number(tier.strong) || 0,
+        stale: Number(tier.stale) || 0,
+        total_active: Number(tier.total_active) || 0,
+        fresh_cutoff: FRESH_CUTOFF
+      }
     };
     _enhancedStatsCache = { data, ts: now };
     return c.json(data);
