@@ -34,11 +34,12 @@ The Ralph API is built with Bun + Hono and provides REST endpoints for the dashb
 ## Health & Stats
 
 ### GET /health
-Basic health check.
+### GET /api/health
+Basic health check. Both paths return the same payload — `/api/health` is an alias added so audit/probe tools that assume an `/api` prefix don't 404.
 
 **Response:**
 ```json
-{ "status": "ok", "version": "4.0" }
+{ "status": "ok", "version": "5.1.1" }
 ```
 
 ---
