@@ -58,6 +58,7 @@ If commits appear that you didn't author, decide before merging:
 
 ## Push hygiene
 
+- **Rebase onto `origin/main` immediately before opening the PR.** During audit sweeps `origin/main` moves fast, and a branch created off a stale base produces a noisy PR diff that includes file changes already on main (or, worse, *re-introduces* lines that another PR removed). Run `git fetch origin main && git rebase origin/main` right before `gh pr create`. If you're already past `gh pr create` and discover drift, rebase + `git push --force-with-lease`. Hit this 2026-04-27 on PR #63 — origin/main had advanced 2 commits (#59 bearer-auth, #60 hardening) between worktree creation and PR open; the pre-rebase PR diff falsely showed `.env.example`, `api/src/index.ts`, and `scripts/install-api-internal-secret.sh` as part of the change.
 - Always create the PR immediately after the first push so the diff on GitHub matches your local state.
 - Before a follow-up push, `git pull --rebase origin <branch>` to absorb anything a sibling agent may have pushed to the same branch.
 - For pushes to `main` (e.g., a quick docs commit), `git pull --rebase origin main` first — `origin/main` moves quickly during audit sweeps.
