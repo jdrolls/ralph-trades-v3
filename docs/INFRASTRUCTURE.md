@@ -199,14 +199,68 @@ The dashboard is exposed to the internet via Cloudflare Tunnel, not direct port 
 ### How It Works
 
 ```
-Internet → Cloudflare → cloudflared (VPS) → localhost:3000 (Dashboard)
-                                          ↓
-                          Next.js rewrites → localhost:4000 (API)
+Internet → Cloudflare Access (JWT mint) → cloudflared (VPS) → localhost:3000 (Dashboard)
+                                                            ↓
+                                            Next.js rewrites → localhost:4000 (API)
 ```
 
-1. **Cloudflare Tunnel** routes `ralph.rhds.dev` to VPS port 3000 (Dashboard only)
-2. **Next.js rewrites** proxy `/api/*` requests to localhost:4000 (Hono API)
-3. **API runs internally** on port 4000, never exposed to internet directly
+1. **Cloudflare Access** intercepts at the edge — login → email/PIN → mints `Cf-Access-Jwt-Assertion` header
+2. **Cloudflare Tunnel** routes `ralph.rhds.dev` to VPS port 3000 (Dashboard only)
+3. **Next.js middleware** at origin verifies the JWT (defense in depth — see below)
+4. **Next.js rewrites** proxy `/api/*` requests to localhost:4000 (Hono API)
+5. **API runs internally** on port 4000, never exposed to internet directly
+
+## Dashboard Authentication (Cloudflare Access JWT)
+
+`dashboard/src/middleware.ts` enforces auth in two modes, switched by `CF_ACCESS_ENABLED`:
+
+1. **`CF_ACCESS_ENABLED=true` — JWT verification (production).**
+   - Reads `Cf-Access-Jwt-Assertion` header (CF Access mints it after login).
+   - Verifies signature against JWKS at `https://${CF_ACCESS_TEAM}.cloudflareaccess.com/cdn-cgi/access/certs` (cached by `jose.createRemoteJWKSet`).
+   - Validates `iss`, `aud`, `exp`, and email allowlist.
+   - No Basic-auth fallback when CF Access is enforcing.
+
+2. **`CF_ACCESS_ENABLED=false` — transitional Basic auth.**
+   - Validates `Authorization: Basic` against `RALPH_SITE_PASSWORD`.
+   - **Defense in depth:** middleware refuses to authenticate if the password is empty or equals the legacy default `'ralphrocks'`.
+
+### Required environment variables
+
+On dora's `~/.config/systemd/user/ralph-dashboard.service`:
+
+```ini
+Environment=CF_ACCESS_ENABLED=true
+Environment=CF_ACCESS_TEAM=jdrolls
+Environment=CF_ACCESS_AUD=<application-audience-tag-from-cloudflare-zero-trust>
+Environment=CF_ACCESS_ALLOWED_EMAILS=jumpin.dinner.rolls@gmail.com
+```
+
+The same vars must be exported in the shell that runs `bun run build` (the prebuild guard at `dashboard/scripts/check-env.js` validates them before `next build` starts).
+
+### Build-time guard
+
+`dashboard/scripts/check-env.js` runs as the `prebuild` npm script and refuses to build when:
+- `CF_ACCESS_ENABLED=true` but `CF_ACCESS_TEAM` or `CF_ACCESS_AUD` is unset
+- `RALPH_SITE_PASSWORD` equals `'ralphrocks'` (any environment)
+- `NODE_ENV=production` and `RALPH_SITE_PASSWORD` is unset or < 16 chars
+
+### Verification probes
+
+```bash
+# Edge: should redirect to CF Access login
+curl -sI https://ralph.rhds.dev/   # → HTTP/2 302, location=jdrolls.cloudflareaccess.com/cdn-cgi/access/login/...
+
+# Origin direct (bypasses CF): should reject with 401 when no JWT
+ssh dora 'curl -sI http://127.0.0.1:3000/'   # → HTTP/1.1 401 Unauthorized
+
+# Origin with bogus JWT: should also reject with 401
+ssh dora "curl -sI -H 'Cf-Access-Jwt-Assertion: bogus' http://127.0.0.1:3000/"
+```
+
+### Reference
+
+- CF Access app: Cloudflare Zero Trust → Applications → "Ralph Dashboard" (Self-hosted, scoped to `ralph.rhds.dev`)
+- Issue + PR: closed P0 issue #19 via PR #45 (2026-04-27)
 
 ### Configuration Files
 
