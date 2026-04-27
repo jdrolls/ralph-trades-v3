@@ -2393,6 +2393,10 @@ app.get('/api/live/diversification-check', async (c) => {
   if (!Number.isFinite(accountId)) {
     return c.json({ error: 'account_id must be an integer' }, 400);
   }
+  // winner_id is a uuid — postgres throws on malformed input before we can return 404.
+  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(winnerId)) {
+    return c.json({ error: 'winner_id must be a uuid' }, 400);
+  }
 
   const winnerRows = await sql`
     SELECT id, name, strategy_type_id, instrument_id
