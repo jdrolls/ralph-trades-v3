@@ -20,6 +20,12 @@ app.get('/health', (c) => c.json({ status: 'ok', version: '5.1.1' }));
 // STATS
 // ═══════════════════════════════════════════════════════════════════════════
 
+// V6: Databento data cutoff — the moment the bulk re-score on clean Databento
+// bars completed. Top-card aggregates (Total Runs, Winners Found) filter at this
+// timestamp so the dashboard reflects post-migration reality, not the contaminated
+// NinjaTrader-era backfill from V5.1. Tier card uses the same cutoff (issue #2).
+const FRESH_CUTOFF = '2026-04-26 15:11:00';
+
 // Cache stats for 60s — the runs table is 46GB and grows constantly; hitting it with
 // 6 independent sub-queries on every dashboard poll causes 12s+ timeouts under engine load.
 let _statsCache: { data: Record<string, unknown>; ts: number } | null = null;
@@ -31,9 +37,7 @@ app.get('/api/stats', async (c) => {
     return c.json(_statsCache.data);
   }
 
-  // V5.1: Only count V5.1 runs (dual-mode engine, 50K accounts, safety net fix)
-  // Single-pass aggregation — was 6 independent sub-queries, each scanning the full table.
-  const V5_RESET = '2026-03-15 13:46:00';
+  // V6: Only count Databento-era runs and Databento-validated winners.
   const [runsRow, winnersRow] = await Promise.all([
     sql`
       SELECT
@@ -44,9 +48,15 @@ app.get('/api/stats', async (c) => {
         COUNT(*) FILTER (WHERE passed_filter = true)                         AS total_winners,
         COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') AS runs_today
       FROM runs
-      WHERE run_timestamp >= ${V5_RESET}::timestamp
+      WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
     `,
-    sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`,
+    sql`
+      SELECT COUNT(*) AS apex_winners
+      FROM winners
+      WHERE status NOT IN ('invalid_contract_size', 'archived')
+        AND fresh_score IS NOT NULL
+        AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp
+    `,
   ]);
 
   const data = { ...runsRow[0], ...winnersRow[0] };
@@ -1888,9 +1898,10 @@ app.get('/api/stats/enhanced', async (c) => {
     return c.json(_enhancedStatsCache.data);
   }
 
+  // V5_RESET retained for the 30-day score distribution sub-query below — that is a
+  // secondary chart aggregating optimization_score across the V5.1 dual-mode regime.
+  // V6 top-card aggregates (issue #2) filter on FRESH_CUTOFF (module scope) instead.
   const V5_RESET = '2026-03-15 13:46:00';
-  // V6: Databento data cutoff. fresh_score_at >= this timestamp means re-scored on clean data.
-  const FRESH_CUTOFF = '2026-04-26 15:11:00';
   try {
     const [statsRow, winnersRow, distribution, topPerformers, tierRow] = await Promise.all([
       sql`
@@ -1909,9 +1920,15 @@ app.get('/api/stats/enhanced', async (c) => {
             WHERE optimization_score > 0 AND run_timestamp > NOW() - INTERVAL '30 days'
           )                                                                                   AS avg_30d
         FROM runs
-        WHERE run_timestamp >= ${V5_RESET}::timestamp
+        WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
       `,
-      sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`,
+      sql`
+        SELECT COUNT(*) AS apex_winners
+        FROM winners
+        WHERE status NOT IN ('invalid_contract_size', 'archived')
+          AND fresh_score IS NOT NULL
+          AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp
+      `,
       // V5: Score distribution using optimization_score (0-100), post-reset only
       sql`
         WITH total AS (
@@ -1998,15 +2015,22 @@ app.get('/api/stats/enhanced', async (c) => {
     console.error('Enhanced stats error:', error);
     // Fallback: use the same single-pass shape so runs_today is honest even when the
     // distribution/top-performers queries fail. Never hard-code runs_today to 0.
+    // V6: matches the primary path — Databento-era runs only.
     const fallback = await sql`
       SELECT
         COUNT(*)                                                              AS total_runs,
         COUNT(*) FILTER (WHERE passed_filter = true)                          AS total_winners,
         COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours')   AS runs_today
       FROM runs
-      WHERE run_timestamp >= ${V5_RESET}::timestamp
+      WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
     `;
-    const winners = await sql`SELECT COUNT(*) AS apex_winners FROM winners WHERE status NOT IN ('invalid_contract_size', 'archived')`;
+    const winners = await sql`
+      SELECT COUNT(*) AS apex_winners
+      FROM winners
+      WHERE status NOT IN ('invalid_contract_size', 'archived')
+        AND fresh_score IS NOT NULL
+        AND fresh_score_at >= ${FRESH_CUTOFF}::timestamp
+    `;
     return c.json({ ...fallback[0], ...winners[0], score_distribution: [], score_metadata: null, top_performers: [] });
   }
 });
