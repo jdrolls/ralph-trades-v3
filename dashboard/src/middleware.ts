@@ -10,6 +10,7 @@ const CF_ACCESS_ALLOWED_EMAILS = (process.env.CF_ACCESS_ALLOWED_EMAILS ?? '')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean)
 const RALPH_SITE_PASSWORD = process.env.RALPH_SITE_PASSWORD ?? ''
+const RALPH_API_INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? ''
 
 const teamIssuer =
   CF_ACCESS_ENABLED && CF_ACCESS_TEAM ? `https://${CF_ACCESS_TEAM}.cloudflareaccess.com` : ''
@@ -59,18 +60,31 @@ function basicAuthOk(authHeader: string | null): boolean {
   return password === RALPH_SITE_PASSWORD
 }
 
+// Issue #21 — when the request is /api/*, swap whatever auth header the user sent
+// (CF Access JWT or browser Basic) for the internal bearer the API expects.
+// The next.config.js rewrite forwards these headers verbatim to localhost:4000.
+function authorize(request: NextRequest): NextResponse {
+  const url = new URL(request.url)
+  if (url.pathname.startsWith('/api/') && RALPH_API_INTERNAL_SECRET) {
+    const headers = new Headers(request.headers)
+    headers.set('authorization', `Bearer ${RALPH_API_INTERNAL_SECRET}`)
+    return NextResponse.next({ request: { headers } })
+  }
+  return NextResponse.next()
+}
+
 export async function middleware(request: NextRequest) {
   if (CF_ACCESS_ENABLED) {
     const token = request.headers.get('cf-access-jwt-assertion')
     if (token) {
       const result = await verifyCfAccess(token)
-      if (result.ok) return NextResponse.next()
+      if (result.ok) return authorize(request)
     }
     return new NextResponse('Cloudflare Access required', { status: 401 })
   }
 
   if (basicAuthOk(request.headers.get('authorization'))) {
-    return NextResponse.next()
+    return authorize(request)
   }
   return new NextResponse('Authentication required', {
     status: 401,

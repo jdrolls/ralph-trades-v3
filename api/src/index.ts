@@ -21,6 +21,50 @@ app.use('*', cors({
 }));
 app.use('*', logger());
 
+// ─── Issue #21 — bearer auth on mutating routes ────────────────────────────
+// Defense-in-depth. Even if port 4000 leaks (UFW slip, SSRF, localhost compromise),
+// callers without the shared secret can't enable strategies, mutate prop-farm
+// accounting, or stop the engine. Read-only routes stay open — they're already
+// fronted by the dashboard's CF Access boundary, and the blast radius of a leaked
+// GET is bounded.
+const INTERNAL_SECRET = process.env.RALPH_API_INTERNAL_SECRET ?? '';
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+if (IS_PROD && INTERNAL_SECRET.length < 32) {
+  console.error(
+    '[ralph-api] FATAL: RALPH_API_INTERNAL_SECRET must be set to a value of >= 32 chars in production. Refusing to start.',
+  );
+  process.exit(1);
+}
+
+const AUTH_EXEMPT_PATHS = new Set(['/health', '/api/health']);
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+app.use('*', async (c, next) => {
+  if (!MUTATING_METHODS.has(c.req.method)) return next();
+  const path = new URL(c.req.url).pathname;
+  if (AUTH_EXEMPT_PATHS.has(path)) return next();
+
+  if (!INTERNAL_SECRET) {
+    // Reachable in dev only (prod bails above). Loud-fail so devs notice.
+    return c.json({ error: 'api-auth-not-configured' }, 503);
+  }
+
+  const header = c.req.header('authorization') ?? '';
+  const expected = `Bearer ${INTERNAL_SECRET}`;
+  if (!timingSafeEqualStr(header, expected)) {
+    return c.json({ error: 'unauthorized' }, 401);
+  }
+  return next();
+});
+
 // Health check
 const healthHandler = (c: any) => c.json({ status: 'ok', version: '5.1.1' });
 app.get('/health', healthHandler);
