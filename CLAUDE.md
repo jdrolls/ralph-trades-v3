@@ -61,7 +61,7 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 
 **Three-tier system:**
 1. **Engine** - ML-powered discovery loop with 16 parallel workers. Thompson Sampling selects strategy+instrument, Bayesian Optimization suggests parameters, Apex Simulator validates against funded trading rules.
-2. **API** - All routes in `api/src/index.ts`. Reads from PostgreSQL, returns JSON.
+2. **API** - Routes split per-feature under `api/src/routes/*.ts` (PR #78, issue #30). Bootstrap in `api/src/index.ts` mounts each router. Bearer auth in `api/src/middleware/auth.ts`. Reads from PostgreSQL, returns JSON.
 3. **Dashboard** - Polls API every 30-60s. Route components in `dashboard/src/app/`.
 
 ## Key Directories
@@ -79,7 +79,18 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 | `engine/src/live/` | V4.0: Live execution (executor, risk manager, session). **System-level** service (`sudo systemctl` required) |
 | `engine/src/jobs/` | V4.0: Scheduled jobs (data_refresh, winner_reeval) |
 | `engine/src/monitoring/` | V4.0: Degradation detection |
-| `api/src/index.ts` | All 30+ REST endpoints including `/api/live/*` |
+| `api/src/index.ts` | Bootstrap (60 lines): CORS, logger, router mounts |
+| `api/src/middleware/auth.ts` | Bearer-auth middleware (mutating routers attach it; read-only ones skip it) |
+| `api/src/routes/engine.ts` | `/api/engine/*`, `/api/stats*`, `/api/refinement/*` (mutations: bearer-auth) |
+| `api/src/routes/winners.ts` | `/api/winners/*`, `/api/apex/*`, `/api/export/*`, `/api/performance/*` |
+| `api/src/routes/leaderboard.ts` | `/api/leaderboard/*`, `/api/categories/*` |
+| `api/src/routes/live.ts` | `/api/live/*` (mutations: bearer-auth) |
+| `api/src/routes/prop-farm.ts` | `/api/prop-farm/*` (mutations: bearer-auth) |
+| `api/src/routes/learning.ts` | `/api/learning/*` |
+| `api/src/routes/health.ts` | `/api/health/*`, `/api/notifications/subscribe` |
+| `api/src/routes/risk.ts` | `/api/risk/*`, `/api/firm-score/*` |
+| `api/src/routes/scaling.ts` | `/api/scaling/*` |
+| `api/src/routes/home.ts` | `/api/home/today` |
 | `dashboard/src/app/live/` | V4.0: Live trading UI (overview, strategies, positions, accounts) |
 | `docs/` | Full documentation (start with INDEX.md) |
 
@@ -213,6 +224,12 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 54. **pgrep gate before `systemctl --user restart ralph-dashboard`** — A restart while a parallel `bun run build` / `next build` is rewriting `dashboard/.next/` will pick up an in-progress build (no `BUILD_ID`), and Next.js crashloops via systemd's `Restart=always`. The hazard is not just two builds racing; it's a service restart catching an in-flight build. Always pre-flight: `ssh dora 'pgrep -f "bun run build|next build"'` — if anything matches, wait. Same gate applies before any manual `bun run build`. 2026-04-27 #19 crashlooped 50× via build race; #32 crashlooped 9× via restart-during-build (~7 min degraded). API restarts are always safe (Bun runs TS at runtime, no `.next/` involvement).
 
 55. **`pgrep -f PATTERN` self-matches its own argv inside polling loops** — When using `Bash run_in_background` to wait on a process exit via `until ssh dora 'pgrep -f "X" > /dev/null'`, the polling command's zsh `-c` wrapper carries `"X"` in its argv (inside the grep filter) → pgrep always finds itself → loop never exits. Same family as `pkill -f "src.coordinator"` self-killing in ExecStartPre wrappers (gotcha #5). **Capture the PID first**, then poll with `kill -0 $PID 2>/dev/null` — exits cleanly when the process is gone, doesn't match anything else. Or use `pgrep -fx EXACT_CMD` with a pattern narrow enough to exclude any plausible diagnostic command.
+
+56. **Dashboard build hits "ESLint 6.4.0" → use `--no-lint`** — `bun run build` (or `next build`) on the dashboard fails post-compile with `error - Your project has an older version of ESLint installed (6.4.0). Please upgrade to ESLint version 7 or above`, despite `dashboard/package.json` declaring `eslint@^8.57.0`. Transitive dep is finding ESLint 6 first. Compilation succeeds; only the lint pass fails — but it blocks BUILD_ID write, leaving `.next/` half-built. **Workaround:** `./node_modules/.bin/next build --no-lint`. **Permanent fix (TODO):** add `eslint: { ignoreDuringBuilds: true }` to `dashboard/next.config.js`, or `bun pm ls | grep eslint` to find and pin the offending dep. Hit during the 2026-04-27/28 PR cleanup session — every dashboard build needed `--no-lint`.
+
+57. **ssh-launched dora builds via `nohup` + captured PID, never `Bash run_in_background`** — The harness auto-backgrounds `Bash` calls when stdout exceeds 15.1KB. The local bash exits, the SSH connection closes, but the bun child on dora keeps running because SSH's server-side bash doesn't propagate SIGHUP. Starting a second build → race for `dashboard/.next/`, neither produces BUILD_ID, ~10 min wasted. **Always:** `nohup ./node_modules/.bin/next build --no-lint > /tmp/build.log 2>&1 & echo "PID: $!"`. Capture PID. Wait with `Monitor` `until ! ssh dora "kill -0 $PID 2>/dev/null"; do sleep 30; done` — survives SSH disconnects, exits cleanly on bun exit.
+
+58. **Router Split (PR #78 / issue #30)** — API endpoints live in `api/src/routes/{engine,winners,leaderboard,live,prop-farm,learning,health,risk,scaling,home}.ts`. `api/src/index.ts` is a 60-line bootstrap that mounts each router at `/`. Bearer-auth middleware is at `api/src/middleware/auth.ts` and is attached per-router (mutating routers carry it; read-only routers skip it). When **adding** an endpoint: pick the right router file, follow the `router.get(...)`/`router.post(...)` pattern, attach `authMiddleware` if it's a mutation. Don't put endpoints in `index.ts` — they belong in routers.
 
 ## Deployment
 
