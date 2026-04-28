@@ -9,7 +9,6 @@ export default function Navigation() {
   const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({
     running: true,
   });
-  const [toggling, setToggling] = useState(false);
 
   useEffect(() => {
     const checkStatus = async () => {
@@ -29,21 +28,7 @@ export default function Navigation() {
     return () => clearInterval(interval);
   }, []);
 
-  const toggleEngine = async () => {
-    setToggling(true);
-    const endpoint = engineStatus.running ? '/api/engine/stop' : '/api/engine/start';
-    try {
-      await fetch(endpoint, {
-        method: 'POST',
-      });
-      // Optimistic update
-      setEngineStatus(prev => ({ ...prev, running: !prev.running }));
-    } catch (e) {
-      console.error('Failed to toggle engine', e);
-    } finally {
-      setToggling(false);
-    }
-  };
+  const sshTooltip = `Manage via SSH: systemctl --user ${engineStatus.running ? 'stop' : 'start'} ralph-engine`;
 
   // V3.5.1: 5-page navigation structure with About page
   const navLinks = [
@@ -89,21 +74,23 @@ export default function Navigation() {
               {engineStatus.current_task || 'Idle'}
             </div>
             
-            <button
-              onClick={toggleEngine}
-              disabled={toggling}
-              className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-ralph-accent focus:ring-offset-2 focus:ring-offset-ralph-bg ${
+            <span
+              title={sshTooltip}
+              className={`relative inline-flex h-6 w-11 items-center rounded-full cursor-help ${
                 engineStatus.running ? 'bg-ralph-success' : 'bg-gray-700'
               }`}
             >
-              <span className="sr-only">Toggle Engine</span>
+              <span className="sr-only">Engine status (read-only)</span>
               <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                className={`inline-block h-4 w-4 transform rounded-full bg-white ${
                   engineStatus.running ? 'translate-x-6' : 'translate-x-1'
                 }`}
               />
-            </button>
-            <span className="text-sm font-medium text-ralph-text w-16">
+            </span>
+            <span
+              title={sshTooltip}
+              className="text-sm font-medium text-ralph-text w-16 cursor-help"
+            >
               {engineStatus.running ? 'ON' : 'OFF'}
             </span>
           </div>

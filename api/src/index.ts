@@ -206,40 +206,6 @@ app.get('/api/engine/status', async (c) => {
   }
 });
 
-app.post('/api/engine/start', async (c) => {
-  try {
-    const statusFile = Bun.file('../engine/state/status.json');
-    let data = { running: true, current_task: 'Starting...', last_update: new Date().toISOString() };
-    
-    if (await statusFile.exists()) {
-      const existing = await statusFile.json();
-      data = { ...existing, running: true, last_update: new Date().toISOString() };
-    }
-    
-    await Bun.write('../engine/state/status.json', JSON.stringify(data));
-    return c.json({ success: true, status: data });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
-app.post('/api/engine/stop', async (c) => {
-  try {
-    const statusFile = Bun.file('../engine/state/status.json');
-    let data = { running: false, current_task: 'Stopping...', last_update: new Date().toISOString() };
-    
-    if (await statusFile.exists()) {
-      const existing = await statusFile.json();
-      data = { ...existing, running: false, last_update: new Date().toISOString() };
-    }
-    
-    await Bun.write('../engine/state/status.json', JSON.stringify(data));
-    return c.json({ success: true, status: data });
-  } catch (e) {
-    return c.json({ success: false, error: String(e) }, 500);
-  }
-});
-
 // ═══════════════════════════════════════════════════════════════════════════
 // EXPORTS (V3.5.1 - Fixed and enhanced)
 // ═══════════════════════════════════════════════════════════════════════════
