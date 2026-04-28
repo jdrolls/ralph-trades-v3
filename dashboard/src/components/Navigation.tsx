@@ -46,6 +46,7 @@ export default function Navigation() {
     { name: 'Prop Farm', href: '/prop-farm' },
     { name: 'Health', href: '/health' },
     { name: 'Risk', href: '/risk' },
+    { name: 'Scaling', href: '/scaling' },
     { name: 'About', href: '/about' },
   ];
 
