@@ -695,6 +695,14 @@ export const api = {
   },
   firmScoreCoverage: () =>
     fetchAPI<FirmScoreCoverage>('/api/firm-score/coverage'),
+
+  // Risk / concentration (issue #38)
+  riskCorrelation: () => fetchAPI<RiskCorrelationResponse>('/api/risk/correlation'),
+  riskInstrumentConcentration: () =>
+    fetchAPI<RiskInstrumentConcentration[]>('/api/risk/instrument-concentration'),
+  riskStrategyTypeConcentration: () =>
+    fetchAPI<RiskStrategyTypeConcentration[]>('/api/risk/strategy-type-concentration'),
+  riskExposureTimeline: () => fetchAPI<RiskExposurePoint[]>('/api/risk/exposure-timeline'),
 };
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1203,4 +1211,52 @@ export interface FirmScoreCoverage {
     unscored_remaining: number;
     run_mode: string;
   }>;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Risk / Concentration Types (issue #38)
+// ═══════════════════════════════════════════════════════════════════════════
+
+export interface RiskCorrelationStrategy {
+  id: number;
+  winner_name: string;
+  strategy_type: string;
+  instrument: string;
+  account: string;
+  is_enabled: boolean;
+  trade_count: number;
+}
+
+export interface RiskCorrelationResponse {
+  days: string[];
+  strategies: RiskCorrelationStrategy[];
+  matrix: (number | null)[][];
+}
+
+export interface RiskInstrumentConcentration {
+  instrument: string;
+  enabled_count: number;
+  strategies: Array<{
+    strategy_id: number;
+    winner_name: string;
+    strategy_type: string;
+    account: string;
+  }>;
+}
+
+export interface RiskStrategyTypeConcentration {
+  strategy_type: string;
+  enabled_count: number;
+  strategies: Array<{
+    strategy_id: number;
+    winner_name: string;
+    instrument: string;
+    account: string;
+  }>;
+}
+
+export interface RiskExposurePoint {
+  minute_of_day: number;
+  avg_positions: number;
+  max_positions: number;
 }
