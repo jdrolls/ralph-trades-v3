@@ -1,0 +1,614 @@
+/**
+ * /api/live/* — live trading control surface (strategies, positions, accounts).
+ *
+ * Has mutations (enable/disable/PATCH/flatten/POST accounts). Bearer-auth attached.
+ */
+
+import { Hono } from 'hono';
+import { sql } from '../db';
+import { authMiddleware } from '../middleware/auth';
+
+const router = new Hono();
+router.use('*', authMiddleware);
+
+// Helper: which winner-instruments have a smaller live mini contract.
+// Used by enable + winners-available to pick the right live_instrument_id.
+const HAS_MINI_INSTRUMENTS = new Set([
+  'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'CL.v.0', 'NG.v.0', 'GC.v.0', 'SI.v.0',
+]);
+
+router.get('/api/live/status', async (c) => {
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           sa.name as account_name
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+  `;
+
+  const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
+  const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
+  const openPositions = strategies.filter((s: any) => s.current_position !== 0).length;
+
+  return c.json({
+    active_strategies: strategies.length,
+    open_positions: openPositions,
+    daily_pnl: dailyPnl,
+    total_pnl: totalPnl,
+    strategies: strategies.map((s: any) => ({
+      id: s.id,
+      winner_name: s.winner_name,
+      strategy_type: s.strategy_type_id,
+      instrument: s.instrument_id,
+      account: s.account_name,
+      current_position: s.current_position,
+      daily_pnl: Number(s.daily_pnl) || 0,
+      total_pnl: Number(s.total_pnl) || 0,
+      is_enabled: s.is_enabled,
+    })),
+  });
+});
+
+// GET /api/live/strategies - List all live-enabled strategies
+// V4.1.9: Includes fresh_score / forward_score / recent_score for degradation tracking
+router.get('/api/live/strategies', async (c) => {
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           w.parameters, w.sharpe_ratio, w.apex_potential_score,
+           w.fresh_score, w.fresh_score_at, w.forward_score, w.recent_score,
+           w.fresh_net_profit, w.fresh_total_trades, w.fresh_win_rate,
+           w.fresh_profit_factor, w.fresh_max_drawdown,
+           sa.name as account_name, sa.tradovate_account_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    ORDER BY ls.is_enabled DESC, ls.created_at DESC
+  `;
+  return c.json(strategies);
+});
+
+// GET /api/live/strategies/:winnerId/score-history - Score trajectory over time
+// V4.1.9: Returns history of fresh/forward/recent scores for trajectory analysis
+router.get('/api/live/winners/:winnerId/score-history', async (c) => {
+  const winnerId = c.req.param('winnerId');
+  const history = await sql`
+    SELECT computed_at, fresh_score, forward_score, recent_score,
+           net_profit, total_trades, win_rate, profit_factor, max_drawdown,
+           data_start, data_end, data_days, trigger_type
+    FROM winner_score_history
+    WHERE winner_id = ${winnerId}
+    ORDER BY computed_at ASC
+    LIMIT 100
+  `;
+  return c.json(history);
+});
+
+// V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)
+router.post('/api/live/strategies/:winnerId/enable', async (c) => {
+  const winnerId = c.req.param('winnerId');
+  const body = await c.req.json();
+  const { sim_account_id, contract_size = 1.0, max_positions = null, daily_loss_limit = null, max_drawdown = 2000 } = body;
+
+  if (!sim_account_id) {
+    return c.json({ error: 'sim_account_id is required' }, 400);
+  }
+
+  // Check for instrument conflict
+  const winner = await sql`SELECT instrument_id FROM winners WHERE id = ${winnerId}`;
+  if (!winner.length) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+
+  const instrumentId = winner[0].instrument_id;
+
+  // V4.0.4: Validate contract_size against instrument type
+  if (contract_size < 1.0 && !HAS_MINI_INSTRUMENTS.has(instrumentId)) {
+    return c.json({
+      error: `${instrumentId.replace('.v.0', '')} does not have a mini equivalent. Contract size must be >= 1.`
+    }, 400);
+  }
+  if (contract_size < 1.0 && HAS_MINI_INSTRUMENTS.has(instrumentId)) {
+    const miniQty = Math.round(contract_size * 10);
+    if (miniQty <= 0) {
+      return c.json({ error: `Contract size ${contract_size} translates to 0 mini contracts. Minimum is 0.1.` }, 400);
+    }
+  }
+
+  const conflict = await sql`
+    SELECT ls.id, w.name as winner_name
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE ls.sim_account_id = ${sim_account_id}
+      AND ls.is_enabled = TRUE
+      AND w.instrument_id = ${instrumentId}
+  `;
+
+  if (conflict.length > 0) {
+    return c.json({
+      error: `Conflict: ${conflict[0].winner_name} is already trading ${instrumentId} on this account`
+    }, 409);
+  }
+
+  // Create or update live_strategy
+  const result = await sql`
+    INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
+    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${daily_loss_limit}, ${max_drawdown})
+    ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
+      is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
+      daily_loss_limit = ${daily_loss_limit}, max_drawdown = ${max_drawdown}, updated_at = NOW()
+    RETURNING *
+  `;
+
+  // Also flag the winner as live_enabled
+  await sql`UPDATE winners SET live_enabled = TRUE WHERE id = ${winnerId}`;
+
+  return c.json(result[0]);
+});
+
+// POST /api/live/strategies/:id/disable - Disable a live strategy
+router.post('/api/live/strategies/:id/disable', async (c) => {
+  const id = c.req.param('id');
+  // Get winner_id before disabling so we can clear live_enabled flag
+  const ls = await sql`SELECT winner_id FROM live_strategies WHERE id = ${id}`;
+  await sql`UPDATE live_strategies SET is_enabled = FALSE, updated_at = NOW() WHERE id = ${id}`;
+  // Clear live_enabled flag on winner
+  if (ls.length > 0) {
+    await sql`UPDATE winners SET live_enabled = FALSE WHERE id = ${ls[0].winner_id}`;
+  }
+  return c.json({ ok: true });
+});
+
+// GET /api/live/diversification-check - Diversification analysis at deploy time
+// Issue #41: warn before enabling a winner that's similar to one already live
+//
+// Two Apex blowouts (Golden Eagle 2026-04-16, Alpha Monk 2026-04-23) were both
+// donchian-CL. Memory feedback_no_winner_concentration_across_pa.md exists but the
+// dashboard doesn't enforce it — this endpoint surfaces the diversification picture
+// to the modal so the human can see it before clicking "Enable Trading".
+router.get('/api/live/diversification-check', async (c) => {
+  const winnerId = c.req.query('winner_id');
+  const accountIdRaw = c.req.query('account_id');
+  if (!winnerId || !accountIdRaw) {
+    return c.json({ error: 'winner_id and account_id are required' }, 400);
+  }
+  const accountId = parseInt(accountIdRaw, 10);
+  if (!Number.isFinite(accountId)) {
+    return c.json({ error: 'account_id must be an integer' }, 400);
+  }
+  // winner_id is a uuid — postgres throws on malformed input before we can return 404.
+  if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(winnerId)) {
+    return c.json({ error: 'winner_id must be a uuid' }, 400);
+  }
+
+  const winnerRows = await sql`
+    SELECT id, name, strategy_type_id, instrument_id
+    FROM winners WHERE id = ${winnerId}
+  `;
+  if (winnerRows.length === 0) {
+    return c.json({ error: 'Winner not found' }, 404);
+  }
+  const winner = winnerRows[0];
+
+  const accountRows = await sql`SELECT id, name FROM sim_accounts WHERE id = ${accountId}`;
+  const account = accountRows[0] ?? null;
+
+  // Pull every currently-enabled live strategy with its winner + account info.
+  // Set is small (active strategies usually <30) — no need for SQL-side filtering.
+  // Includes the same winner if it's already live elsewhere — that's the case
+  // the test plan exercises ("a winner that's already on an account").
+  const enabled = await sql`
+    SELECT ls.id AS live_strategy_id,
+           ls.sim_account_id,
+           ls.winner_id,
+           w.name           AS winner_name,
+           w.strategy_type_id,
+           w.instrument_id,
+           sa.name          AS account_name
+    FROM live_strategies ls
+    JOIN winners w     ON w.id  = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+  `;
+
+  type Match = {
+    live_strategy_id: number;
+    sim_account_id: number;
+    winner_id: string;
+    winner_name: string;
+    strategy_type: string;
+    instrument: string;
+    account_name: string;
+    match_type: 'exact' | 'instrument' | 'strategy_type';
+  };
+
+  const matches: Match[] = [];
+  for (const row of enabled) {
+    const sameType = row.strategy_type_id === winner.strategy_type_id;
+    const sameInstr = row.instrument_id === winner.instrument_id;
+    if (!sameType && !sameInstr) continue;
+    matches.push({
+      live_strategy_id: row.live_strategy_id,
+      sim_account_id: row.sim_account_id,
+      winner_id: row.winner_id,
+      winner_name: row.winner_name,
+      strategy_type: row.strategy_type_id,
+      instrument: row.instrument_id,
+      account_name: row.account_name,
+      match_type: sameType && sameInstr ? 'exact' : sameInstr ? 'instrument' : 'strategy_type',
+    });
+  }
+
+  let level: 'exact' | 'high' | 'medium' | 'none' = 'none';
+  if (matches.some((m) => m.match_type === 'exact')) level = 'exact';
+  else if (matches.some((m) => m.match_type === 'instrument')) level = 'high';
+  else if (matches.some((m) => m.match_type === 'strategy_type')) level = 'medium';
+
+  // Account exposure — current state of the chosen account.
+  const onAccount = enabled.filter((r: any) => r.sim_account_id === accountId);
+  const account_exposure = account
+    ? {
+        account_id: account.id,
+        account_name: account.name,
+        enabled_count: onAccount.length,
+        instruments: Array.from(new Set(onAccount.map((r: any) => r.instrument_id))),
+        strategy_types: Array.from(new Set(onAccount.map((r: any) => r.strategy_type_id))),
+      }
+    : null;
+
+  // Warnings — referencing past blowouts when the danger pattern is present.
+  // KNOWN_BLOWOUTS captures incidents recorded in project memory; expand as new
+  // ones happen so the dashboard always speaks from history, not abstraction.
+  const KNOWN_BLOWOUTS: Array<{
+    strategy_type: string;
+    instrument: string;
+    description: string;
+  }> = [
+    {
+      strategy_type: 'donchian',
+      instrument: 'CL.v.0',
+      description:
+        'donchian-CL caused 2 Apex blowouts (Golden Eagle 2026-04-16, Alpha Monk 2026-04-23) — same signal source on multiple PA accounts is correlated risk, not diversification',
+    },
+  ];
+
+  type Warning = { severity: 'critical' | 'warning' | 'info'; message: string; reference?: string };
+  const warnings: Warning[] = [];
+
+  const exactOnAccount = matches.find(
+    (m) => m.match_type === 'exact' && m.sim_account_id === accountId,
+  );
+  if (exactOnAccount) {
+    warnings.push({
+      severity: 'critical',
+      message: `Already enabled: ${exactOnAccount.winner_name} on ${exactOnAccount.account_name} is the same strategy type and instrument. Enable will be blocked by /enable's per-account instrument conflict check.`,
+    });
+  }
+
+  const exactElsewhere = matches.filter(
+    (m) => m.match_type === 'exact' && m.sim_account_id !== accountId,
+  );
+  if (exactElsewhere.length > 0) {
+    const names = exactElsewhere
+      .map((m) => `${m.winner_name} on ${m.account_name}`)
+      .join(', ');
+    warnings.push({
+      severity: 'critical',
+      message: `Same strategy type + instrument already live elsewhere: ${names}. Identical signal source means correlated blowout risk across accounts.`,
+      reference: 'feedback_no_winner_concentration_across_pa.md',
+    });
+  }
+
+  for (const blowout of KNOWN_BLOWOUTS) {
+    if (
+      winner.strategy_type_id === blowout.strategy_type &&
+      winner.instrument_id === blowout.instrument
+    ) {
+      warnings.push({
+        severity: 'critical',
+        message: blowout.description,
+        reference: 'project_alpha_monk_apex_53.md',
+      });
+    }
+  }
+
+  if (warnings.length === 0 && level === 'high') {
+    const m = matches.find((x) => x.match_type === 'instrument')!;
+    warnings.push({
+      severity: 'warning',
+      message: `Same instrument already live: ${m.winner_name} (${m.strategy_type}) on ${m.account_name}. Consider whether two strategies on ${m.instrument} compounds correlated drawdown.`,
+    });
+  }
+  if (warnings.length === 0 && level === 'medium') {
+    const m = matches.find((x) => x.match_type === 'strategy_type')!;
+    warnings.push({
+      severity: 'info',
+      message: `Same strategy type already live: ${m.winner_name} (${m.instrument}) on ${m.account_name}.`,
+    });
+  }
+
+  if (account_exposure && account_exposure.enabled_count >= 3) {
+    warnings.push({
+      severity: 'warning',
+      message: `${account_exposure.account_name} already runs ${account_exposure.enabled_count} enabled strategies (${account_exposure.instruments.join(', ')}). Adding another concentrates account exposure.`,
+    });
+  }
+
+  return c.json({
+    winner: {
+      id: winner.id,
+      name: winner.name,
+      strategy_type: winner.strategy_type_id,
+      instrument: winner.instrument_id,
+    },
+    similarity: { level, matches },
+    account_exposure,
+    warnings,
+  });
+});
+
+// PATCH /api/live/strategies/:id - Update strategy config
+router.patch('/api/live/strategies/:id', async (c) => {
+  const id = parseInt(c.req.param('id'), 10);
+  if (!Number.isFinite(id)) {
+    return c.json({ error: 'Invalid strategy id' }, 400);
+  }
+  const body = await c.req.json();
+
+  const allowed = ['contract_size', 'max_positions', 'daily_loss_limit', 'max_drawdown'] as const;
+  const updates: Record<string, unknown> = {};
+  for (const f of allowed) {
+    if (body[f] !== undefined) updates[f] = body[f];
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return c.json({ error: 'No fields to update' }, 400);
+  }
+
+  await sql`UPDATE live_strategies SET ${sql(updates)}, updated_at = NOW() WHERE id = ${id}`;
+  return c.json({ ok: true });
+});
+
+// GET /api/live/positions - Current open positions
+router.get('/api/live/positions', async (c) => {
+  const positions = await sql`
+    SELECT lp.*, ls.id as strategy_id, w.name as winner_name, w.strategy_type_id
+    FROM live_positions lp
+    JOIN live_strategies ls ON ls.id = lp.live_strategy_id
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE lp.closed_at IS NULL
+    ORDER BY lp.opened_at DESC
+  `;
+  return c.json(positions);
+});
+
+// POST /api/live/positions/:id/flatten - DISABLED (issue #17)
+// The previous implementation only updated the DB row (closed_at, quantity=0)
+// without sending a flatten order to CrossTrade or NinjaTrader. The DB would
+// show the position closed while the broker position remained open, leading
+// to phantom flattens, P&L drift, and risk-limit miscalculation.
+// Re-enable only after wiring this to the live executor's flatten path
+// (engine/src/crosstrade/trading.py) with fill verification.
+router.post('/api/live/positions/:id/flatten', async (c) => {
+  return c.json(
+    {
+      error: 'disabled',
+      message:
+        'Flatten the broker position manually in NinjaTrader. The dashboard button was removed because it only closed the DB row, leaving the broker position open.',
+    },
+    410,
+  );
+});
+
+// GET /api/live/orders - Order history
+router.get('/api/live/orders', async (c) => {
+  const limit = parseInt(c.req.query('limit') || '50', 10);
+  const strategyIdRaw = c.req.query('strategy_id');
+  const strategyId = strategyIdRaw !== undefined ? parseInt(strategyIdRaw, 10) : NaN;
+  const hasStrategyFilter = Number.isFinite(strategyId);
+
+  const orders = await sql`
+    SELECT lo.*, w.name as winner_name, w.strategy_type_id,
+           w.parameters->>'tp_ticks' as tp_ticks,
+           w.parameters->>'sl_ticks' as sl_ticks,
+           (SELECT lp.realized_pnl FROM live_positions lp
+            WHERE lp.live_strategy_id = lo.live_strategy_id
+            AND lp.opened_at BETWEEN lo.created_at - interval '10 seconds' AND lo.created_at + interval '120 seconds'
+            AND lp.closed_at IS NOT NULL
+            ORDER BY lp.opened_at LIMIT 1) as trade_pnl,
+           (SELECT lp.current_price FROM live_positions lp
+            WHERE lp.live_strategy_id = lo.live_strategy_id
+            AND lp.opened_at BETWEEN lo.created_at - interval '10 seconds' AND lo.created_at + interval '120 seconds'
+            AND lp.closed_at IS NOT NULL
+            ORDER BY lp.opened_at LIMIT 1) as exit_price
+    FROM live_orders lo
+    JOIN live_strategies ls ON ls.id = lo.live_strategy_id
+    JOIN winners w ON w.id = ls.winner_id
+    ${hasStrategyFilter ? sql`WHERE lo.live_strategy_id = ${strategyId}` : sql``}
+    ORDER BY lo.created_at DESC LIMIT ${Number.isFinite(limit) ? limit : 50}
+  `;
+  return c.json(orders);
+});
+
+// GET /api/live/strategies/:id/stats - Strategy detail with performance stats
+router.get('/api/live/strategies/:id/stats', async (c) => {
+  const id = c.req.param('id');
+
+  // Fetch strategy with winner + account info
+  const strategies = await sql`
+    SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
+           w.parameters, w.sharpe_ratio, w.apex_potential_score,
+           sa.name as account_name, sa.tradovate_account_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.id = ${id}
+  `;
+
+  if (!strategies.length) {
+    return c.json({ error: 'Strategy not found' }, 404);
+  }
+
+  const strategy = strategies[0];
+
+  // Compute stats from closed positions
+  const statsResult = await sql`
+    SELECT
+      COUNT(*)::int as total_trades,
+      COUNT(*) FILTER (WHERE realized_pnl > 0)::int as wins,
+      COUNT(*) FILTER (WHERE realized_pnl <= 0)::int as losses,
+      COALESCE(SUM(realized_pnl), 0) as total_pnl,
+      COALESCE(AVG(realized_pnl) FILTER (WHERE realized_pnl > 0), 0) as avg_win,
+      COALESCE(AVG(realized_pnl) FILTER (WHERE realized_pnl <= 0), 0) as avg_loss,
+      COALESCE(SUM(realized_pnl) FILTER (WHERE realized_pnl > 0), 0) as gross_wins,
+      COALESCE(ABS(SUM(realized_pnl) FILTER (WHERE realized_pnl <= 0)), 0) as gross_losses,
+      COALESCE(MAX(realized_pnl), 0) as best_trade,
+      COALESCE(MIN(realized_pnl), 0) as worst_trade
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+  `;
+
+  const raw = statsResult[0];
+  const totalTrades = Number(raw.total_trades);
+  const wins = Number(raw.wins);
+  const losses = Number(raw.losses);
+  const winRate = totalTrades > 0 ? wins / totalTrades : 0;
+  const avgWin = Number(raw.avg_win);
+  const avgLoss = Number(raw.avg_loss);
+  const grossWins = Number(raw.gross_wins);
+  const grossLosses = Number(raw.gross_losses);
+  const profitFactor = grossLosses > 0 ? grossWins / grossLosses : grossWins > 0 ? Infinity : 0;
+  const expectancy = totalTrades > 0 ? (winRate * avgWin) + ((1 - winRate) * avgLoss) : 0;
+
+  // Daily breakdown
+  const dailyBreakdown = await sql`
+    SELECT
+      DATE(closed_at) as trade_date,
+      COUNT(*)::int as trades,
+      COALESCE(SUM(realized_pnl), 0) as pnl,
+      COUNT(*) FILTER (WHERE realized_pnl > 0)::int as wins,
+      COUNT(*) FILTER (WHERE realized_pnl <= 0)::int as losses
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+    GROUP BY DATE(closed_at)
+    ORDER BY trade_date DESC
+  `;
+
+  // Trade history from closed positions (authoritative source for P&L)
+  const trades = await sql`
+    SELECT id, contract_symbol, quantity, avg_entry_price, current_price,
+           realized_pnl, opened_at, closed_at
+    FROM live_positions
+    WHERE live_strategy_id = ${id} AND closed_at IS NOT NULL
+      AND opened_at >= '2026-03-25'
+    ORDER BY opened_at DESC
+  `;
+
+  return c.json({
+    strategy,
+    stats: {
+      total_trades: totalTrades,
+      wins,
+      losses,
+      win_rate: winRate,
+      wl_ratio: `${wins}:${losses}`,
+      total_pnl: Number(strategy.total_pnl) || 0,
+      daily_pnl: Number(strategy.daily_pnl) || 0,
+      avg_win: avgWin,
+      avg_loss: avgLoss,
+      profit_factor: profitFactor,
+      best_trade: Number(raw.best_trade),
+      worst_trade: Number(raw.worst_trade),
+      expectancy,
+    },
+    daily_breakdown: dailyBreakdown.map((d: any) => ({
+      trade_date: d.trade_date,
+      trades: Number(d.trades),
+      pnl: Number(d.pnl),
+      wins: Number(d.wins),
+      losses: Number(d.losses),
+    })),
+    trades: trades.map((t: any) => ({
+      id: t.id,
+      contract_symbol: t.contract_symbol,
+      quantity: t.quantity,
+      entry_price: Number(t.avg_entry_price),
+      exit_price: Number(t.current_price),
+      pnl: Number(t.realized_pnl),
+      opened_at: t.opened_at,
+      closed_at: t.closed_at,
+    })),
+  });
+});
+
+// GET /api/live/accounts - List sim accounts
+router.get('/api/live/accounts', async (c) => {
+  const accounts = await sql`
+    SELECT sa.*,
+           (SELECT COUNT(*) FROM live_strategies ls WHERE ls.sim_account_id = sa.id AND ls.is_enabled = TRUE) as active_strategies,
+           (SELECT COALESCE(SUM(ls.total_pnl), 0) FROM live_strategies ls WHERE ls.sim_account_id = sa.id) as total_pnl
+    FROM sim_accounts sa
+    ORDER BY sa.created_at DESC
+  `;
+  return c.json(accounts);
+});
+
+// POST /api/live/accounts - Add a sim account
+router.post('/api/live/accounts', async (c) => {
+  const body = await c.req.json();
+  const { name, tradovate_account_id, environment = 'demo' } = body;
+
+  if (!name || !tradovate_account_id) {
+    return c.json({ error: 'name and tradovate_account_id are required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO sim_accounts (name, tradovate_account_id, environment)
+    VALUES (${name}, ${tradovate_account_id}, ${environment})
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// GET /api/live/pnl - P&L summary
+router.get('/api/live/pnl', async (c) => {
+  const strategies = await sql`
+    SELECT ls.id, w.name as winner_name, w.strategy_type_id, w.instrument_id,
+           sa.name as account_name,
+           ls.daily_pnl, ls.total_pnl, ls.current_position
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    WHERE ls.is_enabled = TRUE
+    ORDER BY ls.total_pnl DESC
+  `;
+
+  const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
+  const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
+
+  return c.json({
+    total_pnl: totalPnl,
+    daily_pnl: dailyPnl,
+    strategies,
+  });
+});
+
+router.get('/api/live/winners-available', async (c) => {
+  const winners = await sql`
+    SELECT w.id, w.name, w.strategy_type_id, w.instrument_id, w.parameters,
+           w.sharpe_ratio, w.apex_potential_score, w.profit_factor,
+           w.apex_phase, w.apex_pass_rate, w.live_enabled,
+           r.optimization_score, r.base_timeframe, r.contract_size, r.max_drawdown,
+           CASE WHEN ls.id IS NOT NULL THEN TRUE ELSE FALSE END as is_live
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    LEFT JOIN live_strategies ls ON ls.winner_id = w.id AND ls.is_enabled = TRUE
+    WHERE w.status IN ('discovered', 'validated')
+    ORDER BY r.optimization_score DESC
+  `;
+  return c.json(winners);
+});
+
+export default router;

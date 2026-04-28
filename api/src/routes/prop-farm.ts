@@ -1,0 +1,325 @@
+/**
+ * /api/prop-farm/* — prop firm account roster, payouts, decisions, candidates.
+ *
+ * Has mutations (POST/PUT). Bearer-auth attached.
+ */
+
+import { Hono } from 'hono';
+import { sql } from '../db';
+import { authMiddleware } from '../middleware/auth';
+
+const router = new Hono();
+router.use('*', authMiddleware);
+
+router.get('/api/prop-farm/accounts', async (c) => {
+  const status = c.req.query('status');
+  const firm = c.req.query('firm');
+
+  let query;
+  if (status && firm) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+      WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status} AND pfa.firm = ${firm}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else if (status) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+      WHERE pfa.id NOT IN (1, 2) AND pfa.status = ${status}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else if (firm) {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+      WHERE pfa.id NOT IN (1, 2) AND pfa.firm = ${firm}
+      ORDER BY pfa.created_at DESC
+    `;
+  } else {
+    query = sql`
+      SELECT pfa.*, w.name as winner_name, sa.name as sim_account_name
+      FROM prop_farm_accounts pfa
+      LEFT JOIN winners w ON w.id = pfa.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = pfa.sim_account_id
+      WHERE pfa.id NOT IN (1, 2)
+      ORDER BY pfa.created_at DESC
+    `;
+  }
+
+  const accounts = await query;
+  return c.json(accounts);
+});
+
+// POST /api/prop-farm/accounts - Create new prop farm account
+router.post('/api/prop-farm/accounts', async (c) => {
+  const body = await c.req.json();
+  const {
+    firm, account_name, account_size, drawdown_type, winner_id,
+    sim_account_id, strategy_type, instrument, status = 'eval',
+    eval_cost, activation_cost, eval_start_date, current_balance, notes
+  } = body;
+
+  if (!firm || !account_size) {
+    return c.json({ error: 'firm and account_size are required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO prop_farm_accounts (
+      firm, account_name, account_size, drawdown_type, winner_id,
+      sim_account_id, strategy_type, instrument, status,
+      eval_cost, activation_cost, eval_start_date, current_balance, notes
+    ) VALUES (
+      ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
+      ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
+      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${current_balance || null}, ${notes || null}
+    )
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// PUT /api/prop-farm/accounts/:id - Update prop farm account
+router.put('/api/prop-farm/accounts/:id', async (c) => {
+  const id = parseInt(c.req.param('id'));
+  const body = await c.req.json();
+
+  const allowedFields = [
+    'firm', 'account_name', 'account_size', 'drawdown_type', 'winner_id',
+    'sim_account_id', 'strategy_type', 'instrument', 'status',
+    'eval_cost', 'activation_cost', 'eval_start_date', 'eval_pass_date',
+    'pa_activation_date', 'first_payout_date', 'blown_date',
+    'current_balance', 'total_payouts', 'notes'
+  ];
+
+  const updates: Record<string, unknown> = {};
+  for (const field of allowedFields) {
+    if (field in body) {
+      updates[field] = body[field];
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return c.json({ error: 'No fields to update' }, 400);
+  }
+
+  const result = await sql`
+    UPDATE prop_farm_accounts
+    SET ${sql(updates as Record<string, string | number | boolean | null>, ...Object.keys(updates))},
+        updated_at = NOW()
+    WHERE id = ${id}
+    RETURNING *
+  `;
+
+  if (result.length === 0) {
+    return c.json({ error: 'Account not found' }, 404);
+  }
+
+  return c.json(result[0]);
+});
+
+// GET /api/prop-farm/summary - Portfolio summary
+// Excludes ids 1,2 (PA-APEX-257369-08/09): evals passed pre-Ralph, PA failures
+// were pre-fix system bugs — not representative of Ralph prop-farming performance.
+router.get('/api/prop-farm/summary', async (c) => {
+  const summary = await sql`
+    SELECT
+      COALESCE(SUM(COALESCE(eval_cost, 0) + COALESCE(activation_cost, 0)), 0) as total_invested,
+      COALESCE(SUM(total_payouts), 0) as total_payouts,
+      COUNT(*) as total_accounts,
+      COUNT(*) FILTER (WHERE status NOT IN ('blown', 'closed')) as active_accounts,
+      COUNT(*) FILTER (WHERE status = 'eval') as eval_accounts,
+      COUNT(*) FILTER (WHERE status IN ('pa_active', 'pa_pending')) as pa_accounts,
+      COUNT(*) FILTER (WHERE status = 'funded') as funded_accounts,
+      COUNT(*) FILTER (WHERE status = 'blown') as blown_accounts
+    FROM prop_farm_accounts
+    WHERE id NOT IN (1, 2)
+  `;
+
+  const firmBreakdown = await sql`
+    SELECT
+      firm,
+      COALESCE(SUM(COALESCE(eval_cost, 0) + COALESCE(activation_cost, 0)), 0) as invested,
+      COALESCE(SUM(total_payouts), 0) as payouts,
+      COUNT(*) as total_accounts,
+      COUNT(*) FILTER (WHERE status NOT IN ('blown', 'closed')) as active_accounts
+    FROM prop_farm_accounts
+    WHERE id NOT IN (1, 2)
+    GROUP BY firm
+    ORDER BY firm
+  `;
+
+  const row = summary[0];
+  const totalInvested = Number(row.total_invested);
+  const totalPayouts = Number(row.total_payouts);
+  const netPnl = totalPayouts - totalInvested;
+  const roi = totalInvested > 0 ? (netPnl / totalInvested) * 100 : 0;
+
+  return c.json({
+    total_invested: totalInvested,
+    total_payouts: totalPayouts,
+    net_pnl: netPnl,
+    roi_pct: roi,
+    total_accounts: Number(row.total_accounts),
+    active_accounts: Number(row.active_accounts),
+    eval_accounts: Number(row.eval_accounts),
+    pa_accounts: Number(row.pa_accounts),
+    funded_accounts: Number(row.funded_accounts),
+    blown_accounts: Number(row.blown_accounts),
+    firm_breakdown: firmBreakdown.map((f: any) => ({
+      firm: f.firm,
+      invested: Number(f.invested),
+      payouts: Number(f.payouts),
+      net_pnl: Number(f.payouts) - Number(f.invested),
+      total_accounts: Number(f.total_accounts),
+      active_accounts: Number(f.active_accounts),
+    })),
+  });
+});
+
+// GET /api/prop-farm/payouts - List all payouts
+router.get('/api/prop-farm/payouts', async (c) => {
+  const payouts = await sql`
+    SELECT p.*, pfa.account_name, pfa.firm
+    FROM prop_farm_payouts p
+    JOIN prop_farm_accounts pfa ON pfa.id = p.account_id
+    ORDER BY p.payout_date DESC
+  `;
+  return c.json(payouts);
+});
+
+// POST /api/prop-farm/payouts - Record new payout
+router.post('/api/prop-farm/payouts', async (c) => {
+  const body = await c.req.json();
+  const { account_id, amount, payout_date, processing_days, notes } = body;
+
+  if (!account_id || !amount || !payout_date) {
+    return c.json({ error: 'account_id, amount, and payout_date are required' }, 400);
+  }
+
+  const payout = await sql`
+    INSERT INTO prop_farm_payouts (account_id, amount, payout_date, processing_days, notes)
+    VALUES (${account_id}, ${amount}, ${payout_date}, ${processing_days || null}, ${notes || null})
+    RETURNING *
+  `;
+
+  await sql`
+    UPDATE prop_farm_accounts
+    SET total_payouts = COALESCE(total_payouts, 0) + ${amount},
+        updated_at = NOW()
+    WHERE id = ${account_id}
+  `;
+
+  return c.json(payout[0]);
+});
+
+// GET /api/prop-farm/decisions - List weekly decisions
+router.get('/api/prop-farm/decisions', async (c) => {
+  const decisions = await sql`
+    SELECT * FROM prop_farm_decisions
+    ORDER BY decision_date DESC
+    LIMIT 50
+  `;
+  return c.json(decisions);
+});
+
+// POST /api/prop-farm/decisions - Log new decision
+router.post('/api/prop-farm/decisions', async (c) => {
+  const body = await c.req.json();
+  const { decision_date, accounts_purchased, total_spent, strategies_selected, rationale, portfolio_status } = body;
+
+  if (!decision_date) {
+    return c.json({ error: 'decision_date is required' }, 400);
+  }
+
+  const result = await sql`
+    INSERT INTO prop_farm_decisions (
+      decision_date, accounts_purchased, total_spent,
+      strategies_selected, rationale, portfolio_status
+    ) VALUES (
+      ${decision_date}, ${accounts_purchased || 0}, ${total_spent || 0},
+      ${JSON.stringify(strategies_selected) || null}, ${rationale || null},
+      ${JSON.stringify(portfolio_status) || null}
+    )
+    RETURNING *
+  `;
+  return c.json(result[0]);
+});
+
+// GET /api/prop-farm/candidates - Candidates sorted by firm-specific scores
+router.get('/api/prop-farm/candidates', async (c) => {
+  const firm = c.req.query('firm');
+  const phase = c.req.query('phase') || 'eval';
+  const limit = parseInt(c.req.query('limit') || '50');
+  const offset = parseInt(c.req.query('offset') || '0');
+
+  if (firm && firm !== 'apex') {
+    // Firm-specific scoring: LEFT JOIN winner_firm_scores so unscored
+    // winners stay visible with firm_score_status='pending' instead of
+    // silently disappearing.
+    const scoreCol = phase === 'pa' ? sql`wfs.pa_score` : sql`wfs.eval_score`;
+    const candidates = await sql`
+      WITH latest_data AS (
+        SELECT MAX(data_end_timestamp) AS latest
+        FROM winner_firm_scores
+        WHERE firm = ${firm}
+          AND error_message IS NULL
+      )
+      SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
+             w.apex_potential_score, w.apex_pass_rate,
+             r.base_timeframe, r.contract_size, r.max_drawdown,
+             ${firm} as firm,
+             wfs.eval_score as firm_eval_score, wfs.eval_pass_rate as firm_eval_pass_rate,
+             wfs.eval_avg_days as firm_eval_avg_days, wfs.pa_score as firm_pa_score,
+             wfs.pa_survival_rate as firm_pa_survival_rate, wfs.pa_avg_cycles as firm_pa_avg_cycles,
+             wfs.contract_compatible as firm_compatible, wfs.scored_at as firm_scored_at,
+             wfs.data_end_timestamp as firm_data_end, wfs.error_message as firm_error,
+             CASE
+               WHEN wfs.id IS NULL                        THEN 'pending'
+               WHEN wfs.error_message IS NOT NULL         THEN 'error'
+               WHEN wfs.contract_compatible = false       THEN 'incompatible'
+               WHEN (SELECT latest FROM latest_data) IS NOT NULL
+                    AND wfs.data_end_timestamp IS NOT NULL
+                    AND wfs.data_end_timestamp < (SELECT latest FROM latest_data) - interval '1 day'
+                                                          THEN 'stale'
+               ELSE 'scored'
+             END as firm_score_status
+      FROM winners w
+      JOIN runs r ON r.id = w.run_id
+      LEFT JOIN winner_firm_scores wfs
+        ON wfs.winner_id = w.id
+       AND wfs.firm = ${firm}
+       AND wfs.account_size = 50000
+      WHERE w.status IN ('discovered', 'validated')
+      ORDER BY ${scoreCol} DESC NULLS LAST, w.apex_potential_score DESC NULLS LAST
+      LIMIT ${limit} OFFSET ${offset}
+    `;
+    return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+  }
+
+  // Default Apex scoring (backwards compatible)
+  const candidates = await sql`
+    SELECT w.id, w.name, w.strategy_type_id, w.instrument_id,
+           w.apex_pass_rate, w.apex_potential_score, w.apex_phase,
+           w.fresh_score, w.fresh_score_at, w.forward_score, w.recent_score,
+           r.base_timeframe, r.contract_size,
+           r.net_profit, r.max_drawdown, r.win_rate, r.profit_factor
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.status IN ('discovered', 'validated')
+      AND w.apex_pass_rate >= 0.70
+      AND w.fresh_score_at >= NOW() - INTERVAL '14 days'
+    ORDER BY w.apex_potential_score DESC
+    LIMIT ${limit} OFFSET ${offset}
+  `;
+  return c.json({ candidates, pagination: { total: candidates.length, limit, offset, hasMore: false } });
+});
+
+export default router;
