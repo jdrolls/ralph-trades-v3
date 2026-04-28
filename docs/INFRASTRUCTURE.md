@@ -209,6 +209,7 @@ Internet → Cloudflare Access (JWT mint) → cloudflared (VPS) → localhost:30
 3. **Next.js middleware** at origin verifies the JWT (defense in depth — see below)
 4. **Next.js rewrites** proxy `/api/*` requests to localhost:4000 (Hono API)
 5. **API runs internally** on port 4000, never exposed to internet directly
+6. **Loopback binding (defense in depth)** — `bun` binds API to `127.0.0.1:4000` (`api/src/index.ts` `Bun.serve` `hostname`); Next.js binds dashboard to `127.0.0.1:3000` (systemd `ExecStart -H 127.0.0.1`). Even if UFW is disabled or a routing misconfiguration occurs, the kernel refuses connections from non-loopback interfaces. cloudflared targets `localhost:3000` so the tunnel is unaffected.
 
 ## Dashboard Authentication (Cloudflare Access JWT)
 
