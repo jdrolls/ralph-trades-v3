@@ -3156,14 +3156,15 @@ class StrategyExecutor:
                 # V4.1.5: Check for stale IBKR bar subscriptions and resubscribe.
                 # keepUpToDate can silently stop delivering updates — without this,
                 # bars go stale and no signals are generated for hours.
-                # V4.1.9: Only check during trading hours. After session close (21:00 UTC /
-                # 5 PM ET), futures maintenance stops bar delivery — resubscribing is
-                # futile and generates noisy log spam every 5 minutes all night.
+                # V4.1.9: Skip during CME maintenance only (17:00–18:00 ET) — futures
+                # halt bar delivery for that hour. All other hours (including overnight)
+                # should be monitored; subscription drops before open leave strategies
+                # running on stale data through the entire pre-open warmup window.
                 try:
                     _et_tz = ZoneInfo("America/New_York")
                     _now_et = datetime.now(_et_tz)
-                    _in_session = 8 <= _now_et.hour < 17  # 8 AM - 5 PM ET (CME maintenance begins at 17:00 ET)
-                    if _in_session:
+                    _in_maintenance = 17 <= _now_et.hour < 18  # CME daily maintenance 5–6 PM ET
+                    if not _in_maintenance:
                         stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
                         if stale:
                             log.warning(
