@@ -336,43 +336,57 @@ class CrossTradeTrader:
             "averagePrice": 5384.5,
             "unrealizedProfitLoss": -2.5
         }
+
+        Raises on network/parse failure so callers can distinguish "API failure"
+        from "confirmed flat". All callers already have try/except around this call.
+        V4.1.19: removed internal exception swallowing (issue #100).
         """
-        try:
-            # Always fetch ALL positions (unfiltered) — the ?account= param is broken
-            raw = await self.client.get_positions()
-            if not isinstance(raw, list):
-                raw = [raw] if raw else []
+        # Always fetch ALL positions (unfiltered) — the ?account= param is broken
+        raw = await self.client.get_positions()
+        if not isinstance(raw, list):
+            raw = [raw] if raw else []
 
-            positions = []
-            for p in raw:
-                # Client-side account filtering (CrossTrade API doesn't filter server-side)
-                if account_name and p.get("account", "") != account_name:
-                    continue
+        positions = []
+        for p in raw:
+            # Client-side account filtering (CrossTrade API doesn't filter server-side)
+            if account_name and p.get("account", "") != account_name:
+                continue
 
-                qty = p.get("quantity", 0)
-                if qty == 0:
-                    continue
+            qty = p.get("quantity", 0)
+            if qty == 0:
+                continue
 
-                # Determine sign from marketPosition
-                market_pos = p.get("marketPosition", "").lower()
-                if market_pos == "short":
-                    qty = -abs(qty)
-                else:
-                    qty = abs(qty)
+            # Determine sign from marketPosition
+            market_pos = p.get("marketPosition", "").lower()
+            if market_pos == "short":
+                qty = -abs(qty)
+            else:
+                qty = abs(qty)
 
-                positions.append(
-                    PositionInfo(
-                        account_name=p.get("account", account_name or ""),
-                        instrument=p.get("instrument", ""),
-                        net_pos=qty,
-                        avg_price=float(p.get("averagePrice", 0)),
-                        unrealized_pnl=float(p.get("unrealizedProfitLoss", 0)),
-                    )
+            positions.append(
+                PositionInfo(
+                    account_name=p.get("account", account_name or ""),
+                    instrument=p.get("instrument", ""),
+                    net_pos=qty,
+                    avg_price=float(p.get("averagePrice", 0)),
+                    unrealized_pnl=float(p.get("unrealizedProfitLoss", 0)),
                 )
-            return positions
-        except Exception as e:
-            log.warning("get_positions_failed: %s", str(e))
-            return []
+            )
+        return positions
+
+    async def get_orders(self, account_name: Optional[str] = None) -> list[dict]:
+        """Get active/working orders via CrossTrade REST API.
+
+        Returns raw order dicts — structure is pass-through since the CrossTrade
+        orders schema is not fully documented. Filter client-side by account_name.
+        Raises on network/parse failure (let callers handle).
+        """
+        raw = await self.client.get_orders()
+        if not isinstance(raw, list):
+            raw = [raw] if raw else []
+        if account_name:
+            raw = [o for o in raw if o.get("account", "") == account_name]
+        return raw
 
     async def get_executions(self, account_name: Optional[str] = None) -> list[dict]:
         """Get recent executions (fills) via REST API."""
