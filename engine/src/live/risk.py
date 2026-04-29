@@ -64,8 +64,9 @@ class RiskManager:
         if strategy_id in self._disabled_strategies:
             return False, "emergency_disabled"
 
-        # Strategy daily loss limit (skip if not set — faithful execution)
-        if daily_loss_limit is not None and daily_pnl <= -daily_loss_limit:
+        # Strategy daily loss limit (skip if not set or zero — faithful execution).
+        # daily_loss_limit=0 means "no limit configured"; treat same as None.
+        if daily_loss_limit is not None and daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
             now = time.time()
             last = self._last_limit_log.get(strategy_id, 0)
             if now - last >= 300:  # Log at most once per 5 minutes
