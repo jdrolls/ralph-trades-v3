@@ -16,12 +16,18 @@ type ServiceProbe = {
   error: string | null;
 };
 
-type CheckProbe = {
-  name: string;
-  path: string;
-  last_run: string | null;
-  age_hours: number | null;
-  note: string;
+type CheckRun = {
+  id: number;
+  check_type: string;
+  started_at: string;
+  completed_at: string | null;
+  status: string;
+  total_steps: number | null;
+  passed_steps: number | null;
+  failed_steps: number | null;
+  failed_step_names: string[] | null;
+  summary: string | null;
+  invoked_by: string | null;
 };
 
 type IbkrFreshness = {
@@ -121,7 +127,7 @@ function ServiceRow({ probe }: { probe: ServiceProbe }) {
 
 export default function HealthPage() {
   const [services, setServices] = useState<ServiceProbe[] | null>(null);
-  const [checks, setChecks] = useState<{ probes: CheckProbe[]; notice: string } | null>(null);
+  const [checks, setChecks] = useState<{ checks: CheckRun[]; error?: string } | null>(null);
   const [ibkr, setIbkr] = useState<{ instruments: IbkrFreshness[]; stale_threshold_hours: number } | null>(null);
   const [rejections, setRejections] = useState<{ rejections: Rejection[]; rejections_24h: number } | null>(null);
   const [throughput, setThroughput] = useState<Throughput | null>(null);
@@ -138,7 +144,7 @@ export default function HealthPage() {
         fetch('/api/health/throughput').then((res) => res.json()),
       ]);
       setServices(s.services ?? []);
-      setChecks({ probes: c.probes ?? [], notice: c.notice ?? '' });
+      setChecks({ checks: c.checks ?? [], error: c.error });
       setIbkr({ instruments: i.instruments ?? [], stale_threshold_hours: i.stale_threshold_hours ?? 240 });
       setRejections({ rejections: r.rejections ?? [], rejections_24h: r.rejections_24h ?? 0 });
       setThroughput(t);
@@ -220,37 +226,73 @@ export default function HealthPage() {
         <div className="px-4 py-3 border-b border-ralph-border bg-ralph-bg/40">
           <h2 className="text-lg font-semibold text-ralph-text">2. Pre/Post-Market Check</h2>
           <p className="text-ralph-muted text-xs mt-0.5">
-            {checks?.notice ?? 'File mtime as a heartbeat proxy.'}
+            Last run per check type. Skills write to <code className="text-ralph-text">health_check_runs</code> on each invocation.
           </p>
         </div>
-        {checks && checks.probes.length > 0 ? (
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-ralph-muted text-xs uppercase">
-                <th className="py-2 px-4">Source</th>
-                <th className="py-2 px-4">Last Activity</th>
-                <th className="py-2 px-4">Age</th>
-                <th className="py-2 px-4">Note</th>
-              </tr>
-            </thead>
-            <tbody>
-              {checks.probes.map((p) => {
-                const stale = p.age_hours !== null && p.age_hours > 24;
-                return (
-                  <tr key={p.name} className="border-b border-ralph-border/50">
-                    <td className="py-3 px-4 font-mono text-xs text-ralph-text">{p.name}</td>
-                    <td className="py-3 px-4 text-xs text-ralph-muted">{formatTimestampPair(p.last_run)}</td>
-                    <td className={`py-3 px-4 text-xs font-mono ${stale ? 'text-yellow-400' : 'text-ralph-muted'}`}>
-                      {formatAgeHours(p.age_hours)}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-ralph-muted">{p.note}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+        {checks && checks.checks.length > 0 ? (
+          <div className="divide-y divide-ralph-border/50">
+            {checks.checks.map((run) => {
+              const label = run.check_type === 'pre_market' ? 'Pre-Market Check' : run.check_type === 'post_market' ? 'Post-Market Check' : run.check_type;
+              const statusColor =
+                run.status === 'pass' ? 'text-ralph-success bg-ralph-success/10 border-ralph-success/30' :
+                run.status === 'fail' ? 'text-red-400 bg-red-500/10 border-red-500/30' :
+                run.status === 'partial' ? 'text-yellow-400 bg-yellow-500/10 border-yellow-500/30' :
+                'text-ralph-muted bg-ralph-bg/40 border-ralph-border';
+              const ageMs = run.completed_at
+                ? Date.now() - new Date(run.completed_at).getTime()
+                : run.started_at
+                ? Date.now() - new Date(run.started_at).getTime()
+                : null;
+              const ageHours = ageMs !== null ? ageMs / 3_600_000 : null;
+              const stale = ageHours !== null && ageHours > 28;
+              return (
+                <div key={run.id} className="px-4 py-3 flex flex-col gap-1">
+                  <div className="flex items-center gap-3 flex-wrap">
+                    <span className="text-sm font-semibold text-ralph-text">{label}</span>
+                    <span className={`text-xs font-bold uppercase px-2 py-0.5 rounded border ${statusColor}`}>
+                      {run.status}
+                    </span>
+                    {run.invoked_by && (
+                      <span className="text-xs text-ralph-muted">{run.invoked_by}</span>
+                    )}
+                    {ageHours !== null && (
+                      <span className={`text-xs font-mono ${stale ? 'text-yellow-400' : 'text-ralph-muted'}`}>
+                        {formatAgeHours(ageHours)} ago{stale ? ' ⚠' : ''}
+                      </span>
+                    )}
+                  </div>
+                  {run.summary && (
+                    <p className="text-xs text-ralph-muted">{run.summary}</p>
+                  )}
+                  <div className="flex gap-4 text-xs text-ralph-muted flex-wrap">
+                    {run.total_steps !== null && (
+                      <span>
+                        Steps:{' '}
+                        <span className="text-ralph-success">{run.passed_steps ?? 0} pass</span>
+                        {(run.failed_steps ?? 0) > 0 && (
+                          <span className="text-red-400 ml-1">{run.failed_steps} fail</span>
+                        )}
+                        <span className="text-ralph-muted ml-1">/ {run.total_steps} total</span>
+                      </span>
+                    )}
+                    {run.failed_step_names && run.failed_step_names.length > 0 && (
+                      <span className="text-red-400">Failed: {run.failed_step_names.join(', ')}</span>
+                    )}
+                    <span>Started: {formatTimestampPair(run.started_at)}</span>
+                    {run.completed_at && <span>Completed: {formatTimestampPair(run.completed_at)}</span>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : checks?.error ? (
+          <div className="p-4 text-yellow-400 text-sm">
+            DB error (table may not exist yet — run migration): {checks.error}
+          </div>
         ) : (
-          <div className="p-4 text-ralph-muted text-sm">No check artifacts found.</div>
+          <div className="p-4 text-ralph-muted text-sm">
+            No check runs recorded yet. Run <code className="text-ralph-text">/pre-market-check</code> or <code className="text-ralph-text">/post-market-check</code> to create the first artifact.
+          </div>
         )}
       </section>
 
