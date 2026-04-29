@@ -31,6 +31,8 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -143,9 +145,9 @@ def _load_telegram_creds() -> tuple[str, str]:
     if env_file.exists():
         for line in env_file.read_text().splitlines():
             if line.startswith("TELEGRAM_BOT_TOKEN="):
-                token = line.split("=", 1)[1].strip()
+                token = line.split("=", 1)[1].strip().strip('"').strip("'")
             elif line.startswith("TELEGRAM_CHAT_ID="):
-                chat_id = line.split("=", 1)[1].strip()
+                chat_id = line.split("=", 1)[1].strip().strip('"').strip("'")
     return token, chat_id
 
 
@@ -154,8 +156,6 @@ def send_telegram_alert(msg: str) -> None:
     if not token or not chat_id:
         log.warning("Telegram creds not found — skipping alert")
         return
-    import urllib.parse
-    import urllib.request
     data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
     try:
         with urllib.request.urlopen(
