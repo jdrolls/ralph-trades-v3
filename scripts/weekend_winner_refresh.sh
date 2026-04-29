@@ -160,7 +160,7 @@ source .venv/bin/activate
 BACKFILL_START=$(date +%s)
 log "Starting IBKR backfill (90 days, 20-day chunks)"
 
-if timeout 21600 python3 "$SCRIPT_DIR/ibkr_backfill.py" \
+if timeout 21600 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 90 \
     2>&1 | tee -a "$BACKFILL_LOG" | tail -200 >> "$WORK_LOG"; then

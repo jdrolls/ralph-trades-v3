@@ -31,6 +31,8 @@ import os
 import subprocess
 import sys
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,6 +52,13 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger(__name__)
+
+# Force line-buffered output when running inside a pipeline (e.g. tee).
+# Without this, Python may block-buffer stderr in non-TTY mode and the
+# pipeline's tee process never sees any output until the process exits.
+for _s in (sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(line_buffering=True)
 
 # IB Gateway connection
 IB_HOST = "127.0.0.1"
@@ -128,6 +137,47 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     "MBT": ("MBT", "CME"),
     "MET": ("MET", "CME"),
 }
+
+
+def _load_telegram_creds() -> tuple[str, str]:
+    env_file = Path(__file__).parent.parent / "engine" / ".env"
+    token, chat_id = "", ""
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            if line.startswith("TELEGRAM_BOT_TOKEN="):
+                token = line.split("=", 1)[1].strip().strip('"').strip("'")
+            elif line.startswith("TELEGRAM_CHAT_ID="):
+                chat_id = line.split("=", 1)[1].strip().strip('"').strip("'")
+    return token, chat_id
+
+
+def send_telegram_alert(msg: str) -> None:
+    token, chat_id = _load_telegram_creds()
+    if not token or not chat_id:
+        log.warning("Telegram creds not found — skipping alert")
+        return
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
+    try:
+        with urllib.request.urlopen(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data, timeout=10
+        ):
+            pass
+    except Exception as exc:
+        log.warning(f"Failed to send Telegram alert: {exc}")
+
+
+def check_cache_health(stale_days: int = 8) -> list[str]:
+    """Return instrument names where the parquet file is older than stale_days."""
+    stale: list[str] = []
+    if not CACHE_DIR.exists():
+        return stale
+    now = time.time()
+    for p in sorted(CACHE_DIR.glob("*_stitched.parquet")):
+        age = (now - p.stat().st_mtime) / 86400
+        if age > stale_days:
+            symbol = p.stem.replace("_stitched", "")
+            stale.append(f"{symbol} ({age:.1f}d)")
+    return stale
 
 
 def get_base_symbol(instrument_id: str) -> str:
@@ -426,6 +476,7 @@ async def run_backfill(
             }
             success_count += 1
         else:
+            log.warning(f"[{i+1}/{len(target_ids)}] {instrument_id}: NO DATA returned — cache NOT updated")
             results[instrument_id] = {"status": "no_data"}
             fail_count += 1
 
@@ -436,6 +487,29 @@ async def run_backfill(
     ib.disconnect()
     log.info(f"Backfill complete: {success_count} success, {fail_count} failed")
 
+    # Alert if every instrument returned empty (gateway connected but no data).
+    if success_count == 0 and fail_count > 0:
+        msg = (
+            f"⚠️ <b>IBKR Backfill: ZERO bars written</b>\n"
+            f"All {fail_count} instruments returned no data — cache NOT updated.\n"
+            f"Check IB Gateway data subscriptions and account status."
+        )
+        log.error(msg)
+        send_telegram_alert(msg)
+        # Re-enable + restart still run so the engine isn't left stopped.
+
+    # Post-run cache health check: alert if any file is still older than 8 days.
+    stale = check_cache_health(stale_days=8)
+    if stale:
+        instruments_list = "\n".join(f"  • {s}" for s in stale[:20])
+        msg = (
+            f"⚠️ <b>IBKR Cache Still Stale After Backfill</b>\n"
+            f"{len(stale)} instrument(s) have cache older than 8 days:\n"
+            f"{instruments_list}"
+        )
+        log.warning(msg)
+        send_telegram_alert(msg)
+
     # Re-enable instruments if requested
     if reenable:
         reenable_instruments(reenable)
@@ -444,8 +518,9 @@ async def run_backfill(
     if do_restart:
         restart_engine()
 
+    all_failed = success_count == 0 and fail_count > 0
     return {
-        "success": True,
+        "success": not all_failed,
         "total": len(target_ids),
         "success_count": success_count,
         "fail_count": fail_count,
