@@ -38,6 +38,26 @@ def base_symbol(instrument: str) -> str:
     return instrument.split(" ", 1)[0].strip()
 
 
+# V4.1.19: Micro/standard contract alias map. NT add-on reports the actual
+# broker contract (MYM, MES, etc.); CrossTrade uses strategy instrument (YM, ES, etc.).
+INSTRUMENT_ALIASES: dict[str, str] = {
+    "MYM": "YM",
+    "MES": "ES",
+    "MNQ": "NQ",
+    "M2K": "RTY",
+    "MCL": "CL",
+    "MGC": "GC",
+    "M6A": "6A",
+    "M6E": "6E",
+}
+
+
+def normalize_instrument(instrument: str) -> str:
+    """Strip contract month suffix and resolve micro→standard alias."""
+    root = base_symbol(instrument)
+    return INSTRUMENT_ALIASES.get(root, root)
+
+
 def side_to_action(side: str) -> str:
     if side == "Long":
         return "Buy"
@@ -111,7 +131,7 @@ def try_match_to_order(cur, exec_row):
         ORDER_MATCH_SQL,
         {
             "account": exec_row["account"],
-            "instr_like": base_symbol(exec_row["instrument"]) + "%",
+            "instr_like": normalize_instrument(exec_row["instrument"]) + "%",
             "action": action,
             "quantity": exec_row["quantity"],
             "nt_time": exec_row["nt_time"],
@@ -129,7 +149,7 @@ def try_match_to_position(cur, exec_row):
         POSITION_MATCH_SQL,
         {
             "account": exec_row["account"],
-            "instr_like": base_symbol(exec_row["instrument"]) + "%",
+            "instr_like": normalize_instrument(exec_row["instrument"]) + "%",
             "nt_time": exec_row["nt_time"],
             "window": MATCH_WINDOW_SECONDS,
         },
