@@ -672,6 +672,57 @@ class IBKRFeed:
             log.error("ibkr_resubscribe_failed: instrument=%s", instrument_id)
         return success
 
+    async def fetch_gap_bars(self, instrument_id: str, from_dt: datetime) -> list[dict]:
+        """V4.1.17: One-shot historical fetch to fill a mid-session bar gap.
+
+        Uses keepUpToDate=False — safe to call after session close without
+        creating a new live subscription. Merges fetched bars into _bars buffer
+        so subsequent get_bars() calls see the complete data.
+
+        Returns the list of newly fetched bar dicts (may be empty on failure).
+        """
+        contract = self._contracts.get(instrument_id)
+        if not contract:
+            log.warning("ibkr_fetch_gap_bars_no_contract: %s — not subscribed", instrument_id)
+            return []
+        if not self._ib.isConnected():
+            log.warning("ibkr_fetch_gap_bars_not_connected: %s", instrument_id)
+            return []
+
+        gap_seconds = (datetime.utcnow() - from_dt).total_seconds()
+        gap_hours = max(1, int(gap_seconds / 3600) + 2)
+        try:
+            bars = await self._ib.reqHistoricalDataAsync(
+                contract,
+                endDateTime="",
+                durationStr=f"{gap_hours} H",
+                barSizeSetting="1 min",
+                whatToShow="TRADES",
+                useRTH=False,
+                keepUpToDate=False,
+            )
+            if not bars:
+                log.warning("ibkr_fetch_gap_bars_empty: instrument=%s", instrument_id)
+                return []
+
+            gap_dicts = [self._bar_to_dict(b) for b in bars]
+
+            # Merge into in-memory buffer (dedup happens in get_bars via sort+unique index)
+            buf = self._bars[instrument_id]
+            buf.extend(gap_dicts)
+            if len(buf) > MAX_BARS_PER_INSTRUMENT:
+                self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+            self._last_bar_update[instrument_id] = _time.monotonic()
+
+            log.info(
+                "ibkr_fetch_gap_bars_ok: instrument=%s fetched=%d from=%s",
+                instrument_id, len(gap_dicts), from_dt,
+            )
+            return gap_dicts
+        except Exception as e:
+            log.warning("ibkr_fetch_gap_bars_failed: instrument=%s error=%s", instrument_id, str(e))
+            return []
+
     async def stop(self) -> None:
         """Stop the IBKR feed and disconnect."""
         self._running = False

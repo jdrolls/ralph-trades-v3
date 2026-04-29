@@ -1012,6 +1012,29 @@ class StrategyExecutor:
         except Exception as e:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
 
+    async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
+        """V4.1.17: Telegram alert when daily bar export has a mid-session gap."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            f"⚠️ <b>Ralph Bar Export Short: {instrument.split('.')[0]}</b>\n\n"
+            f"Last bar: {last_bar} UTC\n"
+            f"Gap: {gap_minutes}m of session data missing\n"
+            f"Post-session audits will have a hole.\n"
+            f"Check IBKR logs for subscription drop."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_bar_export_short_failed: %s", str(e))
+
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries."""
         from src.config import get_settings
@@ -2943,7 +2966,7 @@ class StrategyExecutor:
                 if not hasattr(self, '_bars_exported_today'):
                     self._bars_exported_today: dict[str, str] = {}  # instrument -> YYYY-MM-DD
                 _today_str = datetime.now(ET).date().isoformat()
-                self._export_daily_bars_per_instrument(_today_str)
+                await self._export_daily_bars_per_instrument(_today_str)
 
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
@@ -2993,16 +3016,23 @@ class StrategyExecutor:
         if exported > 0:
             log.info("daily_bars_exported: count=%d date=%s path=%s", exported, today_str, str(export_dir))
 
-    def _export_daily_bars_per_instrument(self, today_iso: str) -> None:
-        """V4.1.16: Per-instrument bar export, decoupled from global flat state.
+    async def _export_daily_bars_per_instrument(self, today_iso: str) -> None:
+        """V4.1.17: Per-instrument bar export with completeness check and gap fill.
 
         For each unique active-strategy instrument: if every strategy on that
         instrument is flat AND off-session AND we haven't exported it today,
         write today's parquet. Skips instruments that still have an open or
         active strategy. Idempotent within a session (won't re-export the
         same instrument the same day).
+
+        New in V4.1.17: checks that the exported bars reach within 5 minutes
+        of the expected session end. If they fall short (e.g. IBKR subscription
+        dropped mid-session), attempts a one-shot gap fill via fetch_gap_bars()
+        before writing, then logs daily_bar_export_short + sends a Telegram
+        alert if still incomplete after the fill attempt.
         """
         from collections import defaultdict
+        from datetime import time as _time_t, timedelta, timezone as _tz
         from pathlib import Path
 
         # Group strategies by instrument
@@ -3014,6 +3044,9 @@ class StrategyExecutor:
         export_dir.mkdir(parents=True, exist_ok=True)
         today_str = today_iso.replace("-", "")
         exported_now = []
+
+        et_tz = ZoneInfo("America/New_York")
+        today_et = datetime.now(et_tz).date()
 
         for instrument_id, strats in by_instr.items():
             if self._bars_exported_today.get(instrument_id) == today_iso:
@@ -3033,6 +3066,44 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(instrument_id, limit=2000)
                 if bars is None or bars.empty:
                     continue
+
+                # V4.1.17: Compute expected session end in naive UTC for comparison.
+                # Bars index is naive UTC (see ibkr_feed._bar_to_dict → tzinfo stripped).
+                max_end_et = max(
+                    (s.session.end_time for s in strats if s.session),
+                    default=_time_t(16, 0),
+                )
+                session_end_et = datetime.combine(today_et, max_end_et, tzinfo=et_tz)
+                session_end_utc = session_end_et.astimezone(_tz.utc).replace(tzinfo=None)
+                completeness_threshold = session_end_utc - timedelta(minutes=5)
+
+                last_bar = bars.index.max()
+
+                if last_bar < completeness_threshold:
+                    # Buffer is short — attempt one-shot gap fill before writing.
+                    gap_start = last_bar.to_pydatetime() + timedelta(minutes=1)
+                    log.warning(
+                        "daily_bar_export_gap_detected: instrument=%s last_bar=%s "
+                        "expected_end=%s — fetching gap",
+                        instrument_id, last_bar, session_end_utc,
+                    )
+                    await self.md_feed.fetch_gap_bars(instrument_id, gap_start)
+                    bars = self.md_feed.get_bars(instrument_id, limit=2000)
+                    if not bars.empty:
+                        last_bar = bars.index.max()
+
+                # Final completeness assertion — log + alert if still short.
+                if last_bar < completeness_threshold:
+                    gap_minutes = int((session_end_utc - last_bar).total_seconds() / 60)
+                    log.warning(
+                        "daily_bar_export_short: instrument=%s last_bar=%s "
+                        "expected_end=%s gap_minutes=%d",
+                        instrument_id, last_bar, session_end_utc, gap_minutes,
+                    )
+                    asyncio.ensure_future(
+                        self._notify_bar_export_short(instrument_id, last_bar, gap_minutes)
+                    )
+
                 symbol = instrument_id.split(".")[0]
                 filepath = export_dir / f"{today_str}_{symbol}.parquet"
                 bars.to_parquet(filepath)
@@ -3088,7 +3159,7 @@ class StrategyExecutor:
                 try:
                     _et_tz = ZoneInfo("America/New_York")
                     _now_et = datetime.now(_et_tz)
-                    _in_session = 8 <= _now_et.hour < 16  # 8 AM - 4 PM ET (RTH only; after close bars go stale naturally)
+                    _in_session = 8 <= _now_et.hour < 17  # 8 AM - 5 PM ET (CME maintenance begins at 17:00 ET)
                     if _in_session:
                         stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
                         if stale:
