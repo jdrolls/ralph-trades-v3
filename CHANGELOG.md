@@ -1,5 +1,30 @@
 # Ralph Trades - Changelog
 
+## [V4.1.18] - 2026-04-29 - Race-fill-miss fix (closes #84)
+
+### Summary
+
+45 NT fills (8.4% of broker fills) were not written to Ralph DB on 2026-04-28 due to three root causes: fast-SL race window, multi-ticket partial fills, and missing NT-backed fallback recovery.
+
+### Changes
+
+**engine/src/live/executor.py**
+- `_fast_poll_after_send`: delays changed from `(1.0, 1.5, 1.5)` (T+1/T+2.5/T+4) to `(1.0, 2.0, 2.0)` (T+1/T+3/T+5) — wider polling window catches more sub-5s open+close trades.
+- New `_try_nt_execution_recovery(pending)`: called from the 60s discard path before marking an order as Discarded. Queries `nt_executions` for matching entry+exit fill pair; if both found, synthesizes a closed `live_positions` row with realized_pnl. Catches fast-SL fills that closed before all CT position-poll ticks fired.
+
+**services/nt-webhook/reconciler.py**
+- `ORDER_MATCH_SQL`: changed `quantity = %(quantity)s` to `quantity >= %(quantity)s`; exclusion subquery changed from "any match" to "qty-sum >= order qty" to allow partial fill accumulation across multiple NT tickets.
+- `try_match_to_order`: returns `(order_id, order_quantity)` tuple; caller logs `partial_fill_match` when exec qty < order qty.
+- New `_notify_orphan_alert`: sends Telegram message when `stats["orphan"] > ORPHAN_ALERT_THRESHOLD` (default 5, env-configurable via `RECONCILE_ORPHAN_ALERT_THRESHOLD`). Reads `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` from env; skips silently if unset.
+
+**services/nt-webhook/.env**
+- Added `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` placeholder vars for reconciler Telegram alerts.
+
+### Acceptance criteria met
+- NT execution fallback ensures entry+SL in <5s produces live_positions row with realized_pnl
+- Reconciler partial fill accumulation reduces orphan count for multi-ticket orders
+- Telegram alert fires when daily orphan count > 5
+
 ## [6.0.0] - 2026-04-26 - Databento Data Migration + Three-Track Reset
 
 ### Major changes (data architecture)

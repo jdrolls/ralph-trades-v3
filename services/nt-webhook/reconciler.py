@@ -24,6 +24,7 @@ import psycopg2.extras
 DB_DSN = os.environ.get("RALPH_DB_DSN", "dbname=ralph user=ralph password=ralph host=localhost")
 ORPHAN_GRACE_SECONDS = int(os.environ.get("RECONCILE_ORPHAN_GRACE_SECONDS", "300"))
 MATCH_WINDOW_SECONDS = int(os.environ.get("RECONCILE_MATCH_WINDOW_SECONDS", "60"))
+ORPHAN_ALERT_THRESHOLD = int(os.environ.get("RECONCILE_ORPHAN_ALERT_THRESHOLD", "5"))
 
 logging.basicConfig(
     level=os.environ.get("RECONCILER_LOG_LEVEL", "INFO"),
@@ -55,18 +56,27 @@ def is_known_sim_account(cur, account: str) -> bool:
     return bool(cur.fetchone())
 
 
+# V4.1.18: quantity changed from exact-match (=) to allow partial fills (>=).
+# NT sometimes splits a qty=2 order into two qty=1 tickets ms apart. The old
+# exact-match excluded the order after the first partial was linked; the
+# qty-sum exclusion keeps the order eligible until all quantity is accounted for.
 ORDER_MATCH_SQL = """
-SELECT o.id, o.created_at
+SELECT o.id, o.created_at, o.quantity AS order_quantity
   FROM live_orders o
   JOIN live_strategies ls ON ls.id = o.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
  WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
    AND o.contract_symbol LIKE %(instr_like)s
    AND o.action = %(action)s
-   AND o.quantity = %(quantity)s
+   AND o.quantity >= %(quantity)s
    AND ABS(EXTRACT(EPOCH FROM (o.created_at - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
    AND o.id NOT IN (
-       SELECT matched_order_id FROM nt_executions WHERE matched_order_id IS NOT NULL
+       SELECT ne.matched_order_id
+         FROM nt_executions ne
+         JOIN live_orders lo ON lo.id = ne.matched_order_id
+        WHERE ne.matched_order_id IS NOT NULL
+        GROUP BY ne.matched_order_id, lo.quantity
+       HAVING SUM(ne.quantity) >= lo.quantity
    )
  ORDER BY ABS(EXTRACT(EPOCH FROM (o.created_at - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
  LIMIT 1
@@ -93,6 +103,7 @@ SELECT p.id, p.opened_at, p.closed_at
 
 
 def try_match_to_order(cur, exec_row):
+    """Returns (order_id, order_quantity) tuple, or None if no match."""
     action = side_to_action(exec_row["side"])
     if not action:
         return None
@@ -110,7 +121,7 @@ def try_match_to_order(cur, exec_row):
     r = cur.fetchone()
     if r is None:
         return None
-    return r["id"]
+    return r["id"], r["order_quantity"]
 
 
 def try_match_to_position(cur, exec_row):
@@ -175,20 +186,27 @@ def reconcile_once():
                     continue
 
                 # Try entry-fill match against live_orders
-                order_id = try_match_to_order(cur, row)
-                if order_id is not None:
+                order_match = try_match_to_order(cur, row)
+                if order_match is not None:
+                    order_id, order_quantity = order_match
+                    is_partial = row["quantity"] < order_quantity
                     cur.execute(
                         "UPDATE nt_executions SET matched_order_id = %s, "
                         "reconciled_at = NOW() WHERE id = %s",
                         (order_id, row["id"]),
                     )
-                    log.info(
-                        "matched_order: exec_id=%d -> order_id=%d account=%s instrument=%s",
-                        row["id"],
-                        order_id,
-                        row["account"],
-                        row["instrument"],
-                    )
+                    if is_partial:
+                        log.info(
+                            "partial_fill_match: exec_id=%d -> order_id=%d "
+                            "exec_qty=%d order_qty=%d account=%s instrument=%s",
+                            row["id"], order_id, row["quantity"], order_quantity,
+                            row["account"], row["instrument"],
+                        )
+                    else:
+                        log.info(
+                            "matched_order: exec_id=%d -> order_id=%d account=%s instrument=%s",
+                            row["id"], order_id, row["account"], row["instrument"],
+                        )
                     stats["matched_order"] += 1
                     conn.commit()
                     continue
@@ -241,6 +259,47 @@ def reconcile_once():
             log.info("reconciler_done: %s", stats)
     finally:
         conn.close()
+
+    # V4.1.18: Alert when orphan count exceeds threshold — indicates systematic
+    # fill-miss that warrants manual review via post_market_audit.
+    if stats["orphan"] > ORPHAN_ALERT_THRESHOLD:
+        _notify_orphan_alert(stats["orphan"])
+
+
+def _notify_orphan_alert(orphan_count: int) -> None:
+    """V4.1.18: Send Telegram alert when daily orphan count exceeds threshold.
+
+    Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env. Skips silently
+    if either is missing. Uses urllib (no extra deps).
+    """
+    import json as _json
+    import urllib.request
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat_id:
+        log.debug("orphan_alert_skipped: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set")
+        return
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    msg = (
+        "⚠️ <b>Ralph Fill-Miss Alert</b>\n\n"
+        f"Date: {today}\n"
+        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD})\n"
+        f"NT fills with no matching Ralph order/position — check post_market_audit.py for details.\n"
+        f"Root cause is likely fast-SL race or partial-fill split."
+    )
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = _json.dumps({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
+    try:
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+        log.info("orphan_alert_sent: count=%d", orphan_count)
+    except Exception as e:
+        log.warning("orphan_alert_failed: %s", str(e))
 
 
 if __name__ == "__main__":

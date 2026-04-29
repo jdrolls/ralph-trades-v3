@@ -1764,7 +1764,7 @@ class StrategyExecutor:
             return
         instrument = pending.get("instrument", strategy.instrument_id)
         base_symbol = instrument.replace(".v.0", "")
-        for delay in (1.0, 1.5, 1.5):
+        for delay in (1.0, 2.0, 2.0):  # V4.1.18: T+1, T+3, T+5 (was T+1, T+2.5, T+4)
             await asyncio.sleep(delay)
             if pending not in self._pending_orders:
                 return  # resolved by regular poll or earlier fast-poll tick
@@ -1801,6 +1801,120 @@ class StrategyExecutor:
             except Exception as e:
                 log.error("fast_poll_record_error: strategy_id=%d error=%s", strategy.id, str(e))
             return
+
+    def _try_nt_execution_recovery(self, pending: dict) -> bool:
+        """V4.1.18: NT-execution-backed fill recovery for fast-SL race misses.
+
+        When a pending order hits the 60s discard threshold and CT still shows
+        no open position, the fill may have happened and closed (entry+SL in
+        <5s) before any fast-poll tick could observe it. This method checks
+        nt_executions for a matching entry fill AND a subsequent exit fill.
+        If both are present, synthesizes the closed position so Ralph DB has
+        a realized_pnl row rather than a 'Discarded' order.
+
+        Returns True if recovery succeeded (caller should mark order Filled),
+        False if insufficient data (caller should discard as before).
+
+        Only creates a position when BOTH entry and exit fills are confirmed —
+        avoids phantom open positions when just the entry exists.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        strategy = pending.get("strategy")
+        if not strategy:
+            return False
+
+        instrument = pending.get("instrument", strategy.instrument_id)
+        base_symbol = instrument.replace(".v.0", "")
+        action = pending.get("action", "")
+        if not action:
+            return False
+
+        entry_side = "Long" if action == "Buy" else "Short"
+        exit_side = "Short" if entry_side == "Long" else "Long"
+        placed_at = pending["placed_at"]  # naive UTC datetime
+        account = strategy.broker_account_name or ""
+        if not account:
+            return False
+
+        try:
+            search_end = placed_at + timedelta(seconds=120)
+            with get_db() as db:
+                entry_row = db.execute(
+                    text("""
+                        SELECT id, price, quantity, nt_time
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "start_t": placed_at,
+                        "end_t": search_end,
+                    },
+                ).fetchone()
+
+                if not entry_row:
+                    return False
+
+                entry_price = float(entry_row.price)
+                entry_nt_time = entry_row.nt_time
+
+                exit_end = entry_nt_time + timedelta(seconds=300)
+                exit_row = db.execute(
+                    text("""
+                        SELECT id, price, quantity, nt_time
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time > :entry_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": exit_side,
+                        "entry_t": entry_nt_time,
+                        "end_t": exit_end,
+                    },
+                ).fetchone()
+
+                if not exit_row:
+                    return False
+
+                exit_price = float(exit_row.price)
+
+        except Exception as e:
+            log.debug("nt_recovery_query_error: strategy_id=%d error=%s", strategy.id, str(e))
+            return False
+
+        try:
+            self._update_order_fill(pending["order_db_id"], fill_price=entry_price, quantity=pending["quantity"])
+            self._record_fill(pending["order_db_id"], entry_price, pending["quantity"])
+            self._create_position(strategy, pending, entry_price)
+            self._close_position(strategy, exit_price)
+            realized_pnl = (exit_price - entry_price) * (
+                pending["quantity"] if action == "Buy" else -pending["quantity"]
+            ) * strategy.point_value
+            log.info(
+                "nt_recovery_fill_created: strategy_id=%d instrument=%s entry=%.4f exit=%.4f pnl=%.2f",
+                strategy.id, instrument, entry_price, exit_price, realized_pnl,
+            )
+            return True
+        except Exception as e:
+            log.error("nt_recovery_record_error: strategy_id=%d error=%s", strategy.id, str(e))
+            return False
 
     async def _check_fills_crosstrade(self) -> None:
         """Check CrossTrade positions via REST API for fill detection.
@@ -1941,13 +2055,22 @@ class StrategyExecutor:
                         self._consecutive_failures[strategy.id] = 0
                         resolved.append(pending)
                     else:
-                        # Real discard — no broker fill, no phantom row.
-                        log.info(
-                            "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
-                            strategy.id, instrument,
-                        )
-                        self._mark_order_discarded(pending["order_db_id"])
-                        resolved.append(pending)
+                        # V4.1.18: Before discarding, check nt_executions for a
+                        # fast-SL fill pair (entry+exit both completed before CT
+                        # could show the position). This recovers the 8.4% race-miss
+                        # class where tight-SL strategies open+close in <5s.
+                        recovered = self._try_nt_execution_recovery(pending)
+                        if recovered:
+                            self._consecutive_failures[strategy.id] = 0
+                            resolved.append(pending)
+                        else:
+                            # Real discard — no broker fill, no phantom row.
+                            log.info(
+                                "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
+                                strategy.id, instrument,
+                            )
+                            self._mark_order_discarded(pending["order_db_id"])
+                            resolved.append(pending)
 
         for p in resolved:
             if p in self._pending_orders:
