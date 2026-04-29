@@ -72,11 +72,11 @@ export default function PositionMonitor() {
                       {p.quantity > 0 ? `+${p.quantity}` : p.quantity}
                     </span>
                   </td>
-                  <td className="px-4 py-2 text-right font-mono">{p.avg_entry_price?.toFixed(2)}</td>
-                  <td className="px-4 py-2 text-right font-mono">{p.current_price?.toFixed(2) || '—'}</td>
+                  <td className="px-4 py-2 text-right font-mono">{p.avg_entry_price != null ? Number(p.avg_entry_price).toFixed(2) : '—'}</td>
+                  <td className="px-4 py-2 text-right font-mono">{p.current_price != null ? Number(p.current_price).toFixed(2) : '—'}</td>
                   <td className="px-4 py-2 text-right font-mono">
-                    <span className={(p.unrealized_pnl || 0) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
-                      ${(p.unrealized_pnl || 0).toFixed(2)}
+                    <span className={Number(p.unrealized_pnl || 0) >= 0 ? 'text-ralph-success' : 'text-red-400'}>
+                      ${Number(p.unrealized_pnl || 0).toFixed(2)}
                     </span>
                   </td>
                   <td className="px-4 py-2 text-ralph-muted text-xs">
