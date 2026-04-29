@@ -7,7 +7,7 @@ import Link from 'next/link';
 export default function Navigation() {
   const pathname = usePathname();
   const [engineStatus, setEngineStatus] = useState<{ running: boolean; current_task?: string }>({
-    running: true,
+    running: false,
   });
   const [menuOpen, setMenuOpen] = useState(false);
 

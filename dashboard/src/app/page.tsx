@@ -176,10 +176,10 @@ export default function Overview() {
 
       {/* Stats Grid */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-        <StatCard 
-          label="Total Runs" 
+        <StatCard
+          label="Total Runs"
           value={parseInt(String(stats?.total_runs || 0)).toLocaleString()}
-          subValue={`+${stats?.runs_today || 0} today`}
+          subValue={engineStatus.running ? `+${stats?.runs_today || 0} today` : 'engine stopped'}
         />
         <StatCard
           label="Eval Pass Rate"
