@@ -282,7 +282,12 @@ def reconcile_once():
 
     # V4.1.18: Alert when orphan count exceeds threshold — indicates systematic
     # fill-miss that warrants manual review via post_market_audit.
-    if stats["orphan"] > ORPHAN_ALERT_THRESHOLD:
+    # V4.1.19: Skip alert before 14:30 UTC (9:30 ET session open) — pre-market
+    # test fills from PreMarketCheck arrive in nt_executions with no live_orders
+    # match and are guaranteed orphans, but they are not real misses.
+    _now_utc = datetime.now(timezone.utc)
+    _pre_session = _now_utc.hour * 60 + _now_utc.minute < 14 * 60 + 30
+    if stats["orphan"] > ORPHAN_ALERT_THRESHOLD and not _pre_session:
         _notify_orphan_alert(stats["orphan"])
 
 
