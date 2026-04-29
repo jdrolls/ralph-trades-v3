@@ -2966,7 +2966,10 @@ class StrategyExecutor:
                 if not hasattr(self, '_bars_exported_today'):
                     self._bars_exported_today: dict[str, str] = {}  # instrument -> YYYY-MM-DD
                 _today_str = datetime.now(ET).date().isoformat()
-                await self._export_daily_bars_per_instrument(_today_str)
+                if not hasattr(self, '_bar_export_task') or self._bar_export_task.done():
+                    self._bar_export_task = asyncio.create_task(
+                        self._export_daily_bars_per_instrument(_today_str)
+                    )
 
             except Exception as e:
                 log.error("executor_loop_error: error=%s", str(e))
