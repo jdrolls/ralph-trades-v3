@@ -231,6 +231,9 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 58. **Router Split (PR #78 / issue #30)** — API endpoints live in `api/src/routes/{engine,winners,leaderboard,live,prop-farm,learning,health,risk,scaling,home}.ts`. `api/src/index.ts` is a 60-line bootstrap that mounts each router at `/`. Bearer-auth middleware is at `api/src/middleware/auth.ts` and is attached per-router (mutating routers carry it; read-only routers skip it). When **adding** an endpoint: pick the right router file, follow the `router.get(...)`/`router.post(...)` pattern, attach `authMiddleware` if it's a mutation. Don't put endpoints in `index.ts` — they belong in routers.
 
+59. **Fast-Poll Entry Fill Detection (V4.1.15 / issue #84)** — `_fast_poll_after_send()` in `executor.py` fires at T+1.0, T+2.5, T+4.0 seconds after every bracket send. Catches entry+SL trades that open and close inside the 5s `_check_fills_crosstrade` poll window (the "race-miss" class). Verified 2026-04-28: all 12 sid=80 fills detected at 1.5–1.8s; 5.1s-hold trade fully recorded. Before fix: 8.4–18% of NT executions were never written to DB. After fix: 0% race-miss (fill lag ≤2s). **`live_orders.order_type` and `.status` use Title Case** (`'Bracket'`, `'Filled'`, `'Cancelled'`) — always match case in SQL or use `ILIKE`.
+
+
 ## Deployment
 
 ```bash
