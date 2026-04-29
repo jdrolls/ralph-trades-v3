@@ -138,14 +138,23 @@ router.get('/api/trades/:runId', async (c) => {
 // ENGINE CONTROL
 // ═══════════════════════════════════════════════════════════════════════════
 
+const ENGINE_STALE_MS = 5 * 60 * 1000; // 5 minutes — engine writes every iteration
+
 router.get('/api/engine/status', async (c) => {
   try {
     const statusFile = Bun.file('../engine/state/status.json');
     if (await statusFile.exists()) {
       const status = await statusFile.json();
+      // If last_update is older than 5 min the process was killed without updating the file
+      if (status.last_update) {
+        const age = Date.now() - new Date(status.last_update).getTime();
+        if (age > ENGINE_STALE_MS) {
+          return c.json({ ...status, running: false });
+        }
+      }
       return c.json(status);
     }
-    return c.json({ running: true, current_task: 'Unknown', last_update: '' });
+    return c.json({ running: false, current_task: 'Unknown', last_update: '' });
   } catch (e) {
     return c.json({ running: false, error: String(e) });
   }
