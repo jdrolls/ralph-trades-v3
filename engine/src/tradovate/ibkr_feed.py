@@ -689,13 +689,17 @@ class IBKRFeed:
             log.warning("ibkr_fetch_gap_bars_not_connected: %s", instrument_id)
             return []
 
-        gap_seconds = (datetime.utcnow() - from_dt).total_seconds()
-        gap_hours = max(1, int(gap_seconds / 3600) + 2)
+        gap_seconds = int((datetime.utcnow() - from_dt).total_seconds()) + 7200  # 2h buffer
+        if gap_seconds <= 86400:
+            duration_str = f"{gap_seconds} S"
+        else:
+            gap_days = (gap_seconds + 86399) // 86400  # ceiling division
+            duration_str = f"{gap_days} D"
         try:
             bars = await self._ib.reqHistoricalDataAsync(
                 contract,
                 endDateTime="",
-                durationStr=f"{gap_hours} H",
+                durationStr=duration_str,
                 barSizeSetting="1 min",
                 whatToShow="TRADES",
                 useRTH=False,
