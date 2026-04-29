@@ -163,7 +163,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 24. **Strategy Detail Page** - Stats use `live_positions` (not `live_orders`). PostgreSQL DECIMAL values arrive as strings — always `Number()` or `parseFloat()` before `.toFixed()`. Positions before 2026-03-25 excluded (pre-V4.0.6 TP/SL bug data).
 
-25. **Executor Restart via SSH** - `ssh dora 'echo "PASSWORD" | sudo -S systemctl restart ralph-live'`. Sudoers file not present — password required.
+25. **Executor Restart via SSH** - `ssh dora 'sudo systemctl restart ralph-live'` works passwordlessly (restart-only sudoers rule). No password needed. `status` and `journalctl` still require a tty — pipe sudo only works for restart/stop/start.
 
 26. **Disabled Instruments Must Be `active=false` in DB** - `UPDATE instruments SET active = false WHERE id IN ('ZS','ZL','ZW','ZC','ZM','MET','6S');` Missing-data blacklist is in-memory (lost on restart) — `active=true` wastes cycles until blacklist rebuilds.
 
@@ -232,6 +232,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 58. **Router Split (PR #78 / issue #30)** — API endpoints live in `api/src/routes/{engine,winners,leaderboard,live,prop-farm,learning,health,risk,scaling,home}.ts`. `api/src/index.ts` is a 60-line bootstrap that mounts each router at `/`. Bearer-auth middleware is at `api/src/middleware/auth.ts` and is attached per-router (mutating routers carry it; read-only routers skip it). When **adding** an endpoint: pick the right router file, follow the `router.get(...)`/`router.post(...)` pattern, attach `authMiddleware` if it's a mutation. Don't put endpoints in `index.ts` — they belong in routers.
 
 59. **Fast-Poll Entry Fill Detection (V4.1.15 / issue #84)** — `_fast_poll_after_send()` in `executor.py` fires at T+1.0, T+2.5, T+4.0 seconds after every bracket send. Catches entry+SL trades that open and close inside the 5s `_check_fills_crosstrade` poll window (the "race-miss" class). Verified 2026-04-28: all 12 sid=80 fills detected at 1.5–1.8s; 5.1s-hold trade fully recorded. Before fix: 8.4–18% of NT executions were never written to DB. After fix: 0% race-miss (fill lag ≤2s). **`live_orders.order_type` and `.status` use Title Case** (`'Bracket'`, `'Filled'`, `'Cancelled'`) — always match case in SQL or use `ILIKE`.
+
+60. **Daily Bar Export Completeness Check + Gap Fill (V4.1.17 / issue #83)** — `_export_daily_bars_per_instrument()` (now async) checks `last_bar_time >= session_end - 5min` before writing parquet. If short: calls `IBKRFeed.fetch_gap_bars()` — a one-shot `keepUpToDate=False` reqHistoricalDataAsync for just the gap window — merges into in-memory buffer, then writes. Fires `daily_bar_export_short` log + Telegram alert if still short after fill attempt. Partial parquet is always written (partial > nothing). Watchdog stale-bar check extended 16→17 ET to cover full CME session before maintenance window. Root cause of 2026-04-28 truncation: IBKR `keepUpToDate` subscription dropped at 09:00 ET; export at session close wrote whatever was in the frozen buffer.
 
 
 ## Deployment

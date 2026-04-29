@@ -1,5 +1,29 @@
 # Ralph Trades - Changelog
 
+## [V4.1.17] - 2026-04-29 - Daily bar export completeness check + gap fill (closes #83)
+
+### Summary
+
+`engine/data/daily_bars/{YYYYMMDD}_{SYMBOL}.parquet` files for ES-family instruments ended at 14:59 UTC (09:00 MST) on 2026-04-28 even though the session ran until 20:00 UTC. Root cause: IBKR `keepUpToDate` subscription dropped at session open; the export at session close wrote the frozen in-memory buffer with no completeness check, no alert, and no recovery.
+
+### Changes
+
+**engine/src/live/executor.py**
+- `_export_daily_bars_per_instrument` made `async`; call site updated to `await`.
+- Per-instrument completeness check: computes `session_end_utc` from strategy `end_time` configs, checks `last_bar >= session_end - 5min`.
+- If short: calls `await self.md_feed.fetch_gap_bars(instrument_id, gap_start)` (one-shot historical re-fetch), re-reads buffer, writes parquet regardless.
+- If still short after fill: logs `daily_bar_export_short` + fires `_notify_bar_export_short` Telegram.
+- Watchdog stale-bar window extended `< 16` → `< 17` ET (CME trades until 17:00 ET before maintenance).
+- New `_notify_bar_export_short` Telegram helper (same pattern as `_notify_ibkr_stuck`).
+
+**engine/src/tradovate/ibkr_feed.py**
+- New `fetch_gap_bars(instrument_id, from_dt)`: one-shot `keepUpToDate=False` reqHistoricalDataAsync for a specific time window; merges bars into `_bars` buffer, updates `_last_bar_update`. Returns `[]` gracefully if not connected or contract unknown.
+
+### Acceptance criteria met
+- Export checks `last_bar >= session_end - 5min`; logs `daily_bar_export_gap_detected` and attempts fill before writing
+- Telegram fires `daily_bar_export_short` if gap persists after fill attempt
+- Partial parquet always written (partial > nothing)
+
 ## [V4.1.18] - 2026-04-29 - Race-fill-miss fix (closes #84)
 
 ### Summary
