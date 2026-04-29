@@ -102,11 +102,26 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
  LIMIT 1
 """
 
+# V4.1.20: Unified remaining-capacity position match (fixes #106 + #108).
+#
+# Previously used a simple "exclude if any fill matched" check, which caused two bugs:
+#   #106 (EOD gap): a wrong-quantity fill could steal a position, orphaning the correct fill.
+#   #108 (split fills): the second 1-lot fill of a 2-lot exit was excluded after the first match.
+#
+# Fix: LEFT JOIN computes already-matched qty; filter by remaining capacity >= fill qty;
+# order by ABS(remaining - fill_qty) to prefer exact-capacity matches and prevent stealing.
 POSITION_MATCH_SQL = """
-SELECT p.id, p.opened_at, p.closed_at
+SELECT p.id, p.opened_at, p.closed_at,
+       COALESCE(agg.matched_qty, 0) AS already_matched
   FROM live_positions p
   JOIN live_strategies ls ON ls.id = p.live_strategy_id
   JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
+  LEFT JOIN (
+      SELECT matched_position_id, SUM(quantity) AS matched_qty
+        FROM nt_executions
+       WHERE matched_position_id IS NOT NULL
+       GROUP BY matched_position_id
+  ) agg ON agg.matched_position_id = p.id
  WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
    AND p.contract_symbol LIKE %(instr_like)s
    AND p.opened_at <= ((%(nt_time)s AT TIME ZONE 'UTC') + make_interval(secs => %(window)s))
@@ -114,10 +129,10 @@ SELECT p.id, p.opened_at, p.closed_at
        p.closed_at IS NULL
        OR ABS(EXTRACT(EPOCH FROM (p.closed_at - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
    )
-   AND p.id NOT IN (
-       SELECT matched_position_id FROM nt_executions WHERE matched_position_id IS NOT NULL
-   )
- ORDER BY ABS(EXTRACT(EPOCH FROM (COALESCE(p.closed_at, p.opened_at) - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
+   AND (p.quantity - COALESCE(agg.matched_qty, 0)) >= %(quantity)s
+ ORDER BY
+   ABS((p.quantity - COALESCE(agg.matched_qty, 0)) - %(quantity)s) ASC,
+   ABS(EXTRACT(EPOCH FROM (COALESCE(p.closed_at, p.opened_at) - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
  LIMIT 1
 """
 
@@ -145,6 +160,12 @@ def try_match_to_order(cur, exec_row):
 
 
 def try_match_to_position(cur, exec_row):
+    """Returns (position_id, match_type) or (None, None).
+
+    match_type="exact"     — fill qty fills all remaining capacity (already_matched == 0 and
+                             remaining == fill qty, or partially-matched position completed exactly)
+    match_type="aggregate" — fill is part of a split exit; position had prior fills
+    """
     cur.execute(
         POSITION_MATCH_SQL,
         {
@@ -152,12 +173,14 @@ def try_match_to_position(cur, exec_row):
             "instr_like": normalize_instrument(exec_row["instrument"]) + "%",
             "nt_time": exec_row["nt_time"],
             "window": MATCH_WINDOW_SECONDS,
+            "quantity": exec_row["quantity"],
         },
     )
     r = cur.fetchone()
     if r is None:
-        return None
-    return r["id"]
+        return None, None
+    match_type = "aggregate" if r["already_matched"] > 0 else "exact"
+    return r["id"], match_type
 
 
 def reconcile_once():
@@ -232,7 +255,7 @@ def reconcile_once():
                     continue
 
                 # Try exit-fill match against live_positions
-                position_id = try_match_to_position(cur, row)
+                position_id, match_type = try_match_to_position(cur, row)
                 if position_id is not None:
                     cur.execute(
                         "UPDATE nt_executions SET matched_position_id = %s, "
@@ -240,9 +263,10 @@ def reconcile_once():
                         (position_id, row["id"]),
                     )
                     log.info(
-                        "matched_position: exec_id=%d -> position_id=%d account=%s instrument=%s",
+                        "matched_position: exec_id=%d -> position_id=%d match_type=%s account=%s instrument=%s",
                         row["id"],
                         position_id,
+                        match_type,
                         row["account"],
                         row["instrument"],
                     )
