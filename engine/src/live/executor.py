@@ -1711,6 +1711,71 @@ class StrategyExecutor:
                 },
             )
 
+    async def _try_save_bracket_order_ids(self, strategy: "LiveStrategy", account_name: str) -> None:
+        """V4.1.19: Best-effort — query CT orders after bracket entry fill to record TP/SL order IDs.
+
+        CrossTrade's webhook is fire-and-forget and returns no order IDs. After
+        a bracket entry fills, we query the REST /orders endpoint and match the
+        newest Working limit (TP) and stop (SL) orders for the account+instrument.
+        Stores them in live_positions.take_profit_order_id / stop_order_id so the
+        executor can cancel protective orders after a restart (issue #100 RC2).
+
+        Failure is non-fatal — leaves the IDs NULL (previous behavior).
+        """
+        from sqlalchemy import text
+
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        base_symbol = instrument.replace(".v.0", "")
+
+        try:
+            ct_orders = await self.ct_trader.get_orders(account_name)
+        except Exception as e:
+            log.warning("bracket_ids_fetch_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            return
+
+        tp_id: Optional[int] = None
+        sl_id: Optional[int] = None
+        for o in ct_orders:
+            o_inst = o.get("instrument", "").replace(" ", "").split(" ")[0]
+            if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+                continue
+            o_type = o.get("orderType", o.get("type", "")).lower()
+            o_id = o.get("orderId") or o.get("id")
+            if not o_id:
+                continue
+            if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
+                tp_id = int(o_id)
+            elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
+                sl_id = int(o_id)
+            if tp_id and sl_id:
+                break
+
+        if tp_id is None and sl_id is None:
+            log.debug("bracket_ids_not_found: strategy_id=%d — CT orders returned no matching Working orders", strategy.id)
+            return
+
+        try:
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        UPDATE live_positions
+                        SET take_profit_order_id = :tp, stop_order_id = :sl
+                        WHERE id = (
+                            SELECT id FROM live_positions
+                            WHERE live_strategy_id = :sid AND closed_at IS NULL
+                            ORDER BY opened_at DESC
+                            LIMIT 1
+                        )
+                    """),
+                    {"tp": tp_id, "sl": sl_id, "sid": strategy.id},
+                )
+            log.info(
+                "bracket_order_ids_saved: strategy_id=%d tp_order_id=%s sl_order_id=%s",
+                strategy.id, tp_id, sl_id,
+            )
+        except Exception as e:
+            log.warning("bracket_ids_save_failed: strategy_id=%d error=%s", strategy.id, str(e))
+
     async def _update_position_prices(self) -> None:
         """Update current prices and P&L for all open positions using IBKR market data."""
         from sqlalchemy import text
@@ -1820,6 +1885,8 @@ class StrategyExecutor:
                 )
                 self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
                 self._create_position(strategy, pending, fill_price)
+                # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
+                await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                 self._consecutive_failures[strategy.id] = 0
             except Exception as e:
                 log.error("fast_poll_record_error: strategy_id=%d error=%s", strategy.id, str(e))
@@ -1949,6 +2016,12 @@ class StrategyExecutor:
            - If position gone → TP/SL hit, close with IBKR bar price
         2. For strategies where we just sent an order (pending):
            - Check if CrossTrade now shows a position → entry fill confirmed
+
+        Known: CrossTrade /positions has a 30-120s lag after a bracket TP/SL fill
+        (observed on 2026-04-29: API showed open position 18 ticks past TP with
+        unrealizedProfitLoss still updating, while DB closed_at was already written).
+        This is acceptable — the 5s poll loop eventually sees the position gone.
+        The lag does not cause data corruption (issue #100 RC3, no code fix needed).
         """
         # Check pending orders — did entries fill?
         resolved = []
@@ -2025,6 +2098,8 @@ class StrategyExecutor:
                 )
                 self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
                 self._create_position(strategy, pending, fill_price)
+                # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
+                await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
 
                 # Reset failure counter
                 self._consecutive_failures[strategy.id] = 0
@@ -2075,6 +2150,8 @@ class StrategyExecutor:
                             pending["order_db_id"], late_pos.avg_price, pending["quantity"],
                         )
                         self._create_position(strategy, pending, late_pos.avg_price)
+                        # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
+                        await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                         self._consecutive_failures[strategy.id] = 0
                         resolved.append(pending)
                     else:
@@ -2497,9 +2574,45 @@ class StrategyExecutor:
             )
 
             if db_pos != 0 and nt_pos == 0:
-                # DB thinks we have a position but NinjaTrader is flat
-                # Close the DB position (manual close or bracket filled)
-                log.info("reconcile_closing_db_position: strategy_id=%d db_pos=%d", strategy.id, db_pos)
+                # DB thinks we have a position but NinjaTrader appears flat.
+                # V4.1.19: Confirm with a second CT query before writing a phantom close.
+                # get_positions() no longer swallows exceptions — a transient API failure
+                # used to silently return [] here, causing the reconcile to zero the
+                # position and write a phantom close (issue #100).
+                log.warning(
+                    "reconcile_db_pos_not_on_ct: strategy_id=%d db_pos=%d — confirming before close",
+                    strategy.id, db_pos,
+                )
+                await asyncio.sleep(0.5)
+                try:
+                    ct_reconfirm = await self.ct_trader.get_positions(strategy.broker_account_name)
+                except Exception as _e:
+                    log.warning(
+                        "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
+                        strategy.id, str(_e),
+                    )
+                    continue
+                reconfirm_nt_pos = 0
+                for _pos in ct_reconfirm:
+                    _pos_inst = _pos.instrument.replace(" ", "").split(" ")[0]
+                    if _pos_inst.startswith(base_symbol) or base_symbol.startswith(_pos_inst):
+                        reconfirm_nt_pos = _pos.net_pos
+                        break
+                if reconfirm_nt_pos != 0:
+                    # Position reappeared — first query was a transient CT lag.
+                    log.info(
+                        "reconcile_flat_retracted: strategy_id=%d nt_pos=%d — CT lag, position preserved",
+                        strategy.id, reconfirm_nt_pos,
+                    )
+                    if reconfirm_nt_pos != db_pos:
+                        strategy.current_position = reconfirm_nt_pos
+                        self._save_strategy_state(strategy)
+                    continue
+                # Both queries confirmed flat — close the DB position.
+                log.info(
+                    "reconcile_closing_db_position: strategy_id=%d db_pos=%d (confirmed flat on 2 queries)",
+                    strategy.id, db_pos,
+                )
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                 if exit_price > 0:
