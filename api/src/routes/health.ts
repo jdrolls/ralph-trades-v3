@@ -183,56 +183,19 @@ router.get('/api/health/services', async (c) => {
 });
 
 router.get('/api/health/checks', async (c) => {
-  // No formal artifact mechanism for pre/post-market checks (skills run interactively).
-  // Best signal: mtime of post_market_audit.py output if a known artifact path exists.
-  // We also surface live-trading-check.sh activity via the executor log mtime.
-  const probes: Array<{ name: string; path: string; last_run: string | null; age_hours: number | null; note: string }> = [];
-
-  const audits: Array<{ name: string; path: string; note: string }> = [
-    {
-      name: 'post_market_audit (script)',
-      path: `${REPO_DIR}/scripts/post_market_audit.py`,
-      note: 'Source script mtime — invoke via /post-market-check skill to run audit.',
-    },
-    {
-      name: 'live_executor_log',
-      path: `${ENGINE_DIR}/live-executor.log`,
-      note: 'Executor log file mtime — heartbeat proxy if executor active.',
-    },
-    {
-      name: 'ibkr_backfill_log',
-      path: `${ENGINE_DIR}/ibkr_backfill.log`,
-      note: 'Sunday IBKR backfill cron output (rolls weekly).',
-    },
-  ];
-
-  for (const a of audits) {
-    try {
-      const file = Bun.file(a.path);
-      const exists = await file.exists();
-      if (!exists) {
-        probes.push({ name: a.name, path: a.path, last_run: null, age_hours: null, note: `${a.note} (file not found)` });
-        continue;
-      }
-      const mtime = file.lastModified;
-      const ageH = mtime > 0 ? (Date.now() - mtime) / 3_600_000 : null;
-      probes.push({
-        name: a.name,
-        path: a.path,
-        last_run: mtime > 0 ? new Date(mtime).toISOString() : null,
-        age_hours: ageH !== null ? +ageH.toFixed(2) : null,
-        note: a.note,
-      });
-    } catch (e) {
-      probes.push({ name: a.name, path: a.path, last_run: null, age_hours: null, note: `error: ${String(e)}` });
-    }
+  try {
+    const rows = await sql`
+      SELECT DISTINCT ON (check_type)
+        id, check_type, started_at, completed_at, status,
+        total_steps, passed_steps, failed_steps,
+        failed_step_names, summary, invoked_by
+      FROM health_check_runs
+      ORDER BY check_type, started_at DESC
+    `;
+    return c.json({ checks: rows, checked_at: new Date().toISOString() });
+  } catch (e) {
+    return c.json({ checks: [], error: String(e), checked_at: new Date().toISOString() }, 200);
   }
-
-  return c.json({
-    probes,
-    checked_at: new Date().toISOString(),
-    notice: 'Pre/Post-MarketCheck skills are operator-invoked (Claude Code). No structured artifact yet — see issue #39.',
-  });
 });
 
 router.get('/api/health/ibkr-freshness', async (c) => {
