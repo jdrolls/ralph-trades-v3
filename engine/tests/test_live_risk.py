@@ -1,0 +1,266 @@
+"""
+Unit tests for live risk gating and hot-reload field detection.
+
+Covers:
+- Bug #80 / #85: daily_loss_limit=0 should be treated as "no limit"
+- Bug #80: _maybe_reload_strategies must detect field changes, not just ID-set changes
+"""
+
+import asyncio
+import sys
+from datetime import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from datetime import time as _time
+
+# ---------------------------------------------------------------------------
+# Mock heavy infrastructure modules before importing executor
+# ---------------------------------------------------------------------------
+for _mod in [
+    "src.database.connection",
+    "src.database.models",
+    "src.tradovate.auth",
+    "src.tradovate.client",
+    "src.tradovate.contracts",
+    "src.tradovate.data",
+    "src.tradovate.trading",
+    "src.tradovate.ibkr_feed",
+    "src.crosstrade.auth",
+    "src.crosstrade.client",
+    "src.crosstrade.trading",
+    "src.config",
+    "sqlalchemy",
+]:
+    sys.modules.setdefault(_mod, MagicMock())
+
+# config.MINI_INSTRUMENT_MAP needs to be a real dict
+sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
+
+from src.live.risk import RiskManager  # noqa: E402
+from src.live.session import get_session_config  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# RiskManager.can_trade — daily_loss_limit=0 / None behaviour
+# ---------------------------------------------------------------------------
+
+class TestDailyLossLimitGate:
+    """daily_loss_limit=0 must be treated as 'no limit', same as None."""
+
+    def _rm(self) -> RiskManager:
+        return RiskManager()
+
+    def test_zero_limit_zero_pnl_allows_trade(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=1,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+        )
+        assert ok is True, f"expected can_trade=True, got reason={reason!r}"
+        assert reason == ""
+
+    def test_zero_limit_negative_pnl_allows_trade(self):
+        """Any negative pnl with limit=0 must not block — zero means unconfigured."""
+        ok, reason = self._rm().can_trade(
+            strategy_id=2,
+            current_position=0,
+            daily_pnl=-500.0,
+            total_pnl=-500.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+        )
+        assert ok is True, f"expected can_trade=True, got reason={reason!r}"
+
+    def test_none_limit_allows_trade(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=3,
+            current_position=0,
+            daily_pnl=-9999.0,
+            total_pnl=-9999.0,
+            max_positions=None,
+            daily_loss_limit=None,
+            max_drawdown=99999.0,
+        )
+        assert ok is True
+
+    def test_positive_limit_blocks_when_exceeded(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=4,
+            current_position=0,
+            daily_pnl=-1001.0,
+            total_pnl=-1001.0,
+            max_positions=None,
+            daily_loss_limit=1000.0,
+            max_drawdown=2000.0,
+        )
+        assert ok is False
+        assert reason == "daily_loss_limit"
+
+    def test_positive_limit_allows_trade_when_under(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=5,
+            current_position=0,
+            daily_pnl=-999.0,
+            total_pnl=-999.0,
+            max_positions=None,
+            daily_loss_limit=1000.0,
+            max_drawdown=2000.0,
+        )
+        assert ok is True
+
+
+# ---------------------------------------------------------------------------
+# _strategy_field_fingerprint + hot-reload detection
+# ---------------------------------------------------------------------------
+
+def _make_strategy(
+    sid: int = 1,
+    daily_loss_limit=5000.0,
+    max_drawdown=2000.0,
+    contract_size=1.0,
+    max_positions=None,
+    session_start=None,
+    session_end=None,
+    trading_days=None,
+):
+    """Build a minimal LiveStrategy-like object for fingerprint tests."""
+    session = get_session_config(
+        session_start=session_start,
+        session_end=session_end,
+        trading_days=trading_days,
+    )
+    strat = MagicMock()
+    strat.id = sid
+    strat.daily_loss_limit = daily_loss_limit
+    strat.max_drawdown = max_drawdown
+    strat.contract_size = contract_size
+    strat.max_positions = max_positions
+    strat.session = session
+    return strat
+
+
+def _make_db_row(**kwargs):
+    """Minimal row namespace matching _maybe_reload_strategies SELECT."""
+    defaults = dict(
+        id=1,
+        daily_loss_limit=5000.0,
+        max_drawdown=2000.0,
+        contract_size=1.0,
+        max_positions=None,
+        session_start=None,
+        session_end=None,
+        trading_days=None,
+    )
+    defaults.update(kwargs)
+    return SimpleNamespace(**defaults)
+
+
+def _db_fp(row) -> tuple:
+    """Reproduce the DB-side fingerprint computed in _maybe_reload_strategies."""
+    return (
+        float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
+        float(row.max_drawdown or 2000),
+        float(row.contract_size or 1.0),
+        row.max_positions,
+        row.session_start or _time(9, 30),
+        row.session_end or _time(16, 0),
+        row.trading_days or "Mon,Tue,Wed,Thu,Fri",
+    )
+
+
+class TestHotReloadFingerprint:
+    """_strategy_field_fingerprint detects all tracked field changes."""
+
+    def _fp(self, strat):
+        from src.live.executor import StrategyExecutor
+        return StrategyExecutor._strategy_field_fingerprint(strat)
+
+    def test_unchanged_fingerprint_matches(self):
+        strat = _make_strategy(sid=1, daily_loss_limit=5000.0)
+        row = _make_db_row(id=1, daily_loss_limit=5000.0)
+        assert _db_fp(row) == self._fp(strat)
+
+    def test_detects_daily_loss_limit_change(self):
+        strat = _make_strategy(sid=1, daily_loss_limit=0.0)
+        row = _make_db_row(id=1, daily_loss_limit=5000.0)
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_max_drawdown_change(self):
+        strat = _make_strategy(sid=1, max_drawdown=1000.0)
+        row = _make_db_row(id=1, max_drawdown=3000.0)
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_contract_size_change(self):
+        strat = _make_strategy(sid=1, contract_size=0.5)
+        row = _make_db_row(id=1, contract_size=1.0)
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_max_positions_change(self):
+        strat = _make_strategy(sid=1, max_positions=1)
+        row = _make_db_row(id=1, max_positions=3)
+        assert _db_fp(row) != self._fp(strat)
+
+
+class TestHotReloadDispatch:
+    """_maybe_reload_strategies triggers reload when fields diverge."""
+
+    def _executor(self, strategies):
+        from src.live.executor import StrategyExecutor
+        executor = StrategyExecutor.__new__(StrategyExecutor)
+        executor.strategies = strategies
+        executor._reload_strategies = AsyncMock()
+        return executor
+
+    def _run(self, coro):
+        return asyncio.get_event_loop().run_until_complete(coro)
+
+    def _patched_db(self, rows):
+        mock_db = MagicMock()
+        mock_db.execute.return_value.fetchall.return_value = rows
+        ctx = MagicMock()
+        ctx.__enter__ = MagicMock(return_value=mock_db)
+        ctx.__exit__ = MagicMock(return_value=False)
+        return patch("src.live.executor.get_db", return_value=ctx)
+
+    def test_reload_triggered_on_field_change(self):
+        """daily_loss_limit changes from 0→5000 in DB → _reload_strategies called."""
+        strat = _make_strategy(sid=1, daily_loss_limit=0.0)
+        executor = self._executor([strat])
+        row = _make_db_row(id=1, daily_loss_limit=5000.0)
+
+        with self._patched_db([row]):
+            self._run(executor._maybe_reload_strategies())
+
+        executor._reload_strategies.assert_called_once()
+
+    def test_no_reload_when_fields_match(self):
+        """No reload when DB and in-memory values match exactly."""
+        strat = _make_strategy(sid=1, daily_loss_limit=5000.0)
+        executor = self._executor([strat])
+        row = _make_db_row(id=1, daily_loss_limit=5000.0)
+
+        with self._patched_db([row]):
+            self._run(executor._maybe_reload_strategies())
+
+        executor._reload_strategies.assert_not_called()
+
+    def test_reload_triggered_on_id_set_change(self):
+        """Adding a new strategy ID still triggers reload."""
+        strat = _make_strategy(sid=1, daily_loss_limit=5000.0)
+        executor = self._executor([strat])
+        rows = [
+            _make_db_row(id=1, daily_loss_limit=5000.0),
+            _make_db_row(id=2, daily_loss_limit=5000.0),  # new
+        ]
+
+        with self._patched_db(rows):
+            self._run(executor._maybe_reload_strategies())
+
+        executor._reload_strategies.assert_called_once()

@@ -372,7 +372,40 @@ class StrategyExecutor:
             self.strategies.append(strat)
             self._strategy_names[row.strategy_type_id] = row.strategy_name
 
+        # Warn about strategies with no effective daily loss limit so operators
+        # can catch misconfigured rows at startup rather than silently at runtime.
+        zero_limit_ids = [
+            s.id for s in self.strategies
+            if s.daily_loss_limit is None or s.daily_loss_limit <= 0
+        ]
+        if zero_limit_ids:
+            log.warning(
+                "startup_no_daily_loss_limit: strategy_ids=%s — daily_loss_limit is NULL or ≤0, no DLL check will run",
+                sorted(zero_limit_ids),
+            )
+
         log.info("strategies_loaded: count=%d", len(self.strategies))
+
+    @staticmethod
+    def _strategy_field_fingerprint(s: "LiveStrategy") -> tuple:
+        """Comparable tuple of hot-reloadable fields for an in-memory strategy.
+
+        Session fields use the same defaults as get_session_config so that a
+        strategy loaded with session_start=NULL compares equal to a DB row that
+        still has session_start=NULL (both resolve to the 09:30 default).
+        """
+        _default_start = time(9, 30)
+        _default_end = time(16, 0)
+        _default_days = "Mon,Tue,Wed,Thu,Fri"
+        return (
+            s.daily_loss_limit,
+            s.max_drawdown,
+            s.contract_size,
+            s.max_positions,
+            s.session.start_time if s.session else _default_start,
+            s.session.end_time if s.session else _default_end,
+            ",".join(s.session.trading_days) if s.session else _default_days,
+        )
 
     async def _maybe_reload_strategies(self) -> None:
         """Check if enabled strategies changed in DB and reload if needed."""
@@ -381,7 +414,8 @@ class StrategyExecutor:
         with get_db() as db:
             rows = db.execute(
                 text("""
-                    SELECT ls.id
+                    SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
+                           ls.max_positions, ls.session_start, ls.session_end, ls.trading_days
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -391,18 +425,38 @@ class StrategyExecutor:
         db_ids = {row.id for row in rows}
         current_ids = {s.id for s in self.strategies}
 
-        if db_ids == current_ids:
-            return  # No change
+        if db_ids != current_ids:
+            added = db_ids - current_ids
+            removed = current_ids - db_ids
+            log.info(
+                "strategy_change_detected: added=%s removed=%s",
+                sorted(added) if added else "none",
+                sorted(removed) if removed else "none",
+            )
+            await self._reload_strategies()
+            return
 
-        added = db_ids - current_ids
-        removed = current_ids - db_ids
-        log.info(
-            "strategy_change_detected: added=%s removed=%s",
-            sorted(added) if added else "none",
-            sorted(removed) if removed else "none",
-        )
+        # Same set of IDs — check for field-level changes on existing strategies.
+        strat_map = {s.id: s for s in self.strategies}
+        diverged = []
+        for row in rows:
+            s = strat_map[row.id]
+            db_dll = float(row.daily_loss_limit) if row.daily_loss_limit is not None else None
+            db_mdd = float(row.max_drawdown or 2000)
+            db_cs = float(row.contract_size or 1.0)
+            db_fp = (
+                db_dll, db_mdd, db_cs,
+                row.max_positions,
+                row.session_start or time(9, 30),
+                row.session_end or time(16, 0),
+                row.trading_days or "Mon,Tue,Wed,Thu,Fri",
+            )
+            if db_fp != self._strategy_field_fingerprint(s):
+                diverged.append(row.id)
 
-        await self._reload_strategies()
+        if diverged:
+            log.info("strategies_diverged: strategy_ids=%s — reloading", sorted(diverged))
+            await self._reload_strategies()
 
     async def _reload_strategies(self) -> None:
         """Reload strategies from DB while preserving in-flight state."""
