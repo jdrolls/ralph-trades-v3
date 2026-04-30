@@ -1250,3 +1250,46 @@ This prevents knowledge loss and helps future debugging.
 **Fix (V4.1.21, PR #120, 2026-04-30):** Changed threshold to `_session_close - timedelta(minutes=10)`. Any file with last bar ≥ 15:50 ET passes (executor's completeness threshold is 5 minutes, so any export it accepts will pass the audit). Pre-market bars and genuinely truncated exports (< 15:50 ET) are still correctly flagged.
 
 **Key lesson:** When comparing timestamps to a nominal boundary (session close), always apply a tolerance that accounts for how the data source represents that boundary. IBKR open-timestamped bars will always be 1 minute "short" of the close they cover.
+
+---
+
+### Reconciler instr_like Regression + Short-Position Remaining-Capacity Bug (V4.1.22 — FIXED 2026-04-30)
+
+**Symptom (issue #110):** NT fills for micro-instrument strategies (MES, MNQ, MYM, etc.) were either orphaned or only partially linked. On 2026-04-29, s85 (trend_mtf, ES.v.0, contract_size=0.5 = 5 MES) had a fragmented 5-lot exit at 18:09:08 split into 4 NT execution rows (qty=1+1+1+2=5). Fill id=614 (qty=1) matched position lp1133; fills 615-617 (qty=1+1+2) were orphaned. P&L was correct.
+
+**Root Cause 1 — normalize_instrument regression (PR #114 / issue #107):** `normalize_instrument("MES JUN26")` returned "ES", making `instr_like = "ES%"`. But the executor stores the translated micro instrument in live_orders (`contract_symbol = "MES.v.0"`) and live_positions (`contract_symbol = "MES"`). `"MES.v.0" LIKE 'ES%'` = FALSE; `"MES" LIKE 'ES%'` = FALSE. All micro-instrument matching was silently broken post-deployment (Syncthing synced at 23:55 UTC on 2026-04-29). The old code used `base_symbol()` directly ("MES%") and worked correctly.
+
+**Root Cause 2 — Short-position ABS() missing:** `POSITION_MATCH_SQL` had `(p.quantity - already_matched) >= fill_qty`. For Short positions, `p.quantity` is negative (e.g., -5). `(-5 - 0) >= 1` = FALSE. The remaining-capacity check never passed for Short positions, so only the FIRST exit fill could match (when `already_matched = 0`... actually, also fails for Short). In practice fill 614 matched via the old code (pre-23:55 sync); the new code would fail even for single exact-qty exit fills on Short positions.
+
+**Fix (V4.1.22, issue #110, 2026-04-30):**
+- `try_match_to_order` and `try_match_to_position`: changed `instr_like` from `normalize_instrument(...) + "%"` to `base_symbol(...) + "%"`. This correctly uses "MES%" to match "MES.v.0" and "MES".
+- `POSITION_MATCH_SQL`: changed `p.quantity` to `ABS(p.quantity)` in both the capacity filter and ORDER BY. Short positions (qty < 0) now compute remaining correctly.
+- `normalize_instrument()` function removed (was only used for instr_like; `INSTRUMENT_ALIASES` dict kept as reference).
+- DB backfill: `UPDATE nt_executions SET matched_position_id = 1133 WHERE id IN (615, 616, 617)` — links the three orphaned fragmented fills from 2026-04-29 to their position.
+
+**Key lesson:** When normalizing instrument names for SQL matching, the comparison must match the form stored in the DB (the executor's translated/micro form), not the strategy's base instrument. Normalizing to the standard form breaks micro-instrument strategies. Use `base_symbol()` to strip only the contract month suffix.
+
+---
+
+### s75 (orb/YM, SimCT-Tradeify-2): Tight SL = $12.50, 10.8:1 R:R (investigation closed 2026-04-30)
+
+**Symptom (issue #111):** Strategy 75 (orb, YM.v.0, contract_size=0.5) averaged 30-second trade durations on 2026-04-29 across 8 trades. One position (lp1100) lasted 3.7ms.
+
+**Analysis:**
+- `sl_ticks=5`, `tp_ticks=54`, `contract_size=0.5` = 5 MYM contracts, MYM tick = $0.50.
+- Dollar SL = 5 ticks × $2.50/tick (5 MYM) = **$12.50**. Dollar TP = 54 × $2.50 = **$135**.
+- R:R = 54:5 = 10.8:1. Break-even win rate = 1/(1+10.8) = **8.5%**.
+- 2026-04-29: 10 trades, 4 wins (40% win rate), +$197.50.
+- The 3.7ms position (lp1100) is normal CrossTrade behavior: SL bracket placed at entry+5 ticks, price gapped through SL before the next CT poll cycle. P&L=-$17.50 (5 ticks + 2-tick slippage at market).
+
+**Decision:** Accept as-is. Strategy is profitable with a 40% win rate >> 8.5% breakeven. The tight SL is by design — high R:R keeps it positive even with frequent SL hits. Only 2 days of live data (April 28-29); continue monitoring but no parameter change needed.
+
+---
+
+### s84 (bb_squeeze/NQ, SimRalph-6): Zero lifetime trades — no signals generated (investigation closed 2026-04-30)
+
+**Symptom (issue #112):** Strategy 84 (bb_squeeze, NQ.v.0, SimRalph-6, contract_size=0.5) had zero trades on 2026-04-29. Investigation confirmed it has **zero lifetime positions** since creation on 2026-04-28 12:30 UTC.
+
+**Analysis:** Executor logs for 2026-04-29 show only startup messages (`pnl_config_updated`, `instrument_translated`, `contract_resolved_crosstrade`) for s84. Signal pipeline snapshots consistently show `no_signal` for the checked strategies; s84 was never in a `signal_found` state. Root cause: bb_squeeze conditions (`squeeze_threshold=0.015313`, `bb_std=2.5`, `squeeze_bars=3`) did not trigger on MNQ 5m bars during the session. NOT a max_positions blockout.
+
+**Decision:** Keep enabled. s84 is only 28 hours old — too early to classify parameters as unviable. Monitor for 5+ more sessions before considering parameter adjustment or disabling.
