@@ -17,6 +17,11 @@ Usage:
     python -m src.live.clear_orphan --list
     python -m src.live.clear_orphan --strategy-id 58
     python -m src.live.clear_orphan --strategy-id 58 --confirm
+
+    # For unmatched/mirror accounts (e.g. TDFYSL*, downstream CrossTrade mirrors
+    # not in sim_accounts — Ralph's post-session sweep never manages these):
+    python -m src.live.clear_orphan --account TDFYSL50386091176 --instrument QM
+    python -m src.live.clear_orphan --account TDFYSL50386091176 --instrument QM --confirm
 """
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ from sqlalchemy import text
 from src.database.connection import get_db
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient
-from src.crosstrade.trading import CrossTradeTrader
+from src.crosstrade.trading import CrossTradeTrader, _get_front_month_mmyy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -109,11 +114,89 @@ def clear_in_db(strategy_id: int) -> tuple[int, int]:
         return (ls_res.rowcount or 0, lp_res.rowcount or 0)
 
 
+async def flatten_unmatched(account: str, instrument_base: str, confirm: bool) -> int:
+    """Flatten a position on any CrossTrade account, bypassing DB strategy lookup.
+
+    For use with UNMATCHED accounts (downstream CT mirror accounts like TDFYSL*)
+    that are not tracked in sim_accounts / live_strategies.
+
+    The executor's post-session sweep never touches these — it only manages
+    strategies loaded from the DB. If CrossTrade fails to copy a flatten from
+    the source sim account to a downstream mirror, the mirror stays open and
+    this command is the programmatic escape hatch.
+
+    Usage:
+        python -m src.live.clear_orphan --account TDFYSL50386091176 --instrument QM
+        python -m src.live.clear_orphan --account TDFYSL50386091176 --instrument QM --confirm
+    """
+    # Normalise: accept "QM", "QM.v.0", or "QM JUN26" — extract the base symbol
+    base = instrument_base.split(".")[0].split(" ")[0].upper()
+    instrument_id = f"{base}.v.0"
+
+    # Resolve front month so we can show the full NT instrument name in output
+    mmyy = _get_front_month_mmyy(base)
+    nt_instrument = f"{base} {mmyy}"
+
+    print(f"Unmatched account flatten: account={account} instrument={nt_instrument}")
+    print(f"  NOTE: This account is not in Ralph's sim_accounts — no DB state will be modified.")
+    print(f"  Checking CrossTrade for open position on this account+instrument...")
+
+    auth = CrossTradeAuth()
+    client = CrossTradeClient(auth)
+    trader = CrossTradeTrader(client)
+    try:
+        open_pos = None
+        positions = await trader.get_positions(account_name=account)
+        for p in positions:
+            p_base = (p.instrument or "").split(" ")[0]
+            if p_base.upper() == base:
+                open_pos = p
+                break
+    finally:
+        await client.close()
+
+    if open_pos is None:
+        print(f"  Broker shows NO open position for {account} on {base}.")
+        print("  Nothing to flatten.")
+        return 0
+
+    print(f"  Open position: qty={open_pos.net_pos:+d} avg={open_pos.avg_price} "
+          f"unrealized={open_pos.unrealized_pnl:.2f}")
+
+    if not confirm:
+        print()
+        print(f"Dry-run only. Re-run with --confirm to send the flatten webhook.")
+        return 0
+
+    # Re-open a fresh client for the actual flatten (prior client was closed above)
+    auth2 = CrossTradeAuth()
+    client2 = CrossTradeClient(auth2)
+    trader2 = CrossTradeTrader(client2)
+    try:
+        ok = await trader2.flatten_position(account, instrument_id)
+    finally:
+        await client2.close()
+
+    if not ok:
+        print(f"ERROR: CrossTrade flatten webhook returned failure for {account} {nt_instrument}.",
+              file=sys.stderr)
+        print("Position may still be open. Verify in NinjaTrader.", file=sys.stderr)
+        return 4
+
+    print(f"Flatten sent: {account} {nt_instrument}")
+    print("Verify in NinjaTrader that the position is now flat.")
+    return 0
+
+
 async def main() -> int:
-    ap = argparse.ArgumentParser(description="Clear an orphan-quarantine flag after manually flattening at the broker.")
+    ap = argparse.ArgumentParser(
+        description="Clear an orphan-quarantine flag, or flatten a position on an unmatched CT account."
+    )
     ap.add_argument("--list", action="store_true", help="List currently quarantined strategies and exit.")
-    ap.add_argument("--strategy-id", type=int, help="Strategy id to clear.")
-    ap.add_argument("--confirm", action="store_true", help="Actually clear (otherwise dry-run).")
+    ap.add_argument("--strategy-id", type=int, help="Strategy id to clear (DB-tracked strategies only).")
+    ap.add_argument("--account", help="Account name for direct flatten of an unmatched/mirror account.")
+    ap.add_argument("--instrument", help="Instrument base symbol (e.g. QM, MCL) for --account mode.")
+    ap.add_argument("--confirm", action="store_true", help="Actually execute (otherwise dry-run).")
     args = ap.parse_args()
 
     if args.list:
@@ -128,8 +211,14 @@ async def main() -> int:
                   f"position={r['current_position']} winner={r['winner_name']}")
         return 0
 
+    # --account mode: flatten any CT account+instrument without DB lookup
+    if args.account:
+        if not args.instrument:
+            ap.error("--instrument is required with --account (e.g. --instrument QM)")
+        return await flatten_unmatched(args.account, args.instrument, args.confirm)
+
     if args.strategy_id is None:
-        ap.error("--strategy-id is required (or use --list)")
+        ap.error("--strategy-id is required (or use --list, or use --account + --instrument)")
 
     strat = load_strategy(args.strategy_id)
     if not strat:
