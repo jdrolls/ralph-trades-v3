@@ -245,6 +245,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 65. **NT Recovery Exit-Fill Linking (V4.1.20 — issue #109)** — `_try_nt_execution_recovery` fires up to 120 s after the actual NT execution. The reconciler's 60 s match window can't bridge that gap, so exit fills get orphaned. Fix: after `_close_position`, query back the just-created position and directly set `matched_position_id` + `reconciled_at` on the exit NT execution row (`AND reconciled_at IS NULL` guard prevents double-update of already-orphaned rows). Also: `strategy.current_position = 0` + `_save_strategy_state` must be called after nt_recovery's `_close_position` — nt_recovery opens and closes in one shot but the fill-send path already incremented the counter, so without an explicit reset it stays non-zero and causes a spurious `ct_tp_sl_exit_detected` on the next poll cycle.
 
+66. **Audit BT_DATA_STALE Threshold is 10 Minutes (V4.1.21 — issue #105)** — `post_market_audit.py`'s freshness check uses `_session_close - timedelta(minutes=10)` as the threshold, NOT strict `< session_close`. IBKR 1m bars are open-timestamped: the last bar for a 16:00 ET session close is the 15:59 bar (19:59 UTC), which always fails a strict `< 20:00 UTC` check. 10-minute tolerance aligns with the executor's 5-minute completeness threshold — any export the executor accepts (last bar ≥ 15:55 ET) will pass the audit. Files with last bar < 15:50 ET (pre-market, truncated) still correctly return BT_DATA_STALE.
+
 
 ## Deployment
 

@@ -1236,3 +1236,17 @@ This prevents knowledge loss and helps future debugging.
 **Issue #108 (split-fill aggregation):** Reconciler fix was already deployed in commit 24752e8 (V4.1.20 `POSITION_MATCH_SQL` remaining-capacity LEFT JOIN). Issue was left open after a direct-push commit; closed manually.
 
 **Key lesson:** When a writer (nt_recovery) synthesizes DB rows to backfill a missed event, it must also link those rows to the reconciliation system — it can't rely on time-windowed matchers that assume the fill and the record are created close in time.
+
+---
+
+### Audit BT_DATA_STALE False-Positive on Valid End-of-Session Export (V4.1.21 — FIXED 2026-04-30)
+
+**Symptom (issue #105):** `post_market_audit.py --run-backtests` classified every strategy as `G_DATA_QUALITY` with `BT_DATA_STALE` regardless of whether `daily_bars/` files were present and complete.
+
+**Root Cause (Layer 1 — executor, fixed V4.1.18 / issue #96):** `_export_daily_bars_per_instrument()` was called at executor startup (~09:10 ET) when strategies were pre-session-flat. It wrote parquet files with only pre-market IBKR bars (last bar ~04:16 ET), then set `_bars_exported_today[instrument] = today` — blocking the end-of-session export from ever running. The `datetime.utcnow() >= session_end_utc` guard added in V4.1.18 prevents the startup export.
+
+**Root Cause (Layer 2 — audit, fixed V4.1.21 / issue #105):** The freshness check in `generate_signals_for_strategy` used `if _last_bar < _session_close` (strict). IBKR 1m bars are open-timestamped — the last bar for a 16:00 ET session close is the 15:59 bar (19:59 UTC), which always fails `< 20:00 UTC`. Even a perfectly complete end-of-session export returned BT_DATA_STALE.
+
+**Fix (V4.1.21, PR #120, 2026-04-30):** Changed threshold to `_session_close - timedelta(minutes=10)`. Any file with last bar ≥ 15:50 ET passes (executor's completeness threshold is 5 minutes, so any export it accepts will pass the audit). Pre-market bars and genuinely truncated exports (< 15:50 ET) are still correctly flagged.
+
+**Key lesson:** When comparing timestamps to a nominal boundary (session close), always apply a tolerance that accounts for how the data source represents that boundary. IBKR open-timestamped bars will always be 1 minute "short" of the close they cover.
