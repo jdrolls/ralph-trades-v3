@@ -247,6 +247,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 66. **Audit BT_DATA_STALE Threshold is 10 Minutes (V4.1.21 — issue #105)** — `post_market_audit.py`'s freshness check uses `_session_close - timedelta(minutes=10)` as the threshold, NOT strict `< session_close`. IBKR 1m bars are open-timestamped: the last bar for a 16:00 ET session close is the 15:59 bar (19:59 UTC), which always fails a strict `< 20:00 UTC` check. 10-minute tolerance aligns with the executor's 5-minute completeness threshold — any export the executor accepts (last bar ≥ 15:55 ET) will pass the audit. Files with last bar < 15:50 ET (pre-market, truncated) still correctly return BT_DATA_STALE.
 
+67. **NT Reconciler `instr_like` Must Use `base_symbol()`, NOT `normalize_instrument()` (V4.1.22 — issue #110)** — The reconciler (`services/nt-webhook/reconciler.py`) uses `base_symbol(instrument) + "%"` for `instr_like` comparisons against `live_orders.contract_symbol` and `live_positions.contract_symbol`. These DB columns store the executor's translated micro instrument (e.g., `"MES.v.0"`, `"MES"`) — NOT the strategy's standard instrument (`"ES"`). Using `normalize_instrument()` (which maps "MES"→"ES") produces `LIKE 'ES%'`, which always fails for micro-instrument strategies. Also: `POSITION_MATCH_SQL` uses `ABS(p.quantity)` in the remaining-capacity check — Short positions store negative quantity; without ABS, `(-5 - 0) >= 1` is always FALSE.
+
 
 ## Deployment
 

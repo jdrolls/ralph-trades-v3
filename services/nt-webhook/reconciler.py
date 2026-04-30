@@ -38,8 +38,10 @@ def base_symbol(instrument: str) -> str:
     return instrument.split(" ", 1)[0].strip()
 
 
-# V4.1.19: Micro/standard contract alias map. NT add-on reports the actual
-# broker contract (MYM, MES, etc.); CrossTrade uses strategy instrument (YM, ES, etc.).
+# Micro/standard alias map — kept for reference only; NOT used for instr_like.
+# The executor stores the actual traded instrument in live_orders/live_positions
+# (e.g., "MES.v.0" for a contract_size=0.5 ES strategy), so instr_like must use
+# base_symbol() directly (= "MES") not the standard alias (= "ES").
 INSTRUMENT_ALIASES: dict[str, str] = {
     "MYM": "YM",
     "MES": "ES",
@@ -50,12 +52,6 @@ INSTRUMENT_ALIASES: dict[str, str] = {
     "M6A": "6A",
     "M6E": "6E",
 }
-
-
-def normalize_instrument(instrument: str) -> str:
-    """Strip contract month suffix and resolve micro→standard alias."""
-    root = base_symbol(instrument)
-    return INSTRUMENT_ALIASES.get(root, root)
 
 
 def side_to_action(side: str) -> str:
@@ -102,14 +98,15 @@ SELECT o.id, o.created_at, o.quantity AS order_quantity
  LIMIT 1
 """
 
-# V4.1.20: Unified remaining-capacity position match (fixes #106 + #108).
+# V4.1.22: Unified remaining-capacity position match (fixes #106, #108, #110).
 #
-# Previously used a simple "exclude if any fill matched" check, which caused two bugs:
-#   #106 (EOD gap): a wrong-quantity fill could steal a position, orphaning the correct fill.
-#   #108 (split fills): the second 1-lot fill of a 2-lot exit was excluded after the first match.
-#
-# Fix: LEFT JOIN computes already-matched qty; filter by remaining capacity >= fill qty;
-# order by ABS(remaining - fill_qty) to prefer exact-capacity matches and prevent stealing.
+# Two regressions introduced in V4.1.19-V4.1.20 are corrected here:
+#   #110 (instrument mismatch): normalize_instrument() mapped "MES"→"ES" for instr_like,
+#     but live_orders/positions store the micro name ("MES.v.0"/"MES"), so LIKE 'ES%'
+#     always failed. Fix: instr_like uses base_symbol() (= "MES"), not the standard alias.
+#   #110 (Short-position remaining capacity): p.quantity is negative for Short positions.
+#     The old `p.quantity - already_matched` gave a negative result that never satisfied
+#     `>= fill_qty`. Fix: ABS(p.quantity) in both the filter and ORDER BY.
 POSITION_MATCH_SQL = """
 SELECT p.id, p.opened_at, p.closed_at,
        COALESCE(agg.matched_qty, 0) AS already_matched
@@ -129,9 +126,9 @@ SELECT p.id, p.opened_at, p.closed_at,
        p.closed_at IS NULL
        OR ABS(EXTRACT(EPOCH FROM (p.closed_at - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
    )
-   AND (p.quantity - COALESCE(agg.matched_qty, 0)) >= %(quantity)s
+   AND (ABS(p.quantity) - COALESCE(agg.matched_qty, 0)) >= %(quantity)s
  ORDER BY
-   ABS((p.quantity - COALESCE(agg.matched_qty, 0)) - %(quantity)s) ASC,
+   ABS((ABS(p.quantity) - COALESCE(agg.matched_qty, 0)) - %(quantity)s) ASC,
    ABS(EXTRACT(EPOCH FROM (COALESCE(p.closed_at, p.opened_at) - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
  LIMIT 1
 """
@@ -146,7 +143,7 @@ def try_match_to_order(cur, exec_row):
         ORDER_MATCH_SQL,
         {
             "account": exec_row["account"],
-            "instr_like": normalize_instrument(exec_row["instrument"]) + "%",
+            "instr_like": base_symbol(exec_row["instrument"]) + "%",
             "action": action,
             "quantity": exec_row["quantity"],
             "nt_time": exec_row["nt_time"],
@@ -170,7 +167,7 @@ def try_match_to_position(cur, exec_row):
         POSITION_MATCH_SQL,
         {
             "account": exec_row["account"],
-            "instr_like": normalize_instrument(exec_row["instrument"]) + "%",
+            "instr_like": base_symbol(exec_row["instrument"]) + "%",
             "nt_time": exec_row["nt_time"],
             "window": MATCH_WINDOW_SECONDS,
             "quantity": exec_row["quantity"],
