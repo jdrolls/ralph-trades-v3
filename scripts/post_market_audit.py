@@ -108,7 +108,13 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
     _last_bar = df_1m.index[-1]
     if getattr(_last_bar, "tzinfo", None) is None:
         _session_close = _session_close.replace(tzinfo=None)
-    if _last_bar < _session_close:
+    # V4.1.21 (issue #105): IBKR 1m bars are open-timestamped; the last bar for a
+    # 16:00 ET session is the 15:59 bar (19:59 UTC), which is 1 minute short of the
+    # nominal close. Allow up to 10 minutes of slack so a correct end-of-session
+    # export doesn't falsely trigger BT_DATA_STALE. The executor's completeness
+    # threshold is 5 minutes, so 10 minutes here gives comfortable alignment.
+    _stale_threshold = _session_close - timedelta(minutes=10)
+    if _last_bar < _stale_threshold:
         hours_short = (_session_close - _last_bar).total_seconds() / 3600.0
         return None, f"BT_DATA_STALE: last bar {_last_bar} is {hours_short:.1f}h before session close ({_session_close})"
 
