@@ -111,7 +111,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             double price     = ex.Price;
             int    quantity  = ex.Quantity;
             string orderId   = ex.Order?.OrderId ?? "";
-            string timestamp = ex.Time.ToString("o");  // ISO-8601 UTC
+            string timestamp = DateTime.SpecifyKind(ex.Time, DateTimeKind.Utc).ToString("o");  // force UTC regardless of NT's DateTimeKind
 
             // Stable unique execution ID from account + orderId + fill timestamp
             string executionId = $"{account}_{orderId}_{ex.Time:yyyyMMddHHmmssfff}";
