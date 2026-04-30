@@ -1220,3 +1220,19 @@ This prevents knowledge loss and helps future debugging.
 - Added `CrossTradeTrader.get_orders()` and `_try_save_bracket_order_ids()` helper — queries CT `/orders` after entry fill to populate bracket order IDs. Best-effort, never blocks position creation.
 
 **Key lesson:** A method returning a sentinel value (`[]`) instead of raising makes all callers' `try/except` blocks silently ineffective. Verify that exception handlers are reachable, not just syntactically present.
+
+---
+
+### NT Recovery Exit-Fill Orphaned by Reconciler Time Window (V4.1.20 — FIXED 2026-04-30)
+
+**Symptom (issue #109):** NT executed Short 2 ES on SimCT-Bulenox-1 (s91, orb) at 17:20:13 UTC on 2026-04-29. `nt_executions` row id=604 had `matched_position_id=NULL` and `reconciled_at` set as orphan. lp1130 was a Long 2 ES that opened and closed in 0.09 seconds at 17:21:20 UTC.
+
+**Root Cause:** `_try_nt_execution_recovery` fires up to 120s after the actual NT execution when the fast-poll missed the entry fill. It correctly created and closed lp1130, but lp1130's `opened_at` (17:21:20) was 7 seconds past the reconciler's `nt_time + 60s` window (17:21:13). The reconciler couldn't match exit exec id=604 to lp1130. After 300s grace, exec 604 was classified as orphan. Secondary: `strategy.current_position` was never reset to 0 after nt_recovery's `_close_position`, leaving a stale non-zero counter that caused a spurious `ct_tp_sl_exit_detected` 5s later.
+
+**Fix (V4.1.20, PR #119, 2026-04-30):**
+- After `_close_position` in `_try_nt_execution_recovery`, query back the recovery position and directly SET `matched_position_id = pos_id, reconciled_at = NOW()` on the exit NT execution row. `AND reconciled_at IS NULL` guard prevents double-update if the row was already orphaned before the fix deployed.
+- After `_close_position`, reset `strategy.current_position = 0` and call `_save_strategy_state` — nt_recovery opens and closes in one shot; the order-send path already incremented the counter.
+
+**Issue #108 (split-fill aggregation):** Reconciler fix was already deployed in commit 24752e8 (V4.1.20 `POSITION_MATCH_SQL` remaining-capacity LEFT JOIN). Issue was left open after a direct-push commit; closed manually.
+
+**Key lesson:** When a writer (nt_recovery) synthesizes DB rows to backfill a missed event, it must also link those rows to the reconciliation system — it can't rely on time-windowed matchers that assume the fill and the record are created close in time.
