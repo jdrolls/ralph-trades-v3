@@ -188,6 +188,11 @@ class StrategyExecutor:
         self._daily_rejections: dict[int, int] = {}  # strategy_id -> rejection count today
         self._daily_rejection_date: Optional[date] = None
 
+        # V4.1.18 (issue #102): Periodic position reconciliation during session hours
+        self._last_reconcile_check: float = 0.0
+        # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
+        self._last_mismatch_alert_sent: dict[int, float] = {}
+
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
 
@@ -812,14 +817,16 @@ class StrategyExecutor:
                     "failure_pause_activated: strategy_id=%d instrument=%s failures=%d paused_until=%s",
                     strategy.id, instrument, count, datetime.utcfromtimestamp(pause_until).strftime("%H:%M:%S"),
                 )
-            # V4.1.2: Track daily rejections and alert at 10+
+            # V4.1.18 (issue #102): Alert on first rejection (was: 10+).
+            # Silent NT rejections are the highest-risk failure mode — immediate
+            # alert is required regardless of daily count.
             today = datetime.now(ET).date()
             if self._daily_rejection_date != today:
                 self._daily_rejections = {}
                 self._daily_rejection_date = today
             daily_count = self._daily_rejections.get(strategy.id, 0) + 1
             self._daily_rejections[strategy.id] = daily_count
-            if daily_count == 10:
+            if daily_count == 1:
                 asyncio.ensure_future(self._notify_rejection_alert(strategy, instrument, daily_count))
             try:
                 self._record_order(strategy, signal, result)
@@ -943,7 +950,7 @@ class StrategyExecutor:
             log.warning("telegram_notify_failed: %s", str(e))
 
     async def _notify_rejection_alert(self, strategy: LiveStrategy, instrument: str, count: int) -> None:
-        """V4.1.2: Telegram alert when a strategy hits 10+ rejections in a day."""
+        """V4.1.18 (issue #102): Telegram alert on first entry-order rejection per day."""
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -952,11 +959,11 @@ class StrategyExecutor:
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
-            "\u26a0\ufe0f <b>Ralph Rejection Alert</b>\n\n"
+            "\u26a0\ufe0f <b>Ralph Order Rejected</b>\n\n"
             f"Strategy: {strategy_name} (id={strategy.id})\n"
             f"Instrument: {instrument}\n"
-            f"Rejections today: {count}+\n"
-            f"Check NinjaTrader data subscription"
+            f"Rejections today: {count}\n"
+            f"Check NinjaTrader \u2014 may be silent downstream rejection"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
@@ -965,6 +972,43 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_rejection_alert_failed: %s", str(e))
+
+    async def _notify_reconcile_mismatch(
+        self,
+        strategy: "LiveStrategy",
+        instrument: str,
+        db_pos: int,
+        nt_pos: int,
+    ) -> None:
+        """V4.1.18 (issue #102): Telegram alert when DB and NinjaTrader positions disagree.
+
+        Deduped by the caller (_last_mismatch_alert_sent) so this fires at most once
+        per 5 minutes per strategy.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        side = "LONG" if nt_pos > 0 else ("SHORT" if nt_pos < 0 else "FLAT")
+        msg = (
+            "\U0001f6a8 <b>Ralph Position Mismatch</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Instrument: {instrument}\n"
+            f"DB thinks: {db_pos:+d}\n"
+            f"NinjaTrader: {nt_pos:+d} ({side})\n\n"
+            "Reconcile will auto-correct. Check NT for silent rejection."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_reconcile_mismatch_alert_failed: %s", str(e))
 
     async def _notify_ibkr_stuck(self, age_seconds: float, failures: int) -> None:
         """V4.1.10: Telegram alert when the IBKR feed has been disconnected
@@ -2566,12 +2610,21 @@ class StrategyExecutor:
             db_pos = strategy.current_position
 
             if db_pos == nt_pos:
+                # Positions in sync — clear any pending mismatch alert dedup state
+                self._last_mismatch_alert_sent.pop(strategy.id, None)
                 continue  # In sync
 
             log.warning(
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
                 strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
             )
+            # V4.1.18 (issue #102): Alert on any position mismatch, deduped per strategy.
+            _now_t = _time_mod.monotonic()
+            if _now_t - self._last_mismatch_alert_sent.get(strategy.id, 0.0) > 300:
+                self._last_mismatch_alert_sent[strategy.id] = _now_t
+                asyncio.ensure_future(
+                    self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                )
 
             if db_pos != 0 and nt_pos == 0:
                 # DB thinks we have a position but NinjaTrader appears flat.
@@ -2697,6 +2750,7 @@ class StrategyExecutor:
 
         last_daily_reset = datetime.now(ET).date()
         self._last_reload_check = _time_mod.monotonic()
+        self._last_reconcile_check = _time_mod.monotonic()  # startup reconcile already ran
 
         # V4.1.7: Log startup risk state so operators can see if risk gate will fire
         _startup_pnl = sum(s.daily_pnl for s in self.strategies)
@@ -2742,6 +2796,21 @@ class StrategyExecutor:
                         await self._maybe_reload_strategies()
                     except Exception as e:
                         log.error("strategy_reload_error: %s", str(e))
+
+                # V4.1.18 (issue #102): Periodic position reconciliation during session hours.
+                # Runs every 5 min only while at least one strategy is in session — detects
+                # silent NT order rejections (entry or exit) that CrossTrade accepted at the
+                # webhook layer but NinjaTrader refused downstream.
+                if (
+                    self.broker == "crosstrade"
+                    and now - self._last_reconcile_check > 300
+                    and any(s.session and s.session.is_active() for s in self.strategies)
+                ):
+                    self._last_reconcile_check = now
+                    try:
+                        await self._reconcile_positions()
+                    except Exception as e:
+                        log.error("periodic_reconcile_error: %s", str(e))
 
                 # V4.1.5: Debug counters for signal pipeline diagnosis
                 _dbg_session_blocked = 0
@@ -3178,19 +3247,32 @@ class StrategyExecutor:
             )
             if not ready:
                 continue
+
+            # V4.1.18 (issue #96): Compute session end before the bars check so we
+            # can apply the pre-session guard.  A restart at e.g. 8:51 ET satisfies
+            # `not is_active()` (pre-session) but must NOT export yet — the session
+            # hasn't run.  Comparing now_utc < session_end_utc is the reliable gate.
+            max_end_et = max(
+                (s.session.end_time for s in strats if s.session),
+                default=_time_t(16, 0),
+            )
+            session_end_et = datetime.combine(today_et, max_end_et, tzinfo=et_tz)
+            session_end_utc = session_end_et.astimezone(_tz.utc).replace(tzinfo=None)
+
+            if datetime.utcnow() < session_end_utc:
+                continue  # session not yet over — export deferred until after 4 PM ET
+
             try:
                 bars = self.md_feed.get_bars(instrument_id, limit=2000)
                 if bars is None or bars.empty:
+                    # Mark as attempted so a no-bars instrument doesn't tight-loop
+                    # every tick.  The slot will naturally refresh tomorrow.
+                    self._bars_exported_today[instrument_id] = today_iso
+                    log.warning("daily_bar_export_no_bars: instrument=%s", instrument_id)
                     continue
 
                 # V4.1.17: Compute expected session end in naive UTC for comparison.
                 # Bars index is naive UTC (see ibkr_feed._bar_to_dict → tzinfo stripped).
-                max_end_et = max(
-                    (s.session.end_time for s in strats if s.session),
-                    default=_time_t(16, 0),
-                )
-                session_end_et = datetime.combine(today_et, max_end_et, tzinfo=et_tz)
-                session_end_utc = session_end_et.astimezone(_tz.utc).replace(tzinfo=None)
                 completeness_threshold = session_end_utc - timedelta(minutes=5)
 
                 last_bar = bars.index.max()
