@@ -1,5 +1,41 @@
 # Ralph Trades - Changelog
 
+## [V4.1.23] - 2026-04-30 - Bracket exit order_id match + possibly-external fill classification (closes #127)
+
+### Summary
+
+MYM JUN26 fills on SimCT-Tradeify-2 (2026-04-30) appeared in `nt_executions` as orphans because the reconciler's 60s time-window position match had no way to definitively identify NT-native bracket SL/TP exits from Ralph's own orders vs. fills from a separate NT strategy on the same account.
+
+Two improvements shipped:
+
+**1. Order_id-direct position match (bypasses 60s window)**
+
+`live_positions.stop_order_id` and `take_profit_order_id` are saved by `_try_save_bracket_order_ids` in the executor after a bracket entry fills. When the NT SL or TP fires, the webhook delivers the fill with the matching `order_id`. The reconciler now checks this before falling back to the time-window query — `POSITION_ORDER_ID_MATCH_SQL` matches the fill to the position directly, regardless of how much time elapsed since `closed_at` was set. This fixes cases where CrossTrade REST position-poll detected the close before the NT webhook fill arrived, causing the 60s window to expire before reconciliation ran.
+
+**2. `possibly_external` classification for unrecognized order_ids**
+
+After all match attempts fail (past grace window), if the fill carries a non-NULL `order_id` that does NOT appear in any Ralph `live_positions.stop_order_id`/`take_profit_order_id` on this account, the fill is logged as `possibly_external_fill` (INFO, not WARNING) and excluded from the orphan alert threshold. This correctly identifies fills from separate NT strategies running alongside Ralph (e.g. a manual MYM strategy on the same Tradeify account) rather than treating them as Ralph fill-misses.
+
+Fills with NULL or zero `order_id` are conservatively treated as true orphans (existing behavior).
+
+### Changes
+
+**services/nt-webhook/reconciler.py**
+- New `POSITION_ORDER_ID_MATCH_SQL`: matches NT fill to `live_positions` via `stop_order_id`/`take_profit_order_id` — bypasses time window for definitive bracket exit matches.
+- `try_match_to_position`: tries order_id match first; falls back to time-window `POSITION_MATCH_SQL`. New `match_type="order_id"` logged for bracket exits.
+- New `is_possibly_external_fill`: checks whether fill's `order_id` is absent from all Ralph bracket positions on this account. Returns False conservatively when `order_id` is NULL.
+- `reconcile_once`: adds `possibly_external` counter; branches orphan block on `is_possibly_external_fill`.
+- `_notify_orphan_alert`: accepts optional `external_count`; shows possibly-external count in alert body when non-zero. Alert threshold still based on true orphans only.
+- Updated module docstring with `possibly_external` classification entry.
+
+### Acceptance criteria met
+- Fills whose `order_id` matches a `live_positions.stop_order_id`/`take_profit_order_id` → `matched_position` (match_type=order_id), not orphan
+- Fills with unrecognized non-NULL `order_id` on a sim_account → `possibly_external_fill` log at INFO, excluded from orphan alert
+- Fills with NULL `order_id` → existing orphan/pending behavior unchanged
+- Telegram orphan alert threshold counts true orphans only; possibly-external count shown as footnote when >0
+
+---
+
 ## [V4.1.17] - 2026-04-29 - Daily bar export completeness check + gap fill (closes #83)
 
 ### Summary
