@@ -816,13 +816,29 @@ def main():
     elif not orphans:
         print("  ✓ No open broker positions on any active-strategy account")
     else:
-        print(f"  🚨 {len(orphans)} OPEN BROKER POSITION(S) — verify against expected state:")
-        for o in orphans:
-            tag = f"strategy_id={o['matched_strategy_id']}" if o['matched_strategy_id'] else "UNMATCHED ACCOUNT"
-            print(f"    - {o['account']:24s} {o['instrument']:14s} qty={o['qty']:+d} avg={o['avg_price']} unrealized={o['unrealized']:.2f}  [{tag}]")
-        print("  → If any of these were supposed to be flat at session close, run:")
-        print("       python -m src.live.clear_orphan --list")
-        print("    and flatten manually in NinjaTrader before clearing.")
+        matched_orphans = [o for o in orphans if o["matched_strategy_id"] is not None]
+        unmatched_orphans = [o for o in orphans if o["matched_strategy_id"] is None]
+
+        if matched_orphans:
+            print(f"  🚨 {len(matched_orphans)} OPEN POSITION(S) on tracked strategies:")
+            for o in matched_orphans:
+                print(f"    - {o['account']:24s} {o['instrument']:14s} qty={o['qty']:+d} avg={o['avg_price']} unrealized={o['unrealized']:.2f}  [strategy_id={o['matched_strategy_id']}]")
+            print("  → Check quarantine: python -m src.live.clear_orphan --list")
+            print("    Flatten in NinjaTrader, then: python -m src.live.clear_orphan --strategy-id <id> --confirm")
+
+        if unmatched_orphans:
+            print(f"  🚨 {len(unmatched_orphans)} OPEN POSITION(S) on accounts NOT tracked by Ralph (likely CrossTrade downstream mirrors):")
+            for o in unmatched_orphans:
+                base = (o["instrument"] or "").split(" ")[0]
+                print(f"    - {o['account']:24s} {o['instrument']:14s} qty={o['qty']:+d} avg={o['avg_price']} unrealized={o['unrealized']:.2f}  [UNMATCHED — CT mirror]")
+            print("  → Ralph's post-session sweep does NOT manage these accounts (not in sim_accounts).")
+            print("    1. Check if the corresponding source strategy is quarantined:")
+            print("         python -m src.live.clear_orphan --list")
+            print("    2. If the source is flat but the mirror is still open (CrossTrade copy failure),")
+            print("       flatten directly via:")
+            for o in unmatched_orphans:
+                base = (o["instrument"] or "").split(" ")[0]
+                print(f"         python -m src.live.clear_orphan --account {o['account']} --instrument {base} --confirm")
 
     # Build position map
     pos_map = defaultdict(list)
@@ -1092,10 +1108,20 @@ def main():
     if race_misses_n:
         recs.append(f"SYSTEM: {race_misses_n} NT executions never made it into Ralph's DB — fill-poll race condition; consider tightening polling cadence.")
     if orphans and "__error__" not in orphans[0]:
-        recs.append(
-            f"CRITICAL: {len(orphans)} broker position(s) open at audit time — verify intent; "
-            f"if unintended, flatten in NinjaTrader and clear via clear_orphan CLI."
-        )
+        _matched = [o for o in orphans if o["matched_strategy_id"] is not None]
+        _unmatched = [o for o in orphans if o["matched_strategy_id"] is None]
+        if _matched:
+            recs.append(
+                f"CRITICAL: {len(_matched)} broker position(s) on tracked strategies still open — "
+                f"check quarantine via clear_orphan --list, flatten in NinjaTrader, then clear."
+            )
+        if _unmatched:
+            _names = ", ".join(o["account"] for o in _unmatched[:3])
+            recs.append(
+                f"CRITICAL: {len(_unmatched)} open position(s) on UNMATCHED accounts ({_names}) — "
+                f"likely CrossTrade mirror accounts Ralph does not manage directly. "
+                f"See BROKER POSITIONS section above for per-account clear_orphan --account commands."
+            )
 
     for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
         recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")
