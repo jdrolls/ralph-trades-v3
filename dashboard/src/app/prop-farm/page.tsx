@@ -38,6 +38,32 @@ function formatStatus(status: string): string {
   return status.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
+// Render a UTC timestamp as a coarse relative time ("2d ago", "3h ago", "just now").
+// Returns '—' for nullish input. Negative deltas (server clock skew) render as 'just now'.
+function formatRelativeTime(dateStr: string | null | undefined): string {
+  if (!dateStr) return '—';
+  const then = new Date(dateStr).getTime();
+  if (!Number.isFinite(then)) return '—';
+  const diffMs = Date.now() - then;
+  if (diffMs < 60_000) return 'just now';
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+// Color the drawdown_remaining number:
+//   < $500   → red    (about to blow)
+//   < $1000  → yellow (close to the rails)
+//   else     → green
+function drawdownColor(remaining: number): string {
+  if (remaining < 500) return 'text-red-400';
+  if (remaining < 1000) return 'text-yellow-400';
+  return 'text-ralph-success';
+}
+
 function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
@@ -166,6 +192,21 @@ export default function PropFarmPage() {
   }) => {
     await api.propFarmCreateDecision(data as Partial<PropFarmDecision>);
     await fetchData();
+  }, [fetchData]);
+
+  // Manual balance sync — open a prompt, validate the entered number, PATCH, refresh.
+  // Issue #101 / Option D: simplest reliable path until firm APIs/scrapers exist.
+  const handleBalanceUpdate = useCallback(async (accountId: number) => {
+    const input = window.prompt('Enter current account balance:');
+    if (input === null) return;
+    const balance = parseFloat(input);
+    if (isNaN(balance)) { alert('Invalid number'); return; }
+    try {
+      await api.propFarmPatchBalance(accountId, balance);
+      await fetchData();
+    } catch {
+      alert('Failed to update balance');
+    }
   }, [fetchData]);
 
   useEffect(() => {
@@ -304,6 +345,8 @@ export default function PropFarmPage() {
                 <SortableHeader label="Instrument" field="instrument" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <SortableHeader label="Status" field="status" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <SortableHeader label="Cost" field="eval_cost" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                <th className="px-4 py-2">Balance</th>
+                <th className="px-4 py-2">Drawdown Left</th>
                 <SortableHeader label="Payouts" field="total_payouts" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 <th className="px-4 py-2">Net P&L</th>
                 <SortableHeader label="Start" field="eval_start_date" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
@@ -312,7 +355,7 @@ export default function PropFarmPage() {
             <tbody>
               {sortedAccounts.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="px-4 py-8 text-center text-ralph-muted">
+                  <td colSpan={13} className="px-4 py-8 text-center text-ralph-muted">
                     No prop farm accounts found. Add your first account to get started.
                   </td>
                 </tr>
@@ -353,6 +396,38 @@ export default function PropFarmPage() {
                       </td>
                       <td className="px-4 py-2 text-ralph-text">
                         {totalCost > 0 ? `$${totalCost.toFixed(0)}` : '-'}
+                      </td>
+                      <td className="px-4 py-2">
+                        <div className="flex items-center gap-2">
+                          <div>
+                            <div className="text-ralph-text">
+                              {acct.current_balance != null
+                                ? `$${Number(acct.current_balance).toLocaleString()}`
+                                : <span className="text-ralph-muted">—</span>}
+                            </div>
+                            {acct.balance_updated_at && (
+                              <div className="text-ralph-muted text-xs">
+                                {formatRelativeTime(acct.balance_updated_at)}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            onClick={() => handleBalanceUpdate(acct.id)}
+                            title="Update balance"
+                            className="text-ralph-muted hover:text-ralph-accent text-xs px-1"
+                          >
+                            ✎
+                          </button>
+                        </div>
+                      </td>
+                      <td className="px-4 py-2">
+                        {acct.drawdown_remaining != null ? (
+                          <span className={`font-medium ${drawdownColor(Number(acct.drawdown_remaining))}`}>
+                            ${Number(acct.drawdown_remaining).toFixed(0)}
+                          </span>
+                        ) : (
+                          <span className="text-ralph-muted">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-2 text-ralph-text">
                         {Number(acct.total_payouts) > 0 ? `$${Number(acct.total_payouts).toLocaleString()}` : '-'}

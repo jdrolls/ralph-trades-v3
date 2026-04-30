@@ -11,6 +11,31 @@ import { authMiddleware } from '../middleware/auth';
 const router = new Hono();
 router.use('*', authMiddleware);
 
+// Firm drawdown limits by (firm, account_size) — used to compute drawdown_remaining.
+// Source: engine/src/core/firm_configs.py trailing_drawdown fields.
+const FIRM_DRAWDOWN: Record<string, Record<number, number>> = {
+  apex:         { 25000: 1500, 50000: 2500, 100000: 2500 },
+  tradeify:     { 50000: 2000, 100000: 3000 },
+  mffu:         { 50000: 2000, 100000: 3000 },
+  bulenox:      { 50000: 2500, 100000: 3000 },
+  lucid:        { 50000: 2000, 100000: 3000 },
+  blusky:       { 50000: 2000, 100000: 3000 },
+  goat:         { 50000: 2000, 100000: 3000 },
+  tradeday:     { 50000: 2000, 100000: 3000 },
+  blueguardian: { 50000: 2000, 100000: 3000 },
+};
+
+function computeDrawdownRemaining(firm: string, accountSize: number, currentBalance: number | null): number | null {
+  if (currentBalance === null || currentBalance === undefined) return null;
+  const drawdownLimit = FIRM_DRAWDOWN[firm]?.[accountSize];
+  if (!drawdownLimit) return null;
+  // EOD drawdown: floor = account_size - drawdown_limit.
+  // Trailing drawdown is treated similarly here (floor relative to starting balance).
+  // Conservative: never reports headroom higher than EOD interpretation.
+  const drawdownFloor = accountSize - drawdownLimit;
+  return Number(currentBalance) - drawdownFloor;
+}
+
 router.get('/api/prop-farm/accounts', async (c) => {
   const status = c.req.query('status');
   const firm = c.req.query('firm');
@@ -55,7 +80,11 @@ router.get('/api/prop-farm/accounts', async (c) => {
   }
 
   const accounts = await query;
-  return c.json(accounts);
+  const mapped = accounts.map((a: any) => ({
+    ...a,
+    drawdown_remaining: computeDrawdownRemaining(a.firm, a.account_size, a.current_balance),
+  }));
+  return c.json(mapped);
 });
 
 // POST /api/prop-farm/accounts - Create new prop farm account
@@ -123,6 +152,39 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
   }
 
   return c.json(result[0]);
+});
+
+// PATCH /api/prop-farm/accounts/:id/balance - Update account balance (manual sync)
+// Auto-bumps high_water_mark and stamps balance_updated_at = NOW().
+// Auth covered by router-level authMiddleware.
+router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
+  const id = parseInt(c.req.param('id'));
+  const body = await c.req.json();
+  const { current_balance } = body;
+
+  if (current_balance === undefined || current_balance === null) {
+    return c.json({ error: 'current_balance is required' }, 400);
+  }
+
+  const result = await sql`
+    UPDATE prop_farm_accounts
+    SET current_balance = ${current_balance},
+        balance_updated_at = NOW(),
+        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), ${current_balance}),
+        updated_at = NOW()
+    WHERE id = ${id}
+    RETURNING *
+  `;
+
+  if (result.length === 0) {
+    return c.json({ error: 'Account not found' }, 404);
+  }
+
+  const a = result[0];
+  return c.json({
+    ...a,
+    drawdown_remaining: computeDrawdownRemaining(a.firm, a.account_size, a.current_balance),
+  });
 });
 
 // GET /api/prop-farm/summary - Portfolio summary

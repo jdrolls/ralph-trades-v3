@@ -653,6 +653,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+  propFarmPatchBalance: (id: number, currentBalance: number) =>
+    fetchAPI<PropFarmAccount>(`/api/prop-farm/accounts/${id}/balance`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_balance: currentBalance }),
+    }),
   propFarmSummary: () => fetchAPI<PropFarmSummary>('/api/prop-farm/summary'),
   propFarmPayouts: () => fetchAPI<PropFarmPayout[]>('/api/prop-farm/payouts'),
   propFarmCreatePayout: (data: { account_id: number; amount: number; payout_date: string; processing_days?: number; notes?: string }) =>
@@ -724,6 +730,15 @@ export interface LiveStatus {
     daily_pnl: number;
     total_pnl: number;
     is_enabled: boolean;
+    position_context: {
+      unrealized_pnl: number;
+      avg_entry_price: number;
+      current_price: number;
+      tp_dollars: number;
+      sl_dollars: number;
+      pct_to_tp: number;
+      direction: 'Long' | 'Short';
+    } | null;
   }>;
 }
 
@@ -1010,6 +1025,9 @@ export interface PropFarmAccount {
   notes: string | null;
   created_at: string;
   updated_at: string;
+  balance_updated_at: string | null;
+  high_water_mark: number | null;
+  drawdown_remaining: number | null;
 }
 
 export interface PropFarmSummary {
