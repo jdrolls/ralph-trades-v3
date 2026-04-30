@@ -2038,6 +2038,42 @@ class StrategyExecutor:
             self._record_fill(pending["order_db_id"], entry_price, pending["quantity"])
             self._create_position(strategy, pending, entry_price)
             self._close_position(strategy, exit_price)
+            # V4.1.20: nt_recovery opens and closes the position in one shot, so the
+            # in-memory position counter must be explicitly reset to flat (issue #109).
+            strategy.current_position = 0
+            self._save_strategy_state(strategy)
+            # V4.1.20: Directly link the exit NT execution to the recovery position.
+            # The reconciler's 60s match window can't cover the gap between NT exec
+            # time and when nt_recovery fires (up to 120s later) — link directly here.
+            if exit_row:
+                try:
+                    with get_db() as db:
+                        recovery_pos = db.execute(
+                            text("""
+                                SELECT id FROM live_positions
+                                WHERE live_strategy_id = :sid
+                                ORDER BY closed_at DESC NULLS LAST
+                                LIMIT 1
+                            """),
+                            {"sid": strategy.id},
+                        ).fetchone()
+                        if recovery_pos:
+                            db.execute(
+                                text("""
+                                    UPDATE nt_executions
+                                    SET matched_position_id = :pos_id,
+                                        reconciled_at = NOW()
+                                    WHERE id = :nt_id
+                                      AND reconciled_at IS NULL
+                                """),
+                                {"pos_id": recovery_pos.id, "nt_id": exit_row.id},
+                            )
+                            log.info(
+                                "nt_recovery_exit_linked: strategy_id=%d nt_exec_id=%d position_id=%d",
+                                strategy.id, exit_row.id, recovery_pos.id,
+                            )
+                except Exception as link_e:
+                    log.warning("nt_recovery_link_error: strategy_id=%d error=%s", strategy.id, str(link_e))
             realized_pnl = (exit_price - entry_price) * (
                 pending["quantity"] if action == "Buy" else -pending["quantity"]
             ) * strategy.point_value

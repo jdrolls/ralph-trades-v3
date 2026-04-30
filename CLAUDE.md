@@ -243,6 +243,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 64. **Periodic Position Reconcile + Immediate Rejection Alert (V4.1.18)** — `_reconcile_positions()` now runs every 300 s during active session hours (CT-only, gate: `any(s.session.is_active())`). `_last_reconcile_check` is set to `monotonic()` in `run()` after the startup reconcile to defer the first periodic call by 5 min. Mismatch triggers `_notify_reconcile_mismatch()` Telegram alert, deduped per strategy via `_last_mismatch_alert_sent` (300 s cooldown). Entry-order rejection alert fires on 1st rejection (was: 10+).
 
+65. **NT Recovery Exit-Fill Linking (V4.1.20 — issue #109)** — `_try_nt_execution_recovery` fires up to 120 s after the actual NT execution. The reconciler's 60 s match window can't bridge that gap, so exit fills get orphaned. Fix: after `_close_position`, query back the just-created position and directly set `matched_position_id` + `reconciled_at` on the exit NT execution row (`AND reconciled_at IS NULL` guard prevents double-update of already-orphaned rows). Also: `strategy.current_position = 0` + `_save_strategy_state` must be called after nt_recovery's `_close_position` — nt_recovery opens and closes in one shot but the fill-send path already incremented the counter, so without an explicit reset it stays non-zero and causes a spurious `ct_tp_sl_exit_detected` on the next poll cycle.
+
 
 ## Deployment
 
