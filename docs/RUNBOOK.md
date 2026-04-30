@@ -858,7 +858,7 @@ When deploying code changes:
 6. [ ] **Rebuild & restart API**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"` (or `systemctl --user restart ralph-api`)
 7. [ ] **Rebuild & restart dashboard**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"` (includes `bun run build`)
 8. [ ] Restart engine if Python code changed: `systemctl --user restart ralph-engine`
-9. [ ] If live executor code changed: `sudo systemctl restart ralph-live` (must run manually on VPS — SSH sudo doesn't work)
+9. [ ] If live executor code changed: `ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'` (NOPASSWD works over SSH — use bare unit name, full path)
 10. [ ] Verify engine: `ps aux | grep coordinator | grep -v grep | wc -l` → expect 17
 11. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
 12. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
@@ -867,6 +867,14 @@ When deploying code changes:
 - **ALWAYS exclude `.env`** from rsync — VPS has its own credentials (Tradovate API keys, etc.)
 - `bun` is NOT in PATH for non-interactive SSH — use `export PATH=$HOME/.bun/bin:$PATH` first
 - Dashboard changes are NOT visible until `bun run build` AND `systemctl --user restart ralph-dashboard`
+- **FOOTGUN — syncing individual files from different subdirs:** `rsync file1 file2 dora:dest/` flattens both files into `dest/` — their subdirectory paths are lost. Use per-file rsync calls or `--relative` flag instead:
+  ```bash
+  # Wrong — both files land flat in engine/src/
+  rsync engine/src/live/executor.py engine/src/crosstrade/trading.py dora:~/live/ralph-trades-v3/engine/src/
+  # Correct — preserves subdirectory structure
+  rsync -R engine/src/live/executor.py engine/src/crosstrade/trading.py dora:~/live/ralph-trades-v3/
+  ```
+- **Two remotes (local vs dora):** The local repo is `jdrolls/ralph-trades-v3` (GitHub). The dora server pulls from `apexedgeagency/ralph-trades-v3` (HTTPS, no stored credentials — `git pull` will fail). For live executor code changes, use rsync to sync files directly rather than relying on git pull on dora.
 
 ---
 
@@ -1121,25 +1129,30 @@ The live executor runs enabled strategies against CrossTrade/NinjaTrader in real
 | Entry point | `python -m src.live` |
 | User | `administrator` |
 | Restart | `on-failure`, RestartSec=30 |
-| Log file | `~/live/ralph-trades-v3/engine/live-executor.log` |
+| Logs | **journalctl** (not a log file — migrated from live-executor.log on 2026-04-24) |
 
 > **⚠️ CRITICAL:** Unlike all other ralph services (engine, API, dashboard) which are **user-level**, `ralph-live.service` is a **system-level** service. You MUST use `sudo systemctl` (not `systemctl --user`).
 
 ### Commands
 
 ```bash
-# Restart over SSH (password required — use echo | sudo -S)
-ssh dora 'echo "Acidfree1!" | sudo -S systemctl restart ralph-live'
+# Restart over SSH — NOPASSWD is configured for allowed verbs (restart, start, stop, is-active, show)
+# Use bare unit name — NO .service suffix (sudoers matches exact string "ralph-live")
+ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'
 
-# Check process (sudo status requires tty, so use ps instead)
-ssh dora "ps aux | grep 'src.live' | grep -v grep"
+# Check status (use is-active, not status — status requires tty)
+ssh dora 'sudo -n /usr/bin/systemctl is-active ralph-live'
 
-# View recent logs
-ssh dora "tail -20 ~/live/ralph-trades-v3/engine/live-executor.log"
+# View recent logs (journalctl — NOT live-executor.log, which is stale since 2026-04-24)
+ssh dora 'journalctl -u ralph-live --since today --no-pager | tail -30'
 
 # Check heartbeat (should show loop_age < 30s)
-ssh dora "grep 'executor_heartbeat' ~/live/ralph-trades-v3/engine/live-executor.log | tail -3"
+ssh dora 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -3'
 ```
+
+> **NOPASSWD sudoers note:** Allowed verbs over SSH are `is-active`, `show`, `restart`, `start`, `stop`.
+> Must use `/usr/bin/systemctl` (full path) and bare unit name `ralph-live` (not `ralph-live.service`).
+> The old `echo "password" | sudo -S` pattern is no longer needed.
 
 ### When to Restart
 
@@ -1358,18 +1371,19 @@ python ../scripts/retrospective_contract_sizing.py --limit 5000 --workers 5
 
 ### Live Executor Management
 ```bash
-# Live executor is SYSTEM-LEVEL (requires sudo)
-sudo systemctl restart ralph-live
-sudo systemctl status ralph-live  # requires tty — use ps instead over SSH
+# Live executor is SYSTEM-LEVEL — use sudo -n (NOPASSWD configured for restart/start/stop/is-active/show)
+# ALWAYS use bare unit name (ralph-live, NOT ralph-live.service) and full systemctl path
+ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'
+ssh dora 'sudo -n /usr/bin/systemctl is-active ralph-live'
 
 # Check executor process
-ps aux | grep 'src.live' | grep -v grep
+ssh dora "ps aux | grep 'src.live' | grep -v grep"
 
-# View logs
-tail -f ~/live/ralph-trades-v3/engine/live-executor.log
+# View logs (journalctl — live-executor.log is stale since 2026-04-24 systemd migration)
+ssh dora 'journalctl -u ralph-live --since today --no-pager | tail -30'
 
 # Check recent signals and rejections
-grep 'executing_signal\|order_rejected' ~/live/ralph-trades-v3/engine/live-executor.log | tail -20
+ssh dora 'journalctl -u ralph-live --since "1 hour ago" --no-pager | grep -E "executing_signal|order_rejected"'
 ```
 
 ### CrossTrade Troubleshooting

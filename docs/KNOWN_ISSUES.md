@@ -1172,3 +1172,22 @@ All NinjaTrader CSV exports and parquet cache ended at 2026-01-29. IBKR backfill
 **Fix:** Removed date filter (`bars.index.date == today_utc`). Now exports full 2000-bar buffer. Analysis tools handle date filtering downstream.
 
 This prevents knowledge loss and helps future debugging.
+
+---
+
+### Executor Restart Loses Open Position State — `has_position=0` After Restart (V4.1.19 — FIXED 2026-04-29)
+
+**Symptom:** After restarting `ralph-live` while a live position was open (issue #100: Long QM on SimCT-Tradeify-1), `signal_pipeline` logs showed `has_position=0` across all 16 strategies. DB had `current_position=1` and CrossTrade confirmed the live position. The position was unprotected — session-end flatten would not have fired.
+
+**Root Cause (RC1, Critical):** `CrossTradeTrader.get_positions()` swallowed ALL exceptions internally and returned `[]` on any network/parse failure. `_reconcile_positions()` received `[]`, saw `db_pos=1 / nt_pos=0`, and executed `reconcile_closing_db_position` — writing a phantom close and zeroing `current_position`. The existing `try/except continue` in the reconcile was dead code because exceptions never reached it.
+
+**Root Cause (RC2, High):** `place_bracket()` returns no order IDs (CrossTrade webhook is fire-and-forget). `live_positions.stop_order_id` / `take_profit_order_id` were always NULL.
+
+**Root Cause (RC3, Doc):** CrossTrade `/positions` endpoint lags 30-120s after a bracket TP/SL fill. Existing 5s poll handles this correctly — no code change needed.
+
+**Fix (V4.1.19, PR #118, 2026-04-29):**
+- Removed exception swallowing from `get_positions()` — all 6 callsites already had `try/except`. Exceptions now propagate correctly.
+- Added 500ms confirmation re-query in `_reconcile_positions()` before zeroing any position the first CT query shows as flat. Both queries must confirm flat before writing the phantom close.
+- Added `CrossTradeTrader.get_orders()` and `_try_save_bracket_order_ids()` helper — queries CT `/orders` after entry fill to populate bracket order IDs. Best-effort, never blocks position creation.
+
+**Key lesson:** A method returning a sentinel value (`[]`) instead of raising makes all callers' `try/except` blocks silently ineffective. Verify that exception handlers are reachable, not just syntactically present.
