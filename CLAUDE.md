@@ -239,6 +239,10 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 62. **Reset Learning State After Major Data Source Change** — `bandit_weights` and `optimizer_state` accumulate learning from every run. If a significant fraction of prior runs used contaminated/stale data (e.g., NT exports ended Jan 29, 2026, engine ran for ~10 weeks on that data), the TS bandits and Bayesian optimizers will be biased toward what "worked" on the bad dataset. Reset when: prior data source was stale for a significant period AND fresh data substantially changes market coverage. **How:** `PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "TRUNCATE bandit_weights; TRUNCATE optimizer_state;"` then restart engine. The engine re-seeds Bayesian optimizers from existing `runs` rows (V5.1.2 fix), so it won't cold-start — it just won't carry a stale pickled model. Historical `runs` rows are preserved. Last reset: 2026-04-29 (all V5.1 runs prior to this date were on NT data ending 2026-01-29).
 
+63. **Bar Export Pre-Session Guard (V4.1.18)** — `_export_daily_bars_per_instrument` gates on `datetime.utcnow() >= session_end_utc`, NOT just `not is_active()`. Pre-session, `is_active()` is False (session hasn't started yet), which would falsely trigger the export, detect a "gap" vs today's future session end, fire gap-fill, and burn the `_bars_exported_today` slot — causing the real post-session export to be skipped. The `now_utc >= session_end_utc` guard prevents all of this. Log `daily_bar_export_no_bars` when `get_bars()` returns empty; set `_bars_exported_today` before `continue` to prevent tight loop.
+
+64. **Periodic Position Reconcile + Immediate Rejection Alert (V4.1.18)** — `_reconcile_positions()` now runs every 300 s during active session hours (CT-only, gate: `any(s.session.is_active())`). `_last_reconcile_check` is set to `monotonic()` in `run()` after the startup reconcile to defer the first periodic call by 5 min. Mismatch triggers `_notify_reconcile_mismatch()` Telegram alert, deduped per strategy via `_last_mismatch_alert_sent` (300 s cooldown). Entry-order rejection alert fires on 1st rejection (was: 10+).
+
 
 ## Deployment
 

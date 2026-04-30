@@ -115,6 +115,35 @@ CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refr
 
 ## Fixed Issues
 
+### Bar Export Tight Loop on Pre-Session Restart (V4.1.18 — issue #96)
+
+**Status:** FIXED (2026-04-29, commit 803a77b)
+
+**Symptom:** Executor restarted at ~8:51 ET. From 13:02–13:08 UTC logs showed `daily_bar_export_gap_detected` + `ibkr_fetch_gap_bars_empty` + `daily_bar_export_short` repeating every ~100ms for NQ and MES simultaneously. Watchdog killed PID 1171023 after ~6 minutes.
+
+**Root Cause:** `_export_daily_bars_per_instrument` used `not s.session.is_active()` as the export gate. Pre-session, strategies are not active → gate passed. The function compared today's overnight bars (last_bar 08:01 UTC) against today's future session end (20:00 UTC) → detected a 719-minute "gap" → called `fetch_gap_bars` → IBKR returned empty → wrote parquet with stale bars. If bars were None/empty for any instrument, `_bars_exported_today` was never set → instrument retried every tick → tight loop. Secondary effect: the pre-session run burned the `_bars_exported_today` slot, causing the real post-session export to be skipped.
+
+**Fix (`engine/src/live/executor.py`):**
+- **Pre-session guard**: Before attempting export, compute `session_end_utc` and skip if `datetime.utcnow() < session_end_utc`. Export only runs after the session has actually ended.
+- **No-bars tight loop fix**: In the `bars is None or bars.empty` branch, set `_bars_exported_today[instrument_id] = today_iso` before `continue`. Logs `daily_bar_export_no_bars` warning.
+
+---
+
+### Silent NT Order Rejections — No Telegram, No Periodic Reconcile (V4.1.18 — issue #102)
+
+**Status:** FIXED (2026-04-29, commit 803a77b)
+
+**Symptom:** When NinjaTrader rejects an order downstream (after CrossTrade returns `{"success": true}`), Ralph had no visibility. Entry-order rejection alert only fired at 10+ rejections/day. No periodic position reconciliation during session hours — reconcile only ran at startup and after hot-reload.
+
+**Root Cause:** Three gaps: (1) rejection Telegram threshold was 10+/day instead of immediate, (2) `_reconcile_positions` only ran at startup — not periodically during session, (3) no Telegram alert on position mismatch during reconcile.
+
+**Fix (`engine/src/live/executor.py`):**
+- **Immediate rejection alert**: `daily_count == 1` now triggers Telegram (was `== 10`). First rejection fires immediately.
+- **Periodic reconcile**: Main loop calls `_reconcile_positions()` every 300 s while `any(s.session.is_active())` — covers silent exit/flatten rejections and account-level locks. `_last_reconcile_check` initialized to `monotonic()` after startup reconcile so 5 min elapses before first periodic call.
+- **`_notify_reconcile_mismatch()`**: New Telegram alert when DB and NT positions disagree — includes strategy, account, instrument, db_pos, nt_pos. Deduped per strategy via `_last_mismatch_alert_sent` (300 s cooldown) to prevent flood. Dedup clears when positions resync.
+
+---
+
 ### Compound Outage: ExecStartPre Self-Kill + CrossTrade CLOSE-WAIT + IBKR Exit Fallback (V4.1.14)
 
 **Status:** FIXED (2026-04-17)
