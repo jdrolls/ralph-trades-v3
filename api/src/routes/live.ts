@@ -20,33 +20,82 @@ const HAS_MINI_INSTRUMENTS = new Set([
 router.get('/api/live/status', async (c) => {
   const strategies = await sql`
     SELECT ls.*, w.strategy_type_id, w.instrument_id, w.name as winner_name,
-           sa.name as account_name
+           w.parameters, sa.name as account_name,
+           i.tick_value, i.tick_size
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+    LEFT JOIN instruments i ON i.id = w.instrument_id
     WHERE ls.is_enabled = TRUE
   `;
 
+  // Open-position lookup — used to compute per-strategy position_context.
+  // closed_at IS NULL is the authoritative "still open" filter (live_positions).
+  const openPositions = await sql`
+    SELECT lp.live_strategy_id, lp.unrealized_pnl, lp.current_price, lp.avg_entry_price, lp.quantity
+    FROM live_positions lp
+    WHERE lp.closed_at IS NULL
+  `;
+  const positionMap = new Map<number, any>(
+    openPositions.map((p: any) => [p.live_strategy_id, p])
+  );
+
   const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
   const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
-  const openPositions = strategies.filter((s: any) => s.current_position !== 0).length;
+  const openPositionsCount = strategies.filter((s: any) => s.current_position !== 0).length;
 
   return c.json({
     active_strategies: strategies.length,
-    open_positions: openPositions,
+    open_positions: openPositionsCount,
     daily_pnl: dailyPnl,
     total_pnl: totalPnl,
-    strategies: strategies.map((s: any) => ({
-      id: s.id,
-      winner_name: s.winner_name,
-      strategy_type: s.strategy_type_id,
-      instrument: s.instrument_id,
-      account: s.account_name,
-      current_position: s.current_position,
-      daily_pnl: Number(s.daily_pnl) || 0,
-      total_pnl: Number(s.total_pnl) || 0,
-      is_enabled: s.is_enabled,
-    })),
+    strategies: strategies.map((s: any) => {
+      const pos = positionMap.get(s.id);
+      let position_context = null;
+      if (pos && s.current_position !== 0) {
+        const tp_ticks = Number(s.parameters?.tp_ticks ?? 0);
+        const sl_ticks = Number(s.parameters?.sl_ticks ?? 0);
+        const tick_value = Number(s.tick_value ?? 0);
+        const tick_size = Number(s.tick_size ?? 0);
+        const entry = Number(pos.avg_entry_price);
+        const current = Number(pos.current_price ?? entry);
+        const quantity = Number(pos.quantity);
+        const direction: 'Long' | 'Short' = quantity > 0 ? 'Long' : 'Short';
+        const tp_dollars = tp_ticks * tick_value;
+        const sl_dollars = sl_ticks * tick_value;
+        // pct_to_tp: positive = moving toward TP, negative = moving toward SL.
+        // Clamped to [-100, 100] so a stop blowout doesn't render as -847%.
+        let pct_to_tp = 0;
+        if (tick_size > 0 && tp_ticks > 0) {
+          const tp_range = tp_ticks * tick_size;
+          pct_to_tp = direction === 'Long'
+            ? ((current - entry) / tp_range) * 100
+            : ((entry - current) / tp_range) * 100;
+          pct_to_tp = Math.max(-100, Math.min(100, pct_to_tp));
+        }
+        position_context = {
+          unrealized_pnl: Number(pos.unrealized_pnl ?? 0),
+          avg_entry_price: entry,
+          current_price: current,
+          tp_dollars,
+          sl_dollars,
+          pct_to_tp: Math.round(pct_to_tp * 10) / 10,
+          direction,
+        };
+      }
+      return {
+        id: s.id,
+        winner_name: s.winner_name,
+        strategy_type: s.strategy_type_id,
+        instrument: s.instrument_id,
+        account: s.account_name,
+        current_position: s.current_position,
+        daily_pnl: Number(s.daily_pnl) || 0,
+        total_pnl: Number(s.total_pnl) || 0,
+        is_enabled: s.is_enabled,
+        position_context,
+      };
+    }),
   });
 });
 

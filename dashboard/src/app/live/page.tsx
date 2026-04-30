@@ -20,6 +20,18 @@ function PnlValue({ value }: { value: number }) {
   return <span className={color}>{prefix}${value.toFixed(2)}</span>;
 }
 
+// Color the % to TP value:
+//   >80  → green (almost at TP)
+//   50–80 → yellow (in good shape)
+//   <0    → muted gray (moving toward SL)
+//   0–50  → default text
+function pctToTpColor(pct: number): string {
+  if (pct > 80) return 'text-ralph-success';
+  if (pct > 50) return 'text-yellow-400';
+  if (pct <= 0) return 'text-ralph-muted';
+  return 'text-ralph-text';
+}
+
 export default function LiveOverview() {
   const [status, setStatus] = useState<LiveStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -93,41 +105,70 @@ export default function LiveOverview() {
                   <th className="px-4 py-2">Instrument</th>
                   <th className="px-4 py-2">Account</th>
                   <th className="px-4 py-2 text-right">Position</th>
+                  <th className="px-4 py-2 text-right">Unreal. P&L</th>
+                  <th className="px-4 py-2 text-right">TP &middot; SL</th>
+                  <th className="px-4 py-2 text-right">% to TP</th>
                   <th className="px-4 py-2 text-right">Daily P&L</th>
                   <th className="px-4 py-2 text-right">Total P&L</th>
                   <th className="px-4 py-2 text-center">Status</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((s) => (
-                  <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                    <td className="px-4 py-2 font-medium">
-                      <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
-                        {s.winner_name}
-                      </Link>
-                    </td>
-                    <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
-                    <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
-                    <td className="px-4 py-2 text-right font-mono">
-                      {s.current_position === 0 ? (
-                        <span className="text-ralph-muted">Flat</span>
-                      ) : s.current_position > 0 ? (
-                        <span className="text-ralph-success">+{s.current_position} Long</span>
-                      ) : (
-                        <span className="text-red-400">{s.current_position} Short</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-2 text-right font-mono">
-                      <PnlValue value={s.daily_pnl} />
-                    </td>
-                    <td className="px-4 py-2 text-right font-mono">
-                      <PnlValue value={s.total_pnl} />
-                    </td>
-                    <td className="px-4 py-2 text-center">
-                      <span className={`inline-block w-2 h-2 rounded-full ${s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
-                    </td>
-                  </tr>
-                ))}
+                {rows.map((s) => {
+                  const pc = s.position_context;
+                  return (
+                    <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                      <td className="px-4 py-2 font-medium">
+                        <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
+                          {s.winner_name}
+                        </Link>
+                      </td>
+                      <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
+                      <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
+                      <td className="px-4 py-2 text-right font-mono">
+                        {s.current_position === 0 ? (
+                          <span className="text-ralph-muted">Flat</span>
+                        ) : s.current_position > 0 ? (
+                          <span className="text-ralph-success">&uarr; +{s.current_position} Long</span>
+                        ) : (
+                          <span className="text-red-400">&darr; {s.current_position} Short</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono">
+                        {pc ? (
+                          <PnlValue value={pc.unrealized_pnl} />
+                        ) : (
+                          <span className="text-ralph-muted">&mdash;</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono text-ralph-muted text-xs">
+                        {pc ? (
+                          <>TP ${pc.tp_dollars.toFixed(0)} &middot; SL ${pc.sl_dollars.toFixed(0)}</>
+                        ) : (
+                          <span className="text-ralph-muted">&mdash;</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono">
+                        {pc ? (
+                          <span className={pctToTpColor(pc.pct_to_tp)}>
+                            {pc.pct_to_tp > 0 ? '+' : ''}{pc.pct_to_tp.toFixed(1)}%
+                          </span>
+                        ) : (
+                          <span className="text-ralph-muted">&mdash;</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono">
+                        <PnlValue value={s.daily_pnl} />
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono">
+                        <PnlValue value={s.total_pnl} />
+                      </td>
+                      <td className="px-4 py-2 text-center">
+                        <span className={`inline-block w-2 h-2 rounded-full ${s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
