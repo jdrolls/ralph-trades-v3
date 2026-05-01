@@ -5,13 +5,18 @@ Ralph live_orders (entry fills) or live_positions (exit/flatten fills).
 Runs as a one-shot script; invoked periodically by a systemd timer.
 
 Classification:
-  matched_order    — execution matched a Ralph live_orders row (entry fill)
-  matched_position — execution matched an open/recently-closed live_positions
-                     row (exit/flatten fill)
-  mirror           — execution on an account NOT in sim_accounts (e.g. firm
-                     mirrors APEX*/MFFU*/TDFYSL*); no Ralph-side action expected
-  orphan           — sim_account row that got no Ralph live_orders/positions
-                     match after ORPHAN_GRACE_SECONDS. These are genuine misses.
+  matched_order      — execution matched a Ralph live_orders row (entry fill)
+  matched_position   — execution matched an open/recently-closed live_positions
+                       row (exit/flatten fill); includes order_id-direct matches
+                       for bracket SL/TP exits (V4.1.23)
+  mirror             — execution on an account NOT in sim_accounts (e.g. firm
+                       mirrors APEX*/MFFU*/TDFYSL*); no Ralph-side action expected
+  possibly_external  — sim_account fill whose NT order_id is non-NULL and does
+                       NOT match any Ralph bracket position on this account.
+                       Indicates a separate NT strategy trading alongside Ralph,
+                       not a Ralph fill-miss. Excluded from orphan alert (V4.1.23).
+  orphan             — sim_account row that got no Ralph live_orders/positions
+                       match after ORPHAN_GRACE_SECONDS. These are genuine misses.
 """
 import logging
 import os
@@ -133,6 +138,23 @@ SELECT p.id, p.opened_at, p.closed_at,
  LIMIT 1
 """
 
+# V4.1.23: Direct position match by bracket order ID (fixes #127).
+#
+# CrossTrade bracket orders place native NT SL/TP orders whose IDs are saved to
+# live_positions.stop_order_id / take_profit_order_id by _try_save_bracket_order_ids.
+# When NT fires a bracket exit, the fill's order_id matches the saved stop/tp ID.
+# This query bypasses the 60s time window — order_id is a definitive match when present.
+POSITION_ORDER_ID_MATCH_SQL = """
+SELECT p.id
+  FROM live_positions p
+  JOIN live_strategies ls ON ls.id = p.live_strategy_id
+  JOIN sim_accounts   sa ON sa.id = ls.sim_account_id
+ WHERE (LOWER(sa.name) = LOWER(%(account)s) OR LOWER(sa.broker_account_name) = LOWER(%(account)s))
+   AND (p.stop_order_id = %(order_id)s OR p.take_profit_order_id = %(order_id)s)
+ LIMIT 1
+"""
+
+
 
 def try_match_to_order(cur, exec_row):
     """Returns (order_id, order_quantity) tuple, or None if no match."""
@@ -159,10 +181,23 @@ def try_match_to_order(cur, exec_row):
 def try_match_to_position(cur, exec_row):
     """Returns (position_id, match_type) or (None, None).
 
-    match_type="exact"     — fill qty fills all remaining capacity (already_matched == 0 and
-                             remaining == fill qty, or partially-matched position completed exactly)
-    match_type="aggregate" — fill is part of a split exit; position had prior fills
+    V4.1.23: Tries order_id direct match first (bracket SL/TP exits). Falls
+    back to time-window match when order_id is absent or unrecognized.
+
+    match_type="order_id"   — direct match via stop_order_id/take_profit_order_id
+    match_type="exact"      — time-window match; fill qty fills all remaining capacity
+    match_type="aggregate"  — time-window match; fill is part of a split exit
     """
+    nt_order_id = exec_row.get("order_id")
+    if nt_order_id:
+        cur.execute(
+            POSITION_ORDER_ID_MATCH_SQL,
+            {"account": exec_row["account"], "order_id": int(nt_order_id)},
+        )
+        r = cur.fetchone()
+        if r is not None:
+            return r["id"], "order_id"
+
     cur.execute(
         POSITION_MATCH_SQL,
         {
@@ -180,12 +215,35 @@ def try_match_to_position(cur, exec_row):
     return r["id"], match_type
 
 
+def is_possibly_external_fill(cur, exec_row) -> bool:
+    """V4.1.23: Returns True when the fill is likely from a non-Ralph NT strategy.
+
+    Heuristic: the NT order_id is present AND does not appear in any Ralph
+    live_positions.stop_order_id or take_profit_order_id on this account.
+    A fill from Ralph's own bracket order would always have a matching saved ID
+    (if _try_save_bracket_order_ids succeeded). A fill from an external NT strategy
+    will have an unrecognized order_id.
+
+    Returns False (conservative — treat as orphan) when order_id is NULL or 0,
+    since we have no way to distinguish the source without an order_id.
+    """
+    nt_order_id = exec_row.get("order_id")
+    if not nt_order_id:
+        return False
+    cur.execute(
+        POSITION_ORDER_ID_MATCH_SQL,
+        {"account": exec_row["account"], "order_id": int(nt_order_id)},
+    )
+    return cur.fetchone() is None
+
+
 def reconcile_once():
     stats = {
         "examined": 0,
         "matched_order": 0,
         "matched_position": 0,
         "mirror": 0,
+        "possibly_external": 0,
         "orphan": 0,
         "still_pending": 0,
     }
@@ -251,7 +309,8 @@ def reconcile_once():
                     conn.commit()
                     continue
 
-                # Try exit-fill match against live_positions
+                # Try exit-fill match against live_positions (order_id-direct first,
+                # then time-window fallback — see try_match_to_position docstring)
                 position_id, match_type = try_match_to_position(cur, row)
                 if position_id is not None:
                     cur.execute(
@@ -271,7 +330,7 @@ def reconcile_once():
                     conn.commit()
                     continue
 
-                # Past grace window with no match → orphan
+                # Past grace window with no match → classify
                 received_at = row["received_at"]
                 if received_at.tzinfo is None:
                     received_at = received_at.replace(tzinfo=timezone.utc)
@@ -281,18 +340,42 @@ def reconcile_once():
                         "UPDATE nt_executions SET reconciled_at = NOW() WHERE id = %s",
                         (row["id"],),
                     )
-                    log.warning(
-                        "orphan_fill: id=%d account=%s instrument=%s side=%s qty=%d px=%s "
-                        "age_s=%.0f — NT saw this fill but Ralph has no matching order/position",
-                        row["id"],
-                        row["account"],
-                        row["instrument"],
-                        row["side"],
-                        row["quantity"],
-                        row["price"],
-                        age_seconds,
-                    )
-                    stats["orphan"] += 1
+                    # V4.1.23: Distinguish external fills from true Ralph misses.
+                    # A fill with a non-NULL order_id that doesn't appear in any
+                    # Ralph bracket position is likely from a separate NT strategy
+                    # on this sim_account (e.g. a manual or automated 3rd-party
+                    # strategy running alongside Ralph). Log at INFO, not WARNING,
+                    # and exclude from the orphan alert threshold so it doesn't
+                    # mask genuine fill-misses.
+                    if is_possibly_external_fill(cur, row):
+                        log.info(
+                            "possibly_external_fill: id=%d account=%s instrument=%s "
+                            "side=%s qty=%d px=%s nt_order_id=%s age_s=%.0f — "
+                            "NT order_id not in any Ralph bracket position; "
+                            "likely a non-Ralph strategy on this account",
+                            row["id"],
+                            row["account"],
+                            row["instrument"],
+                            row["side"],
+                            row["quantity"],
+                            row["price"],
+                            row["order_id"],
+                            age_seconds,
+                        )
+                        stats["possibly_external"] += 1
+                    else:
+                        log.warning(
+                            "orphan_fill: id=%d account=%s instrument=%s side=%s qty=%d px=%s "
+                            "age_s=%.0f — NT saw this fill but Ralph has no matching order/position",
+                            row["id"],
+                            row["account"],
+                            row["instrument"],
+                            row["side"],
+                            row["quantity"],
+                            row["price"],
+                            age_seconds,
+                        )
+                        stats["orphan"] += 1
                     conn.commit()
                 else:
                     stats["still_pending"] += 1
@@ -306,13 +389,14 @@ def reconcile_once():
     # V4.1.19: Skip alert before 14:30 UTC (9:30 ET session open) — pre-market
     # test fills from PreMarketCheck arrive in nt_executions with no live_orders
     # match and are guaranteed orphans, but they are not real misses.
+    # V4.1.23: Only count true orphans (not possibly_external) toward the threshold.
     _now_utc = datetime.now(timezone.utc)
     _pre_session = _now_utc.hour * 60 + _now_utc.minute < 14 * 60 + 30
     if stats["orphan"] > ORPHAN_ALERT_THRESHOLD and not _pre_session:
-        _notify_orphan_alert(stats["orphan"])
+        _notify_orphan_alert(stats["orphan"], stats["possibly_external"])
 
 
-def _notify_orphan_alert(orphan_count: int) -> None:
+def _notify_orphan_alert(orphan_count: int, external_count: int = 0) -> None:
     """V4.1.18: Send Telegram alert when daily orphan count exceeds threshold.
 
     Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env. Skips silently
@@ -328,10 +412,11 @@ def _notify_orphan_alert(orphan_count: int) -> None:
         return
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    external_note = f"\nPossibly-external fills (excluded): {external_count}" if external_count else ""
     msg = (
         "⚠️ <b>Ralph Fill-Miss Alert</b>\n\n"
         f"Date: {today}\n"
-        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD})\n"
+        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD}){external_note}\n"
         f"NT fills with no matching Ralph order/position — check post_market_audit.py for details.\n"
         f"Root cause is likely fast-SL race or partial-fill split."
     )
@@ -343,7 +428,7 @@ def _notify_orphan_alert(orphan_count: int) -> None:
         )
         with urllib.request.urlopen(req, timeout=10):
             pass
-        log.info("orphan_alert_sent: count=%d", orphan_count)
+        log.info("orphan_alert_sent: count=%d external=%d", orphan_count, external_count)
     except Exception as e:
         log.warning("orphan_alert_failed: %s", str(e))
 
