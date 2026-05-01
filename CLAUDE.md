@@ -249,6 +249,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 67. **NT Reconciler `instr_like` Must Use `base_symbol()`, NOT `normalize_instrument()` (V4.1.22 — issue #110)** — The reconciler (`services/nt-webhook/reconciler.py`) uses `base_symbol(instrument) + "%"` for `instr_like` comparisons against `live_orders.contract_symbol` and `live_positions.contract_symbol`. These DB columns store the executor's translated micro instrument (e.g., `"MES.v.0"`, `"MES"`) — NOT the strategy's standard instrument (`"ES"`). Using `normalize_instrument()` (which maps "MES"→"ES") produces `LIKE 'ES%'`, which always fails for micro-instrument strategies. Also: `POSITION_MATCH_SQL` uses `ABS(p.quantity)` in the remaining-capacity check — Short positions store negative quantity; without ABS, `(-5 - 0) >= 1` is always FALSE.
 
+68. **Bar-Range SL-Proximity Guard (V4.1.24 — issue #132)** — `execute_signal()` in `executor.py` skips entries where the signal bar's range already covers the SL level: for LONG, `bar_low ≤ entry_price − sl_dist`; for SHORT, `bar_high ≥ entry_price + sl_dist`. Prevents sub-tick churn where fill + immediate SL-hit happens in < 1 second (S74: sl_ticks=2 on 15m QM = $25 stop, avg 6s; S75: sl_ticks=5 on 5m YM = $25 stop, avg 14s). Fail-safe: if IBKR bar data is unavailable, guard is bypassed and entry proceeds. The guard uses the *latest 1m IBKR bar* at signal time — not the completed strategy-TF bar — which is semantically imprecise for MTF strategies but correct in practice (1m bar at entry covering the SL means SL will be hit immediately regardless).
+
 
 ## Deployment
 
