@@ -116,8 +116,16 @@ namespace NinjaTrader.NinjaScript.AddOns
             // Stable unique execution ID from account + orderId + fill timestamp
             string executionId = $"{account}_{orderId}_{ex.Time:yyyyMMddHHmmssfff}";
 
+            // Fills before 14:30 UTC (09:30 ET) are NT connectivity tests — not Ralph orders.
+            // The reconciler classifies them as pre_session_test; flag here for NT Output visibility.
+            DateTime utcTime   = DateTime.SpecifyKind(ex.Time, DateTimeKind.Utc);
+            bool isPreSession  = utcTime.Hour * 60 + utcTime.Minute < 14 * 60 + 30;
+
             // Log BEFORE the async POST so we always see what fired, even if POST hangs
-            Log($"FILL account={account} instrument={instrument} side={side} qty={quantity} px={price} exec_id={executionId}");
+            if (isPreSession)
+                Log($"PRESESSION_FILL account={account} instrument={instrument} side={side} qty={quantity} px={price} exec_id={executionId}");
+            else
+                Log($"FILL account={account} instrument={instrument} side={side} qty={quantity} px={price} exec_id={executionId}");
 
             // Local CSV audit (synchronous, small write, mutex-safe)
             AppendCsv(timestamp, account, instrument, side, quantity, price, orderId, executionId);
@@ -125,14 +133,15 @@ namespace NinjaTrader.NinjaScript.AddOns
             // Fire-and-forget HTTP POST — NEVER await on the NT event thread
             var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
             {
-                ["execution_id"] = executionId,
-                ["order_id"]     = orderId,
-                ["account"]      = account,
-                ["instrument"]   = instrument,
-                ["side"]         = side,
-                ["price"]        = price,
-                ["quantity"]     = quantity,
-                ["timestamp"]    = timestamp,
+                ["execution_id"]  = executionId,
+                ["order_id"]      = orderId,
+                ["account"]       = account,
+                ["instrument"]    = instrument,
+                ["side"]          = side,
+                ["price"]         = price,
+                ["quantity"]      = quantity,
+                ["timestamp"]     = timestamp,
+                ["is_pre_session"] = isPreSession,
             });
 
             long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();

@@ -251,6 +251,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 68. **Bar-Range SL-Proximity Guard (V4.1.24 — issue #132)** — `execute_signal()` in `executor.py` skips entries where the signal bar's range already covers the SL level: for LONG, `bar_low ≤ entry_price − sl_dist`; for SHORT, `bar_high ≥ entry_price + sl_dist`. Prevents sub-tick churn where fill + immediate SL-hit happens in < 1 second (S74: sl_ticks=2 on 15m QM = $25 stop, avg 6s; S75: sl_ticks=5 on 5m YM = $25 stop, avg 14s). Fail-safe: if IBKR bar data is unavailable, guard is bypassed and entry proceeds. The guard uses the *latest 1m IBKR bar* at signal time — not the completed strategy-TF bar — which is semantically imprecise for MTF strategies but correct in practice (1m bar at entry covering the SL means SL will be hit immediately regardless).
 
+69. **Pre-Session NT Test Fills → `pre_session_test` Classification (V4.1.24 — issue #130)** — NinjaTrader fires round-trip connectivity test trades on ALL accounts (including PropFirm sim accounts) before each session open (~12:33–12:52 UTC, before 14:30 UTC / 09:30 ET). These arrive in `nt_executions` with no Ralph `live_orders` match and were previously counted as `orphan`, inflating the orphan metric by ~34/day. Fix: reconciler classifies any unmatched fill with `nt_time < 14:30 UTC` as `pre_session_test` (INFO log, reconciled_at set, excluded from orphan counter and alert). Uses fill's `nt_time`, NOT `now_utc`, so the classification is stable regardless of when the reconciler runs. `RalphFillsExporter.cs` logs `PRESESSION_FILL` for NT Output visibility and adds `is_pre_session: true` to the raw_json payload. Do NOT re-add account filtering to RalphFillsExporter — that was the issue #126 regression.
+
 
 ## Deployment
 
