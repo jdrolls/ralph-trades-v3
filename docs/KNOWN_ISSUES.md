@@ -113,6 +113,26 @@ CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refr
 
 ---
 
+### `possibly_external` Misclassifies Ralph Bracket Exits When Bracket IDs Not Saved (V4.1.23)
+
+**Status:** KNOWN LIMITATION — conservative fallback prevents alert suppression in most cases; full fix requires reliable `_try_save_bracket_order_ids`
+
+**Symptom:** A Ralph SL or TP fill arrives via the NT webhook on a sim_account, passes the grace window without matching any `live_orders` or `live_positions`, and is logged as `possibly_external_fill` (INFO) instead of `orphan_fill` (WARNING). The fill is excluded from the orphan alert threshold, so the fill-miss goes undetected.
+
+**Root Cause:** The `possibly_external` heuristic in `reconciler.py` checks whether the fill's `nt_executions.order_id` matches any `live_positions.stop_order_id` or `take_profit_order_id` on the account. If it doesn't match, the fill is assumed to be from an external NT strategy. But `_try_save_bracket_order_ids` in the executor is best-effort and fails silently when:
+- The CrossTrade REST `/orders` query fails or returns no matching Working orders
+- The bracket was placed without the executor being able to query CT orders (e.g., fast-entry/fast-SL in under 1s)
+
+When `stop_order_id`/`take_profit_order_id` stay NULL, Ralph's own SL/TP fills carry a valid NT order_id that matches nothing in `live_positions` → `is_possibly_external_fill` returns True → silently suppressed.
+
+**Conservative fallback prevents the worst case:** Fills with NULL `order_id` in `nt_executions` still follow the legacy orphan path. The false-positive risk only applies to fills where (a) `nt_executions.order_id` is populated AND (b) the corresponding `live_positions` bracket IDs weren't saved. In practice this is rare — the CT `/orders` query succeeds most of the time.
+
+**Mitigation:** Check `bracket_ids_not_found` debug logs after any session with orphan alerts. If a strategy shows `bracket_ids_not_found` AND the same session has `possibly_external_fill` on a matching account/instrument, the "external" fill is likely a Ralph SL. Manual reconcile: `UPDATE nt_executions SET matched_position_id = <id> WHERE id = <exec_id>`.
+
+**Long-term fix:** Make `_try_save_bracket_order_ids` retry-aware — 3 attempts with 500ms delay. Or promote the debug log to WARNING so bracket ID save failures are always visible on Telegram, making any downstream `possibly_external` classification traceable.
+
+---
+
 ## Fixed Issues
 
 ### Bar Export Tight Loop on Pre-Session Restart (V4.1.18 — issue #96)
