@@ -708,6 +708,19 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     by_sid_orders = defaultdict(list)
     for o in orders:
         by_sid_orders[o[0]].append(o[3])
+
+    # Build exit-fill index from live_positions.closed_at.  Exit fills (SL/TP/
+    # flatten) never produce a live_orders row — the executor only records entry
+    # orders there.  NT exit execs would otherwise always appear as race misses.
+    # We strip tzinfo so naive NT timestamps subtract cleanly.
+    by_sid_closed_at = defaultdict(list)
+    for p in positions:
+        if p[5] is not None:  # closed_at
+            ct = p[5]
+            if hasattr(ct, "tzinfo") and ct.tzinfo is not None:
+                ct = ct.replace(tzinfo=None)
+            by_sid_closed_at[p[0]].append(ct)
+
     for (acct, base), execs in by_acct_instr.items():
         if not acct.startswith(SIM_PREFIX) or acct.startswith(FIRM_PREFIX):
             continue
@@ -724,9 +737,15 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
         if sid_match is None:
             continue
         ralph_times = by_sid_orders.get(sid_match, [])
+        exit_times = by_sid_closed_at.get(sid_match, [])
         for e in execs:
             close = any(abs((e["ts_utc"] - rt).total_seconds()) <= 60 for rt in ralph_times)
             if not close:
+                # Exit fills (SL/TP/flatten) are not in live_orders — match
+                # against live_positions.closed_at instead.  10s covers the
+                # poll interval (up to 5s) plus CT round-trip and clock jitter.
+                if any(abs((e["ts_utc"] - et).total_seconds()) <= 10 for et in exit_times):
+                    continue
                 findings.append({
                     "kind": "F_BUG_RACE_FILL_MISS",
                     "strategy_id": sid_match,
