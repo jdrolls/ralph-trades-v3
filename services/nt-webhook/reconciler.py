@@ -11,6 +11,10 @@ Classification:
                        for bracket SL/TP exits (V4.1.23)
   mirror             — execution on an account NOT in sim_accounts (e.g. firm
                        mirrors APEX*/MFFU*/TDFYSL*); no Ralph-side action expected
+  pre_session_test   — sim_account fill whose nt_time is before 14:30 UTC (09:30 ET
+                       session open) with no Ralph match. NinjaTrader fires round-trip
+                       connectivity test trades on all accounts before each session;
+                       these are not Ralph misses. Excluded from orphan alert (V4.1.24).
   possibly_external  — sim_account fill whose NT order_id is non-NULL and does
                        NOT match any Ralph bracket position on this account.
                        Indicates a separate NT strategy trading alongside Ralph,
@@ -243,6 +247,7 @@ def reconcile_once():
         "matched_order": 0,
         "matched_position": 0,
         "mirror": 0,
+        "pre_session_test": 0,
         "possibly_external": 0,
         "orphan": 0,
         "still_pending": 0,
@@ -340,6 +345,30 @@ def reconcile_once():
                         "UPDATE nt_executions SET reconciled_at = NOW() WHERE id = %s",
                         (row["id"],),
                     )
+                    # V4.1.24: Classify pre-session NT connectivity test fills.
+                    # NinjaTrader fires round-trip test trades on all accounts before
+                    # each session open (observed: 12:33-12:52 UTC, before 14:30 UTC /
+                    # 09:30 ET session open). These have no Ralph live_orders match —
+                    # Ralph never sent them. Use the fill's nt_time (not now_utc) so
+                    # this classification is stable regardless of when the reconciler runs.
+                    nt_time = row["nt_time"]
+                    if nt_time.tzinfo is None:
+                        nt_time = nt_time.replace(tzinfo=timezone.utc)
+                    fill_mins_utc = nt_time.hour * 60 + nt_time.minute
+                    if fill_mins_utc < 14 * 60 + 30:
+                        log.info(
+                            "pre_session_test_fill: id=%d account=%s instrument=%s "
+                            "side=%s qty=%d px=%s nt_time=%s — "
+                            "fill before 09:30 ET session open; NT connectivity test, not a Ralph miss",
+                            row["id"],
+                            row["account"],
+                            row["instrument"],
+                            row["side"],
+                            row["quantity"],
+                            row["price"],
+                            nt_time.isoformat(),
+                        )
+                        stats["pre_session_test"] += 1
                     # V4.1.23: Distinguish external fills from true Ralph misses.
                     # A fill with a non-NULL order_id that doesn't appear in any
                     # Ralph bracket position is likely from a separate NT strategy
@@ -347,7 +376,7 @@ def reconcile_once():
                     # strategy running alongside Ralph). Log at INFO, not WARNING,
                     # and exclude from the orphan alert threshold so it doesn't
                     # mask genuine fill-misses.
-                    if is_possibly_external_fill(cur, row):
+                    elif is_possibly_external_fill(cur, row):
                         log.info(
                             "possibly_external_fill: id=%d account=%s instrument=%s "
                             "side=%s qty=%d px=%s nt_order_id=%s age_s=%.0f — "
@@ -390,13 +419,14 @@ def reconcile_once():
     # test fills from PreMarketCheck arrive in nt_executions with no live_orders
     # match and are guaranteed orphans, but they are not real misses.
     # V4.1.23: Only count true orphans (not possibly_external) toward the threshold.
+    # V4.1.24: pre_session_test fills are already excluded from orphan counter.
     _now_utc = datetime.now(timezone.utc)
     _pre_session = _now_utc.hour * 60 + _now_utc.minute < 14 * 60 + 30
     if stats["orphan"] > ORPHAN_ALERT_THRESHOLD and not _pre_session:
-        _notify_orphan_alert(stats["orphan"], stats["possibly_external"])
+        _notify_orphan_alert(stats["orphan"], stats["possibly_external"], stats["pre_session_test"])
 
 
-def _notify_orphan_alert(orphan_count: int, external_count: int = 0) -> None:
+def _notify_orphan_alert(orphan_count: int, external_count: int = 0, pre_session_count: int = 0) -> None:
     """V4.1.18: Send Telegram alert when daily orphan count exceeds threshold.
 
     Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env. Skips silently
@@ -413,10 +443,11 @@ def _notify_orphan_alert(orphan_count: int, external_count: int = 0) -> None:
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     external_note = f"\nPossibly-external fills (excluded): {external_count}" if external_count else ""
+    pre_session_note = f"\nPre-session test fills (excluded): {pre_session_count}" if pre_session_count else ""
     msg = (
         "⚠️ <b>Ralph Fill-Miss Alert</b>\n\n"
         f"Date: {today}\n"
-        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD}){external_note}\n"
+        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD}){external_note}{pre_session_note}\n"
         f"NT fills with no matching Ralph order/position — check post_market_audit.py for details.\n"
         f"Root cause is likely fast-SL race or partial-fill split."
     )
