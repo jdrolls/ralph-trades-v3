@@ -784,12 +784,33 @@ class StrategyExecutor:
         # IBKR subscribes to the base instrument (e.g., ES.v.0) not the mini.
         sent_time = datetime.now(MT)
         entry_price: Optional[float] = None
+        _bars = None  # initialize before try so accessible after the block
         try:
             _bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
             if not _bars.empty:
                 entry_price = float(_bars.iloc[-1]["Close"])
         except Exception as _e:
             log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
+
+        # V4.1.24: Bar-range SL-proximity guard — skip entry if the signal bar's
+        # range already covers the SL level (sub-tick churn prevention).
+        # Fail-safe: if bar data unavailable, guard is bypassed and entry proceeds.
+        if sl_ticks > 0 and entry_price is not None and _bars is not None and not _bars.empty:
+            _bar_high = float(_bars.iloc[-1]["High"])
+            _bar_low  = float(_bars.iloc[-1]["Low"])
+            _sl_dist  = sl_ticks * strategy.tick_size
+            _overlaps_sl = (
+                (action == "Buy"  and _bar_low  <= entry_price - _sl_dist) or
+                (action == "Sell" and _bar_high >= entry_price + _sl_dist)
+            )
+            if _overlaps_sl:
+                log.warning(
+                    "sl_bar_overlap_skip: strategy_id=%d instrument=%s action=%s "
+                    "entry=%.4f bar_hi=%.4f bar_lo=%.4f sl_dist=%.4f sl_ticks=%d",
+                    strategy.id, instrument, action,
+                    entry_price, _bar_high, _bar_low, _sl_dist, sl_ticks,
+                )
+                return
 
         if self.broker == "crosstrade":
             result = await self._execute_crosstrade(strategy, action, quantity, tp_ticks, sl_ticks, instrument)
