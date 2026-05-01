@@ -1,0 +1,13 @@
+[Unit]
+Description=Ralph Sunday IBKR Backfill (disabled instruments)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
+TimeoutStartSec=7200
+
+[Install]
+WantedBy=default.target

@@ -279,38 +279,23 @@ if [[ "${RUNS_1H:-0}" -lt 10 && "$ENGINE_ACTIVE" == "active" ]]; then
 fi
 
 # ============================================================
-# 7b. Historical data freshness (V4.1.9)
+# 7b. Historical data freshness (V4.1.9 / updated #129)
 # ============================================================
-# Verify the parquet cache used by DataLoader is fresh. A stale cache
-# means engine workers are optimizing against outdated data and newly
-# discovered winners may be mismatched to current market regime.
-# Only check instruments currently used by live strategies.
+# Check ALL parquet files in the cache (not just live-instrument subset).
+# A stale cache disables the post-market audit and biases engine discovery.
+# Threshold lowered to 3 days (Friday 22:00 UTC backfill + Monday 12:00 UTC
+# health check = ~2.5 days max gap, so 3 days avoids false positives).
 STALE_DATA_DETAIL=""
 STALE_DATA_COUNT=0
 DATA_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
 if [[ -d "$DATA_CACHE_DIR" ]]; then
-    # Get live instruments (strip .v.0 suffix)
-    LIVE_INSTRUMENTS=$(run_query_full "
-        SELECT DISTINCT split_part(w.instrument_id, '.', 1)
-        FROM live_strategies ls
-        JOIN winners w ON ls.winner_id = w.id
-        WHERE ls.is_enabled = true
-    " 2>/dev/null | grep -v '^$' | tr -d ' ')
-
-    # Check each parquet file's mtime (proxy for data freshness; precise check
-    # would require Python read, but mtime is good enough for daily alerting)
-    STALE_THRESHOLD_DAYS=10
+    STALE_THRESHOLD_DAYS=3
     NOW_EPOCH=$(date +%s)
     STALE_EPOCH=$((NOW_EPOCH - STALE_THRESHOLD_DAYS * 86400))
 
-    while IFS= read -r sym; do
-        [[ -z "$sym" ]] && continue
-        PARQUET_FILE="$DATA_CACHE_DIR/${sym}_stitched.parquet"
-        if [[ ! -f "$PARQUET_FILE" ]]; then
-            STALE_DATA_DETAIL="${STALE_DATA_DETAIL}  ${sym}: MISSING parquet cache\n"
-            STALE_DATA_COUNT=$((STALE_DATA_COUNT + 1))
-            continue
-        fi
+    for PARQUET_FILE in "$DATA_CACHE_DIR"/*_stitched.parquet; do
+        [[ -f "$PARQUET_FILE" ]] || continue
+        sym=$(basename "$PARQUET_FILE" "_stitched.parquet")
         FILE_MTIME=$(stat -c %Y "$PARQUET_FILE" 2>/dev/null || stat -f %m "$PARQUET_FILE" 2>/dev/null || echo "0")
         FILE_MTIME="${FILE_MTIME:-0}"
         if (( FILE_MTIME < STALE_EPOCH )); then
@@ -318,10 +303,10 @@ if [[ -d "$DATA_CACHE_DIR" ]]; then
             STALE_DATA_DETAIL="${STALE_DATA_DETAIL}  ${sym}: ${AGE_DAYS}d old\n"
             STALE_DATA_COUNT=$((STALE_DATA_COUNT + 1))
         fi
-    done <<< "$LIVE_INSTRUMENTS"
+    done
 
     if [[ "$STALE_DATA_COUNT" -gt 0 ]]; then
-        ALERTS="${ALERTS}Stale historical data (${STALE_DATA_COUNT} instruments > ${STALE_THRESHOLD_DAYS}d old):\n${STALE_DATA_DETAIL}Fix: Run scripts/ibkr_backfill.py --days 90\n"
+        ALERTS="${ALERTS}Stale parquet cache (${STALE_DATA_COUNT} files > ${STALE_THRESHOLD_DAYS}d old):\n${STALE_DATA_DETAIL}Fix: ssh dora; cd ~/live/ralph-trades-v3/engine; source .venv/bin/activate; python3 ../scripts/ibkr_backfill.py --days 90\n"
         ALL_OK=false
     fi
 else
@@ -329,17 +314,18 @@ else
     ALL_OK=false
 fi
 
-# Check if last Sunday IBKR backfill succeeded
+# Check if last IBKR backfill succeeded (covers both ibkr_backfill.py and
+# weekend_winner_refresh.sh log formats: "Backfill complete" / "Backfill completed")
 BACKFILL_LOG="$ENGINE_DIR/ibkr_backfill.log"
 if [[ -f "$BACKFILL_LOG" ]]; then
-    # Look for "Backfill complete" in last 8 days
-    LAST_BACKFILL_LINE=$(tail -200 "$BACKFILL_LOG" | grep "Backfill complete" | tail -1)
+    NOW_EPOCH=${NOW_EPOCH:-$(date +%s)}
+    LAST_BACKFILL_LINE=$(tail -200 "$BACKFILL_LOG" | grep -i "Backfill complet" | tail -1)
     if [[ -z "$LAST_BACKFILL_LINE" ]]; then
         BACKFILL_MTIME=$(stat -c %Y "$BACKFILL_LOG" 2>/dev/null || stat -f %m "$BACKFILL_LOG" 2>/dev/null || echo "0")
         BACKFILL_MTIME="${BACKFILL_MTIME:-0}"
         BACKFILL_AGE_DAYS=$(( (NOW_EPOCH - BACKFILL_MTIME) / 86400 ))
-        if (( BACKFILL_AGE_DAYS > 8 )); then
-            ALERTS="${ALERTS}IBKR backfill log silent for ${BACKFILL_AGE_DAYS}d — Sunday cron may be failing\n"
+        if (( BACKFILL_AGE_DAYS > 3 )); then
+            ALERTS="${ALERTS}IBKR backfill log silent for ${BACKFILL_AGE_DAYS}d — weekend backfill may be failing\n"
             ALL_OK=false
         fi
     fi
