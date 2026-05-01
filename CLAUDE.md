@@ -139,7 +139,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 12. **Mode-Filtering is Critical (V5.1)** - EVERY DB query touching runs/bandits/optimizer_state MUST filter by `optimization_mode`/`mode`. Missing filter on `check_duplicate()` caused PA workers to loop forever. Missing filter on `count_trials()` broke exploration floors.
 
-13. **IBKR Data Backfill** - 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) have no data — disabled until IBKR backfill. Weekly cron: `scripts/sunday-ibkr-backfill.sh` (Sunday 22:30 UTC). Manual: `python3 scripts/ibkr_backfill.py --instruments ZS,ZL --wait-for-gateway`.
+13. **IBKR Data Backfill** - 7 instruments (ZS, ZL, ZW, ZC, ZM, MET, 6S) have no data — disabled until IBKR backfill. Systemd timer: `ralph-sunday-ibkr-backfill.timer` (Sun 22:30 UTC, `Persistent=true`). Enable on VPS: `systemctl --user enable --now ralph-sunday-ibkr-backfill.timer`. Manual: `python3 scripts/ibkr_backfill.py --instruments ZS,ZL --wait-for-gateway`. Check cache health (no IB Gateway required): `python3 scripts/refresh_parquet_cache.py`.
 
 14. **NG Contract Size** - MNG (Micro Natural Gas) is NOT available on Tradovate for Apex. NG only explores `[1.0, 2.0]`. All other micros (MES, MNQ, MYM, M2K, MCL) ARE available.
 
@@ -167,7 +167,7 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 26. **Disabled Instruments Must Be `active=false` in DB** - `UPDATE instruments SET active = false WHERE id IN ('ZS','ZL','ZW','ZC','ZM','MET','6S');` Missing-data blacklist is in-memory (lost on restart) — `active=true` wastes cycles until blacklist rebuilds.
 
-27. **Health Check + Data Freshness** - `scripts/live-trading-check.sh`: CrossTrade API connectivity, NinjaTrader data rejection patterns, IBKR bar staleness per instrument (alert if >10 days old or backfill >8 days stale), stuck-reconnect detection (2h threshold). Runs every 30 min Mon-Fri + Sunday evening.
+27. **Health Check + Data Freshness** - `scripts/live-trading-check.sh`: CrossTrade API connectivity, NinjaTrader data rejection patterns, IBKR bar staleness per instrument (alert if >3 days old or backfill >3 days stale), stuck-reconnect detection (2h threshold). Runs every 30 min Mon-Fri + Sunday evening. `health-check.sh` (daily 12:00 UTC) also checks parquet cache staleness: alert on any of 39 `*_stitched.parquet` files >3 days old. Standalone diagnosis: `python3 scripts/refresh_parquet_cache.py` (no IB Gateway needed).
 
 28. **Computed Exit Prices (V4.1.2 / V4.1.14)** - CrossTrade `/executions` returns 404. Executor computes exit from `entry ± (tp/sl_ticks × tick_size)`, uses IBKR bar direction to determine TP vs SL. If >50 ticks from IBKR close, falls back to IBKR close — **UNLESS** `|ibkr_close - entry| > max(tp_ticks, sl_ticks) × 10` ticks (V4.1.14), in which case the IBKR bar is treated as stale/bogus and the computed TP/SL is used instead. This prevents phantom P&L from a single bad IBKR bar (root cause of the 2026-04-17 Alpha Monk $5170 phantom — IBKR returned 80.2 on CL while market was at 83.27, fallback wrote $5170 into DB).
 

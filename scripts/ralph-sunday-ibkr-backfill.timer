@@ -1,0 +1,13 @@
+[Unit]
+Description=Ralph Sunday IBKR Backfill Timer
+
+[Timer]
+# Sunday 22:30 UTC = 5:30 PM MT / 6:30 PM ET
+# After Friday weekend refresh (22:00 UTC) and before Monday market open (13:30 UTC).
+# Backfills the 7 disabled instruments (ZS,ZL,ZW,ZC,ZM,MET,6S).
+# Persistent=true catches up if the system was off at the scheduled time.
+OnCalendar=Sun *-*-* 22:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

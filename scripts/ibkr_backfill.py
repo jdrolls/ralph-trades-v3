@@ -498,13 +498,13 @@ async def run_backfill(
         send_telegram_alert(msg)
         # Re-enable + restart still run so the engine isn't left stopped.
 
-    # Post-run cache health check: alert if any file is still older than 8 days.
-    stale = check_cache_health(stale_days=8)
+    # Post-run cache health check: alert if any file is still older than 3 days.
+    stale = check_cache_health(stale_days=3)
     if stale:
         instruments_list = "\n".join(f"  • {s}" for s in stale[:20])
         msg = (
             f"⚠️ <b>IBKR Cache Still Stale After Backfill</b>\n"
-            f"{len(stale)} instrument(s) have cache older than 8 days:\n"
+            f"{len(stale)} instrument(s) have cache older than 3 days:\n"
             f"{instruments_list}"
         )
         log.warning(msg)

@@ -112,6 +112,30 @@ if [[ -n "$GRID_CURRENT" ]]; then
     fi
 fi
 
+# 13. Parquet cache staleness (3-day threshold)
+PARQUET_STALE_COUNT=0
+PARQUET_STALE_DETAIL=""
+PARQUET_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
+PARQUET_STALE_THRESHOLD_DAYS=3
+if [[ -d "$PARQUET_CACHE_DIR" ]]; then
+    NOW_EPOCH=$(date +%s)
+    PARQUET_STALE_EPOCH=$((NOW_EPOCH - PARQUET_STALE_THRESHOLD_DAYS * 86400))
+    for p in "$PARQUET_CACHE_DIR"/*_stitched.parquet; do
+        [[ -f "$p" ]] || continue
+        FILE_MTIME=$(stat -c %Y "$p" 2>/dev/null || stat -f %m "$p" 2>/dev/null || echo "0")
+        FILE_MTIME="${FILE_MTIME:-0}"
+        if (( FILE_MTIME < PARQUET_STALE_EPOCH )); then
+            AGE_DAYS=$(( (NOW_EPOCH - FILE_MTIME) / 86400 ))
+            SYM=$(basename "$p" "_stitched.parquet")
+            PARQUET_STALE_DETAIL="${PARQUET_STALE_DETAIL}${SYM}(${AGE_DAYS}d) "
+            PARQUET_STALE_COUNT=$((PARQUET_STALE_COUNT + 1))
+        fi
+    done
+    if [[ "$PARQUET_STALE_COUNT" -gt 0 ]]; then
+        ALERTS="${ALERTS}PARQUET STALE - ${PARQUET_STALE_COUNT} files >${PARQUET_STALE_THRESHOLD_DAYS}d: ${PARQUET_STALE_DETAIL}\n"
+    fi
+fi
+
 # --- Format message ---
 if [[ -n "$ALERTS" ]]; then
     HEADER="RALPH ENGINE HEALTH CHECK"
@@ -138,7 +162,8 @@ Winners: ${TOTAL_WINNERS}
   In Progress: ${IN_PROGRESS}
   Completed: ${COMPLETED}
 New winners (24h): ${NEW_WINNERS}
-Refined (24h): ${COMPLETED_24H}"
+Refined (24h): ${COMPLETED_24H}
+Parquet cache: $([[ "${PARQUET_STALE_COUNT:-0}" -gt 0 ]] && echo "${PARQUET_STALE_COUNT} STALE" || echo "ok")"
 
 if [[ -n "$ALERTS" ]]; then
     MESSAGE="${MESSAGE}
