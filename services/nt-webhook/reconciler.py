@@ -194,9 +194,12 @@ def try_match_to_position(cur, exec_row):
     """
     nt_order_id = exec_row.get("order_id")
     if nt_order_id:
+        # V4.1.25 (issue #141): live_positions.{stop,take_profit}_order_id is now TEXT
+        # to hold CrossTrade UUID strings. Cast to str so the WHERE clause type-matches
+        # and Postgres does not raise "operator does not exist: text = integer".
         cur.execute(
             POSITION_ORDER_ID_MATCH_SQL,
-            {"account": exec_row["account"], "order_id": int(nt_order_id)},
+            {"account": exec_row["account"], "order_id": str(nt_order_id)},
         )
         r = cur.fetchone()
         if r is not None:
@@ -234,9 +237,10 @@ def is_possibly_external_fill(cur, exec_row) -> bool:
     nt_order_id = exec_row.get("order_id")
     if not nt_order_id:
         return False
+    # V4.1.25 (issue #141): TEXT column requires str-typed parameter — see try_match_to_position.
     cur.execute(
         POSITION_ORDER_ID_MATCH_SQL,
-        {"account": exec_row["account"], "order_id": int(nt_order_id)},
+        {"account": exec_row["account"], "order_id": str(nt_order_id)},
     )
     return cur.fetchone() is None
 

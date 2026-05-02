@@ -150,9 +150,9 @@ CREATE TABLE IF NOT EXISTS live_positions (
     current_price DECIMAL,
     unrealized_pnl DECIMAL DEFAULT 0,
 
-    -- Protective orders
-    stop_order_id INTEGER,
-    take_profit_order_id INTEGER,
+    -- Protective orders (TEXT — CrossTrade order IDs are UUID hex strings; issue #141)
+    stop_order_id TEXT,
+    take_profit_order_id TEXT,
 
     opened_at TIMESTAMP DEFAULT NOW(),
     closed_at TIMESTAMP,

@@ -1798,8 +1798,11 @@ class StrategyExecutor:
             log.warning("bracket_ids_fetch_failed: strategy_id=%d error=%s", strategy.id, str(e))
             return
 
-        tp_id: Optional[int] = None
-        sl_id: Optional[int] = None
+        # V4.1.25 (issue #141): CrossTrade order IDs are 32-char hex UUID strings,
+        # not integers. Storing as str preserves them; live_positions.{stop,take_profit}_order_id
+        # are TEXT as of migrate_v4-1-25_text_order_ids.sql.
+        tp_id: Optional[str] = None
+        sl_id: Optional[str] = None
         for o in ct_orders:
             o_inst = o.get("instrument", "").replace(" ", "").split(" ")[0]
             if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
@@ -1809,9 +1812,9 @@ class StrategyExecutor:
             if not o_id:
                 continue
             if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
-                tp_id = int(o_id)
+                tp_id = str(o_id)
             elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
-                sl_id = int(o_id)
+                sl_id = str(o_id)
             if tp_id and sl_id:
                 break
 

@@ -555,8 +555,9 @@ class LivePosition(Base):
     current_price: Mapped[Optional[float]] = mapped_column(Numeric)
     unrealized_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
 
-    stop_order_id: Mapped[Optional[int]] = mapped_column(Integer)
-    take_profit_order_id: Mapped[Optional[int]] = mapped_column(Integer)
+    # V4.1.25 (issue #141): TEXT to hold CrossTrade UUID order IDs (32-char hex).
+    stop_order_id: Mapped[Optional[str]] = mapped_column(String)
+    take_profit_order_id: Mapped[Optional[str]] = mapped_column(String)
 
     opened_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
