@@ -41,7 +41,7 @@ namespace NinjaTrader.NinjaScript.AddOns
     {
         // ── Configuration ──────────────────────────────────────────────────────
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
-        private const string AUTH_TOKEN      = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
+        private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
         private const string WEBHOOK_FALLBACK= "http://100.82.174.29:8900/fills";
         // ───────────────────────────────────────────────────────────────────────
