@@ -91,13 +91,13 @@ export default function DataTable<T extends { id: string }>({
 
   const handleSort = (key: string) => {
     if (!sortable) return;
-    
+
     // If onSort is provided, use server-side sorting
     if (onSort) {
       onSort(key);
       return;
     }
-    
+
     // Otherwise, use client-side sorting
     setSortConfig((prev) => {
       if (prev?.key === key) {
@@ -117,9 +117,12 @@ export default function DataTable<T extends { id: string }>({
 
   const totalPages = pagination ? Math.ceil(pagination.total / pagination.pageSize) : 1;
 
+  const allSelected = selectedRows.length === data.length && data.length > 0;
+
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-      <div className="overflow-x-auto">
+      {/* Desktop table — hidden below lg (1024px) */}
+      <div className="hidden lg:block overflow-x-auto">
         <table className="w-full">
           <thead>
             <tr className="border-b border-ralph-border bg-ralph-bg">
@@ -127,7 +130,7 @@ export default function DataTable<T extends { id: string }>({
                 <th className="px-4 py-3 w-10">
                   <input
                     type="checkbox"
-                    checked={selectedRows.length === data.length && data.length > 0}
+                    checked={allSelected}
                     onChange={() => {
                       if (selectedRows.length === data.length) {
                         onSelectionChange([]);
@@ -221,8 +224,92 @@ export default function DataTable<T extends { id: string }>({
         </table>
       </div>
 
+      {/* Mobile card view — shown below lg. Sort is intentionally not surfaced
+          on mobile (D3 in ISA): cards inherit the page's default sort. */}
+      <div className="lg:hidden">
+        {onSelectionChange && !loading && sortedData.length > 0 && (
+          <div className="flex items-center gap-3 px-4 py-3 border-b border-ralph-border bg-ralph-bg">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={() => {
+                if (selectedRows.length === data.length) {
+                  onSelectionChange([]);
+                } else {
+                  onSelectionChange(data.map((d) => d.id));
+                }
+              }}
+              className="rounded border-ralph-border bg-ralph-bg text-ralph-accent focus:ring-ralph-accent"
+            />
+            <span className="text-xs uppercase tracking-wider text-ralph-muted">
+              Select all ({selectedRows.length}/{data.length})
+            </span>
+          </div>
+        )}
+
+        {loading ? (
+          <div className="px-4 py-12 text-center text-ralph-muted">
+            <div className="flex items-center justify-center gap-2">
+              <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
+              Loading...
+            </div>
+          </div>
+        ) : sortedData.length === 0 ? (
+          <div className="px-4 py-12 text-center text-ralph-muted">{emptyMessage}</div>
+        ) : (
+          <div className="divide-y divide-ralph-border">
+            {sortedData.map((row) => {
+              const isSelected = selectedRows.includes(row.id);
+              return (
+                <div
+                  key={row.id}
+                  onClick={() => onRowClick?.(row)}
+                  className={`p-4 transition-colors ${
+                    onRowClick ? 'cursor-pointer active:bg-ralph-bg' : ''
+                  } ${isSelected ? 'bg-ralph-accent/10' : ''}`}
+                >
+                  {onSelectionChange && (
+                    <div className="flex justify-end mb-2" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => handleRowSelect(row.id)}
+                        className="rounded border-ralph-border bg-ralph-bg text-ralph-accent focus:ring-ralph-accent"
+                      />
+                    </div>
+                  )}
+                  <div className="space-y-2">
+                    {columns.map((col) => {
+                      const value = getNestedValue(row, String(col.key));
+                      const valueAlignsRight = col.align === 'right' || col.align === 'center';
+                      return (
+                        <div
+                          key={String(col.key)}
+                          className="flex items-start justify-between gap-3"
+                        >
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                            {col.label}
+                          </div>
+                          <div
+                            className={`text-sm min-w-0 break-words ${
+                              valueAlignsRight ? 'text-right' : 'text-left'
+                            }`}
+                          >
+                            {col.render ? col.render(value, row) : String(value ?? '-')}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       {pagination && totalPages > 1 && (
-        <div className="flex items-center justify-between px-4 py-3 border-t border-ralph-border bg-ralph-bg">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-t border-ralph-border bg-ralph-bg">
           <div className="text-sm text-ralph-muted">
             Showing {(pagination.page - 1) * pagination.pageSize + 1} -{' '}
             {Math.min(pagination.page * pagination.pageSize, pagination.total)} of {pagination.total}

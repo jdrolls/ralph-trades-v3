@@ -96,82 +96,204 @@ export default function LiveOverview() {
         const copyTrade = status.strategies.filter((s) => s.account?.startsWith('SimCT-'));
         const forward = status.strategies.filter((s) => !s.account?.startsWith('SimCT-'));
 
+        const renderPosition = (cp: number) => {
+          if (cp === 0) return <span className="text-ralph-muted">Flat</span>;
+          if (cp > 0) return <span className="text-ralph-success">&uarr; +{cp} Long</span>;
+          return <span className="text-red-400">&darr; {cp} Short</span>;
+        };
+
         const renderTable = (rows: typeof status.strategies) => (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                  <th className="px-4 py-2">Strategy</th>
-                  <th className="px-4 py-2">Instrument</th>
-                  <th className="px-4 py-2">Account</th>
-                  <th className="px-4 py-2 text-right">Position</th>
-                  <th className="px-4 py-2 text-right">Unreal. P&L</th>
-                  <th className="px-4 py-2 text-right">TP &middot; SL</th>
-                  <th className="px-4 py-2 text-right">% to TP</th>
-                  <th className="px-4 py-2 text-right">Daily P&L</th>
-                  <th className="px-4 py-2 text-right">Total P&L</th>
-                  <th className="px-4 py-2 text-center">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((s) => {
-                  const pc = s.position_context;
-                  return (
-                    <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                      <td className="px-4 py-2 font-medium">
-                        <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
-                          {s.winner_name}
-                        </Link>
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
-                      <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
-                      <td className="px-4 py-2 text-right font-mono">
-                        {s.current_position === 0 ? (
-                          <span className="text-ralph-muted">Flat</span>
-                        ) : s.current_position > 0 ? (
-                          <span className="text-ralph-success">&uarr; +{s.current_position} Long</span>
-                        ) : (
-                          <span className="text-red-400">&darr; {s.current_position} Short</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-right font-mono">
-                        {pc ? (
-                          <PnlValue value={pc.unrealized_pnl} />
-                        ) : (
-                          <span className="text-ralph-muted">&mdash;</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-right font-mono text-ralph-muted text-xs">
-                        {pc ? (
-                          <>TP ${pc.tp_dollars.toFixed(0)} &middot; SL ${pc.sl_dollars.toFixed(0)}</>
-                        ) : (
-                          <span className="text-ralph-muted">&mdash;</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-right font-mono">
-                        {pc ? (
-                          <span className={pctToTpColor(pc.pct_to_tp)}>
-                            {pc.pct_to_tp > 0 ? '+' : ''}{pc.pct_to_tp.toFixed(1)}%
+          <>
+            {/* Desktop table — unchanged from prior behavior, hidden below lg */}
+            <div className="hidden lg:block overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                    <th className="px-4 py-2">Strategy</th>
+                    <th className="px-4 py-2">Instrument</th>
+                    <th className="px-4 py-2">Account</th>
+                    <th className="px-4 py-2 text-right">Position</th>
+                    <th className="px-4 py-2 text-right">Unreal. P&L</th>
+                    <th className="px-4 py-2 text-right">TP &middot; SL</th>
+                    <th className="px-4 py-2 text-right">% to TP</th>
+                    <th className="px-4 py-2 text-right">Daily P&L</th>
+                    <th className="px-4 py-2 text-right">Total P&L</th>
+                    <th className="px-4 py-2 text-center">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((s) => {
+                    const pc = s.position_context;
+                    return (
+                      <tr key={s.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                        <td className="px-4 py-2 font-medium">
+                          <Link href={`/live/strategy/${s.id}`} className="text-ralph-accent hover:underline">
+                            {s.winner_name}
+                          </Link>
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
+                        <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
+                        <td className="px-4 py-2 text-right font-mono">{renderPosition(s.current_position)}</td>
+                        <td className="px-4 py-2 text-right font-mono">
+                          {pc ? (
+                            <PnlValue value={pc.unrealized_pnl} />
+                          ) : (
+                            <span className="text-ralph-muted">&mdash;</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono text-ralph-muted text-xs">
+                          {pc ? (
+                            <>TP ${pc.tp_dollars.toFixed(0)} &middot; SL ${pc.sl_dollars.toFixed(0)}</>
+                          ) : (
+                            <span className="text-ralph-muted">&mdash;</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono">
+                          {pc ? (
+                            <span className={pctToTpColor(pc.pct_to_tp)}>
+                              {pc.pct_to_tp > 0 ? '+' : ''}{pc.pct_to_tp.toFixed(1)}%
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted">&mdash;</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono">
+                          <PnlValue value={s.daily_pnl} />
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono">
+                          <PnlValue value={s.total_pnl} />
+                        </td>
+                        <td className="px-4 py-2 text-center">
+                          <span className={`inline-block w-2 h-2 rounded-full ${s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile cards — one card per strategy, every desktop column present
+                as a labeled row. Strategy name is the only Link so a tap on the
+                rest of the card does not navigate. */}
+            <div className="lg:hidden divide-y divide-ralph-border">
+              {rows.map((s) => {
+                const pc = s.position_context;
+                return (
+                  <div key={s.id} className="p-4 space-y-3">
+                    {/* Header: strategy name link */}
+                    <div className="flex items-start justify-between gap-3">
+                      <Link
+                        href={`/live/strategy/${s.id}`}
+                        className="text-base font-semibold text-ralph-accent hover:underline break-words min-w-0"
+                      >
+                        {s.winner_name}
+                      </Link>
+                      <span
+                        className={`inline-block w-2 h-2 rounded-full mt-2 shrink-0 ${
+                          s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'
+                        }`}
+                        aria-label={s.is_enabled ? 'Enabled' : 'Disabled'}
+                      />
+                    </div>
+
+                    {/* Sub-header: instrument + account, muted */}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ralph-muted">
+                      <span>
+                        <span className="uppercase tracking-wider">Instrument</span>{' '}
+                        <span className="text-ralph-text font-mono">{s.instrument}</span>
+                      </span>
+                      <span>
+                        <span className="uppercase tracking-wider">Account</span>{' '}
+                        <span className="text-ralph-text font-mono">{s.account}</span>
+                      </span>
+                    </div>
+
+                    {/* Financial data: label-on-left, value-on-right rows */}
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          Position
+                        </div>
+                        <div className="text-sm text-right font-mono">
+                          {renderPosition(s.current_position)}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          Unreal. P&L
+                        </div>
+                        <div className="text-sm text-right font-mono">
+                          {pc ? (
+                            <PnlValue value={pc.unrealized_pnl} />
+                          ) : (
+                            <span className="text-ralph-muted">&mdash;</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          TP &middot; SL
+                        </div>
+                        <div className="text-sm text-right font-mono text-ralph-muted">
+                          {pc ? (
+                            <>TP ${pc.tp_dollars.toFixed(0)} &middot; SL ${pc.sl_dollars.toFixed(0)}</>
+                          ) : (
+                            <span>&mdash;</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          % to TP
+                        </div>
+                        <div className="text-sm text-right font-mono">
+                          {pc ? (
+                            <span className={pctToTpColor(pc.pct_to_tp)}>
+                              {pc.pct_to_tp > 0 ? '+' : ''}
+                              {pc.pct_to_tp.toFixed(1)}%
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted">&mdash;</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          Daily P&L
+                        </div>
+                        <div className="text-sm text-right font-mono">
+                          <PnlValue value={s.daily_pnl} />
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          Total P&L
+                        </div>
+                        <div className="text-sm text-right font-mono">
+                          <PnlValue value={s.total_pnl} />
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                          Status
+                        </div>
+                        <div className="text-sm text-right">
+                          <span
+                            className={
+                              s.is_enabled ? 'text-ralph-success' : 'text-ralph-muted'
+                            }
+                          >
+                            {s.is_enabled ? 'Enabled' : 'Disabled'}
                           </span>
-                        ) : (
-                          <span className="text-ralph-muted">&mdash;</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-right font-mono">
-                        <PnlValue value={s.daily_pnl} />
-                      </td>
-                      <td className="px-4 py-2 text-right font-mono">
-                        <PnlValue value={s.total_pnl} />
-                      </td>
-                      <td className="px-4 py-2 text-center">
-                        <span className={`inline-block w-2 h-2 rounded-full ${s.is_enabled ? 'bg-ralph-success' : 'bg-gray-500'}`} />
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         );
 
         if (status.strategies.length === 0) {
