@@ -572,10 +572,12 @@ def check_broker_orphans(strats) -> list:
 
 
 def find_latest_nt_csv(target_date: date) -> str | None:
-    """V4.1.16: Discover the latest NinjaTrader Grid CSV in ~/live/ninjatrader/backtests/.
+    """V4.1.16: Discover the NinjaTrader Grid CSV closest to target_date.
 
     File naming: 'NinjaTrader Grid YYYY-MM-DD HH-MM PM.csv'. Returns absolute
-    path if a CSV dated >= target_date exists, else None.
+    path if a CSV dated within 1 day on-or-after target_date exists, else None.
+    Prefers exact date match; accepts target_date + 1 only for midnight-straddle
+    session exports. Does NOT return files dated target_date + 2 or later.
     """
     nt_dir = os.path.expanduser("~/live/ninjatrader/backtests")
     if not os.path.isdir(nt_dir):
@@ -595,8 +597,11 @@ def find_latest_nt_csv(target_date: date) -> str | None:
             candidates.append((d, os.path.getmtime(os.path.join(nt_dir, fn)), fn))
     if not candidates:
         return None
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return os.path.join(nt_dir, candidates[0][2])
+    candidates.sort(key=lambda x: ((x[0] - target_date).days, -x[1]))
+    best_date, _, best_fn = candidates[0]
+    if (best_date - target_date).days > 1:
+        return None
+    return os.path.join(nt_dir, best_fn)
 
 
 def parse_nt_executions(csv_path: str, target_date: date) -> list:
