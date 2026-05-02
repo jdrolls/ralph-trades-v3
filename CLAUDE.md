@@ -257,6 +257,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 71. **NT CSV Selection Uses Proximity Not Recency (issue #147)** — `post_market_audit.py`'s `find_nt_csv_for_date()` (formerly `find_latest_nt_csv`) picks the CSV **closest to** `target_date` within 1 day, NOT the newest file. Backtest grid CSVs from later dates would win under the old `(date DESC, mtime DESC)` sort, producing 60 false-positive `F_BUG_PHANTOM_DB_FILL` entries in NT cross-reference. New sort: `(days_proximity ASC, mtime DESC)` with a `> 1 day` guard. Accepts `target_date + 1` only for midnight-straddle session exports; anything `target_date + 2` or later returns None. If you see false phantom fills after a backtest grid run, check that the correct session CSV is being selected.
 
+72. **Partial-Fill Exit Orphans → `partial_fill` Sibling Detection (V4.1.26 — issue #146)** — When NT splits a bracket SL/TP exit into multiple partial fills (e.g., qty=2 + qty=3 for a 5-contract position), the first partial is matched normally via `try_match_to_position`. Subsequent partials can fail normal matching (position capacity consumed or `closed_at` window elapsed) and become permanent orphans — inflating the orphan count ~2/day when S75 runs. Fix: `try_match_as_partial_fill()` runs BEFORE the grace-period classification; it looks for sibling `nt_executions` (same account/instrument/side within `PARTIAL_FILL_WINDOW_SECONDS`, default 2s) that already have `matched_position_id` set. Ambiguity guard: fetches `LIMIT 2` siblings; if they point to two DIFFERENT positions (two independent exits within 2s on the same account/instrument/side), the match is refused — bail rather than guess. Stats counter: `partial_fill` (separate from `orphan`). Sibling id logged for audit trail.
+
 
 ## Deployment
 
