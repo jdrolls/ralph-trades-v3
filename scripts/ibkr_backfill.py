@@ -84,7 +84,7 @@ CACHE_DIR = Path(__file__).parent.parent / "engine" / "data" / "nt_exports" / "c
 # missing micro permissions). Lists explicit YYYYMM contract months to try in order
 # when ContFuture fails. Silver months: Mar(H) May(K) Jul(N) Sep(U) Dec(Z).
 CONTFUT_FALLBACK_MONTHS: dict[str, list[str]] = {
-    "SIL.v.0": ["202605", "202607", "202609", "202612", "202703", "202705", "202707"],
+    # SIL.v.0 removed 2026-05-02: no IBKR data for 88+ days (likely delisted). See issue #140.
 }
 
 # Complete instrument mapping: Ralph ID -> (IBKR symbol, exchange)
@@ -105,11 +105,10 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     "NG.v.0": ("NG", "NYMEX"),
     "MNG.v.0": ("QG", "NYMEX"),
     "QM.v.0": ("QM", "NYMEX"),
-    # Metals (suspended on Apex but may want data)
+    # Metals (suspended on Apex; SIL removed 2026-05-02 — no IBKR data 88+ days, issue #140)
     "GC.v.0": ("GC", "COMEX"),
     "MGC.v.0": ("MGC", "COMEX"),
     "SI.v.0": ("SI", "COMEX"),
-    "SIL.v.0": ("SIL", "COMEX"),
     "PL.v.0": ("PL", "NYMEX"),
     "HG.v.0": ("HG", "COMEX"),
     # Interest rates
@@ -167,15 +166,22 @@ def send_telegram_alert(msg: str) -> None:
 
 
 def check_cache_health(stale_days: int = 8) -> list[str]:
-    """Return instrument names where the parquet file is older than stale_days."""
+    """Return instrument names where the parquet file is older than stale_days.
+
+    Only checks files for instruments currently in INSTRUMENT_MAP — orphaned
+    parquet files from removed instruments are silently skipped.
+    """
     stale: list[str] = []
     if not CACHE_DIR.exists():
         return stale
+    known_symbols = {get_base_symbol(iid) for iid in INSTRUMENT_MAP}
     now = time.time()
     for p in sorted(CACHE_DIR.glob("*_stitched.parquet")):
+        symbol = p.stem.replace("_stitched", "")
+        if symbol not in known_symbols:
+            continue
         age = (now - p.stat().st_mtime) / 86400
         if age > stale_days:
-            symbol = p.stem.replace("_stitched", "")
             stale.append(f"{symbol} ({age:.1f}d)")
     return stale
 
