@@ -8,7 +8,8 @@ Classification:
   matched_order      — execution matched a Ralph live_orders row (entry fill)
   matched_position   — execution matched an open/recently-closed live_positions
                        row (exit/flatten fill); includes order_id-direct matches
-                       for bracket SL/TP exits (V4.1.23)
+                       for bracket SL/TP exits (V4.1.23) and sibling-detected
+                       partial fills (V4.1.26)
   mirror             — execution on an account NOT in sim_accounts (e.g. firm
                        mirrors APEX*/MFFU*/TDFYSL*); no Ralph-side action expected
   pre_session_test   — sim_account fill whose nt_time is before 14:30 UTC (09:30 ET
@@ -19,6 +20,10 @@ Classification:
                        NOT match any Ralph bracket position on this account.
                        Indicates a separate NT strategy trading alongside Ralph,
                        not a Ralph fill-miss. Excluded from orphan alert (V4.1.23).
+  partial_fill       — exit fill that is a secondary partial of a bracket exit already
+                       matched via a sibling fill (same account/instrument/side within
+                       PARTIAL_FILL_WINDOW_SECONDS). Linked to the same position_id as
+                       the sibling. Excluded from orphan alert (V4.1.26).
   orphan             — sim_account row that got no Ralph live_orders/positions
                        match after ORPHAN_GRACE_SECONDS. These are genuine misses.
 """
@@ -34,6 +39,10 @@ DB_DSN = os.environ.get("RALPH_DB_DSN", "dbname=ralph user=ralph password=ralph 
 ORPHAN_GRACE_SECONDS = int(os.environ.get("RECONCILE_ORPHAN_GRACE_SECONDS", "300"))
 MATCH_WINDOW_SECONDS = int(os.environ.get("RECONCILE_MATCH_WINDOW_SECONDS", "60"))
 ORPHAN_ALERT_THRESHOLD = int(os.environ.get("RECONCILE_ORPHAN_ALERT_THRESHOLD", "5"))
+# V4.1.26: NT sometimes splits a bracket SL/TP exit into multiple partial fills that
+# arrive milliseconds apart. Fills within this window with a matched sibling are linked
+# to the same position rather than classified as orphans.
+PARTIAL_FILL_WINDOW_SECONDS = int(os.environ.get("RECONCILE_PARTIAL_FILL_WINDOW_SECONDS", "2"))
 
 logging.basicConfig(
     level=os.environ.get("RECONCILER_LOG_LEVEL", "INFO"),
@@ -158,6 +167,26 @@ SELECT p.id
  LIMIT 1
 """
 
+# V4.1.26: Sibling-fill detection — finds already-matched exit fills for the same
+# account/instrument/side whose nt_time is within PARTIAL_FILL_WINDOW_SECONDS of this
+# fill's nt_time. When NT splits a bracket exit into multiple partial fills, the first
+# partial is matched normally and each subsequent one is linked to the same position.
+#
+# LIMIT 2 (not 1) so the caller can detect ambiguity: if two siblings with DIFFERENT
+# matched_position_ids are found, two separate positions exited simultaneously and we
+# cannot safely infer which one this fill belongs to — bail rather than guess.
+# ORDER BY closest nt_time first for deterministic results.
+PARTIAL_FILL_SIBLING_SQL = """
+SELECT ne.matched_position_id, ne.id AS sibling_id, ne.nt_time AS sibling_nt_time
+  FROM nt_executions ne
+ WHERE ne.matched_position_id IS NOT NULL
+   AND LOWER(ne.account) = LOWER(%(account)s)
+   AND ne.instrument LIKE %(instr_like)s
+   AND ne.side = %(side)s
+   AND ABS(EXTRACT(EPOCH FROM (ne.nt_time - (%(nt_time)s AT TIME ZONE 'UTC')))) <= %(window)s
+ ORDER BY ABS(EXTRACT(EPOCH FROM (ne.nt_time - (%(nt_time)s AT TIME ZONE 'UTC')))) ASC
+ LIMIT 2
+"""
 
 
 def try_match_to_order(cur, exec_row):
@@ -245,6 +274,42 @@ def is_possibly_external_fill(cur, exec_row) -> bool:
     return cur.fetchone() is None
 
 
+def try_match_as_partial_fill(cur, exec_row):
+    """V4.1.26: Detect secondary partial fills of a bracket exit already matched.
+
+    When NT splits a bracket SL/TP exit into multiple partial fills, the first
+    partial is matched to the position via try_match_to_position. Subsequent partials
+    may fail the normal match (capacity consumed, or closed_at window elapsed) and
+    would otherwise become permanent orphans.
+
+    This function looks for sibling nt_executions — same account, instrument, and side
+    within PARTIAL_FILL_WINDOW_SECONDS — that are already linked to a position.
+
+    Ambiguity guard: if siblings point to two DIFFERENT positions, two independent exits
+    occurred within the window and we cannot safely pick one. Returns (None, None).
+
+    Returns (position_id, sibling_id) or (None, None).
+    """
+    cur.execute(
+        PARTIAL_FILL_SIBLING_SQL,
+        {
+            "account": exec_row["account"],
+            "instr_like": base_symbol(exec_row["instrument"]) + "%",
+            "side": exec_row["side"],
+            "nt_time": exec_row["nt_time"],
+            "window": PARTIAL_FILL_WINDOW_SECONDS,
+        },
+    )
+    rows = cur.fetchmany(2)
+    if not rows:
+        return None, None
+    # Ambiguous: two siblings with different position IDs → refuse to guess
+    if len(rows) == 2 and rows[0]["matched_position_id"] != rows[1]["matched_position_id"]:
+        return None, None
+    r = rows[0]
+    return r["matched_position_id"], r["sibling_id"]
+
+
 def reconcile_once():
     stats = {
         "examined": 0,
@@ -253,6 +318,7 @@ def reconcile_once():
         "mirror": 0,
         "pre_session_test": 0,
         "possibly_external": 0,
+        "partial_fill": 0,
         "orphan": 0,
         "still_pending": 0,
     }
@@ -336,6 +402,34 @@ def reconcile_once():
                         row["instrument"],
                     )
                     stats["matched_position"] += 1
+                    conn.commit()
+                    continue
+
+                # V4.1.26: Partial-fill sibling detection — catches secondary NT fills
+                # from a bracket exit that already has one partial matched normally.
+                # Fires on every reconciler run so same-run siblings are caught
+                # immediately without waiting for the grace period.
+                partial_position_id, sibling_id = try_match_as_partial_fill(cur, row)
+                if partial_position_id is not None:
+                    cur.execute(
+                        "UPDATE nt_executions SET matched_position_id = %s, "
+                        "reconciled_at = NOW() WHERE id = %s",
+                        (partial_position_id, row["id"]),
+                    )
+                    log.info(
+                        "partial_exit_fill: exec_id=%d -> position_id=%d sibling_id=%d "
+                        "account=%s instrument=%s side=%s qty=%d px=%s — "
+                        "sibling exit fill already matched; linked to same position",
+                        row["id"],
+                        partial_position_id,
+                        sibling_id,
+                        row["account"],
+                        row["instrument"],
+                        row["side"],
+                        row["quantity"],
+                        row["price"],
+                    )
+                    stats["partial_fill"] += 1
                     conn.commit()
                     continue
 
@@ -424,13 +518,24 @@ def reconcile_once():
     # match and are guaranteed orphans, but they are not real misses.
     # V4.1.23: Only count true orphans (not possibly_external) toward the threshold.
     # V4.1.24: pre_session_test fills are already excluded from orphan counter.
+    # V4.1.26: partial_fill fills are already excluded from orphan counter.
     _now_utc = datetime.now(timezone.utc)
     _pre_session = _now_utc.hour * 60 + _now_utc.minute < 14 * 60 + 30
     if stats["orphan"] > ORPHAN_ALERT_THRESHOLD and not _pre_session:
-        _notify_orphan_alert(stats["orphan"], stats["possibly_external"], stats["pre_session_test"])
+        _notify_orphan_alert(
+            stats["orphan"],
+            stats["possibly_external"],
+            stats["pre_session_test"],
+            stats["partial_fill"],
+        )
 
 
-def _notify_orphan_alert(orphan_count: int, external_count: int = 0, pre_session_count: int = 0) -> None:
+def _notify_orphan_alert(
+    orphan_count: int,
+    external_count: int = 0,
+    pre_session_count: int = 0,
+    partial_fill_count: int = 0,
+) -> None:
     """V4.1.18: Send Telegram alert when daily orphan count exceeds threshold.
 
     Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from env. Skips silently
@@ -448,10 +553,12 @@ def _notify_orphan_alert(orphan_count: int, external_count: int = 0, pre_session
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     external_note = f"\nPossibly-external fills (excluded): {external_count}" if external_count else ""
     pre_session_note = f"\nPre-session test fills (excluded): {pre_session_count}" if pre_session_count else ""
+    partial_note = f"\nPartial-exit fills resolved: {partial_fill_count}" if partial_fill_count else ""
     msg = (
         "⚠️ <b>Ralph Fill-Miss Alert</b>\n\n"
         f"Date: {today}\n"
-        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD}){external_note}{pre_session_note}\n"
+        f"Orphaned NT executions: {orphan_count} (threshold: {ORPHAN_ALERT_THRESHOLD})"
+        f"{external_note}{pre_session_note}{partial_note}\n"
         f"NT fills with no matching Ralph order/position — check post_market_audit.py for details.\n"
         f"Root cause is likely fast-SL race or partial-fill split."
     )
@@ -463,7 +570,12 @@ def _notify_orphan_alert(orphan_count: int, external_count: int = 0, pre_session
         )
         with urllib.request.urlopen(req, timeout=10):
             pass
-        log.info("orphan_alert_sent: count=%d external=%d", orphan_count, external_count)
+        log.info(
+            "orphan_alert_sent: count=%d external=%d partial=%d",
+            orphan_count,
+            external_count,
+            partial_fill_count,
+        )
     except Exception as e:
         log.warning("orphan_alert_failed: %s", str(e))
 
