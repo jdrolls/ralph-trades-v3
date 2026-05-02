@@ -571,13 +571,14 @@ def check_broker_orphans(strats) -> list:
     return orphans
 
 
-def find_latest_nt_csv(target_date: date) -> str | None:
-    """V4.1.16: Discover the NinjaTrader Grid CSV closest to target_date.
+def find_nt_csv_for_date(target_date: date) -> str | None:
+    """V4.1.16: Discover the NinjaTrader Grid CSV for target_date.
 
-    File naming: 'NinjaTrader Grid YYYY-MM-DD HH-MM PM.csv'. Returns absolute
-    path if a CSV dated within 1 day on-or-after target_date exists, else None.
+    File naming: 'NinjaTrader Grid YYYY-MM-DD HH-MM PM.csv'. Only considers
+    files dated on-or-after target_date (d >= target_date). Among those, returns
+    the path of the file closest to target_date, within a 1-day lookahead window.
     Prefers exact date match; accepts target_date + 1 only for midnight-straddle
-    session exports. Does NOT return files dated target_date + 2 or later.
+    session exports. Returns None if no qualifying file exists.
     """
     nt_dir = os.path.expanduser("~/live/ninjatrader/backtests")
     if not os.path.isdir(nt_dir):
@@ -1063,7 +1064,7 @@ def main():
     nt_findings: list = []
     nt_csv_path = None
     if not args.skip_nt_csv:
-        nt_csv_path = args.nt_csv or find_latest_nt_csv(target_date)
+        nt_csv_path = args.nt_csv or find_nt_csv_for_date(target_date)
         if nt_csv_path and os.path.exists(nt_csv_path):
             print(f"\nNT EXECUTION CROSS-REFERENCE")
             print(f"  Source: {nt_csv_path}")
