@@ -342,7 +342,8 @@ def reconcile_once():
                 # Mirror — account not in sim_accounts (e.g. firm-side fill)
                 if not is_known_sim_account(cur, row["account"]):
                     cur.execute(
-                        "UPDATE nt_executions SET reconciled_at = NOW() WHERE id = %s",
+                        "UPDATE nt_executions SET reconciled_at = NOW(), "
+                        "classification = 'mirror' WHERE id = %s",
                         (row["id"],),
                     )
                     log.info(
@@ -365,7 +366,8 @@ def reconcile_once():
                     is_partial = row["quantity"] < order_quantity
                     cur.execute(
                         "UPDATE nt_executions SET matched_order_id = %s, "
-                        "reconciled_at = NOW() WHERE id = %s",
+                        "reconciled_at = NOW(), classification = 'matched_order' "
+                        "WHERE id = %s",
                         (order_id, row["id"]),
                     )
                     if is_partial:
@@ -390,7 +392,8 @@ def reconcile_once():
                 if position_id is not None:
                     cur.execute(
                         "UPDATE nt_executions SET matched_position_id = %s, "
-                        "reconciled_at = NOW() WHERE id = %s",
+                        "reconciled_at = NOW(), classification = 'matched_position' "
+                        "WHERE id = %s",
                         (position_id, row["id"]),
                     )
                     log.info(
@@ -413,7 +416,8 @@ def reconcile_once():
                 if partial_position_id is not None:
                     cur.execute(
                         "UPDATE nt_executions SET matched_position_id = %s, "
-                        "reconciled_at = NOW() WHERE id = %s",
+                        "reconciled_at = NOW(), classification = 'partial_fill' "
+                        "WHERE id = %s",
                         (partial_position_id, row["id"]),
                     )
                     log.info(
@@ -439,21 +443,33 @@ def reconcile_once():
                     received_at = received_at.replace(tzinfo=timezone.utc)
                 age_seconds = (now_utc - received_at).total_seconds()
                 if age_seconds >= ORPHAN_GRACE_SECONDS:
-                    cur.execute(
-                        "UPDATE nt_executions SET reconciled_at = NOW() WHERE id = %s",
-                        (row["id"],),
-                    )
-                    # V4.1.24: Classify pre-session NT connectivity test fills.
-                    # NinjaTrader fires round-trip test trades on all accounts before
-                    # each session open (observed: 12:33-12:52 UTC, before 14:30 UTC /
-                    # 09:30 ET session open). These have no Ralph live_orders match —
-                    # Ralph never sent them. Use the fill's nt_time (not now_utc) so
-                    # this classification is stable regardless of when the reconciler runs.
+                    # V4.1.27 (issue #125): Decide classification before the UPDATE
+                    # so the label is persisted in the same write that sets
+                    # reconciled_at. Audit queries read the column directly; the
+                    # reconciler and audit can no longer drift.
+                    #
+                    # V4.1.24 logic preserved: pre_session_test takes priority over
+                    # possibly_external (and both over orphan), keyed off the fill's
+                    # nt_time so the classification is stable regardless of when the
+                    # reconciler observes it.
                     nt_time = row["nt_time"]
                     if nt_time.tzinfo is None:
                         nt_time = nt_time.replace(tzinfo=timezone.utc)
                     fill_mins_utc = nt_time.hour * 60 + nt_time.minute
                     if fill_mins_utc < 14 * 60 + 30:
+                        classification = "pre_session_test"
+                    elif is_possibly_external_fill(cur, row):
+                        classification = "possibly_external"
+                    else:
+                        classification = "orphan"
+
+                    cur.execute(
+                        "UPDATE nt_executions SET reconciled_at = NOW(), "
+                        "classification = %s WHERE id = %s",
+                        (classification, row["id"]),
+                    )
+
+                    if classification == "pre_session_test":
                         log.info(
                             "pre_session_test_fill: id=%d account=%s instrument=%s "
                             "side=%s qty=%d px=%s nt_time=%s — "
@@ -467,14 +483,7 @@ def reconcile_once():
                             nt_time.isoformat(),
                         )
                         stats["pre_session_test"] += 1
-                    # V4.1.23: Distinguish external fills from true Ralph misses.
-                    # A fill with a non-NULL order_id that doesn't appear in any
-                    # Ralph bracket position is likely from a separate NT strategy
-                    # on this sim_account (e.g. a manual or automated 3rd-party
-                    # strategy running alongside Ralph). Log at INFO, not WARNING,
-                    # and exclude from the orphan alert threshold so it doesn't
-                    # mask genuine fill-misses.
-                    elif is_possibly_external_fill(cur, row):
+                    elif classification == "possibly_external":
                         log.info(
                             "possibly_external_fill: id=%d account=%s instrument=%s "
                             "side=%s qty=%d px=%s nt_order_id=%s age_s=%.0f — "
