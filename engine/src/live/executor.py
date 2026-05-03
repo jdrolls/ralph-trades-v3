@@ -2346,7 +2346,15 @@ class StrategyExecutor:
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                 self._consecutive_failures[strategy.id] = 0
             except Exception as e:
-                log.error("fast_poll_record_error: strategy_id=%d error=%s", strategy.id, str(e))
+                # V4.1.30 (issue #155): exc_info=True so the next failure of any kind
+                # in the bracket-fill record path (int() casts, SQL bind errors, etc.)
+                # carries a full traceback to journalctl. The 2026-04-30 episode that
+                # triggered V4.1.25 cost ~hours to localize because this handler logged
+                # only str(e) — the actual int(o_id) callsite was opaque from the log.
+                log.error(
+                    "fast_poll_record_error: strategy_id=%d error=%s",
+                    strategy.id, str(e), exc_info=True,
+                )
             # V4.1.28 (issue #102): post-bracket follower divergence check.
             # Schedule a separate task so the fast-poll fill detection can
             # return immediately. The divergence helper has its own anti-flap
