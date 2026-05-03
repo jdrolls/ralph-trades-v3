@@ -559,15 +559,31 @@ function getStrategyLogic(strategyType: string, period: number): string {
                 EnterShort(Contracts, "Short");`;
                 
     case 'orb':
-      return `            // Opening Range Breakout
-            // Note: Requires session time logic - this is a simplified template
+      return `            // Opening Range Breakout — tracks session high/low over first Period bars
             if (Bars.IsFirstBarOfSession)
             {
-                // Store opening range high/low
+                sessionBarCount = 0;
+                orbHigh = double.MinValue;
+                orbLow = double.MaxValue;
+                orbSet = false;
             }
-            
-            // TODO: Implement full ORB logic with session handling
-            // Entry on breakout above/below opening range`;
+
+            if (!orbSet)
+            {
+                sessionBarCount++;
+                if (High[0] > orbHigh) orbHigh = High[0];
+                if (Low[0] < orbLow) orbLow = Low[0];
+                if (sessionBarCount >= Period)
+                    orbSet = true;
+            }
+
+            if (orbSet)
+            {
+                if (Close[0] > orbHigh && Position.MarketPosition == MarketPosition.Flat)
+                    EnterLong(Contracts, "Long");
+                else if (Close[0] < orbLow && Position.MarketPosition == MarketPosition.Flat)
+                    EnterShort(Contracts, "Short");
+            }`;
                 
     case 'keltner':
       return `            // Keltner Channel Breakout
