@@ -3,6 +3,31 @@
 import { Category } from '@/lib/api';
 import CategoryRow from './CategoryRow';
 import CategoryExpanded from './CategoryExpanded';
+import VariantHeatIndicator from './VariantHeatIndicator';
+import { formatRelativeTime } from '@/lib/relativeTime';
+
+const STRATEGY_ICONS: Record<string, string> = {
+  donchian: '🎯',
+  trend: '📈',
+  mr: '🔄',
+  orb: '🌅',
+  va: '📊',
+  keltner: '📉',
+  bb_squeeze: '💥',
+  stochastic_pop: '⚡',
+  session_momentum: '🚀',
+};
+
+function getPhaseMetricsFor(category: Category, phase: PhaseFilter) {
+  switch (phase) {
+    case '1':
+      return { score: category.phase1_score, passRate: category.phase1_pass_rate, avgDays: category.phase1_avg_days };
+    case '2':
+      return { score: category.phase2_score, passRate: category.phase2_pass_rate, avgDays: category.phase2_avg_days };
+    case '3':
+      return { score: category.phase3_score, passRate: category.phase3_pass_rate, avgDays: category.phase3_avg_days };
+  }
+}
 
 type PhaseFilter = '1' | '2' | '3'; // V3.14.3: Removed 'combined'
 
@@ -137,7 +162,8 @@ export default function CategoryLeaderboard({
 
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-      <div className="overflow-x-auto">
+      {/* Desktop table — hidden below lg (1024px) */}
+      <div className="hidden lg:block overflow-x-auto">
         <table className="w-full">
           <thead>
             <tr className="border-b border-ralph-border bg-ralph-bg">
@@ -215,6 +241,125 @@ export default function CategoryLeaderboard({
             })}
           </tbody>
         </table>
+      </div>
+
+      {/* Mobile cards — every desktop column present as a labeled row.
+          Tap toggles expansion just like the desktop row. */}
+      <div className="lg:hidden divide-y divide-ralph-border">
+        {categories.map((category, index) => {
+          const isExpanded = expandedKey === category.category_key;
+          const rank = (page - 1) * pageSize + index + 1;
+          const icon = STRATEGY_ICONS[category.strategy_type_id] || '📊';
+          const instrument = category.instrument_id.replace('.v.0', '');
+          const isConverged = category.confidence_tier === 'converged';
+          const m = getPhaseMetricsFor(category, phase);
+          const score = Number(m.score);
+          const passRate = m.passRate !== null ? Number(m.passRate) : null;
+          const avgDays = m.avgDays !== null ? Number(m.avgDays) : null;
+          const rel = formatRelativeTime(category.fresh_score_at);
+
+          return (
+            <div key={category.category_key}>
+              <button
+                onClick={() => onToggle(category.category_key)}
+                className={`w-full text-left p-4 active:bg-ralph-bg transition-colors ${
+                  isConverged ? 'border-l-2 border-teal-500' : 'border-l-2 border-transparent'
+                } ${isExpanded ? 'bg-zinc-800/40' : ''}`}
+              >
+                {/* Header: rank · icon · category · chevron */}
+                <div className="flex items-center justify-between gap-3 mb-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-zinc-500 font-mono text-sm shrink-0">{rank}</span>
+                    <span className="text-lg shrink-0" title={category.strategy_type_id}>{icon}</span>
+                    <span className="font-medium text-zinc-200 capitalize truncate">{category.strategy_type_id}</span>
+                    <span className="text-zinc-600 shrink-0">·</span>
+                    <span className="text-zinc-300 font-medium shrink-0">{instrument}</span>
+                    <span className="text-zinc-600 shrink-0">·</span>
+                    <span className="text-zinc-500 text-sm shrink-0">{category.timeframe}m</span>
+                  </div>
+                  <svg
+                    className={`w-5 h-5 text-zinc-500 transition-transform shrink-0 ${isExpanded ? 'rotate-180' : ''}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                  </svg>
+                </div>
+
+                {/* Sub-header: best winner name */}
+                {category.best_winner_name && (
+                  <div className="text-xs text-zinc-500 font-mono truncate mb-3">
+                    {category.best_winner_name}
+                  </div>
+                )}
+
+                {/* Labeled rows */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0">
+                      Score
+                    </div>
+                    <div className="text-sm font-bold text-teal-400 tabular-nums">
+                      {!isNaN(score) ? score.toFixed(1) : '–'}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0">
+                      Pass Rate
+                    </div>
+                    <div
+                      className={`text-sm font-mono tabular-nums ${
+                        passRate === null
+                          ? 'text-zinc-500'
+                          : passRate >= 70
+                          ? 'text-green-400'
+                          : passRate >= 40
+                          ? 'text-yellow-400'
+                          : 'text-red-400'
+                      }`}
+                    >
+                      {passRate !== null ? `${passRate.toFixed(0)}%` : '–'}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0">
+                      {phase === '2' ? 'Avg Cycles' : 'Avg Days'}
+                    </div>
+                    <div className="text-sm font-mono tabular-nums text-zinc-300">
+                      {avgDays !== null
+                        ? phase === '2'
+                          ? avgDays.toFixed(1)
+                          : `${avgDays.toFixed(1)}d`
+                        : '–'}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0">
+                      Updated
+                    </div>
+                    <div className={`text-sm font-mono tabular-nums ${rel?.colorClass || 'text-zinc-600'}`}>
+                      {rel?.label || '—'}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0">
+                      Variants
+                    </div>
+                    <div onClick={(e) => e.stopPropagation()}>
+                      <VariantHeatIndicator
+                        count={Number(category.variant_count)}
+                        tier={category.confidence_tier}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </button>
+
+              {isExpanded && <CategoryExpanded category={category} mobile={true} />}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

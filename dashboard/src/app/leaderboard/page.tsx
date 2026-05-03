@@ -731,54 +731,136 @@ export default function LeaderboardPage() {
         /* Firm-specific categories table */
         <>
           <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-ralph-border text-ralph-muted text-left">
-                  <th className="px-4 py-3 font-medium">#</th>
-                  <th className="px-4 py-3 font-medium">Category</th>
-                  <th className="px-4 py-3 font-medium">Best Strategy</th>
-                  <th className="px-4 py-3 font-medium">Score ({selectedFirm})</th>
-                  <th className="px-4 py-3 font-medium">Pass Rate</th>
-                  <th className="px-4 py-3 font-medium">Avg Days</th>
-                  <th className="px-4 py-3 font-medium">Variants</th>
-                  <th className="px-4 py-3 font-medium">Compatible</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">Loading...</td></tr>
-                ) : firmCategories.length === 0 ? (
-                  <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.</td></tr>
-                ) : firmCategories.map((cat, idx) => (
-                  <tr key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                    <td className="px-4 py-3 text-ralph-muted">{(page - 1) * pageSize + idx + 1}</td>
-                    <td className="px-4 py-3">
-                      <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>
-                      <span className="text-ralph-accent ml-2">{cat.instrument_id?.replace('.v.0', '')}</span>
-                      <span className="text-ralph-muted ml-2 text-xs">{cat.timeframe}</span>
-                    </td>
-                    <td className="px-4 py-3">
-                      {cat.best_winner_id ? (
-                        <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">{cat.best_winner_name || 'View'}</a>
-                      ) : '-'}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-ralph-text">{Number(cat.best_score || 0).toFixed(1)}</td>
-                    <td className="px-4 py-3">
-                      <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
-                        {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 font-mono text-ralph-muted">{Number(cat.avg_days || 0).toFixed(1)}d</td>
-                    <td className="px-4 py-3 text-ralph-muted">{cat.variant_count}</td>
-                    <td className="px-4 py-3">
-                      <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
-                        {cat.compatible_count}/{cat.variant_count}
-                      </span>
-                    </td>
+            {/* Desktop table — hidden below lg */}
+            <div className="hidden lg:block">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-ralph-border text-ralph-muted text-left">
+                    <th className="px-4 py-3 font-medium">#</th>
+                    <th className="px-4 py-3 font-medium">Category</th>
+                    <th className="px-4 py-3 font-medium">Best Strategy</th>
+                    <th className="px-4 py-3 font-medium">Score ({selectedFirm})</th>
+                    <th className="px-4 py-3 font-medium">Pass Rate</th>
+                    <th className="px-4 py-3 font-medium">Avg Days</th>
+                    <th className="px-4 py-3 font-medium">Variants</th>
+                    <th className="px-4 py-3 font-medium">Compatible</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {loading ? (
+                    <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">Loading...</td></tr>
+                  ) : firmCategories.length === 0 ? (
+                    <tr><td colSpan={8} className="px-4 py-8 text-center text-ralph-muted">No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.</td></tr>
+                  ) : firmCategories.map((cat, idx) => (
+                    <tr key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                      <td className="px-4 py-3 text-ralph-muted">{(page - 1) * pageSize + idx + 1}</td>
+                      <td className="px-4 py-3">
+                        <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>
+                        <span className="text-ralph-accent ml-2">{cat.instrument_id?.replace('.v.0', '')}</span>
+                        <span className="text-ralph-muted ml-2 text-xs">{cat.timeframe}</span>
+                      </td>
+                      <td className="px-4 py-3">
+                        {cat.best_winner_id ? (
+                          <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">{cat.best_winner_name || 'View'}</a>
+                        ) : '-'}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-ralph-text">{Number(cat.best_score || 0).toFixed(1)}</td>
+                      <td className="px-4 py-3">
+                        <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
+                          {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-ralph-muted">{Number(cat.avg_days || 0).toFixed(1)}d</td>
+                      <td className="px-4 py-3 text-ralph-muted">{cat.variant_count}</td>
+                      <td className="px-4 py-3">
+                        <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
+                          {cat.compatible_count}/{cat.variant_count}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile cards — every desktop column present as a labeled row */}
+            <div className="lg:hidden">
+              {loading ? (
+                <div className="px-4 py-8 text-center text-ralph-muted">Loading...</div>
+              ) : firmCategories.length === 0 ? (
+                <div className="px-4 py-8 text-center text-ralph-muted">
+                  No strategies scored for {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} yet. Run the scoring script first.
+                </div>
+              ) : (
+                <div className="divide-y divide-ralph-border">
+                  {firmCategories.map((cat, idx) => (
+                    <div
+                      key={`${cat.strategy_type_id}-${cat.instrument_id}-${cat.timeframe}`}
+                      className="p-4 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">#</div>
+                        <div className="text-sm text-right text-ralph-muted font-mono">
+                          {(page - 1) * pageSize + idx + 1}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Category</div>
+                        <div className="text-sm text-right min-w-0">
+                          <span className="text-ralph-text font-medium">{cat.strategy_type_id}</span>{' '}
+                          <span className="text-ralph-accent">{cat.instrument_id?.replace('.v.0', '')}</span>{' '}
+                          <span className="text-ralph-muted text-xs">{cat.timeframe}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Best Strategy</div>
+                        <div className="text-sm text-right min-w-0 break-words">
+                          {cat.best_winner_id ? (
+                            <a href={`/explorer/${cat.best_winner_id}`} className="text-ralph-accent hover:underline">
+                              {cat.best_winner_name || 'View'}
+                            </a>
+                          ) : (
+                            '-'
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Score ({selectedFirm})</div>
+                        <div className="text-sm text-right font-mono text-ralph-text">
+                          {Number(cat.best_score || 0).toFixed(1)}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Pass Rate</div>
+                        <div className="text-sm text-right">
+                          <span className={`font-mono ${Number(cat.best_pass_rate) >= 0.7 ? 'text-green-400' : Number(cat.best_pass_rate) >= 0.4 ? 'text-yellow-400' : 'text-red-400'}`}>
+                            {(Number(cat.best_pass_rate || 0) * 100).toFixed(0)}%
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Avg Days</div>
+                        <div className="text-sm text-right font-mono text-ralph-muted">
+                          {Number(cat.avg_days || 0).toFixed(1)}d
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Variants</div>
+                        <div className="text-sm text-right text-ralph-muted">{cat.variant_count}</div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Compatible</div>
+                        <div className="text-sm text-right">
+                          <span className={cat.compatible_count > 0 ? 'text-green-400' : 'text-red-400'}>
+                            {cat.compatible_count}/{cat.variant_count}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </>
       ) : viewMode === 'category' ? (
@@ -868,123 +950,257 @@ export default function LeaderboardPage() {
           })()
         )}
         <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-ralph-border bg-ralph-bg/50">
-                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">#</th>
-                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Name</th>
-                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Strategy</th>
-                <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Instrument</th>
-                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Apex Score</th>
-                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
-                  {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} Eval
-                </th>
-                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
-                  {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} PA
-                </th>
-                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Pass Rate</th>
-                <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Avg Days</th>
-                <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Compatible</th>
-                <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
-                <tr>
-                  <td colSpan={11} className="text-center py-12 text-ralph-muted">
-                    <div className="flex items-center justify-center gap-2">
-                      <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
-                      Loading firm scores...
-                    </div>
-                  </td>
+          {/* Desktop table — hidden below lg */}
+          <div className="hidden lg:block overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-ralph-border bg-ralph-bg/50">
+                  <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">#</th>
+                  <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Name</th>
+                  <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Strategy</th>
+                  <th className="text-left px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Instrument</th>
+                  <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Apex Score</th>
+                  <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
+                    {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} Eval
+                  </th>
+                  <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">
+                    {selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1)} PA
+                  </th>
+                  <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Pass Rate</th>
+                  <th className="text-right px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Avg Days</th>
+                  <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Compatible</th>
+                  <th className="text-center px-4 py-3 text-xs text-ralph-muted uppercase tracking-wide">Status</th>
                 </tr>
-              ) : firmCandidates.length === 0 ? (
-                <tr>
-                  <td colSpan={11} className="text-center py-12 text-ralph-muted">
-                    No winners found
-                  </td>
-                </tr>
-              ) : (
-                firmCandidates.map((c, idx) => (
-                  <tr
-                    key={c.id}
-                    onClick={() => router.push(`/explorer/${c.id}`)}
-                    className="border-b border-ralph-border/30 hover:bg-ralph-bg/50 cursor-pointer transition-colors"
-                  >
-                    <td className="px-4 py-3 text-ralph-muted font-mono">
-                      {(page - 1) * pageSize + idx + 1}
-                    </td>
-                    <td className="px-4 py-3 font-medium text-ralph-text">
-                      {c.name || c.strategy_type_id}
-                    </td>
-                    <td className="px-4 py-3 text-ralph-muted">{c.strategy_type_id}</td>
-                    <td className="px-4 py-3 text-ralph-muted">{c.instrument_id.replace('.v.0', '')}</td>
-                    <td className="px-4 py-3 text-right font-mono text-ralph-accent">
-                      {c.optimization_score?.toFixed(1) || '-'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono">
-                      {c.firm_eval_score != null ? (
-                        <span className={c.firm_eval_score >= (c.phase1_score || 0) ? 'text-green-400' : 'text-red-400'}>
-                          {Number(c.firm_eval_score).toFixed(1)}
-                        </span>
-                      ) : (
-                        <span className="text-ralph-muted/50">Not scored</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono">
-                      {c.firm_pa_score != null ? (
-                        <span className={c.firm_pa_score >= (c.phase2_score || 0) ? 'text-green-400' : 'text-red-400'}>
-                          {Number(c.firm_pa_score).toFixed(1)}
-                        </span>
-                      ) : (
-                        <span className="text-ralph-muted/50">Not scored</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono">
-                      {c.firm_eval_pass_rate != null ? (
-                        <span className={Number(c.firm_eval_pass_rate) >= 0.7 ? 'text-green-400' : Number(c.firm_eval_pass_rate) >= 0.5 ? 'text-yellow-400' : 'text-red-400'}>
-                          {(Number(c.firm_eval_pass_rate) * 100).toFixed(0)}%
-                        </span>
-                      ) : '-'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-ralph-muted">
-                      {c.firm_eval_avg_days != null ? Number(c.firm_eval_avg_days).toFixed(1) : '-'}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      {c.firm_compatible === true ? (
-                        <span className="text-green-400">Yes</span>
-                      ) : c.firm_compatible === false ? (
-                        <span className="text-red-400">No</span>
-                      ) : (
-                        <span className="text-ralph-muted/50">-</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      {(() => {
-                        const s = c.firm_score_status ?? 'pending';
-                        const classes: Record<string, string> = {
-                          scored: 'bg-green-500/20 text-green-400 border-green-500/30',
-                          pending: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
-                          stale: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
-                          error: 'bg-red-500/20 text-red-400 border-red-500/30',
-                          incompatible: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
-                        };
-                        const label = s.charAt(0).toUpperCase() + s.slice(1);
-                        return (
-                          <span
-                            title={c.firm_error || (s === 'stale' ? 'Scored against older data' : '')}
-                            className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${classes[s] || classes.pending}`}
-                          >
-                            {label}
-                          </span>
-                        );
-                      })()}
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr>
+                    <td colSpan={11} className="text-center py-12 text-ralph-muted">
+                      <div className="flex items-center justify-center gap-2">
+                        <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
+                        Loading firm scores...
+                      </div>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                ) : firmCandidates.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="text-center py-12 text-ralph-muted">
+                      No winners found
+                    </td>
+                  </tr>
+                ) : (
+                  firmCandidates.map((c, idx) => (
+                    <tr
+                      key={c.id}
+                      onClick={() => router.push(`/explorer/${c.id}`)}
+                      className="border-b border-ralph-border/30 hover:bg-ralph-bg/50 cursor-pointer transition-colors"
+                    >
+                      <td className="px-4 py-3 text-ralph-muted font-mono">
+                        {(page - 1) * pageSize + idx + 1}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-ralph-text">
+                        {c.name || c.strategy_type_id}
+                      </td>
+                      <td className="px-4 py-3 text-ralph-muted">{c.strategy_type_id}</td>
+                      <td className="px-4 py-3 text-ralph-muted">{c.instrument_id.replace('.v.0', '')}</td>
+                      <td className="px-4 py-3 text-right font-mono text-ralph-accent">
+                        {c.optimization_score?.toFixed(1) || '-'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">
+                        {c.firm_eval_score != null ? (
+                          <span className={c.firm_eval_score >= (c.phase1_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                            {Number(c.firm_eval_score).toFixed(1)}
+                          </span>
+                        ) : (
+                          <span className="text-ralph-muted/50">Not scored</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">
+                        {c.firm_pa_score != null ? (
+                          <span className={c.firm_pa_score >= (c.phase2_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                            {Number(c.firm_pa_score).toFixed(1)}
+                          </span>
+                        ) : (
+                          <span className="text-ralph-muted/50">Not scored</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">
+                        {c.firm_eval_pass_rate != null ? (
+                          <span className={Number(c.firm_eval_pass_rate) >= 0.7 ? 'text-green-400' : Number(c.firm_eval_pass_rate) >= 0.5 ? 'text-yellow-400' : 'text-red-400'}>
+                            {(Number(c.firm_eval_pass_rate) * 100).toFixed(0)}%
+                          </span>
+                        ) : '-'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-ralph-muted">
+                        {c.firm_eval_avg_days != null ? Number(c.firm_eval_avg_days).toFixed(1) : '-'}
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        {c.firm_compatible === true ? (
+                          <span className="text-green-400">Yes</span>
+                        ) : c.firm_compatible === false ? (
+                          <span className="text-red-400">No</span>
+                        ) : (
+                          <span className="text-ralph-muted/50">-</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        {(() => {
+                          const s = c.firm_score_status ?? 'pending';
+                          const classes: Record<string, string> = {
+                            scored: 'bg-green-500/20 text-green-400 border-green-500/30',
+                            pending: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
+                            stale: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+                            error: 'bg-red-500/20 text-red-400 border-red-500/30',
+                            incompatible: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+                          };
+                          const label = s.charAt(0).toUpperCase() + s.slice(1);
+                          return (
+                            <span
+                              title={c.firm_error || (s === 'stale' ? 'Scored against older data' : '')}
+                              className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${classes[s] || classes.pending}`}
+                            >
+                              {label}
+                            </span>
+                          );
+                        })()}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Mobile cards — every desktop column present as a labeled row.
+              Whole card tappable; navigates to /explorer/{id} like the desktop row. */}
+          <div className="lg:hidden">
+            {loading ? (
+              <div className="px-4 py-12 text-center text-ralph-muted">
+                <div className="flex items-center justify-center gap-2">
+                  <div className="w-4 h-4 border-2 border-ralph-accent border-t-transparent rounded-full animate-spin" />
+                  Loading firm scores...
+                </div>
+              </div>
+            ) : firmCandidates.length === 0 ? (
+              <div className="px-4 py-12 text-center text-ralph-muted">No winners found</div>
+            ) : (
+              <div className="divide-y divide-ralph-border">
+                {firmCandidates.map((c, idx) => {
+                  const firmName = selectedFirm.charAt(0).toUpperCase() + selectedFirm.slice(1);
+                  const status = c.firm_score_status ?? 'pending';
+                  const statusClasses: Record<string, string> = {
+                    scored: 'bg-green-500/20 text-green-400 border-green-500/30',
+                    pending: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30',
+                    stale: 'bg-orange-500/20 text-orange-400 border-orange-500/30',
+                    error: 'bg-red-500/20 text-red-400 border-red-500/30',
+                    incompatible: 'bg-gray-500/20 text-gray-400 border-gray-500/30',
+                  };
+                  const statusLabel = status.charAt(0).toUpperCase() + status.slice(1);
+                  return (
+                    <div
+                      key={c.id}
+                      onClick={() => router.push(`/explorer/${c.id}`)}
+                      className="p-4 space-y-2 cursor-pointer active:bg-ralph-bg transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">#</div>
+                        <div className="text-sm text-right text-ralph-muted font-mono">
+                          {(page - 1) * pageSize + idx + 1}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Name</div>
+                        <div className="text-sm text-right font-medium text-ralph-text min-w-0 break-words">
+                          {c.name || c.strategy_type_id}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Strategy</div>
+                        <div className="text-sm text-right text-ralph-muted">{c.strategy_type_id}</div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Instrument</div>
+                        <div className="text-sm text-right text-ralph-muted">
+                          {c.instrument_id.replace('.v.0', '')}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Apex Score</div>
+                        <div className="text-sm text-right font-mono text-ralph-accent">
+                          {c.optimization_score?.toFixed(1) || '-'}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">{firmName} Eval</div>
+                        <div className="text-sm text-right font-mono">
+                          {c.firm_eval_score != null ? (
+                            <span className={c.firm_eval_score >= (c.phase1_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                              {Number(c.firm_eval_score).toFixed(1)}
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted/50">Not scored</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">{firmName} PA</div>
+                        <div className="text-sm text-right font-mono">
+                          {c.firm_pa_score != null ? (
+                            <span className={c.firm_pa_score >= (c.phase2_score || 0) ? 'text-green-400' : 'text-red-400'}>
+                              {Number(c.firm_pa_score).toFixed(1)}
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted/50">Not scored</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Pass Rate</div>
+                        <div className="text-sm text-right font-mono">
+                          {c.firm_eval_pass_rate != null ? (
+                            <span className={Number(c.firm_eval_pass_rate) >= 0.7 ? 'text-green-400' : Number(c.firm_eval_pass_rate) >= 0.5 ? 'text-yellow-400' : 'text-red-400'}>
+                              {(Number(c.firm_eval_pass_rate) * 100).toFixed(0)}%
+                            </span>
+                          ) : (
+                            '-'
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Avg Days</div>
+                        <div className="text-sm text-right font-mono text-ralph-muted">
+                          {c.firm_eval_avg_days != null ? Number(c.firm_eval_avg_days).toFixed(1) : '-'}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Compatible</div>
+                        <div className="text-sm text-right">
+                          {c.firm_compatible === true ? (
+                            <span className="text-green-400">Yes</span>
+                          ) : c.firm_compatible === false ? (
+                            <span className="text-red-400">No</span>
+                          ) : (
+                            <span className="text-ralph-muted/50">-</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Status</div>
+                        <div className="text-sm text-right">
+                          <span
+                            title={c.firm_error || (status === 'stale' ? 'Scored against older data' : '')}
+                            className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${statusClasses[status] || statusClasses.pending}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
           {/* Pagination */}
           {totalPages > 1 && (
             <div className="flex items-center justify-between px-4 py-3 border-t border-ralph-border">
