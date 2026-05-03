@@ -115,7 +115,7 @@ CREATE UNIQUE INDEX ON runs_stats_cache (total_runs);  -- allows CONCURRENT refr
 
 ### `possibly_external` Misclassifies Ralph Bracket Exits When Bracket IDs Not Saved (V4.1.23)
 
-**Status:** KNOWN LIMITATION — conservative fallback prevents alert suppression in most cases; full fix requires reliable `_try_save_bracket_order_ids`
+**Status:** Fixed in V4.1.31 (issue #166) — `_try_save_bracket_order_ids` now retries up to 3 attempts with 500ms delay; final failure logs at WARNING for traceability.
 
 **Symptom:** A Ralph SL or TP fill arrives via the NT webhook on a sim_account, passes the grace window without matching any `live_orders` or `live_positions`, and is logged as `possibly_external_fill` (INFO) instead of `orphan_fill` (WARNING). The fill is excluded from the orphan alert threshold, so the fill-miss goes undetected.
 
