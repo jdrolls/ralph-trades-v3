@@ -2,9 +2,9 @@
 
 **AGENTS.md** - The authoritative entry point for AI agents working on this codebase.
 
-> **Version:** 5.1.4 / V4.1.13 live executor (Post-session fill gate + log buffering fix)
-> **Updated:** 2026-04-14
-> **Status:** DEPLOYED - Engine: dual-mode (eval + PA workers), 50K accounts, 32 active instruments. Live executor: 34 strategies, CrossTrade execution, V4.1.13 post-session fill gate, PYTHONUNBUFFERED=1 in service. Dashboard: explorer backtest link on strategy detail pages.
+> **Version:** 5.1.4 / V4.1.26 live executor (Partial-fill exit orphan fix)
+> **Updated:** 2026-05-02
+> **Status:** DEPLOYED - Engine: dual-mode (eval + PA workers), 50K accounts, 32 active instruments. Live executor: CrossTrade execution, sibling-fill reconciler (V4.1.26), bar-range SL-proximity guard (V4.1.24), pre-session test fill classification (V4.1.24).
 
 ---
 
