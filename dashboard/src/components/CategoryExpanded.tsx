@@ -10,9 +10,12 @@ const API_URL = '';
 
 interface CategoryExpandedProps {
   category: Category;
+  // When true, render inner content as a <div> instead of a table-row.
+  // Used by the lg:hidden mobile cards path in CategoryLeaderboard.
+  mobile?: boolean;
 }
 
-export default function CategoryExpanded({ category }: CategoryExpandedProps) {
+export default function CategoryExpanded({ category, mobile = false }: CategoryExpandedProps) {
   const router = useRouter();
   const [variants, setVariants] = useState<CategoryVariant[]>([]);
   const [loading, setLoading] = useState(true);
@@ -41,10 +44,8 @@ export default function CategoryExpanded({ category }: CategoryExpandedProps) {
     ([, range]) => range.min !== null && range.max !== null
   );
   
-  return (
-    <tr className="bg-zinc-900/60">
-      <td colSpan={7} className="px-4 py-5">
-        <div className="space-y-5 ml-8">
+  const inner = (
+    <>
           {/* Parameter Ranges Section */}
           {validRanges.length > 0 && (
             <div className="bg-zinc-800/40 rounded-lg p-4 border border-zinc-700/50">
@@ -171,7 +172,21 @@ export default function CategoryExpanded({ category }: CategoryExpandedProps) {
               Export NinjaScript
             </button>
           </div>
-        </div>
+    </>
+  );
+
+  if (mobile) {
+    return (
+      <div className="bg-zinc-900/60 border-t border-ralph-border px-4 py-5">
+        <div className="space-y-5">{inner}</div>
+      </div>
+    );
+  }
+
+  return (
+    <tr className="bg-zinc-900/60">
+      <td colSpan={7} className="px-4 py-5">
+        <div className="space-y-5 ml-8">{inner}</div>
       </td>
     </tr>
   );
