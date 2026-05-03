@@ -234,6 +234,17 @@ class Settings(BaseSettings):
     # with correct alert + manual flatten outcome.
     ralph_auto_flatten_follower_divergence: bool = Field(default=False)
 
+    # V4.1.29 (issue #159): IBKR keepUpToDate feed-freeze defenses.
+    # Pre-export resubscribe sweeps stale instruments in the lead window
+    # before each instrument's session_end so the daily-bar export reads
+    # a fresh buffer. Watchdog cooldown rate-limits the existing per-tick
+    # stale-sweep so simultaneous-stuck-instrument scenarios don't thrash
+    # IB Gateway. All defaults preserve the existing safety net unchanged;
+    # the new pre-export pass is additive.
+    ralph_pre_export_resubscribe_lead_minutes: int = Field(default=10)
+    ralph_pre_export_stale_threshold_seconds: int = Field(default=180)
+    ralph_watchdog_resubscribe_cooldown_seconds: int = Field(default=300)
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")

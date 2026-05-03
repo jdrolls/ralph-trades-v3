@@ -672,7 +672,12 @@ class IBKRFeed:
             log.error("ibkr_resubscribe_failed: instrument=%s", instrument_id)
         return success
 
-    async def fetch_gap_bars(self, instrument_id: str, from_dt: datetime) -> list[dict]:
+    async def fetch_gap_bars(
+        self,
+        instrument_id: str,
+        from_dt: datetime,
+        max_chunk_hours: int | None = None,
+    ) -> list[dict]:
         """V4.1.17: One-shot historical fetch to fill a mid-session bar gap.
 
         Uses keepUpToDate=False — safe to call after session close without
@@ -680,6 +685,14 @@ class IBKRFeed:
         so subsequent get_bars() calls see the complete data.
 
         Returns the list of newly fetched bar dicts (may be empty on failure).
+
+        V4.1.29 (issue #159): when ``max_chunk_hours`` is provided, the
+        requested window is split into ``max_chunk_hours``-hour chunks and one
+        ``reqHistoricalDataAsync`` is issued per chunk in chronological order.
+        Each chunk's bars are merged into the buffer immediately, so a failure
+        on chunk N preserves chunks 0..N-1 — partial recovery beats none. When
+        ``max_chunk_hours`` is None (default) the legacy one-shot behavior is
+        preserved bytewise for existing callers.
         """
         contract = self._contracts.get(instrument_id)
         if not contract:
@@ -688,6 +701,11 @@ class IBKRFeed:
         if not self._ib.isConnected():
             log.warning("ibkr_fetch_gap_bars_not_connected: %s", instrument_id)
             return []
+
+        if max_chunk_hours is not None and max_chunk_hours > 0:
+            return await self._fetch_gap_bars_chunked(
+                contract, instrument_id, from_dt, max_chunk_hours,
+            )
 
         gap_seconds = int((datetime.utcnow() - from_dt).total_seconds()) + 7200  # 2h buffer
         if gap_seconds <= 86400:
@@ -726,6 +744,101 @@ class IBKRFeed:
         except Exception as e:
             log.warning("ibkr_fetch_gap_bars_failed: instrument=%s error=%s", instrument_id, str(e))
             return []
+
+    async def _fetch_gap_bars_chunked(
+        self,
+        contract,
+        instrument_id: str,
+        from_dt: datetime,
+        max_chunk_hours: int,
+    ) -> list[dict]:
+        """V4.1.29 (issue #159): chunked variant of fetch_gap_bars.
+
+        Splits the [from_dt, utcnow] window into max_chunk_hours-hour ranges
+        and requests one chunk at a time, merging into the buffer per-chunk
+        so partial failures preserve already-fetched data. The IB API docs
+        recommend keeping single historical-bars requests well below the
+        86400 S limit; 1h chunks ride comfortably under any pacing limit.
+        """
+        from datetime import timedelta as _td
+
+        chunk_seconds = max_chunk_hours * 3600
+        now_utc = datetime.utcnow()
+        total_seconds = int((now_utc - from_dt).total_seconds()) + 7200  # 2h tail buffer
+
+        # Single-chunk fast path keeps parity with the non-chunked branch when
+        # the requested window fits inside one chunk.
+        if total_seconds <= chunk_seconds:
+            chunks = [(from_dt, now_utc)]
+        else:
+            chunks = []
+            cursor = from_dt
+            while cursor < now_utc:
+                chunk_end = min(cursor + _td(seconds=chunk_seconds), now_utc)
+                chunks.append((cursor, chunk_end))
+                # Advance one full minute past chunk_end so the next chunk's
+                # bar window does not overlap the current one's last 1m bar.
+                # `get_bars` dedups via index, but avoiding the duplicate at
+                # the source keeps the in-memory buffer cleaner and prevents
+                # MAX_BARS_PER_INSTRUMENT trim from firing prematurely.
+                cursor = chunk_end + _td(seconds=60)
+
+        all_bars: list[dict] = []
+        # IB historical-data pacing limit is ~6 requests / 2s per contract; a
+        # short inter-chunk sleep keeps a 5h gap-fill comfortably under the
+        # ceiling even when 9 instruments are recovering serially through one
+        # connection.
+        _PACING_SLEEP_S = 0.3
+        for idx, (chunk_start, chunk_end) in enumerate(chunks, start=1):
+            # IB API expects endDateTime as 'YYYYMMDD HH:MM:SS UTC' or '' for now.
+            end_str = "" if chunk_end >= now_utc else chunk_end.strftime("%Y%m%d %H:%M:%S UTC")
+            chunk_span_s = int((chunk_end - chunk_start).total_seconds()) + 60  # +1m guard
+            duration_str = f"{chunk_span_s} S"
+            if idx > 1:
+                await asyncio.sleep(_PACING_SLEEP_S)
+            try:
+                bars = await self._ib.reqHistoricalDataAsync(
+                    contract,
+                    endDateTime=end_str,
+                    durationStr=duration_str,
+                    barSizeSetting="1 min",
+                    whatToShow="TRADES",
+                    useRTH=False,
+                    keepUpToDate=False,
+                )
+            except Exception as e:
+                log.warning(
+                    "ibkr_fetch_gap_bars_chunk_failed: instrument=%s chunk=%d/%d error=%s",
+                    instrument_id, idx, len(chunks), str(e),
+                )
+                continue
+
+            if not bars:
+                log.warning(
+                    "ibkr_fetch_gap_bars_chunk_empty: instrument=%s chunk=%d/%d",
+                    instrument_id, idx, len(chunks),
+                )
+                continue
+
+            chunk_dicts = [self._bar_to_dict(b) for b in bars]
+            buf = self._bars[instrument_id]
+            buf.extend(chunk_dicts)
+            if len(buf) > MAX_BARS_PER_INSTRUMENT:
+                self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+            self._last_bar_update[instrument_id] = _time.monotonic()
+            all_bars.extend(chunk_dicts)
+
+            log.info(
+                "ibkr_fetch_gap_bars_chunk_ok: instrument=%s chunk=%d/%d fetched=%d",
+                instrument_id, idx, len(chunks), len(chunk_dicts),
+            )
+
+        if not all_bars:
+            log.warning(
+                "ibkr_fetch_gap_bars_chunked_empty: instrument=%s chunks=%d",
+                instrument_id, len(chunks),
+            )
+        return all_bars
 
     async def stop(self) -> None:
         """Stop the IBKR feed and disconnect."""

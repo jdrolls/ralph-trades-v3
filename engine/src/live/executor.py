@@ -3643,6 +3643,14 @@ class StrategyExecutor:
                 if not hasattr(self, '_bars_exported_today'):
                     self._bars_exported_today: dict[str, str] = {}  # instrument -> YYYY-MM-DD
                 _today_str = datetime.now(ET).date().isoformat()
+
+                # V4.1.29 (issue #159): Pre-export resubscribe — fires in the
+                # 5–10 min before each instrument's session_end and force-
+                # resubscribes any stale instrument so the export reads a
+                # fresh buffer instead of relying on the post-export gap-fill
+                # to recover hours of missing data on its own.
+                await self._pre_export_resubscribe_check(_today_str)
+
                 if not hasattr(self, '_bar_export_task') or self._bar_export_task.done():
                     self._bar_export_task = asyncio.create_task(
                         self._export_daily_bars_per_instrument(_today_str)
@@ -3695,6 +3703,135 @@ class StrategyExecutor:
 
         if exported > 0:
             log.info("daily_bars_exported: count=%d date=%s path=%s", exported, today_str, str(export_dir))
+
+    async def _pre_export_resubscribe_check(self, today_iso: str) -> None:
+        """V4.1.29 (issue #159): Pre-export stale-bar resubscribe sweep.
+
+        Fires every main-loop tick. For each unique active-strategy instrument,
+        if we are within ``ralph_pre_export_resubscribe_lead_minutes`` of the
+        instrument's session_end AND the instrument's last bar is older than
+        ``ralph_pre_export_stale_threshold_seconds``, force a resubscribe so
+        the post-session export reads a fresh ``keepUpToDate`` buffer rather
+        than relying on the post-export one-shot gap-fill.
+
+        Idempotent per (instrument, today_iso) via
+        ``_pre_export_resubscribe_done`` so a misconfigured tick rate cannot
+        thrash IB Gateway.
+
+        Pre-session and post-export skips are explicit anti-criteria (gotcha
+        #63 lesson): the lead window is bounded on BOTH sides.
+        """
+        from collections import defaultdict
+        from datetime import time as _time_t, timedelta, timezone as _tz
+        from src.config import get_settings
+
+        settings = get_settings()
+        lead_minutes = int(getattr(settings, "ralph_pre_export_resubscribe_lead_minutes", 10))
+        stale_threshold = int(getattr(settings, "ralph_pre_export_stale_threshold_seconds", 180))
+        cooldown_s = int(getattr(settings, "ralph_watchdog_resubscribe_cooldown_seconds", 300))
+
+        if not hasattr(self, "_pre_export_resubscribe_done"):
+            self._pre_export_resubscribe_done: dict[str, str] = {}
+        # V4.1.29: share cooldown state with the watchdog stale-sweep so the
+        # two safety nets don't double-fire on the same instrument within the
+        # cooldown window. Either layer counts as the "last resubscribe".
+        if not hasattr(self, "_watchdog_resubscribe_last_at"):
+            self._watchdog_resubscribe_last_at: dict[str, float] = {}
+
+        # V4.1.29: skip during CME daily maintenance (17:00–18:00 ET) — futures
+        # halt bar delivery for that hour and resubscribing into the halt is
+        # exactly the noise gotcha #36's watchdog suppression was added to
+        # prevent. Pre-export inherits the same gate.
+        et_tz_now = ZoneInfo("America/New_York")
+        _now_et = datetime.now(et_tz_now)
+        if 17 <= _now_et.hour < 18:
+            return
+
+        # Group strategies by instrument — same shape as _export_daily_bars_per_instrument
+        # so the session_end calc matches exactly.
+        by_instr: dict[str, list[LiveStrategy]] = defaultdict(list)
+        for s in self.strategies:
+            by_instr[s.instrument_id].append(s)
+
+        if not by_instr:
+            return
+
+        et_tz = ZoneInfo("America/New_York")
+        today_et = datetime.now(et_tz).date()
+        now_utc_naive = datetime.utcnow()
+
+        # Pull a single stale-set for the whole tick (cheap snapshot).
+        try:
+            stale_set = set(self.md_feed.get_stale_instruments(max_age_seconds=stale_threshold))
+        except Exception as e:
+            log.error("pre_export_resubscribe_stale_check_error: %s", str(e))
+            return
+
+        if not stale_set:
+            return
+
+        for instrument_id, strats in by_instr.items():
+            # Skip instruments already exported today and instruments not stale.
+            if self._bars_exported_today.get(instrument_id) == today_iso:
+                continue
+            if instrument_id not in stale_set:
+                continue
+            if self._pre_export_resubscribe_done.get(instrument_id) == today_iso:
+                continue
+
+            max_end_et = max(
+                (s.session.end_time for s in strats if s.session),
+                default=_time_t(16, 0),
+            )
+            session_end_et = datetime.combine(today_et, max_end_et, tzinfo=et_tz)
+            session_end_utc = session_end_et.astimezone(_tz.utc).replace(tzinfo=None)
+            lead_start = session_end_utc - timedelta(minutes=lead_minutes)
+
+            # In-window guard: post-session-start is fine; pre-window AND post-window are not.
+            if not (lead_start <= now_utc_naive < session_end_utc):
+                continue
+
+            # V4.1.29: respect shared cooldown — if the watchdog (or a prior
+            # pre-export tick) just resubscribed this instrument, do not
+            # immediately re-fire. Cheaper to skip than to thrash IB Gateway.
+            _last_resub = self._watchdog_resubscribe_last_at.get(instrument_id, 0.0)
+            if _last_resub and (_time_mod.monotonic() - _last_resub) < cooldown_s:
+                continue
+
+            try:
+                # V4.1.29: bound the per-instrument resubscribe — IB Gateway
+                # can hang on a half-open socket; one stuck instrument must
+                # not stall the main loop and block signal generation on the
+                # other 8 healthy instruments in this tick.
+                ok = await asyncio.wait_for(
+                    self.md_feed.resubscribe_instrument(instrument_id),
+                    timeout=15,
+                )
+            except asyncio.TimeoutError:
+                log.warning(
+                    "pre_export_resubscribe_timeout: instrument=%s timeout=15s",
+                    instrument_id,
+                )
+                self._pre_export_resubscribe_done[instrument_id] = today_iso
+                self._watchdog_resubscribe_last_at[instrument_id] = _time_mod.monotonic()
+                continue
+            except Exception as e:
+                log.warning(
+                    "pre_export_resubscribe_failed: instrument=%s error=%s",
+                    instrument_id, str(e),
+                )
+                # Mark as attempted regardless to avoid thrashing on persistent failures;
+                # the watchdog stale-sweep + post-export gap-fill remain as fallbacks.
+                self._pre_export_resubscribe_done[instrument_id] = today_iso
+                self._watchdog_resubscribe_last_at[instrument_id] = _time_mod.monotonic()
+                continue
+
+            self._pre_export_resubscribe_done[instrument_id] = today_iso
+            self._watchdog_resubscribe_last_at[instrument_id] = _time_mod.monotonic()
+            log.info(
+                "pre_export_resubscribe_fired: instrument=%s stale_threshold=%ds lead=%dmin success=%s",
+                instrument_id, stale_threshold, lead_minutes, bool(ok),
+            )
 
     async def _export_daily_bars_per_instrument(self, today_iso: str) -> None:
         """V4.1.17: Per-instrument bar export with completeness check and gap fill.
@@ -3780,7 +3917,12 @@ class StrategyExecutor:
                         "expected_end=%s — fetching gap",
                         instrument_id, last_bar, session_end_utc,
                     )
-                    await self.md_feed.fetch_gap_bars(instrument_id, gap_start)
+                    # V4.1.29 (issue #159): chunked retry — partial recovery
+                    # beats none. 1h chunks ride well under IB's 86400 S limit
+                    # and let one bad chunk leave neighbors intact.
+                    await self.md_feed.fetch_gap_bars(
+                        instrument_id, gap_start, max_chunk_hours=1,
+                    )
                     bars = self.md_feed.get_bars(instrument_id, limit=2000)
                     if not bars.empty:
                         last_bar = bars.index.max()
@@ -3850,6 +3992,10 @@ class StrategyExecutor:
                 # halt bar delivery for that hour. All other hours (including overnight)
                 # should be monitored; subscription drops before open leave strategies
                 # running on stale data through the entire pre-open warmup window.
+                # V4.1.29 (issue #159): per-instrument cooldown so a feed-wide stuck
+                # set doesn't fire `resubscribe_instrument` every 30s on the same
+                # instruments and thrash IB Gateway. Defaults to 300s, overridable
+                # via settings.ralph_watchdog_resubscribe_cooldown_seconds.
                 try:
                     _et_tz = ZoneInfo("America/New_York")
                     _now_et = datetime.now(_et_tz)
@@ -3857,12 +4003,34 @@ class StrategyExecutor:
                     if not _in_maintenance:
                         stale = self.md_feed.get_stale_instruments(max_age_seconds=300)
                         if stale:
+                            from src.config import get_settings
+                            _settings = get_settings()
+                            _cooldown = int(getattr(
+                                _settings, "ralph_watchdog_resubscribe_cooldown_seconds", 300,
+                            ))
+                            if not hasattr(self, "_watchdog_resubscribe_last_at"):
+                                self._watchdog_resubscribe_last_at: dict[str, float] = {}
+                            _now_mono = _time_mod.monotonic()
                             log.warning(
                                 "ibkr_stale_bars_detected: instruments=%s — resubscribing",
                                 ",".join(stale),
                             )
                             for instrument_id in stale:
-                                await self.md_feed.resubscribe_instrument(instrument_id)
+                                _last = self._watchdog_resubscribe_last_at.get(instrument_id, 0.0)
+                                _age = _now_mono - _last
+                                if _last and _age < _cooldown:
+                                    log.debug(
+                                        "ibkr_watchdog_resubscribe_cooldown: instrument=%s remaining=%.0fs",
+                                        instrument_id, _cooldown - _age,
+                                    )
+                                    continue
+                                self._watchdog_resubscribe_last_at[instrument_id] = _now_mono
+                                _ok = await self.md_feed.resubscribe_instrument(instrument_id)
+                                if _ok:
+                                    log.info(
+                                        "ibkr_watchdog_resubscribed: instrument=%s stale_age>=300s",
+                                        instrument_id,
+                                    )
                 except Exception as e:
                     log.error("ibkr_staleness_check_error: %s", str(e))
 
