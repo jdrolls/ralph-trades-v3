@@ -113,6 +113,13 @@ class LiveStrategy:
     # set, risk.disable_strategy keeps new entries blocked.
     orphan_quarantined_at: Optional[datetime] = None
 
+    # V4.1.28 (issue #102): Copy-trade follower account names that mirror this
+    # strategy's sim master via CrossTrade copy-trade. Populated from the
+    # prop_farm_accounts JOIN at load_strategies time. Empty list means
+    # sim-only strategy (no real-money follower) and follower-divergence
+    # checks are skipped — no DB or CT calls fire.
+    follower_accounts: list[str] = field(default_factory=list)
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -193,6 +200,10 @@ class StrategyExecutor:
         # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
         self._last_mismatch_alert_sent: dict[int, float] = {}
 
+        # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
+        # (strategy_id, follower_account); 5-min window matches sim mismatch.
+        self._last_follower_alert_sent: dict[tuple[int, str], float] = {}
+
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
 
@@ -226,12 +237,32 @@ class StrategyExecutor:
                            ls.trading_days, ls.current_position, ls.daily_pnl,
                            ls.total_pnl, ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
-                           ls.orphan_quarantined_at
+                           ls.orphan_quarantined_at,
+                           -- V4.1.28 (issue #102): list of copy-trade follower account_names
+                           -- for this sim master. status filter excludes 'blown' / 'paid_out' /
+                           -- 'closed' rows so retired accounts don't trigger divergence alerts.
+                           COALESCE(followers.follower_accounts, ARRAY[]::text[]) AS follower_accounts
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     JOIN instruments i ON i.id = w.instrument_id
+                    LEFT JOIN LATERAL (
+                        -- prop_farm_accounts.status CHECK constraint allows:
+                        -- 'eval','eval_passed','pa_pending','pa_active','funded',
+                        -- 'blown','payout_received','closed'.
+                        -- Include every status where the account is still
+                        -- being traded (= can have a divergence). Exclude
+                        -- only terminal states ('blown','closed').
+                        SELECT array_agg(DISTINCT pfa.account_name) AS follower_accounts
+                        FROM prop_farm_accounts pfa
+                        WHERE pfa.sim_account_id = sa.id
+                          AND pfa.account_name IS NOT NULL
+                          AND pfa.status IN (
+                              'eval', 'eval_passed', 'pa_pending',
+                              'pa_active', 'funded', 'payout_received'
+                          )
+                    ) followers ON TRUE
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
                 """)
             ).fetchall()
@@ -307,7 +338,15 @@ class StrategyExecutor:
                 daily_pnl=daily_pnl,
                 total_pnl=float(row.total_pnl or 0),
                 orphan_quarantined_at=row.orphan_quarantined_at,
+                # V4.1.28 (issue #102): copy-trade followers for divergence detection
+                follower_accounts=list(row.follower_accounts or []),
             )
+
+            if strat.follower_accounts:
+                log.info(
+                    "follower_accounts_loaded: strategy_id=%d sim=%s followers=%s",
+                    strat.id, strat.broker_account_name, strat.follower_accounts,
+                )
 
             # V4.1.16: Note orphan-quarantine state at startup.
             # The strategy-loop gate (search "orphan_quarantined") refuses new
@@ -993,6 +1032,14 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_rejection_alert_failed: %s", str(e))
+        # V4.1.28 (issue #102): persist for audit
+        self._record_rejection_event(
+            event_type="entry_rejection",
+            strategy_id=strategy.id,
+            sim_account=strategy.broker_account_name,
+            instrument=instrument,
+            reason=f"daily_rejection_count={count}",
+        )
 
     async def _notify_reconcile_mismatch(
         self,
@@ -1030,6 +1077,348 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_reconcile_mismatch_alert_failed: %s", str(e))
+        # V4.1.28 (issue #102): persist for audit
+        self._record_rejection_event(
+            event_type="position_mismatch",
+            strategy_id=strategy.id,
+            sim_account=strategy.broker_account_name,
+            instrument=instrument,
+            sim_pos=nt_pos,
+            follower_pos=None,
+            reason=f"db_pos={db_pos} nt_pos={nt_pos}",
+        )
+
+    # ------------------------------------------------------------------
+    # V4.1.28 (issue #102): Copy-trade follower divergence detection
+    #
+    # The V4.1.18 reconcile only sees the sim master account where the
+    # bracket was sent. Real prop-firm follower accounts (BX, TDFY, MFFU,
+    # LTE) receive copies via CrossTrade copy-trade and can have rejected
+    # stops/TPs that leave the follower open with no protective order
+    # (2026-04-29 Bulenox incident). The helpers below detect, alert, and
+    # optionally auto-flatten that divergence. Every alert path also writes
+    # an nt_rejection_events row for audit.
+    # ------------------------------------------------------------------
+
+    def _record_rejection_event(
+        self,
+        event_type: str,
+        strategy_id: Optional[int] = None,
+        sim_account: Optional[str] = None,
+        follower_account: Optional[str] = None,
+        instrument: Optional[str] = None,
+        sim_pos: Optional[int] = None,
+        follower_pos: Optional[int] = None,
+        reason: Optional[str] = None,
+        action_taken: Optional[str] = None,
+    ) -> None:
+        """V4.1.28: Best-effort audit row for rejection / divergence events.
+
+        Failures are caught and logged — never raised. The audit trail is
+        a nice-to-have for forensics; trading paths must never block on a
+        DB write to nt_rejection_events. If the table doesn't exist yet
+        (migration not applied), the INSERT fails and we just log.
+        """
+        from sqlalchemy import text
+        try:
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        INSERT INTO nt_rejection_events
+                            (strategy_id, sim_account, follower_account, instrument,
+                             event_type, sim_pos, follower_pos, reason, action_taken)
+                        VALUES
+                            (:strategy_id, :sim_account, :follower_account, :instrument,
+                             :event_type, :sim_pos, :follower_pos, :reason, :action_taken)
+                    """),
+                    {
+                        "strategy_id": strategy_id,
+                        "sim_account": sim_account,
+                        "follower_account": follower_account,
+                        "instrument": instrument,
+                        "event_type": event_type,
+                        "sim_pos": sim_pos,
+                        "follower_pos": follower_pos,
+                        "reason": reason,
+                        "action_taken": action_taken,
+                    },
+                )
+        except Exception as e:
+            log.warning(
+                "rejection_event_record_failed: event_type=%s strategy_id=%s error=%s",
+                event_type, strategy_id, str(e),
+            )
+
+    async def _check_follower_divergence(
+        self, strategy: "LiveStrategy"
+    ) -> list[tuple[str, int, int]]:
+        """V4.1.28 (issue #102): Detect follower position divergence from sim.
+
+        Returns a list of (follower_account, sim_pos, follower_pos) tuples
+        for every follower whose position disagrees with the sim master's
+        current_position. Empty list = no divergence (or no followers).
+
+        Anti-flap: requires TWO consecutive divergent reads ~3s apart before
+        reporting. Mirrors the V4.1.19 reconcile flat-confirmation pattern
+        (executor.py:reconcile_db_pos_not_on_ct) and prevents false alerts
+        from transient CT lag where the follower's mirror momentarily reports
+        stale state during the copy-trade replication window.
+
+        CT REST `/positions` is unfiltered (gotcha #22) — single fetch
+        returns positions for ALL accounts. We filter client-side per
+        follower. Errors are swallowed with log.warning so a transient CT
+        failure NEVER propagates into the bracket-send or reconcile paths.
+        """
+        if not strategy.follower_accounts or self.broker != "crosstrade":
+            return []
+
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        base_symbol = instrument.replace(".v.0", "")
+        sim_pos = strategy.current_position
+
+        async def _read_followers() -> dict[str, int]:
+            """Return {follower_account: net_pos} for this strategy's followers."""
+            try:
+                # Single unfiltered fetch — caller filters per-follower client-side.
+                positions = await self.ct_trader.get_positions()
+            except Exception as e:
+                log.warning(
+                    "follower_check_error: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+                return {}
+
+            by_follower: dict[str, int] = {acct: 0 for acct in strategy.follower_accounts}
+            for pos in positions:
+                if pos.account_name not in by_follower:
+                    continue
+                pos_inst = pos.instrument.replace(" ", "").split(" ")[0]
+                if pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst):
+                    by_follower[pos.account_name] += pos.net_pos
+            return by_follower
+
+        first_read = await _read_followers()
+        if not first_read:
+            return []
+
+        candidates = [
+            (acct, pos) for acct, pos in first_read.items() if pos != sim_pos
+        ]
+        if not candidates:
+            return []
+
+        # Anti-flap: reconfirm divergent followers after a short sleep.
+        await asyncio.sleep(3.0)
+        second_read = await _read_followers()
+        if not second_read:
+            # Couldn't reconfirm — be conservative, do not report. Next
+            # poll cycle will try again.
+            return []
+
+        divergences: list[tuple[str, int, int]] = []
+        # sim_pos may have changed during the 3s sleep — re-read for accuracy.
+        sim_pos = strategy.current_position
+        for acct, _first_pos in candidates:
+            second_pos = second_read.get(acct, 0)
+            if second_pos != sim_pos:
+                divergences.append((acct, sim_pos, second_pos))
+        return divergences
+
+    async def _handle_follower_divergences(
+        self,
+        strategy: "LiveStrategy",
+        divergences: list[tuple[str, int, int]],
+    ) -> None:
+        """V4.1.28: Per-follower alert + optional auto-flatten with dedup.
+
+        Dedup: 5-min window keyed (strategy_id, follower_account). Auto-flatten
+        is gated by ralph_auto_flatten_follower_divergence (default OFF) and
+        only fires when sim is flat AND follower is non-zero (no-stop risk).
+        Auto-flatten attempts share the same 300s dedup so we never spam
+        closeposition webhooks.
+        """
+        if not divergences:
+            return
+
+        from src.config import get_settings
+        settings = get_settings()
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        now_t = _time_mod.monotonic()
+
+        for follower, sim_pos, follower_pos in divergences:
+            key = (strategy.id, follower)
+            if now_t - self._last_follower_alert_sent.get(key, 0.0) <= 300:
+                continue
+            self._last_follower_alert_sent[key] = now_t
+
+            log.warning(
+                "follower_divergence: strategy_id=%d sim=%s follower=%s "
+                "instrument=%s sim_pos=%d follower_pos=%d",
+                strategy.id, strategy.broker_account_name, follower,
+                instrument, sim_pos, follower_pos,
+            )
+            asyncio.ensure_future(
+                self._notify_follower_divergence(
+                    strategy, follower, sim_pos, follower_pos
+                )
+            )
+
+            # Auto-flatten only when sim is flat (= no protective bracket
+            # could exist on the follower) and follower is open (= naked
+            # exposure on a real-money account).
+            if (
+                settings.ralph_auto_flatten_follower_divergence
+                and sim_pos == 0
+                and follower_pos != 0
+            ):
+                log.warning(
+                    "follower_emergency_flatten: strategy_id=%d follower=%s "
+                    "instrument=%s follower_pos=%d",
+                    strategy.id, follower, instrument, follower_pos,
+                )
+                action = "ct_closeposition_sent"
+                try:
+                    ok = await self.ct_trader.flatten_position(follower, instrument)
+                    if not ok:
+                        action = "ct_closeposition_failed"
+                except Exception as e:
+                    log.error(
+                        "follower_emergency_flatten_error: strategy_id=%d "
+                        "follower=%s error=%s",
+                        strategy.id, follower, str(e),
+                    )
+                    action = f"ct_closeposition_exception:{type(e).__name__}"
+                self._record_rejection_event(
+                    event_type="auto_flatten_attempt",
+                    strategy_id=strategy.id,
+                    sim_account=strategy.broker_account_name,
+                    follower_account=follower,
+                    instrument=instrument,
+                    sim_pos=sim_pos,
+                    follower_pos=follower_pos,
+                    reason="sim_flat_follower_open",
+                    action_taken=action,
+                )
+                asyncio.ensure_future(
+                    self._notify_auto_flatten(
+                        strategy, follower, follower_pos, action
+                    )
+                )
+
+    async def _notify_follower_divergence(
+        self,
+        strategy: "LiveStrategy",
+        follower_account: str,
+        sim_pos: int,
+        follower_pos: int,
+    ) -> None:
+        """V4.1.28: Telegram alert when copy-trade follower diverges from sim.
+
+        Uses CRITICAL severity tag when sim is flat but follower is open
+        (= no protective bracket on a real-money account). All other
+        divergences are flagged WARNING.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            self._record_rejection_event(
+                event_type="follower_divergence",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=follower_account,
+                instrument=strategy.live_instrument_id or strategy.instrument_id,
+                sim_pos=sim_pos,
+                follower_pos=follower_pos,
+                reason="sim_vs_follower_disagreement",
+                action_taken="alert_skipped_no_telegram",
+            )
+            return
+
+        strategy_name = self._strategy_names.get(
+            strategy.strategy_type_id, strategy.strategy_type_id
+        )
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        is_critical = sim_pos == 0 and follower_pos != 0
+        severity = "\U0001f6a8 <b>CRITICAL — Follower Has No Stop</b>" if is_critical else (
+            "⚠️ <b>Ralph Follower Divergence</b>"
+        )
+        recommend = (
+            "Sim is FLAT but follower is OPEN — likely protective stop rejected. "
+            "Manually flatten on broker NOW or set RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true."
+            if is_critical
+            else "Investigate broker: copy-trade may have missed a fill or rejected an order."
+        )
+        msg = (
+            f"{severity}\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Sim account: {strategy.broker_account_name}\n"
+            f"Follower account: {follower_account}\n"
+            f"Instrument: {instrument}\n"
+            f"Sim position: {sim_pos:+d}\n"
+            f"Follower position: {follower_pos:+d}\n\n"
+            f"{recommend}"
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except Exception as e:
+            log.warning("telegram_follower_divergence_alert_failed: %s", str(e))
+        self._record_rejection_event(
+            event_type="follower_divergence",
+            strategy_id=strategy.id,
+            sim_account=strategy.broker_account_name,
+            follower_account=follower_account,
+            instrument=instrument,
+            sim_pos=sim_pos,
+            follower_pos=follower_pos,
+            reason="sim_vs_follower_disagreement",
+            action_taken="telegram_sent",
+        )
+
+    async def _notify_auto_flatten(
+        self,
+        strategy: "LiveStrategy",
+        follower_account: str,
+        follower_pos: int,
+        action: str,
+    ) -> None:
+        """V4.1.28: Separate Telegram alert for auto-flatten attempts so the
+        operator sees that Ralph took an action, distinct from the divergence
+        alert that announced the underlying problem."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        instrument = strategy.live_instrument_id or strategy.instrument_id
+        result_label = "SENT" if action == "ct_closeposition_sent" else action.upper()
+        msg = (
+            "\U0001f6a8 <b>Ralph Auto-Flatten Triggered</b>\n\n"
+            f"Strategy id: {strategy.id}\n"
+            f"Follower account: {follower_account}\n"
+            f"Instrument: {instrument}\n"
+            f"Follower position: {follower_pos:+d}\n"
+            f"Action: {result_label}\n\n"
+            "Verify the follower account on broker UI — closeposition is fire-and-forget."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except Exception as e:
+            log.warning("telegram_auto_flatten_alert_failed: %s", str(e))
 
     async def _notify_ibkr_stuck(self, age_seconds: float, failures: int) -> None:
         """V4.1.10: Telegram alert when the IBKR feed has been disconnected
@@ -1958,7 +2347,35 @@ class StrategyExecutor:
                 self._consecutive_failures[strategy.id] = 0
             except Exception as e:
                 log.error("fast_poll_record_error: strategy_id=%d error=%s", strategy.id, str(e))
+            # V4.1.28 (issue #102): post-bracket follower divergence check.
+            # Schedule a separate task so the fast-poll fill detection can
+            # return immediately. The divergence helper has its own anti-flap
+            # 3s sleep + dedup, so firing twice (T+5s and T+15s) is safe.
+            if strategy.follower_accounts:
+                asyncio.create_task(
+                    self._post_bracket_follower_check(strategy)
+                )
             return
+
+    async def _post_bracket_follower_check(self, strategy: "LiveStrategy") -> None:
+        """V4.1.28 (issue #102): Two-shot follower divergence check after a sim
+        bracket fills. Fires at +5s and +15s relative to the calling fast-poll
+        tick. Each check wraps _check_follower_divergence (which itself
+        contains a 3s anti-flap reconfirm) and routes results through
+        _handle_follower_divergences for dedup + alert + optional auto-flatten.
+        Errors swallowed — never raise into the executor.
+        """
+        for delay in (5.0, 10.0):  # absolute T+5s, then T+15s
+            try:
+                await asyncio.sleep(delay)
+                divergences = await self._check_follower_divergence(strategy)
+                if divergences:
+                    await self._handle_follower_divergences(strategy, divergences)
+            except Exception as e:
+                log.warning(
+                    "post_bracket_follower_check_error: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
 
     def _try_nt_execution_recovery(self, pending: dict) -> bool:
         """V4.1.18: NT-execution-backed fill recovery for fast-SL race misses.
@@ -2753,6 +3170,24 @@ class StrategyExecutor:
                 )
                 strategy.current_position = nt_pos
                 self._save_strategy_state(strategy)
+
+        # V4.1.28 (issue #102): periodic follower divergence sweep. Reuses
+        # this 300s reconcile cadence rather than starting a separate timer.
+        # _check_follower_divergence skips strategies without followers, so
+        # the additional CT calls only fire for the (currently 6) prop-firm
+        # accounts. Errors are caught inside the helper.
+        for strategy in self.strategies:
+            if not strategy.follower_accounts:
+                continue
+            try:
+                divergences = await self._check_follower_divergence(strategy)
+                if divergences:
+                    await self._handle_follower_divergences(strategy, divergences)
+            except Exception as e:
+                log.warning(
+                    "follower_reconcile_error: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
 
         log.info("position_reconciliation_complete")
 

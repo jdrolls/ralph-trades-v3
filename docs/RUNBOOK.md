@@ -1471,3 +1471,127 @@ The executor sends Telegram notifications on every trade execution with:
 - Order status
 
 Config: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in engine/.env.
+
+## Silent Rejection Detection (V4.1.18 + V4.1.28, issue #102)
+
+Three layers detect silent NinjaTrader / CrossTrade order rejections that
+would otherwise leave Ralph blind to a position that can blow a real
+prop-firm account.
+
+### Layer 1 — Entry-rejection alerts (V4.1.18)
+
+When CrossTrade returns `Rejected` for a bracket-send, `_notify_rejection_alert`
+fires a Telegram alert on the **first rejection per day per strategy** (was 10+
+before V4.1.18). 30-min cooldown after 3 consecutive failures prevents runaway
+alert spam. Daily counter resets at session boundary.
+
+### Layer 2 — Sim-vs-DB position reconcile (V4.1.18)
+
+`_reconcile_positions()` runs every 300s during session hours. For each
+active strategy it queries CrossTrade `/positions` for the **sim master
+account** (the one Ralph sends brackets to) and compares net position to
+`live_strategies.current_position`. Mismatch → `_notify_reconcile_mismatch`
+Telegram alert (deduped 5 min per strategy). DB position auto-corrected
+on the next pass; orphan positions on the sim are flattened automatically.
+
+### Layer 3 — Sim-vs-Follower divergence (V4.1.28, NEW)
+
+The sim master and the real prop-firm follower account are independent
+failure domains. CrossTrade copy-trade replicates fills sim→follower, but
+if a fast market move causes the follower's protective stop to be rejected
+(e.g. the 2026-04-29 Bulenox incident: stop price below market), the sim
+gets stopped out cleanly while the real account stays open with no stop.
+
+`_check_follower_divergence` polls CT `/positions` (unfiltered, client-side
+filter per gotcha #22), compares each follower in
+`LiveStrategy.follower_accounts` to `strategy.current_position`, and
+requires 2 consecutive divergent reads ~3s apart before reporting (anti-flap).
+
+Two layers fire the check:
+- **Post-bracket fast-poll:** `_post_bracket_follower_check` runs at +5s
+  and +15s after every sim bracket fill (only for strategies with at
+  least one follower). Catches near-instant copy-trade rejections.
+- **Periodic reconcile:** appended to the end of the existing 300s
+  `_reconcile_positions()` loop. Catches steady-state divergence from
+  silent rejections of stops armed mid-position.
+
+Telegram alerts deduped 300s per `(strategy_id, follower_account)`.
+**CRITICAL** severity tag fires when sim is flat AND follower is non-zero
+(= naked exposure on a real-money account).
+
+### Optional — Auto-flatten on critical divergence
+
+`RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE` env var (default `false`). When
+`true`, the divergence handler calls `ct_trader.flatten_position(follower,
+instrument)` on the sim-flat / follower-open scenario only. Same 300s
+dedup applies so we never spam closeposition webhooks. Separate Telegram
+alert fires after the attempt so the operator sees Ralph took an action.
+
+**First deploy ships alert-only.** Flip the flag after at least one
+observed real divergence with correct alert + manual flatten outcome.
+
+```bash
+# Enable (after manual verification of the alert path)
+echo 'RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true' >> engine/.env
+sudo systemctl restart ralph-live
+```
+
+### Audit trail — `nt_rejection_events`
+
+All four alert paths write to `nt_rejection_events` for forensics. Failures
+to write are caught with `log.warning` — trading paths never block on
+audit writes. Migration: `engine/scripts/migrate_v4-1-28_rejection_events.sql`
+(idempotent — `information_schema` guard).
+
+```bash
+# Recent events by type (last 7 days)
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+SELECT event_type, COUNT(*) AS n, MAX(detected_at) AS last
+FROM nt_rejection_events
+WHERE detected_at > NOW() - INTERVAL '7 days'
+GROUP BY event_type ORDER BY n DESC;
+"
+
+# Drill down on follower divergences this session
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+SELECT strategy_id, sim_account, follower_account, instrument,
+       sim_pos, follower_pos, action_taken, detected_at
+FROM nt_rejection_events
+WHERE event_type = 'follower_divergence'
+  AND detected_at > NOW() - INTERVAL '24 hours'
+ORDER BY detected_at DESC;
+"
+
+# Auto-flatten attempts (review before re-enabling auto-flatten)
+PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+SELECT strategy_id, follower_account, instrument, follower_pos, action_taken, detected_at
+FROM nt_rejection_events
+WHERE event_type = 'auto_flatten_attempt'
+ORDER BY detected_at DESC LIMIT 50;
+"
+```
+
+### Manual override — flatten a follower yourself
+
+If a Layer-3 alert fires CRITICAL and auto-flatten is disabled, the
+fastest manual response is the CrossTrade `closeposition` webhook from
+the Ralph CLI:
+
+```bash
+ssh dora
+cd ~/live/ralph-trades-v3
+source engine/.venv/bin/activate
+python3 -c "
+import asyncio
+from src.crosstrade.auth import CrossTradeAuth
+from src.crosstrade.client import CrossTradeClient
+from src.crosstrade.trading import CrossTradeTrader
+async def main():
+    t = CrossTradeTrader(CrossTradeClient(CrossTradeAuth()))
+    ok = await t.flatten_position('BX103090-01', 'ES.v.0')  # ← edit account + instrument
+    print('flattened:', ok)
+asyncio.run(main())
+"
+```
+
+Always verify on the broker UI afterward — `closeposition` is fire-and-forget.
