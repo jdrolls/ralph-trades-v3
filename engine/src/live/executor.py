@@ -2166,7 +2166,12 @@ class StrategyExecutor:
             )
 
     async def _try_save_bracket_order_ids(self, strategy: "LiveStrategy", account_name: str) -> None:
-        """V4.1.19: Best-effort — query CT orders after bracket entry fill to record TP/SL order IDs.
+        """V4.1.31: Retry-aware bracket order ID capture (issue #166).
+
+        Retries the CrossTrade REST /orders query up to 3 attempts with 500ms
+        delay between each to cover the common race between bracket placement
+        and CT REST availability. Final failure logs at WARNING (was DEBUG) so
+        any downstream possibly_external misclassification is traceable.
 
         CrossTrade's webhook is fire-and-forget and returns no order IDs. After
         a bracket entry fills, we query the REST /orders endpoint and match the
@@ -2181,57 +2186,75 @@ class StrategyExecutor:
         instrument = strategy.live_instrument_id or strategy.instrument_id
         base_symbol = instrument.replace(".v.0", "")
 
-        try:
-            ct_orders = await self.ct_trader.get_orders(account_name)
-        except Exception as e:
-            log.warning("bracket_ids_fetch_failed: strategy_id=%d error=%s", strategy.id, str(e))
-            return
-
-        # V4.1.25 (issue #141): CrossTrade order IDs are 32-char hex UUID strings,
-        # not integers. Storing as str preserves them; live_positions.{stop,take_profit}_order_id
-        # are TEXT as of migrate_v4-1-25_text_order_ids.sql.
-        tp_id: Optional[str] = None
-        sl_id: Optional[str] = None
-        for o in ct_orders:
-            o_inst = o.get("instrument", "").replace(" ", "").split(" ")[0]
-            if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
-                continue
-            o_type = o.get("orderType", o.get("type", "")).lower()
-            o_id = o.get("orderId") or o.get("id")
-            if not o_id:
-                continue
-            if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
-                tp_id = str(o_id)
-            elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
-                sl_id = str(o_id)
-            if tp_id and sl_id:
-                break
-
-        if tp_id is None and sl_id is None:
-            log.debug("bracket_ids_not_found: strategy_id=%d — CT orders returned no matching Working orders", strategy.id)
-            return
-
-        try:
-            with get_db() as db:
-                db.execute(
-                    text("""
-                        UPDATE live_positions
-                        SET take_profit_order_id = :tp, stop_order_id = :sl
-                        WHERE id = (
-                            SELECT id FROM live_positions
-                            WHERE live_strategy_id = :sid AND closed_at IS NULL
-                            ORDER BY opened_at DESC
-                            LIMIT 1
-                        )
-                    """),
-                    {"tp": tp_id, "sl": sl_id, "sid": strategy.id},
+        for attempt in range(3):
+            try:
+                ct_orders = await self.ct_trader.get_orders(account_name)
+            except Exception as e:
+                if attempt < 2:
+                    log.debug(
+                        "bracket_ids_fetch_failed attempt %d: strategy_id=%d error=%s",
+                        attempt + 1, strategy.id, str(e),
+                    )
+                    await asyncio.sleep(0.5)
+                    continue
+                log.warning(
+                    "bracket_ids_not_found after 3 attempts: strategy_id=%d error=%s",
+                    strategy.id, str(e),
                 )
-            log.info(
-                "bracket_order_ids_saved: strategy_id=%d tp_order_id=%s sl_order_id=%s",
-                strategy.id, tp_id, sl_id,
-            )
-        except Exception as e:
-            log.warning("bracket_ids_save_failed: strategy_id=%d error=%s", strategy.id, str(e))
+                return
+
+            # V4.1.25 (issue #141): CrossTrade order IDs are 32-char hex UUID strings,
+            # not integers. Storing as str preserves them; live_positions.{stop,take_profit}_order_id
+            # are TEXT as of migrate_v4-1-25_text_order_ids.sql.
+            tp_id: Optional[str] = None
+            sl_id: Optional[str] = None
+            for o in ct_orders:
+                o_inst = o.get("instrument", "").replace(" ", "").split(" ")[0]
+                if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+                    continue
+                o_type = o.get("orderType", o.get("type", "")).lower()
+                o_id = o.get("orderId") or o.get("id")
+                if not o_id:
+                    continue
+                if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
+                    tp_id = str(o_id)
+                elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
+                    sl_id = str(o_id)
+                if tp_id and sl_id:
+                    break
+
+            if tp_id is None and sl_id is None:
+                if attempt < 2:
+                    await asyncio.sleep(0.5)
+                    continue
+                log.warning(
+                    "bracket_ids_not_found after 3 attempts: strategy_id=%d — CT orders returned no matching Working orders",
+                    strategy.id,
+                )
+                return
+
+            try:
+                with get_db() as db:
+                    db.execute(
+                        text("""
+                            UPDATE live_positions
+                            SET take_profit_order_id = :tp, stop_order_id = :sl
+                            WHERE id = (
+                                SELECT id FROM live_positions
+                                WHERE live_strategy_id = :sid AND closed_at IS NULL
+                                ORDER BY opened_at DESC
+                                LIMIT 1
+                            )
+                        """),
+                        {"tp": tp_id, "sl": sl_id, "sid": strategy.id},
+                    )
+                log.info(
+                    "bracket_order_ids_saved: strategy_id=%d tp_order_id=%s sl_order_id=%s",
+                    strategy.id, tp_id, sl_id,
+                )
+            except Exception as e:
+                log.warning("bracket_ids_save_failed: strategy_id=%d error=%s", strategy.id, str(e))
+            return
 
     async def _update_position_prices(self) -> None:
         """Update current prices and P&L for all open positions using IBKR market data."""
