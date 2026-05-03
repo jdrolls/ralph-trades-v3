@@ -10,7 +10,7 @@
 //          PATCH http://dora:4000/api/prop-farm/accounts/{id}/balance
 //          { "current_balance": <CashValue> }
 //
-//   2. SESSION LOG (#124): once at ~16:35 ET, walk SystemPerformance.AllTrades
+//   2. SESSION LOG (#124): once at ~16:35 ET, walk SystemPerformance.RealTimeTrades
 //      for the day and POST a per-account summary so PostMarketCheck has the
 //      NT-side ground truth without a manual export step.
 //
@@ -56,7 +56,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
