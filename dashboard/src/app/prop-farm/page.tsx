@@ -333,117 +333,243 @@ export default function PropFarmPage() {
 
       {/* Account Table */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                <SortableHeader label="Copy From (Sim)" field="sim_account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Copy To (Firm Account)" field="account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Firm" field="firm" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Size" field="account_size" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Strategy" field="strategy_type" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Instrument" field="instrument" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Status" field="status" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <SortableHeader label="Cost" field="eval_cost" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <th className="px-4 py-2">Balance</th>
-                <th className="px-4 py-2">Drawdown Left</th>
-                <SortableHeader label="Payouts" field="total_payouts" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-                <th className="px-4 py-2">Net P&L</th>
-                <SortableHeader label="Start" field="eval_start_date" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
-              </tr>
-            </thead>
-            <tbody>
-              {sortedAccounts.length === 0 ? (
-                <tr>
-                  <td colSpan={13} className="px-4 py-8 text-center text-ralph-muted">
-                    No prop farm accounts found. Add your first account to get started.
-                  </td>
+        <div className="hidden lg:block">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                  <SortableHeader label="Copy From (Sim)" field="sim_account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Copy To (Firm Account)" field="account_name" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Firm" field="firm" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Size" field="account_size" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Strategy" field="strategy_type" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Instrument" field="instrument" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Status" field="status" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <SortableHeader label="Cost" field="eval_cost" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <th className="px-4 py-2">Balance</th>
+                  <th className="px-4 py-2">Drawdown Left</th>
+                  <SortableHeader label="Payouts" field="total_payouts" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
+                  <th className="px-4 py-2">Net P&L</th>
+                  <SortableHeader label="Start" field="eval_start_date" sortField={sortField} sortOrder={sortOrder} onSort={handleSort} />
                 </tr>
-              ) : (
-                sortedAccounts.map((acct) => {
-                  const totalCost = (Number(acct.eval_cost) || 0) + (Number(acct.activation_cost) || 0);
-                  const netPnl = Number(acct.total_payouts) - totalCost;
-                  const pnlColor = netPnl > 0 ? 'text-ralph-success' : netPnl < 0 ? 'text-red-400' : 'text-ralph-muted';
+              </thead>
+              <tbody>
+                {sortedAccounts.length === 0 ? (
+                  <tr>
+                    <td colSpan={13} className="px-4 py-8 text-center text-ralph-muted">
+                      No prop farm accounts found. Add your first account to get started.
+                    </td>
+                  </tr>
+                ) : (
+                  sortedAccounts.map((acct) => {
+                    const totalCost = (Number(acct.eval_cost) || 0) + (Number(acct.activation_cost) || 0);
+                    const netPnl = Number(acct.total_payouts) - totalCost;
+                    const pnlColor = netPnl > 0 ? 'text-ralph-success' : netPnl < 0 ? 'text-red-400' : 'text-ralph-muted';
 
-                  return (
-                    <tr key={acct.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
-                        {acct.sim_account_name || <span className="text-ralph-muted">—</span>}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
-                        {acct.account_name || `#${acct.id}`}
-                      </td>
-                      <td className="px-4 py-2">
-                        <Badge text={acct.firm.toUpperCase()} colorClass={FIRM_COLORS[acct.firm] || ''} />
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text">
-                        ${acct.account_size.toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2">
-                        {acct.winner_id ? (
-                          <a href={`/explorer/${acct.winner_id}`} className="text-ralph-accent hover:underline">
-                            {acct.winner_name || acct.strategy_type || '-'}
-                          </a>
-                        ) : (
-                          <span className="text-ralph-muted">{acct.strategy_type || '-'}</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted">
-                        {acct.instrument || '-'}
-                      </td>
-                      <td className="px-4 py-2">
-                        <Badge text={formatStatus(acct.status)} colorClass={STATUS_COLORS[acct.status] || ''} />
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text">
-                        {totalCost > 0 ? `$${totalCost.toFixed(0)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2">
-                        <div className="flex items-center gap-2">
-                          <div>
-                            <div className="text-ralph-text">
-                              {acct.current_balance != null
-                                ? `$${Number(acct.current_balance).toLocaleString()}`
-                                : <span className="text-ralph-muted">—</span>}
-                            </div>
-                            {acct.balance_updated_at && (
-                              <div className="text-ralph-muted text-xs">
-                                {formatRelativeTime(acct.balance_updated_at)}
+                    return (
+                      <tr key={acct.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                        <td className="px-4 py-2 text-ralph-text font-mono text-xs">
+                          {acct.sim_account_name || <span className="text-ralph-muted">—</span>}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text font-mono text-xs">
+                          {acct.account_name || `#${acct.id}`}
+                        </td>
+                        <td className="px-4 py-2">
+                          <Badge text={acct.firm.toUpperCase()} colorClass={FIRM_COLORS[acct.firm] || ''} />
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text">
+                          ${acct.account_size.toLocaleString()}
+                        </td>
+                        <td className="px-4 py-2">
+                          {acct.winner_id ? (
+                            <a href={`/explorer/${acct.winner_id}`} className="text-ralph-accent hover:underline">
+                              {acct.winner_name || acct.strategy_type || '-'}
+                            </a>
+                          ) : (
+                            <span className="text-ralph-muted">{acct.strategy_type || '-'}</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted">
+                          {acct.instrument || '-'}
+                        </td>
+                        <td className="px-4 py-2">
+                          <Badge text={formatStatus(acct.status)} colorClass={STATUS_COLORS[acct.status] || ''} />
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text">
+                          {totalCost > 0 ? `$${totalCost.toFixed(0)}` : '-'}
+                        </td>
+                        <td className="px-4 py-2">
+                          <div className="flex items-center gap-2">
+                            <div>
+                              <div className="text-ralph-text">
+                                {acct.current_balance != null
+                                  ? `$${Number(acct.current_balance).toLocaleString()}`
+                                  : <span className="text-ralph-muted">—</span>}
                               </div>
-                            )}
+                              {acct.balance_updated_at && (
+                                <div className="text-ralph-muted text-xs">
+                                  {formatRelativeTime(acct.balance_updated_at)}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              onClick={() => handleBalanceUpdate(acct.id)}
+                              title="Update balance"
+                              className="text-ralph-muted hover:text-ralph-accent text-xs px-1"
+                            >
+                              ✎
+                            </button>
                           </div>
-                          <button
-                            onClick={() => handleBalanceUpdate(acct.id)}
-                            title="Update balance"
-                            className="text-ralph-muted hover:text-ralph-accent text-xs px-1"
-                          >
-                            ✎
-                          </button>
+                        </td>
+                        <td className="px-4 py-2">
+                          {acct.drawdown_remaining != null ? (
+                            <span className={`font-medium ${drawdownColor(Number(acct.drawdown_remaining))}`}>
+                              ${Number(acct.drawdown_remaining).toFixed(0)}
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text">
+                          {Number(acct.total_payouts) > 0 ? `$${Number(acct.total_payouts).toLocaleString()}` : '-'}
+                        </td>
+                        <td className={`px-4 py-2 font-medium ${pnlColor}`}>
+                          {totalCost > 0 ? `${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(0)}` : '-'}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted">
+                          {acct.eval_start_date ? new Date(acct.eval_start_date).toLocaleDateString() : '-'}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="lg:hidden">
+          {sortedAccounts.length === 0 ? (
+            <div className="px-4 py-8 text-center text-ralph-muted">
+              No prop farm accounts found. Add your first account to get started.
+            </div>
+          ) : (
+            <div className="divide-y divide-ralph-border">
+              {sortedAccounts.map((acct) => {
+                const totalCost = (Number(acct.eval_cost) || 0) + (Number(acct.activation_cost) || 0);
+                const netPnl = Number(acct.total_payouts) - totalCost;
+                const pnlColor = netPnl > 0 ? 'text-ralph-success' : netPnl < 0 ? 'text-red-400' : 'text-ralph-muted';
+
+                return (
+                  <div key={acct.id} className="p-4">
+                    <div className="flex items-start justify-between gap-3 mb-2">
+                      <div className="text-ralph-text font-mono text-sm font-medium">
+                        {acct.account_name || `#${acct.id}`}
+                      </div>
+                      <Badge text={formatStatus(acct.status)} colorClass={STATUS_COLORS[acct.status] || ''} />
+                    </div>
+                    <div className="flex items-center gap-2 mb-3">
+                      <Badge text={acct.firm.toUpperCase()} colorClass={FIRM_COLORS[acct.firm] || ''} />
+                      <span className="text-ralph-muted text-xs">${acct.account_size.toLocaleString()}</span>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Copy To</div>
+                        <div className="text-sm min-w-0 break-words text-right font-mono text-xs">
+                          {acct.account_name || `#${acct.id}`}
                         </div>
-                      </td>
-                      <td className="px-4 py-2">
-                        {acct.drawdown_remaining != null ? (
-                          <span className={`font-medium ${drawdownColor(Number(acct.drawdown_remaining))}`}>
-                            ${Number(acct.drawdown_remaining).toFixed(0)}
-                          </span>
-                        ) : (
-                          <span className="text-ralph-muted">—</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text">
-                        {Number(acct.total_payouts) > 0 ? `$${Number(acct.total_payouts).toLocaleString()}` : '-'}
-                      </td>
-                      <td className={`px-4 py-2 font-medium ${pnlColor}`}>
-                        {totalCost > 0 ? `${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(0)}` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted">
-                        {acct.eval_start_date ? new Date(acct.eval_start_date).toLocaleDateString() : '-'}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Copy From</div>
+                        <div className="text-sm min-w-0 break-words text-right font-mono text-xs">
+                          {acct.sim_account_name || <span className="text-ralph-muted">—</span>}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Strategy</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          {acct.winner_id ? (
+                            <a href={`/explorer/${acct.winner_id}`} className="text-ralph-accent hover:underline">
+                              {acct.winner_name || acct.strategy_type || '-'}
+                            </a>
+                          ) : (
+                            <span className="text-ralph-muted">{acct.strategy_type || '-'}</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Instrument</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-muted">{acct.instrument || '-'}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Cost</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-text">{totalCost > 0 ? `$${totalCost.toFixed(0)}` : '-'}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Balance</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            <div>
+                              <div className="text-ralph-text">
+                                {acct.current_balance != null
+                                  ? `$${Number(acct.current_balance).toLocaleString()}`
+                                  : <span className="text-ralph-muted">—</span>}
+                              </div>
+                              {acct.balance_updated_at && (
+                                <div className="text-ralph-muted text-xs">
+                                  {formatRelativeTime(acct.balance_updated_at)}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              onClick={() => handleBalanceUpdate(acct.id)}
+                              title="Update balance"
+                              className="text-ralph-muted hover:text-ralph-accent text-xs px-1"
+                            >
+                              ✎
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Drawdown Left</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          {acct.drawdown_remaining != null ? (
+                            <span className={`font-medium ${drawdownColor(Number(acct.drawdown_remaining))}`}>
+                              ${Number(acct.drawdown_remaining).toFixed(0)}
+                            </span>
+                          ) : (
+                            <span className="text-ralph-muted">—</span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Payouts</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-text">{Number(acct.total_payouts) > 0 ? `$${Number(acct.total_payouts).toLocaleString()}` : '-'}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Net P&amp;L</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className={`font-medium ${pnlColor}`}>{totalCost > 0 ? `${netPnl >= 0 ? '+' : ''}$${netPnl.toFixed(0)}` : '-'}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Start</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-muted">{acct.eval_start_date ? new Date(acct.eval_start_date).toLocaleDateString() : '-'}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -456,51 +582,93 @@ export default function PropFarmPage() {
           </span>
         </div>
         <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                  <th className="px-4 py-2">Date</th>
-                  <th className="px-4 py-2">Firm</th>
-                  <th className="px-4 py-2">Account</th>
-                  <th className="px-4 py-2">Amount</th>
-                  <th className="px-4 py-2">Processing Days</th>
-                  <th className="px-4 py-2">Notes</th>
-                </tr>
-              </thead>
-              <tbody>
-                {payouts.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-ralph-muted">
-                      No payouts recorded yet. Click &quot;Add Payout&quot; to log one.
-                    </td>
+          <div className="hidden lg:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                    <th className="px-4 py-2">Date</th>
+                    <th className="px-4 py-2">Firm</th>
+                    <th className="px-4 py-2">Account</th>
+                    <th className="px-4 py-2">Amount</th>
+                    <th className="px-4 py-2">Processing Days</th>
+                    <th className="px-4 py-2">Notes</th>
                   </tr>
-                ) : (
-                  payouts.map((p) => (
-                    <tr key={p.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
-                      <td className="px-4 py-2 text-ralph-text">
-                        {new Date(p.payout_date).toLocaleDateString()}
-                      </td>
-                      <td className="px-4 py-2">
-                        <Badge text={p.firm.toUpperCase()} colorClass={FIRM_COLORS[p.firm] || ''} />
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text font-mono text-xs">
-                        {p.account_name || `#${p.account_id}`}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-success font-medium">
-                        ${Number(p.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted">
-                        {p.processing_days != null ? `${p.processing_days}d` : '-'}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted text-xs max-w-md truncate">
-                        {p.notes || '-'}
+                </thead>
+                <tbody>
+                  {payouts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-ralph-muted">
+                        No payouts recorded yet. Click &quot;Add Payout&quot; to log one.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    payouts.map((p) => (
+                      <tr key={p.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50">
+                        <td className="px-4 py-2 text-ralph-text">
+                          {new Date(p.payout_date).toLocaleDateString()}
+                        </td>
+                        <td className="px-4 py-2">
+                          <Badge text={p.firm.toUpperCase()} colorClass={FIRM_COLORS[p.firm] || ''} />
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text font-mono text-xs">
+                          {p.account_name || `#${p.account_id}`}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-success font-medium">
+                          ${Number(p.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted">
+                          {p.processing_days != null ? `${p.processing_days}d` : '-'}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted text-xs max-w-md truncate">
+                          {p.notes || '-'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="lg:hidden">
+            {payouts.length === 0 ? (
+              <div className="px-4 py-8 text-center text-ralph-muted">
+                No payouts recorded yet. Click &quot;Add Payout&quot; to log one.
+              </div>
+            ) : (
+              <div className="divide-y divide-ralph-border">
+                {payouts.map((p) => (
+                  <div key={p.id} className="p-4">
+                    <div className="flex items-start justify-between gap-3 mb-2">
+                      <div className="text-base font-semibold text-ralph-success">
+                        ${Number(p.amount).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                      <div className="text-sm text-ralph-text">
+                        {new Date(p.payout_date).toLocaleDateString()}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 mb-3">
+                      <Badge text={p.firm.toUpperCase()} colorClass={FIRM_COLORS[p.firm] || ''} />
+                      <span className="text-ralph-text font-mono text-xs">{p.account_name || `#${p.account_id}`}</span>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Processing Days</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-muted">{p.processing_days != null ? `${p.processing_days}d` : '-'}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Notes</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-muted text-xs whitespace-pre-wrap">{p.notes || '-'}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -514,41 +682,79 @@ export default function PropFarmPage() {
           </span>
         </div>
         <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-ralph-muted border-b border-ralph-border">
-                  <th className="px-4 py-2">Date</th>
-                  <th className="px-4 py-2">Accounts</th>
-                  <th className="px-4 py-2">Spent</th>
-                  <th className="px-4 py-2">Rationale</th>
-                </tr>
-              </thead>
-              <tbody>
-                {decisions.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} className="px-4 py-8 text-center text-ralph-muted">
-                      No decisions logged yet. Click &quot;Add Decision&quot; to log one.
-                    </td>
+          <div className="hidden lg:block">
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="text-left text-ralph-muted border-b border-ralph-border">
+                    <th className="px-4 py-2">Date</th>
+                    <th className="px-4 py-2">Accounts</th>
+                    <th className="px-4 py-2">Spent</th>
+                    <th className="px-4 py-2">Rationale</th>
                   </tr>
-                ) : (
-                  decisions.map((d) => (
-                    <tr key={d.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 align-top">
-                      <td className="px-4 py-2 text-ralph-text">
-                        {new Date(d.decision_date).toLocaleDateString()}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-text">{d.accounts_purchased}</td>
-                      <td className="px-4 py-2 text-ralph-text">
-                        ${Number(d.total_spent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                      </td>
-                      <td className="px-4 py-2 text-ralph-muted text-xs whitespace-pre-wrap max-w-2xl">
-                        {d.rationale || '-'}
+                </thead>
+                <tbody>
+                  {decisions.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-4 py-8 text-center text-ralph-muted">
+                        No decisions logged yet. Click &quot;Add Decision&quot; to log one.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    decisions.map((d) => (
+                      <tr key={d.id} className="border-b border-ralph-border/50 hover:bg-ralph-bg/50 align-top">
+                        <td className="px-4 py-2 text-ralph-text">
+                          {new Date(d.decision_date).toLocaleDateString()}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-text">{d.accounts_purchased}</td>
+                        <td className="px-4 py-2 text-ralph-text">
+                          ${Number(d.total_spent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </td>
+                        <td className="px-4 py-2 text-ralph-muted text-xs whitespace-pre-wrap max-w-2xl">
+                          {d.rationale || '-'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div className="lg:hidden">
+            {decisions.length === 0 ? (
+              <div className="px-4 py-8 text-center text-ralph-muted">
+                No decisions logged yet. Click &quot;Add Decision&quot; to log one.
+              </div>
+            ) : (
+              <div className="divide-y divide-ralph-border">
+                {decisions.map((d) => (
+                  <div key={d.id} className="p-4">
+                    <div className="flex items-start justify-between gap-3 mb-3">
+                      <div className="text-sm text-ralph-text font-medium">
+                        {new Date(d.decision_date).toLocaleDateString()}
+                      </div>
+                      <div className="text-sm text-ralph-text font-medium">
+                        ${Number(d.total_spent).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Accounts</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-text">{d.accounts_purchased}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Rationale</div>
+                        <div className="text-sm min-w-0 break-words text-right">
+                          <span className="text-ralph-muted text-xs whitespace-pre-wrap break-words max-w-full">{d.rationale || '-'}</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>

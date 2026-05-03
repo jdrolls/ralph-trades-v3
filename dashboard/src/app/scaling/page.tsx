@@ -235,57 +235,110 @@ export default function ScalingPage() {
             Avg days from <code>winner_firm_scores</code> (eval_score ≥ 80) where available.
           </p>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-ralph-bg text-ralph-muted text-xs uppercase">
-              <tr>
-                <th className="px-4 py-2 text-left">Firm</th>
-                <th className="px-4 py-2 text-right">Size</th>
-                <th className="px-4 py-2 text-right">Eval Cost</th>
-                <th className="px-4 py-2 text-center">Cycle</th>
-                <th className="px-4 py-2 text-right">Activation</th>
-                <th className="px-4 py-2 text-right">Avg Days</th>
-                <th className="px-4 py-2 text-right">Months</th>
-                <th className="px-4 py-2 text-right">Cost to Funded</th>
-              </tr>
-            </thead>
-            <tbody>
-              {[...scenarios]
-                .sort((a, b) => a.cost_to_funded - b.cost_to_funded)
-                .map((s) => (
-                <tr key={`${s.firm}-${s.account_size}`} className="border-t border-ralph-border hover:bg-ralph-bg">
-                  <td className="px-4 py-2"><FirmBadge firm={s.firm} /></td>
-                  <td className="px-4 py-2 text-right text-ralph-text">${(s.account_size / 1000).toFixed(0)}K</td>
-                  <td className="px-4 py-2 text-right text-ralph-text">
-                    {fmtUSD(s.eval_cost)}
-                    {promo && s.promo_eval_cost && (
-                      <span className="text-xs text-ralph-muted ml-1">
-                        (promo, list {fmtUSD(s.eval_cost_list)})
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-2 text-center text-ralph-muted text-xs">
-                    {s.is_monthly ? 'monthly' : 'one-time'}
-                  </td>
-                  <td className="px-4 py-2 text-right text-ralph-text">
-                    {s.activation_fee > 0 ? fmtUSD(s.activation_fee) : '—'}
-                  </td>
-                  <td className="px-4 py-2 text-right text-ralph-text">
-                    {s.avg_eval_days.toFixed(1)}
-                    <span className="text-xs text-ralph-muted ml-1">
-                      {s.avg_days_source === 'winner_firm_scores'
-                        ? `(n=${s.scored_count})`
-                        : '(est)'}
-                    </span>
-                  </td>
-                  <td className="px-4 py-2 text-right text-ralph-text">{s.months_to_funded}</td>
-                  <td className="px-4 py-2 text-right font-bold text-ralph-text">
-                    {fmtUSD(s.cost_to_funded)}
-                  </td>
+        <div className="hidden lg:block">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-ralph-bg text-ralph-muted text-xs uppercase">
+                <tr>
+                  <th className="px-4 py-2 text-left">Firm</th>
+                  <th className="px-4 py-2 text-right">Size</th>
+                  <th className="px-4 py-2 text-right">Eval Cost</th>
+                  <th className="px-4 py-2 text-center">Cycle</th>
+                  <th className="px-4 py-2 text-right">Activation</th>
+                  <th className="px-4 py-2 text-right">Avg Days</th>
+                  <th className="px-4 py-2 text-right">Months</th>
+                  <th className="px-4 py-2 text-right">Cost to Funded</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {[...scenarios]
+                  .sort((a, b) => a.cost_to_funded - b.cost_to_funded)
+                  .map((s) => (
+                  <tr key={`${s.firm}-${s.account_size}`} className="border-t border-ralph-border hover:bg-ralph-bg">
+                    <td className="px-4 py-2"><FirmBadge firm={s.firm} /></td>
+                    <td className="px-4 py-2 text-right text-ralph-text">${(s.account_size / 1000).toFixed(0)}K</td>
+                    <td className="px-4 py-2 text-right text-ralph-text">
+                      {fmtUSD(s.eval_cost)}
+                      {promo && s.promo_eval_cost && (
+                        <span className="text-xs text-ralph-muted ml-1">
+                          (promo, list {fmtUSD(s.eval_cost_list)})
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-2 text-center text-ralph-muted text-xs">
+                      {s.is_monthly ? 'monthly' : 'one-time'}
+                    </td>
+                    <td className="px-4 py-2 text-right text-ralph-text">
+                      {s.activation_fee > 0 ? fmtUSD(s.activation_fee) : '—'}
+                    </td>
+                    <td className="px-4 py-2 text-right text-ralph-text">
+                      {s.avg_eval_days.toFixed(1)}
+                      <span className="text-xs text-ralph-muted ml-1">
+                        {s.avg_days_source === 'winner_firm_scores'
+                          ? `(n=${s.scored_count})`
+                          : '(est)'}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2 text-right text-ralph-text">{s.months_to_funded}</td>
+                    <td className="px-4 py-2 text-right font-bold text-ralph-text">
+                      {fmtUSD(s.cost_to_funded)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div className="lg:hidden divide-y divide-ralph-border">
+          {[...scenarios]
+            .sort((a, b) => a.cost_to_funded - b.cost_to_funded)
+            .map((s) => (
+              <div key={`${s.firm}-${s.account_size}`} className="p-4">
+                <div className="flex items-start justify-between gap-3 mb-3">
+                  <FirmBadge firm={s.firm} />
+                  <div className="text-right text-xs text-ralph-muted">
+                    ${(s.account_size / 1000).toFixed(0)}K · {s.is_monthly ? 'monthly' : 'one-time'}
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Eval Cost</div>
+                    <div className="text-sm min-w-0 break-words text-right">
+                      <div className="text-ralph-text">
+                        {fmtUSD(s.eval_cost)}
+                        {promo && s.promo_eval_cost && (
+                          <span className="text-xs text-ralph-muted ml-1">(promo, list {fmtUSD(s.eval_cost_list)})</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Activation</div>
+                    <div className="text-sm min-w-0 break-words text-right">
+                      <span className="text-ralph-text">{s.activation_fee > 0 ? fmtUSD(s.activation_fee) : '—'}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Avg Days</div>
+                    <div className="text-sm min-w-0 break-words text-right">
+                      <div className="text-ralph-text">
+                        {s.avg_eval_days.toFixed(1)} <span className="text-xs text-ralph-muted ml-1">{s.avg_days_source === 'winner_firm_scores' ? `(n=${s.scored_count})` : '(est)'}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Months</div>
+                    <div className="text-sm min-w-0 break-words text-right">
+                      <span className="text-ralph-text">{s.months_to_funded}</span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-3 mt-4 pt-3 border-t border-ralph-border">
+                  <div className="text-xs uppercase tracking-wider text-ralph-muted">Cost to Funded</div>
+                  <div className="text-lg font-bold text-ralph-text">{fmtUSD(s.cost_to_funded)}</div>
+                </div>
+              </div>
+            ))}
         </div>
       </div>
 
@@ -347,31 +400,65 @@ export default function ScalingPage() {
                 {fmtUSD(Math.min(...scenarios.map((s) => s.cost_to_funded)))}.
               </div>
             ) : (
-              <table className="w-full text-sm">
-                <thead className="bg-ralph-bg text-ralph-muted text-xs uppercase">
-                  <tr>
-                    <th className="px-4 py-2 text-left">#</th>
-                    <th className="px-4 py-2 text-left">Firm</th>
-                    <th className="px-4 py-2 text-right">Size</th>
-                    <th className="px-4 py-2 text-right">Avg Days</th>
-                    <th className="px-4 py-2 text-right">Cost</th>
-                  </tr>
-                </thead>
-                <tbody>
+              <>
+                <div className="hidden lg:block">
+                  <table className="w-full text-sm">
+                    <thead className="bg-ralph-bg text-ralph-muted text-xs uppercase">
+                      <tr>
+                        <th className="px-4 py-2 text-left">#</th>
+                        <th className="px-4 py-2 text-left">Firm</th>
+                        <th className="px-4 py-2 text-right">Size</th>
+                        <th className="px-4 py-2 text-right">Avg Days</th>
+                        <th className="px-4 py-2 text-right">Cost</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {optimize.picks.map((p, i) => (
+                        <tr
+                          key={`${i}-${p.firm}-${p.account_size}`}
+                          className="border-t border-ralph-border"
+                        >
+                          <td className="px-4 py-2 text-ralph-muted">{i + 1}</td>
+                          <td className="px-4 py-2"><FirmBadge firm={p.firm} /></td>
+                          <td className="px-4 py-2 text-right">${(p.account_size / 1000).toFixed(0)}K</td>
+                          <td className="px-4 py-2 text-right">{p.avg_eval_days.toFixed(1)}</td>
+                          <td className="px-4 py-2 text-right font-medium">{fmtUSD(p.cost)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="lg:hidden divide-y divide-ralph-border bg-ralph-bg/40 rounded">
                   {optimize.picks.map((p, i) => (
-                    <tr
-                      key={`${i}-${p.firm}-${p.account_size}`}
-                      className="border-t border-ralph-border"
-                    >
-                      <td className="px-4 py-2 text-ralph-muted">{i + 1}</td>
-                      <td className="px-4 py-2"><FirmBadge firm={p.firm} /></td>
-                      <td className="px-4 py-2 text-right">${(p.account_size / 1000).toFixed(0)}K</td>
-                      <td className="px-4 py-2 text-right">{p.avg_eval_days.toFixed(1)}</td>
-                      <td className="px-4 py-2 text-right font-medium">{fmtUSD(p.cost)}</td>
-                    </tr>
+                    <div key={`${i}-${p.firm}-${p.account_size}`} className="p-3">
+                      <div className="flex items-center gap-2 mb-2">
+                        <span className="text-ralph-muted text-xs font-mono">#{i + 1}</span>
+                        <FirmBadge firm={p.firm} />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Size</div>
+                          <div className="text-sm min-w-0 break-words text-right">
+                            <span className="text-ralph-text">${(p.account_size / 1000).toFixed(0)}K</span>
+                          </div>
+                        </div>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Avg Days</div>
+                          <div className="text-sm min-w-0 break-words text-right">
+                            <span className="text-ralph-text">{p.avg_eval_days.toFixed(1)}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">Cost</div>
+                          <div className="text-sm min-w-0 break-words text-right">
+                            <span className="text-ralph-text font-medium">{fmtUSD(p.cost)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+              </>
             )}
 
             <p className="text-ralph-muted text-xs italic">{optimize.note}</p>
