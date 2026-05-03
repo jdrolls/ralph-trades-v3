@@ -4,9 +4,18 @@
  * Has mutations (enable/disable/PATCH/flatten/POST accounts). Bearer-auth attached.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+
+// Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
+// session summary at session close; payloads merged into one file per day
+// at engine/data/nt_logs/YYYYMMDD.json. Path overridable for tests / non-VPS
+// runs. Default resolves relative to the api/ working dir.
+const NT_LOGS_DIR =
+  process.env.RALPH_NT_LOGS_DIR ?? path.resolve(process.cwd(), '../engine/data/nt_logs');
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -658,6 +667,91 @@ router.get('/api/live/winners-available', async (c) => {
     ORDER BY r.optimization_score DESC
   `;
   return c.json(winners);
+});
+
+// POST /api/live/nt-session-log — Issue #124
+// Receives per-account session summary from the RalphAccountSync NinjaScript
+// add-on at session close. Merges by account into one file per day:
+//   {NT_LOGS_DIR}/{YYYYMMDD}.json
+//
+// Atomic: writes to a sibling .tmp.* and renames, so PostMarketCheck never
+// reads a half-written file if it races the POST. Last-write-wins per account
+// — defensive against accidental double-fire from NT.
+router.post('/api/live/nt-session-log', async (c) => {
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: 'invalid json body' }, 400);
+  }
+  const { session_date, account, firm, trades, session_pnl, session_trades } = body as {
+    session_date?: string;
+    account?: string;
+    firm?: string;
+    trades?: unknown;
+    session_pnl?: number;
+    session_trades?: number;
+  };
+
+  if (!session_date || !account) {
+    return c.json({ error: 'session_date and account are required' }, 400);
+  }
+  // Strict YYYY-MM-DD; the value becomes part of the on-disk filename so
+  // anything else (path components, traversal) must be rejected here.
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(session_date)) {
+    return c.json({ error: 'session_date must be YYYY-MM-DD' }, 400);
+  }
+  if (!Array.isArray(trades)) {
+    return c.json({ error: 'trades must be an array' }, 400);
+  }
+
+  const fileBase = session_date.replace(/-/g, '');
+  const filePath = path.join(NT_LOGS_DIR, `${fileBase}.json`);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+
+  fs.mkdirSync(NT_LOGS_DIR, { recursive: true });
+
+  type AccountEntry = {
+    firm: string | null;
+    trades: unknown[];
+    session_pnl: number | null;
+    session_trades: number;
+    received_at: string;
+  };
+  type Aggregate = { session_date: string; accounts: Record<string, AccountEntry> };
+
+  let aggregate: Aggregate = { session_date, accounts: {} };
+  if (fs.existsSync(filePath)) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      if (existing && typeof existing === 'object' && existing.accounts && typeof existing.accounts === 'object') {
+        aggregate = existing as Aggregate;
+        // session_date in file is the source of truth; if a stale file exists
+        // for a different date with the same name (impossible by construction
+        // but defensive), prefer the incoming date.
+        aggregate.session_date = session_date;
+      }
+    } catch {
+      // Corrupt file → overwrite. The fresh POST is the source of truth.
+    }
+  }
+
+  aggregate.accounts[account] = {
+    firm: firm ?? null,
+    trades: trades as unknown[],
+    session_pnl: typeof session_pnl === 'number' ? session_pnl : null,
+    session_trades: typeof session_trades === 'number' ? session_trades : (trades as unknown[]).length,
+    received_at: new Date().toISOString(),
+  };
+
+  fs.writeFileSync(tmpPath, JSON.stringify(aggregate, null, 2));
+  fs.renameSync(tmpPath, filePath);
+
+  return c.json({
+    status: 'stored',
+    file: filePath,
+    account,
+    session_date,
+    trade_count: (trades as unknown[]).length,
+  });
 });
 
 export default router;
