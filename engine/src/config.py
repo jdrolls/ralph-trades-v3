@@ -228,6 +228,12 @@ class Settings(BaseSettings):
     ralph_live_max_global_positions: int = Field(default=10)
     ralph_live_global_daily_loss_limit: float = Field(default=5000)
 
+    # V4.1.28 (issue #102): Auto-flatten copy-trade follower when sim is flat
+    # but follower still holds a position (= no protective order). Default OFF
+    # — first deploy ships alert-only; flip after one observed real divergence
+    # with correct alert + manual flatten outcome.
+    ralph_auto_flatten_follower_divergence: bool = Field(default=False)
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
