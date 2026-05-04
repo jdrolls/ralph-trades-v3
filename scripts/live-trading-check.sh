@@ -279,15 +279,29 @@ if [[ "${RUNS_1H:-0}" -lt 10 && "$ENGINE_ACTIVE" == "active" ]]; then
 fi
 
 # ============================================================
-# 7b. Historical data freshness (V4.1.9 / updated #129)
+# 7b. Historical data freshness (V4.1.9 / updated #129, #174)
 # ============================================================
-# Check ALL parquet files in the cache (not just live-instrument subset).
-# A stale cache disables the post-market audit and biases engine discovery.
-# Threshold lowered to 3 days (Friday 22:00 UTC backfill + Monday 12:00 UTC
+# Check parquet files for active instruments only. Inactive instruments
+# (active=false in DB) are excluded — their stale cache is expected and
+# intentional (e.g. no IBKR subscription, or deliberately disabled).
+# Threshold: 3 days (Friday 22:00 UTC backfill + Monday 12:00 UTC
 # health check = ~2.5 days max gap, so 3 days avoids false positives).
 STALE_DATA_DETAIL=""
 STALE_DATA_COUNT=0
 DATA_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
+
+# Build set of inactive instrument base symbols from DB (fail-open: empty = check all).
+# DB IDs may include a version suffix (e.g. "SIL.v.0") — extract base symbol before the first dot.
+INACTIVE_SYMS=""
+INACTIVE_SYMS=$(psql $DB_ARGS -c \
+    "SELECT UPPER(SPLIT_PART(id, '.', 1)) FROM instruments WHERE active = false" \
+    2>/dev/null | grep -v '^$' | tr '\n' '|' | sed 's/|$//') || INACTIVE_SYMS=""
+
+is_inactive() {
+    local sym="$1"
+    [[ -n "$INACTIVE_SYMS" ]] && echo "$sym" | grep -qiE "^(${INACTIVE_SYMS})$"
+}
+
 if [[ -d "$DATA_CACHE_DIR" ]]; then
     STALE_THRESHOLD_DAYS=3
     NOW_EPOCH=$(date +%s)
@@ -296,6 +310,8 @@ if [[ -d "$DATA_CACHE_DIR" ]]; then
     for PARQUET_FILE in "$DATA_CACHE_DIR"/*_stitched.parquet; do
         [[ -f "$PARQUET_FILE" ]] || continue
         sym=$(basename "$PARQUET_FILE" "_stitched.parquet")
+        # Skip parquets for inactive instruments — stale cache is expected for them.
+        is_inactive "$sym" && continue
         FILE_MTIME=$(stat -c %Y "$PARQUET_FILE" 2>/dev/null || stat -f %m "$PARQUET_FILE" 2>/dev/null || echo "0")
         FILE_MTIME="${FILE_MTIME:-0}"
         if (( FILE_MTIME < STALE_EPOCH )); then

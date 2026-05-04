@@ -129,10 +129,11 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     # Agriculture
     "ZC": ("ZC", "CBOT"),
     "ZS": ("ZS", "CBOT"),
+    # ZW/ZM/ZL returning no_data from IBKR as of 2026-05-04 — see issue #174 (subscription/roll investigation)
     "ZW": ("ZW", "CBOT"),
     "ZM": ("ZM", "CBOT"),
     "ZL": ("ZL", "CBOT"),
-    # Crypto
+    # Crypto / other — MBT/MET returning no_data from IBKR as of 2026-05-04 — see issue #174
     "MBT": ("MBT", "CME"),
     "MET": ("MET", "CME"),
 }
@@ -516,9 +517,19 @@ async def run_backfill(
         log.warning(msg)
         send_telegram_alert(msg)
 
-    # Re-enable instruments if requested
+    # Re-enable instruments if requested — only those that successfully received data.
+    # Instruments returning no_data remain disabled so stale-cache alerts don't cycle weekly.
     if reenable:
-        reenable_instruments(reenable)
+        success_base_syms = {get_base_symbol(k) for k, v in results.items() if v.get("status") == "ok"}
+        reenable_success = [r for r in reenable if r.split(".")[0].upper() in success_base_syms]
+        skipped_reenable = [r for r in reenable if r not in reenable_success]
+        if skipped_reenable:
+            log.warning(
+                f"Skipping re-enable for {skipped_reenable} — backfill returned no_data. "
+                f"Investigate IBKR subscription/availability before re-enabling."
+            )
+        if reenable_success:
+            reenable_instruments(reenable_success)
 
     # Restart engine if requested
     if do_restart:
