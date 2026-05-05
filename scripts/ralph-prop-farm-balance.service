@@ -1,0 +1,25 @@
+[Unit]
+Description=Ralph daily prop farm balance auto-update
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
+# can silently fail to expose POSTGRES_*/TELEGRAM_* to child processes.
+Environment=POSTGRES_HOST=
+Environment=POSTGRES_PORT=
+Environment=POSTGRES_USER=
+Environment=POSTGRES_PASSWORD=
+Environment=POSTGRES_DB=
+Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+Environment=TELEGRAM_BOT_TOKEN=
+Environment=TELEGRAM_CHAT_ID=
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/update_prop_farm_balances.py
+TimeoutStartSec=300
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

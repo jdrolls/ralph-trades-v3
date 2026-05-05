@@ -54,6 +54,17 @@ function formatRelativeTime(dateStr: string | null | undefined): string {
   return `${days}d ago`;
 }
 
+// True when balance_updated_at is older than 24 hours. Used to amber-color
+// the relative-time label on the prop-farm dashboard so stale balances are
+// visually distinct from fresh ones written by the Mon–Fri 20:05 UTC cron
+// (scripts/update_prop_farm_balances.py, issue #177).
+function isBalanceStale(dateStr: string | null | undefined): boolean {
+  if (!dateStr) return false;
+  const then = new Date(dateStr).getTime();
+  if (!Number.isFinite(then)) return false;
+  return Date.now() - then > 86_400_000;
+}
+
 // Color the drawdown_remaining number:
 //   < $500   → red    (about to blow)
 //   < $1000  → yellow (close to the rails)
@@ -407,7 +418,7 @@ export default function PropFarmPage() {
                                   : <span className="text-ralph-muted">—</span>}
                               </div>
                               {acct.balance_updated_at && (
-                                <div className="text-ralph-muted text-xs">
+                                <div className={`text-xs ${isBalanceStale(acct.balance_updated_at) ? 'text-amber-400' : 'text-ralph-muted'}`}>
                                   {formatRelativeTime(acct.balance_updated_at)}
                                 </div>
                               )}
@@ -519,7 +530,7 @@ export default function PropFarmPage() {
                                   : <span className="text-ralph-muted">—</span>}
                               </div>
                               {acct.balance_updated_at && (
-                                <div className="text-ralph-muted text-xs">
+                                <div className={`text-xs ${isBalanceStale(acct.balance_updated_at) ? 'text-amber-400' : 'text-ralph-muted'}`}>
                                   {formatRelativeTime(acct.balance_updated_at)}
                                 </div>
                               )}
