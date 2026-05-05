@@ -666,6 +666,10 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     Skips firm-mirror accounts (APEX*, MFFUEVFLX*, TDFYSL*, LTE*) for the
     RACE_FILL_MISS check (those mirror Sim* accounts and shouldn't generate
     independent findings).
+
+    Pre-session NT connectivity-test trades (before 09:30 ET / 13:30 UTC) are
+    excluded from the RACE_FILL_MISS check — they never produce DB rows and are
+    correctly classified as pre_session_test by the reconciler (Gotcha #69).
     """
     findings = []
     SIM_PREFIX = ("Sim",)
@@ -711,6 +715,9 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
             })
 
     # 2. Race fill miss: NT exec on Sim* with no Ralph order/position within 60s
+    # NT fires connectivity-test trades before session open; skip them (reconciler
+    # classifies these as pre_session_test using the same 09:30 ET boundary).
+    SESSION_START_UTC_MINUTES = 13 * 60 + 30  # 13:30 UTC = 09:30 EDT (session open)
     by_sid_orders = defaultdict(list)
     for o in orders:
         by_sid_orders[o[0]].append(o[3])
@@ -745,12 +752,16 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
         ralph_times = by_sid_orders.get(sid_match, [])
         exit_times = by_sid_closed_at.get(sid_match, [])
         for e in execs:
+            # Pre-session NT test fills have no DB rows — skip before any matching.
+            if (e["ts_utc"].hour * 60 + e["ts_utc"].minute) < SESSION_START_UTC_MINUTES:
+                continue
             close = any(abs((e["ts_utc"] - rt).total_seconds()) <= 60 for rt in ralph_times)
             if not close:
                 # Exit fills (SL/TP/flatten) are not in live_orders — match
-                # against live_positions.closed_at instead.  10s covers the
-                # poll interval (up to 5s) plus CT round-trip and clock jitter.
-                if any(abs((e["ts_utc"] - et).total_seconds()) <= 10 for et in exit_times):
+                # against live_positions.closed_at instead.  30s covers the
+                # CT poll interval (up to 5s) plus round-trip latency and
+                # NT timestamp skew (V4.1.32: widened from 10s, issue #176).
+                if any(abs((e["ts_utc"] - et).total_seconds()) <= 30 for et in exit_times):
                     continue
                 findings.append({
                     "kind": "F_BUG_RACE_FILL_MISS",
