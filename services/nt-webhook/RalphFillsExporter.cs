@@ -125,10 +125,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                         acct.ExecutionUpdate -= OnAccountExecution;
                     _subscribed.Clear();
                 }
-                _http?.Dispose();
-                _http = null;
                 _gridTimer?.Dispose();
                 _gridTimer = null;
+                _http?.Dispose();
+                _http = null;
                 Log("Terminated — all account subscriptions removed");
             }
         }
