@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph prop farm balance update timer (Mon–Fri 20:05 UTC)
+
+[Timer]
+# Mon–Fri 20:05 UTC — fires after US futures session close, before the
+# 20:30 UTC post-market audit. No randomized delay: the audit window is
+# tight and downstream skills expect the balance write to land first.
+OnCalendar=Mon..Fri *-*-* 20:05:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
