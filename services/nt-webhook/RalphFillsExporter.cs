@@ -14,6 +14,8 @@
 //     to dora:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
 //     back to Tailscale IP if DNS fails.
 //   - CSV audit trail: Documents\NinjaTrader 8\outputs\RalphFills-YYYYMMDD.csv
+//   - Auto-exports an NT Grid CSV at session close (16:05 ET) to
+//     %USERPROFILE%\live\ninjatrader\backtests\ for post-market audit.
 //
 // DEPLOY NOTES:
 //   - Do not commit AUTH_TOKEN to git. This file lives in the repo as a
@@ -24,10 +26,12 @@
 #region Using declarations
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using NinjaTrader.Cbi;
 using NinjaTrader.Core;
@@ -46,9 +50,30 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string WEBHOOK_FALLBACK= "http://100.82.174.29:8900/fills";
         // ───────────────────────────────────────────────────────────────────────
 
+        // Session-end grid export at 16:05 ET
+        private static readonly TimeSpan GRID_EXPORT_ET = new TimeSpan(16, 5, 0);
+
+        private struct ExecRow
+        {
+            public DateTime TimeUtc;
+            public string ExecId;     // use ex.ExecutionId (NT native UUID)
+            public string Instrument; // ex.Instrument.FullName e.g. "MES JUN26"
+            public string Account;
+            public double Price;
+            public int Quantity;
+            public MarketPosition Position;
+            public string OrderId;
+        }
+
         private HttpClient _http;
         private readonly object _csvLock = new object();
         private readonly HashSet<Account> _subscribed = new HashSet<Account>();
+
+        private readonly List<ExecRow> _execBuffer = new List<ExecRow>();
+        private readonly object _bufferLock = new object();
+        private Timer _gridTimer;
+        private TimeZoneInfo _etZone;
+        private DateTime _lastGridExportDateEt = DateTime.MinValue;
 
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
@@ -83,6 +108,14 @@ namespace NinjaTrader.NinjaScript.AddOns
                 }
 
                 Log($"Started — subscribed to {_subscribed.Count} account(s): {string.Join(", ", accountNames)}");
+
+                _etZone = ResolveEasternZone();
+                EnsureBacktestsDir();
+                _gridTimer = new Timer(
+                    _ => SafeMaybeFireGridExport(),
+                    null,
+                    TimeSpan.FromMinutes(1),
+                    TimeSpan.FromMinutes(1));
             }
             else if (State == State.Terminated)
             {
@@ -92,6 +125,8 @@ namespace NinjaTrader.NinjaScript.AddOns
                         acct.ExecutionUpdate -= OnAccountExecution;
                     _subscribed.Clear();
                 }
+                _gridTimer?.Dispose();
+                _gridTimer = null;
                 _http?.Dispose();
                 _http = null;
                 Log("Terminated — all account subscriptions removed");
@@ -129,6 +164,29 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             // Local CSV audit (synchronous, small write, mutex-safe)
             AppendCsv(timestamp, account, instrument, side, quantity, price, orderId, executionId);
+
+            // Buffer for Grid CSV export at session close
+            try
+            {
+                lock (_bufferLock)
+                {
+                    _execBuffer.Add(new ExecRow
+                    {
+                        TimeUtc    = DateTime.SpecifyKind(ex.Time, DateTimeKind.Utc),
+                        ExecId     = ex.ExecutionId ?? executionId,
+                        Instrument = ex.Instrument?.FullName ?? "unknown",
+                        Account    = account,
+                        Price      = price,
+                        Quantity   = quantity,
+                        Position   = ex.MarketPosition,
+                        OrderId    = orderId,
+                    });
+                }
+            }
+            catch (Exception bufEx)
+            {
+                Log($"BUFFER_APPEND_FAILED err={bufEx.Message}");
+            }
 
             // Fire-and-forget HTTP POST — NEVER await on the NT event thread
             var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
@@ -192,6 +250,102 @@ namespace NinjaTrader.NinjaScript.AddOns
             lock (_csvLock)
             {
                 File.AppendAllText(file, line, Encoding.UTF8);
+            }
+        }
+
+        // ── Grid CSV export (runs at session close) ────────────────────────
+
+        private void SafeMaybeFireGridExport()
+        {
+            try { MaybeFireGridExport(); }
+            catch (Exception ex) { Log($"GRID_EXPORT_CHECK_FAILED err={ex.Message}"); }
+        }
+
+        private void MaybeFireGridExport()
+        {
+            DateTime nowEt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _etZone);
+            if (nowEt.DayOfWeek == DayOfWeek.Saturday || nowEt.DayOfWeek == DayOfWeek.Sunday) return;
+            if (nowEt.TimeOfDay < GRID_EXPORT_ET) return;
+            if (_lastGridExportDateEt.Date == nowEt.Date) return;
+
+            Log($"GRID_EXPORT_TRIGGER nowEt={nowEt:yyyy-MM-dd HH:mm}");
+            FireGridExport(nowEt.Date);  // sets _lastGridExportDateEt inside on success
+        }
+
+        private void FireGridExport(DateTime sessionDateEt)
+        {
+            List<ExecRow> snapshot;
+            lock (_bufferLock)
+            {
+                snapshot = new List<ExecRow>(_execBuffer);
+            }
+
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "live", "ninjatrader", "backtests");
+
+            DateTime nowEt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _etZone);
+            string timeStr = nowEt.ToString("hh-mm", CultureInfo.InvariantCulture);
+            string ampm    = nowEt.Hour < 12 ? "AM" : "PM";
+            string filename = $"NinjaTrader Grid {sessionDateEt:yyyy-MM-dd} {timeStr} {ampm}.csv";
+            string path     = Path.Combine(dir, filename);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("Time,Category,Message,");
+
+            int rowCount = 0;
+            foreach (ExecRow row in snapshot)
+            {
+                DateTime rowEt = TimeZoneInfo.ConvertTimeFromUtc(row.TimeUtc, _etZone);
+                if (rowEt.Date != sessionDateEt) continue;
+
+                // Timestamp: "M/d/yyyy h:mm:ss tt" (non-padded, UTC since NT clock = UTC)
+                string ts   = row.TimeUtc.ToString("M/d/yyyy h:mm:ss tt", CultureInfo.InvariantCulture);
+                // Short time for trailing Time field
+                string tsShort = row.TimeUtc.ToString("M/d/yyyy h:mm tt", CultureInfo.InvariantCulture);
+                string pos  = row.Position == MarketPosition.Long ? "Long" : "Short";
+                string priceStr = row.Price.ToString("G", CultureInfo.InvariantCulture);
+                string msg  = $"Execution='{row.ExecId}' Instrument='{row.Instrument}' Account='{row.Account}' " +
+                              $"Exchange=Default Price={priceStr} Quantity={row.Quantity} " +
+                              $"Market position={pos} Operation=Operation_Add Order='{row.OrderId}' " +
+                              $"Time='{tsShort}'";
+
+                sb.AppendLine($"{ts},Execution,{msg},");
+                rowCount++;
+            }
+
+            lock (_csvLock)
+            {
+                File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
+            }
+
+            _lastGridExportDateEt = sessionDateEt;  // mark done AFTER successful write
+            Log($"GRID_EXPORT_DONE file={filename} rows={rowCount} session_date={sessionDateEt:yyyy-MM-dd}");
+        }
+
+        private void EnsureBacktestsDir()
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "live", "ninjatrader", "backtests");
+                if (!Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex)
+            {
+                Log($"GRID_DIR_FAILED err={ex.Message}");
+            }
+        }
+
+        private TimeZoneInfo ResolveEasternZone()
+        {
+            try { return TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); }
+            catch (Exception ex)
+            {
+                Log($"ET_ZONE_FALLBACK err={ex.Message} — using UTC; grid export will fire at 22:05 UTC");
+                return TimeZoneInfo.Utc;
             }
         }
 
