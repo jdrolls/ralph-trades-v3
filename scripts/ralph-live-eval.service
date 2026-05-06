@@ -1,0 +1,27 @@
+[Unit]
+Description=Ralph Live Strategy Daily Evaluation
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
+# can silently fail to expose POSTGRES_* to child Python processes,
+# which is what was causing this unit to fail every night with
+# "FATAL: password authentication failed for user 'ralph'" (issue #183).
+Environment=POSTGRES_HOST=localhost
+Environment=POSTGRES_PORT=5432
+Environment=POSTGRES_USER=ralph
+Environment=POSTGRES_PASSWORD=ralph
+Environment=POSTGRES_DB=ralph
+Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/daily_live_vs_backtest.py --days 1
+# 120s was too tight — script iterates ~80 live strategies (~10-15s each)
+# and was SIGTERM'd mid-run after the auth fix landed (issue #183).
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
