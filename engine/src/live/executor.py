@@ -1348,6 +1348,136 @@ class StrategyExecutor:
                 event_type, strategy_id, str(e),
             )
 
+    async def _validate_follower_accounts_against_broker(self) -> None:
+        """V4.1.34 (issue #195): Cross-reference every loaded strategy's
+        copy-trade follower_accounts against the actual CrossTrade account
+        list at startup. A mismatch would otherwise generate hours of
+        false-positive follower_divergence alerts (sim shows position,
+        but the misnamed follower never matches in CT /positions, so the
+        detector reports follower_pos=0 indefinitely).
+
+        Same shape as PreMarketCheck Step 2.5i but enforced at executor
+        load — so a misformatted prop_farm_accounts.account_name surfaces
+        on first contact rather than 24+ alerts later.
+
+        Warn-loud, not fail-fast: a single bad row should NEVER block all
+        trading. Mismatches are logged at ERROR and a single Telegram
+        message lists every affected strategy. Operator decides when to
+        fix and restart.
+
+        Skipped when:
+          - broker != "crosstrade" (tradovate path doesn't have copy-trade
+            followers stored as account_name strings)
+          - no strategy has follower_accounts populated (sim-only run)
+          - CT /accounts call fails or returns empty (transient API
+            errors must not crash startup)
+        """
+        if self.broker != "crosstrade":
+            return
+
+        expected: set[str] = set()
+        for strat in self.strategies:
+            for follower in strat.follower_accounts:
+                if follower:
+                    expected.add(follower)
+
+        if not expected:
+            return
+
+        try:
+            accounts = await self.ct_trader.get_accounts()
+        except Exception as e:
+            log.warning(
+                "follower_account_validation_skipped: get_accounts_failed error=%s",
+                str(e),
+            )
+            return
+
+        actual_names = {a.get("name") for a in accounts if a.get("name")}
+        if not actual_names:
+            log.warning(
+                "follower_account_validation_skipped: get_accounts_returned_empty"
+            )
+            return
+
+        missing = expected - actual_names
+        if not missing:
+            log.info(
+                "follower_account_validation_passed: %d follower(s) present in CrossTrade",
+                len(expected),
+            )
+            return
+
+        affected: list[tuple[int, str, list[str]]] = []
+        for strat in self.strategies:
+            bad = [f for f in strat.follower_accounts if f in missing]
+            if bad:
+                affected.append((strat.id, strat.winner_name, bad))
+
+        log.error(
+            "follower_account_validation_FAILED: %d name(s) missing from CrossTrade: %s",
+            len(missing), sorted(missing),
+        )
+        for strat_id, name, bad in affected:
+            log.error(
+                "  strategy_id=%d (%s) → followers=%s will produce false divergence alerts",
+                strat_id, name, bad,
+            )
+
+        await self._notify_follower_account_mismatch(sorted(missing), affected)
+
+    async def _notify_follower_account_mismatch(
+        self,
+        missing: list[str],
+        affected: list[tuple[int, str, list[str]]],
+    ) -> None:
+        """V4.1.34 (issue #195): Single consolidated Telegram alert listing
+        every prop_farm_accounts.account_name that doesn't exist in the
+        CrossTrade account list, plus every strategy whose divergence
+        detection will mis-report because of the mismatch."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+
+        lines = [
+            "⚠️ <b>Ralph Follower Account Validation FAILED</b>",
+            "",
+            (
+                "These prop_farm_accounts.account_name values do NOT exist "
+                "in the CrossTrade account list. Divergence alerts on these "
+                "followers will be guaranteed false positives until corrected:"
+            ),
+            "",
+        ]
+        for n in missing:
+            lines.append(f"  • <code>{n}</code>")
+        lines.append("")
+        lines.append("<b>Affected strategies:</b>")
+        for strat_id, name, bad in affected:
+            lines.append(f"  • strategy_id={strat_id} ({name}) → {bad}")
+        lines.append("")
+        lines.append(
+            "Fix prop_farm_accounts.account_name to match the CrossTrade "
+            "name, then restart ralph-live."
+        )
+        msg = "\n".join(lines)
+
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except Exception as e:
+            log.warning(
+                "telegram_follower_account_mismatch_alert_failed: %s", str(e)
+            )
+
     async def _check_follower_divergence(
         self, strategy: "LiveStrategy"
     ) -> list[tuple[str, int, int]]:
@@ -3448,6 +3578,13 @@ class StrategyExecutor:
         if not self.strategies:
             log.warning("no_live_strategies_enabled")
             return
+
+        # V4.1.34 (issue #195): warn-loud if any prop_farm_accounts.account_name
+        # in a loaded strategy's follower_accounts doesn't match a real
+        # CrossTrade account. Catches mismatches like APEX-257369-54 vs
+        # APEX2573690000054 at executor load — before they generate hours
+        # of false-positive follower_divergence alerts.
+        await self._validate_follower_accounts_against_broker()
 
         # V4.0.5: Start IBKR market data connection
         instruments = list({s.instrument_id for s in self.strategies})
