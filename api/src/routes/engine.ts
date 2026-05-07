@@ -92,9 +92,13 @@ async function readStatsAggregate() {
   try {
     const rows = await sql`SELECT * FROM runs_stats_cache LIMIT 1`;
     if (rows.length > 0) return rows[0];
+    // MV exists but is empty (refresh ran before any rows committed, migration
+    // from empty runs table). Symmetric with the missing-MV path: log + fall through.
+    console.warn('runs_stats_cache MV is empty — falling back to live query');
   } catch (err) {
     if (isMvMissing(err)) {
-      console.warn('runs_stats_cache MV missing — falling back to live query (apply engine/scripts/migrate_runs_stats_cache.sql)');
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`runs_stats_cache read failed (${msg}) — falling back to live query (apply engine/scripts/migrate_runs_stats_cache.sql if MV is missing)`);
       return liveStatsAggregate();
     }
     throw err;
