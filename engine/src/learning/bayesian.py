@@ -83,6 +83,7 @@ class BayesianParamOptimizer:
         enable_contract_size_exploration: bool = False,
         contract_sizes: List[float] = None,
         tick_value: Optional[float] = None,
+        param_overrides: Optional[dict[str, dict[str, int]]] = None,
     ):
         self.strategy_type_id = strategy_type_id
         self.instrument_id = instrument_id
@@ -99,6 +100,10 @@ class BayesianParamOptimizer:
         self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
         # V3.15.1: Instrument tick value for scaling tp_ticks/sl_ticks ranges
         self.tick_value = tick_value
+        # Issue #169: Per-instrument parameter range overrides.
+        # When set, wins over schema default AND V3.15.1 tick-scaling for the
+        # named params. Only int params are currently supported.
+        self.param_overrides = param_overrides or {}
 
         self.space = self._build_space(parameter_schema)
         self.param_names = [d.name for d in self.space]
@@ -141,6 +146,20 @@ class BayesianParamOptimizer:
 
         for param_name, config in schema.items():
             param_type = config.get("type", "int")
+
+            # Issue #169: per-instrument override wins over schema default AND tick-scaling
+            if param_type == "int" and param_name in self.param_overrides:
+                override = self.param_overrides[param_name]
+                dimensions.append(
+                    Integer(low=override["min"], high=override["max"], name=param_name)
+                )
+                log.debug(
+                    "param_override_applied",
+                    param=param_name,
+                    instrument=self.instrument_id,
+                    override=f"{override['min']}-{override['max']}",
+                )
+                continue
 
             # V3.15.1: Scale tp_ticks/sl_ticks based on instrument tick value
             if param_type == "int" and self.tick_value and self.tick_value > 0:
@@ -500,6 +519,7 @@ class OptimizerCache:
         enable_contract_size_exploration: bool = False,
         contract_sizes: List[float] = None,
         instrument_contract_sizes: Optional[dict[str, List[float]]] = None,
+        instrument_param_overrides: Optional[dict[str, dict[str, dict[str, int]]]] = None,
     ):
         self.cache: dict[tuple[str, str, int], BayesianParamOptimizer] = {}
         self.enable_timeframe_exploration = enable_timeframe_exploration
@@ -513,6 +533,8 @@ class OptimizerCache:
         self.contract_sizes = contract_sizes or DEFAULT_CONTRACT_SIZES
         # V4.0.4: Per-instrument contract sizes override
         self.instrument_contract_sizes = instrument_contract_sizes or {}
+        # Issue #169: Per-instrument parameter range overrides
+        self.instrument_param_overrides = instrument_param_overrides or {}
 
     def _get_key(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
@@ -546,6 +568,8 @@ class OptimizerCache:
 
         # V4.0.4: Use per-instrument contract sizes if available, else global default
         sizes = self.instrument_contract_sizes.get(instrument_id, self.contract_sizes)
+        # Issue #169: Per-instrument parameter range overrides (e.g. FX tp/sl ticks)
+        param_overrides = self.instrument_param_overrides.get(instrument_id)
 
         optimizer = BayesianParamOptimizer(
             strategy_type_id=strategy_type_id,
@@ -559,6 +583,7 @@ class OptimizerCache:
             enable_contract_size_exploration=self.enable_contract_size_exploration,
             contract_sizes=sizes,
             tick_value=tick_value,
+            param_overrides=param_overrides,
         )
 
         if saved_state:
