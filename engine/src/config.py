@@ -291,6 +291,20 @@ MINI_INSTRUMENT_MAP = {
 }
 
 
+# Issue #169: Per-instrument parameter range overrides for the Bayesian optimizer.
+# Override wins over the strategy-type parameter_schema default AND over V3.15.1
+# tick-value dollar-target scaling. Only specify overrides where the global ranges
+# produce poor exploration (e.g. FX: 90–100% no-trade outcomes on default ranges).
+# Forward-compatible: dict supports any param name; today only tp_ticks/sl_ticks ship.
+INSTRUMENT_PARAM_OVERRIDES: dict[str, dict[str, dict[str, int]]] = {
+    "6E.v.0":  {"tp_ticks": {"min": 20, "max": 80},  "sl_ticks": {"min": 10, "max": 40}},
+    "6J.v.0":  {"tp_ticks": {"min": 30, "max": 120}, "sl_ticks": {"min": 15, "max": 60}},
+    "M6E.v.0": {"tp_ticks": {"min": 20, "max": 80},  "sl_ticks": {"min": 10, "max": 40}},
+    "6A.v.0":  {"tp_ticks": {"min": 15, "max": 60},  "sl_ticks": {"min": 10, "max": 40}},
+    "6B.v.0":  {"tp_ticks": {"min": 25, "max": 100}, "sl_ticks": {"min": 12, "max": 50}},
+}
+
+
 # V3.15: Per-Strategy Slippage Tiers
 # Maps order execution style to eta (volatility impact constant).
 # Scalpers use limit orders (~0 slippage), breakout strategies chase with market orders.

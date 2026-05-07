@@ -27,7 +27,7 @@ import structlog
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.config import get_settings, HAS_MINI_INSTRUMENTS
+from src.config import get_settings, HAS_MINI_INSTRUMENTS, INSTRUMENT_PARAM_OVERRIDES
 from src.utils.logging import configure_logging, RunContext
 from src.utils.hashing import hash_params
 from src.utils.trading_calendar import count_trading_days
@@ -186,6 +186,7 @@ class RalphEngine:
             enable_contract_size_exploration=self.settings.ralph_contract_size_exploration,
             contract_sizes=contract_sizes,
             instrument_contract_sizes=instrument_contract_sizes,
+            instrument_param_overrides=INSTRUMENT_PARAM_OVERRIDES,
         )
 
         self.regime_detector = create_default_detector()
