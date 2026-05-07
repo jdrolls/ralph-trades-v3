@@ -36,6 +36,7 @@ from src.core.apex import (
     score_for_pa,
     ApexPhaseSimulator,
 )
+from src.core.news_exposure import compute_news_exposure
 
 
 # ==============================================================================
@@ -44,7 +45,7 @@ from src.core.apex import (
 # Bump CURRENT_SCORE_VERSION when any FirmConfig field changes or when the
 # scoring math changes. The nightly sweep re-scores rows where
 # score_version < CURRENT_SCORE_VERSION.
-CURRENT_SCORE_VERSION = 4  # Databento migration 2026-04-26 — full re-score on clean post-migration data; clean audit boundary for downstream analysis
+CURRENT_SCORE_VERSION = 5  # V4.1.33 (issue #186) — Bulenox news-lockout-aware scoring; news_safe / news_pct_pnl persisted for firm='bulenox'
 
 
 # ==============================================================================
@@ -1041,6 +1042,9 @@ def score_winner_for_firm(
             "pa_score": 0.0,
             "apex_score": apex_score,
             "winner_mode": winner_mode,
+            "news_safe": None,
+            "news_pct_pnl": None,
+            "news_n_trades_in_lockout": None,
         }
 
     # Get instrument config for backtesting
@@ -1103,6 +1107,11 @@ def score_winner_for_firm(
         return {"error": f"Backtest: {e}"}
 
     if trades_df is None or trades_df.empty:
+        news_exposure = (
+            compute_news_exposure(trades_df, firm)
+            if firm == "bulenox"
+            else None
+        )
         return {
             "error": None,
             "contract_compatible": compatible,
@@ -1115,6 +1124,17 @@ def score_winner_for_firm(
             "pa_score": 0.0,
             "apex_score": apex_score,
             "winner_mode": winner_mode,
+            "news_safe": (
+                bool(news_exposure["news_safe"]) if news_exposure is not None else None
+            ),
+            "news_pct_pnl": (
+                float(news_exposure["pct_pnl_in_lockout"])
+                if news_exposure is not None else None
+            ),
+            "news_n_trades_in_lockout": (
+                int(news_exposure["n_trades_in_lockout"])
+                if news_exposure is not None else None
+            ),
         }
 
     # Scale trades by contract size
@@ -1137,6 +1157,7 @@ def score_winner_for_firm(
 
     # Compute market edge for eval scoring
     market_edge = calculate_market_edge(trades_df)
+    news_exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
 
     # Compute scores using the standard scoring functions
     eval_score = score_for_eval(
@@ -1159,6 +1180,17 @@ def score_winner_for_firm(
         "pa_score": pa_score_val,
         "apex_score": apex_score,
         "winner_mode": winner_mode,
+        "news_safe": (
+            bool(news_exposure["news_safe"]) if news_exposure is not None else None
+        ),
+        "news_pct_pnl": (
+            float(news_exposure["pct_pnl_in_lockout"])
+            if news_exposure is not None else None
+        ),
+        "news_n_trades_in_lockout": (
+            int(news_exposure["n_trades_in_lockout"])
+            if news_exposure is not None else None
+        ),
     }
 
 
@@ -1299,7 +1331,22 @@ def score_winner_all_firms_batched(
             "apex_score": apex_score, "winner_mode": winner_mode,
         }
         for p in valid_pairs:
-            results[p] = dict(empty)
+            firm = p[0]
+            exposure = compute_news_exposure(trades_df, firm) if firm == "bulenox" else None
+            results[p] = {
+                **empty,
+                "news_safe": (
+                    bool(exposure["news_safe"]) if exposure is not None else None
+                ),
+                "news_pct_pnl": (
+                    float(exposure["pct_pnl_in_lockout"])
+                    if exposure is not None else None
+                ),
+                "news_n_trades_in_lockout": (
+                    int(exposure["n_trades_in_lockout"])
+                    if exposure is not None else None
+                ),
+            }
         results["__meta__"] = {
             "data_end_timestamp": data_end_timestamp, "trade_count": 0,
         }
@@ -1313,11 +1360,21 @@ def score_winner_all_firms_batched(
             trades_df["MAE"] = trades_df["MAE"] * contract_size
 
     market_edge = calculate_market_edge(trades_df)
+    bulenox_exposure = compute_news_exposure(trades_df, "bulenox")
 
     # Per (firm, size): check compatibility, then run eval + PA sims
     for (firm, size) in valid_pairs:
         firm_config = configs[(firm, size)]
         compatible = check_contract_compatibility(instrument_id, contract_size, firm_config)
+        news_safe = None
+        news_pct_pnl = None
+        news_n_trades_in_lockout = None
+        if firm == "bulenox":
+            news_safe = bool(bulenox_exposure["news_safe"])
+            news_pct_pnl = float(bulenox_exposure["pct_pnl_in_lockout"])
+            news_n_trades_in_lockout = int(
+                bulenox_exposure["n_trades_in_lockout"]
+            )
 
         if not compatible:
             results[(firm, size)] = {
@@ -1327,6 +1384,9 @@ def score_winner_all_firms_batched(
                 "pa_survival_rate": 0.0, "pa_avg_cycles": 0.0,
                 "pa_avg_extracted": 0.0, "pa_score": 0.0,
                 "apex_score": apex_score, "winner_mode": winner_mode,
+                "news_safe": news_safe,
+                "news_pct_pnl": news_pct_pnl,
+                "news_n_trades_in_lockout": news_n_trades_in_lockout,
             }
             continue
 
@@ -1357,6 +1417,9 @@ def score_winner_all_firms_batched(
                 "pa_score": pa_score_val,
                 "apex_score": apex_score,
                 "winner_mode": winner_mode,
+                "news_safe": news_safe,
+                "news_pct_pnl": news_pct_pnl,
+                "news_n_trades_in_lockout": news_n_trades_in_lockout,
             }
         except Exception as e:
             results[(firm, size)] = {"error": f"Sim: {e}"}

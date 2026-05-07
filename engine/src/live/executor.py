@@ -120,6 +120,12 @@ class LiveStrategy:
     # checks are skipped — no DB or CT calls fire.
     follower_accounts: list[str] = field(default_factory=list)
 
+    # V4.1.33 (issue #186): Distinct prop-firm names attached to follower
+    # accounts (e.g., ['bulenox', 'mffu']). Empty list means sim-only
+    # strategy with no real-money follower. Used by the news-lockout gate
+    # in _check_bulenox_news_lockout to decide whether to suppress entries.
+    follower_firms: list[str] = field(default_factory=list)
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -241,7 +247,11 @@ class StrategyExecutor:
                            -- V4.1.28 (issue #102): list of copy-trade follower account_names
                            -- for this sim master. status filter excludes 'blown' / 'paid_out' /
                            -- 'closed' rows so retired accounts don't trigger divergence alerts.
-                           COALESCE(followers.follower_accounts, ARRAY[]::text[]) AS follower_accounts
+                           COALESCE(followers.follower_accounts, ARRAY[]::text[]) AS follower_accounts,
+                           -- V4.1.33 (issue #186): distinct firm names across followers.
+                           -- Used by the Bulenox news-lockout gate to suppress live orders
+                           -- during firm-side news-lockout windows.
+                           COALESCE(followers.follower_firms, ARRAY[]::text[]) AS follower_firms
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -254,7 +264,8 @@ class StrategyExecutor:
                         -- Include every status where the account is still
                         -- being traded (= can have a divergence). Exclude
                         -- only terminal states ('blown','closed').
-                        SELECT array_agg(DISTINCT pfa.account_name) AS follower_accounts
+                        SELECT array_agg(DISTINCT pfa.account_name) AS follower_accounts,
+                               array_agg(DISTINCT pfa.firm) AS follower_firms
                         FROM prop_farm_accounts pfa
                         WHERE pfa.sim_account_id = sa.id
                           AND pfa.account_name IS NOT NULL
@@ -340,6 +351,10 @@ class StrategyExecutor:
                 orphan_quarantined_at=row.orphan_quarantined_at,
                 # V4.1.28 (issue #102): copy-trade followers for divergence detection
                 follower_accounts=list(row.follower_accounts or []),
+                # V4.1.33 (issue #186): distinct follower firms for news-lockout gate
+                follower_firms=[
+                    f.lower() for f in (row.follower_firms or []) if f
+                ],
             )
 
             if strat.follower_accounts:
@@ -851,6 +866,40 @@ class StrategyExecutor:
                 )
                 return
 
+        # V4.1.33 (issue #186): Bulenox news-lockout pre-trade gate.
+        # Bulenox firm-side admin auto-locks eval/PA accounts during high-impact
+        # news (FOMC, CPI, NFP, ECB, Treasury refunding) and silently rejects
+        # orders. Suppress BEFORE the broker call when any follower is on
+        # Bulenox AND now() is in a known lockout window. Fail-CLOSED.
+        from datetime import timezone as _timezone
+        _now_utc = datetime.now(_timezone.utc)
+        suppression_event = self._check_bulenox_news_lockout(strategy, _now_utc)
+        if suppression_event is not None:
+            log.warning(
+                "bulenox_news_lockout_suppressed strategy_id=%d follower=%s window=%s",
+                strategy.id,
+                ",".join(strategy.follower_accounts) or "<unknown>",
+                suppression_event,
+            )
+            self._record_news_suppression(
+                strategy=strategy,
+                now_utc=_now_utc,
+                window_event_name=suppression_event,
+                instrument=instrument,
+                side=action,
+            )
+            if not hasattr(self, "_suppressed_today"):
+                self._suppressed_today = []
+            self._suppressed_today.append({
+                "strategy_id": strategy.id,
+                "strategy_name": strategy.winner_name,
+                "instrument": instrument,
+                "side": action,
+                "window_event_name": suppression_event,
+                "ts_utc": _now_utc.isoformat(),
+            })
+            return
+
         if self.broker == "crosstrade":
             result = await self._execute_crosstrade(strategy, action, quantity, tp_ticks, sl_ticks, instrument)
         else:
@@ -938,6 +987,156 @@ class StrategyExecutor:
             strategy, signal, quantity, tp_ticks, sl_ticks, order_status,
             sent_time=sent_time, entry_price=entry_price,
         )
+
+    def _check_bulenox_news_lockout(
+        self, strategy: "LiveStrategy", now_utc: datetime,
+    ) -> Optional[str]:
+        """V4.1.33 (issue #186): Pre-trade Bulenox news-lockout gate.
+
+        Returns the event name string if the trade should be suppressed
+        because:
+          - the strategy has a Bulenox follower, AND
+          - now_utc falls inside a known Bulenox news-lockout window.
+        Otherwise returns None and the caller proceeds to the broker.
+
+        Anti-criteria (ISC-10):
+          - Never suppress when there is no Bulenox follower (sim-only).
+          - Never suppress non-Bulenox strategies.
+
+        Naive datetimes are treated as UTC for caller convenience; the
+        underlying calendar requires tz-aware UTC for the comparison.
+
+        Fail-CLOSED contract: any unexpected exception inside the gate
+        (calendar import failure, tz library oddity, follower_firms parse
+        error) returns the sentinel string ``"unknown_calendar_error"`` so
+        the caller suppresses the trade rather than placing it. The gate
+        is unit-tested for the happy path; this guard is the production
+        backstop for paths the tests can't anticipate.
+        """
+        # Anti-criterion guard: non-Bulenox strategies must NOT be affected
+        # by calendar import or lookup failures. These early-returns run
+        # BEFORE the import so an unrelated calendar issue cannot stop
+        # Apex/Tradeify/MFFU/Lucid sims from trading.
+        if not strategy.follower_firms:
+            return None
+        if "bulenox" not in strategy.follower_firms:
+            return None
+
+        try:
+            from src.core.firm_news_calendar import get_active_window
+
+            if now_utc.tzinfo is None:
+                now_utc = now_utc.replace(tzinfo=ZoneInfo("UTC"))
+            window = get_active_window("bulenox", now_utc)
+            if window is None:
+                return None
+            return window.event_name
+        except Exception as e:
+            # Fail-CLOSED for Bulenox followers only — never let an internal
+            # error allow a Bulenox trade through during what might be a
+            # real lockout window. The caller logs and records this as a
+            # suppression with event_name = "unknown_calendar_error" so
+            # the operator can diagnose post-hoc.
+            log.error(
+                "bulenox_news_lockout_gate_internal_error strategy_id=%d err=%s",
+                getattr(strategy, "id", -1), repr(e), exc_info=True,
+            )
+            return "unknown_calendar_error"
+
+    def _resolve_bulenox_followers(self, strategy: "LiveStrategy") -> list[str]:
+        """Return the actual Bulenox follower account_name(s) for `strategy`.
+
+        Runs only on the suppression branch — not the hot path. Failures
+        are logged and we fall back to all known follower_accounts so the
+        suppression record never goes missing.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                rows = db.execute(
+                    text(
+                        """
+                        SELECT pfa.account_name
+                          FROM prop_farm_accounts pfa
+                         WHERE pfa.sim_account_id = :sid
+                           AND pfa.firm = 'bulenox'
+                           AND pfa.account_name IS NOT NULL
+                           AND pfa.status IN (
+                              'eval', 'eval_passed', 'pa_pending',
+                              'pa_active', 'funded', 'payout_received'
+                           )
+                        """
+                    ),
+                    {"sid": strategy.sim_account_id},
+                ).fetchall()
+                return [r[0] for r in rows]
+        except Exception as e:
+            log.error(
+                "resolve_bulenox_followers_failed: strategy_id=%d err=%s",
+                strategy.id, str(e), exc_info=True,
+            )
+            # Fail-soft: callers still log the suppression even if DB hiccups.
+            return list(strategy.follower_accounts)
+
+    def _record_news_suppression(
+        self,
+        strategy: "LiveStrategy",
+        now_utc: datetime,
+        window_event_name: str,
+        instrument: str,
+        side: str,
+    ) -> None:
+        """Append a JSONL record to engine/data/news_suppressions/YYYYMMDD.jsonl.
+
+        Idempotent file open: directory created on first write; missing dir
+        is not an error path. Failures are LOGGED, never raised — a missing
+        report line must not block live execution.
+        """
+        import json
+        from pathlib import Path
+
+        try:
+            engine_root = Path(__file__).resolve().parents[2]
+            out_dir = engine_root / "data" / "news_suppressions"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fname = out_dir / f"{now_utc.strftime('%Y%m%d')}.jsonl"
+
+            bulenox_followers = self._resolve_bulenox_followers(strategy)
+            # If the DB query returned nothing (e.g. transient failure), still
+            # write at least one record using the generic follower_accounts list,
+            # so the daily report is not silent.
+            followers_to_log = (
+                bulenox_followers
+                if bulenox_followers
+                else (strategy.follower_accounts or [None])
+            )
+            for follower in followers_to_log:
+                record = {
+                    "timestamp": now_utc.isoformat(),
+                    "strategy_id": strategy.id,
+                    "strategy_name": strategy.winner_name or "",
+                    "follower_account": follower,
+                    "instrument": instrument,
+                    "side": side,
+                    "window_event_name": window_event_name,
+                    "sim_master_account": strategy.broker_account_name,
+                }
+                with open(fname, "a") as f:
+                    f.write(json.dumps(record) + "\n")
+                    f.flush()
+                    try:
+                        import os as _os
+                        _os.fsync(f.fileno())
+                    except OSError:
+                        # fsync failure is non-fatal — the write+flush
+                        # already pushed the line to the page cache.
+                        pass
+        except Exception as e:
+            log.error(
+                "news_suppression_record_failed: strategy_id=%d err=%s",
+                strategy.id, str(e), exc_info=True,
+            )
 
     async def _notify_trade(
         self,
