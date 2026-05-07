@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh runs_stats_cache materialized view every 5 minutes (issue #168)
+
+[Timer]
+# Every 5 minutes, on the wall-clock 5-minute boundary. Aligns with the
+# 60s in-memory cache so the longest possible chain (MV stale + cache fresh)
+# is bounded at ~6 minutes. Persistent so a missed tick fires at next boot.
+OnCalendar=*:0/5
+Persistent=true
+
+[Install]
+WantedBy=timers.target
