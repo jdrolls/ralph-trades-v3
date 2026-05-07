@@ -193,10 +193,12 @@ def main():
                                     (winner_id, firm, account_size, eval_pass_rate,
                                      eval_avg_days, eval_score, pa_survival_rate,
                                      pa_avg_cycles, pa_avg_extracted, pa_score,
-                                     contract_compatible, scored_at)
+                                     contract_compatible, news_safe, news_pct_pnl,
+                                     news_n_trades_in_lockout, scored_at)
                                 VALUES
                                     (:wid, :firm, :acct, :epr, :ead, :es,
-                                     :psr, :pac, :pae, :ps, :cc, NOW())
+                                     :psr, :pac, :pae, :ps, :cc,
+                                     :news_safe, :news_pct_pnl, :news_n, NOW())
                                 ON CONFLICT (winner_id, firm, account_size)
                                 DO UPDATE SET
                                     eval_pass_rate = EXCLUDED.eval_pass_rate,
@@ -207,6 +209,9 @@ def main():
                                     pa_avg_extracted = EXCLUDED.pa_avg_extracted,
                                     pa_score = EXCLUDED.pa_score,
                                     contract_compatible = EXCLUDED.contract_compatible,
+                                    news_safe = EXCLUDED.news_safe,
+                                    news_pct_pnl = EXCLUDED.news_pct_pnl,
+                                    news_n_trades_in_lockout = EXCLUDED.news_n_trades_in_lockout,
                                     scored_at = NOW()
                             """),
                             {
@@ -221,6 +226,12 @@ def main():
                                 "pae": pa_ext,
                                 "ps": pa_score,
                                 "cc": compatible,
+                                # News-exposure columns: V4.1.33 / issue #186.
+                                # Only firm='bulenox' populates these; other
+                                # firms return None and store NULL.
+                                "news_safe": result.get("news_safe"),
+                                "news_pct_pnl": result.get("news_pct_pnl"),
+                                "news_n": result.get("news_n_trades_in_lockout"),
                             },
                         )
                     except Exception as e:
