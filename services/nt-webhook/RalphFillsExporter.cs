@@ -5,8 +5,8 @@
 //      dora:~/live/ralph-trades-v3/services/nt-webhook/.env
 //   2. Copy this file to:
 //      %USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\RalphFillsExporter.cs
-//   3. In NinjaScript Editor press F5 to compile.
-//   4. Enable: Tools > Add Ons > RalphFillsExporter > Enable
+//   3. In NinjaScript Editor press F5 to compile, then restart NinjaTrader.
+//      AddOns auto-load on startup — no Tools menu enable step required.
 //
 // WHAT IT DOES:
 //   - Subscribes to Account.ExecutionUpdate for EVERY account (no filtering).
@@ -20,8 +20,7 @@
 // DEPLOY NOTES:
 //   - Do not commit AUTH_TOKEN to git. This file lives in the repo as a
 //     template; fill in the token locally before saving to the NT machine.
-//   - After any code change: F5 in NinjaScript Editor, then
-//     Tools > Add Ons > Disable > Enable to reload.
+//   - After any code change: F5 in NinjaScript Editor, then restart NinjaTrader.
 
 #region Using declarations
 using System;
@@ -91,24 +90,6 @@ namespace NinjaTrader.NinjaScript.AddOns
                     new AuthenticationHeaderValue("Bearer", AUTH_TOKEN);
 
                 EnsureOutputDir();
-
-                // Subscribe to ALL accounts — intentionally no allowlist.
-                // Any filtering here is the bug that caused issue #126.
-                var accountNames = new List<string>();
-                lock (_subscribed)
-                {
-                    foreach (Account acct in Account.All)
-                    {
-                        if (_subscribed.Add(acct))   // returns false if already present
-                        {
-                            acct.ExecutionUpdate += OnAccountExecution;
-                            accountNames.Add(acct.Name);
-                        }
-                    }
-                }
-
-                Log($"Started — subscribed to {_subscribed.Count} account(s): {string.Join(", ", accountNames)}");
-
                 _etZone = ResolveEasternZone();
                 EnsureBacktestsDir();
                 _gridTimer = new Timer(
@@ -116,9 +97,27 @@ namespace NinjaTrader.NinjaScript.AddOns
                     null,
                     TimeSpan.FromMinutes(1),
                     TimeSpan.FromMinutes(1));
+
+                // Subscribe to AccountStatusUpdate to catch accounts as they come online.
+                // Do NOT enumerate Account.All here — it races with NT's account init thread
+                // and causes "Object reference not set to an instance of an object" NRE on startup.
+                Account.AccountStatusUpdate += OnAccountStatusUpdate;
+                Log("Configure complete — waiting for accounts");
+            }
+            else if (State == State.Active)
+            {
+                // Safe to enumerate Account.All here — platform is fully initialized.
+                // Also catches any accounts that came online before AccountStatusUpdate fired.
+                lock (Account.All)
+                {
+                    foreach (Account acct in Account.All)
+                        TrySubscribeAccount(acct);
+                }
+                Log($"Active — subscribed to {_subscribed.Count} account(s)");
             }
             else if (State == State.Terminated)
             {
+                Account.AccountStatusUpdate -= OnAccountStatusUpdate;
                 lock (_subscribed)
                 {
                     foreach (Account acct in _subscribed)
@@ -130,6 +129,26 @@ namespace NinjaTrader.NinjaScript.AddOns
                 _http?.Dispose();
                 _http = null;
                 Log("Terminated — all account subscriptions removed");
+            }
+        }
+
+        // ── Account subscription helpers ──────────────────────────────────────
+
+        private void OnAccountStatusUpdate(object sender, AccountStatusEventArgs e)
+        {
+            TrySubscribeAccount(e.Account);
+        }
+
+        private void TrySubscribeAccount(Account acct)
+        {
+            if (acct == null) return;
+            lock (_subscribed)
+            {
+                if (_subscribed.Add(acct))
+                {
+                    acct.ExecutionUpdate += OnAccountExecution;
+                    Log($"Subscribed account={acct.Name}");
+                }
             }
         }
 
@@ -280,9 +299,10 @@ namespace NinjaTrader.NinjaScript.AddOns
                 snapshot = new List<ExecRow>(_execBuffer);
             }
 
-            string dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                "live", "ninjatrader", "backtests");
+            // C:\backtests is the Syncthing-watched folder on the Windows NT host.
+            // %USERPROFILE%\live\ninjatrader\backtests is NOT synced — auto-export CSVs
+            // landed there and were stranded on the box (observed 2026-05-06).
+            string dir = @"C:\backtests";
 
             DateTime nowEt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _etZone);
             string timeStr = nowEt.ToString("hh-mm", CultureInfo.InvariantCulture);
@@ -327,9 +347,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         {
             try
             {
-                string dir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    "live", "ninjatrader", "backtests");
+                string dir = @"C:\backtests";
                 if (!Directory.Exists(dir))
                     Directory.CreateDirectory(dir);
             }
