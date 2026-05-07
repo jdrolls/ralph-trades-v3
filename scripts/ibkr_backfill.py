@@ -439,9 +439,12 @@ async def run_backfill(
 ) -> dict:
     """Run the full backfill pipeline."""
 
-    # Wait for gateway if requested
+    # Wait for gateway if requested. Capped at 30 min — historically this was 60 min,
+    # which let Sunday cron runs poll silently for an hour before exiting non-zero.
+    # The wrapper (sunday-ibkr-backfill.sh) already runs an `nc -z` pre-flight, so a
+    # 30-min wait is a generous upper bound for the IB Gateway login flow to settle.
     if wait_for_gw:
-        available = await wait_for_gateway(max_wait_minutes=60)
+        available = await wait_for_gateway(max_wait_minutes=30)
         if not available:
             return {"success": False, "error": "IB Gateway not available"}
 
@@ -571,7 +574,7 @@ def main():
     parser.add_argument(
         "--wait-for-gateway",
         action="store_true",
-        help="Wait up to 60 minutes for IB Gateway to become available",
+        help="Wait up to 30 minutes for IB Gateway to become available",
     )
     args = parser.parse_args()
 

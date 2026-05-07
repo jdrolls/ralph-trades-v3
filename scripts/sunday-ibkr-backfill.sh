@@ -29,7 +29,18 @@ send_telegram() {
     fi
 }
 
-echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Starting Sunday IBKR backfill..." >> "$LOG_FILE"
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Send STARTING Telegram FIRST, before any redirect to $LOG_FILE. If the log
+# directory is missing/unwritable, the redirect fails under `set -e` and aborts
+# the script — sending the alert first guarantees at least one human-visible
+# signal even in that edge case. (Surfaced by silent-failure-hunter review of #181.)
+send_telegram "🟡 <b>Sunday IBKR Backfill: STARTING</b>
+Started at ${START_TS}
+Host: $(hostname)
+Log: ${LOG_FILE}"
+
+echo "$START_TS Starting Sunday IBKR backfill..." >> "$LOG_FILE"
 
 # Pre-flight: verify IB Gateway is reachable before spending time in .venv activation.
 IB_HOST="127.0.0.1"
@@ -46,27 +57,50 @@ fi
 cd "$ENGINE_DIR"
 source .venv/bin/activate
 
-# Run backfill with:
-# --wait-for-gateway: poll until IB Gateway is online (up to 60 min)
-# --reenable: re-enable the 7 instruments that were disabled due to missing data
-# --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments
-# python3 -u: force unbuffered output so logs appear in real-time through any pipeline
+# Run backfill. CAUTION: the `|| EXIT_CODE=$?` recovery operator is required because
+# `set -e` would otherwise abort the script on a non-zero python3 exit before the
+# EXIT_CODE capture and the failure-Telegram block can run. That bug masked four
+# consecutive Sunday cron failures (issue #181). See gotcha in CLAUDE.md.
+#
+# --wait-for-gateway: capped to 30 min in ibkr_backfill.py (was 60).
+# --reenable: re-enable instruments that successfully receive data; subscription-gated
+#             ones (ZW/ZM/ZL/MBT/MET — issue #174) stay disabled if no_data returned.
+# --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments.
+# python3 -u: unbuffered output so logs appear in real-time through any pipeline.
+EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 365 \
     --reenable "ZS,ZL,ZW,ZC,ZM,MET,6S" \
     --restart-engine \
-    >> "$LOG_FILE" 2>&1
+    >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 
-EXIT_CODE=$?
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-if [ $EXIT_CODE -eq 0 ]; then
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Backfill completed successfully" >> "$LOG_FILE"
+if [ "$EXIT_CODE" -eq 0 ]; then
+    echo "$END_TS Backfill completed successfully" >> "$LOG_FILE"
+    send_telegram "✅ <b>Sunday IBKR Backfill: COMPLETED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+Log: ${LOG_FILE}"
 else
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') Backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
-    send_telegram "❌ <b>Sunday IBKR Backfill FAILED</b>
+    echo "$END_TS Backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    # Include last 20 lines of the log so the operator can see WHY without SSHing.
+    # Escape HTML-special characters because the log routinely contains things like
+    # `<Future ...>`, `<Contract ...>`, and `<stdin>` from Python tracebacks — Telegram
+    # `parse_mode=HTML` returns 400 on a stray `<` and our `curl … || true` would
+    # swallow that, re-creating the silent-failure mode this fix is meant to eliminate.
+    # Order matters: ampersand must be replaced first.
+    LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
+    LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    send_telegram "❌ <b>Sunday IBKR Backfill: FAILED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
 Exit code: ${EXIT_CODE}
-Check log: ${LOG_FILE}"
+Log: ${LOG_FILE}
+
+<b>Last 20 log lines:</b>
+<pre>${LOG_TAIL}</pre>"
 fi
 
-exit $EXIT_CODE
+exit "$EXIT_CODE"
