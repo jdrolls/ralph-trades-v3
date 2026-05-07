@@ -1074,6 +1074,7 @@ def main():
     # V4.1.16: NT CSV cross-reference (catches phantom DB fills + race-condition misses)
     nt_findings: list = []
     nt_csv_path = None
+    csv_skipped = False
     if not args.skip_nt_csv:
         nt_csv_path = args.nt_csv or find_nt_csv_for_date(target_date)
         if nt_csv_path and os.path.exists(nt_csv_path):
@@ -1092,6 +1093,11 @@ def main():
                 print(f"    [RACE]    sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['nt_time']}: {f['detail']}")
         else:
             print(f"\nNT EXECUTION CROSS-REFERENCE: no CSV for {target_date} found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/")
+            csv_skipped = True
+            print("AUDIT_CSV_SKIPPED=true")
+    else:
+        csv_skipped = True
+        print("AUDIT_CSV_SKIPPED=true")
 
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
