@@ -46,8 +46,61 @@ const FRESH_CUTOFF = '2026-04-26 15:11:00';
 
 // Cache stats for 60s — the runs table is 46GB and grows constantly; hitting it with
 // 6 independent sub-queries on every dashboard poll causes 12s+ timeouts under engine load.
+//
+// Issue #168: the heavy COUNT/MAX/PERCENTILE_CONT scan now lives in the
+// `runs_stats_cache` materialized view, refreshed every 5 min by
+// ralph-stats-refresh.timer. The 60s in-memory cache below is the secondary
+// guard — MV stale + cache fresh bounds the longest stale chain at ~6 min.
 let _statsCache: { data: Record<string, unknown>; ts: number } | null = null;
 const STATS_CACHE_TTL = 60_000;
+
+// Postgres relation-does-not-exist code. Surfaced when the MV migration
+// (engine/scripts/migrate_runs_stats_cache.sql) hasn't been applied yet
+// — we fall back to the live aggregate so a fresh deploy never hard-fails.
+const PG_UNDEFINED_TABLE = '42P01';
+
+function isMvMissing(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { code?: string }).code === PG_UNDEFINED_TABLE;
+}
+
+// Live-query fallback — same shape as the cached row in the MV. Used when
+// the MV is missing (fresh deploy, dropped by hand, replicated env). Never
+// silent: caller logs the fallback at warn level.
+async function liveStatsAggregate() {
+  const rows = await sql`
+    SELECT
+      COUNT(*)                                                              AS total_runs,
+      COALESCE(MAX(phase1_score) FILTER (WHERE phase1_score > 0) / 100.0, 0) AS apex_phase1_pass_rate,
+      COALESCE(MAX(phase2_score) FILTER (WHERE phase2_score > 0) / 100.0, 0) AS apex_phase2_pass_rate,
+      COALESCE(MAX(phase3_score) FILTER (WHERE phase3_score > 0) / 100.0, 0) AS apex_phase3_pass_rate,
+      COUNT(*) FILTER (WHERE passed_filter = true)                         AS total_winners,
+      COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') AS runs_today,
+      AVG(optimization_score) FILTER (WHERE optimization_score > 0)        AS avg_score,
+      MAX(optimization_score)                                              AS max_score,
+      PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score)
+        FILTER (WHERE optimization_score > 0)                              AS median_score,
+      AVG(optimization_score) FILTER (
+        WHERE optimization_score > 0 AND run_timestamp > NOW() - INTERVAL '30 days'
+      )                                                                    AS avg_30d
+    FROM runs
+    WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
+  `;
+  return rows[0] || {};
+}
+
+async function readStatsAggregate() {
+  try {
+    const rows = await sql`SELECT * FROM runs_stats_cache LIMIT 1`;
+    if (rows.length > 0) return rows[0];
+  } catch (err) {
+    if (isMvMissing(err)) {
+      console.warn('runs_stats_cache MV missing — falling back to live query (apply engine/scripts/migrate_runs_stats_cache.sql)');
+      return liveStatsAggregate();
+    }
+    throw err;
+  }
+  return liveStatsAggregate();
+}
 
 router.get('/api/stats', async (c) => {
   const now = Date.now();
@@ -55,19 +108,10 @@ router.get('/api/stats', async (c) => {
     return c.json(_statsCache.data);
   }
 
-  // V6: Only count Databento-era runs and Databento-validated winners.
-  const [runsRow, winnersRow] = await Promise.all([
-    sql`
-      SELECT
-        COUNT(*)                                                              AS total_runs,
-        COALESCE(MAX(phase1_score) FILTER (WHERE phase1_score > 0) / 100.0, 0) AS apex_phase1_pass_rate,
-        COALESCE(MAX(phase2_score) FILTER (WHERE phase2_score > 0) / 100.0, 0) AS apex_phase2_pass_rate,
-        COALESCE(MAX(phase3_score) FILTER (WHERE phase3_score > 0) / 100.0, 0) AS apex_phase3_pass_rate,
-        COUNT(*) FILTER (WHERE passed_filter = true)                         AS total_winners,
-        COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours') AS runs_today
-      FROM runs
-      WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
-    `,
+  // Read aggregates from the MV (or live-query fallback). The winners-table
+  // count stays a live query — it's a different table and not part of the MV.
+  const [statsRow, winnersRow] = await Promise.all([
+    readStatsAggregate(),
     sql`
       SELECT COUNT(*) AS apex_winners
       FROM winners
@@ -77,7 +121,11 @@ router.get('/api/stats', async (c) => {
     `,
   ]);
 
-  const data = { ...runsRow[0], ...winnersRow[0] };
+  // Drop MV-internal columns that the API doesn't advertise.
+  const { singleton: _s, refreshed_at: _ra, avg_score: _avg, max_score: _max,
+    median_score: _med, avg_30d: _a30, ...statsForApi } = statsRow as Record<string, unknown>;
+
+  const data = { ...statsForApi, ...winnersRow[0] };
   _statsCache = { data, ts: now };
   return c.json(data);
 });
@@ -411,27 +459,11 @@ router.get('/api/stats/enhanced', async (c) => {
   // V5_RESET retained for the 30-day score distribution sub-query below — that is a
   // secondary chart aggregating optimization_score across the V5.1 dual-mode regime.
   // V6 top-card aggregates (issue #2) filter on FRESH_CUTOFF (module scope) instead.
+  // Issue #168: aggregate scan now reads from runs_stats_cache MV (5-min refresh).
   const V5_RESET = '2026-03-15 13:46:00';
   try {
-    const [statsRow, winnersRow, distribution, topPerformers, tierRow] = await Promise.all([
-      sql`
-        SELECT
-          COUNT(*)                                                                            AS total_runs,
-          COALESCE(MAX(phase1_score) FILTER (WHERE phase1_score > 0) / 100.0, 0)              AS apex_phase1_pass_rate,
-          COALESCE(MAX(phase2_score) FILTER (WHERE phase2_score > 0) / 100.0, 0)              AS apex_phase2_pass_rate,
-          COALESCE(MAX(phase3_score) FILTER (WHERE phase3_score > 0) / 100.0, 0)              AS apex_phase3_pass_rate,
-          COUNT(*) FILTER (WHERE passed_filter = true)                                        AS total_winners,
-          COUNT(*) FILTER (WHERE run_timestamp > NOW() - INTERVAL '24 hours')                 AS runs_today,
-          AVG(optimization_score) FILTER (WHERE optimization_score > 0)                       AS avg_score,
-          MAX(optimization_score)                                                             AS max_score,
-          PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY optimization_score)
-            FILTER (WHERE optimization_score > 0)                                             AS median_score,
-          AVG(optimization_score) FILTER (
-            WHERE optimization_score > 0 AND run_timestamp > NOW() - INTERVAL '30 days'
-          )                                                                                   AS avg_30d
-        FROM runs
-        WHERE run_timestamp >= ${FRESH_CUTOFF}::timestamp
-      `,
+    const [statsAggregate, winnersRow, distribution, topPerformers, tierRow] = await Promise.all([
+      readStatsAggregate(),
       sql`
         SELECT COUNT(*) AS apex_winners
         FROM winners
@@ -486,14 +518,18 @@ router.get('/api/stats/enhanced', async (c) => {
       `,
     ]);
 
-    const row = (statsRow[0] || {}) as Record<string, unknown>;
+    const row = (statsAggregate || {}) as Record<string, unknown>;
     const avgAllTime = Number(row.avg_score) || 0;
     const avg30d = Number(row.avg_30d) || 0;
     const improvementPct = avgAllTime > 0 ? ((avg30d - avgAllTime) / avgAllTime * 100) : 0;
 
+    // Strip MV-internal columns. The previous response intentionally spread
+    // avg_score/max_score/median_score/avg_30d at the top level, so those stay.
+    const { singleton: _s, refreshed_at: _ra, ...rowForApi } = row;
+
     const tier = (tierRow[0] || {}) as Record<string, unknown>;
     const data = {
-      ...row,
+      ...rowForApi,
       ...winnersRow[0],
       score_distribution: distribution.map((r: { bucket: number; count: number; percentage: number }) => ({
         bucket: Number(r.bucket),
