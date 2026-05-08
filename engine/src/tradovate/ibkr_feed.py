@@ -90,7 +90,6 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     # Agriculture
     "ZC.v.0": ("ZC", "CBOT"),
     "ZS.v.0": ("ZS", "CBOT"),
-    "ZW.v.0": ("ZW", "CBOT"),
     # Currencies — IBKR uses 3-letter ISO codes, not CME 6-letter codes
     "6E.v.0": ("EUR", "CME"),
     "6J.v.0": ("JPY", "CME"),
@@ -98,8 +97,6 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     "6C.v.0": ("CAD", "CME"),
     "6A.v.0": ("AUD", "CME"),
     "6S": ("CHF", "CME"),
-    # Crypto
-    "MBT": ("MBT", "CME"),
     # Mini / Micro instruments
     "MES.v.0": ("MES", "CME"),
     "MNQ.v.0": ("MNQ", "CME"),
