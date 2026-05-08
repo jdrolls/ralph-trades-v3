@@ -10,15 +10,31 @@
 
 On 2026-05-07, Crimson Defender (s92, donchian SI 5m, sl_ticks=2, tp_ticks=35) ran on `SimCT-Bulenox-2 → BX-M103090052061`. The sim master entered short on silver and rode it down 2.03 points (+$10,150 unrealized at peak). The PA follower entered the same trade 148 ticks worse (sim 81.88, PA 81.14) and was stopped out 248 milliseconds later for ~-$75.
 
-This was not a one-off. Sixty days of `nt_executions` show that SI cross-broker entry-slippage between CrossTrade sim and Rithmic PA is **structural**: median 35.5 ticks worse for the PA, P95 130.5 ticks worse, max 148 ticks. Every other instrument we trade — GC, MES, MCL, MNQ, ES, MYM, M2K, QM — shows median 0 ticks across the same query window. Silver is uniquely affected.
+This was not a one-off. Sixty days of `nt_executions` show that SI cross-broker entry-slippage between CrossTrade sim and Rithmic PA is **structural across n=8 paired SI trades**: median 35.5 ticks worse for the PA, P95 130.5 ticks worse, max 148 ticks. (Sample is small — directional signal, not statistically definitive on its own. The structural argument rests on every other instrument showing median 0 across the same 60-day query, which is a stronger comparator than the SI numbers alone.)
 
-The math:
+**Cross-broker slippage by instrument root** (`nt_executions`, last 60 days, sim ↔ non-sim follower entries paired within 5 seconds, ticks worse for the PA in trade direction):
 
-| SL width | Result |
-|----------|--------|
-| 5–20 ticks | Below median slippage (35.5). Follower stops out almost instantly. |
-| 50 ticks | Covers median, fails P95. Half of trades still impossible. |
-| 130+ ticks (covers P95) | $3,263 single-trade risk on SI. **Exceeds Bulenox 50K daily loss limit ($2,500).** Account blown in one trade. |
+| root | n | median ticks | P95 ticks | tick_value $ | median $ on 1 contract |
+|------|---|--------------|-----------|--------------|------------------------|
+| **SI** | **8** | **35.5** | **130.5** | **$25** | **$888** |
+| GC | 28 | 0.0 | 3.0 | $10 | $0 |
+| MES | 25 | 0.0 | 3.4 | $1.25 | $0 |
+| MCL | 161 | 0.0 | 4.0 | $1 | $0 |
+| MNQ | 28 | 0.0 | 1.0 | $0.50 | $0 |
+| ES | 74 | 0.0 | 1.0 | $12.50 | $0 |
+| MYM | 81 | 0.0 | 8.0 | $0.50 | $0 |
+| M2K | 40 | 0.0 | 0.0 | $0.50 | $0 |
+| QM | 26 | 0.0 | 0.0 | $1.70 | $0 |
+
+SI is the only instrument with non-trivial cross-broker slippage. The other roots' median-0 baseline is what makes silver's 35.5-tick median a structural outlier rather than a small-sample artifact.
+
+The math (per-contract, on Bulenox 50K with $2,500 daily loss limit):
+
+| SL width | Single-trade risk | Result |
+|----------|-------------------|--------|
+| 5–20 ticks | $125–$500 | Below median slippage (35.5 ticks). Follower stops out almost instantly. |
+| 50 ticks | $1,250 | Covers median, fails P95. Half of trades still impossible. |
+| 130+ ticks (covers P95) | **130.5 × $25 × 1 = $3,263** | **Exceeds Bulenox 50K daily loss limit ($2,500).** Account blown in one trade. |
 
 There is no SL width that simultaneously absorbs cross-broker slippage **and** fits inside the prop firm's daily loss limit. Silver doesn't work on copy-trade prop deployment. Period.
 
@@ -91,6 +107,8 @@ GROUP BY root;
 `SIL.v.0` was already inactive — no change.
 
 `scripts/migrate_2026-05-07_pull-silver-deployment.sql` is the idempotent migration that captures the change. Run on dora after the PR merges (or any time after the position is flat).
+
+**Why `status='closed'` is sufficient to detach the follower:** the engine's executor reads follower accounts from `prop_farm_accounts` at strategy load time via the query at `engine/src/live/executor.py:267-275`, which filters `status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')`. Setting `status='closed'` removes the row from that filter, so on the executor's next 60-second strategy reload the BX follower is no longer in `LiveStrategy.follower_accounts` and CrossTrade copy-trade replication for that strategy stops at the engine boundary. Same mechanism CLAUDE.md gotcha #74 (V4.1.28) describes for follower-divergence detection.
 
 ---
 
