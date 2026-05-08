@@ -12,10 +12,10 @@ Usage:
     python scripts/ibkr_backfill.py
 
     # Backfill specific instruments
-    python scripts/ibkr_backfill.py --instruments ZS,ZL,ZW,ZC,ZM,MET,6S
+    python scripts/ibkr_backfill.py --instruments ZS,ZC,6S
 
     # Backfill and re-enable disabled instruments
-    python scripts/ibkr_backfill.py --reenable ZS,ZL,ZW,ZC,ZM,MET,6S
+    python scripts/ibkr_backfill.py --reenable ZS,ZC,6S
 
     # Custom duration
     python scripts/ibkr_backfill.py --days 365
@@ -129,13 +129,6 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     # Agriculture
     "ZC": ("ZC", "CBOT"),
     "ZS": ("ZS", "CBOT"),
-    # ZW/ZM/ZL returning no_data from IBKR as of 2026-05-04 — see issue #174 (subscription/roll investigation)
-    "ZW": ("ZW", "CBOT"),
-    "ZM": ("ZM", "CBOT"),
-    "ZL": ("ZL", "CBOT"),
-    # Crypto / other — MBT/MET returning no_data from IBKR as of 2026-05-04 — see issue #174
-    "MBT": ("MBT", "CME"),
-    "MET": ("MET", "CME"),
 }
 
 

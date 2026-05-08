@@ -63,15 +63,15 @@ source .venv/bin/activate
 # consecutive Sunday cron failures (issue #181). See gotcha in CLAUDE.md.
 #
 # --wait-for-gateway: capped to 30 min in ibkr_backfill.py (was 60).
-# --reenable: re-enable instruments that successfully receive data; subscription-gated
-#             ones (ZW/ZM/ZL/MBT/MET — issue #174) stay disabled if no_data returned.
+# --reenable: re-enable instruments that successfully receive data; instruments
+#             that return no_data stay disabled until the underlying issue is resolved.
 # --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments.
 # python3 -u: unbuffered output so logs appear in real-time through any pipeline.
 EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 365 \
-    --reenable "ZS,ZL,ZW,ZC,ZM,MET,6S" \
+    --reenable "ZS,ZC,6S" \
     --restart-engine \
     >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 

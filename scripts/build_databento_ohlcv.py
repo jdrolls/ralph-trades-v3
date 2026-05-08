@@ -36,8 +36,7 @@ INSTRUMENTS = [
     ("ZB",  "ZB.FUT"),  ("ZF",  "ZF.FUT"),  ("ZT",  "ZT.FUT"),  ("UB",  "UB.FUT"),
     ("6E",  "6E.FUT"),  ("M6E", "M6E.FUT"), ("6J",  "6J.FUT"),  ("6A",  "6A.FUT"),
     ("M6A", "M6A.FUT"), ("6B",  "6B.FUT"),  ("6C",  "6C.FUT"),  ("6S",  "6S.FUT"),
-    ("ZC",  "ZC.FUT"),  ("ZS",  "ZS.FUT"),  ("ZW",  "ZW.FUT"),  ("ZM",  "ZM.FUT"),
-    ("ZL",  "ZL.FUT"),  ("MBT", "MBT.FUT"), ("MET", "MET.FUT"),
+    ("ZC",  "ZC.FUT"),  ("ZS",  "ZS.FUT"),
 ]
 
 

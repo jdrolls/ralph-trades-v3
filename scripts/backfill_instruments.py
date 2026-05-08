@@ -32,9 +32,7 @@ ALL_INSTRUMENTS = [
     # Interest Rates
     "ZN", "ZB", "ZF", "ZT",
     # Agriculture
-    "ZC", "ZS", "ZW", "ZM", "ZL",
-    # Crypto
-    "MBT", "MET",
+    "ZC", "ZS",
 ]
 
 
