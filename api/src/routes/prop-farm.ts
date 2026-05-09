@@ -154,23 +154,97 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
   return c.json(result[0]);
 });
 
-// PATCH /api/prop-farm/accounts/:id/balance - Update account balance (manual sync)
-// Auto-bumps high_water_mark and stamps balance_updated_at = NOW().
+// PATCH /api/prop-farm/accounts/:id/balance — update account balance.
+//
+// Two modes (issue #201):
+//   1. `{ "from_snapshot": true }` — read the latest nt_account_snapshots
+//      row by account_name (NT broker truth) and write it. Stale snapshot
+//      (>30 min RTH / 2h off-hours) → 409 with reason; no inflation.
+//   2. `{ "current_balance": <num> }` — manual override (typed into the
+//      dashboard prompt). Useful when NT is offline or the operator has
+//      a known-good number.
+//
+// Both modes auto-bump high_water_mark and stamp balance_updated_at = NOW().
+// Mirrors scripts/update_prop_farm_balances.py — gotcha #79: keep these
+// two write paths in sync.
+//
 // Auth covered by router-level authMiddleware.
+const RTH_FRESHNESS_SECONDS = 30 * 60;          // 30 min
+const OFFHOURS_FRESHNESS_SECONDS = 2 * 60 * 60; // 2h
+
+function freshnessWindowSeconds(now: Date): number {
+  // Mon..Fri 13:30..21:00 UTC (US futures regular trading hours, rough).
+  const day = now.getUTCDay();
+  if (day === 0 || day === 6) return OFFHOURS_FRESHNESS_SECONDS;
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  if (minutes < 13 * 60 + 30 || minutes > 21 * 60) return OFFHOURS_FRESHNESS_SECONDS;
+  return RTH_FRESHNESS_SECONDS;
+}
+
 router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
   const id = parseInt(c.req.param('id'));
   const body = await c.req.json();
-  const { current_balance } = body;
+  const fromSnapshot: boolean = body.from_snapshot === true;
+  const explicitBalance = body.current_balance;
 
-  if (current_balance === undefined || current_balance === null) {
-    return c.json({ error: 'current_balance is required' }, 400);
+  if (!fromSnapshot && (explicitBalance === undefined || explicitBalance === null)) {
+    return c.json({ error: 'current_balance is required (or set from_snapshot=true)' }, 400);
+  }
+
+  let newBalance: number | string;
+  let snapshotMeta: { observed_at: string; age_seconds: number } | null = null;
+
+  if (fromSnapshot) {
+    // Look up account_name first; nt_account_snapshots is keyed on account_name
+    // (PA accounts without sim masters still get snapshots — gotcha #79 mirror).
+    const acctRows = await sql`
+      SELECT account_name FROM prop_farm_accounts WHERE id = ${id}
+    `;
+    if (acctRows.length === 0) {
+      return c.json({ error: 'Account not found' }, 404);
+    }
+    const accountName = acctRows[0].account_name;
+    if (!accountName) {
+      return c.json({ error: 'Account has no account_name; cannot match snapshot' }, 409);
+    }
+
+    const snapRows = await sql`
+      SELECT cash_value, observed_at
+        FROM nt_account_snapshots
+       WHERE account_name = ${accountName}
+       ORDER BY observed_at DESC
+       LIMIT 1
+    `;
+    if (snapRows.length === 0) {
+      return c.json({ error: `No NT snapshot for account_name=${accountName}` }, 409);
+    }
+    const snap = snapRows[0];
+    const observedAt = new Date(snap.observed_at);
+    const now = new Date();
+    const ageSeconds = Math.max(0, Math.floor((now.getTime() - observedAt.getTime()) / 1000));
+    const window = freshnessWindowSeconds(now);
+    if (ageSeconds > window) {
+      return c.json(
+        {
+          error: 'NT snapshot is stale',
+          observed_at: observedAt.toISOString(),
+          age_seconds: ageSeconds,
+          freshness_window_seconds: window,
+        },
+        409,
+      );
+    }
+    newBalance = snap.cash_value;
+    snapshotMeta = { observed_at: observedAt.toISOString(), age_seconds: ageSeconds };
+  } else {
+    newBalance = explicitBalance;
   }
 
   const result = await sql`
     UPDATE prop_farm_accounts
-    SET current_balance = ${current_balance},
+    SET current_balance = ${newBalance},
         balance_updated_at = NOW(),
-        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), ${current_balance}),
+        high_water_mark = GREATEST(COALESCE(high_water_mark, 0), ${newBalance}),
         updated_at = NOW()
     WHERE id = ${id}
     RETURNING *
@@ -184,6 +258,7 @@ router.patch('/api/prop-farm/accounts/:id/balance', async (c) => {
   return c.json({
     ...a,
     drawdown_remaining: computeDrawdownRemaining(a.firm, a.account_size, a.current_balance),
+    ...(snapshotMeta ? { snapshot: snapshotMeta } : {}),
   });
 });
 
