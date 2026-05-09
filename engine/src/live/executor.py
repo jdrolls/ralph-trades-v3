@@ -179,6 +179,13 @@ class StrategyExecutor:
         WATCHDOG_STALL_SECONDS = 300  # 5 minutes
         self._watchdog_stall_limit = WATCHDOG_STALL_SECONDS
 
+        # V4.1.35 (issue #203): Track whether SIGTERM came from the watchdog
+        # vs an operator/systemd-initiated stop. Watchdog kills MUST exit
+        # non-zero so systemd's `Restart=on-failure` actually fires; operator
+        # stops MUST exit zero so `systemctl stop ralph-live` doesn't trigger
+        # a restart loop. _graceful_shutdown() reads this flag to decide.
+        self._watchdog_initiated_kill: bool = False
+
         # V4.1.10: IBKR stuck-reconnect alert dedupe.
         # The watchdog pages once per stuck episode (not every 30s). Set to
         # True after the first alert fires, reset when the feed recovers.
@@ -3552,8 +3559,20 @@ class StrategyExecutor:
         log.info("position_reconciliation_complete")
 
     async def _graceful_shutdown(self, sig: signal.Signals) -> None:
-        """Handle SIGTERM/SIGINT for clean IBKR disconnection."""
-        log.info("graceful_shutdown_received: signal=%s", sig.name)
+        """Handle SIGTERM/SIGINT for clean IBKR disconnection.
+
+        V4.1.35 (issue #203): If the SIGTERM was sent by the watchdog
+        (self._watchdog_initiated_kill = True), the process MUST exit with
+        a non-zero status so systemd's `Restart=on-failure` triggers.
+        Without this, V4.1.8's clean shutdown path would let the executor
+        exit 0 even when killed by the watchdog — systemd would treat that
+        as an operator-requested stop and never restart, leaving a zombie
+        window (10h observed 2026-05-08 02:18 → 12:51 UTC).
+        """
+        log.info(
+            "graceful_shutdown_received: signal=%s watchdog_initiated=%s",
+            sig.name, self._watchdog_initiated_kill,
+        )
         self.running = False
         try:
             await asyncio.wait_for(self.stop(), timeout=10.0)
@@ -3561,6 +3580,20 @@ class StrategyExecutor:
             log.warning("graceful_shutdown_timeout: stop() took >10s")
         except Exception as e:
             log.error("graceful_shutdown_error: %s", e)
+
+        # V4.1.35 (issue #203): exit non-zero on watchdog-initiated kill so
+        # systemd's `Restart=on-failure` fires. Operator-initiated SIGTERM
+        # (systemctl stop) leaves the flag False → exit 0 (no auto-restart
+        # loop on intentional stops).
+        if self._watchdog_initiated_kill:
+            log.error(
+                "graceful_shutdown_exit_nonzero: watchdog-initiated SIGTERM — "
+                "exiting status=1 to trigger systemd Restart=on-failure"
+            )
+            # os._exit bypasses asyncio cleanup that may already be torn down
+            # and guarantees the exit status — sys.exit() raises SystemExit
+            # which the asyncio loop may swallow inside a Task.
+            os._exit(1)
 
     async def run(self) -> None:
         """Main execution loop."""
@@ -4437,6 +4470,12 @@ class StrategyExecutor:
                         stall_seconds, self._watchdog_stall_limit,
                         len(self.strategies),
                     )
+                    # V4.1.35 (issue #203): Mark this kill as watchdog-initiated
+                    # BEFORE sending SIGTERM so _graceful_shutdown() can exit
+                    # non-zero — otherwise systemd's `Restart=on-failure`
+                    # treats the clean exit as operator-requested and never
+                    # restarts (10h zombie window observed 2026-05-08).
+                    self._watchdog_initiated_kill = True
                     # V4.1.8: SIGTERM first for graceful IBKR disconnect
                     os.kill(os.getpid(), signal.SIGTERM)
                     # If still alive after 12s, SIGKILL as fallback
