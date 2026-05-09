@@ -1437,12 +1437,63 @@ curl -s -X POST "$CROSSTRADE_WEBHOOK_URL" \
 1,31 * * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
 # Sunday evening (market open prep)
 1,31 22-23 * * 0 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
+# Pre-market hard gates (12:30 UTC) — issue #202
+30 12 * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
 # Full report at 9 AM ET
 0 13 * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh --report
+# Post-market audit invocation (22:00 UTC) — issues #202, #204
+0 22 * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
 ```
 
 **Auto-fixes:** Restarts ralph-live, ralph-engine, ralph-api, ralph-dashboard, ib-gateway container if down.
 **Manual-fix alerts:** NinjaTrader data subscriptions (open charts), CrossTrade auth failures.
+
+#### Pre-market hard gates (12:30 UTC, issue #202)
+
+The 12:30 UTC weekday invocation runs five additional gates that, on FAIL, write a CRITICAL line to `/tmp/ralph-health.log`, send a Telegram alert, append a `result=fail` row to `logs/audit-runs.jsonl`, and exit non-zero so a paired wrapper can refuse to enable trading.
+
+| Gate | Verdict | Trigger |
+|---|---|---|
+| **Gate 1** | FAIL | Zero `live_strategies` rows where `is_enabled = TRUE` |
+| **Gate 1** | WARN | Enabled count dropped >50% vs. last `audit-runs.jsonl` row mentioning `<N> strategies` |
+| **Gate 2** | FAIL | Any enabled strategy has NULL `session_start` or `session_end` (executor's `is_active()` gate never opens — Friday 2026-05-08 signature) |
+| **Gate 3** | WARN | All enabled strategies have NULL or >7d-old `last_signal_time` (suspicious bulk redeploy) |
+| **Gate 4** | FAIL | No `*_<YYYYMMDD>.parquet` in `engine/data/daily_bars/` for prior business day **AND** prior session had `live_orders > 0` |
+| **Gate 4** | FAIL | No prior-day parquet **AND** prior session had zero `live_orders` **AND** an `executor_starting` event appears in the executor log (silent-zombie signature) |
+| **Gate 5** | always | At 22:00 UTC, ALWAYS invokes `post_market_audit.py --skip-nt-csv --date <today>` regardless of trade count — see "Post-market audit-trigger contract" below |
+
+Override knobs (operator-initiated only):
+- `RALPH_INVOCATION_PHASE_OVERRIDE=pre_market|post_market|other` — force a specific phase regardless of clock (for tests; do not set in cron)
+- `RALPH_HEALTH_LOG=/path/to/log` — redirect the CRITICAL log
+- `RALPH_AUDIT_LOG=/path/to/jsonl` — redirect the audit-runs log
+- `RALPH_SKIP_POST_MARKET_AUDIT=1` — skip Gate 5 audit invocation (maintenance windows only)
+
+Simulation tests for the pre-market gates live at `scripts/test_live_trading_check.sh` and use a stub-harness PATH (psql, curl, docker, etc. are mocked) so the gate logic can be exercised without a database. Run with `bash scripts/test_live_trading_check.sh` — five tests cover the FAIL paths for Gates 1, 2, 4, the healthy-state path, and the `phase=other` no-fire path.
+
+#### Post-market audit-trigger contract (issues #202, #204)
+
+**The post-market audit fires Mon-Fri at 22:00 UTC unconditionally on market days, regardless of trade count.** This replaces the prior implicit short-circuit where a zero-trade day produced no audit row, no `audit-runs.jsonl` entry, and no forensic record (Friday 2026-05-08 incident).
+
+The contract is enforced in two places:
+
+1. **Dora-side (primary)** — `scripts/live-trading-check.sh` Section 9 detects `INVOCATION_PHASE=post_market` and runs `post_market_audit.py --skip-nt-csv --date <today>` via the engine venv. Pass → `audit-runs.jsonl post_market cron pass` row. Fail → CRITICAL alert + `audit-runs.jsonl post_market cron fail` row.
+
+2. **Mac-side (defense-in-depth)** — `scripts/audit_reverse_check.sh` runs daily at 22:30 UTC (16:30 MDT during DST) via the DORA cron `ralph-audit-reverse-check`. It SSHes to dora, runs `audit_runs_today.sh post_market today`, and alerts via Pulse/Telegram if no `post_market` entry exists for today's UTC date. This catches the residual case where the dora-side cron itself fails (script edit broken, dora unreachable, etc.).
+
+Reading the audit log:
+```bash
+# Did the post-market audit run today?
+ssh dora '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today'
+# Last 7 days of all check runs
+ssh dora '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
+```
+
+If the Mac-side reverse-check fires, the runbook is:
+1. SSH to dora and run the helper manually — confirm the missing entry.
+2. Check `journalctl -u cron` (or equivalent) for the dora-side 22:00 UTC run.
+3. Check `/tmp/ralph-health.log` for any CRITICAL line at the 22:00 UTC mark.
+4. If none, the cron itself failed — restart cron / re-deploy `live-trading-check.sh`.
+5. Once recovered, manually re-run: `ssh dora 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
 
 ### Enabled Live Strategies (Current)
 
