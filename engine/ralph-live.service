@@ -2,6 +2,13 @@
 Description=Ralph Trades V4 - Live Trading Executor
 After=network.target postgresql.service ralph-engine.service
 Wants=postgresql.service
+# V4.1.35 (issue #203): StartLimit lives in [Unit] in modern systemd. Allow
+# up to 10 restarts in a 10-minute window before giving up — a watchdog-stall
+# burst followed by recovery should NOT exhaust the burst counter on a
+# single bad session day. With RestartSec=30 below, 10 attempts span 5min
+# of restart pacing inside the 10-min window.
+StartLimitIntervalSec=600
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -21,9 +28,19 @@ KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
 
-# Restart on crash but not immediately (avoid rapid-fire trading on error)
+# V4.1.35 (issue #203): Restart on crash AND on watchdog-initiated SIGTERM.
+# The executor's _graceful_shutdown() path now exits status=1 when the kill
+# came from the internal watchdog (loop-stall detector), so `on-failure`
+# fires. Operator-initiated `systemctl stop` still produces exit 0 → no
+# restart loop on intentional stops.
+#
+# Pre-fix behaviour (2026-05-08 incident): watchdog SIGTERM → graceful
+# shutdown → exit 0 → systemd treats as clean stop → 10h zombie window
+# until manual restart. See issue #203.
 Restart=on-failure
 RestartSec=30
+# SuccessExitStatus left at default (0 only) — any non-zero exit (incl. the
+# watchdog's deliberate exit 1) triggers a restart.
 
 # Logging — V4.1.14: journal instead of file-append. The previous
 # `append:/path` mode kept the process's stdout FD bound to the inode opened
