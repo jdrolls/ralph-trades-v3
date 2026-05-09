@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """
-Auto-update prop farm account balances from realized P&L.
+Auto-update prop farm account balances from NT broker truth.
 
-Recomputes `prop_farm_accounts.current_balance` for every active account by
-summing `live_positions.realized_pnl` for the linked sim_account_id since
-the account's date boundary, subtracting cumulative payouts, and applying
-the result to the database.
+V2 (issues #201, #200):
+  - Source of truth is nt_account_snapshots (NT AccountItem.CashValue), not
+    live_positions.realized_pnl on the sim master. The follower fills via
+    a different broker with different slippage (gotcha #83) — sim P&L was
+    always inflated, never deflated.
+  - Keys on account_name, NOT sim_account_id. PA accounts without a sim
+    master (e.g. BX-M103090052061) get balances populated naturally.
+  - Stale snapshot (>30 min RTH / 2h off-hours) → row skipped with warning,
+    never silently inflated.
+  - Auto-blown (issue #200): when balance falls below the firm-specific
+    daily-loss-limit floor OR the trailing-DD floor, flips status='blown'
+    + blown_date=today AND disables every live_strategies row pointed at
+    the PFA's sim_account_id. Refuses + Telegram-alerts on any open
+    live_positions for those strategies (gotcha #83).
+  - Telegram summary names account, firm, balance delta, and the strategy
+    IDs disabled on auto-blown.
 
 This script replicates the UPDATE logic from
 `PATCH /api/prop-farm/accounts/:id/balance` (api/src/routes/prop-farm.ts).
@@ -15,13 +27,14 @@ Usage:
   cd ~/live/ralph-trades-v3/engine
   python ../scripts/update_prop_farm_balances.py [--dry-run] [--no-telegram]
 
-Issue: #177
+Issues: #200, #201 (was #177)
 """
 
-import sys
-import os
 import argparse
+import datetime as dt
 import logging
+import os
+import sys
 from decimal import Decimal
 from typing import Optional
 
@@ -41,10 +54,18 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 # Safety guards. The PA-account upper bound (account_size + $10K) catches
 # bugs that would otherwise propagate a wildly inflated balance into the
-# dashboard / payout logic. The lower bound flags accounts that have
-# silently blown without status being updated.
+# dashboard / payout logic. The lower bound — distinct from the auto-blown
+# floor — is a paranoia rail, not the breach trigger; auto-blown logic
+# uses firm-config trailing_drawdown for the actual breach signal.
 SANITY_CEILING_DELTA = Decimal("10000")
-SANITY_FLOOR_DELTA = Decimal("5000")
+SANITY_FLOOR_DELTA = Decimal("10000")  # was $5K — relaxed; auto-blown owns breach detection
+
+# Snapshot freshness windows. RTH (US futures regular trading hours, very
+# rough) is 13:30–21:00 UTC weekdays. Outside that, NT may be closed and
+# AccountItemUpdate stops firing — accept older snapshots so the script
+# doesn't bail on Saturdays.
+RTH_FRESHNESS_SECONDS = 30 * 60        # 30 min
+OFFHOURS_FRESHNESS_SECONDS = 2 * 60 * 60  # 2h
 
 ACCOUNTS_QUERY = text("""
     SELECT
@@ -54,23 +75,26 @@ ACCOUNTS_QUERY = text("""
         pfa.account_size,
         pfa.current_balance,
         pfa.sim_account_id,
+        pfa.status,
         pfa.pa_activation_date,
         pfa.eval_start_date,
         pfa.created_at,
-        COALESCE(
-            (SELECT SUM(COALESCE(lp.realized_pnl, 0))
-             FROM live_strategies ls
-             JOIN live_positions lp ON lp.live_strategy_id = ls.id
-             WHERE ls.sim_account_id = pfa.sim_account_id
-               AND lp.closed_at IS NOT NULL
-               AND lp.opened_at >= COALESCE(pfa.pa_activation_date, pfa.eval_start_date, pfa.created_at)
-            ), 0
-        ) AS total_pnl,
+        snap.cash_value          AS snap_cash_value,
+        snap.net_liquidation     AS snap_net_liquidation,
+        snap.observed_at         AS snap_observed_at,
+        snap.received_at         AS snap_received_at,
         COALESCE(
             (SELECT SUM(amount) FROM prop_farm_payouts pfp WHERE pfp.account_id = pfa.id),
             0
         ) AS total_payouts
     FROM prop_farm_accounts pfa
+    LEFT JOIN LATERAL (
+        SELECT cash_value, net_liquidation, observed_at, received_at
+          FROM nt_account_snapshots
+         WHERE account_name = pfa.account_name
+         ORDER BY observed_at DESC
+         LIMIT 1
+    ) snap ON TRUE
     WHERE pfa.status NOT IN ('blown', 'closed', 'payout_received')
     ORDER BY pfa.id
 """)
@@ -84,20 +108,48 @@ UPDATE_QUERY = text("""
     WHERE id = :account_id
 """)
 
+MARK_BLOWN_QUERY = text("""
+    UPDATE prop_farm_accounts
+    SET status = 'blown',
+        blown_date = CURRENT_DATE,
+        current_balance = :new_balance,
+        balance_updated_at = NOW(),
+        updated_at = NOW()
+    WHERE id = :account_id
+""")
+
+# Strategies pointed at the blown PFA's sim master. Used for both the
+# open-position check (refuse + alert) and the disable cascade (auto-blown).
+STRATEGIES_FOR_SIM_QUERY = text("""
+    SELECT ls.id, ls.is_enabled,
+           COUNT(lp.id) FILTER (WHERE lp.closed_at IS NULL) AS open_positions
+      FROM live_strategies ls
+      LEFT JOIN live_positions lp ON lp.live_strategy_id = ls.id
+     WHERE ls.sim_account_id = :sim_account_id
+     GROUP BY ls.id, ls.is_enabled
+""")
+
+DISABLE_STRATEGY_QUERY = text("""
+    UPDATE live_strategies
+    SET is_enabled = false,
+        updated_at = NOW()
+    WHERE id = :strategy_id
+""")
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Auto-update prop farm account balances from realized P&L."
+        description="Auto-update prop farm account balances from NT broker truth.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print computed balances without writing to DB or sending Telegram messages.",
+        help="Print computed balances and would-be auto-blown actions without writing to DB or sending Telegram messages.",
     )
     parser.add_argument(
         "--no-telegram",
         action="store_true",
-        help="Skip Telegram notifications (errors and summary).",
+        help="Skip Telegram notifications (errors, summary, auto-blown alerts).",
     )
     return parser.parse_args()
 
@@ -111,23 +163,67 @@ def to_decimal(value) -> Decimal:
     return Decimal(str(value))
 
 
-def compute_new_balance(row: dict) -> Decimal:
-    """new_balance = account_size + total_realized_pnl - total_payouts."""
-    account_size = to_decimal(row["account_size"])
-    total_pnl = to_decimal(row["total_pnl"])
-    total_payouts = to_decimal(row["total_payouts"])
-    return account_size + total_pnl - total_payouts
+def is_rth(now_utc: dt.datetime) -> bool:
+    """Rough RTH check — Mon–Fri 13:30–21:00 UTC (US futures session)."""
+    if now_utc.weekday() >= 5:  # Sat/Sun
+        return False
+    minutes = now_utc.hour * 60 + now_utc.minute
+    return 13 * 60 + 30 <= minutes <= 21 * 60
+
+
+def freshness_window_seconds(now_utc: dt.datetime) -> int:
+    return RTH_FRESHNESS_SECONDS if is_rth(now_utc) else OFFHOURS_FRESHNESS_SECONDS
+
+
+def snapshot_is_fresh(observed_at, now_utc: dt.datetime) -> tuple[bool, Optional[int]]:
+    """Return (is_fresh, age_seconds). is_fresh=False when observed_at is None or older than the freshness window."""
+    if observed_at is None:
+        return False, None
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=dt.timezone.utc)
+    age = (now_utc - observed_at).total_seconds()
+    return age <= freshness_window_seconds(now_utc), int(age)
+
+
+def _get_account_config(firm: str, account_size: int):
+    """Return an account-config object exposing .account_size,
+    .trailing_drawdown, .daily_loss_limit. Apex lives in APEX_V4_ACCOUNTS
+    (it's the native discovery target, not in ALL_FIRM_CONFIGS); every
+    other firm goes through firm_configs.get_firm_config(). Returns None
+    if firm/size is unknown."""
+    try:
+        if firm == "apex":
+            # Lazy import — APEX_V4_ACCOUNTS is independent of DB.
+            from src.core.apex import APEX_V4_ACCOUNTS
+
+            return APEX_V4_ACCOUNTS.get(account_size)
+        from src.core.firm_configs import get_firm_config
+
+        return get_firm_config(firm, account_size)
+    except Exception:
+        return None
+
+
+def get_firm_drawdown_floor(firm: str, account_size: int) -> Optional[Decimal]:
+    """Return the trailing-drawdown floor (account_size - trailing_drawdown)
+    for the given firm/size, or None if unknown."""
+    cfg = _get_account_config(firm, account_size)
+    if cfg is None:
+        return None
+    return Decimal(str(cfg.account_size)) - Decimal(str(cfg.trailing_drawdown))
+
+
+def get_firm_dll_floor(firm: str, account_size: int) -> Optional[Decimal]:
+    """Return the daily-loss-limit floor (account_size - daily_loss_limit)
+    for the given firm/size, or None if firm has no DLL or is unknown."""
+    cfg = _get_account_config(firm, account_size)
+    if cfg is None or not cfg.daily_loss_limit:
+        return None
+    return Decimal(str(cfg.account_size)) - Decimal(str(cfg.daily_loss_limit))
 
 
 def apply_safety_guards(row: dict, new_balance: Decimal) -> tuple[bool, Optional[str]]:
-    """Return (ok_to_write, skip_reason).
-
-    ok_to_write=False means the script must NOT issue an UPDATE for this row;
-    skip_reason carries the human-readable reason for the log + Telegram alert.
-    """
-    if row["sim_account_id"] is None:
-        return False, "no sim account linked"
-
+    """Sanity rails (paranoia) — separate from auto-blown breach detection."""
     account_size = to_decimal(row["account_size"])
     if new_balance > account_size + SANITY_CEILING_DELTA:
         return (
@@ -139,9 +235,26 @@ def apply_safety_guards(row: dict, new_balance: Decimal) -> tuple[bool, Optional
         return (
             False,
             f"balance ${new_balance:,.2f} below sanity floor "
-            f"(${account_size:,.2f} - ${SANITY_FLOOR_DELTA:,.0f}) — possible blown account",
+            f"(${account_size:,.2f} - ${SANITY_FLOOR_DELTA:,.0f})",
         )
     return True, None
+
+
+def detect_breach(firm: str, account_size: int, new_balance: Decimal) -> tuple[bool, Optional[str]]:
+    """Return (breached, reason).
+
+    Breach = balance < trailing-DD floor OR balance < DLL floor.
+    Either is sufficient to mark the account blown (issue #200).
+    """
+    dd_floor = get_firm_drawdown_floor(firm, account_size)
+    if dd_floor is not None and new_balance < dd_floor:
+        return True, f"balance ${new_balance:,.2f} < trailing-DD floor ${dd_floor:,.2f}"
+
+    dll_floor = get_firm_dll_floor(firm, account_size)
+    if dll_floor is not None and new_balance < dll_floor:
+        return True, f"balance ${new_balance:,.2f} < DLL floor ${dll_floor:,.2f}"
+
+    return False, None
 
 
 def update_balance_in_db(session, account_id: int, new_balance: Decimal) -> None:
@@ -150,6 +263,30 @@ def update_balance_in_db(session, account_id: int, new_balance: Decimal) -> None
         UPDATE_QUERY,
         {"account_id": account_id, "new_balance": new_balance},
     )
+
+
+def mark_account_blown(session, account_id: int, new_balance: Decimal) -> None:
+    """Flip status='blown' + blown_date=today + write the breach balance."""
+    session.execute(
+        MARK_BLOWN_QUERY,
+        {"account_id": account_id, "new_balance": new_balance},
+    )
+
+
+def fetch_strategies_for_sim(session, sim_account_id) -> list[dict]:
+    """Return live_strategies pointed at the given sim_account_id with
+    open-position counts. Empty list if sim_account_id is None."""
+    if sim_account_id is None:
+        return []
+    result = session.execute(
+        STRATEGIES_FOR_SIM_QUERY,
+        {"sim_account_id": sim_account_id},
+    )
+    return [dict(row._mapping) for row in result.fetchall()]
+
+
+def disable_strategy(session, strategy_id: int) -> None:
+    session.execute(DISABLE_STRATEGY_QUERY, {"strategy_id": strategy_id})
 
 
 def send_telegram(message: str, no_telegram: bool) -> None:
@@ -175,13 +312,90 @@ def send_telegram(message: str, no_telegram: bool) -> None:
 
 
 def fetch_accounts(session) -> list[dict]:
-    """Run ACCOUNTS_QUERY once and return the rows as dicts."""
     result = session.execute(ACCOUNTS_QUERY)
     return [dict(row._mapping) for row in result.fetchall()]
 
 
 def format_money(value: Decimal) -> str:
     return f"${value:,.2f}"
+
+
+def handle_breach(
+    session,
+    row: dict,
+    new_balance: Decimal,
+    breach_reason: str,
+    args: argparse.Namespace,
+) -> tuple[str, list[int]]:
+    """Auto-blown handling (issue #200).
+
+    Returns (outcome, disabled_strategy_ids).
+    outcome is one of:
+      - "blown"        — account flipped, strategies disabled (or none attached)
+      - "refused_open" — open positions present; account NOT flipped, alert sent
+    """
+    account_id   = row["id"]
+    account_name = row["account_name"]
+    firm         = row["firm"]
+    sim_account  = row["sim_account_id"]
+
+    strategies = fetch_strategies_for_sim(session, sim_account)
+    open_strategies = [s for s in strategies if int(s.get("open_positions") or 0) > 0]
+
+    if open_strategies:
+        # Gotcha #83 — never auto-disable a strategy with an open position.
+        # Refuse the auto-blown action, alert, and let the operator handle it.
+        details = ", ".join(
+            f"strategy_id={s['id']} open={s['open_positions']}" for s in open_strategies
+        )
+        msg = (
+            f"⚠️ AUTO-BLOWN REFUSED — open positions on sim master\n"
+            f"Account: {account_name} ({firm})\n"
+            f"Balance: {format_money(new_balance)}\n"
+            f"Reason: {breach_reason}\n"
+            f"Open: {details}\n"
+            f"Action: status NOT changed; flatten or close manually, then re-run."
+        )
+        logger.warning(
+            "[REFUSE-BLOWN] #%s %s (%s): %s | open_strategies=%s",
+            account_id, account_name, firm, breach_reason, details,
+        )
+        send_telegram(msg, args.no_telegram)
+        return "refused_open", []
+
+    # Safe to flip + disable.
+    disabled: list[int] = []
+    if not args.dry_run:
+        mark_account_blown(session, account_id, new_balance)
+        for s in strategies:
+            if s.get("is_enabled"):
+                disable_strategy(session, s["id"])
+                disabled.append(int(s["id"]))
+    else:
+        for s in strategies:
+            if s.get("is_enabled"):
+                disabled.append(int(s["id"]))
+
+    if disabled:
+        disabled_text = "strategies disabled: " + ", ".join(str(i) for i in disabled)
+    else:
+        disabled_text = "no enabled strategies attached" if sim_account else "no sim master attached"
+
+    prefix = "🧪 DRY-RUN " if args.dry_run else ""
+    msg = (
+        f"{prefix}🩸 ACCOUNT BLOWN\n"
+        f"Account: {account_name} ({firm})\n"
+        f"Balance: {format_money(new_balance)}\n"
+        f"Reason: {breach_reason}\n"
+        f"{disabled_text}"
+    )
+    logger.warning(
+        "[%s] #%s %s (%s): %s | %s",
+        "DRY-BLOWN" if args.dry_run else "BLOWN",
+        account_id, account_name, firm, breach_reason, disabled_text,
+    )
+    send_telegram(msg, args.no_telegram)
+    return "blown", disabled
 
 
 def main() -> int:
@@ -193,8 +407,20 @@ def main() -> int:
         args.no_telegram,
     )
 
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    rth = is_rth(now_utc)
+    fresh_window = freshness_window_seconds(now_utc)
+    logger.info(
+        "Now=%s rth=%s freshness_window=%ds",
+        now_utc.isoformat(timespec="seconds"),
+        rth,
+        fresh_window,
+    )
+
     updated = 0
     skipped = 0
+    blown = 0
+    refused_open = 0
     errors = 0
     deltas: list[Decimal] = []
     error_messages: list[str] = []
@@ -222,21 +448,58 @@ def main() -> int:
             logger.info("Fetched %d active prop farm account(s)", len(rows))
 
             for row in rows:
-                account_id = row["id"]
+                account_id   = row["id"]
                 account_name = row["account_name"]
-                firm = row["firm"]
-                old_balance = to_decimal(row["current_balance"])
+                firm         = row["firm"]
+                old_balance  = to_decimal(row["current_balance"])
                 try:
-                    new_balance = compute_new_balance(row)
+                    snap_observed = row["snap_observed_at"]
+                    fresh, age_s = snapshot_is_fresh(snap_observed, now_utc)
+                    if not fresh:
+                        skipped += 1
+                        if snap_observed is None:
+                            reason = "no NT snapshot found"
+                        else:
+                            try:
+                                obs_iso = snap_observed.isoformat()
+                            except AttributeError:
+                                obs_iso = str(snap_observed)
+                            reason = (
+                                f"NT snapshot stale: age={age_s}s "
+                                f"> window={fresh_window}s "
+                                f"(observed_at={obs_iso})"
+                            )
+                        logger.warning(
+                            "[SKIP-STALE] #%s %s (%s): %s",
+                            account_id, account_name, firm, reason,
+                        )
+                        send_telegram(
+                            f"⚠️ Prop balance: skipping {account_name} ({firm}) — {reason}",
+                            args.no_telegram,
+                        )
+                        continue
+
+                    new_balance = to_decimal(row["snap_cash_value"])
+
+                    breached, breach_reason = detect_breach(firm, int(row["account_size"]), new_balance)
+                    if breached:
+                        outcome, _disabled = handle_breach(session, row, new_balance, breach_reason, args)
+                        if outcome == "refused_open":
+                            refused_open += 1
+                        else:
+                            blown += 1
+                        continue
+
                     ok, skip_reason = apply_safety_guards(row, new_balance)
                     if not ok:
                         skipped += 1
                         logger.warning(
                             "[SKIP] #%s %s (%s): %s",
-                            account_id,
-                            account_name,
-                            firm,
-                            skip_reason,
+                            account_id, account_name, firm, skip_reason,
+                        )
+                        send_telegram(
+                            f"⚠️ Prop balance: skipping {account_name} ({firm}) — {skip_reason}",
+                            args.no_telegram,
                         )
                         continue
 
@@ -245,23 +508,15 @@ def main() -> int:
                     if args.dry_run:
                         logger.info(
                             "[DRY] #%s %s (%s): %s -> %s (Δ%s)",
-                            account_id,
-                            account_name,
-                            firm,
-                            format_money(old_balance),
-                            format_money(new_balance),
-                            format_money(delta),
+                            account_id, account_name, firm,
+                            format_money(old_balance), format_money(new_balance), format_money(delta),
                         )
                     else:
                         update_balance_in_db(session, account_id, new_balance)
                         logger.info(
                             "[OK] #%s %s (%s): %s -> %s (Δ%s)",
-                            account_id,
-                            account_name,
-                            firm,
-                            format_money(old_balance),
-                            format_money(new_balance),
-                            format_money(delta),
+                            account_id, account_name, firm,
+                            format_money(old_balance), format_money(new_balance), format_money(delta),
                         )
 
                     updated += 1
@@ -281,7 +536,7 @@ def main() -> int:
                     continue
 
             # Commit the batch only if we actually wrote anything.
-            if not args.dry_run and updated > 0:
+            if not args.dry_run and (updated > 0 or blown > 0):
                 session.commit()
     except Exception as exc:
         logger.exception("Fatal error during prop balance update: %s", exc)
@@ -292,14 +547,12 @@ def main() -> int:
         return 1
 
     logger.info(
-        "Done: %d updated, %d skipped, %d errors%s",
-        updated,
-        skipped,
-        errors,
+        "Done: %d updated, %d blown, %d refused-open, %d skipped, %d errors%s",
+        updated, blown, refused_open, skipped, errors,
         " (dry-run)" if args.dry_run else "",
     )
 
-    if errors == 0 and updated > 0:
+    if errors == 0 and (updated > 0 or blown > 0):
         if deltas:
             largest_pos = max(deltas)
             largest_neg = min(deltas)
@@ -308,11 +561,13 @@ def main() -> int:
             largest_neg = Decimal("0")
         prefix = "🧪 DRY-RUN" if args.dry_run else "✅"
         summary = (
-            f"{prefix} Prop balances updated: {updated} accounts "
+            f"{prefix} Prop balances: {updated} updated, {blown} auto-blown "
             f"(largest delta: +{format_money(largest_pos)} / {format_money(largest_neg)})"
         )
         if skipped:
             summary += f"\nSkipped: {skipped}"
+        if refused_open:
+            summary += f"\nRefused (open positions): {refused_open}"
         send_telegram(summary, args.no_telegram)
 
     return 0 if errors == 0 else 1

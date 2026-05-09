@@ -1,21 +1,19 @@
 [Unit]
-Description=Ralph daily prop farm balance auto-update
+Description=Ralph prop farm balance auto-update (NT snapshot-driven)
 After=network.target postgresql.service
 
 [Service]
 Type=oneshot
 WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-# Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
-# can silently fail to expose POSTGRES_*/TELEGRAM_* to child processes.
-Environment=POSTGRES_HOST=
-Environment=POSTGRES_PORT=
-Environment=POSTGRES_USER=
-Environment=POSTGRES_PASSWORD=
-Environment=POSTGRES_DB=
+# Per issue #201: empty `Environment=POSTGRES_PORT=` (and friends) overrode
+# values from EnvironmentFile, causing connections to localhost:<empty> and
+# the timer's silent failures from 2026-04-26 onward. EnvironmentFile is
+# the sole source for POSTGRES_*/TELEGRAM_*; PYTHONPATH stays explicit
+# since it isn't in .env. Note `EnvironmentFile=` (no leading `-`) — we
+# WANT the unit to fail if .env is missing rather than silently use empty
+# strings, which is the failure mode this fix targets.
 Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-Environment=TELEGRAM_BOT_TOKEN=
-Environment=TELEGRAM_CHAT_ID=
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/update_prop_farm_balances.py
 TimeoutStartSec=300
 StandardOutput=journal
