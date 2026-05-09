@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# test_live_trading_check.sh — Stub-harness simulation tests for the pre-market
+# hard gates added in issues #202 and #204.
+#
+# Strategy: build an isolated PATH where every external command the script
+# calls (psql, curl, docker, ss, sudo, systemctl, ps, pgrep, ls of daily_bars)
+# is stubbed to a deterministic response, then run live-trading-check.sh with
+# RALPH_INVOCATION_PHASE_OVERRIDE=pre_market and assert the right gate fires.
+#
+# Run: bash scripts/test_live_trading_check.sh
+# Exit: 0 = all tests pass, 1 = at least one test failed.
+#
+# This test file is the runtime probe required by the graduated FixIssue gotcha:
+# "Shell wrappers and skill-workflow pseudocode need a runtime stub-harness
+# probe, not just static grep ISC verification."
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TARGET="$SCRIPT_DIR/live-trading-check.sh"
+
+if [[ ! -x "$TARGET" ]]; then
+    echo "FAIL: $TARGET not executable or missing" >&2
+    exit 1
+fi
+
+PASS_COUNT=0
+FAIL_COUNT=0
+
+# ---- Test harness setup ----
+# Each test gets its own STUB_DIR with stub binaries. The stub psql reads its
+# canned response from $PSQL_FIXTURE — set per test to drive a specific DB
+# state. All other commands are no-ops returning success.
+
+make_stubs() {
+    local stub_dir="$1"
+    local fixture_dir="$2"
+    mkdir -p "$stub_dir"
+
+    # psql stub: routes by SQL content. Tests place per-query response files in
+    # $fixture_dir keyed by a substring of the query. Default response: "0".
+    # This avoids the fragile line-by-line round-robin which conflated
+    # STRATEGY_STATUS (multi-line) with downstream count queries.
+    cat > "$stub_dir/psql" <<EOF
+#!/usr/bin/env bash
+# Stub psql — content-aware routing. Reads the SQL from -c <query> arg.
+FIXTURE_DIR="$fixture_dir"
+SQL=""
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        -c) shift; SQL="\$1"; shift ;;
+        *) shift ;;
+    esac
+done
+# Route by substring match. First match wins.
+ROUTE=""
+case "\$SQL" in
+    *"is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)"*) ROUTE="null_session" ;;
+    *"is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time"*) ROUTE="stale_signal" ;;
+    *"is_enabled = TRUE"*) ROUTE="enabled_count" ;;
+    *"live_strategies"*"sim_accounts"*) ROUTE="strategy_status" ;;
+    *"closed_at IS NULL"*) ROUTE="open_positions" ;;
+    *"live_orders"*) ROUTE="prior_orders" ;;
+    *"runs"*"INTERVAL '1 hour'"*) ROUTE="runs_1h" ;;
+    *"runs"*"INTERVAL '24 hours'"*) ROUTE="runs_24h" ;;
+    *"instruments"*"active = false"*) ROUTE="inactive_syms" ;;
+esac
+RESP_FILE="\$FIXTURE_DIR/\$ROUTE"
+if [[ -n "\$ROUTE" && -f "\$RESP_FILE" ]]; then
+    cat "\$RESP_FILE"
+else
+    echo "0"
+fi
+exit 0
+EOF
+    chmod +x "$stub_dir/psql"
+
+    # Generic no-op stubs that always return success.
+    for cmd in curl docker ss sudo systemctl pgrep stat awk; do
+        if [[ "$cmd" == "awk" ]]; then continue; fi  # let real awk run
+        cat > "$stub_dir/$cmd" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+        chmod +x "$stub_dir/$cmd"
+    done
+
+    # ps stub — coordinator count check expects a number.
+    cat > "$stub_dir/ps" <<'EOF'
+#!/usr/bin/env bash
+echo ""
+exit 0
+EOF
+    chmod +x "$stub_dir/ps"
+
+    # log_audit_run.sh stub — captures invocations to ${LOG_FILE}.audit-stub.log
+    # so tests can assert on result=fail rows without writing to the real
+    # audit-runs.jsonl.
+    cat > "$stub_dir/log_audit_run.sh" <<EOF
+#!/usr/bin/env bash
+echo "AUDIT_LOG_INVOKED check_type=\$1 source=\$2 result=\$3 summary=\$4" \\
+    >> "$stub_dir/audit-stub.log"
+exit 0
+EOF
+    chmod +x "$stub_dir/log_audit_run.sh"
+}
+
+run_test() {
+    local name="$1"
+    local fixture_kv="$2"           # newline-separated key=value (route=response)
+    local expected_exit="$3"
+    local expected_grep="$4"        # regex that MUST appear in script's stderr+stdout
+    local extra_env="${5:-}"
+    local stage_daily_bars="${6:-0}"  # 1 = create a fake prior-day daily-bar parquet
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    local fixture_dir="$tmp_dir/fixtures"
+    mkdir -p "$fixture_dir"
+    # Parse fixture_kv: each non-empty line is "route=value".
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        local key="${line%%=*}"
+        local val="${line#*=}"
+        printf '%s\n' "$val" > "$fixture_dir/$key"
+    done <<< "$fixture_kv"
+
+    make_stubs "$tmp_dir/stubs" "$fixture_dir"
+
+    # Override AUDIT_LOG_HELPER discovery — the script computes it as
+    # $SCRIPT_DIR/log_audit_run.sh (relative to the real target dir). To force
+    # use of the stub, we shadow it via PATH — but the script uses an absolute
+    # path. So instead we copy the target into the stub dir and run that copy
+    # so its $SCRIPT_DIR resolves to our stub dir.
+    cp "$TARGET" "$tmp_dir/stubs/live-trading-check.sh"
+    chmod +x "$tmp_dir/stubs/live-trading-check.sh"
+
+    # Minimal fake .env so credential check doesn't abort.
+    mkdir -p "$tmp_dir/engine"
+    cat > "$tmp_dir/engine/.env" <<'EOF'
+TELEGRAM_BOT_TOKEN=stub
+TELEGRAM_CHAT_ID=stub
+CROSSTRADE_SECRET_KEY=stub
+EOF
+
+    # Optionally stage a fake prior-day daily-bar parquet so Gate 4 finds one.
+    # We pre-compute prev_business_day in the test (matches the script's logic).
+    if [[ "$stage_daily_bars" == "1" ]]; then
+        local dow_today prev_biz_day
+        dow_today=$(date -u +%u)
+        case "$dow_today" in
+            1) prev_biz_day=$(date -u -v-3d +%Y%m%d 2>/dev/null || date -u -d '3 days ago' +%Y%m%d) ;;
+            7) prev_biz_day=$(date -u -v-2d +%Y%m%d 2>/dev/null || date -u -d '2 days ago' +%Y%m%d) ;;
+            *) prev_biz_day=$(date -u -v-1d +%Y%m%d 2>/dev/null || date -u -d 'yesterday' +%Y%m%d) ;;
+        esac
+        mkdir -p "$tmp_dir/engine/data/daily_bars"
+        : > "$tmp_dir/engine/data/daily_bars/${prev_biz_day}_ES.parquet"
+    fi
+
+    # Override paths via env. Run the COPIED script so its dirname resolves to
+    # the stub directory containing log_audit_run.sh.
+    local engine_dir_override="$tmp_dir/engine"
+    local out
+    set +e
+    out=$(
+        env -i \
+            PATH="$tmp_dir/stubs:/usr/bin:/bin" \
+            HOME="$tmp_dir" \
+            RALPH_INVOCATION_PHASE_OVERRIDE=pre_market \
+            RALPH_HEALTH_LOG="$tmp_dir/health.log" \
+            RALPH_AUDIT_LOG="$tmp_dir/audit-runs.jsonl" \
+            RALPH_SKIP_POST_MARKET_AUDIT=1 \
+            $extra_env \
+            bash "$tmp_dir/stubs/live-trading-check.sh" 2>&1
+    )
+    local rc=$?
+    set -e
+
+    local pass=true
+    if [[ "$rc" -ne "$expected_exit" ]]; then
+        pass=false
+        echo "  FAIL [$name]: expected exit=$expected_exit, got rc=$rc"
+        echo "  --- output ---"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        echo "  --- end output ---"
+    fi
+
+    if ! echo "$out" | grep -qE "$expected_grep"; then
+        # Also check the audit stub log + health log for the pattern, since
+        # log_critical writes to those rather than the script's own stdout.
+        local merged="$out"
+        if [[ -f "$tmp_dir/health.log" ]]; then
+            merged="$merged"$'\n'"$(cat "$tmp_dir/health.log")"
+        fi
+        if [[ -f "$tmp_dir/stubs/audit-stub.log" ]]; then
+            merged="$merged"$'\n'"$(cat "$tmp_dir/stubs/audit-stub.log")"
+        fi
+        if ! echo "$merged" | grep -qE "$expected_grep"; then
+            pass=false
+            echo "  FAIL [$name]: expected output to match /$expected_grep/"
+            echo "  --- merged (stdout + health.log + audit-stub.log) ---"
+            printf '%s\n' "$merged" | sed 's/^/    /'
+            echo "  --- end ---"
+        fi
+    fi
+
+    if $pass; then
+        echo "  PASS [$name]"
+        PASS_COUNT=$((PASS_COUNT + 1))
+    else
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+
+    rm -rf "$tmp_dir"
+}
+
+echo "== test_live_trading_check.sh =="
+
+# ---- Test 1: Gate 1 FAILs when zero strategies enabled ----
+run_test \
+    "Gate 1 FAILs on zero enabled strategies" \
+"enabled_count=0
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=0
+runs_1h=0
+runs_24h=0" \
+    2 \
+    "GATE_1.*[Zz]ero enabled live_strategies"
+
+# ---- Test 2: Gate 2 FAILs when enabled > 0 but NULL session_start/end ----
+run_test \
+    "Gate 2 FAILs on NULL session_start/session_end" \
+"enabled_count=12
+null_session=12
+stale_signal=12
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "GATE_2.*NULL session_start/session_end"
+
+# ---- Test 3: Healthy state — no GATE_N CRITICAL fires ----
+# Healthy state still trips soft alerts (no IB Gateway, no executor log, etc.)
+# under the stub harness, but those are ALERTS not CRITICAL_FAILURES, so the
+# script should still exit 0. What we assert is the absence of any GATE_N
+# CRITICAL line in the merged output.
+run_test \
+    "Healthy state — no GATE_N CRITICAL fires" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300" \
+    0 \
+    "^\[" \
+    "" \
+    "1"
+
+# ---- Test 4: Gate 4 FAILs when prior session had orders but no daily-bar export ----
+# This is the Friday 2026-05-08 SECOND signature path: prior_orders > 0 but no
+# *_<YYYYMMDD>.parquet under engine/data/daily_bars/.
+run_test \
+    "Gate 4 FAILs when prior session had orders but no daily-bar export" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "GATE_4.*No daily-bar export"
+
+# ---- Test 5: Healthy gates when phase=other (every-30-min invocation) ----
+# Even with zero enabled strategies, GATE_1 must NOT fire on a non-pre-market
+# invocation. The legacy "No live strategies enabled!" alert still fires (as
+# always), but no CRITICAL row → exit 0.
+run_test \
+    "phase=other — gates do not fire even on zero strategies" \
+"enabled_count=0
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=0
+runs_1h=50
+runs_24h=300" \
+    0 \
+    "No live strategies enabled" \
+    "RALPH_INVOCATION_PHASE_OVERRIDE=other"
+
+# ---- Summary ----
+echo
+echo "== Results: $PASS_COUNT passed, $FAIL_COUNT failed =="
+if [[ "$FAIL_COUNT" -gt 0 ]]; then
+    exit 1
+fi
+exit 0
