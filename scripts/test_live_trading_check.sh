@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_live_trading_check.sh — Stub-harness simulation tests for the pre-market
-# hard gates added in issues #202 and #204.
+# pre-market gates added in issues #202 and #204.
 #
 # Strategy: build an isolated PATH where every external command the script
 # calls (psql, curl, docker, ss, sudo, systemctl, ps, pgrep, ls of daily_bars)
@@ -229,18 +229,18 @@ runs_24h=0" \
     2 \
     "GATE_1.*[Zz]ero enabled live_strategies"
 
-# ---- Test 2: Gate 2 FAILs when enabled > 0 but NULL session_start/end ----
+# ---- Test 2: Gate 2 is NOTE-only when enabled > 0 but NULL session_start/end ----
 run_test \
-    "Gate 2 FAILs on NULL session_start/session_end" \
+    "Gate 2 NOTE-only on NULL session_start/session_end" \
 "enabled_count=12
 null_session=12
 stale_signal=12
 open_positions=0
-prior_orders=10
+prior_orders=0
 runs_1h=50
 runs_24h=300" \
-    2 \
-    "GATE_2.*NULL session_start/session_end"
+    0 \
+    "Gate 2 NOTE.*NULL session_start/session_end"
 
 # ---- Test 3: Healthy state — no GATE_N CRITICAL fires ----
 # Healthy state still trips soft alerts (no IB Gateway, no executor log, etc.)

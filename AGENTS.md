@@ -251,6 +251,7 @@ V4.1 replaces Tradovate with CrossTrade as the primary broker for multi-account 
 - Engine, API, and Dashboard service monitoring (`systemctl --user`)
 - `ralph-live` service status (`sudo systemctl`)
 - Daily report at 9 AM ET (13:00 UTC) via Telegram with throughput and alerts
+- V4.1.30 pre-market gate semantics: NULL live-strategy sessions are NOTE-only because executor defaults them to RTH `09:30–16:00 ET`; Gate 3 requires stale `last_signal_time` plus zero recent live orders; Gate 4 uses date-bounded `ralph-live` journal restarts and treats newer daily-bar exports as recovery evidence.
 
 ### Configuration
 

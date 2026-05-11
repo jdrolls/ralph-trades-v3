@@ -1445,7 +1445,7 @@ curl -s -X POST "$CROSSTRADE_WEBHOOK_URL" \
 0 22 * * 1-5 ~/live/ralph-trades-v3/scripts/live-trading-check.sh
 ```
 
-**Auto-fixes:** Restarts ralph-live, ralph-engine, ralph-api, ralph-dashboard, ib-gateway container if down.
+**Auto-fixes:** Restarts ralph-live, ralph-api, ralph-dashboard, ib-gateway container if down. `ralph-engine` is restarted only when it is not intentionally paused; if `engine/state/mode.json` has `auto_robustness=false` and `refinement_workers=0`, discovery is considered intentionally down and the health check must not restart it.
 **Manual-fix alerts:** NinjaTrader data subscriptions (open charts), CrossTrade auth failures.
 
 #### Pre-market hard gates (12:30 UTC, issue #202)
@@ -1456,10 +1456,11 @@ The 12:30 UTC weekday invocation runs five additional gates that, on FAIL, write
 |---|---|---|
 | **Gate 1** | FAIL | Zero `live_strategies` rows where `is_enabled = TRUE` |
 | **Gate 1** | WARN | Enabled count dropped >50% vs. last `audit-runs.jsonl` row mentioning `<N> strategies` |
-| **Gate 2** | FAIL | Any enabled strategy has NULL `session_start` or `session_end` (executor's `is_active()` gate never opens — Friday 2026-05-08 signature) |
-| **Gate 3** | WARN | All enabled strategies have NULL or >7d-old `last_signal_time` (suspicious bulk redeploy) |
+| **Gate 2** | NOTE | Enabled strategies have NULL `session_start` or `session_end`; executor/runtime defaults them to RTH `09:30–16:00 ET`, so this is not a hard blocker. Use explicit sessions later for instruments where RTH is wrong (CL/GC/ZF/6B). |
+| **Gate 3** | WARN | All enabled strategies have NULL or >7d-old `last_signal_time` **and** there are zero `live_orders` in the last 7 days (suspicious bulk redeploy without warmup) |
 | **Gate 4** | FAIL | No `*_<YYYYMMDD>.parquet` in `engine/data/daily_bars/` for prior business day **AND** prior session had `live_orders > 0` |
-| **Gate 4** | FAIL | No prior-day parquet **AND** prior session had zero `live_orders` **AND** an `executor_starting` event appears in the executor log (silent-zombie signature) |
+| **Gate 4** | FAIL | No prior-day parquet **AND** prior session had zero `live_orders` **AND** a date-bounded prior-business-day `ralph-live` journal restart appears **AND** no newer daily-bars exist (silent-zombie signature) |
+| **Gate 4** | NOTE | No prior-day parquet, but newer daily-bars exist; historical silent day is already recorded and should not block today. |
 | **Gate 5** | always | At 22:00 UTC, ALWAYS invokes `post_market_audit.py --skip-nt-csv --date <today>` regardless of trade count — see "Post-market audit-trigger contract" below |
 
 Override knobs (operator-initiated only):
@@ -1468,7 +1469,7 @@ Override knobs (operator-initiated only):
 - `RALPH_AUDIT_LOG=/path/to/jsonl` — redirect the audit-runs log
 - `RALPH_SKIP_POST_MARKET_AUDIT=1` — skip Gate 5 audit invocation (maintenance windows only)
 
-Simulation tests for the pre-market gates live at `scripts/test_live_trading_check.sh` and use a stub-harness PATH (psql, curl, docker, etc. are mocked) so the gate logic can be exercised without a database. Run with `bash scripts/test_live_trading_check.sh` — five tests cover the FAIL paths for Gates 1, 2, 4, the healthy-state path, and the `phase=other` no-fire path.
+Simulation tests for the pre-market gates live at `scripts/test_live_trading_check.sh` and use a stub-harness PATH (psql, curl, docker, etc. are mocked) so the gate logic can be exercised without a database. Run with `bash scripts/test_live_trading_check.sh` — tests cover the FAIL paths for Gates 1 and 4, Gate 2's note-only behavior, the healthy-state path, and the `phase=other` no-fire path.
 
 #### Post-market audit-trigger contract (issues #202, #204)
 

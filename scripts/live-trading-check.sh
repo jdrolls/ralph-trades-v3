@@ -339,13 +339,15 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
 
     # ---- Gate 2: session-window completeness ----
-    # A strategy with NULL session_start or session_end will never satisfy the
-    # executor's is_active() gate — signals never fire (the Friday 2026-05-08
-    # signature). FAIL on any non-zero count.
+    # V4.1.30: NULL session_start/session_end is not a hard executor blocker.
+    # executor.py and session.py coerce NULL to the RTH default (09:30-16:00 ET),
+    # so the old CRITICAL message ("session gate will never open") was false.
+    # Keep this as an operator warning because instrument-specific sessions may
+    # still be more appropriate for CL/GC/ZF/6B, but do not block pre-market.
     NULL_SESSION_COUNT=$(run_query "SELECT COUNT(*) FROM live_strategies WHERE is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)")
     NULL_SESSION_COUNT="${NULL_SESSION_COUNT:-0}"
     if [[ "$NULL_SESSION_COUNT" -gt 0 ]]; then
-        log_critical "GATE_2" "${NULL_SESSION_COUNT} enabled strategies have NULL session_start/session_end — executor's session gate will never open"
+        echo "Gate 2 NOTE: ${NULL_SESSION_COUNT} enabled strategies have NULL session_start/session_end; executor will use default RTH 09:30-16:00 ET"
     fi
 
     # ---- Gate 3: recent strategy activity (WARN, not FAIL) ----
@@ -354,8 +356,10 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # winner with no signals yet is not by itself a deployment bug.
     STALE_SIGNAL_COUNT=$(run_query "SELECT COUNT(*) FROM live_strategies WHERE is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time < NOW() - INTERVAL '7 days')")
     STALE_SIGNAL_COUNT="${STALE_SIGNAL_COUNT:-0}"
-    if [[ "${ENABLED_COUNT:-0}" -gt 0 && "$STALE_SIGNAL_COUNT" -ge "${ENABLED_COUNT}" ]]; then
-        ALERTS="${ALERTS}Gate 3 WARN: all ${ENABLED_COUNT} enabled strategies have NULL or >7d-old last_signal_time — bulk redeploy without warmup is suspicious\n"
+    RECENT_ORDER_COUNT=$(run_query "SELECT COUNT(*) FROM live_orders WHERE created_at > NOW() - INTERVAL '7 days'")
+    RECENT_ORDER_COUNT="${RECENT_ORDER_COUNT:-0}"
+    if [[ "${ENABLED_COUNT:-0}" -gt 0 && "$STALE_SIGNAL_COUNT" -ge "${ENABLED_COUNT}" && "$RECENT_ORDER_COUNT" -eq 0 ]]; then
+        ALERTS="${ALERTS}Gate 3 WARN: all ${ENABLED_COUNT} enabled strategies have NULL or >7d-old last_signal_time and no live_orders in 7d — bulk redeploy without warmup is suspicious\n"
         ALL_OK=false
     fi
 
@@ -383,17 +387,32 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
         # Did prior session have any orders?
         PRIOR_ORDERS=$(run_query "SELECT COUNT(*) FROM live_orders WHERE created_at::date = (CURRENT_DATE - INTERVAL '1 day')::date" 2>/dev/null || echo "0")
         PRIOR_ORDERS="${PRIOR_ORDERS:-0}"
-        # Was there a service restart in the prior 24h?
+        # Was there a service restart during the prior business day?
+        # V4.1.30: do not grep the legacy live-executor.log without a date bound;
+        # it has been stale since April and caused every Monday to inherit old
+        # executor_starting lines as a fake "recent restart" signature.
         RESTART_RECENT=0
-        if [[ -f "$LOG_FILE" ]]; then
-            RESTART_RECENT=$(grep -c "executor_starting" "$LOG_FILE" 2>/dev/null || echo "0")
-            RESTART_RECENT="${RESTART_RECENT//[^0-9]/}"
-            RESTART_RECENT="${RESTART_RECENT:-0}"
+        PREV_BIZ_DAY_ISO="${PREV_BIZ_DAY:0:4}-${PREV_BIZ_DAY:4:2}-${PREV_BIZ_DAY:6:2}"
+        if [[ -n "$PREV_BIZ_DAY_ISO" ]] && command -v journalctl >/dev/null 2>&1; then
+            RESTART_RECENT=$(journalctl -u ralph-live --since "${PREV_BIZ_DAY_ISO} 00:00:00" --until "${PREV_BIZ_DAY_ISO} 23:59:59" --no-pager 2>/dev/null \
+                | grep -cE "executor_starting|ralph_live_executor_starting|Started Ralph|Starting Ralph" || true)
+        elif [[ -f "$LOG_FILE" ]]; then
+            RESTART_RECENT=$(grep "${PREV_BIZ_DAY_ISO}" "$LOG_FILE" 2>/dev/null | grep -c "executor_starting" || true)
+        fi
+        RESTART_RECENT="${RESTART_RECENT//[^0-9]/}"
+        RESTART_RECENT="${RESTART_RECENT:-0}"
+        NEWER_BARS_COUNT=0
+        if [[ -d "$DAILY_BARS_DIR" && -n "${PREV_BIZ_DAY:-}" ]]; then
+            NEWER_BARS_COUNT=$(ls -1 "$DAILY_BARS_DIR" 2>/dev/null | grep -E '^[0-9]{8}_' | awk -v d="$PREV_BIZ_DAY" 'substr($0,1,8)>d{c++} END{print c+0}')
+            NEWER_BARS_COUNT="${NEWER_BARS_COUNT//[^0-9]/}"
+            NEWER_BARS_COUNT="${NEWER_BARS_COUNT:-0}"
         fi
         if [[ "$PRIOR_ORDERS" -gt 0 ]]; then
             log_critical "GATE_4" "No daily-bar export from prior session (${PREV_BIZ_DAY}) despite ${PRIOR_ORDERS} live_orders — export pipeline likely broke"
+        elif [[ "$RESTART_RECENT" -gt 0 && "$NEWER_BARS_COUNT" -eq 0 ]]; then
+            log_critical "GATE_4" "No daily-bar export from prior session (${PREV_BIZ_DAY}); zero prior-day live_orders and prior-day executor restart — silent-zombie signature"
         elif [[ "$RESTART_RECENT" -gt 0 ]]; then
-            log_critical "GATE_4" "No daily-bar export from prior session (${PREV_BIZ_DAY}); zero prior-day live_orders and recent executor restart — Friday 2026-05-08 silent-zombie signature"
+            echo "Gate 4 NOTE: no daily-bar export from ${PREV_BIZ_DAY}, but newer daily-bars exist (${NEWER_BARS_COUNT}); prior silent day already recorded"
         fi
         # If neither orders nor restart, it's a true holiday/weekend — silent OK.
     fi
@@ -406,11 +425,20 @@ fi  # end pre-market gates
 # ============================================================
 ENGINE_ACTIVE=$(user_systemctl is-active ralph-engine || echo "inactive")
 ENGINE_WORKERS=$(ps aux | grep 'src.coordinator --workers' | grep -v grep | wc -l | tr -d ' ')
+MODE_JSON="$ENGINE_DIR/state/mode.json"
+ENGINE_INTENTIONAL_DOWN=false
+if [[ -f "$MODE_JSON" ]] \
+   && grep -q '"auto_robustness"[[:space:]]*:[[:space:]]*false' "$MODE_JSON" \
+   && grep -q '"refinement_workers"[[:space:]]*:[[:space:]]*0' "$MODE_JSON"; then
+    ENGINE_INTENTIONAL_DOWN=true
+fi
 
 if [[ "$ENGINE_ACTIVE" != "active" ]]; then
     # Double-check with process count — systemctl might fail but engine is running
     if [[ "$ENGINE_WORKERS" -gt 0 ]]; then
         ENGINE_ACTIVE="active (via ps)"
+    elif [[ "$ENGINE_INTENTIONAL_DOWN" == true ]]; then
+        ENGINE_ACTIVE="inactive (intentional)"
     else
         ALERTS="${ALERTS}ralph-engine not running (0 workers)\n"
         ALL_OK=false
