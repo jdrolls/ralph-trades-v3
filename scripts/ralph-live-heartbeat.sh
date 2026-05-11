@@ -1,0 +1,157 @@
+#!/bin/bash
+# Ralph Live Heartbeat Watchdog (V4.1.35 / issue #203)
+#
+# Independent safety-net for the in-process watchdog.  Detects two failure
+# modes the in-process watchdog cannot:
+#
+#   1. Service is `inactive`/`failed` AND systemd's Restart=on-failure has
+#      stopped firing (StartLimit exhausted, segfault past TimeoutStopSec,
+#      or — pre-V4.1.35 — clean exit 0 from a watchdog-initiated SIGTERM).
+#   2. Service is `active` but the executor's heartbeat (logged every 30s
+#      to the journal as `executor_heartbeat: ...`) is older than 5 min,
+#      meaning the in-process watchdog itself has stalled.
+#
+# Restarts are SCOPED to market sessions (13:30–20:00 UTC Mon–Fri) — outside
+# those hours we alert via Telegram but do NOT auto-restart, since the engine
+# may be intentionally stopped over weekends/holidays.
+#
+# Pairs with: ralph-live-heartbeat.timer (every 2 min)
+# Coupled with: engine/ralph-live.service (V4.1.35 watchdog non-zero exit)
+#
+# Usage:
+#   ralph-live-heartbeat.sh              # silent unless action taken
+#   ralph-live-heartbeat.sh --verbose    # log every check
+
+set -uo pipefail
+
+VERBOSE=false
+[[ "${1:-}" == "--verbose" ]] && VERBOSE=true
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
+ENV_FILE="$ENGINE_DIR/.env"
+
+# Telegram credentials (best-effort — if absent, run silently)
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+
+send_telegram() {
+    local msg="$1"
+    if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+        return 0
+    fi
+    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d chat_id="$TELEGRAM_CHAT_ID" \
+        -d parse_mode="HTML" \
+        --data-urlencode "text=${msg}" \
+        > /dev/null 2>&1 || true
+}
+
+log() {
+    if [[ "$VERBOSE" == true ]]; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
+    fi
+}
+
+# In-market check: 13:30–20:00 UTC Mon–Fri.
+# DOW: 1=Mon ... 5=Fri ... 7=Sun
+in_market_session() {
+    local dow
+    dow=$(date -u +%u)
+    if [[ "$dow" -gt 5 ]]; then
+        return 1
+    fi
+    local hhmm
+    hhmm=$(date -u +%H%M)
+    # Bash arithmetic on hhmm: 1330 ≤ hhmm < 2000
+    if [[ "$hhmm" -ge 1330 && "$hhmm" -lt 2000 ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Service state
+LIVE_ACTIVE=$(systemctl is-active ralph-live 2>/dev/null || echo "inactive")
+LIVE_FAILED=$(systemctl is-failed ralph-live 2>/dev/null || echo "no")
+
+log "ralph-live state: active=$LIVE_ACTIVE failed=$LIVE_FAILED"
+
+# Failure mode 1: service is not active.
+if [[ "$LIVE_ACTIVE" != "active" ]]; then
+    if in_market_session; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live ${LIVE_ACTIVE}/${LIVE_FAILED} during market session — restarting"
+        if systemctl restart ralph-live 2>&1; then
+            send_telegram "⚠️ <b>ralph-live restarted</b>%0Aprior state: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Asource: heartbeat watchdog (issue #203 safety net)"
+            exit 0
+        else
+            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Astate: ${LIVE_ACTIVE}/${LIVE_FAILED}%0Aneeds manual intervention"
+            exit 1
+        fi
+    else
+        # Out of session — alert only.  Could be intentional weekend stop.
+        send_telegram "ℹ️ ralph-live ${LIVE_ACTIVE} outside market hours — not auto-restarting (watchdog out of session)"
+        exit 0
+    fi
+fi
+
+# Failure mode 2: service is active, but heartbeat is stale.
+# `executor_heartbeat: strategies=N loop_age=Ms` is logged every 30s by the
+# in-process watchdog.  If the most recent line is older than 5 min, the
+# watchdog itself is stalled.
+LAST_HEARTBEAT=$(journalctl -u ralph-live --since "10 minutes ago" --no-pager 2>/dev/null \
+    | grep -E "executor_heartbeat" \
+    | tail -1 \
+    | awk '{print $1, $2, $3}')
+
+if [[ -z "$LAST_HEARTBEAT" ]]; then
+    # No heartbeat in last 10 min — definitely stale (or freshly started).
+    # Check uptime — if service started <60s ago, give it time to emit one.
+    START_TS=$(systemctl show ralph-live --property=ActiveEnterTimestamp --value 2>/dev/null || echo "")
+    if [[ -n "$START_TS" ]]; then
+        START_EPOCH=$(date -d "$START_TS" +%s 2>/dev/null || echo 0)
+        NOW_EPOCH=$(date +%s)
+        UPTIME=$((NOW_EPOCH - START_EPOCH))
+        if [[ "$UPTIME" -lt 60 ]]; then
+            log "ralph-live just started (${UPTIME}s ago) — skipping stale-heartbeat check"
+            exit 0
+        fi
+    fi
+    if in_market_session; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live active but NO heartbeat in last 10 min — restarting"
+        if systemctl restart ralph-live 2>&1; then
+            send_telegram "⚠️ <b>ralph-live restarted</b>%0Areason: no heartbeat in 10 min%0Asource: heartbeat watchdog (issue #203 safety net)"
+        else
+            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Areason: no heartbeat, restart command failed"
+        fi
+        exit 0
+    else
+        log "no recent heartbeat but outside market session — no action"
+        exit 0
+    fi
+fi
+
+# Heartbeat exists — compute age.
+HEARTBEAT_EPOCH=$(date -d "$LAST_HEARTBEAT" +%s 2>/dev/null || echo 0)
+NOW_EPOCH=$(date +%s)
+HEARTBEAT_AGE=$((NOW_EPOCH - HEARTBEAT_EPOCH))
+
+log "last heartbeat: ${LAST_HEARTBEAT} (age=${HEARTBEAT_AGE}s)"
+
+if [[ "$HEARTBEAT_AGE" -gt 300 ]]; then
+    if in_market_session; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] ralph-live heartbeat ${HEARTBEAT_AGE}s old (>5min) — restarting"
+        if systemctl restart ralph-live 2>&1; then
+            send_telegram "⚠️ <b>ralph-live restarted</b>%0Areason: heartbeat ${HEARTBEAT_AGE}s old%0Asource: heartbeat watchdog (issue #203 safety net)"
+        else
+            send_telegram "🚨 <b>ralph-live restart FAILED</b>%0Areason: stale heartbeat, restart command failed"
+        fi
+    else
+        log "stale heartbeat outside market session — no action"
+    fi
+fi
+
+exit 0

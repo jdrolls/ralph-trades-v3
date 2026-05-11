@@ -1,7 +1,9 @@
 """
 ralph-nt-webhook — receives fill-event POSTs from the RalphFillsExporter
 NinjaScript add-on on the Windows NT VPS and writes raw NT execution rows
-into nt_executions.
+into nt_executions. Also receives /account_snapshot POSTs (issue #201) and
+writes them into nt_account_snapshots so prop-farm balance updates run off
+broker truth, not sim-master P&L (gotcha #83).
 
 Bind: tailscale IP only (reachable from tailnet peers, not public internet).
 Auth: Bearer token in Authorization header.
@@ -50,6 +52,19 @@ RETURNING id
 
 REQUIRED_FIELDS = ("execution_id", "account", "instrument", "side", "price", "quantity", "timestamp")
 
+# /account_snapshot — issue #201. Inserts into nt_account_snapshots; the
+# update_prop_farm_balances.py LATERAL-joins on the latest row per
+# account_name. cash_value and net_liquidation are NOT NULL; the rest are
+# optional (NT may deliver them in separate AccountItem ticks).
+SNAPSHOT_INSERT_SQL = """
+INSERT INTO nt_account_snapshots
+    (account_name, cash_value, net_liquidation, realized_pnl, unrealized_pnl, buying_power, observed_at)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
+RETURNING id
+"""
+
+SNAPSHOT_REQUIRED_FIELDS = ("account", "cash_value", "net_liquidation", "observed_at")
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ralph-nt-webhook/1.0"
@@ -61,31 +76,50 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path != "/fills":
-            self._send(404, {"error": "not found"})
+        if self.path == "/fills":
+            self._handle_fills()
             return
+        if self.path == "/account_snapshot":
+            self._handle_account_snapshot()
+            return
+        self._send(404, {"error": "not found"})
 
+    def _check_auth(self) -> bool:
+        """Bearer-token auth; both /fills and /account_snapshot share the
+        same RALPH_NT_WEBHOOK_TOKEN secret. Returns True on success and
+        sends a 401 + logs a warning on failure."""
         auth = self.headers.get("Authorization", "")
         expected = "Bearer " + AUTH_TOKEN
         if not hmac.compare_digest(auth, expected):
-            log.warning("auth_failure: client=%s", self.client_address)
+            log.warning("auth_failure: client=%s path=%s", self.client_address, self.path)
             self._send(401, {"error": "unauthorized"})
-            return
+            return False
+        return True
 
+    def _read_json_body(self):
+        """Parse the request body as JSON. Returns (payload, ok). On failure
+        the appropriate 4xx is already sent."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except (TypeError, ValueError):
             self._send(400, {"error": "bad content-length"})
-            return
+            return None, False
         if length <= 0 or length > 65536:
             self._send(400, {"error": "bad content-length"})
-            return
+            return None, False
 
         raw = self.rfile.read(length)
         try:
-            payload = json.loads(raw)
+            return json.loads(raw), True
         except json.JSONDecodeError as e:
             self._send(400, {"error": f"bad json: {e}"})
+            return None, False
+
+    def _handle_fills(self):
+        if not self._check_auth():
+            return
+        payload, ok = self._read_json_body()
+        if not ok:
             return
 
         missing = [f for f in REQUIRED_FIELDS if f not in payload]
@@ -133,6 +167,67 @@ class Handler(BaseHTTPRequestHandler):
         else:
             log.info("fill_duplicate: execution_id=%s", payload["execution_id"])
             self._send(200, {"status": "duplicate"})
+
+    def _handle_account_snapshot(self):
+        """Issue #201 — accept an NT account snapshot and append to
+        nt_account_snapshots. No dedup: snapshots are time-series; the
+        balance updater LATERAL-joins on observed_at DESC LIMIT 1."""
+        if not self._check_auth():
+            return
+        payload, ok = self._read_json_body()
+        if not ok:
+            return
+
+        missing = [f for f in SNAPSHOT_REQUIRED_FIELDS if f not in payload]
+        if missing:
+            self._send(400, {"error": f"missing fields: {missing}"})
+            return
+
+        # Numeric cast — the schema is NUMERIC(12,2). psycopg2 accepts
+        # Python floats and ints directly; reject strings outright so
+        # bad payloads fail fast instead of silently storing garbage.
+        try:
+            cash_value      = float(payload["cash_value"])
+            net_liquidation = float(payload["net_liquidation"])
+            realized_pnl    = float(payload["realized_pnl"])    if "realized_pnl"   in payload and payload["realized_pnl"]   is not None else None
+            unrealized_pnl  = float(payload["unrealized_pnl"])  if "unrealized_pnl" in payload and payload["unrealized_pnl"] is not None else None
+            buying_power    = float(payload["buying_power"])    if "buying_power"   in payload and payload["buying_power"]   is not None else None
+        except (TypeError, ValueError) as e:
+            self._send(400, {"error": f"bad numeric field: {e}"})
+            return
+
+        try:
+            with psycopg2.connect(DB_DSN) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        SNAPSHOT_INSERT_SQL,
+                        (
+                            payload["account"],
+                            cash_value,
+                            net_liquidation,
+                            realized_pnl,
+                            unrealized_pnl,
+                            buying_power,
+                            payload["observed_at"],
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+        except Exception:
+            log.exception("snapshot_insert_failed")
+            self._send(500, {"error": "snapshot insert failed"})
+            return
+
+        inserted_id = row[0] if row is not None else None
+        log.info(
+            "snapshot_stored: id=%s account=%s cash_value=%s net_liquidation=%s observed_at=%s",
+            inserted_id,
+            payload["account"],
+            cash_value,
+            net_liquidation,
+            payload["observed_at"],
+        )
+        self._send(200, {"status": "stored", "id": inserted_id})
 
     def _send(self, status, body):
         payload_bytes = json.dumps(body).encode()

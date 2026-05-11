@@ -1,10 +1,16 @@
 [Unit]
-Description=Ralph prop farm balance update timer (Mon–Fri 20:05 UTC)
+Description=Ralph prop farm balance update timer (premarket + post-close)
 
 [Timer]
-# Mon–Fri 20:05 UTC — fires after US futures session close, before the
-# 20:30 UTC post-market audit. No randomized delay: the audit window is
-# tight and downstream skills expect the balance write to land first.
+# Issue #200 — two cadences per weekday:
+#   - 13:30 UTC (~07:30 MDT) premarket: refresh balances before US open
+#     so any account blown overnight (NT closed-session margin call,
+#     follower-only stop) is reflected in the dashboard before the next
+#     trading session and auto-blown logic disables strategies in time.
+#   - 20:05 UTC post-close: original cadence, before the 20:30 UTC
+#     post-market audit. No randomized delay — the audit window is tight
+#     and downstream skills expect the balance write to land first.
+OnCalendar=Mon..Fri *-*-* 13:30:00 UTC
 OnCalendar=Mon..Fri *-*-* 20:05:00 UTC
 Persistent=true
 

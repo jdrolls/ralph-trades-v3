@@ -1,0 +1,22 @@
+[Unit]
+Description=Ralph Live Heartbeat Watchdog (issue #203 safety net)
+# Don't run heartbeat if ralph-live isn't even configured.
+After=network.target
+ConditionPathExists=/etc/systemd/system/ralph-live.service
+
+[Service]
+Type=oneshot
+# Needs sudo to restart ralph-live (system-level service, gotcha #8).
+# Service runs as root via system-level timer; the script itself only
+# escalates when triggering systemctl restart.
+User=root
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/ralph-live-heartbeat.sh
+TimeoutStartSec=60
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,18 @@
+[Unit]
+Description=Ralph Live Heartbeat Watchdog Timer (every 2 min, issue #203)
+# Don't run heartbeat if ralph-live isn't even configured.
+ConditionPathExists=/etc/systemd/system/ralph-live.service
+
+[Timer]
+# V4.1.35 (issue #203): fire every 2 min, all hours/days.
+# The script itself gates auto-restart to market sessions
+# (13:30–20:00 UTC Mon–Fri) — outside session it alerts only.
+# 2 min cadence means worst-case detection window of a fully-zombie
+# ralph-live is 2 min + restart time, vs the pre-fix 10h window.
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

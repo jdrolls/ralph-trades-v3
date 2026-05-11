@@ -56,7 +56,60 @@ user_systemctl() {
 ALERTS=""
 FIXES=""
 ALL_OK=true
+# CRITICAL_FAILURES: pre-market / post-market hard-gate failures (issues #202, #204).
+# When non-empty, the script exits non-zero so cron wrappers can refuse to enable trading.
+# The general ALERTS / ALL_OK path covers existing soft alerts (still Telegram + log) but
+# does not change the script's exit code, preserving back-compat for existing callers.
+CRITICAL_FAILURES=""
 LOG_FILE="$ENGINE_DIR/live-executor.log"
+
+# Persistent operations log (separate from cron's stdout). Used by hard gates so
+# CRITICAL events stay searchable even when cron's /tmp/ralph-health.log rotates.
+HEALTH_LOG="${RALPH_HEALTH_LOG:-/tmp/ralph-health.log}"
+
+# Audit log helper — appends a row to logs/audit-runs.jsonl. Available since #182.
+AUDIT_LOG_HELPER="$SCRIPT_DIR/log_audit_run.sh"
+
+# Phase detection (issues #202, #204):
+#   pre_market  — 12:30 UTC weekday invocation (cron: "30 12 * * 1-5")
+#   post_market — 22:00 UTC weekday invocation (cron: "0 22 * * 1-5")
+#   other       — any other invocation (every-30-min checks, --report, manual)
+INVOCATION_HOUR=$(date -u +%H)
+INVOCATION_MIN=$(date -u +%M)
+INVOCATION_DOW=$(date -u +%u)   # 1=Mon..7=Sun
+TODAY_UTC=$(date -u +%F)
+
+INVOCATION_PHASE="other"
+if [[ "$INVOCATION_DOW" -ge 1 && "$INVOCATION_DOW" -le 5 ]]; then
+    if [[ "$INVOCATION_HOUR" == "12" && "$INVOCATION_MIN" -ge 30 ]]; then
+        INVOCATION_PHASE="pre_market"
+    elif [[ "$INVOCATION_HOUR" == "22" ]]; then
+        INVOCATION_PHASE="post_market"
+    fi
+fi
+# Override via env for simulation tests (test_live_trading_check.sh).
+INVOCATION_PHASE="${RALPH_INVOCATION_PHASE_OVERRIDE:-$INVOCATION_PHASE}"
+
+# log_critical: Write a CRITICAL line to HEALTH_LOG, append to CRITICAL_FAILURES,
+# send a Telegram alert, and write a row to audit-runs.jsonl marked result=fail.
+# Args: <gate_id> <human-readable summary>
+log_critical() {
+    local gate_id="$1"
+    local summary="$2"
+    local ts
+    ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '[%s] CRITICAL %s — %s\n' "$ts" "$gate_id" "$summary" >> "$HEALTH_LOG" 2>/dev/null || true
+    CRITICAL_FAILURES="${CRITICAL_FAILURES}${gate_id}: ${summary}\n"
+    ALL_OK=false
+    send_telegram "<b>🚨 Ralph CRITICAL — ${gate_id}</b>%0A${summary}" || true
+    # log_audit_run.sh only accepts check_type ∈ {pre_market, post_market}; skip
+    # otherwise so we don't silently drop the CRITICAL line into the void.
+    if [[ -x "$AUDIT_LOG_HELPER" ]] && \
+       [[ "$INVOCATION_PHASE" == "pre_market" || "$INVOCATION_PHASE" == "post_market" ]]; then
+        "$AUDIT_LOG_HELPER" "$INVOCATION_PHASE" cron fail "${gate_id}: ${summary}" "" "" "" \
+            >/dev/null 2>&1 || true
+    fi
+}
 
 # Timestamp for "last 30 min" log filtering
 THIRTY_MIN_AGO=$(date -u -d '30 minutes ago' '+%Y-%m-%d %H:%M' 2>/dev/null || date -u -v-30M '+%Y-%m-%d %H:%M' 2>/dev/null || echo "")
@@ -253,6 +306,102 @@ fi
 
 
 # ============================================================
+# 6b. Pre-market hard gates (issue #202)
+# ============================================================
+# These run only on the 12:30 UTC weekday invocation. Each FAIL is a CRITICAL
+# event: writes to HEALTH_LOG, sends Telegram, appends result=fail to
+# audit-runs.jsonl, and forces a non-zero script exit so a paired wrapper can
+# refuse to enable trading until the operator clears it.
+if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
+
+    # ---- Gate 1: enabled live_strategies count > 0 ----
+    # FAIL if 0; WARN if dropped >50% since prior session (compared to the last
+    # row in audit-runs.jsonl that recorded a strategy count, if any).
+    if [[ "${ENABLED_COUNT:-0}" -eq 0 ]]; then
+        log_critical "GATE_1" "Zero enabled live_strategies — trading day cannot start with empty deployment"
+    else
+        # Best-effort prior-session comparison. Look at the last row tagged with a
+        # numeric "<N> strategies" pattern in summary. Soft warning only.
+        LAST_COUNT=""
+        AUDIT_LOG_FILE="${RALPH_AUDIT_LOG:-$HOME/live/ralph-trades-v3/logs/audit-runs.jsonl}"
+        if [[ -f "$AUDIT_LOG_FILE" ]] && command -v jq >/dev/null 2>&1; then
+            LAST_COUNT=$(tail -200 "$AUDIT_LOG_FILE" 2>/dev/null \
+                | jq -r 'select(.summary | test("[0-9]+ strategies")) | .summary' 2>/dev/null \
+                | tail -1 | grep -oE '[0-9]+ strategies' | grep -oE '[0-9]+' | head -1)
+        fi
+        if [[ -n "$LAST_COUNT" ]] && [[ "$LAST_COUNT" -gt 0 ]]; then
+            HALF=$((LAST_COUNT / 2))
+            if [[ "$ENABLED_COUNT" -lt "$HALF" ]]; then
+                ALERTS="${ALERTS}Gate 1 WARN: enabled strategies dropped from ${LAST_COUNT} to ${ENABLED_COUNT} (>50% reduction)\n"
+                ALL_OK=false
+            fi
+        fi
+    fi
+
+    # ---- Gate 2: session-window completeness ----
+    # A strategy with NULL session_start or session_end will never satisfy the
+    # executor's is_active() gate — signals never fire (the Friday 2026-05-08
+    # signature). FAIL on any non-zero count.
+    NULL_SESSION_COUNT=$(run_query "SELECT COUNT(*) FROM live_strategies WHERE is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)")
+    NULL_SESSION_COUNT="${NULL_SESSION_COUNT:-0}"
+    if [[ "$NULL_SESSION_COUNT" -gt 0 ]]; then
+        log_critical "GATE_2" "${NULL_SESSION_COUNT} enabled strategies have NULL session_start/session_end — executor's session gate will never open"
+    fi
+
+    # ---- Gate 3: recent strategy activity (WARN, not FAIL) ----
+    # All-NULL/old last_signal_time across enabled strategies is the bulk-redeploy
+    # pattern that left Friday 2026-05-08 uncovered. WARN-only because a fresh
+    # winner with no signals yet is not by itself a deployment bug.
+    STALE_SIGNAL_COUNT=$(run_query "SELECT COUNT(*) FROM live_strategies WHERE is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time < NOW() - INTERVAL '7 days')")
+    STALE_SIGNAL_COUNT="${STALE_SIGNAL_COUNT:-0}"
+    if [[ "${ENABLED_COUNT:-0}" -gt 0 && "$STALE_SIGNAL_COUNT" -ge "${ENABLED_COUNT}" ]]; then
+        ALERTS="${ALERTS}Gate 3 WARN: all ${ENABLED_COUNT} enabled strategies have NULL or >7d-old last_signal_time — bulk redeploy without warmup is suspicious\n"
+        ALL_OK=false
+    fi
+
+    # ---- Gate 4: prior-session daily-bar export present ----
+    # Look for *_<YYYYMMDD>.parquet in engine/data/daily_bars/ where YYYYMMDD is
+    # the previous business day (in compact form, no dashes). FAIL if zero on a
+    # market day where the prior session either had non-zero live_orders, or had
+    # zero live_orders + a service-restart event in the prior 24h (the silent-
+    # zombie pattern from 2026-05-08).
+    DAILY_BARS_DIR="$ENGINE_DIR/data/daily_bars"
+    PREV_DOW="$(($(date -u -d 'yesterday' +%u 2>/dev/null || date -u -v-1d +%u 2>/dev/null || echo 0)))"
+    if [[ "$PREV_DOW" == "0" ]]; then PREV_DOW=7; fi
+    case "$PREV_DOW" in
+        6) PREV_BIZ_DAY=$(date -u -d '2 days ago' +%Y%m%d 2>/dev/null || date -u -v-2d +%Y%m%d 2>/dev/null) ;;
+        7) PREV_BIZ_DAY=$(date -u -d '3 days ago' +%Y%m%d 2>/dev/null || date -u -v-3d +%Y%m%d 2>/dev/null) ;;
+        *) PREV_BIZ_DAY=$(date -u -d 'yesterday'  +%Y%m%d 2>/dev/null || date -u -v-1d +%Y%m%d 2>/dev/null) ;;
+    esac
+    PRIOR_BARS_COUNT=0
+    if [[ -d "$DAILY_BARS_DIR" && -n "${PREV_BIZ_DAY:-}" ]]; then
+        PRIOR_BARS_COUNT=$(ls -1 "$DAILY_BARS_DIR" 2>/dev/null | grep -c "^${PREV_BIZ_DAY}_" || true)
+        PRIOR_BARS_COUNT="${PRIOR_BARS_COUNT//[^0-9]/}"
+        PRIOR_BARS_COUNT="${PRIOR_BARS_COUNT:-0}"
+    fi
+    if [[ "$PRIOR_BARS_COUNT" -eq 0 ]]; then
+        # Did prior session have any orders?
+        PRIOR_ORDERS=$(run_query "SELECT COUNT(*) FROM live_orders WHERE created_at::date = (CURRENT_DATE - INTERVAL '1 day')::date" 2>/dev/null || echo "0")
+        PRIOR_ORDERS="${PRIOR_ORDERS:-0}"
+        # Was there a service restart in the prior 24h?
+        RESTART_RECENT=0
+        if [[ -f "$LOG_FILE" ]]; then
+            RESTART_RECENT=$(grep -c "executor_starting" "$LOG_FILE" 2>/dev/null || echo "0")
+            RESTART_RECENT="${RESTART_RECENT//[^0-9]/}"
+            RESTART_RECENT="${RESTART_RECENT:-0}"
+        fi
+        if [[ "$PRIOR_ORDERS" -gt 0 ]]; then
+            log_critical "GATE_4" "No daily-bar export from prior session (${PREV_BIZ_DAY}) despite ${PRIOR_ORDERS} live_orders — export pipeline likely broke"
+        elif [[ "$RESTART_RECENT" -gt 0 ]]; then
+            log_critical "GATE_4" "No daily-bar export from prior session (${PREV_BIZ_DAY}); zero prior-day live_orders and recent executor restart — Friday 2026-05-08 silent-zombie signature"
+        fi
+        # If neither orders nor restart, it's a true holiday/weekend — silent OK.
+    fi
+
+fi  # end pre-market gates
+
+
+# ============================================================
 # 7. Backtesting engine status
 # ============================================================
 ENGINE_ACTIVE=$(user_systemctl is-active ralph-engine || echo "inactive")
@@ -377,6 +526,60 @@ else
 fi
 
 # ============================================================
+# 9. Post-market audit (issues #202 Gate 5, #204)
+# ============================================================
+# On the 22:00 UTC weekday invocation we ALWAYS invoke post_market_audit.py,
+# regardless of whether the day had any trades. A zero-trade day is exactly when
+# the forensic record is most needed (PostMarketCheck skill gotcha #5: "Zero
+# trades ≠ all clear"). The audit's daily-bars hard gate handles the no-bars
+# case as an explicit abort, and that abort line going into audit-runs.jsonl is
+# the durable evidence of "we noticed today was silent."
+#
+# Holiday detection: the engine is the source of truth on "is today a market
+# day". We rely on the engine having logged executor_starting on a market day;
+# if the executor was running and the day was a US futures holiday, the audit
+# still produces a useful zero-trades report. We do NOT try to short-circuit on
+# holidays here — that's exactly the class of corner case that suppresses
+# observability. RALPH_SKIP_POST_MARKET_AUDIT=1 is provided for the operator-
+# initiated case (manual ad-hoc cron run during maintenance).
+if [[ "$INVOCATION_PHASE" == "post_market" ]] && [[ "${RALPH_SKIP_POST_MARKET_AUDIT:-0}" != "1" ]]; then
+    AUDIT_PY="$SCRIPT_DIR/post_market_audit.py"
+    AUDIT_VENV="$ENGINE_DIR/.venv/bin/python3"
+    AUDIT_RESULT="error"
+    AUDIT_SUMMARY=""
+    AUDIT_ERR=""
+
+    if [[ ! -f "$AUDIT_PY" ]]; then
+        AUDIT_ERR="post_market_audit.py not found at $AUDIT_PY"
+        log_critical "GATE_5" "$AUDIT_ERR"
+    elif [[ ! -x "$AUDIT_VENV" ]]; then
+        AUDIT_ERR="engine venv python not found at $AUDIT_VENV"
+        log_critical "GATE_5" "$AUDIT_ERR"
+    else
+        # Run from engine dir so relative parquet paths resolve. Cap at 25 min
+        # to leave headroom under the 30-min Mon-Fri health-check cycle.
+        AUDIT_OUT=$(cd "$ENGINE_DIR" && timeout 1500 "$AUDIT_VENV" "$AUDIT_PY" \
+            --skip-nt-csv --date "$TODAY_UTC" 2>&1) && AUDIT_RC=0 || AUDIT_RC=$?
+        if [[ "$AUDIT_RC" -eq 0 ]]; then
+            AUDIT_RESULT="pass"
+            # Compact summary: last non-empty line of audit output.
+            AUDIT_SUMMARY=$(echo "$AUDIT_OUT" | grep -v '^[[:space:]]*$' | tail -1 | head -c 200)
+            FIXES="${FIXES}post_market_audit.py invoked (TODAY=${TODAY_UTC}); see logs/audit-runs.jsonl\n"
+        else
+            AUDIT_RESULT="fail"
+            AUDIT_ERR=$(echo "$AUDIT_OUT" | tail -3 | head -c 400)
+            log_critical "GATE_5" "post_market_audit.py exited rc=${AUDIT_RC} (TODAY=${TODAY_UTC}): ${AUDIT_ERR}"
+        fi
+        if [[ "$AUDIT_RESULT" == "pass" && -x "$AUDIT_LOG_HELPER" ]]; then
+            "$AUDIT_LOG_HELPER" post_market cron pass \
+                "live-trading-check post_market invocation: ${AUDIT_SUMMARY:-ok}" \
+                "" "" "" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
+
+# ============================================================
 # Build report
 # ============================================================
 NOW=$(date '+%Y-%m-%d %H:%M %Z')
@@ -426,3 +629,17 @@ $(echo -e "$FIXES" | sed 's/^/\U0001F527 /')"
     echo "[$NOW] ALERT sent — issues found"
     echo -e "$ALERTS"
 fi
+
+# ============================================================
+# Exit code (issue #202 — paired wrappers must be able to refuse trading)
+# ============================================================
+# Non-zero exit ONLY on hard-gate failures (CRITICAL_FAILURES). The legacy
+# soft-alert path (ALL_OK=false) keeps exit 0 so existing 30-min cron callers
+# that just want Telegram noise see no behavioural change.
+if [[ -n "$CRITICAL_FAILURES" ]]; then
+    echo "[$NOW] CRITICAL gate failures:" >&2
+    echo -e "$CRITICAL_FAILURES" >&2
+    exit 2
+fi
+
+exit 0

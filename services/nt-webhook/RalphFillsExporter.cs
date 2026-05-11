@@ -13,9 +13,13 @@
 //   - On each fill: logs to NT Output tab, appends to local CSV, POSTs JSON
 //     to dora:8900/fills over Tailscale. Primary URL uses MagicDNS; falls
 //     back to Tailscale IP if DNS fails.
+//   - Subscribes to Account.AccountItemUpdate for cash/net-liq/PnL fields,
+//     buffers latest values per account, POSTs an /account_snapshot every
+//     60s. Drives prop_farm_accounts.current_balance from broker truth
+//     (issue #201) instead of sim-master P&L (gotcha #83).
 //   - CSV audit trail: Documents\NinjaTrader 8\outputs\RalphFills-YYYYMMDD.csv
 //   - Auto-exports an NT Grid CSV at session close (16:05 ET) to
-//     %USERPROFILE%\live\ninjatrader\backtests\ for post-market audit.
+//     C:\backtests\ for post-market audit.
 //
 // DEPLOY NOTES:
 //   - Do not commit AUTH_TOKEN to git. This file lives in the repo as a
@@ -47,10 +51,16 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
         private const string WEBHOOK_FALLBACK= "http://100.82.174.29:8900/fills";
+        // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
+        private const string SNAPSHOT_PRIMARY  = "http://dora:8900/account_snapshot";
+        private const string SNAPSHOT_FALLBACK = "http://100.82.174.29:8900/account_snapshot";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
         private static readonly TimeSpan GRID_EXPORT_ET = new TimeSpan(16, 5, 0);
+
+        // Account snapshot push cadence (issue #201) — every 60s, all subscribed accounts.
+        private static readonly TimeSpan SNAPSHOT_INTERVAL = TimeSpan.FromSeconds(60);
 
         private struct ExecRow
         {
@@ -73,6 +83,23 @@ namespace NinjaTrader.NinjaScript.AddOns
         private Timer _gridTimer;
         private TimeZoneInfo _etZone;
         private DateTime _lastGridExportDateEt = DateTime.MinValue;
+
+        // Account-item snapshot state (issue #201). Fields tracked:
+        // CashValue, NetLiquidation, RealizedProfitLoss, UnrealizedProfitLoss,
+        // BuyingPower. Latest value per account, POSTed every SNAPSHOT_INTERVAL.
+        private class AccountSnapshot
+        {
+            public double? CashValue;
+            public double? NetLiquidation;
+            public double? RealizedPnL;
+            public double? UnrealizedPnL;
+            public double? BuyingPower;
+            public DateTime LastUpdateUtc;
+        }
+        private readonly Dictionary<string, AccountSnapshot> _snapshots =
+            new Dictionary<string, AccountSnapshot>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _snapshotLock = new object();
+        private Timer _snapshotTimer;
 
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
@@ -98,6 +125,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                     TimeSpan.FromMinutes(1),
                     TimeSpan.FromMinutes(1));
 
+                // Account snapshot push timer (issue #201). Fires every 60s, posts
+                // one /account_snapshot per subscribed account using buffered
+                // AccountItemUpdate values. First fire 30s after init so we don't
+                // race subscription setup.
+                _snapshotTimer = new Timer(
+                    _ => SafeFireAccountSnapshots(),
+                    null,
+                    TimeSpan.FromSeconds(30),
+                    SNAPSHOT_INTERVAL);
+
                 // Subscribe to AccountStatusUpdate to catch accounts as they come online.
                 // Do NOT enumerate Account.All here — it races with NT's account init thread
                 // and causes "Object reference not set to an instance of an object" NRE on startup.
@@ -121,11 +158,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                 lock (_subscribed)
                 {
                     foreach (Account acct in _subscribed)
-                        acct.ExecutionUpdate -= OnAccountExecution;
+                    {
+                        acct.ExecutionUpdate    -= OnAccountExecution;
+                        acct.AccountItemUpdate  -= OnAccountItemUpdate;
+                    }
                     _subscribed.Clear();
                 }
                 _gridTimer?.Dispose();
                 _gridTimer = null;
+                _snapshotTimer?.Dispose();
+                _snapshotTimer = null;
                 _http?.Dispose();
                 _http = null;
                 Log("Terminated — all account subscriptions removed");
@@ -146,7 +188,8 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 if (_subscribed.Add(acct))
                 {
-                    acct.ExecutionUpdate += OnAccountExecution;
+                    acct.ExecutionUpdate   += OnAccountExecution;
+                    acct.AccountItemUpdate += OnAccountItemUpdate;  // issue #201
                     Log($"Subscribed account={acct.Name}");
                 }
             }
@@ -223,6 +266,146 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             Task.Run(async () => await PostFillAsync(payload, account, instrument, startMs).ConfigureAwait(false));
+        }
+
+        // ── Account-item update handler (issue #201) ──────────────────────────
+
+        private void OnAccountItemUpdate(object sender, AccountItemEventArgs e)
+        {
+            if (e == null || e.Account == null) return;
+
+            string accountName = e.Account.Name ?? "unknown";
+            double value       = e.Value;
+            AccountItem item   = e.AccountItem;
+
+            lock (_snapshotLock)
+            {
+                if (!_snapshots.TryGetValue(accountName, out AccountSnapshot snap))
+                {
+                    snap = new AccountSnapshot();
+                    _snapshots[accountName] = snap;
+                }
+                // Track only the fields the dora /account_snapshot endpoint
+                // expects. Other AccountItem updates are ignored.
+                switch (item)
+                {
+                    case AccountItem.CashValue:           snap.CashValue       = value; break;
+                    case AccountItem.NetLiquidation:      snap.NetLiquidation  = value; break;
+                    case AccountItem.RealizedProfitLoss:  snap.RealizedPnL     = value; break;
+                    case AccountItem.UnrealizedProfitLoss:snap.UnrealizedPnL   = value; break;
+                    case AccountItem.BuyingPower:         snap.BuyingPower     = value; break;
+                    default: return;
+                }
+                snap.LastUpdateUtc = DateTime.UtcNow;
+            }
+        }
+
+        private void SafeFireAccountSnapshots()
+        {
+            try { FireAccountSnapshots(); }
+            catch (Exception ex) { Log($"SNAPSHOT_TICK_FAILED err={ex.Message}"); }
+        }
+
+        // Snapshots are required to carry both CashValue and NetLiquidation —
+        // dora's nt_account_snapshots schema marks both NOT NULL. Realized,
+        // unrealized, and BuyingPower are nullable and may be omitted.
+        private void FireAccountSnapshots()
+        {
+            // Take a copy under lock so the POST loop never holds it.
+            List<KeyValuePair<string, AccountSnapshot>> rows;
+            lock (_snapshotLock)
+            {
+                rows = new List<KeyValuePair<string, AccountSnapshot>>(_snapshots.Count);
+                foreach (var kv in _snapshots)
+                {
+                    rows.Add(new KeyValuePair<string, AccountSnapshot>(
+                        kv.Key,
+                        // Shallow clone so subsequent updates don't mutate
+                        // the row mid-serialization.
+                        new AccountSnapshot
+                        {
+                            CashValue       = kv.Value.CashValue,
+                            NetLiquidation  = kv.Value.NetLiquidation,
+                            RealizedPnL     = kv.Value.RealizedPnL,
+                            UnrealizedPnL   = kv.Value.UnrealizedPnL,
+                            BuyingPower     = kv.Value.BuyingPower,
+                            LastUpdateUtc   = kv.Value.LastUpdateUtc,
+                        }));
+                }
+            }
+
+            if (rows.Count == 0)
+            {
+                Log("SNAPSHOT_TICK no_accounts_subscribed");
+                return;
+            }
+
+            int posted  = 0;
+            int skipped = 0;
+            foreach (var kv in rows)
+            {
+                string accountName = kv.Key;
+                AccountSnapshot snap = kv.Value;
+
+                // Don't ship rows missing the NOT NULL fields — server would
+                // reject and we'd waste an HTTP round-trip. NT delivers all
+                // tracked AccountItems within a few seconds of subscription.
+                if (snap.CashValue == null || snap.NetLiquidation == null)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                string observedAtIso = DateTime.SpecifyKind(snap.LastUpdateUtc, DateTimeKind.Utc).ToString("o");
+                var payloadDict = new Dictionary<string, object>
+                {
+                    ["account"]         = accountName,
+                    ["cash_value"]      = snap.CashValue.Value,
+                    ["net_liquidation"] = snap.NetLiquidation.Value,
+                    ["observed_at"]     = observedAtIso,
+                };
+                if (snap.RealizedPnL    != null) payloadDict["realized_pnl"]   = snap.RealizedPnL.Value;
+                if (snap.UnrealizedPnL  != null) payloadDict["unrealized_pnl"] = snap.UnrealizedPnL.Value;
+                if (snap.BuyingPower    != null) payloadDict["buying_power"]   = snap.BuyingPower.Value;
+
+                string payload = JsonConvert.SerializeObject(payloadDict);
+
+                long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                Task.Run(async () => await PostAccountSnapshotAsync(payload, accountName, startMs).ConfigureAwait(false));
+                posted++;
+            }
+
+            Log($"SNAPSHOT_TICK posted={posted} skipped={skipped} subscribed={rows.Count}");
+        }
+
+        private async Task PostAccountSnapshotAsync(string json, string account, long startMs)
+        {
+            string url = SNAPSHOT_PRIMARY;
+            try
+            {
+                var content  = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
+                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                Log($"SNAPSHOT_POSTED account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                Log($"SNAPSHOT_POST_RETRY account={account} primary_err={ex.Message} trying fallback");
+            }
+
+            url = SNAPSHOT_FALLBACK;
+            try
+            {
+                var content  = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
+                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                Log($"SNAPSHOT_POSTED(fallback) account={account} status={(int)response.StatusCode} latency={ms}ms url={url}");
+            }
+            catch (Exception ex)
+            {
+                Log($"SNAPSHOT_POST_FAILED account={account} err={ex.Message} — snapshot dropped");
+            }
         }
 
         // ── HTTP POST (runs on threadpool) ────────────────────────────────────

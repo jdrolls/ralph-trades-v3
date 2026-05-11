@@ -49,9 +49,8 @@ QUARTERLY_INSTRUMENTS = {
     # SOFR (CME): Mar/Jun/Sep/Dec
     "SR3",
     # Grains (CBOT): Mar/May/Jul/Sep/Dec (varies by grain)
-    # Note: ZC=Mar/May/Jul/Sep/Dec, ZW=Mar/May/Jul/Sep/Dec, ZS=Jan/Mar/May/Jul/Aug/Sep/Nov
-    # ZM/ZL follow ZS months — but all are close enough to quarterly for front-month calc
-    "ZC", "ZS", "ZW", "ZM", "ZL",
+    # Note: ZC=Mar/May/Jul/Sep/Dec, ZS=Jan/Mar/May/Jul/Aug/Sep/Nov
+    "ZC", "ZS",
     # Palladium (NYMEX): Mar/Jun/Sep/Dec
     "PA",
 }
@@ -71,8 +70,6 @@ MONTHLY_INSTRUMENTS = {
     "CL", "MCL",  # Crude Oil (WTI)
     "QM",         # Mini Crude Oil (same cycle as CL)
     "NG", "MNG",  # Natural Gas
-    # Crypto (CME): monthly
-    "MBT", "MET",
 }
 
 # Instruments known to have limited or no data in Tradovate's DEMO environment.
