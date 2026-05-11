@@ -1,7 +1,8 @@
 #!/bin/bash
 # Sunday Evening IBKR Backfill
 # Waits for IB Gateway, backfills all instruments, re-enables disabled instruments, restarts engine
-# Cron: 30 22 * * 0  (Sunday 22:30 UTC = 5:30 PM MT / 6:30 PM ET)
+# Scheduled via systemd: ralph-sunday-ibkr-backfill.timer (Sun 22:30 UTC = 5:30 PM MT / 6:30 PM ET)
+# DO NOT add a matching crontab entry — the lockfile guard will catch it but the duplicate wastes 30 min.
 
 set -euo pipefail
 
@@ -9,6 +10,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$SCRIPT_DIR/../engine"
 LOG_FILE="$ENGINE_DIR/ibkr_backfill.log"
 ENV_FILE="$ENGINE_DIR/.env"
+LOCK_FILE="/tmp/ralph-sunday-ibkr-backfill.lock"
+
+# Prevent concurrent runs (e.g. crontab + systemd timer both firing at 22:30).
+# The lock is released automatically when the script exits (fd 9 closes).
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
 
 # Load Telegram credentials
 TELEGRAM_BOT_TOKEN=""
@@ -63,15 +73,15 @@ source .venv/bin/activate
 # consecutive Sunday cron failures (issue #181). See gotcha in CLAUDE.md.
 #
 # --wait-for-gateway: capped to 30 min in ibkr_backfill.py (was 60).
-# --reenable: re-enable instruments that successfully receive data; subscription-gated
-#             ones (ZW/ZM/ZL/MBT/MET — issue #174) stay disabled if no_data returned.
+# --reenable: re-enable instruments that successfully receive data; instruments
+#             that return no_data stay disabled until the underlying issue is resolved.
 # --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments.
 # python3 -u: unbuffered output so logs appear in real-time through any pipeline.
 EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
     --days 365 \
-    --reenable "ZS,ZL,ZW,ZC,ZM,MET,6S" \
+    --reenable "ZS,ZC,6S" \
     --restart-engine \
     >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 
