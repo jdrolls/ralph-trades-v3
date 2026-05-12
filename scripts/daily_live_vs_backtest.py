@@ -75,23 +75,115 @@ def get_instrument_config(symbol: str) -> dict:
     }
 
 
-def check_signal_alignment(strategy_id: str, params: dict) -> dict:
-    """Check if signal array aligns with 1m data for a strategy."""
-    strategy = get_strategy(strategy_id)
+def _normalize_dt_index(index) -> pd.DatetimeIndex:
+    """Normalize timestamps to UTC-naive values for membership checks.
+
+    DataLoader documents and returns UTC indexes; tz-naive indexes are treated as
+    UTC-naive for tests and older cached data.
+    """
+    dt_index = pd.DatetimeIndex(index)
+    if dt_index.tz is not None:
+        return dt_index.tz_convert("UTC").tz_localize(None)
+    return dt_index
+
+
+def _load_strategy_data(strategy, params: dict, symbol: str):
+    """Load data using the same adapter shape as live audit/backtest comparisons.
+
+    Mapping contract: strategies may generate signals on 1m, MTF dict data, or a
+    resampled single-TF base timeframe. A signal timestamp is aligned when an
+    actual entry timestamp, after timezone normalization, exists on the 1m
+    timeline. Expected 5m/15m compression is not a bug; only unmappable entry
+    timestamps are.
+    """
+    loader = DataLoader()
     base_tf = params.get("base_timeframe", "1m")
+    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
+
+    if is_mtf or base_tf != "1m":
+        source_tfs = strategy.required_timeframes if is_mtf else [base_tf]
+        requested_tfs = list(dict.fromkeys(source_tfs + ["1m"]))
+        data = loader.get_multi_timeframe_data(symbol, requested_tfs)
+        df_1m = data.get("1m", pd.DataFrame())
+        if not is_mtf and base_tf != "1m":
+            data = data.get(base_tf, pd.DataFrame())
+    else:
+        df_1m = loader.get_data(symbol)
+        data = df_1m
+
+    return data, df_1m
+
+
+def check_signal_alignment(strategy_id: str, params: dict, instrument_id: str = None) -> dict:
+    """Check that generated entry signal timestamps map back to the 1m timeline."""
+    strategy = get_strategy(strategy_id)
+    symbol = (instrument_id or params.get("instrument_id") or "").split(".")[0]
+    params_copy = params.copy()
+    # `contract_size` is execution sizing metadata, not a strategy signal parameter.
+    # post_market_audit.py removes it before generate_signals(); mirror that here.
+    params_copy.pop("contract_size", None)
 
     result = {
         "aligned": True,
         "signal_len": 0,
         "data_len": 0,
         "issue": None,
+        "issue_type": None,
     }
 
-    # If it's a single-TF strategy with base != 1m, signals will be misaligned
-    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
-    if not is_mtf and base_tf != "1m":
+    if not symbol:
         result["aligned"] = False
-        result["issue"] = f"Single-TF strategy with base_timeframe={base_tf} — signal/data array MISALIGNED in backtester"
+        result["issue_type"] = "check_error"
+        result["issue"] = "missing instrument_id for data load"
+        return result
+
+    try:
+        data, df_1m = _load_strategy_data(strategy, params_copy, symbol)
+        result["data_len"] = len(df_1m)
+
+        if df_1m.empty:
+            result["issue_type"] = "skipped"
+            result["issue"] = "No 1m data available for signal alignment check"
+            return result
+
+        signals = strategy.generate_signals(data, params_copy)
+        if signals is None:
+            result["aligned"] = False
+            result["issue_type"] = "check_error"
+            result["issue"] = "strategy returned no signal frame"
+            return result
+
+        result["signal_len"] = len(signals)
+        entry_cols = [col for col in ("entry_long", "entry_short") if col in signals.columns]
+        if not entry_cols:
+            result["aligned"] = False
+            result["issue_type"] = "check_error"
+            result["issue"] = "signal frame missing entry columns"
+            return result
+
+        entry_mask = signals[entry_cols].fillna(False).astype(bool).any(axis=1)
+        if not entry_mask.any():
+            return result
+
+        signal_entry_index = _normalize_dt_index(signals.index[entry_mask])
+        data_index = _normalize_dt_index(df_1m.index)
+        unmapped = signal_entry_index.difference(data_index)
+        if len(unmapped) > 0:
+            sample = ", ".join(str(ts) for ts in list(unmapped[:3]))
+            result["aligned"] = False
+            result["issue_type"] = "misalignment"
+            result["issue"] = f"Signal timestamps not present on 1m timeline: {sample}"
+            return result
+
+        # Mirrors post_market_audit.py: once timestamps are mappable, reindexing
+        # compressed 5m/15m signals to the 1m session timeline is expected.
+        if len(signals) != len(df_1m):
+            _ = signals.reindex(df_1m.index, fill_value=False)
+
+    except Exception as e:
+        result["aligned"] = False
+        result["issue_type"] = "check_error"
+        result["issue"] = str(e)[:120]
 
     return result
 
@@ -161,9 +253,14 @@ def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback
     }
 
     # 1. Signal alignment check
-    alignment = check_signal_alignment(strategy_row["strategy_type_id"], params)
+    alignment = check_signal_alignment(strategy_row["strategy_type_id"], params, instrument_id)
     if not alignment["aligned"]:
-        report["issues"].append(f"SIGNAL MISALIGNMENT: {alignment['issue']}")
+        if alignment.get("issue_type") == "misalignment":
+            report["issues"].append(f"SIGNAL MISALIGNMENT: {alignment['issue']}")
+        else:
+            report["warnings"].append(f"SIGNAL CHECK ERROR: {alignment['issue']}")
+    elif alignment.get("issue_type") == "skipped":
+        report["warnings"].append(f"SIGNAL CHECK SKIPPED: {alignment['issue']}")
     else:
         report["ok"].append("Signal alignment OK")
 
