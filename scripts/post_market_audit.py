@@ -13,6 +13,8 @@ Default mode: log-based classification using executor logs + DB (~5 seconds).
 
 Output: Structured report on stdout, categorizing each strategy's divergence.
 """
+from __future__ import annotations
+
 import sys
 import os
 import re
@@ -390,6 +392,106 @@ def parse_executor_logs(ssh_date_str):
     patterns["_risk_reasons_aggregate"] = dict(risk_reasons)
 
     return patterns
+
+
+def _ceil_ratio_count(total: int, ratio: float) -> int:
+    """Return ceil(total * ratio) without importing math for one integer."""
+    return int(total * ratio + 0.999999)
+
+
+def _parse_bt_data_stale(explanation: str | None) -> dict | None:
+    """Extract last-bar/session-close fields from a BT_DATA_STALE explanation."""
+    if not explanation or not explanation.startswith("BT_DATA_STALE"):
+        return None
+    m = re.search(
+        r"BT_DATA_STALE: last bar (?P<last_bar>.+?) is (?P<hours_short>-?\d+(?:\.\d+)?)h "
+        r"before session close \((?P<session_close>.+?)\)",
+        explanation,
+    )
+    if not m:
+        return {"last_bar": "?", "session_close": "?", "hours_short": "?"}
+    return m.groupdict()
+
+
+def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run_backtests: bool) -> dict:
+    """Detect when data quality blocks enough strategies to downgrade the audit.
+
+    Category G is not an execution bug, but when it covers all/most enabled
+    strategies in full backtest mode, the audit can only attest DB↔NT
+    reconciliation — not strategy-signal fidelity. That is PARTIAL, not clean.
+    """
+    if not run_backtests or enabled_strategy_count <= 0:
+        return {"degraded": False}
+
+    data_quality_items = list(categories.get("G_DATA_QUALITY", []))
+    blocked_count = len(data_quality_items)
+    if blocked_count <= 0:
+        return {"degraded": False}
+
+    most_threshold = max(3, _ceil_ratio_count(enabled_strategy_count, 0.80))
+    if blocked_count < enabled_strategy_count and blocked_count < most_threshold:
+        return {"degraded": False}
+
+    stale_items = []
+    for item in data_quality_items:
+        parsed = _parse_bt_data_stale(item.get("explanation"))
+        if not parsed:
+            continue
+        stale_items.append({
+            "id": item.get("id"),
+            "type": item.get("type"),
+            "instr": item.get("instr"),
+            "last_bar": parsed.get("last_bar", "?"),
+            "session_close": parsed.get("session_close", "?"),
+            "hours_short": parsed.get("hours_short", "?"),
+        })
+
+    return {
+        "degraded": True,
+        "blocked_count": blocked_count,
+        "enabled_strategy_count": enabled_strategy_count,
+        "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1),
+        "severity": "all" if blocked_count == enabled_strategy_count else "most",
+        "stale_items": stale_items,
+    }
+
+
+def audit_degradation_recommendation(degradation: dict) -> str | None:
+    """Return the recommendation that prevents a degraded run from looking clean."""
+    if not degradation.get("degraded"):
+        return None
+    return (
+        "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
+        f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
+        "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
+    )
+
+
+def print_audit_degradation(degradation: dict) -> None:
+    """Print operator-visible audit-degraded markers and stale-bar table."""
+    if not degradation.get("degraded"):
+        return
+
+    blocked = degradation["blocked_count"]
+    total = degradation["enabled_strategy_count"]
+    pct = degradation["coverage_pct"]
+    print("\nAUDIT DEGRADED — BACKTEST SIGNAL-FIDELITY LAYER BLOCKED")
+    print(f"  ⚠ G_DATA_QUALITY blocked {blocked}/{total} enabled strategies ({pct}%).")
+    print("  ⚠ Verdict semantics: DB↔NT reconciliation may be clean, but signal comparison is PARTIAL.")
+    print("AUDIT_DATA_DEGRADED=true")
+    print("AUDIT_VERDICT=PARTIAL")
+    print(f"AUDIT_DEGRADED_REASON=G_DATA_QUALITY blocked {blocked}/{total} enabled strategies")
+
+    stale_items = degradation.get("stale_items", [])
+    if stale_items:
+        print("\nSTALE DAILY-BAR MAX TIMESTAMPS")
+        print(f"  {'ID':>4}  {'Type':<16}  {'Instrument':<12}  {'Last BT bar':<30}  {'Gap(h)':>6}  Session close")
+        print(f"  {'-'*4}  {'-'*16}  {'-'*12}  {'-'*30}  {'-'*6}  {'-'*24}")
+        for item in sorted(stale_items, key=lambda x: (x.get("instr") or "", x.get("id") or 0)):
+            print(
+                f"  {item.get('id', '?'):>4}  {str(item.get('type', '?')):<16}  {str(item.get('instr', '?')):<12}  "
+                f"{str(item.get('last_bar', '?')):<30}  {str(item.get('hours_short', '?')):>6}  {item.get('session_close', '?')}"
+            )
 
 
 def check_preflight(target_date, expected_unique_instruments: int = 0):
@@ -1008,6 +1110,13 @@ def main():
             marker = "⚠" if cat.startswith("F_") or cat == "UNKNOWN" else " "
             print(f"  {marker} {cat:30} {count} strategies")
 
+    audit_degradation = compute_audit_degradation(
+        categories,
+        enabled_strategy_count=len(strats),
+        run_backtests=args.run_backtests,
+    )
+    print_audit_degradation(audit_degradation)
+
     if not args.run_backtests and categories.get("LIVE_NO_BT"):
         print(f"\n  ℹ {len(categories['LIVE_NO_BT'])} strategies classified as LIVE_NO_BT.")
         print(f"    Run with --run-backtests for full divergence analysis.")
@@ -1149,6 +1258,9 @@ def main():
         recs.append(f"SYSTEM: {phantom_fills_n} Ralph 'Filled' rows have no matching NT execution — investigate executor fill detection.")
     if race_misses_n:
         recs.append(f"SYSTEM: {race_misses_n} NT executions never made it into Ralph's DB — fill-poll race condition; consider tightening polling cadence.")
+    degraded_rec = audit_degradation_recommendation(audit_degradation)
+    if degraded_rec:
+        recs.append(degraded_rec)
     if orphans and "__error__" not in orphans[0]:
         _matched = [o for o in orphans if o["matched_strategy_id"] is not None]
         _unmatched = [o for o in orphans if o["matched_strategy_id"] is None]

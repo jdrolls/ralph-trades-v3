@@ -1,0 +1,105 @@
+"""Regression tests for post_market_audit degraded-data verdict semantics."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+
+def load_post_market_audit_module():
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "post_market_audit.py"
+    spec = importlib.util.spec_from_file_location("post_market_audit", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def stale_item(strategy_id: int, instr: str = "ES.v.0") -> dict:
+    return {
+        "id": strategy_id,
+        "type": "orb",
+        "instr": instr,
+        "explanation": (
+            "BT_DATA_STALE: last bar 2026-05-11 15:00:00+00:00 "
+            "is 5.0h before session close (2026-05-11 20:00:00+00:00)"
+        ),
+    }
+
+
+def test_all_data_quality_strategies_downgrades_to_partial() -> None:
+    audit = load_post_market_audit_module()
+    categories = {"G_DATA_QUALITY": [stale_item(i) for i in range(1, 18)]}
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=17, run_backtests=True)
+
+    assert degraded["degraded"] is True
+    assert degraded["severity"] == "all"
+    assert degraded["blocked_count"] == 17
+    assert degraded["enabled_strategy_count"] == 17
+    assert degraded["stale_items"][0]["last_bar"] == "2026-05-11 15:00:00+00:00"
+    assert degraded["stale_items"][0]["session_close"] == "2026-05-11 20:00:00+00:00"
+
+
+def test_most_data_quality_strategies_downgrades_to_partial() -> None:
+    audit = load_post_market_audit_module()
+    categories = {"G_DATA_QUALITY": [stale_item(i) for i in range(1, 9)]}
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
+
+    assert degraded["degraded"] is True
+    assert degraded["severity"] == "most"
+    assert degraded["coverage_pct"] == 80.0
+
+
+def test_sparse_data_quality_does_not_downgrade_whole_audit() -> None:
+    audit = load_post_market_audit_module()
+    categories = {"G_DATA_QUALITY": [stale_item(1), stale_item(2)]}
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=10, run_backtests=True)
+
+    assert degraded == {"degraded": False}
+
+
+def test_log_based_mode_does_not_claim_backtest_degradation() -> None:
+    audit = load_post_market_audit_module()
+    categories = {"G_DATA_QUALITY": [stale_item(i) for i in range(1, 18)]}
+
+    degraded = audit.compute_audit_degradation(categories, enabled_strategy_count=17, run_backtests=False)
+
+    assert degraded == {"degraded": False}
+
+
+def test_degraded_output_prints_markers_and_stale_timestamp_table(capsys) -> None:
+    audit = load_post_market_audit_module()
+    degradation = audit.compute_audit_degradation(
+        {"G_DATA_QUALITY": [stale_item(i, instr="NQ.v.0") for i in range(1, 4)]},
+        enabled_strategy_count=3,
+        run_backtests=True,
+    )
+
+    audit.print_audit_degradation(degradation)
+    out = capsys.readouterr().out
+
+    assert "AUDIT DEGRADED — BACKTEST SIGNAL-FIDELITY LAYER BLOCKED" in out
+    assert "AUDIT_DATA_DEGRADED=true" in out
+    assert "AUDIT_VERDICT=PARTIAL" in out
+    assert "STALE DAILY-BAR MAX TIMESTAMPS" in out
+    assert "2026-05-11 15:00:00+00:00" in out
+
+
+def test_degraded_recommendation_prevents_false_clean_all_clear() -> None:
+    audit = load_post_market_audit_module()
+    degradation = audit.compute_audit_degradation(
+        {"G_DATA_QUALITY": [stale_item(i) for i in range(1, 18)]},
+        enabled_strategy_count=17,
+        run_backtests=True,
+    )
+
+    rec = audit.audit_degradation_recommendation(degradation)
+
+    assert rec is not None
+    assert rec.startswith("AUDIT-DEGRADED:")
+    assert "treat this run as PARTIAL" in rec
+    assert "No actionable issues found" not in rec
