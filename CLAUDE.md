@@ -287,6 +287,8 @@ PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 
 85. **IBKR stale-bar watchdog must key off completed bars, not in-progress keepUpToDate ticks (V4.1.35 / issue #215).** On 2026-04-28, 2026-05-01, and 2026-05-12, IBKR kept emitting in-progress updates for the current unfinished minute while silently stopping delivery of completed 1-minute bars; `_on_bar_update` was refreshing `_last_bar_update` on every callback, so the watchdog saw a fresh monotonic heartbeat and missed 5-hour blind spots. Fix: move the `_last_bar_update` write inside the `has_new_bar` path only, because `has_new_bar=True` is the load-bearing signal that a completed bar arrived. Belt-and-suspenders: `get_stale_instruments()` still uses the monotonic check first, then also verifies the buffered last bar timestamp is within `max_age_seconds` of UTC wall clock so stale content is flagged even if callback timing looks healthy.
 
+86. **Post-market signal comparison falls back to prior-session bars when today's IBKR bars are stale (V4.1.36)** — when `daily_bars` parquet content is stale (IBKR keepUpToDate froze mid-session) but the stitched parquet covers through the previous session close, the audit now runs signal comparison in DEGRADED mode rather than blocking with G_DATA_QUALITY. Result: execution bugs are still caught even on days with IBKR bar gaps. Full G_DATA_QUALITY block still applies when stitched data is also stale (> 2 trading days). New category `G_DATA_QUALITY_DEGRADED` in the audit divergence summary; new helper `_check_bar_freshness` in `scripts/post_market_audit.py` returns OK/DEGRADED/STALE. Execution-fidelity verdict (DB↔NT reconciliation, NT CSV cross-check, Category F bugs) is unaffected and remains authoritative.
+
 ## Deployment
 
 ```bash

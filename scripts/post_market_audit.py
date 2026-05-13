@@ -83,6 +83,50 @@ def load_combined_data(symbol: str, target_date: date) -> pd.DataFrame:
     return pd.concat([cache[common], daily[common]])
 
 
+def _current_session_close(target_date: date) -> datetime:
+    return ET.localize(datetime.combine(target_date, dtime(16, 0))).astimezone(pytz.utc)
+
+
+def _previous_trading_session_close(target_date: date) -> datetime:
+    # Weekend audits still compare against the most recent Friday close.
+    days_back = {0: 3, 5: 1, 6: 2}.get(target_date.weekday(), 1)
+    previous_session_date = target_date - timedelta(days=days_back)
+    return _current_session_close(previous_session_date)
+
+
+def _check_bar_freshness(df_1m: pd.DataFrame, target_date: date) -> tuple[str, str | None]:
+    """V4.1.36: classify combined-bar freshness for signal-comparison routing."""
+    if df_1m.empty:
+        return "STALE", "No bars loaded"
+
+    last_bar = df_1m.index[-1]
+    current_session_close = _current_session_close(target_date)
+    previous_session_close = _previous_trading_session_close(target_date)
+    if getattr(last_bar, "tzinfo", None) is None:
+        current_session_close = current_session_close.replace(tzinfo=None)
+        previous_session_close = previous_session_close.replace(tzinfo=None)
+
+    # IBKR 1m bars are open-timestamped; 10 minutes matches the executor/export slack.
+    stale_threshold = current_session_close - timedelta(minutes=10)
+    if last_bar >= stale_threshold:
+        return "OK", None
+
+    previous_session_threshold = previous_session_close - timedelta(minutes=10)
+    gap_minutes = (current_session_close - last_bar).total_seconds() / 60.0
+    if last_bar >= previous_session_threshold:
+        return (
+            "DEGRADED",
+            f"today's IBKR bars stale ({gap_minutes:.0f}m short of session close); "
+            f"signal comparison ran on prior-session bars (last bar {last_bar})",
+        )
+
+    hours_short = (current_session_close - last_bar).total_seconds() / 3600.0
+    return (
+        "STALE",
+        f"last bar {last_bar} is {hours_short:.1f}h before session close ({current_session_close})",
+    )
+
+
 def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, target_date):
     """Run strategy.generate_signals() on combined data, return session entries.
 
@@ -100,25 +144,11 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
     if df_1m.empty:
         return None, f"No data for {symbol}"
 
-    # V4.1.15: BT data freshness guard. If the combined feed doesn't extend past
-    # the live session close for target_date, we cannot fairly classify any
-    # live trade as a "phantom signal" — the BT literally has no bars for it.
-    # The 2026-04-21 audit hit this: parquet cache ended 04-17 and today's
-    # daily_bars export only covered MNQ/NQ through session; strategies on
-    # YM/RTY/MES/CL got 0 BT signals and were falsely flagged as phantom_trades.
-    _session_close = ET.localize(datetime.combine(target_date, dtime(16, 0))).astimezone(pytz.utc)
-    _last_bar = df_1m.index[-1]
-    if getattr(_last_bar, "tzinfo", None) is None:
-        _session_close = _session_close.replace(tzinfo=None)
-    # V4.1.21 (issue #105): IBKR 1m bars are open-timestamped; the last bar for a
-    # 16:00 ET session is the 15:59 bar (19:59 UTC), which is 1 minute short of the
-    # nominal close. Allow up to 10 minutes of slack so a correct end-of-session
-    # export doesn't falsely trigger BT_DATA_STALE. The executor's completeness
-    # threshold is 5 minutes, so 10 minutes here gives comfortable alignment.
-    _stale_threshold = _session_close - timedelta(minutes=10)
-    if _last_bar < _stale_threshold:
-        hours_short = (_session_close - _last_bar).total_seconds() / 3600.0
-        return None, f"BT_DATA_STALE: last bar {_last_bar} is {hours_short:.1f}h before session close ({_session_close})"
+    freshness_status, freshness_reason = _check_bar_freshness(df_1m, target_date)
+    if freshness_status == "STALE":
+        return None, f"BT_DATA_STALE: {freshness_reason}"
+    if freshness_status not in {"OK", "DEGRADED"}:
+        return None, f"BT_DATA_STALE: unexpected freshness status {freshness_status}"
 
     is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
     if is_mtf:
@@ -166,6 +196,9 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
         elif row.get("entry_short", False):
             entries.append({"time": ts, "action": "Sell"})
 
+    # V4.1.36: degraded mode still returns entries so signal comparison can run.
+    if freshness_status == "DEGRADED":
+        return entries, f"BT_DATA_DEGRADED: {freshness_reason}"
     return entries, None
 
 
@@ -421,16 +454,32 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
     reconciliation — not strategy-signal fidelity. That is PARTIAL, not clean.
     """
     if not run_backtests or enabled_strategy_count <= 0:
-        return {"degraded": False}
+        return {
+            "degraded": False,
+            "blocked_count": 0,
+            "degraded_signal_count": 0,
+            "enabled_strategy_count": enabled_strategy_count,
+            "coverage_pct": 0.0,
+            "severity": None,
+            "stale_items": [],
+        }
 
     data_quality_items = list(categories.get("G_DATA_QUALITY", []))
     blocked_count = len(data_quality_items)
-    if blocked_count <= 0:
-        return {"degraded": False}
+    degraded_signal_count = len(categories.get("G_DATA_QUALITY_DEGRADED", []))
+    if blocked_count <= 0 and degraded_signal_count <= 0:
+        return {
+            "degraded": False,
+            "blocked_count": 0,
+            "degraded_signal_count": 0,
+            "enabled_strategy_count": enabled_strategy_count,
+            "coverage_pct": 0.0,
+            "severity": None,
+            "stale_items": [],
+        }
 
     most_threshold = max(3, _ceil_ratio_count(enabled_strategy_count, 0.80))
-    if blocked_count < enabled_strategy_count and blocked_count < most_threshold:
-        return {"degraded": False}
+    is_blocked = blocked_count == enabled_strategy_count or blocked_count >= most_threshold
 
     stale_items = []
     for item in data_quality_items:
@@ -447,40 +496,63 @@ def compute_audit_degradation(categories: dict, enabled_strategy_count: int, run
         })
 
     return {
-        "degraded": True,
+        "degraded": is_blocked,
         "blocked_count": blocked_count,
+        "degraded_signal_count": degraded_signal_count,
         "enabled_strategy_count": enabled_strategy_count,
-        "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1),
-        "severity": "all" if blocked_count == enabled_strategy_count else "most",
+        "coverage_pct": round((blocked_count / enabled_strategy_count) * 100, 1) if enabled_strategy_count else 0.0,
+        "severity": (
+            "all" if blocked_count == enabled_strategy_count and blocked_count > 0
+            else "most" if is_blocked
+            else None
+        ),
         "stale_items": stale_items,
     }
 
 
 def audit_degradation_recommendation(degradation: dict) -> str | None:
     """Return the recommendation that prevents a degraded run from looking clean."""
-    if not degradation.get("degraded"):
-        return None
-    return (
-        "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
-        f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
-        "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
-    )
+    if degradation.get("degraded"):
+        return (
+            "AUDIT-DEGRADED: Backtest signal comparison was blocked by "
+            f"G_DATA_QUALITY for {degradation['blocked_count']}/{degradation['enabled_strategy_count']} strategies — "
+            "treat this run as PARTIAL, inspect the stale daily-bar table, and fix exporter/data freshness before claiming full fidelity."
+        )
+    if degradation.get("degraded_signal_count", 0) > 0:
+        return (
+            "AUDIT-DEGRADED-SIGNAL: Signal comparison ran on prior-session bars for "
+            f"{degradation['degraded_signal_count']}/{degradation['enabled_strategy_count']} strategies — "
+            "today's IBKR bars stale; signal-comparison verdicts are lower-confidence but execution-fidelity verdicts (DB↔NT) remain authoritative."
+        )
+    return None
 
 
 def print_audit_degradation(degradation: dict) -> None:
     """Print operator-visible audit-degraded markers and stale-bar table."""
-    if not degradation.get("degraded"):
+    is_audit_degraded = degradation.get("degraded", False)
+    blocked = degradation.get("blocked_count", 0)
+    degraded_signal_count = degradation.get("degraded_signal_count", 0)
+    if not is_audit_degraded and degraded_signal_count <= 0:
         return
 
-    blocked = degradation["blocked_count"]
     total = degradation["enabled_strategy_count"]
-    pct = degradation["coverage_pct"]
-    print("\nAUDIT DEGRADED — BACKTEST SIGNAL-FIDELITY LAYER BLOCKED")
-    print(f"  ⚠ G_DATA_QUALITY blocked {blocked}/{total} enabled strategies ({pct}%).")
-    print("  ⚠ Verdict semantics: DB↔NT reconciliation may be clean, but signal comparison is PARTIAL.")
-    print("AUDIT_DATA_DEGRADED=true")
-    print("AUDIT_VERDICT=PARTIAL")
-    print(f"AUDIT_DEGRADED_REASON=G_DATA_QUALITY blocked {blocked}/{total} enabled strategies")
+    if is_audit_degraded:
+        pct = degradation["coverage_pct"]
+        print("\nAUDIT DEGRADED — BACKTEST SIGNAL-FIDELITY LAYER BLOCKED")
+        print(f"  ❌ BLOCKED   G_DATA_QUALITY           {blocked} strategies ({pct}% of enabled)")
+        print("  ⚠ Verdict semantics: DB↔NT reconciliation may be clean, but signal comparison is PARTIAL.")
+        print("AUDIT_DATA_DEGRADED=true")
+        print("AUDIT_VERDICT=PARTIAL")
+        print(f"AUDIT_DEGRADED_REASON=G_DATA_QUALITY blocked {blocked}/{total} enabled strategies")
+    elif degraded_signal_count > 0:
+        print("\nAUDIT SIGNAL DEGRADATION — PRIOR-SESSION FALLBACK USED")
+
+    if degraded_signal_count > 0:
+        print(
+            "  ⚠ DEGRADED  G_DATA_QUALITY_DEGRADED  "
+            f"{degraded_signal_count} strategies — signal comparison ran on prior-session bars "
+            "(today's IBKR bars stale)"
+        )
 
     stale_items = degradation.get("stale_items", [])
     if stale_items:
@@ -1082,6 +1154,18 @@ def main():
             if error and "No data" in error:
                 cat = "G_DATA_QUALITY"
                 explanation = error
+            elif error and error.startswith("BT_DATA_DEGRADED"):
+                base_tf = params.get("base_timeframe", "1m")
+                tf_mins = TF_MINUTES.get(base_tf, 1)
+                divergence_cat, divergence_explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
+                base_sym = instr.split(".")[0]
+                if base_sym in rolled_instruments and divergence_cat.startswith("F_"):
+                    divergence_cat = "B_DATA_SOURCE"
+                    divergence_explanation = (
+                        f"[ROLL DAY] {divergence_explanation} — expected divergence across contract change"
+                    )
+                cat = "G_DATA_QUALITY_DEGRADED"
+                explanation = f"{divergence_cat}: {divergence_explanation}; {error}"
             elif error and error.startswith("BT_DATA_STALE"):
                 # V4.1.15: BT feed doesn't cover today's session — cannot classify.
                 # Prevents false "phantom_trades" reports when weekly backfill is
@@ -1123,12 +1207,12 @@ def main():
     all_cats = [
         "A_MATCH", "B_DATA_SOURCE", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
         "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
-        "G_DATA_QUALITY", "H_PARAMETER_RACE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
+        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
     ]
     for cat in all_cats:
         count = len(categories.get(cat, []))
         if count > 0:
-            marker = "⚠" if cat.startswith("F_") or cat == "UNKNOWN" else " "
+            marker = "⚠" if cat.startswith("F_") or cat in {"G_DATA_QUALITY_DEGRADED", "UNKNOWN"} else " "
             print(f"  {marker} {cat:30} {count} strategies")
 
     audit_degradation = compute_audit_degradation(
