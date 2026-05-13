@@ -445,10 +445,9 @@ class IBKRFeed:
         if not bars:
             return
 
-        self._last_bar_update[instrument_id] = _time.monotonic()
-
         if has_new_bar:
-            # A new completed bar — append it
+            # ib_async sets has_new_bar=True only when a 1-minute bar completes.
+            self._last_bar_update[instrument_id] = _time.monotonic()
             bar = bars[-1]
             buf = self._bars[instrument_id]
             buf.append(self._bar_to_dict(bar))
@@ -597,12 +596,13 @@ class IBKRFeed:
         # Keep bar buffers — they'll be refreshed on reconnect
 
     def get_stale_instruments(self, max_age_seconds: int = 300) -> list[str]:
-        """V4.1.5: Return instruments whose bar data hasn't updated recently.
+        """V4.1.5: Return instruments whose bar data is stale by clock or content age.
 
         Only checks instruments that have completed initial history load.
         Returns empty list if no instruments are stale.
         """
         now = _time.monotonic()
+        now_utc = datetime.now(timezone.utc)
         stale = []
         for instrument_id in self._history_complete:
             last_update = self._last_bar_update.get(instrument_id)
@@ -611,6 +611,25 @@ class IBKRFeed:
             age = now - last_update
             if age > max_age_seconds:
                 stale.append(instrument_id)
+                continue
+
+            bars = self._bars.get(instrument_id)
+            if not bars:
+                continue
+
+            last_bar = bars[-1]
+            last_bar_ts = last_bar.get("timestamp") if isinstance(last_bar, dict) else None
+            if last_bar_ts is None:
+                continue
+            if not isinstance(last_bar_ts, datetime):
+                continue
+
+            if last_bar_ts.tzinfo is not None:
+                last_bar_ts = last_bar_ts.astimezone(timezone.utc).replace(tzinfo=None)
+
+            if (now_utc.replace(tzinfo=None) - last_bar_ts).total_seconds() > max_age_seconds:
+                stale.append(instrument_id)
+                continue
         return stale
 
     def seconds_since_last_connect(self) -> Optional[float]:
