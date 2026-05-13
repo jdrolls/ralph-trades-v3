@@ -298,8 +298,69 @@ If the firm config has a bug that's producing nonsense scores:
 
 ---
 
+## Existing-account live deployment pattern
+
+When adding a newly purchased eval account for an already-supported firm, do **not** create a new `sim_accounts` row if the operator says the account will copy-trade from an existing CrossTrade/NinjaTrader sim master. Reuse that `sim_accounts.id`, insert a new lifecycle row in `prop_farm_accounts`, and enable or upsert the selected winner in `live_strategies`.
+
+Example: Bulenox account `BX103090-04` copy-trading from `SimCT-Bulenox-1`:
+
+```sql
+BEGIN;
+
+-- Preserve historical blown/closed rows. Do not rewrite old account rows.
+UPDATE sim_accounts
+SET tradovate_account_id = 'BX103090-04!Bulenox!',
+    updated_at = NOW()
+WHERE name = 'SimCT-Bulenox-1';
+
+INSERT INTO prop_farm_accounts
+  (firm, account_name, account_size, drawdown_type, winner_id, sim_account_id,
+   strategy_type, instrument, status, eval_cost, eval_start_date, current_balance,
+   high_water_mark, notes)
+VALUES
+  ('bulenox', 'BX103090-04', 50000, 'trailing',
+   '<winner_uuid>', <existing_sim_account_id>,
+   '<strategy_type>', '<instrument_id>', 'eval', 43.00, CURRENT_DATE, 50000.00,
+   50000.00,
+   '<Winner Name> (<instrument> <strategy> <tf> <contracts>x). Copy-trades from SimCT-Bulenox-1.');
+
+INSERT INTO live_strategies
+  (winner_id, sim_account_id, is_enabled, contract_size, max_positions,
+   trading_days, daily_loss_limit, max_drawdown)
+VALUES
+  ('<winner_uuid>', <existing_sim_account_id>, TRUE, <contract_size>, 1,
+   'Mon,Tue,Wed,Thu,Fri', 500, 2000)
+ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
+  is_enabled = TRUE,
+  contract_size = EXCLUDED.contract_size,
+  max_positions = EXCLUDED.max_positions,
+  trading_days = EXCLUDED.trading_days,
+  daily_loss_limit = EXCLUDED.daily_loss_limit,
+  max_drawdown = EXCLUDED.max_drawdown,
+  orphan_quarantined_at = NULL,
+  updated_at = NOW();
+
+COMMIT;
+```
+
+Verification checklist after the transaction:
+
+```bash
+# Dashboard/API backing data
+curl -s 'http://localhost:4000/api/live/status' | jq '.strategies[] | select(.account=="SimCT-Bulenox-1")'
+curl -s 'http://localhost:4000/api/prop-farm/accounts?firm=bulenox' | jq '.[] | select(.account_name=="BX103090-04")'
+
+# Executor hot-reload / follower wiring
+journalctl -u ralph-live --since '5 minutes ago' --no-pager | grep -E 'strategy_change_detected|follower_accounts_loaded|strategies_loaded'
+```
+
+Use `USD 43` rather than `$43` inside remote shell-transmitted SQL strings unless the here-doc is safely single-quoted on the remote host; otherwise shell expansion can silently drop the dollar sign and corrupt notes.
+
 ## Anti-patterns (things that have bitten us before)
 
+- **Don't create a new sim account when the operator names an existing copy-trade master.** A new `SimCT-{firm}-N` row makes dashboards look right but the executor will trade the wrong NinjaTrader account.
+- **Don't rewrite historical blown/closed prop-farm rows.** A new purchased eval gets a new `prop_farm_accounts` row even if it reuses the same sim master.
+- **Don't trust API visibility alone.** Confirm `ralph-live` hot-reloaded and logged `follower_accounts_loaded` for the real account number.
 - **Don't guess rule values.** Every field in `FirmConfig` that isn't explicitly documented by the firm should be flagged as an assumption in `docs/prop-farming/firms/{firm}.md`.
 - **Don't add firm-specific logic inside `check_contract_compatibility()` as an `if firm == "x"` chain.** Add the firm rule to `FirmConfig` as a new field and branch on the field.
 - **Don't score a firm before confirming algorithmic trading is allowed.** TopStep in 2024 had brief algo restrictions; scoring pre-verification wastes compute and builds a leaderboard for a firm we can't actually deploy to.

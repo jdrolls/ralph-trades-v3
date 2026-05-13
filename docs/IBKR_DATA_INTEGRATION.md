@@ -62,13 +62,25 @@ IBKR is now also used for **historical data backfill** for the discovery engine 
 ```bash
 # One-time backfill for specific instruments
 cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
-python3 ../scripts/ibkr_backfill.py --instruments ZS,ZL,ZW,ZC,ZM,MET,6S --days 365
+python3 ../scripts/ibkr_backfill.py --instruments ZS.v.0,ZC.v.0,6S --days 365
 
 # Full backfill of all instruments
 python3 ../scripts/ibkr_backfill.py --wait-for-gateway --restart-engine
 
 # Re-enable disabled instruments after backfill
-python3 ../scripts/ibkr_backfill.py --reenable ZS,ZL,ZW,ZC,ZM,MET,6S --restart-engine
+python3 ../scripts/ibkr_backfill.py --reenable ZS,ZC,6S --restart-engine
+```
+
+**Canonical IDs matter:** pass Ralph instrument IDs where they have `.v.0` suffixes. `--instruments NQ,ZN` returns `No IBKR mapping`; `--instruments NQ.v.0,ZN.v.0` resolves the contracts and writes fresh `cache/NQ_stitched.parquet` / `cache/ZN_stitched.parquet`. Verify the actual cache end timestamp after every backfill:
+
+```bash
+cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
+python3 - <<'PY'
+import pandas as pd
+for sym in ['NQ', 'ZN']:
+    df = pd.read_parquet(f'data/nt_exports/cache/{sym}_stitched.parquet')
+    print(sym, df.index.min(), df.index.max(), len(df))
+PY
 ```
 
 ### Weekly Cron
@@ -78,7 +90,7 @@ python3 ../scripts/ibkr_backfill.py --reenable ZS,ZL,ZW,ZC,ZM,MET,6S --restart-e
 30 22 * * 0 /home/administrator/live/ralph-trades-v3/scripts/sunday-ibkr-backfill.sh
 ```
 
-Waits for IB Gateway (up to 60 min), backfills all instruments, re-enables ZS/ZL/ZW/ZC/ZM/MET/6S, restarts engine.
+Waits for IB Gateway (up to 30 min), backfills all instruments, re-enables ZS/ZL/ZW/ZC/ZM/MET/6S, restarts engine.
 
 ### Instrument Map
 
