@@ -681,6 +681,8 @@ def find_nt_csv_for_date(target_date: date) -> str | None:
     the path of the file closest to target_date, within a 1-day lookahead window.
     Prefers exact date match; accepts target_date + 1 only for midnight-straddle
     session exports. Returns None if no qualifying file exists.
+
+    Also skips pre-session exports whose filename time is before 09:30 AM ET.
     """
     nt_dir = os.path.expanduser("~/live/ninjatrader/backtests")
     if not os.path.isdir(nt_dir):
@@ -697,6 +699,25 @@ def find_nt_csv_for_date(target_date: date) -> str | None:
         except ValueError:
             continue
         if d >= target_date:
+            tm = re.search(r"(\d{2})-(\d{2})\s+(AM|PM)\.csv$", fn)
+            if not tm:
+                continue
+            hour = int(tm.group(1))
+            minute = int(tm.group(2))
+            ampm = tm.group(3)
+            if hour < 1 or hour > 12 or minute > 59:
+                continue
+            # NT Grid filenames encode Eastern Time, not the NT machine's UTC clock.
+            hour24 = hour % 12
+            if ampm == "PM":
+                hour24 += 12
+            if hour24 * 60 + minute < 9 * 60 + 30:
+                if d == target_date:
+                    print(
+                        f"NT CSV: found only pre-session file {fn} "
+                        f"(time {hour:02d}:{minute:02d} {ampm} < 09:30 ET) — skipping"
+                    )
+                continue
             candidates.append((d, os.path.getmtime(os.path.join(nt_dir, fn)), fn))
     if not candidates:
         return None
