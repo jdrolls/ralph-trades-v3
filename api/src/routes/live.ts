@@ -65,25 +65,26 @@ router.get('/api/live/status', async (c) => {
         const tp_ticks = Number(s.parameters?.tp_ticks ?? 0);
         const sl_ticks = Number(s.parameters?.sl_ticks ?? 0);
         const tick_value = Number(s.tick_value ?? 0);
-        const tick_size = Number(s.tick_size ?? 0);
         const entry = Number(pos.avg_entry_price);
         const current = Number(pos.current_price ?? entry);
         const quantity = Number(pos.quantity);
         const direction: 'Long' | 'Short' = quantity > 0 ? 'Long' : 'Short';
         const tp_dollars = tp_ticks * tick_value;
         const sl_dollars = sl_ticks * tick_value;
-        // pct_to_tp: positive = moving toward TP, negative = moving toward SL.
+        // pct_to_tp: dollar-progress ratio of unrealized P&L vs TP target.
+        // Issue #238: was previously a per-contract price-progress ratio that
+        // ignored quantity, so a 2-contract position with $38 unreal P&L and a
+        // $50 TP rendered as 38% instead of the correct 76%.
+        // Positive = moving toward TP, negative = moving toward SL.
         // Clamped to [-100, 100] so a stop blowout doesn't render as -847%.
+        const unrealized_pnl = Number(pos.unrealized_pnl ?? 0);
         let pct_to_tp = 0;
-        if (tick_size > 0 && tp_ticks > 0) {
-          const tp_range = tp_ticks * tick_size;
-          pct_to_tp = direction === 'Long'
-            ? ((current - entry) / tp_range) * 100
-            : ((entry - current) / tp_range) * 100;
+        if (tp_dollars > 0) {
+          pct_to_tp = (unrealized_pnl / tp_dollars) * 100;
           pct_to_tp = Math.max(-100, Math.min(100, pct_to_tp));
         }
         position_context = {
-          unrealized_pnl: Number(pos.unrealized_pnl ?? 0),
+          unrealized_pnl,
           avg_entry_price: entry,
           current_price: current,
           tp_dollars,
