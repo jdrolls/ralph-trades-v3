@@ -24,16 +24,15 @@ import pytest
 
 
 # ---------------------------------------------------------------------------
-# Stub `sqlalchemy` + `src.database.connection` BEFORE importing the helper.
-# Mirrors the pattern in test_bar_export_alert.py — the helper imports these
-# lazily inside the function body, so module-import doesn't touch them yet,
-# but `should_fire`'s first call would. We replace both globally for the
-# whole test module.
+# Stub strategy — `_alert_dedup.should_fire` / `acknowledge` lazily import
+# `from src.database.connection import get_db` and `from sqlalchemy import
+# text` INSIDE the function body. So we don't need to pre-stub sys.modules
+# at import time (which polluted other tests that legitimately import
+# `src.database.models` later in the same pytest run). Instead, each test
+# patches the lazy import resolution path via a small autouse fixture.
 # ---------------------------------------------------------------------------
 
-# A reusable SQL-statement marker. The helper passes objects produced by
-# sqlalchemy.text(...) into db.execute. We just need something we can hand
-# back from the stub `text` callable.
+# Reusable SQL-statement marker passed back from our stub `text(...)`.
 class _Stmt:
     def __init__(self, sql: str) -> None:
         self.sql = sql
@@ -42,12 +41,7 @@ class _Stmt:
         return f"<_Stmt {self.sql[:40]!r}>"
 
 
-_sqlalchemy_stub = MagicMock()
-_sqlalchemy_stub.text = lambda sql: _Stmt(sql)
-sys.modules["sqlalchemy"] = _sqlalchemy_stub
-
-
-# State held by the test fixtures, mutated per-test via reset_state().
+# State held by the per-test fixture, mutated via reset_state().
 _state = {
     "next_upsert_row": None,   # (inserted_bool, first_fired, age_seconds)
     "raise_on_execute": False,
@@ -86,13 +80,37 @@ class _StubDBCtx:
         return _Result(_state["next_upsert_row"])
 
 
-_db_module_stub = MagicMock()
-_db_module_stub.get_db = lambda: _StubDBCtx()
-sys.modules["src.database"] = MagicMock()
-sys.modules["src.database.connection"] = _db_module_stub
+def _make_db_stub_module():
+    """Build a fresh stub module exposing `get_db` for the lazy import."""
+    mod = type(sys)("stubbed.database.connection")
+    mod.get_db = lambda: _StubDBCtx()
+    return mod
 
 
-# Now import the module under test.
+def _make_sqlalchemy_stub():
+    """Build a fresh stub sqlalchemy module exposing `text`."""
+    mod = type(sys)("stubbed.sqlalchemy")
+    mod.text = lambda sql: _Stmt(sql)
+    return mod
+
+
+@pytest.fixture(autouse=True)
+def stub_db_layer(monkeypatch):
+    """Per-test sys.modules stubbing — auto-restored by monkeypatch teardown.
+
+    This avoids the prior approach of permanently rewriting sys.modules,
+    which broke `test_flatten_recovery.py` (and any future test importing
+    `src.database.models`) when run in the same pytest session.
+    """
+    monkeypatch.setitem(sys.modules, "sqlalchemy", _make_sqlalchemy_stub())
+    monkeypatch.setitem(sys.modules, "src.database.connection", _make_db_stub_module())
+    _reset_state()
+    yield
+
+
+# Import the module under test. The lazy imports inside its functions will
+# resolve against whatever sys.modules looks like at CALL time (which the
+# fixture controls), so this top-level import is harmless.
 from src.live._alert_dedup import should_fire, acknowledge  # noqa: E402
 
 
