@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -511,3 +513,338 @@ async def test_without_dedup_alerts_spam_demonstrates_pre_fix_behaviour():
     # This is the pre-fix shape — proves the harness can actually emit
     # repeated alerts, so the single-shot test above is non-trivial.
     assert len(spam_telegrams) == 20
+
+
+# ---------------------------------------------------------------------------
+# PR #228 hardening tests — drive _run_orphan_recovery + _quarantine_orphan
+# directly with a stubbed executor harness. These tests prove:
+#   - CRITICAL #1 (re-quarantine spawns a new task after the prior one ends)
+#   - CRITICAL #2 (DB-cleared race aborts the loop without trading)
+#   - happy-path success (single SUCCESS telegram, no EXHAUSTED telegram)
+# ---------------------------------------------------------------------------
+#
+# We invoke StrategyExecutor's bound methods on a _DriveExecutor harness so
+# tests run against the real production code paths (not just the
+# _HarnessExecutor copies used in pre-existing tests). The harness exposes
+# exactly the surface those methods touch: ct_trader, _strategy_names,
+# md_feed, _orphan_alerted, _recovery_tasks, _send_telegram,
+# _clear_orphan_state, _save_strategy_state, _close_position, broker.
+
+
+class _DBRow:
+    """Tiny SQLAlchemy-row stand-in supporting attribute access."""
+
+    def __init__(self, **fields) -> None:
+        for k, v in fields.items():
+            setattr(self, k, v)
+
+
+class _StubDB:
+    """Scripted DB stub for the _run_orphan_recovery DB-recheck path.
+
+    Each .execute() call pops the next scripted row from `rows`. Empty
+    sequence yields None — matches the production code's fallback to
+    in-memory state on transient DB outages.
+    """
+
+    def __init__(self, rows: list) -> None:
+        self.rows = list(rows)
+        self.calls: list[dict] = []
+
+    def execute(self, _stmt, params=None):
+        self.calls.append(dict(params or {}))
+        next_row = self.rows.pop(0) if self.rows else None
+        return _StubResult(next_row)
+
+
+class _StubResult:
+    def __init__(self, row) -> None:
+        self._row = row
+
+    def fetchone(self):
+        return self._row
+
+
+class _StubDBCtx:
+    """Context manager wrapping a _StubDB."""
+
+    def __init__(self, db: _StubDB) -> None:
+        self._db = db
+
+    def __enter__(self) -> _StubDB:
+        return self._db
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+
+class _DriveExecutor:
+    """Harness whose surface matches what _run_orphan_recovery / _quarantine_orphan touch.
+
+    We bind the real StrategyExecutor methods to instances of this class via
+    `method.__get__(self, type(self))` so the test exercises the actual
+    production code path including the new DB-recheck and broker-precheck.
+    """
+
+    def __init__(self, ct_trader) -> None:
+        self.ct_trader = ct_trader
+        self.broker = "crosstrade"
+        self._strategy_names: dict = {"orb": "ORB"}
+        self.sent_telegrams: list[str] = []
+        self._orphan_alerted: set[int] = set()
+        self._recovery_tasks: dict = {}
+        # md_feed stub — empty bars so the success branch's _close_position
+        # exit-price lookup short-circuits (it gates on exit_price > 0).
+        self.md_feed = MagicMock()
+        empty_bars = MagicMock()
+        empty_bars.empty = True
+        self.md_feed.get_bars.return_value = empty_bars
+        # Track close_position calls for assertion.
+        self.close_position_calls: list = []
+        self.save_state_calls: list = []
+
+    async def _send_telegram(self, msg: str) -> None:
+        self.sent_telegrams.append(msg)
+
+    def _clear_orphan_state(self, strategy) -> None:
+        strategy.orphan_quarantined_at = None
+        self._orphan_alerted.discard(strategy.id)
+        self._recovery_tasks.pop(strategy.id, None)
+
+    def _save_strategy_state(self, strategy) -> None:
+        self.save_state_calls.append(strategy.id)
+
+    def _close_position(self, strategy, exit_price) -> None:
+        self.close_position_calls.append((strategy.id, exit_price))
+
+
+def _bind(method, harness):
+    """Bind an unbound StrategyExecutor method to a harness instance."""
+    return method.__get__(harness, type(harness))
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_success_path(monkeypatch):
+    """Drive _run_orphan_recovery on a strategy that recovers on attempt #2.
+
+    Proof: exactly one format_recovery_success_msg-shaped Telegram, no
+    format_recovery_exhausted_msg.
+    """
+    from src.live import executor as ex_mod
+
+    # Patch asyncio.sleep INSIDE the executor module so the backoff schedule
+    # doesn't block the test for minutes.
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    # Two get_positions calls per attempt: precheck (broker open) + verify
+    # (post-counter). Attempt 1 verify shows still-open; attempt 2 verify
+    # shows flat → success.
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=True,
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[
+            [open_pos],   # attempt 1 precheck → open
+            [open_pos],   # attempt 1 verify → still open
+            [open_pos],   # attempt 2 precheck → open
+            [],           # attempt 2 verify → flat
+        ],
+    )
+
+    harness = _DriveExecutor(trader)
+    # DB recheck stub: both iterations see "still quarantined, position 2"
+    # so the loop progresses to the counter-trade.
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    # Exactly one success telegram, NO exhausted telegram.
+    success_tg = [t for t in harness.sent_telegrams if "orphan recovered" in t]
+    exhausted_tg = [
+        t for t in harness.sent_telegrams if "auto-recovery exhausted" in t
+    ]
+    assert len(success_tg) == 1, (
+        f"expected one success telegram, got {len(success_tg)}: {harness.sent_telegrams}"
+    )
+    assert exhausted_tg == [], (
+        f"unexpected exhausted telegram: {exhausted_tg}"
+    )
+    # Counter-trade fired exactly twice (one per attempt).
+    assert len(trader.place_order_calls) == 2
+    # In-memory state cleared after success.
+    assert strategy.orphan_quarantined_at is None
+    assert strategy.current_position == 0
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_clear_orphan_race(monkeypatch):
+    """CRITICAL #2 proof: clear_orphan sets DB row to NULL after the first sleep.
+
+    The in-memory strategy still says quarantined + position != 0, but the
+    DB recheck reads NULL and aborts the loop. Assert:
+      - NO place_order call ever hits the trader
+      - NO cancel_all_orders call hits the trader
+      - exactly one orphan_recovery_aborted_db_cleared log line
+    """
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    trader = _StubCTTrader()
+
+    # First (and only) DB recheck sees the clear: orphan_quarantined_at=None,
+    # current_position=0. Loop must abort without contacting the broker.
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=None, current_position=0),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()  # stale in-memory
+
+    # Capture log records to assert the abort line fires exactly once.
+    captured: list[str] = []
+
+    class _LogSpy(logging.Handler):
+        def emit(self, record):
+            captured.append(record.getMessage())
+
+    spy = _LogSpy()
+    spy.setLevel(logging.INFO)
+    ex_mod.log.addHandler(spy)
+    prev_level = ex_mod.log.level
+    ex_mod.log.setLevel(logging.INFO)
+    try:
+        run_recovery = _bind(
+            ex_mod.StrategyExecutor._run_orphan_recovery, harness,
+        )
+        await run_recovery(strategy, "M2K.v.0")
+    finally:
+        ex_mod.log.removeHandler(spy)
+        ex_mod.log.setLevel(prev_level)
+
+    # No broker contact whatsoever.
+    assert trader.place_order_calls == [], (
+        f"counter-trade fired despite DB clear: {trader.place_order_calls}"
+    )
+    assert trader.cancel_calls == [], (
+        f"cancelallorders fired despite DB clear: {trader.cancel_calls}"
+    )
+    assert trader.get_positions_calls == [], (
+        f"broker queried despite DB clear: {trader.get_positions_calls}"
+    )
+    # No telegrams (neither success nor exhausted) — clear_orphan owns the message.
+    assert harness.sent_telegrams == []
+
+    aborted = [m for m in captured if "orphan_recovery_aborted_db_cleared" in m]
+    assert len(aborted) == 1, (
+        f"expected single abort log line, got {len(aborted)}: captured={captured!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_quarantine_orphan_idempotent_no_double_spawn(monkeypatch):
+    """CRITICAL #1 proof: rapid double _quarantine_orphan calls produce one task.
+
+    Then, after the first task is done() and a re-entry quarantine fires
+    (DB still flagged, in-memory _recovery_tasks dict empty after a hypothetical
+    restart), a NEW task IS spawned. This is the re-hydration path that
+    keeps auto-recovery alive across executor restarts.
+    """
+    from src.live import executor as ex_mod
+
+    # Replace the recovery loop with a sentinel coroutine so this test does
+    # NOT also drive _run_orphan_recovery — we're only verifying the spawn
+    # gate in _quarantine_orphan + _spawn_orphan_recovery.
+    spawn_events: list[int] = []
+
+    async def _fake_recovery(self, strategy, ct_instrument):
+        spawn_events.append(strategy.id)
+        # Yield once so the task can be inspected as "running" before done.
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(
+        ex_mod.StrategyExecutor, "_run_orphan_recovery", _fake_recovery,
+    )
+    # Patch get_db so _quarantine_orphan's UPDATE doesn't try to hit a real
+    # database. The fake context manager's execute is a no-op.
+
+    class _NoopDB:
+        def execute(self, *a, **kw):
+            return _StubResult(None)
+
+    class _NoopDBCtx:
+        def __enter__(self):
+            return _NoopDB()
+
+        def __exit__(self, *a):
+            return None
+
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _NoopDBCtx())
+
+    trader = _StubCTTrader()
+    harness = _DriveExecutor(trader)
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    # orphan_quarantined_at starts as None — first call is "first_quarantine"
+
+    quarantine = _bind(
+        ex_mod.StrategyExecutor._quarantine_orphan, harness,
+    )
+    # _quarantine_orphan calls self._spawn_orphan_recovery, which in turn
+    # calls self._run_orphan_recovery — bind both to the harness, picking up
+    # the monkey-patched _fake_recovery via ex_mod.StrategyExecutor.
+    harness._spawn_orphan_recovery = _bind(
+        ex_mod.StrategyExecutor._spawn_orphan_recovery, harness,
+    )
+    harness._run_orphan_recovery = _bind(
+        ex_mod.StrategyExecutor._run_orphan_recovery, harness,
+    )
+
+    # First call: first_quarantine path, spawns recovery.
+    quarantine(strategy, "M2K.v.0")
+    # Second call: re-entry. orphan_quarantined_at is now set on the
+    # strategy, so first_quarantine == False. PR #228 hardening: the elif
+    # branch fires _spawn_orphan_recovery again, but _spawn_orphan_recovery
+    # is idempotent — sees an existing live task and skips. Expect exactly
+    # ONE entry in _recovery_tasks.
+    quarantine(strategy, "M2K.v.0")
+
+    assert len(harness._recovery_tasks) == 1, (
+        f"expected one task post-rapid-double-call, got {len(harness._recovery_tasks)}"
+    )
+
+    # Let the first sentinel task run to done().
+    existing_task = harness._recovery_tasks[strategy.id]
+    await existing_task
+    assert existing_task.done()
+
+    # Simulate the restart-rehydration scenario: in-memory dict was wiped
+    # but DB still flags the strategy as quarantined. Re-entry on a "not
+    # first quarantine" path MUST spawn a fresh recovery task.
+    harness._recovery_tasks.clear()
+    quarantine(strategy, "M2K.v.0")
+
+    assert len(harness._recovery_tasks) == 1, (
+        "post-restart re-quarantine must spawn a fresh recovery task — "
+        "this is the CRITICAL #1 fix"
+    )
+    # Drain the second task before counting — asyncio.create_task only
+    # schedules; the coroutine body hasn't run until we yield to the loop.
+    await harness._recovery_tasks[strategy.id]
+    # Two distinct spawn events should be recorded (one before clear, one after).
+    assert spawn_events.count(56) == 2

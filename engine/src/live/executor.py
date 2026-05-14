@@ -1873,11 +1873,17 @@ class StrategyExecutor:
             f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
+        # V4.1.37 hardening (PR #228 review): catch ONLY transport-level
+        # errors. A blanket `except Exception` was swallowing programming
+        # errors (ImportError / NameError / AttributeError / TypeError /
+        # KeyError) that should bubble. Narrowing here lets real bugs
+        # crash loudly while transient network/HTTP failures still log
+        # and continue.
+        import httpx
         try:
-            import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-        except Exception as e:
+        except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             log.warning("telegram_flatten_alert_failed: %s", str(e))
 
     async def _send_telegram(self, msg: str) -> None:
@@ -1885,7 +1891,12 @@ class StrategyExecutor:
 
         Centralized so the recovery-success and recovery-exhausted messages
         share one transport with the rest of the live executor's alerts.
-        Swallowed errors only — never raises into the recovery task.
+
+        V4.1.37 hardening (PR #228 review): narrowed exception handling —
+        only transport-level errors are swallowed. Programming errors
+        (ImportError / NameError / AttributeError / TypeError / KeyError)
+        propagate so they surface during development instead of vanishing
+        into a `log.warning` line.
         """
         from src.config import get_settings
         settings = get_settings()
@@ -1894,14 +1905,14 @@ class StrategyExecutor:
         if not token or not chat_id:
             return
         url = f"https://api.telegram.org/bot{token}/sendMessage"
+        import httpx
         try:
-            import httpx
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(
                     url,
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
                 )
-        except Exception as e:
+        except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             log.warning("telegram_recovery_alert_failed: %s", str(e))
 
     async def _flatten_with_verify(
@@ -1980,6 +1991,50 @@ class StrategyExecutor:
             )
         return False
 
+    def _hydrate_recovery_tasks_on_startup(self) -> None:
+        """V4.1.37 hardening (PR #228 review, CRITICAL #1): re-spawn recovery
+        tasks for strategies that were quarantined when the process died.
+
+        Called once at executor startup, after load_strategies() has
+        populated self.strategies. For every already-quarantined strategy
+        with a non-zero current_position, re-attaches the recovery loop so
+        it can keep trying second-path flatten + alert on exhaustion. If
+        no quarantine is in flight (the common case) this is a no-op.
+
+        Idempotent: skips strategies whose recovery task is already alive
+        (defence in depth — startup runs once but the method is safe to
+        call multiple times).
+        """
+        if self.broker != "crosstrade":
+            return
+        if not hasattr(self, "_recovery_tasks"):
+            self._recovery_tasks: dict[int, asyncio.Task] = {}
+
+        for s in self.strategies:
+            if s.orphan_quarantined_at is None:
+                continue
+            if s.current_position == 0:
+                # Quarantine flag is stale (operator hand-flattened but
+                # forgot to run clear_orphan). The post-session sweep /
+                # operator workflow handles this — no need to spawn
+                # recovery for a position that's already flat.
+                log.info(
+                    "orphan_hydrate_skip_flat: strategy_id=%d quarantined_at=%s "
+                    "current_position=0 — stale quarantine flag",
+                    s.id, s.orphan_quarantined_at,
+                )
+                continue
+            existing = self._recovery_tasks.get(s.id)
+            if existing is not None and not existing.done():
+                continue
+            ct_instrument = s.live_instrument_id or s.instrument_id
+            log.warning(
+                "orphan_recovery_hydrated_after_restart: strategy_id=%d "
+                "instrument=%s position=%d quarantined_at=%s",
+                s.id, ct_instrument, s.current_position, s.orphan_quarantined_at,
+            )
+            self._spawn_orphan_recovery(s, ct_instrument)
+
     def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
         """V4.1.16: Mark a strategy orphaned after a failed flatten.
 
@@ -2026,6 +2081,20 @@ class StrategyExecutor:
             # (which happen on every post-session sweep retry that fails)
             # don't accumulate parallel recovery tasks.
             if self.broker == "crosstrade":
+                self._spawn_orphan_recovery(strategy, ct_instrument)
+        elif self.broker == "crosstrade":
+            # V4.1.37 hardening (PR #228 review, CRITICAL #1): re-entry from
+            # restart. DB says quarantined but the in-memory _recovery_tasks
+            # dict was wiped when the process restarted. Without this branch
+            # the strategy reloads quarantined, the post-session sweep
+            # re-enters _quarantine_orphan, the first_quarantine gate
+            # evaluates False, and auto-recovery is permanently dead for
+            # this strategy until clear_orphan runs.
+            #
+            # _spawn_orphan_recovery is idempotent on live tasks (it checks
+            # `existing.done()` at the spawn site) so calling it here is
+            # safe even when a recovery is already running on the same id.
+            if strategy.current_position != 0:
                 self._spawn_orphan_recovery(strategy, ct_instrument)
 
     def _spawn_orphan_recovery(
@@ -2090,6 +2159,8 @@ class StrategyExecutor:
         recovered = False
         recovery_method: Optional[str] = None
 
+        from sqlalchemy import text
+
         for delay in delays:
             await asyncio.sleep(delay)
 
@@ -2097,6 +2168,55 @@ class StrategyExecutor:
             # position became flat via some other path (e.g., NT auto-flat
             # finally caught up). In either case there is no orphan to
             # recover and no alert to send.
+            #
+            # V4.1.37 hardening (PR #228 review, CRITICAL #2): re-read state
+            # from the DB before each attempt. The operator's clear_orphan
+            # CLI is a separate Python process — it sets
+            # orphan_quarantined_at = NULL and current_position = 0 in the
+            # DB only, not on this in-memory LiveStrategy object. Without
+            # this re-read, the recovery loop would see stale in-memory
+            # state (still quarantined, still non-zero), fire a counter-
+            # market on the already-flat broker, and open a NEW position in
+            # the opposite direction. Reading fresh DB state on every
+            # iteration is cheap and closes that race.
+            try:
+                with get_db() as db:
+                    row = db.execute(
+                        text(
+                            "SELECT orphan_quarantined_at, current_position "
+                            "FROM live_strategies WHERE id = :id"
+                        ),
+                        {"id": strategy.id},
+                    ).fetchone()
+            except Exception as e:
+                # If we cannot reach the DB to re-check, fall back to
+                # in-memory state (best-effort) rather than spinning. A
+                # transient DB outage shouldn't kill recovery on its own.
+                log.warning(
+                    "orphan_recovery_db_recheck_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+                row = None
+
+            if row is not None:
+                db_quarantined = row.orphan_quarantined_at
+                db_position = row.current_position or 0
+                if db_quarantined is None or db_position == 0:
+                    log.info(
+                        "orphan_recovery_aborted_db_cleared: strategy_id=%d "
+                        "db_quarantined_at=%s db_position=%s",
+                        strategy.id, db_quarantined, db_position,
+                    )
+                    # Sync in-memory object so callers further up the stack
+                    # see the cleared state too.
+                    strategy.orphan_quarantined_at = db_quarantined
+                    strategy.current_position = db_position
+                    return
+                # Sync the in-memory side so the counter-trade math below
+                # uses the freshest position we have.
+                strategy.orphan_quarantined_at = db_quarantined
+                strategy.current_position = db_position
+
             if strategy.orphan_quarantined_at is None:
                 log.info(
                     "orphan_recovery_aborted_cleared: strategy_id=%d",
@@ -2109,6 +2229,39 @@ class StrategyExecutor:
                     strategy.id,
                 )
                 return
+
+            # V4.1.37 hardening (PR #228 review, CRITICAL #2 belt-and-braces):
+            # right before placing the counter-market order, ask the broker
+            # whether the position is actually still open. If CT shows flat
+            # but the DB / in-memory state hasn't been synced yet (e.g.
+            # clear_orphan ran but executor hasn't reloaded), we'd otherwise
+            # open a fresh OPPOSITE position. Abort instead of trading.
+            base_symbol = ct_instrument.replace(".v.0", "")
+            try:
+                broker_positions = await self.ct_trader.get_positions(
+                    strategy.broker_account_name,
+                )
+                broker_open = False
+                for p in broker_positions:
+                    instr_token = (p.instrument or "").replace(" ", "").split(" ")[0]
+                    if instr_token.startswith(base_symbol) and getattr(p, "net_pos", 0) != 0:
+                        broker_open = True
+                        break
+                if not broker_open:
+                    log.info(
+                        "orphan_recovery_aborted_broker_flat: strategy_id=%d "
+                        "account=%s instrument=%s — broker shows no open position",
+                        strategy.id, strategy.broker_account_name, ct_instrument,
+                    )
+                    return
+            except Exception as e:
+                # If we cannot query the broker, fall through to the
+                # primary path — failing to verify must not be silently
+                # treated as flat (V4.1.16 lesson). Logged for forensics.
+                log.warning(
+                    "orphan_recovery_broker_precheck_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
 
             recovery_attempts += 1
 
@@ -3887,6 +4040,15 @@ class StrategyExecutor:
         if not self.strategies:
             log.warning("no_live_strategies_enabled")
             return
+
+        # V4.1.37 hardening (PR #228 review, CRITICAL #1): restart hydration
+        # for already-quarantined strategies. If the executor died/restarted
+        # while a recovery loop was in flight, the asyncio.Task was killed
+        # silently and self._recovery_tasks is now empty. Re-spawn recovery
+        # for every strategy that still has a non-zero current_position and
+        # an active orphan_quarantined_at flag, so auto-recovery resumes
+        # instead of waiting permanently for the next quarantine event.
+        self._hydrate_recovery_tasks_on_startup()
 
         # V4.1.34 (issue #195): warn-loud if any prop_farm_accounts.account_name
         # in a loaded strategy's follower_accounts doesn't match a real
