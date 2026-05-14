@@ -245,6 +245,14 @@ class Settings(BaseSettings):
     ralph_pre_export_stale_threshold_seconds: int = Field(default=180)
     ralph_watchdog_resubscribe_cooldown_seconds: int = Field(default=300)
 
+    # V4.1.37 (issue #221): Post-quarantine auto-recovery for failed session
+    # flattens. After 3x closeposition retries fail and the strategy is
+    # quarantined, spawn a background task that attempts a second-path
+    # flatten (cancelallorders + counter-direction market order) for this
+    # many minutes before falling back to manual-intervention alert. Set
+    # to 0 to disable auto-recovery entirely (alerts still single-shot).
+    ralph_flatten_recovery_minutes: int = Field(default=10)
+
     # Notifications
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
