@@ -1,4 +1,4 @@
-"""V4.1.38 / issue #224: Postgres-backed Telegram alert deduplication.
+"""V4.1.38 / issue #224 + #231: Postgres-backed Telegram alert deduplication.
 
 Three alert classes were spamming Jonathan with identical messages every
 5-20 minutes for hours because dedup state lived in process memory and
@@ -11,15 +11,27 @@ This module exposes two functions:
     should_fire(alert_type, subject_id, window_minutes=60) -> bool
         Returns True iff this is the first fire for the (alert_type,
         subject_id) key, OR `window_minutes` have elapsed since
-        `first_fired`. Uses `INSERT ... ON CONFLICT (...) DO UPDATE SET
-        last_fired = NOW()` so the upsert and the decision happen in a
-        single round-trip. `RETURNING` reports whether the row was newly
-        inserted and what the old `first_fired` was.
+        `first_fired`. Single CTE: INSERT ... ON CONFLICT (...) DO UPDATE
+        with a CASE expression that conditionally resets first_fired when
+        the window has elapsed. The whole decision lands in ONE round-trip,
+        and `RETURNING (xmax = 0 OR first_fired = NOW())` tells us whether
+        the alert should fire.
 
     acknowledge(alert_type, subject_id) -> None
         DELETE the dedup row so the next call to should_fire fires again.
         Called from recovery paths (e.g. `_clear_orphan_state` when the
         broker comes back and the sweep flatten succeeds).
+
+V4.1.39 / issue #231 changes:
+    - C2: switched from sync `get_db()` to async `get_async_db()` so the
+      helper does not stall the executor event loop under pool exhaustion
+      (3 sync + 5 max overflow; 4 hot paths competing).
+    - H1: collapsed the prior 2-statement upsert (UPSERT, then conditional
+      UPDATE first_fired) into a single CTE with a CASE expression. The
+      previous form had a race at window boundary: two concurrent callers
+      both saw the pre-reset first_fired, both returned True, and the
+      window-reset UPDATE ran twice harmlessly. Single statement closes
+      that race — the CASE expression runs atomically inside ON CONFLICT.
 
 Fail-OPEN posture (inverse of the executor's risk-gate fail-CLOSED rule):
 if the DB is unreachable or the table is missing, `should_fire` returns
@@ -59,22 +71,23 @@ async def should_fire(
 ) -> bool:
     """Return True iff the alert (alert_type, subject_id) should be sent now.
 
-    Logic (single SQL statement, one round-trip):
-      1. INSERT a new row with first_fired = last_fired = NOW().
-      2. ON CONFLICT (PK), UPDATE last_fired = NOW() but leave first_fired
-         alone.
-      3. RETURNING (xmax = 0) tells us "was this an insert?" — when xmax
-         is 0 the row is freshly inserted (no prior version), when it's
-         non-zero the row pre-existed and we updated it.
-      4. Also RETURN the (pre-update) first_fired so the caller can decide
-         whether the window has elapsed.
+    V4.1.39 / issue #231 H1: single CTE with CASE expression — no 2-statement
+    window-boundary race. The whole decision (insert-or-update, conditional
+    window-reset, return fire-or-suppress) lands in one round-trip:
 
-    Fire-decision:
-      - Newly inserted → fire (first ever, by definition).
-      - Pre-existing and (NOW() - first_fired) >= window_minutes → fire
-        AND reset first_fired = NOW() so the next window starts now
-        (otherwise we'd fire on every call after the window expired).
-      - Pre-existing and inside window → suppress.
+      ON CONFLICT (alert_type, subject_id) DO UPDATE SET
+        last_fired  = NOW(),
+        first_fired = CASE
+          WHEN NOW() - alert_dedup.first_fired >= make_interval(mins => :w)
+          THEN NOW()                  -- window elapsed: restart it
+          ELSE alert_dedup.first_fired -- inside window: leave alone
+        END
+      RETURNING (xmax = 0 OR first_fired = last_fired) AS should_fire
+
+    `xmax = 0` is true when the row was freshly inserted (first fire).
+    `first_fired = last_fired` is true when the CASE above just reset
+    first_fired to NOW() (and last_fired is also NOW() from the SET above) —
+    i.e. the window just elapsed. Either condition → fire.
 
     Fail-OPEN: any exception returns True. Better duplicate than drop.
     """
@@ -84,38 +97,40 @@ async def should_fire(
     # which keeps `import _alert_dedup` cheap.
     try:
         from sqlalchemy import text
-        from src.database.connection import get_db
+        from src.database.connection import get_async_db
     except Exception as e:  # pragma: no cover — defensive
         log.warning("alert_dedup_import_failed: %s", str(e))
         return True
 
-    # Two-step inside a single transaction: upsert + read existing
-    # first_fired, then conditionally reset it. We could squash this into
-    # one CTE statement, but the two-step form is dramatically easier to
-    # read and the second statement only fires on the rare elapsed-window
-    # case. Hot path is one INSERT.
-    sql_upsert = text("""
+    # V4.1.39 / H1: single CTE with CASE expression. No second UPDATE.
+    # Note: `make_interval(mins => :window_minutes)` is Postgres-only;
+    # we already depend on Postgres elsewhere (alert_dedup migration uses
+    # `timestamptz`).
+    sql = text("""
         INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
         VALUES (:alert_type, :subject_id, NOW(), NOW())
         ON CONFLICT (alert_type, subject_id) DO UPDATE
-          SET last_fired = NOW()
-        RETURNING (xmax = 0) AS inserted,
-                  first_fired,
-                  EXTRACT(EPOCH FROM (NOW() - first_fired)) AS age_seconds
-    """)
-
-    sql_reset_window = text("""
-        UPDATE alert_dedup
-           SET first_fired = NOW(), ack_at = NULL
-         WHERE alert_type = :alert_type AND subject_id = :subject_id
+          SET last_fired = NOW(),
+              first_fired = CASE
+                  WHEN NOW() - alert_dedup.first_fired
+                       >= make_interval(mins => :window_minutes)
+                  THEN NOW()
+                  ELSE alert_dedup.first_fired
+              END
+        RETURNING (xmax = 0 OR first_fired = last_fired) AS should_fire
     """)
 
     try:
-        with get_db() as db:
-            row = db.execute(
-                sql_upsert,
-                {"alert_type": alert_type, "subject_id": subject_id},
-            ).first()
+        async with get_async_db() as db:
+            result = await db.execute(
+                sql,
+                {
+                    "alert_type": alert_type,
+                    "subject_id": subject_id,
+                    "window_minutes": window_minutes,
+                },
+            )
+            row = result.first()
             if row is None:
                 # Shouldn't happen — RETURNING on a successful UPSERT
                 # always yields a row. Be defensive: fail open.
@@ -124,24 +139,7 @@ async def should_fire(
                     alert_type, subject_id,
                 )
                 return True
-
-            inserted = bool(row[0])
-            age_seconds = float(row[2]) if row[2] is not None else 0.0
-
-            if inserted:
-                return True
-
-            window_seconds = window_minutes * 60
-            if age_seconds >= window_seconds:
-                # Window elapsed — fire AND restart the window so the
-                # next call inside the new window is suppressed.
-                db.execute(
-                    sql_reset_window,
-                    {"alert_type": alert_type, "subject_id": subject_id},
-                )
-                return True
-
-            return False
+            return bool(row[0])
     except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
         # Fail OPEN ONLY on transport / DB errors. The alert itself is
         # the recovery signal — losing it to a dedup-infra outage is
@@ -166,13 +164,16 @@ async def acknowledge(alert_type: str, subject_id: str) -> None:
     resolved) so when the same condition recurs we tell the operator about
     it instead of silently suppressing under the old dedup window.
 
+    V4.1.39 / issue #231 C2: switched to `get_async_db()` so the helper
+    does not stall the event loop under sync-pool exhaustion.
+
     Fail-OPEN: errors are logged and swallowed. The dedup row will time
     out naturally on the next `window_minutes` boundary anyway, so a
     failed acknowledge is at worst a delayed re-alert.
     """
     try:
         from sqlalchemy import text
-        from src.database.connection import get_db
+        from src.database.connection import get_async_db
     except Exception as e:  # pragma: no cover — defensive
         log.warning("alert_dedup_import_failed: %s", str(e))
         return
@@ -182,8 +183,10 @@ async def acknowledge(alert_type: str, subject_id: str) -> None:
          WHERE alert_type = :alert_type AND subject_id = :subject_id
     """)
     try:
-        with get_db() as db:
-            db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
+        async with get_async_db() as db:
+            await db.execute(
+                sql, {"alert_type": alert_type, "subject_id": subject_id}
+            )
     except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
         # PR #230 review CRITICAL #1: same narrowing as should_fire above —
         # transport/DB errors only. Programming errors propagate so dev
