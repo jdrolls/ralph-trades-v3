@@ -562,10 +562,21 @@ class IBKRFeed:
                     self._instruments.append(instrument_id)
                 return True
             else:
+                # V4.1.39 (PR #233 review CRITICAL): pop _contracts on the
+                # no-bars path. Without this, the short-circuit at the top
+                # of subscribe_instrument (`if instrument_id in self._contracts:
+                # return True`) suppresses every future retry attempt —
+                # the strategy stays silent forever even though _contracts
+                # makes it look "subscribed." Same root-cause class as
+                # issue #222 we're trying to fix.
+                self._contracts.pop(instrument_id, None)
                 log.error("ibkr_no_bars: instrument=%s", instrument_id)
                 return False
 
         except Exception as e:
+            # V4.1.39 (PR #233 review CRITICAL): same retry-blocking issue
+            # — pop _contracts so subsequent subscribe attempts actually run.
+            self._contracts.pop(instrument_id, None)
             log.error("ibkr_subscribe_failed: instrument=%s error=%s", instrument_id, str(e))
             return False
 
