@@ -39,6 +39,15 @@ from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader
 
+# V4.1.37 (issue #221): Post-quarantine auto-recovery + structured retry log.
+from src.live._flatten_recovery import (
+    attempt_second_path_flatten,
+    build_recovery_backoff,
+    format_recovery_exhausted_msg,
+    format_recovery_success_msg,
+    log_flatten_attempt,
+)
+
 log = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
@@ -1826,7 +1835,26 @@ class StrategyExecutor:
             log.warning("telegram_bar_export_short_failed: %s", str(e))
 
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
-        """V4.1.2: Telegram alert when session flatten fails after retries."""
+        """V4.1.2: Telegram alert when session flatten fails after retries.
+
+        V4.1.37 (issue #221): single-shot per orphan event. The post-session
+        sweep used to retry quarantined strategies on a 60s / 5m / 15m / 1h
+        backoff and called this notify path on every failed retry, producing
+        an "ORPHANED POSITION" message blast on every tick. Now we dedup in
+        memory keyed by strategy_id and reset on clear_orphan_state (so a
+        fresh quarantine on the same strategy alerts again).
+
+        Forward-compat note for issue #224: the in-memory _orphan_alerted set
+        is a minimal fix scoped to this orphan path. #224 will replace this
+        with a general (alert_type, entity_id) dedup table — at that point
+        remove _orphan_alerted and route through the new dedup helper.
+        """
+        if not hasattr(self, "_orphan_alerted"):
+            self._orphan_alerted: set[int] = set()
+        if strategy.id in self._orphan_alerted:
+            return
+        self._orphan_alerted.add(strategy.id)
+
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1840,9 +1868,9 @@ class StrategyExecutor:
             f"Instrument: {instrument}\n"
             f"Account: {strategy.broker_account_name}\n"
             f"Session flatten failed 3x — position still open on NinjaTrader!\n"
-            f"Strategy is now quarantined; new entries are blocked.\n"
-            f"Manually flatten in NinjaTrader, then run:\n"
-            f"  python -m src.live.clear_orphan --strategy-id {strategy.id} --confirm"
+            f"Strategy is now quarantined; auto-recovery loop running.\n"
+            f"If auto-recovery fails you will receive ONE more message with next steps.\n"
+            f"(See logs/flatten_retry.log for per-attempt forensic detail.)"
         )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
@@ -1852,6 +1880,30 @@ class StrategyExecutor:
         except Exception as e:
             log.warning("telegram_flatten_alert_failed: %s", str(e))
 
+    async def _send_telegram(self, msg: str) -> None:
+        """V4.1.37 (issue #221): minimal Telegram helper for recovery outcome alerts.
+
+        Centralized so the recovery-success and recovery-exhausted messages
+        share one transport with the rest of the live executor's alerts.
+        Swallowed errors only — never raises into the recovery task.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except Exception as e:
+            log.warning("telegram_recovery_alert_failed: %s", str(e))
+
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
     ) -> bool:
@@ -1860,17 +1912,26 @@ class StrategyExecutor:
         Returns True only if a follow-up CT /positions check shows the position
         gone. Webhook success is fire-and-forget on CrossTrade — verification is
         the only way to know it actually executed.
+
+        V4.1.37 (issue #221): every attempt also writes a forensic record to
+        logs/flatten_retry.log via log_flatten_attempt so 2026-05-13-style
+        triple-failure incidents can be diagnosed without journal parsing.
         """
         base_symbol = ct_instrument.replace(".v.0", "")
         for attempt in range(retries):
+            t0 = _time_mod.monotonic()
+            send_error: Optional[str] = None
+            verify_error: Optional[str] = None
+            still_open: Optional[bool] = None
             try:
                 await self.ct_trader.flatten_position(
                     strategy.broker_account_name, ct_instrument,
                 )
             except Exception as e:
+                send_error = str(e)
                 log.warning(
                     "flatten_send_error: strategy_id=%d attempt=%d error=%s",
-                    strategy.id, attempt + 1, str(e),
+                    strategy.id, attempt + 1, send_error,
                 )
             await asyncio.sleep(sleep_s)
             try:
@@ -1882,6 +1943,16 @@ class StrategyExecutor:
                     for p in ct_positions
                 )
                 if not still_open:
+                    log_flatten_attempt(
+                        strategy_id=strategy.id,
+                        instrument=ct_instrument,
+                        method="closeposition",
+                        attempt=attempt + 1,
+                        success=True,
+                        elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
+                        send_error=send_error,
+                        still_open_after=False,
+                    )
                     return True
                 log.warning(
                     "flatten_verify_failed: strategy_id=%d attempt=%d — position still open",
@@ -1891,10 +1962,22 @@ class StrategyExecutor:
                 # If we can't verify, treat as failure rather than silently
                 # assuming success (the V4.1.16 lesson — never trust the
                 # webhook ack alone).
+                verify_error = str(e)
                 log.warning(
                     "flatten_verify_error: strategy_id=%d attempt=%d error=%s — treating as failed",
-                    strategy.id, attempt + 1, str(e),
+                    strategy.id, attempt + 1, verify_error,
                 )
+            log_flatten_attempt(
+                strategy_id=strategy.id,
+                instrument=ct_instrument,
+                method="closeposition",
+                attempt=attempt + 1,
+                success=False,
+                elapsed_ms=int((_time_mod.monotonic() - t0) * 1000),
+                send_error=send_error,
+                verify_error=verify_error,
+                still_open_after=still_open,
+            )
         return False
 
     def _quarantine_orphan(self, strategy: LiveStrategy, ct_instrument: str) -> None:
@@ -1906,10 +1989,16 @@ class StrategyExecutor:
 
         Cleared by `python -m src.live.clear_orphan --strategy-id N --confirm`
         after the operator verifies the broker is flat.
+
+        V4.1.37 (issue #221): on the NEW-quarantine transition only, spawn
+        the auto-recovery task. Re-entries into this method while
+        orphan_quarantined_at is already set are no-ops (idempotent for the
+        recovery task too — we only start one per orphan event).
         """
         from sqlalchemy import text
 
-        if strategy.orphan_quarantined_at is None:
+        first_quarantine = strategy.orphan_quarantined_at is None
+        if first_quarantine:
             now = datetime.utcnow()
             strategy.orphan_quarantined_at = now
             try:
@@ -1931,6 +2020,184 @@ class StrategyExecutor:
                 "orphan_quarantined: strategy_id=%d instrument=%s position=%d — manual clear required",
                 strategy.id, ct_instrument, strategy.current_position,
             )
+
+            # V4.1.37 (issue #221): spawn second-path recovery loop in the
+            # background. Only on first-transition so re-quarantine calls
+            # (which happen on every post-session sweep retry that fails)
+            # don't accumulate parallel recovery tasks.
+            if self.broker == "crosstrade":
+                self._spawn_orphan_recovery(strategy, ct_instrument)
+
+    def _spawn_orphan_recovery(
+        self, strategy: LiveStrategy, ct_instrument: str,
+    ) -> None:
+        """V4.1.37 (issue #221): schedule the post-quarantine auto-recovery task.
+
+        Tracked in self._recovery_tasks keyed by strategy_id so we never run
+        two recovery loops on the same orphan in parallel. If a previous task
+        finished (success OR exhaustion), a new quarantine on the same
+        strategy will start a fresh one.
+        """
+        if not hasattr(self, "_recovery_tasks"):
+            self._recovery_tasks: dict[int, asyncio.Task] = {}
+
+        existing = self._recovery_tasks.get(strategy.id)
+        if existing is not None and not existing.done():
+            log.info(
+                "orphan_recovery_already_running: strategy_id=%d", strategy.id,
+            )
+            return
+
+        task = asyncio.create_task(
+            self._run_orphan_recovery(strategy, ct_instrument)
+        )
+        self._recovery_tasks[strategy.id] = task
+
+    async def _run_orphan_recovery(
+        self, strategy: LiveStrategy, ct_instrument: str,
+    ) -> None:
+        """V4.1.37 (issue #221): second-path flatten loop after quarantine.
+
+        Runs for at most RALPH_FLATTEN_RECOVERY_MINUTES (default 10), retrying
+        cancelallorders + counter-direction market order on the schedule from
+        build_recovery_backoff. On success: clears quarantine + single-shot
+        Telegram. On total failure: single-shot Telegram with what was tried
+        and the manual clear_orphan command.
+
+        Re-entered safely: if the strategy is no longer quarantined (operator
+        ran clear_orphan, primary post-session sweep got through, etc.) the
+        loop exits early without sending any alert.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        window_minutes = int(settings.ralph_flatten_recovery_minutes or 0)
+        if window_minutes <= 0:
+            log.info(
+                "orphan_recovery_disabled: strategy_id=%d (ralph_flatten_recovery_minutes=0)",
+                strategy.id,
+            )
+            return
+
+        delays = build_recovery_backoff(window_minutes)
+        if not delays:
+            return
+
+        strategy_name = self._strategy_names.get(
+            strategy.strategy_type_id, strategy.strategy_type_id,
+        )
+        last_detail: Optional[dict] = None
+        recovery_attempts = 0
+        recovered = False
+        recovery_method: Optional[str] = None
+
+        for delay in delays:
+            await asyncio.sleep(delay)
+
+            # Early-exit conditions: quarantine cleared from under us, or
+            # position became flat via some other path (e.g., NT auto-flat
+            # finally caught up). In either case there is no orphan to
+            # recover and no alert to send.
+            if strategy.orphan_quarantined_at is None:
+                log.info(
+                    "orphan_recovery_aborted_cleared: strategy_id=%d",
+                    strategy.id,
+                )
+                return
+            if strategy.current_position == 0:
+                log.info(
+                    "orphan_recovery_aborted_flat: strategy_id=%d",
+                    strategy.id,
+                )
+                return
+
+            recovery_attempts += 1
+
+            # Counter-direction market order: opposite of current side, qty
+            # equals abs(current_position). The executor stores LONG as +N
+            # and SHORT as -N; counter is Sell for long, Buy for short.
+            counter_action = "Sell" if strategy.current_position > 0 else "Buy"
+            counter_qty = abs(strategy.current_position)
+            try:
+                ok, detail = await attempt_second_path_flatten(
+                    ct_trader=self.ct_trader,
+                    strategy=strategy,
+                    ct_instrument=ct_instrument,
+                    counter_action=counter_action,
+                    counter_qty=counter_qty,
+                )
+            except Exception as e:
+                log.error(
+                    "orphan_recovery_exception: strategy_id=%d attempt=%d error=%s",
+                    strategy.id, recovery_attempts, str(e),
+                )
+                detail = {"unexpected_error": str(e)}
+                ok = False
+
+            last_detail = detail
+            if ok:
+                recovered = True
+                recovery_method = "cancelallorders + counter_market"
+                break
+
+        if recovered:
+            # Close any open live_positions row + zero local state, mirroring
+            # what the post-session sweep does on a successful primary flatten.
+            try:
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price)
+            except Exception as e:
+                log.warning(
+                    "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+            strategy.current_position = 0
+            strategy._last_entry_bar_time = None
+            try:
+                self._save_strategy_state(strategy)
+            except Exception as e:  # pragma: no cover - DB rare-path
+                log.warning(
+                    "orphan_recovery_state_save_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
+            self._clear_orphan_state(strategy)
+            log.warning(
+                "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
+                strategy.id, recovery_method, recovery_attempts,
+            )
+            await self._send_telegram(
+                format_recovery_success_msg(
+                    strategy_name=strategy_name,
+                    strategy_id=strategy.id,
+                    instrument=ct_instrument,
+                    account=strategy.broker_account_name,
+                    method=recovery_method,
+                )
+            )
+            return
+
+        # Auto-recovery exhausted. Send ONE final alert with everything we
+        # tried and the manual clear_orphan command.  Suppress if the
+        # strategy was cleared by an operator while we were sleeping
+        # between attempts.
+        if strategy.orphan_quarantined_at is None:
+            return
+        log.error(
+            "orphan_recovery_exhausted: strategy_id=%d attempts=%d window_min=%d",
+            strategy.id, recovery_attempts, window_minutes,
+        )
+        await self._send_telegram(
+            format_recovery_exhausted_msg(
+                strategy_name=strategy_name,
+                strategy_id=strategy.id,
+                instrument=ct_instrument,
+                account=strategy.broker_account_name,
+                primary_attempts=3,
+                recovery_attempts=recovery_attempts,
+                last_detail=last_detail,
+            )
+        )
 
     def _orphan_retry_due(self, strategy_id: int) -> bool:
         """V4.1.16: Throttled retry schedule for quarantined orphans.
@@ -1958,12 +2225,21 @@ class StrategyExecutor:
         finally succeeds. Manual clear (operator confirms broker is flat after
         a hand-flatten in NinjaTrader) goes through the clear_orphan CLI
         instead, which adds DB-side verification of broker state.
+
+        V4.1.37 (issue #221): also resets the single-shot alert dedup so a
+        future quarantine on the same strategy fires a fresh "ORPHANED
+        POSITION" alert (otherwise back-to-back orphans on the same id
+        would be silent).
         """
         from sqlalchemy import text
 
         strategy.orphan_quarantined_at = None
         if hasattr(self, "_orphan_retry_state"):
             self._orphan_retry_state.pop(strategy.id, None)
+        if hasattr(self, "_orphan_alerted"):
+            self._orphan_alerted.discard(strategy.id)
+        if hasattr(self, "_recovery_tasks"):
+            self._recovery_tasks.pop(strategy.id, None)
         try:
             with get_db() as db:
                 db.execute(
