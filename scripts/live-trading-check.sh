@@ -508,38 +508,59 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     STALE_PARQUET_COUNT=0
     GATE7_THRESHOLD_DAYS=7
     GATE7_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
-    if [[ -d "$GATE7_CACHE_DIR" ]]; then
-        # Resolve active instrument base symbols from DB. We block only if an
-        # ACTIVE instrument's parquet is stale — inactive ones (active=false)
-        # are expected to be stale per gotcha #77.
-        ACTIVE_SYMS=$(psql $DB_ARGS -c \
-            "SELECT UPPER(SPLIT_PART(id, '.', 1)) FROM instruments WHERE active = true" \
-            2>/dev/null | grep -v '^$' || true)
-        NOW_EPOCH_GATE7=$(date +%s)
-        STALE_EPOCH_GATE7=$((NOW_EPOCH_GATE7 - GATE7_THRESHOLD_DAYS * 86400))
-        while IFS= read -r SYM; do
-            [[ -z "$SYM" ]] && continue
-            # Try base symbol first; the parquet naming convention drops the
-            # ".v.0" suffix from instruments.id (see scripts/refresh_parquet_cache.py).
-            PARQUET_PATH="$GATE7_CACHE_DIR/${SYM}_stitched.parquet"
-            [[ -f "$PARQUET_PATH" ]] || continue
-            FILE_MTIME=$(stat -c %Y "$PARQUET_PATH" 2>/dev/null || stat -f %m "$PARQUET_PATH" 2>/dev/null || echo "0")
-            FILE_MTIME="${FILE_MTIME:-0}"
-            if (( FILE_MTIME < STALE_EPOCH_GATE7 )); then
-                AGE_DAYS_GATE7=$(( (NOW_EPOCH_GATE7 - FILE_MTIME) / 86400 ))
-                STALE_PARQUET_NAMES="${STALE_PARQUET_NAMES}${STALE_PARQUET_NAMES:+,}${SYM}(${AGE_DAYS_GATE7}d)"
-                STALE_PARQUET_COUNT=$((STALE_PARQUET_COUNT + 1))
-            fi
-        done <<< "$ACTIVE_SYMS"
-        if (( STALE_PARQUET_COUNT > 0 )); then
-            log_critical "GATE_7" \
-                "${STALE_PARQUET_COUNT} active-instrument parquet(s) > ${GATE7_THRESHOLD_DAYS}d stale: ${STALE_PARQUET_NAMES}. Recovery: python3 scripts/ibkr_backfill.py --days 90"
-        else
-            echo "Gate 7 OK: 0 active-instrument parquets > ${GATE7_THRESHOLD_DAYS}d stale"
-        fi
-    else
+    MISSING_PARQUET_NAMES=""
+    MISSING_PARQUET_COUNT=0
+    if [[ ! -d "$GATE7_CACHE_DIR" ]]; then
         log_critical "GATE_7" \
             "Parquet cache dir missing: $GATE7_CACHE_DIR. Recovery: python3 scripts/ibkr_backfill.py --days 90"
+    else
+        # PR #229 review HIGH #1: psql failure MUST fail-CLOSED. A monitoring
+        # gate that returns "all clear" on its own DB outage is the same
+        # anti-pattern that caused #223 (silent backfill failure masked by
+        # downstream "expected degraded" handling).
+        PSQL_RC=0
+        ACTIVE_SYMS_RAW=$(psql $DB_ARGS -c \
+            "SELECT UPPER(SPLIT_PART(id, '.', 1)) FROM instruments WHERE active = true" \
+            2>&1) || PSQL_RC=$?
+        ACTIVE_SYMS=$(echo "$ACTIVE_SYMS_RAW" | grep -v '^$' || true)
+        if (( PSQL_RC != 0 )); then
+            log_critical "GATE_7" \
+                "psql query for active instruments failed (rc=$PSQL_RC). Cannot verify parquet freshness — refusing to pass."
+        elif [[ -z "$ACTIVE_SYMS" ]]; then
+            log_critical "GATE_7" \
+                "Zero active instruments returned from DB — likely query or schema failure. Refusing to pass."
+        else
+            NOW_EPOCH_GATE7=$(date +%s)
+            STALE_EPOCH_GATE7=$((NOW_EPOCH_GATE7 - GATE7_THRESHOLD_DAYS * 86400))
+            while IFS= read -r SYM; do
+                [[ -z "$SYM" ]] && continue
+                # Parquet naming drops ".v.0" suffix (refresh_parquet_cache.py).
+                PARQUET_PATH="$GATE7_CACHE_DIR/${SYM}_stitched.parquet"
+                if [[ ! -f "$PARQUET_PATH" ]]; then
+                    # PR #229 review MEDIUM #3: missing parquet on an active
+                    # instrument is WORSE than stale (we never backfilled it
+                    # at all). Don't silently skip.
+                    MISSING_PARQUET_NAMES="${MISSING_PARQUET_NAMES}${MISSING_PARQUET_NAMES:+,}${SYM}"
+                    MISSING_PARQUET_COUNT=$((MISSING_PARQUET_COUNT + 1))
+                    continue
+                fi
+                FILE_MTIME=$(stat -c %Y "$PARQUET_PATH" 2>/dev/null || stat -f %m "$PARQUET_PATH" 2>/dev/null || echo "0")
+                FILE_MTIME="${FILE_MTIME:-0}"
+                if (( FILE_MTIME < STALE_EPOCH_GATE7 )); then
+                    AGE_DAYS_GATE7=$(( (NOW_EPOCH_GATE7 - FILE_MTIME) / 86400 ))
+                    STALE_PARQUET_NAMES="${STALE_PARQUET_NAMES}${STALE_PARQUET_NAMES:+,}${SYM}(${AGE_DAYS_GATE7}d)"
+                    STALE_PARQUET_COUNT=$((STALE_PARQUET_COUNT + 1))
+                fi
+            done <<< "$ACTIVE_SYMS"
+            TOTAL_BAD=$((STALE_PARQUET_COUNT + MISSING_PARQUET_COUNT))
+            if (( TOTAL_BAD > 0 )); then
+                GATE7_MSG="${STALE_PARQUET_COUNT} stale (>${GATE7_THRESHOLD_DAYS}d): ${STALE_PARQUET_NAMES:-none}; ${MISSING_PARQUET_COUNT} missing: ${MISSING_PARQUET_NAMES:-none}"
+                log_critical "GATE_7" \
+                    "${TOTAL_BAD} active-instrument parquet(s) bad — ${GATE7_MSG}. Recovery: python3 scripts/ibkr_backfill.py --days 90"
+            else
+                echo "Gate 7 OK: 0 active-instrument parquets > ${GATE7_THRESHOLD_DAYS}d stale, 0 missing"
+            fi
+        fi
     fi
     # ========== End Gate 7 ==========
 

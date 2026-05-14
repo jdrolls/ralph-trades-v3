@@ -29,12 +29,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ENGINE_DIR="$SCRIPT_DIR/../engine"
-ENV_FILE="$ENGINE_DIR/.env"
-CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
-STATE_DIR="${HOME}/.ralph-state"
+ENGINE_DIR="${RALPH_ENGINE_DIR:-$SCRIPT_DIR/../engine}"
+ENV_FILE="${RALPH_ENV_FILE:-$ENGINE_DIR/.env}"
+CACHE_DIR="${RALPH_CACHE_DIR:-$ENGINE_DIR/data/nt_exports/cache}"
+STATE_DIR="${RALPH_STATE_DIR:-${HOME}/.ralph-state}"
 STATE_FILE="$STATE_DIR/backfill-silent-alerted-at"
-SILENCE_DAYS=3
+SILENCE_DAYS="${RALPH_SILENCE_DAYS:-3}"
 
 EXIT_CODE=0
 
@@ -47,23 +47,45 @@ if [[ "$EXIT_CODE" -ne 0 ]]; then
     exit "$EXIT_CODE"
 fi
 
-# Load Telegram credentials. Optional — silent watchdog with no creds = log only.
+# Load Telegram credentials. REQUIRED. PR #229 review (silent-failure-hunter
+# CRITICAL #2): a silent watchdog with no alert channel is not a watchdog —
+# if creds are missing, we exit non-zero so the systemd unit shows red in
+# `list-timers` and the operator notices.
 TELEGRAM_BOT_TOKEN=""
 TELEGRAM_CHAT_ID=""
 if [[ -f "$ENV_FILE" ]]; then
     TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
     TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
 fi
+if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+    echo "FATAL: Telegram creds missing/empty in $ENV_FILE — refusing to run a silent watchdog" >&2
+    exit 1
+fi
 
+# send_telegram returns 0 on confirmed HTTP 200 delivery, non-zero otherwise.
+# Callers MUST check the return code before consuming the dedup state slot.
+# PR #229 review CRITICAL #1: prior version swallowed all curl failures with
+# `|| true` and touched the state file regardless, permanently suppressing
+# the same outage. Now: delivery success gates the state-file write, and
+# any failure is logged to stderr (journald) so an external watchdog-of-the-
+# watchdog can grep `watchdog ERROR`.
 send_telegram() {
     local msg="$1"
-    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
-        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=${msg}" \
-            > /dev/null 2>&1 || true
+    local http_code
+    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d chat_id="$TELEGRAM_CHAT_ID" \
+        -d parse_mode="HTML" \
+        --data-urlencode "text=${msg}" \
+        --max-time 30 2>/dev/null) || {
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog ERROR: curl exit=$? — alert NOT delivered" >&2
+        return 1
+    }
+    if [[ "$http_code" != "200" ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog ERROR: Telegram HTTP $http_code — alert NOT delivered" >&2
+        return 1
     fi
+    return 0
 }
 
 NOW_EPOCH=$(date +%s)
@@ -129,20 +151,25 @@ AGE_DAYS=$((AGE_SECONDS / 86400))
 
 if (( NEWEST_MTIME < SILENCE_EPOCH )); then
     # We are in an outage. Has it already been alerted?
+    # PR #229 review CRITICAL #3: dedup is keyed on the state-file CONTENT
+    # (NEWEST_MTIME observed at fire time), NOT its filesystem mtime. mtime
+    # comparison is wrong under NTP skew, manual `touch`, and partial
+    # recovery. Content-keyed dedup is immune to all three.
     SHOULD_FIRE=true
     if [[ -f "$STATE_FILE" ]]; then
-        STATE_MTIME=$(stat -c %Y "$STATE_FILE" 2>/dev/null || stat -f %m "$STATE_FILE" 2>/dev/null || echo "0")
-        STATE_MTIME="${STATE_MTIME:-0}"
-        # If state file is NEWER than the silence start, we already alerted on
-        # THIS outage. Don't fire again.
-        if (( STATE_MTIME > NEWEST_MTIME )); then
+        ALERTED_FOR_MTIME=$(cat "$STATE_FILE" 2>/dev/null || echo "0")
+        ALERTED_FOR_MTIME="${ALERTED_FOR_MTIME:-0}"
+        # Same outage if the freshest signal hasn't moved since we last
+        # alerted. If a backfill recovers even one parquet, NEWEST_MTIME
+        # advances and we'll re-evaluate on the next run.
+        if [[ "$ALERTED_FOR_MTIME" == "$NEWEST_MTIME" ]]; then
             SHOULD_FIRE=false
         fi
     fi
 
     if [[ "$SHOULD_FIRE" == "true" ]]; then
         MSG="🚨 <b>IBKR Backfill Silent for ${AGE_DAYS}d</b>%0A%0A"
-        MSG="${MSG}Newest parquet/log: $(date -u -r "$NEWEST_MTIME" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || date -u -d "@$NEWEST_MTIME" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo unknown)%0A"
+        MSG="${MSG}Newest parquet/log: $(date -u -d "@$NEWEST_MTIME" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || date -u -r "$NEWEST_MTIME" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo unknown)%0A"
         MSG="${MSG}Threshold: ${SILENCE_DAYS}d%0A%0A"
         MSG="${MSG}Likely cause: sunday-ibkr-backfill.timer never fired OR Sunday backfill aborting before parquet write.%0A%0A"
         MSG="${MSG}Recovery:%0A"
@@ -151,12 +178,17 @@ if (( NEWEST_MTIME < SILENCE_EPOCH )); then
         MSG="${MSG}<code>source .venv/bin/activate</code>%0A"
         MSG="${MSG}<code>python3 ../scripts/ibkr_backfill.py --days 90</code>%0A%0A"
         MSG="${MSG}This alert will not repeat until the cache becomes fresh again."
-        send_telegram "$MSG"
-        # Touch state file with current epoch so dedup works.
-        touch "$STATE_FILE"
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog FIRED: backfill silent ${AGE_DAYS}d (newest mtime $NEWEST_MTIME, threshold $SILENCE_EPOCH)"
+        # PR #229 review CRITICAL #1: only consume the dedup slot if the
+        # alert actually reached Telegram. A failed delivery leaves the
+        # state file unchanged so the NEXT watchdog tick retries.
+        if send_telegram "$MSG"; then
+            echo "$NEWEST_MTIME" > "$STATE_FILE"
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog FIRED: backfill silent ${AGE_DAYS}d (newest mtime $NEWEST_MTIME, alerted_for written to state file)"
+        else
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog FIRE-FAILED: alert delivery failed; state file unchanged so next run will retry." >&2
+        fi
     else
-        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog: silent ${AGE_DAYS}d but already alerted (state file fresh). Suppressing."
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') watchdog: silent ${AGE_DAYS}d but already alerted for mtime $NEWEST_MTIME (state file matches). Suppressing."
     fi
 else
     # Cache is fresh. If we previously alerted, clear the state file so the
