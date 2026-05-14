@@ -623,6 +623,105 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 8 ==========
 
+    # ========== Gate 9: max_drawdown headroom (issue #235) ==========
+    # PROBLEM: On 2026-05-14, the pre-market check passed at 12:30 UTC and again
+    # at 13:27 UTC, then at 13:30:21 UTC the executor's position-reconciliation
+    # step auto-disabled four strategies (79, 81, 82, 83) via the max_drawdown
+    # circuit breaker. All four total_pnl values were already at/past the cliff
+    # at pre-market time but no gate looked at it. Effective capacity went from
+    # 16 → 7 enabled strategies in one tick.
+    #
+    # MECHANISM: risk.py disables the strategy in-memory the moment
+    # `total_pnl <= -max_drawdown`. The DB column live_strategies.is_enabled
+    # stays TRUE until the next executor restart (disable_strategy() only adds
+    # to a runtime set; it does not UPDATE the DB). So a cliff strategy looks
+    # healthy in dashboard queries — pre-market gate-blind.
+    #
+    # STORAGE: live_strategies.max_drawdown is stored as a POSITIVE dollar
+    # amount (e.g. 2000). Cliff: total_pnl <= -max_drawdown. Headroom in dollars
+    # is total_pnl + max_drawdown. The disable-log line prints
+    # `max_drawdown=-2000.0` for readability but the column is positive.
+    #
+    # GATE: refuse session open if any is_enabled=TRUE strategy is at or past
+    # the cliff. WARNING within 25% of cliff is surfaced as a soft Telegram
+    # alert but does not block trading.
+    #
+    # TIERING (the trap to avoid — same false-CRITICAL family as #236 Gate 8):
+    #   CRITICAL = is_enabled=TRUE AND total_pnl <= -max_drawdown
+    #              → exits 2, blocks pre-market
+    #   WARNING  = is_enabled=TRUE AND total_pnl > -max_drawdown
+    #              AND total_pnl <= -0.75 * max_drawdown
+    #              → soft Telegram, allows trading
+    # Strategies that are already is_enabled=FALSE are EXCLUDED — re-alerting
+    # on them is pure noise (the operator already knows).
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gates 7 and 8): a
+    # monitoring gate that returns "all clear" on DB outage is exactly the
+    # silent-failure class we are trying to surface.
+    GATE9_PSQL_RC=0
+    GATE9_CLIFF_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id,
+                sa.name,
+                w.instrument_id,
+                w.strategy_type_id,
+                ls.total_pnl,
+                ls.max_drawdown,
+                (ls.total_pnl + ls.max_drawdown) AS headroom,
+                CASE
+                  WHEN ls.total_pnl <= -ls.max_drawdown THEN 'CRITICAL'
+                  WHEN ls.total_pnl <= -0.75 * ls.max_drawdown THEN 'WARNING'
+                  ELSE 'ok'
+                END AS tier
+         FROM live_strategies ls
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         JOIN winners w ON w.id = ls.winner_id
+         WHERE ls.is_enabled = TRUE
+           AND ls.total_pnl <= -0.75 * ls.max_drawdown
+         ORDER BY headroom" 2>&1) || GATE9_PSQL_RC=$?
+
+    if (( GATE9_PSQL_RC != 0 )); then
+        log_critical "GATE_9" \
+            "psql query for max_drawdown headroom failed (rc=$GATE9_PSQL_RC). Cannot verify cliff-strategy state — refusing to pass."
+    else
+        GATE9_ROWS=$(echo "$GATE9_CLIFF_RAW" | grep -v '^$' || true)
+        if [[ -z "$GATE9_ROWS" ]]; then
+            echo "Gate 9 OK: 0 enabled strategies within 25% of max_drawdown cliff"
+        else
+            # Split CRITICAL vs WARNING rows so we can decide tier-by-tier.
+            GATE9_CRITICAL_ROWS=$(echo "$GATE9_ROWS" | awk -F'|' '$8 == "CRITICAL"')
+            GATE9_WARNING_ROWS=$(echo "$GATE9_ROWS" | awk -F'|' '$8 == "WARNING"')
+            GATE9_CRITICAL_COUNT=0
+            GATE9_WARNING_COUNT=0
+            [[ -n "$GATE9_CRITICAL_ROWS" ]] && GATE9_CRITICAL_COUNT=$(echo "$GATE9_CRITICAL_ROWS" | wc -l | tr -d ' ')
+            [[ -n "$GATE9_WARNING_ROWS"  ]] && GATE9_WARNING_COUNT=$(echo "$GATE9_WARNING_ROWS"  | wc -l | tr -d ' ')
+
+            if (( GATE9_CRITICAL_COUNT > 0 )); then
+                # Format: "id=79 sim=SimRalph-1 NQ.v.0/bb_squeeze pnl=-2045 dd=2000 headroom=-45; ..."
+                GATE9_CRITICAL_DETAIL=$(echo "$GATE9_CRITICAL_ROWS" | awk -F'|' '{
+                    printf "id=%s sim=%s %s/%s pnl=%s dd=%s headroom=%s; ", $1, $2, $3, $4, $5, $6, $7
+                }' | sed 's/; $//')
+                log_critical "GATE_9" \
+                    "${GATE9_CRITICAL_COUNT} enabled live_strategies are at or past max_drawdown cliff (will be auto-disabled at next position-reconciliation): ${GATE9_CRITICAL_DETAIL}. Recovery: disable manually in dashboard, replace with a known-firing winner, or accept-as-lost and proceed with reduced capacity."
+            fi
+
+            if (( GATE9_WARNING_COUNT > 0 )); then
+                # WARNING tier — soft Telegram alert, does NOT block trading.
+                GATE9_WARNING_DETAIL=$(echo "$GATE9_WARNING_ROWS" | awk -F'|' '{
+                    printf "id=%s sim=%s %s/%s pnl=%s dd=%s headroom=%s; ", $1, $2, $3, $4, $5, $6, $7
+                }' | sed 's/; $//')
+                ALERTS="${ALERTS}Gate 9 WARN: ${GATE9_WARNING_COUNT} enabled strategies within 25% of max_drawdown cliff: ${GATE9_WARNING_DETAIL}\n"
+                ALL_OK=false
+            fi
+
+            if (( GATE9_CRITICAL_COUNT == 0 && GATE9_WARNING_COUNT == 0 )); then
+                # Defensive — shouldn't reach here since the WHERE clause filters
+                # by the -0.75 threshold, but guard against psql output drift.
+                echo "Gate 9 OK: rows returned but no tier matched (output drift?) — investigate"
+            fi
+        fi
+    fi
+    # ========== End Gate 9 ==========
+
 fi  # end pre-market gates
 
 
