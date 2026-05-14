@@ -61,6 +61,35 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     return ts  # Already tz-naive, assume UTC
 
 
+# V4.1.40 (issue #239): Forward-test alert suppression.
+#
+# Strategies running on SimRalph-* sim masters are warm-up / forward-testing
+# rows that have not yet been promoted to a real prop-firm PA account. They
+# still execute, write DB rows, and render on the dashboard, but emitting
+# Telegram alerts on those rows drowns the actionable copy-trade signal in
+# noise.
+#
+# Convention (matches sim_accounts.broker_account_name produced by the
+# coordinator and seen on live_strategies.broker_account_name):
+#   - "SimRalph-N"  -> forward testing (suppress alerts)
+#   - "SimCT-*"     -> copy-trade master backing one or more PA accounts (alert)
+#   - "<anything else>" -> real PA account name or unset (alert — fail open)
+#
+# Fail-open on empty/unknown names so an account-naming refactor never
+# silently suppresses real-money alerts. Forward-test rows ALWAYS carry
+# the literal "SimRalph" prefix; any deviation belongs in the alert path.
+_FWD_TEST_PREFIX = "simralph"
+
+
+def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
+    """Return True if Telegram alerts on this strategy should fire.
+
+    Forward-testing rows (SimRalph-*) suppress; everything else alerts.
+    """
+    name = (strategy.broker_account_name or "").strip().lower()
+    return not name.startswith(_FWD_TEST_PREFIX)
+
+
 @dataclass
 class LiveStrategy:
     """A strategy enabled for live trading."""
@@ -1299,6 +1328,15 @@ class StrategyExecutor:
         entry_price: Optional[float] = None,
     ) -> None:
         """Send a Telegram notification about an executed trade."""
+        # V4.1.40 (issue #239): Suppress entries for forward-testing rows.
+        # DB record/order pipeline above this call is unaffected.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=trade_entry strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+
         from src.config import get_settings
 
         settings = get_settings()
@@ -1359,6 +1397,22 @@ class StrategyExecutor:
 
     async def _notify_rejection_alert(self, strategy: LiveStrategy, instrument: str, count: int) -> None:
         """V4.1.18 (issue #102): Telegram alert on first entry-order rejection per day."""
+        # V4.1.40 (issue #239): Suppress rejections on forward-testing rows.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=rejection strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            # Still record the audit event below — drop only the Telegram emit.
+            self._record_rejection_event(
+                event_type="entry_rejection",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                instrument=instrument,
+                reason=f"daily_rejection_count={count}",
+                action_taken="alert_skipped_forward_test",
+            )
+            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1401,6 +1455,24 @@ class StrategyExecutor:
         Deduped by the caller (_last_mismatch_alert_sent) so this fires at most once
         per 5 minutes per strategy.
         """
+        # V4.1.40 (issue #239): Suppress position-mismatch alerts on forward-testing rows.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=reconcile_mismatch strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            # Still record the audit event — drop only the Telegram emit.
+            self._record_rejection_event(
+                event_type="position_mismatch",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                instrument=instrument,
+                sim_pos=nt_pos,
+                follower_pos=None,
+                reason=f"db_pos={db_pos} nt_pos={nt_pos}",
+                action_taken="alert_skipped_forward_test",
+            )
+            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1802,6 +1874,27 @@ class StrategyExecutor:
         (= no protective bracket on a real-money account). All other
         divergences are flagged WARNING.
         """
+        # V4.1.40 (issue #239): Defensive suppression on forward-testing rows.
+        # SimRalph-* strategies should never have follower_accounts populated
+        # (those are reserved for copy-trade masters), but if a misconfig leaks
+        # a follower onto a forward-test row, suppress the alert and audit it.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=follower_divergence strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            self._record_rejection_event(
+                event_type="follower_divergence",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                follower_account=follower_account,
+                instrument=strategy.live_instrument_id or strategy.instrument_id,
+                sim_pos=sim_pos,
+                follower_pos=follower_pos,
+                reason="sim_vs_follower_disagreement",
+                action_taken="alert_skipped_forward_test",
+            )
+            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1876,6 +1969,15 @@ class StrategyExecutor:
         """V4.1.28: Separate Telegram alert for auto-flatten attempts so the
         operator sees that Ralph took an action, distinct from the divergence
         alert that announced the underlying problem."""
+        # V4.1.40 (issue #239): Defensive suppression on forward-testing rows.
+        # Paired with _notify_follower_divergence — SimRalph rows shouldn't
+        # reach this path, but suppress consistently if they do.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=auto_flatten strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1997,6 +2099,15 @@ class StrategyExecutor:
         same strategy in the next session re-alerts immediately instead of
         being suppressed under the prior incident's window.
         """
+        # V4.1.40 (issue #239): Suppress orphan/flatten-failure alerts on
+        # forward-testing rows. SimRalph orphans have zero real-money exposure
+        # and the auto-recovery loop / dashboard still surface them.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=flatten_failure strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
         from src.live._alert_dedup import should_fire
         if not await should_fire(
             "orphan_quarantine", str(strategy.id), window_minutes=120
@@ -2467,15 +2578,23 @@ class StrategyExecutor:
                 "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
                 strategy.id, recovery_method, recovery_attempts,
             )
-            await self._send_telegram(
-                format_recovery_success_msg(
-                    strategy_name=strategy_name,
-                    strategy_id=strategy.id,
-                    instrument=ct_instrument,
-                    account=strategy.broker_account_name,
-                    method=recovery_method,
+            # V4.1.40 (issue #239): Suppress orphan-recovery success alert on
+            # forward-testing rows. The log line above is the audit trail.
+            if not _should_alert_for_strategy(strategy):
+                log.debug(
+                    "telegram_suppressed_forward_test: alert=recovery_success strategy_id=%d account=%s",
+                    strategy.id, strategy.broker_account_name,
                 )
-            )
+            else:
+                await self._send_telegram(
+                    format_recovery_success_msg(
+                        strategy_name=strategy_name,
+                        strategy_id=strategy.id,
+                        instrument=ct_instrument,
+                        account=strategy.broker_account_name,
+                        method=recovery_method,
+                    )
+                )
             return
 
         # Auto-recovery exhausted. Send ONE final alert with everything we
@@ -2488,6 +2607,13 @@ class StrategyExecutor:
             "orphan_recovery_exhausted: strategy_id=%d attempts=%d window_min=%d",
             strategy.id, recovery_attempts, window_minutes,
         )
+        # V4.1.40 (issue #239): Suppress orphan-exhausted alert on forward-testing rows.
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=recovery_exhausted strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
         await self._send_telegram(
             format_recovery_exhausted_msg(
                 strategy_name=strategy_name,
