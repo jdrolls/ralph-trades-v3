@@ -55,6 +55,7 @@ done
 # Route by substring match. First match wins.
 ROUTE=""
 case "\$SQL" in
+    *"prop_farm_accounts"*"live_strategies"*) ROUTE="active_followers" ;;
     *"is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)"*) ROUTE="null_session" ;;
     *"is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time"*) ROUTE="stale_signal" ;;
     *"is_enabled = TRUE"*) ROUTE="enabled_count" ;;
@@ -76,14 +77,53 @@ EOF
     chmod +x "$stub_dir/psql"
 
     # Generic no-op stubs that always return success.
-    for cmd in curl docker ss sudo systemctl pgrep stat awk; do
-        if [[ "$cmd" == "awk" ]]; then continue; fi  # let real awk run
+    for cmd in docker ss sudo systemctl pgrep stat; do
         cat > "$stub_dir/$cmd" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
         chmod +x "$stub_dir/$cmd"
     done
+
+    # curl stub — content-aware. Default to no-op exit 0 (preserves existing
+    # tests). When called with a CT API URL, route by URL substring and emit a
+    # fixture-driven response. Fixture keys:
+    #   ct_positions_status — HTTP status code returned for /positions
+    #     (used by gate 4 status check; %{http_code} format)
+    #   ct_accounts_body    — JSON body returned for /accounts (used by gate 6)
+    # If a fixture is absent the stub falls back to the legacy no-op behaviour.
+    cat > "$stub_dir/curl" <<EOF
+#!/usr/bin/env bash
+FIXTURE_DIR="$fixture_dir"
+URL=""
+WRITE_OUT=""
+for arg in "\$@"; do
+    case "\$arg" in
+        *crosstrade.io*) URL="\$arg" ;;
+    esac
+done
+# Detect -w format string — gate 4 uses "%{http_code}".
+prev=""
+for arg in "\$@"; do
+    if [[ "\$prev" == "-w" ]]; then WRITE_OUT="\$arg"; fi
+    prev="\$arg"
+done
+
+if [[ "\$URL" == *"/accounts"* ]]; then
+    if [[ -f "\$FIXTURE_DIR/ct_accounts_body" ]]; then
+        cat "\$FIXTURE_DIR/ct_accounts_body"
+    fi
+    exit 0
+fi
+if [[ "\$URL" == *"/positions"* && "\$WRITE_OUT" == "%{http_code}" ]]; then
+    if [[ -f "\$FIXTURE_DIR/ct_positions_status" ]]; then
+        cat "\$FIXTURE_DIR/ct_positions_status"
+    fi
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$stub_dir/curl"
 
     # ps stub — coordinator count check expects a number.
     cat > "$stub_dir/ps" <<'EOF'
@@ -292,6 +332,66 @@ runs_24h=300" \
     0 \
     "No live strategies enabled" \
     "RALPH_INVOCATION_PHASE_OVERRIDE=other"
+
+# ---- Test 6: Gate 6 FAILs when an active follower is missing from CT ----
+# Issue #216 — follower account not signed in on NT/CT at session open.
+# active_followers fixture lists 2 followers; ct_accounts_body lists only 1.
+# Expect GATE_6 CRITICAL fires with the missing account name.
+run_test \
+    "Gate 6 FAILs when active follower account is not signed in on CT" \
+'enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+active_followers=APEX2573690000054
+BX103090-04
+ct_positions_status=200
+ct_accounts_body={"accounts":[{"id":1,"name":"BX103090-04","status":"Enabled"}],"success":true}' \
+    2 \
+    "GATE_6.*APEX2573690000054.*Sign in before session open" \
+    "" \
+    "1"
+
+# ---- Test 7: Gate 6 passes silently when all active followers are present ----
+run_test \
+    "Gate 6 passes when all active followers are signed in on CT" \
+'enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+active_followers=APEX2573690000054
+BX103090-04
+ct_positions_status=200
+ct_accounts_body={"accounts":[{"id":1,"name":"BX103090-04","status":"Enabled"},{"id":2,"name":"APEX2573690000054","status":"Enabled"}],"success":true}' \
+    0 \
+    "^\[" \
+    "" \
+    "1"
+
+# ---- Test 8: Gate 6 is NOTE-only when no active followers exist ----
+# Empty active_followers fixture (zero lines). Should not FAIL, should log NOTE.
+run_test \
+    "Gate 6 NOTE-only when no active followers on enabled strategies" \
+'enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+active_followers=
+ct_positions_status=200
+ct_accounts_body={"accounts":[],"success":true}' \
+    0 \
+    "Gate 6 NOTE: no active follower accounts" \
+    "" \
+    "1"
 
 # ---- Summary ----
 echo
