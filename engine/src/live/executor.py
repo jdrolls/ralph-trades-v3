@@ -509,6 +509,12 @@ class StrategyExecutor:
                 sorted(removed) if removed else "none",
             )
             await self._reload_strategies()
+            # V4.1.37 (issue #222): always verify subscription coverage after a
+            # reload — the initial subscribe inside _reload_strategies can fail
+            # silently (IBKR not yet connected, qualify failure, etc.). The
+            # coverage check retries any missing instrument so a transient
+            # subscribe failure doesn't permanently silence a strategy.
+            await self._ensure_strategy_subscriptions()
             return
 
         # Same set of IDs — check for field-level changes on existing strategies.
@@ -532,6 +538,101 @@ class StrategyExecutor:
         if diverged:
             log.info("strategies_diverged: strategy_ids=%s — reloading", sorted(diverged))
             await self._reload_strategies()
+
+        # V4.1.37 (issue #222): even when the strategy ID set and fingerprints
+        # match, the IBKR subscription set can drift out of sync with the
+        # enabled-strategy instrument set. Sources of drift:
+        #   - Initial reload subscribe failed (e.g. _ib.isConnected() returned
+        #     False because reload landed during IBKR reconnect window).
+        #   - IBKR connection dropped + reconnected without resubscribing every
+        #     instrument that was added via reload (only set_instruments() at
+        #     startup is replayed by connect()).
+        #   - A new live_strategy row was enabled and the fingerprint diff
+        #     short-circuited (db_ids == current_ids, no fingerprint diff)
+        #     because the row was already in memory from a prior poll but the
+        #     subscribe failed.
+        # The remediation is cheap (one subscribe call per missing instrument,
+        # idempotent for already-subscribed ones) and runs at most once per
+        # 60s reload tick, so it's safe to invoke unconditionally.
+        await self._ensure_strategy_subscriptions()
+
+    async def _ensure_strategy_subscriptions(self) -> None:
+        """V4.1.37 (issue #222): verify every enabled-strategy instrument has
+        an active IBKR subscription, subscribe any that are missing.
+
+        Issue #222 root cause: five strategies (79, 81, 82, 83, 93) were
+        enabled in the DB for 12-15 days with last_signal_time=NULL. The
+        strategy load path imported their LiveStrategy objects into memory,
+        but the IBKR market-data subscription for their instruments never
+        landed — generate_signal() short-circuited every tick on
+        `md_feed.is_ready(instrument_id) == False` and the strategies
+        produced zero signals from deployment forward.
+
+        The reload subscribe call inside _reload_strategies covers the
+        instant a new strategy is enabled, but does NOT retry on failure:
+        a transient IBKR-disconnected window when reload fires means the
+        subscribe returns False and the strategy is silent forever.
+
+        This method closes that gap: every reload tick (60s), diff the
+        currently-enabled strategy instruments against the IBKR feed's
+        qualified contracts and re-subscribe any that are missing.
+
+        Safe to call unconditionally — subscribe_instrument is idempotent
+        for already-subscribed instruments and quickly returns True. The
+        per-tick cost is O(n) set membership checks plus at most one
+        subscribe call per missing instrument.
+        """
+        if not self.strategies:
+            return
+
+        # Set of base instrument IDs that at least one enabled strategy uses.
+        # IBKR always subscribes the base instrument (gotcha #19), so the
+        # diff is against strategy.instrument_id, NOT live_instrument_id.
+        required = {s.instrument_id for s in self.strategies}
+
+        # Currently-qualified contracts in the IBKR feed. Membership in
+        # _contracts is the load-bearing signal — subscribe_instrument only
+        # adds to _contracts after a successful qualify+reqHistoricalDataAsync,
+        # so a missing entry guarantees the strategy never receives bars.
+        try:
+            subscribed = set(self.md_feed._contracts.keys())
+        except AttributeError:
+            # Defensive: md_feed contract dict missing → log and bail.
+            log.warning("ensure_subscriptions_md_feed_missing")
+            return
+
+        missing = required - subscribed
+        if not missing:
+            return
+
+        log.warning(
+            "ensure_subscriptions_gap_detected: missing=%s required=%d subscribed=%d",
+            sorted(missing), len(required), len(subscribed),
+        )
+
+        for instrument_id in sorted(missing):
+            try:
+                ok = await self.md_feed.subscribe_instrument(instrument_id)
+            except Exception as e:
+                log.error(
+                    "ensure_subscriptions_subscribe_error: instrument=%s error=%s",
+                    instrument_id, str(e),
+                )
+                continue
+
+            if ok:
+                log.info(
+                    "ensure_subscriptions_subscribed: instrument=%s — backfilled silent strategy",
+                    instrument_id,
+                )
+            else:
+                # subscribe_instrument logs the specific failure reason
+                # (not connected, qualify failed, no bars). Don't blow up
+                # the reload loop — next 60s tick will retry.
+                log.error(
+                    "ensure_subscriptions_subscribe_failed: instrument=%s — will retry next tick",
+                    instrument_id,
+                )
 
     async def _reload_strategies(self) -> None:
         """Reload strategies from DB while preserving in-flight state."""
