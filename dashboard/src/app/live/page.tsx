@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import Link from 'next/link';
 import { api, LiveStatus } from '@/lib/api';
+import { AccountHealthCell } from '@/components/AccountHealthCell';
 
 function StatCard({ label, value, subValue, color }: { label: string; value: string | number; subValue?: string; color?: string }) {
   return (
@@ -102,9 +103,12 @@ export default function LiveOverview() {
           return <span className="text-red-400">&darr; {cp} Short</span>;
         };
 
-        const renderTable = (rows: typeof status.strategies) => (
+        const renderTable = (rows: typeof status.strategies, showHealth: boolean) => (
           <>
-            {/* Desktop table — unchanged from prior behavior, hidden below lg */}
+            {/* Desktop table — unchanged from prior behavior, hidden below lg.
+                Copy Trade pages add an Account Health column (issue #240A);
+                Forward Testing omits it because those rows have no PA-account
+                binding (health is always null). */}
             <div className="hidden lg:block overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
@@ -112,6 +116,9 @@ export default function LiveOverview() {
                     <th className="px-4 py-2">Strategy</th>
                     <th className="px-4 py-2">Instrument</th>
                     <th className="px-4 py-2">Account</th>
+                    {showHealth && (
+                      <th className="px-4 py-2 text-right">Account Health</th>
+                    )}
                     <th className="px-4 py-2 text-right">Position</th>
                     <th className="px-4 py-2 text-right">Unreal. P&L</th>
                     <th className="px-4 py-2 text-right">TP &middot; SL</th>
@@ -133,6 +140,11 @@ export default function LiveOverview() {
                         </td>
                         <td className="px-4 py-2 text-ralph-muted">{s.instrument}</td>
                         <td className="px-4 py-2 text-ralph-muted">{s.account}</td>
+                        {showHealth && (
+                          <td className="px-4 py-2 text-right">
+                            <AccountHealthCell health={s.account_health} variant="desktop" />
+                          </td>
+                        )}
                         <td className="px-4 py-2 text-right font-mono">{renderPosition(s.current_position)}</td>
                         <td className="px-4 py-2 text-right font-mono">
                           {pc ? (
@@ -211,6 +223,16 @@ export default function LiveOverview() {
 
                     {/* Financial data: label-on-left, value-on-right rows */}
                     <div className="space-y-2 pt-1">
+                      {showHealth && (
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
+                            Account Health
+                          </div>
+                          <div className="text-sm text-right">
+                            <AccountHealthCell health={s.account_health} variant="mobile" />
+                          </div>
+                        </div>
+                      )}
                       <div className="flex items-start justify-between gap-3">
                         <div className="text-xs uppercase tracking-wider text-ralph-muted shrink-0 pt-0.5">
                           Position
@@ -319,7 +341,7 @@ export default function LiveOverview() {
               {copyTrade.length === 0 ? (
                 <div className="p-6 text-center text-ralph-muted text-sm">No copy-trade strategies enabled.</div>
               ) : (
-                renderTable(copyTrade)
+                renderTable(copyTrade, true)
               )}
             </div>
 
@@ -331,7 +353,7 @@ export default function LiveOverview() {
               {forward.length === 0 ? (
                 <div className="p-6 text-center text-ralph-muted text-sm">No forward-testing strategies enabled.</div>
               ) : (
-                renderTable(forward)
+                renderTable(forward, false)
               )}
             </div>
           </>

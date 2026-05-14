@@ -715,6 +715,22 @@ export const api = {
 // V4.0 Types
 // ═══════════════════════════════════════════════════════════════════════════
 
+// Issue #240 Part A — per-row prop firm account health, joined in from
+// prop_farm_accounts + latest nt_account_snapshots row. Null when the strategy
+// runs on a non-SimCT sim (forward testing) or when no snapshot has landed.
+export interface AccountHealth {
+  sim_account_id: number;
+  prop_farm_account_id: number;
+  prop_account_name: string;
+  firm: string;
+  account_size: number;
+  current_balance: number;
+  drawdown_remaining: number | null;
+  dd_consumed_pct: number | null;       // 0.0..1.0; clamped at 1.0 when blown
+  snapshot_observed_at: string;          // ISO timestamp
+  snapshot_age_seconds: number;
+}
+
 export interface LiveStatus {
   active_strategies: number;
   open_positions: number;
@@ -739,6 +755,7 @@ export interface LiveStatus {
       pct_to_tp: number;
       direction: 'Long' | 'Short';
     } | null;
+    account_health: AccountHealth | null;
   }>;
 }
 

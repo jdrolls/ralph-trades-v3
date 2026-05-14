@@ -9,6 +9,10 @@ import * as path from 'node:path';
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+import {
+  computeDrawdownRemaining,
+  computeDrawdownConsumedPct,
+} from '../lib/firm-rules';
 
 // Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
 // session summary at session close; payloads merged into one file per day
@@ -48,6 +52,81 @@ router.get('/api/live/status', async (c) => {
   const positionMap = new Map<number, any>(
     openPositions.map((p: any) => [p.live_strategy_id, p])
   );
+
+  // Account-health lookup — issue #240 Part A.
+  // SimCT-* sim accounts are masters that copy-trade to a real prop firm PA
+  // account. prop_farm_accounts.sim_account_id is the link; nt_account_snapshots
+  // is keyed by the prop firm account_name (broker-truth balance pushed by the
+  // RalphFillsExporter NT addon every ~60s, see PR #209).
+  //
+  // Strategy → SimAccount → PropFarmAccount → latest snapshot.
+  // Strategies on non-SimCT sims (forward testing) get account_health=null.
+  const simAccountIds = Array.from(
+    new Set(strategies.map((s: any) => s.sim_account_id).filter((v: any) => v != null)),
+  );
+  type AccountHealth = {
+    sim_account_id: number;
+    prop_farm_account_id: number;
+    prop_account_name: string;
+    firm: string;
+    account_size: number;
+    current_balance: number;
+    drawdown_remaining: number | null;
+    dd_consumed_pct: number | null;
+    snapshot_observed_at: string;
+    snapshot_age_seconds: number;
+  };
+  const healthMap = new Map<number, AccountHealth>();
+  if (simAccountIds.length > 0) {
+    // Pull every prop_farm_account bound to one of these sim accounts, plus its
+    // latest nt_account_snapshot in a single round trip. The LATERAL join keeps
+    // it to one snapshot row per account regardless of how many historical
+    // rows exist (index idx_nt_snap_account_observed covers it).
+    const rows = await sql`
+      SELECT pfa.id            AS prop_farm_account_id,
+             pfa.sim_account_id,
+             pfa.account_name  AS prop_account_name,
+             pfa.firm,
+             pfa.account_size,
+             snap.cash_value   AS current_balance,
+             snap.observed_at  AS snapshot_observed_at
+      FROM prop_farm_accounts pfa
+      JOIN LATERAL (
+        SELECT cash_value, observed_at
+          FROM nt_account_snapshots
+         WHERE account_name = pfa.account_name
+         ORDER BY observed_at DESC
+         LIMIT 1
+      ) snap ON TRUE
+      WHERE pfa.sim_account_id = ANY(${simAccountIds as number[]})
+        AND pfa.status NOT IN ('blown', 'closed', 'inactive')
+    `;
+    const now = Date.now();
+    for (const r of rows as any[]) {
+      const observedAt = new Date(r.snapshot_observed_at);
+      const ageSeconds = Math.max(0, Math.floor((now - observedAt.getTime()) / 1000));
+      const accountSize = Number(r.account_size);
+      const currentBalance = Number(r.current_balance);
+      // Prefer the first (most recently created) prop_farm_account row per sim
+      // account — keeps blown/older rows out even though the WHERE clause
+      // already excludes blown. Map.set overwrite on duplicate is fine because
+      // status filter narrows to active rows.
+      if (!healthMap.has(r.sim_account_id)) {
+        healthMap.set(r.sim_account_id, {
+          sim_account_id: r.sim_account_id,
+          prop_farm_account_id: r.prop_farm_account_id,
+          prop_account_name: r.prop_account_name,
+          firm: r.firm,
+          account_size: accountSize,
+          current_balance: currentBalance,
+          drawdown_remaining: computeDrawdownRemaining(r.firm, accountSize, currentBalance),
+          dd_consumed_pct: computeDrawdownConsumedPct(r.firm, accountSize, currentBalance),
+          snapshot_observed_at: observedAt.toISOString(),
+          snapshot_age_seconds: ageSeconds,
+        });
+      }
+    }
+  }
 
   const totalPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.total_pnl) || 0), 0);
   const dailyPnl = strategies.reduce((sum: number, s: any) => sum + (Number(s.daily_pnl) || 0), 0);
@@ -103,8 +182,83 @@ router.get('/api/live/status', async (c) => {
         total_pnl: Number(s.total_pnl) || 0,
         is_enabled: s.is_enabled,
         position_context,
+        account_health: healthMap.get(s.sim_account_id) ?? null,
       };
     }),
+  });
+});
+
+// GET /api/live/account-snapshot?sim_account_id=<id>
+//
+// Issue #240 Part A — single-account refresh endpoint. Returns the latest
+// nt_account_snapshot for the prop firm PA account bound to the given sim
+// account_id, plus the firm-rule drawdown math. Used by the dashboard when an
+// operator wants to refresh a single row without re-polling /api/live/status.
+//
+// Returns 404 when the sim_account is not bound to a non-blown prop farm
+// account, or when no snapshot has been pushed for that account_name yet.
+// Caller renders "—" in that case — Part A scope is display only, no
+// fabricated fallback to prop_farm_accounts.current_balance (the stale aggregate
+// the whole issue is escaping from).
+router.get('/api/live/account-snapshot', async (c) => {
+  const simAccountIdRaw = c.req.query('sim_account_id');
+  if (!simAccountIdRaw) {
+    return c.json({ error: 'sim_account_id query param is required' }, 400);
+  }
+  const simAccountId = parseInt(simAccountIdRaw, 10);
+  if (!Number.isFinite(simAccountId)) {
+    return c.json({ error: 'sim_account_id must be an integer' }, 400);
+  }
+
+  const rows = await sql`
+    SELECT pfa.id            AS prop_farm_account_id,
+           pfa.sim_account_id,
+           pfa.account_name  AS prop_account_name,
+           pfa.firm,
+           pfa.account_size,
+           snap.cash_value   AS current_balance,
+           snap.observed_at  AS snapshot_observed_at
+    FROM prop_farm_accounts pfa
+    JOIN LATERAL (
+      SELECT cash_value, observed_at
+        FROM nt_account_snapshots
+       WHERE account_name = pfa.account_name
+       ORDER BY observed_at DESC
+       LIMIT 1
+    ) snap ON TRUE
+    WHERE pfa.sim_account_id = ${simAccountId}
+      AND pfa.status NOT IN ('blown', 'closed', 'inactive')
+    ORDER BY pfa.created_at DESC
+    LIMIT 1
+  `;
+
+  if (rows.length === 0) {
+    return c.json(
+      {
+        error: 'no active prop farm account with snapshot for this sim_account_id',
+        sim_account_id: simAccountId,
+      },
+      404,
+    );
+  }
+
+  const r = rows[0] as any;
+  const accountSize = Number(r.account_size);
+  const currentBalance = Number(r.current_balance);
+  const observedAt = new Date(r.snapshot_observed_at);
+  const ageSeconds = Math.max(0, Math.floor((Date.now() - observedAt.getTime()) / 1000));
+
+  return c.json({
+    sim_account_id: simAccountId,
+    prop_farm_account_id: r.prop_farm_account_id,
+    prop_account_name: r.prop_account_name,
+    firm: r.firm,
+    account_size: accountSize,
+    current_balance: currentBalance,
+    drawdown_remaining: computeDrawdownRemaining(r.firm, accountSize, currentBalance),
+    dd_consumed_pct: computeDrawdownConsumedPct(r.firm, accountSize, currentBalance),
+    snapshot_observed_at: observedAt.toISOString(),
+    snapshot_age_seconds: ageSeconds,
   });
 });
 
