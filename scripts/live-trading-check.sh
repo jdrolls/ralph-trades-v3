@@ -417,6 +417,76 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
         # If neither orders nor restart, it's a true holiday/weekend — silent OK.
     fi
 
+    # ========== Gate 6: Follower account connectivity ==========
+    # Issue #216 — on 2026-05-12, Apex APEX2573690000054 was not signed in on
+    # NinjaTrader. Strategy s56 fired at session open, sim filled, but the
+    # follower never populated — divergence alert fired at 13:37 UTC. Missed
+    # trade. This gate cross-references CT /accounts (currently-connected NT
+    # accounts) against prop_farm_accounts JOIN live_strategies for active
+    # followers. FAIL with the missing account names so the operator can sign
+    # in before 13:30 UTC session open.
+    #
+    # Pre-conditions: CT API reachable (Gate 4 already validated), jq available,
+    # CROSSTRADE_SECRET_KEY present. Any of those missing → NOTE-only, not FAIL.
+    # We do not want to block trading because jq is missing on a host.
+    if [[ "$CT_STATUS" != "ok" ]]; then
+        echo "Gate 6 NOTE: skipping follower-account check — CrossTrade API status=${CT_STATUS}"
+    elif ! command -v jq >/dev/null 2>&1; then
+        echo "Gate 6 NOTE: skipping follower-account check — jq not installed"
+    else
+        # Query DB for active followers on enabled strategies.
+        # Active lifecycle statuses (prop_farm_accounts.status CHECK constraint):
+        #   eval, eval_passed, pa_pending, pa_active, funded
+        # Excluded: blown, payout_received, closed.
+        ACTIVE_FOLLOWERS=$(run_query_full "
+            SELECT DISTINCT pa.account_name
+            FROM prop_farm_accounts pa
+            JOIN live_strategies ls ON ls.sim_account_id = pa.sim_account_id
+            WHERE pa.status IN ('eval','eval_passed','pa_pending','pa_active','funded')
+              AND ls.is_enabled = TRUE
+              AND pa.account_name IS NOT NULL
+              AND pa.account_name <> ''
+            ORDER BY pa.account_name;
+        " 2>/dev/null | grep -v '^$' || true)
+
+        if [[ -z "$ACTIVE_FOLLOWERS" ]]; then
+            echo "Gate 6 NOTE: no active follower accounts on enabled strategies — skipping connectivity check"
+        else
+            # Fetch currently-connected accounts from CT API.
+            CT_ACCOUNTS_RAW=$(curl -s --max-time 10 \
+                -H "Authorization: Bearer ${CROSSTRADE_SECRET_KEY}" \
+                'https://app.crosstrade.io/v1/api/accounts' 2>/dev/null || echo "")
+
+            # Extract account name list. CT returns {"accounts":[{"name":"X",...}],"success":true}.
+            # jq guards against malformed/empty JSON with the `// empty` default.
+            CT_CONNECTED_NAMES=$(echo "$CT_ACCOUNTS_RAW" \
+                | jq -r '.accounts[]?.name // empty' 2>/dev/null || echo "")
+
+            if [[ -z "$CT_CONNECTED_NAMES" ]]; then
+                # CT call returned nothing usable — surface as a soft alert. We do
+                # NOT escalate to GATE_6 CRITICAL here because the upstream CT
+                # status check would catch a hard outage; this branch is the
+                # "transient empty response" case.
+                ALERTS="${ALERTS}Gate 6 WARN: CrossTrade /accounts returned empty response — could not verify follower connectivity\n"
+                ALL_OK=false
+            else
+                # Compare. Missing = in ACTIVE_FOLLOWERS but not in CT_CONNECTED_NAMES.
+                # `comm -23 <sorted_followers> <sorted_ct>` yields followers absent from CT.
+                MISSING_FOLLOWERS=$(comm -23 \
+                    <(printf '%s\n' "$ACTIVE_FOLLOWERS" | sort -u) \
+                    <(printf '%s\n' "$CT_CONNECTED_NAMES" | sort -u) \
+                    | grep -v '^$' || true)
+
+                if [[ -n "$MISSING_FOLLOWERS" ]]; then
+                    MISSING_COUNT=$(printf '%s\n' "$MISSING_FOLLOWERS" | wc -l | tr -d ' ')
+                    MISSING_LIST=$(printf '%s\n' "$MISSING_FOLLOWERS" | paste -sd ',' -)
+                    log_critical "GATE_6" "${MISSING_COUNT} follower accounts not signed in on NT/CT: ${MISSING_LIST}. Sign in before session open."
+                fi
+            fi
+        fi
+    fi
+    # ========== End Gate 6 ==========
+
 fi  # end pre-market gates
 
 
