@@ -487,6 +487,62 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 6 ==========
 
+    # ========== Gate 7: Parquet cache freshness (issue #223) ==========
+    # On 2026-05-13 the IBKR backfill pipeline had been silent for 25 days. Every
+    # post-market audit since ~2026-04-18 ran on stale parquet data — chronic
+    # G_DATA_QUALITY_DEGRADED. The post-market signal-comparison gracefully
+    # degraded (V4.1.36) so live execution kept running, but the audit was blind.
+    #
+    # This gate makes that condition a HARD pre-market FAIL so the operator
+    # cannot open session with stale historical data. Section 7b (further below)
+    # is the always-on staleness ALERT (Telegram, soft). Gate 7 is the
+    # pre-market HARD GATE (log_critical → CRITICAL_FAILURES → exit 2,
+    # matching the Gate 6 pattern).
+    #
+    # Threshold: 7 days. Section 7b uses 3 days as a soft warn-threshold; we
+    # set the hard-block threshold higher so a normal weekend-skipped backfill
+    # (Friday-Sunday gap) does not refuse trading on Monday. 7 days catches the
+    # real failure mode (cron silent for a week+) without false-positive on
+    # holidays. Mirrors the issue #223 acceptance criterion.
+    STALE_PARQUET_NAMES=""
+    STALE_PARQUET_COUNT=0
+    GATE7_THRESHOLD_DAYS=7
+    GATE7_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
+    if [[ -d "$GATE7_CACHE_DIR" ]]; then
+        # Resolve active instrument base symbols from DB. We block only if an
+        # ACTIVE instrument's parquet is stale — inactive ones (active=false)
+        # are expected to be stale per gotcha #77.
+        ACTIVE_SYMS=$(psql $DB_ARGS -c \
+            "SELECT UPPER(SPLIT_PART(id, '.', 1)) FROM instruments WHERE active = true" \
+            2>/dev/null | grep -v '^$' || true)
+        NOW_EPOCH_GATE7=$(date +%s)
+        STALE_EPOCH_GATE7=$((NOW_EPOCH_GATE7 - GATE7_THRESHOLD_DAYS * 86400))
+        while IFS= read -r SYM; do
+            [[ -z "$SYM" ]] && continue
+            # Try base symbol first; the parquet naming convention drops the
+            # ".v.0" suffix from instruments.id (see scripts/refresh_parquet_cache.py).
+            PARQUET_PATH="$GATE7_CACHE_DIR/${SYM}_stitched.parquet"
+            [[ -f "$PARQUET_PATH" ]] || continue
+            FILE_MTIME=$(stat -c %Y "$PARQUET_PATH" 2>/dev/null || stat -f %m "$PARQUET_PATH" 2>/dev/null || echo "0")
+            FILE_MTIME="${FILE_MTIME:-0}"
+            if (( FILE_MTIME < STALE_EPOCH_GATE7 )); then
+                AGE_DAYS_GATE7=$(( (NOW_EPOCH_GATE7 - FILE_MTIME) / 86400 ))
+                STALE_PARQUET_NAMES="${STALE_PARQUET_NAMES}${STALE_PARQUET_NAMES:+,}${SYM}(${AGE_DAYS_GATE7}d)"
+                STALE_PARQUET_COUNT=$((STALE_PARQUET_COUNT + 1))
+            fi
+        done <<< "$ACTIVE_SYMS"
+        if (( STALE_PARQUET_COUNT > 0 )); then
+            log_critical "GATE_7" \
+                "${STALE_PARQUET_COUNT} active-instrument parquet(s) > ${GATE7_THRESHOLD_DAYS}d stale: ${STALE_PARQUET_NAMES}. Recovery: python3 scripts/ibkr_backfill.py --days 90"
+        else
+            echo "Gate 7 OK: 0 active-instrument parquets > ${GATE7_THRESHOLD_DAYS}d stale"
+        fi
+    else
+        log_critical "GATE_7" \
+            "Parquet cache dir missing: $GATE7_CACHE_DIR. Recovery: python3 scripts/ibkr_backfill.py --days 90"
+    fi
+    # ========== End Gate 7 ==========
+
 fi  # end pre-market gates
 
 

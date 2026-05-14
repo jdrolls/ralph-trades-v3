@@ -1,0 +1,13 @@
+[Unit]
+Description=Ralph IBKR Backfill Silent-Failure Watchdog (issue #223)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/backfill_silent_watchdog.sh
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target
