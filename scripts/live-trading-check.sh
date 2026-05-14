@@ -722,6 +722,98 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 9 ==========
 
+    # ========== Gate 10: NT Grid CSV auto-export drift (issue #242) ==========
+    # PROBLEM: On 2026-05-13 and 2026-05-14, the post-market audit shipped as
+    # PARTIAL because no NT Grid CSV landed in ~/live/ninjatrader/backtests/
+    # for the target session. Source code path fix to write to C:\backtests
+    # shipped in PR #225 (commit 5f46c84), but the Windows DLL hadn't been
+    # recompiled yet — so the running addon was still writing the auto-export
+    # to the un-synced %USERPROFILE%\live\ninjatrader\backtests\ folder on
+    # the Windows NT host.
+    #
+    # The PostMarketCheck skill auto-files an audit-degraded issue the next
+    # afternoon (e.g. #219, #242), but by then trading has already happened
+    # without a second-layer reconciliation. This gate catches the DLL drift
+    # ONE SESSION EARLIER, at pre-market time, so the operator can reload the
+    # Windows addon before today's trades fire.
+    #
+    # MECHANISM: at session close (16:05 ET = 20:05 UTC weekdays), the addon
+    # writes "NinjaTrader Grid YYYY-MM-DD HH-MM AM/PM.csv" to C:\backtests on
+    # the Windows host. Syncthing replicates to ~/live/ninjatrader/backtests/
+    # on dora (this host). On a holiday or no-trade day the addon still writes
+    # a header-only CSV (per gotcha #80). The complete absence of a CSV dated
+    # for the previous business day means the Windows DLL is stale.
+    #
+    # TIERING:
+    #   CRITICAL = no CSV for PREV_BIZ_DAY AND prior session had live_orders
+    #              → exits 2, blocks pre-market. Operator must reload the
+    #                Windows DLL (see docs/deploy/WINDOWS_DEPLOY_220.md)
+    #                before today's session.
+    #   WARNING  = no CSV for PREV_BIZ_DAY AND zero live_orders
+    #              → soft Telegram, allows trading. Holiday / no-trade day:
+    #                addon SHOULD have written a header-only CSV, so absence
+    #                still indicates drift but no live orders were missed.
+    #   ok       = CSV present for PREV_BIZ_DAY (any export time)
+    #
+    # PATH: ~/live/ninjatrader/backtests/ on this host (Syncthing-watched).
+    NT_BACKTESTS_DIR="$HOME/live/ninjatrader/backtests"
+
+    # Reuse Gate 4's PREV_BIZ_DAY computation. Gate 4 stores it in compact
+    # YYYYMMDD form for daily-bar filename matching; Gate 10 needs the
+    # hyphenated YYYY-MM-DD form because that is the literal substring in the
+    # Grid CSV filenames. Convert here rather than re-compute, so any future
+    # holiday-aware refinement applies to both gates.
+    GATE10_PREV_BIZ_DAY_ISO="${PREV_BIZ_DAY:0:4}-${PREV_BIZ_DAY:4:2}-${PREV_BIZ_DAY:6:2}"
+
+    if [[ ! -d "$NT_BACKTESTS_DIR" ]]; then
+        # Directory missing entirely is itself a CRITICAL: it means Syncthing
+        # is not replicating the folder at all, or the folder was renamed.
+        log_critical "GATE_10" \
+            "NT backtests dir ${NT_BACKTESTS_DIR} does not exist — Syncthing replication broken. Recovery: verify Syncthing peer 'ninjatrader-jdr' is connected and folder 'wagcf-wil4y' (Ninjatrader Backtests) is shared."
+    elif [[ -z "${GATE10_PREV_BIZ_DAY_ISO:-}" || "${GATE10_PREV_BIZ_DAY_ISO}" == "--" ]]; then
+        # Defensive — Gate 4 always sets PREV_BIZ_DAY when reached, but guard
+        # against the case where this gate runs in a phase Gate 4 skipped.
+        echo "Gate 10 NOTE: skipping — PREV_BIZ_DAY not computed"
+    else
+        # Look for any "NinjaTrader Grid YYYY-MM-DD" file for the prior
+        # business day. Time-of-day and AM/PM suffix vary (16:05 ET auto-export
+        # vs manual exports), so match the date prefix only.
+        # Use ls + grep -F (literal) to avoid regex metachar surprises.
+        GATE10_CSV_COUNT=$(ls -1 "$NT_BACKTESTS_DIR" 2>/dev/null \
+            | grep -F "NinjaTrader Grid ${GATE10_PREV_BIZ_DAY_ISO}" \
+            | grep -F ".csv" \
+            | wc -l | tr -d ' ')
+        GATE10_CSV_COUNT="${GATE10_CSV_COUNT//[^0-9]/}"
+        GATE10_CSV_COUNT="${GATE10_CSV_COUNT:-0}"
+
+        if [[ "$GATE10_CSV_COUNT" -gt 0 ]]; then
+            echo "Gate 10 OK: NT Grid CSV present for ${GATE10_PREV_BIZ_DAY_ISO} (count=${GATE10_CSV_COUNT})"
+        else
+            # No CSV for prior business day. Tier based on whether prior
+            # session actually traded. Reuse PRIOR_ORDERS if Gate 4 already
+            # computed it; otherwise query fresh so Gate 10 is independent.
+            if [[ -z "${PRIOR_ORDERS:-}" ]]; then
+                GATE10_PRIOR_ORDERS=$(run_query \
+                    "SELECT COUNT(*) FROM live_orders WHERE created_at::date = (CURRENT_DATE - INTERVAL '1 day')::date" \
+                    2>/dev/null || echo "0")
+                GATE10_PRIOR_ORDERS="${GATE10_PRIOR_ORDERS:-0}"
+            else
+                GATE10_PRIOR_ORDERS="$PRIOR_ORDERS"
+            fi
+            GATE10_PRIOR_ORDERS="${GATE10_PRIOR_ORDERS//[^0-9]/}"
+            GATE10_PRIOR_ORDERS="${GATE10_PRIOR_ORDERS:-0}"
+
+            if [[ "$GATE10_PRIOR_ORDERS" -gt 0 ]]; then
+                log_critical "GATE_10" \
+                    "No NT Grid CSV for ${GATE10_PREV_BIZ_DAY_ISO} in ${NT_BACKTESTS_DIR} despite ${GATE10_PRIOR_ORDERS} live_orders — Windows DLL likely stale (still writing to %USERPROFILE%\\live\\ninjatrader\\backtests\\). Recovery: follow docs/deploy/WINDOWS_DEPLOY_220.md to recompile RalphFillsExporter and reload the addon on the NT host."
+            else
+                ALERTS="${ALERTS}Gate 10 WARN: no NT Grid CSV for ${GATE10_PREV_BIZ_DAY_ISO} in ${NT_BACKTESTS_DIR} (zero prior live_orders — holiday/no-trade). Addon SHOULD have written a header-only CSV. Verify NT addon is loaded.\n"
+                ALL_OK=false
+            fi
+        fi
+    fi
+    # ========== End Gate 10 ==========
+
 fi  # end pre-market gates
 
 

@@ -152,6 +152,13 @@ run_test() {
     local expected_grep="$4"        # regex that MUST appear in script's stderr+stdout
     local extra_env="${5:-}"
     local stage_daily_bars="${6:-0}"  # 1 = create a fake prior-day daily-bar parquet
+    # stage_nt_csv (issue #242 / Gate 10):
+    #   "" or "0" → do NOT create $HOME/live/ninjatrader/backtests/ at all
+    #              (tests the dir-missing CRITICAL path)
+    #   "empty"   → create the dir but no CSVs (tests the no-export path)
+    #   "prev"    → create dir + drop a Grid CSV dated for prev business day
+    #   "stale"   → create dir + drop a Grid CSV dated for 5 business days ago
+    local stage_nt_csv="${7:-}"
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
@@ -195,6 +202,31 @@ EOF
         esac
         mkdir -p "$tmp_dir/engine/data/daily_bars"
         : > "$tmp_dir/engine/data/daily_bars/${prev_biz_day}_ES.parquet"
+    fi
+
+    # Optionally stage the NT backtests folder for Gate 10 (issue #242).
+    # Script reads $HOME/live/ninjatrader/backtests/ and looks for files
+    # matching "NinjaTrader Grid YYYY-MM-DD" for the prior business day.
+    if [[ -n "$stage_nt_csv" && "$stage_nt_csv" != "0" ]]; then
+        local nt_dir="$tmp_dir/live/ninjatrader/backtests"
+        mkdir -p "$nt_dir"
+        if [[ "$stage_nt_csv" == "prev" || "$stage_nt_csv" == "stale" ]]; then
+            local dow_today_nt prev_biz_day_iso stale_day_iso
+            dow_today_nt=$(date -u +%u)
+            case "$dow_today_nt" in
+                1) prev_biz_day_iso=$(date -u -v-3d +%Y-%m-%d 2>/dev/null || date -u -d '3 days ago' +%Y-%m-%d) ;;
+                7) prev_biz_day_iso=$(date -u -v-2d +%Y-%m-%d 2>/dev/null || date -u -d '2 days ago' +%Y-%m-%d) ;;
+                *) prev_biz_day_iso=$(date -u -v-1d +%Y-%m-%d 2>/dev/null || date -u -d 'yesterday' +%Y-%m-%d) ;;
+            esac
+            if [[ "$stage_nt_csv" == "prev" ]]; then
+                : > "$nt_dir/NinjaTrader Grid ${prev_biz_day_iso} 04-05 PM.csv"
+            else
+                # Stale: drop a CSV dated ~10 days ago, none for prev_biz_day
+                stale_day_iso=$(date -u -v-10d +%Y-%m-%d 2>/dev/null || date -u -d '10 days ago' +%Y-%m-%d)
+                : > "$nt_dir/NinjaTrader Grid ${stale_day_iso} 04-05 PM.csv"
+            fi
+        fi
+        # stage_nt_csv == "empty": dir exists but no CSV files for any date.
     fi
 
     # Override paths via env. Run the COPIED script so its dirname resolves to
@@ -390,6 +422,82 @@ ct_positions_status=200
 ct_accounts_body={"accounts":[],"success":true}' \
     0 \
     "Gate 6 NOTE: no active follower accounts" \
+    "" \
+    "1"
+
+# ---- Test 9: Gate 10 FAILs when prior session had orders but no NT Grid CSV (issue #242) ----
+# Same signature as 2026-05-14: live_orders > 0 yesterday, no Grid CSV landed.
+# Windows DLL is stale and writing to %USERPROFILE%\live\ninjatrader\backtests\.
+# stage_nt_csv="empty" → dir exists, no CSVs.
+run_test \
+    "Gate 10 FAILs when prior session had orders but no NT Grid CSV" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "GATE_10.*No NT Grid CSV.*despite.*live_orders.*Windows DLL likely stale" \
+    "" \
+    "1" \
+    "empty"
+
+# ---- Test 10: Gate 10 passes silently when NT Grid CSV exists for prior business day ----
+# Note: expected_exit=2 because the legacy test harness (tests #7 #8 above) does
+# not stub parquet-cache-dir / silent-strategy state, so Gates 7+8 fire CRITICAL
+# regardless of what Gate 10 does. We assert on the Gate 10 OK line in stdout,
+# which is independent of unrelated gate failures. This matches the existing
+# convention where stdout assertions are the authoritative gate-behavior probe.
+run_test \
+    "Gate 10 passes when NT Grid CSV present for prior business day" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "Gate 10 OK: NT Grid CSV present" \
+    "" \
+    "1" \
+    "prev"
+
+# ---- Test 11: Gate 10 is WARN-only when no NT Grid CSV but zero live_orders (holiday) ----
+# Zero prior_orders → holiday / no-trade day. Drift exists but no trades were
+# missed, so this is a soft WARN, not a CRITICAL. Exit=2 again due to legacy
+# Gate 7+8 harness gap (same as Test 10).
+run_test \
+    "Gate 10 WARN-only when no CSV but zero prior live_orders (holiday)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=0
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "Gate 10 WARN: no NT Grid CSV.*zero prior live_orders" \
+    "" \
+    "1" \
+    "empty"
+
+# ---- Test 12: Gate 10 FAILs CRITICAL when backtests dir does not exist (Syncthing broken) ----
+# stage_nt_csv="" (default) → $HOME/live/ninjatrader/backtests/ never created.
+# This is the Syncthing-broken signature: folder missing entirely from the box.
+run_test \
+    "Gate 10 FAILs CRITICAL when backtests dir does not exist" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "GATE_10.*NT backtests dir.*does not exist.*Syncthing replication broken" \
     "" \
     "1"
 
