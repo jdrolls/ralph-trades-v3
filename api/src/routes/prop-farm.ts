@@ -7,34 +7,10 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
+import { computeDrawdownRemaining } from '../lib/firm-rules';
 
 const router = new Hono();
 router.use('*', authMiddleware);
-
-// Firm drawdown limits by (firm, account_size) — used to compute drawdown_remaining.
-// Source: engine/src/core/firm_configs.py trailing_drawdown fields.
-const FIRM_DRAWDOWN: Record<string, Record<number, number>> = {
-  apex:         { 25000: 1500, 50000: 2500, 100000: 2500 },
-  tradeify:     { 50000: 2000, 100000: 3000 },
-  mffu:         { 50000: 2000, 100000: 3000 },
-  bulenox:      { 50000: 2500, 100000: 3000 },
-  lucid:        { 50000: 2000, 100000: 3000 },
-  blusky:       { 50000: 2000, 100000: 3000 },
-  goat:         { 50000: 2000, 100000: 3000 },
-  tradeday:     { 50000: 2000, 100000: 3000 },
-  blueguardian: { 50000: 2000, 100000: 3000 },
-};
-
-function computeDrawdownRemaining(firm: string, accountSize: number, currentBalance: number | null): number | null {
-  if (currentBalance === null || currentBalance === undefined) return null;
-  const drawdownLimit = FIRM_DRAWDOWN[firm]?.[accountSize];
-  if (!drawdownLimit) return null;
-  // EOD drawdown: floor = account_size - drawdown_limit.
-  // Trailing drawdown is treated similarly here (floor relative to starting balance).
-  // Conservative: never reports headroom higher than EOD interpretation.
-  const drawdownFloor = accountSize - drawdownLimit;
-  return Number(currentBalance) - drawdownFloor;
-}
 
 router.get('/api/prop-farm/accounts', async (c) => {
   const status = c.req.query('status');
