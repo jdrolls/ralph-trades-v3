@@ -1,0 +1,306 @@
+"""Tests for forward-test Telegram alert suppression (issue #239).
+
+The helper `_should_alert_for_strategy` is a pure-logic boolean: True when
+a LiveStrategy's broker_account_name does NOT start with "SimRalph" (the
+forward-testing convention). Every strategy-bound `_notify_*` path in
+StrategyExecutor early-returns when the helper says False.
+
+The helper is module-level so it tests without invoking broker constructors.
+Each `_notify_*` integration test calls the method against a stubbed strategy
+and asserts the httpx transport was NEVER touched on a SimRalph row.
+
+Note: skipped when running outside the production VPS — `src.live.executor`
+imports `ib_async` for IBKR market data, which is not part of the dev-mode
+install. CI on dora picks these tests up; local runs skip cleanly.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+pytest.importorskip("ib_async")
+
+from src.live.executor import (  # noqa: E402
+    StrategyExecutor,
+    _should_alert_for_strategy,
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure-logic helper tests
+# ---------------------------------------------------------------------------
+
+
+def _strat(broker_account_name: str = "") -> SimpleNamespace:
+    """Minimal LiveStrategy-shaped proxy. Add fields per-test as needed."""
+    return SimpleNamespace(
+        id=42,
+        broker_account_name=broker_account_name,
+    )
+
+
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        # Forward-test convention — suppress
+        ("SimRalph-1", False),
+        ("SimRalph-4", False),
+        ("SimRalph-99", False),
+        ("simralph-1", False),  # case-insensitive
+        ("SIMRALPH-1", False),
+        ("  SimRalph-1  ", False),  # whitespace tolerated
+        # Copy-trade masters — alert
+        ("SimCT-Apex-1", True),
+        ("SimCT-Bulenox-2", True),
+        ("SimCT-Lucid-1", True),
+        # Real PA account names — alert
+        ("BX-M103090052061", True),
+        ("APEX2573690000053", True),
+        ("TDFYSL50213667410", True),
+        # Edge cases — fail open (alert)
+        ("", True),  # missing name = fail open, do not silence real alerts
+        # Substring containing "SimRalph" but not as prefix — alert (defense-in-depth)
+        ("NotASimRalphAccount", True),
+        # Adjacent prefix that should NOT match
+        ("SimRal", True),  # too short — does not start with "SimRalph"
+    ],
+)
+def test_should_alert_for_strategy(name: str, expected: bool) -> None:
+    strat = _strat(broker_account_name=name)
+    assert _should_alert_for_strategy(strat) is expected
+
+
+def test_should_alert_handles_none_broker_account() -> None:
+    """Defensive: a None broker_account_name (somehow) should fail open to alert."""
+    strat = SimpleNamespace(id=1, broker_account_name=None)
+    assert _should_alert_for_strategy(strat) is True
+
+
+# ---------------------------------------------------------------------------
+# Integration: every strategy-bound _notify_* path respects the gate.
+#
+# Each test instantiates a bare StrategyExecutor and stubs the strategy. We
+# patch httpx.AsyncClient at the module level so any network call would fail
+# the assertion. The audit log line is captured via caplog.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def executor() -> StrategyExecutor:
+    """Bare StrategyExecutor — bypasses broker init via __new__."""
+    e = StrategyExecutor.__new__(StrategyExecutor)
+    e._strategy_names = {}
+    return e
+
+
+def _full_strat(broker_account_name: str) -> SimpleNamespace:
+    """LiveStrategy-shaped proxy with every field touched by _notify_* methods."""
+    return SimpleNamespace(
+        id=42,
+        winner_name="Test Strat",
+        strategy_type_id="orb",
+        instrument_id="MES.v.0",
+        live_instrument_id=None,
+        tick_size=0.25,
+        current_position=0,
+        sim_account_id=10,
+        broker_account_name=broker_account_name,
+        follower_accounts=[],
+        follower_firms=[],
+    )
+
+
+def _settings_with_telegram() -> SimpleNamespace:
+    """Fake settings: present token + chat_id so the post-gate code would attempt to fire."""
+    return SimpleNamespace(
+        telegram_bot_token="FAKE_TOKEN",
+        telegram_chat_id="-100123",
+    )
+
+
+def test_notify_trade_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Forward-test strategy: no httpx call, debug-log audit fires."""
+    strat = _full_strat("SimRalph-3")
+    signal = {"action": "Buy"}
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client:
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_trade(
+                strat, signal, quantity=1, tp_ticks=10, sl_ticks=10,
+                order_status="Filled",
+            )
+        )
+
+    # Audit log line MUST fire (the canonical evidence operators grep for).
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=trade_entry" in caplog.text
+    assert "strategy_id=42" in caplog.text
+    # httpx must never have been touched.
+    mock_client.assert_not_called()
+
+
+def test_notify_trade_fires_on_copy_trade(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Copy-trade strategy: httpx post is reached (then we stub it)."""
+    strat = _full_strat("SimCT-Apex-1")
+    signal = {"action": "Buy"}
+
+    fake_post = AsyncMock()
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_trade(
+                strat, signal, quantity=1, tp_ticks=10, sl_ticks=10,
+                order_status="Filled",
+            )
+        )
+
+    # Suppression log must NOT fire on a copy-trade row.
+    assert "telegram_suppressed_forward_test" not in caplog.text
+    # Telegram post must have been attempted.
+    fake_post.assert_called_once()
+
+
+def test_notify_rejection_alert_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Forward-test rejection: no httpx, audit log fires, DB audit recorded."""
+    strat = _full_strat("SimRalph-2")
+
+    # Capture _record_rejection_event so we can assert audit still happens
+    # with the action_taken=alert_skipped_forward_test sentinel.
+    recorded = []
+    executor._record_rejection_event = lambda **kw: recorded.append(kw)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client:
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_rejection_alert(strat, instrument="MES", count=1)
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=rejection" in caplog.text
+    mock_client.assert_not_called()
+    # Audit row recorded with the correct sentinel
+    assert len(recorded) == 1
+    assert recorded[0]["event_type"] == "entry_rejection"
+    assert recorded[0]["action_taken"] == "alert_skipped_forward_test"
+
+
+def test_notify_reconcile_mismatch_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Forward-test reconcile mismatch: no httpx, audit log fires."""
+    strat = _full_strat("SimRalph-1")
+    recorded = []
+    executor._record_rejection_event = lambda **kw: recorded.append(kw)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client:
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_reconcile_mismatch(strat, "MES", db_pos=1, nt_pos=0)
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=reconcile_mismatch" in caplog.text
+    mock_client.assert_not_called()
+    assert len(recorded) == 1
+    assert recorded[0]["action_taken"] == "alert_skipped_forward_test"
+
+
+def test_notify_follower_divergence_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Defensive: SimRalph row shouldn't have followers, but if one leaks, suppress."""
+    strat = _full_strat("SimRalph-7")
+    recorded = []
+    executor._record_rejection_event = lambda **kw: recorded.append(kw)
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client:
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_follower_divergence(
+                strat, follower_account="FAKE-PA", sim_pos=0, follower_pos=1,
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=follower_divergence" in caplog.text
+    mock_client.assert_not_called()
+    assert len(recorded) == 1
+    assert recorded[0]["action_taken"] == "alert_skipped_forward_test"
+
+
+def test_notify_auto_flatten_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    strat = _full_strat("SimRalph-9")
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client:
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(
+            executor._notify_auto_flatten(
+                strat, follower_account="FAKE-PA", follower_pos=1,
+                action="ct_closeposition_sent",
+            )
+        )
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=auto_flatten" in caplog.text
+    mock_client.assert_not_called()
+
+
+def test_notify_flatten_failure_suppressed_on_simralph(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Orphan/flatten failure: SimRalph has zero real-money exposure; suppress."""
+    strat = _full_strat("SimRalph-4")
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient") as mock_client, \
+         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(executor._notify_flatten_failure(strat, instrument="MES"))
+
+    assert "telegram_suppressed_forward_test" in caplog.text
+    assert "alert=flatten_failure" in caplog.text
+    mock_client.assert_not_called()
+
+
+def test_notify_flatten_failure_fires_on_copy_trade(
+    executor: StrategyExecutor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Sanity check the inverse: copy-trade orphan still fires the alert."""
+    strat = _full_strat("SimCT-Bulenox-2")
+
+    fake_post = AsyncMock()
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value.post = fake_post
+    fake_client.__aexit__.return_value = None
+
+    with patch("src.config.get_settings", return_value=_settings_with_telegram()), \
+         patch("httpx.AsyncClient", return_value=fake_client), \
+         patch("src.live._alert_dedup.should_fire", new=AsyncMock(return_value=True)):
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+        asyncio.run(executor._notify_flatten_failure(strat, instrument="MES"))
+
+    assert "telegram_suppressed_forward_test" not in caplog.text
+    fake_post.assert_called_once()
