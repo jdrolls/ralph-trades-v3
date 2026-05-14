@@ -590,18 +590,25 @@ class StrategyExecutor:
         # diff is against strategy.instrument_id, NOT live_instrument_id.
         required = {s.instrument_id for s in self.strategies}
 
-        # Currently-qualified contracts in the IBKR feed. Membership in
-        # _contracts is the load-bearing signal — subscribe_instrument only
-        # adds to _contracts after a successful qualify+reqHistoricalDataAsync,
-        # so a missing entry guarantees the strategy never receives bars.
+        # PR #233 review CRITICAL (code-reviewer): use `is_ready()` rather
+        # than `_contracts` membership. `_contracts` is written BEFORE
+        # `reqHistoricalDataAsync` runs in subscribe_instrument — so the
+        # "qualified but no bars" failure mode (ibkr_no_bars branch) would
+        # leave _contracts populated and trick this coverage check into
+        # thinking the strategy is healthy when it never receives bars.
+        # `is_ready()` checks `_history_complete` + ≥50 buffered bars,
+        # which is what `generate_signal` actually gates on. Belt-and-
+        # suspenders with the ibkr_feed.py fix that pops _contracts on
+        # the failure paths.
         try:
-            subscribed = set(self.md_feed._contracts.keys())
+            ready = {i for i in required if self.md_feed.is_ready(i)}
         except AttributeError:
-            # Defensive: md_feed contract dict missing → log and bail.
+            # Defensive: md_feed.is_ready missing → log and bail.
             log.warning("ensure_subscriptions_md_feed_missing")
             return
 
-        missing = required - subscribed
+        missing = required - ready
+        subscribed = ready  # for the log line below
         if not missing:
             return
 
