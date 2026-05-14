@@ -255,6 +255,11 @@ async def main() -> int:
     print()
     print("Quarantine cleared. The executor will pick up the change on the next strategy reload")
     print("(within ~60s) and resume normal signal generation.")
+    print()
+    print("NOTE (issue #237): propagation requires the reload-detector fingerprint to include")
+    print("orphan_quarantined_at. The fix in executor.py:_strategy_field_fingerprint ensures the")
+    print("NULL/timestamp toggle is detected. If your executor build predates that fix, you must")
+    print("manually 'sudo systemctl restart ralph-live' for the in-memory state to refresh.")
     return 0
 
 

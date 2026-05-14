@@ -129,6 +129,7 @@ def _make_strategy(
     session_start=None,
     session_end=None,
     trading_days=None,
+    orphan_quarantined_at=None,
 ):
     """Build a minimal LiveStrategy-like object for fingerprint tests."""
     session = get_session_config(
@@ -143,6 +144,7 @@ def _make_strategy(
     strat.contract_size = contract_size
     strat.max_positions = max_positions
     strat.session = session
+    strat.orphan_quarantined_at = orphan_quarantined_at
     return strat
 
 
@@ -157,6 +159,7 @@ def _make_db_row(**kwargs):
         session_start=None,
         session_end=None,
         trading_days=None,
+        orphan_quarantined_at=None,
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -172,6 +175,7 @@ def _db_fp(row) -> tuple:
         row.session_start or _time(9, 30),
         row.session_end or _time(16, 0),
         row.trading_days or "Mon,Tue,Wed,Thu,Fri",
+        row.orphan_quarantined_at is not None,
     )
 
 
@@ -206,6 +210,40 @@ class TestHotReloadFingerprint:
         strat = _make_strategy(sid=1, max_positions=1)
         row = _make_db_row(id=1, max_positions=3)
         assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_orphan_quarantined_at_set_to_null(self):
+        """Issue #237: clear_orphan.py sets orphan_quarantined_at = NULL in DB.
+
+        In-memory LiveStrategy still has the timestamp; DB has NULL. Fingerprint
+        must diverge so the reload tick rebuilds the in-memory state with the
+        cleared value, otherwise the strategy stays blocked until executor
+        restart.
+        """
+        from datetime import datetime
+        strat = _make_strategy(sid=1, orphan_quarantined_at=datetime(2026, 5, 14, 13, 0))
+        row = _make_db_row(id=1, orphan_quarantined_at=None)
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_detects_orphan_quarantined_at_set_to_timestamp(self):
+        """Symmetric case: in-memory was clear, DB is now quarantined.
+
+        Should also trigger reload so the in-memory state catches up to the
+        quarantine flag and the strategy is blocked on the next risk gate.
+        """
+        from datetime import datetime
+        strat = _make_strategy(sid=1, orphan_quarantined_at=None)
+        row = _make_db_row(id=1, orphan_quarantined_at=datetime(2026, 5, 14, 13, 0))
+        assert _db_fp(row) != self._fp(strat)
+
+    def test_unchanged_orphan_quarantined_at_matches(self):
+        """Both sides set to the same timestamp → fingerprint encodes
+        only the boolean, so the equality holds even if exact ts differ.
+        """
+        from datetime import datetime
+        strat = _make_strategy(sid=1, orphan_quarantined_at=datetime(2026, 5, 14, 12, 0))
+        row = _make_db_row(id=1, orphan_quarantined_at=datetime(2026, 5, 14, 18, 0))
+        # Both encoded as `True` for the is-set flag → equal.
+        assert _db_fp(row) == self._fp(strat)
 
 
 class TestHotReloadDispatch:
@@ -261,6 +299,29 @@ class TestHotReloadDispatch:
         ]
 
         with self._patched_db(rows):
+            self._run(executor._maybe_reload_strategies())
+
+        executor._reload_strategies.assert_called_once()
+
+    def test_reload_triggered_on_orphan_quarantined_at_clear(self):
+        """Issue #237 regression test: simulate the clear_orphan.py flow.
+
+        In-memory strategy carries an orphan_quarantined_at timestamp; the DB
+        row is now NULL (clear_orphan.py just ran). Reload detector MUST fire
+        so the in-memory LiveStrategy is rebuilt with the cleared value and
+        the next signal_pipeline tick removes the strategy from
+        risk_block_breakdown.orphan_quarantined.
+        """
+        from datetime import datetime
+        strat = _make_strategy(
+            sid=1, daily_loss_limit=5000.0,
+            orphan_quarantined_at=datetime(2026, 5, 14, 13, 0),
+        )
+        executor = self._executor([strat])
+        # Same id, same fields, orphan_quarantined_at toggled from set → NULL.
+        row = _make_db_row(id=1, daily_loss_limit=5000.0, orphan_quarantined_at=None)
+
+        with self._patched_db([row]):
             self._run(executor._maybe_reload_strategies())
 
         executor._reload_strategies.assert_called_once()

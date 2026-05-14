@@ -468,6 +468,11 @@ class StrategyExecutor:
         Session fields use the same defaults as get_session_config so that a
         strategy loaded with session_start=NULL compares equal to a DB row that
         still has session_start=NULL (both resolve to the 09:30 default).
+
+        Issue #237: orphan_quarantined_at is encoded as a boolean (is-set / not-set)
+        because clear_orphan.py toggles between NULL and a timestamp; we only need
+        to detect the transition so the next _maybe_reload_strategies tick rebuilds
+        the in-memory LiveStrategy from the DB row.
         """
         _default_start = time(9, 30)
         _default_end = time(16, 0)
@@ -480,6 +485,7 @@ class StrategyExecutor:
             s.session.start_time if s.session else _default_start,
             s.session.end_time if s.session else _default_end,
             ",".join(s.session.trading_days) if s.session else _default_days,
+            s.orphan_quarantined_at is not None,
         )
 
     async def _maybe_reload_strategies(self) -> None:
@@ -490,7 +496,8 @@ class StrategyExecutor:
             rows = db.execute(
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
-                           ls.max_positions, ls.session_start, ls.session_end, ls.trading_days
+                           ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
+                           ls.orphan_quarantined_at
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -531,6 +538,10 @@ class StrategyExecutor:
                 row.session_start or time(9, 30),
                 row.session_end or time(16, 0),
                 row.trading_days or "Mon,Tue,Wed,Thu,Fri",
+                # Issue #237: encode quarantine state so clear_orphan.py (which
+                # writes orphan_quarantined_at = NULL) actually triggers a reload
+                # within 60s instead of waiting for an executor restart.
+                row.orphan_quarantined_at is not None,
             )
             if db_fp != self._strategy_field_fingerprint(s):
                 diverged.append(row.id)
