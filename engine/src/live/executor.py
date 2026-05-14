@@ -3666,6 +3666,10 @@ class StrategyExecutor:
         # Transition-to-clear: in was_divergent but not in now_divergent.
         resolved_followers = was_divergent_followers - now_divergent_followers
         if resolved_followers:
+            # `acknowledge` is internally fail-OPEN on transport/DB errors
+            # (logs a warning and swallows OSError/ConnectionError/
+            # SQLAlchemyError), so no outer try/except is needed here —
+            # programming errors should propagate to surface the bug.
             from src.live._alert_dedup import acknowledge
             for follower in resolved_followers:
                 subject_id = f"{strategy.id}:{follower}"
@@ -3675,18 +3679,7 @@ class StrategyExecutor:
                     strategy.id, follower,
                     strategy.live_instrument_id or strategy.instrument_id,
                 )
-                try:
-                    await acknowledge("follower_divergence", subject_id)
-                except Exception as e:  # pragma: no cover — defensive
-                    # The acknowledge helper already fails open on DB errors;
-                    # this is a belt-and-suspenders catch for genuinely
-                    # unexpected failures so the tracker still updates and
-                    # we don't repeat the ack on the next tick.
-                    log.warning(
-                        "follower_divergence_ack_error: strategy_id=%d "
-                        "follower=%s error=%s",
-                        strategy.id, follower, str(e),
-                    )
+                await acknowledge("follower_divergence", subject_id)
                 self._follower_divergence_active.discard((strategy.id, follower))
 
         # Add now-divergent pairs to the tracker (set semantics — re-add is
