@@ -163,15 +163,56 @@ class IBKRFeed:
         """
         self._instruments = instrument_ids
 
-    def get_bars(self, instrument_id: str, limit: int = 500) -> pd.DataFrame:
+    def get_bars(
+        self,
+        instrument_id: str,
+        limit: int = 500,
+        include_in_progress: bool = False,
+    ) -> pd.DataFrame:
         """Get the latest bars for an instrument as a DataFrame.
 
         Returns DataFrame with columns: Open, High, Low, Close, Volume
         Index: DatetimeIndex (UTC-naive, matching MarketDataWebSocket format)
+
+        Issue #243 (V4.1.41): Excludes the in-progress 1-minute bar by default.
+
+        The ib_async ``keepUpToDate=True`` subscription pushes intra-bar updates
+        for the most recent bar via ``_on_bar_update(has_new_bar=False)``,
+        which overwrites ``buf[-1]`` tick-by-tick with the partially-formed
+        bar. Returning that bar lets the executor evaluate strategy signals on
+        OHLC values that fluctuate every second — and an in-progress 5-minute
+        resampled bar (4 of 5 expected 1m bars present) can momentarily
+        breach a Bollinger band, producing a phantom ``entry_short`` signal
+        that vanishes once the bar completes. The backtester only ever sees
+        completed bars, so this is pure live-vs-backtest divergence.
+
+        Completion rule: a 1m bar timestamped ``T`` covers the interval
+        ``[T, T+60s)``. The bar is complete iff wall-clock UTC ≥ T+60s.
+
+        Set ``include_in_progress=True`` only for diagnostic/monitoring code
+        that needs the current tick (e.g., stale-bar watchdog, price-lookup
+        for exit fills). Signal generation MUST use the default
+        ``include_in_progress=False``.
         """
         bars = self._bars.get(instrument_id, [])
         if not bars:
             return pd.DataFrame()
+
+        # V4.1.41 (issue #243): drop the in-progress bar before honoring `limit`.
+        # Otherwise `bars[-limit:]` may include the partial bar AND silently
+        # short the caller by one completed bar (limit=500 -> 499 completed).
+        if not include_in_progress and bars:
+            last_ts = bars[-1]["timestamp"]
+            # `_bar_to_dict` normalizes timestamps to UTC-naive datetime.
+            # If timestamp is a pd.Timestamp, coerce to datetime for comparison.
+            if isinstance(last_ts, pd.Timestamp):
+                last_ts = last_ts.to_pydatetime()
+            now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+            # 1m bar [T, T+60s) is complete once now_utc >= T+60s.
+            if (now_utc - last_ts).total_seconds() < 60:
+                bars = bars[:-1]
+                if not bars:
+                    return pd.DataFrame()
 
         recent = bars[-limit:]
 
