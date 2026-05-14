@@ -466,15 +466,33 @@ class IBKRFeed:
 
     @staticmethod
     def _bar_to_dict(bar: BarData) -> dict:
-        """Convert an ib_async BarData to our internal dict format."""
+        """Convert an ib_async BarData to our internal dict format.
+
+        Timestamps are normalized to **UTC-naive** to match the rest of the
+        live executor (`_ensure_tz_naive_utc`) and the existing comparison
+        path in :meth:`get_stale_instruments`.
+
+        Issue #218: IBKR returns tz-aware bar timestamps in the *exchange*
+        timezone (CME → US/Central). Previously we stripped ``tzinfo`` via
+        ``replace(tzinfo=None)`` without converting first, producing a naive
+        Central-clock timestamp that the staleness watchdog compared against
+        naive UTC ``now`` — bars looked ~5 hours stale on every fetch and
+        the watchdog resubscribed in a loop. Fix: convert to UTC *before*
+        stripping ``tzinfo``.
+        """
         # bar.date is a datetime object from ib_async
         ts = bar.date
         if hasattr(ts, "timestamp"):
-            # Ensure naive datetime for consistency with MarketDataWebSocket
+            # datetime: convert to UTC before stripping tzinfo
             if ts.tzinfo is not None:
-                ts = ts.replace(tzinfo=None)
+                ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
         else:
-            ts = pd.Timestamp(ts).tz_localize(None)
+            # pd.Timestamp / date-only: tz_convert preserves UTC semantics
+            ts = pd.Timestamp(ts)
+            if ts.tzinfo is not None:
+                ts = ts.tz_convert("UTC").tz_localize(None)
+            else:
+                ts = ts.tz_localize(None)
 
         return {
             "timestamp": ts,
