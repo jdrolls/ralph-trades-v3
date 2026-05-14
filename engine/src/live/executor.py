@@ -2098,6 +2098,18 @@ class StrategyExecutor:
         `_clear_orphan_state` calls `acknowledge` so a fresh orphan on the
         same strategy in the next session re-alerts immediately instead of
         being suppressed under the prior incident's window.
+
+        V4.1.39 / issue #231 M2: creds-check runs BEFORE should_fire so the
+        dedup row is only mutated on an alert we actually *send*. The prior
+        order ("dedup first, then bail if no creds") mutated the dedup state
+        even when Telegram was unconfigured, so if creds were added at
+        runtime (env reload, settings rotation) the first real alert would
+        be suppressed under the dedup window created by silent no-op runs.
+        Dedup per-alert-SENT, not per-alert-attempted.
+
+        V4.1.40 (issue #239): SimRalph-* forward-test rows are filtered out
+        before BOTH creds-check and dedup — those rows never alert, so we
+        also never mutate dedup state on their behalf.
         """
         # V4.1.40 (issue #239): Suppress orphan/flatten-failure alerts on
         # forward-testing rows. SimRalph orphans have zero real-money exposure
@@ -2108,17 +2120,18 @@ class StrategyExecutor:
                 strategy.id, strategy.broker_account_name,
             )
             return
-        from src.live._alert_dedup import should_fire
-        if not await should_fire(
-            "orphan_quarantine", str(strategy.id), window_minutes=120
-        ):
-            return
 
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            return
+
+        from src.live._alert_dedup import should_fire
+        if not await should_fire(
+            "orphan_quarantine", str(strategy.id), window_minutes=120
+        ):
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
         msg = (
