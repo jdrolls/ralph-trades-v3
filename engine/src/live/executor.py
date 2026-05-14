@@ -1820,18 +1820,17 @@ class StrategyExecutor:
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
         """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
 
-        V4.1.38 / issue #224: deduped per-instrument via `alert_dedup` so a
-        single IBKR subscription drop affecting 7 instruments doesn't spam
-        7 simultaneous alerts every export tick. 60-min window per instrument.
-        (Roll-up across simultaneously-firing instruments — issue body's "one
-        Telegram, N instruments listed" — is a separate enhancement; this PR
-        stops the per-instrument repeat-fire, not the simultaneous fan-out.)
+        V4.1.38 / issue #224: bar-export dedup is INTENTIONALLY NOT WIRED
+        in this PR. Per-instrument dedup was reverted on the silent-failure
+        review (PR #230) because suppressing N-1 of N concurrent
+        instrument-drop alerts hides the fan-out signal that the operator
+        needs to triage — "4 alerts" vs the real "7 instruments affected"
+        misleads diagnosis. The proper fix is a buffered roll-up emitting
+        ONE Telegram per tick listing all affected instruments; tracked
+        as a follow-up to #224. Until then, accept simultaneous fan-out
+        on the rare event (handful per quarter) rather than ship the worse
+        alternative.
         """
-        from src.live._alert_dedup import should_fire
-        if not await should_fire(
-            "bar_export_short", instrument, window_minutes=60
-        ):
-            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -2404,7 +2403,6 @@ class StrategyExecutor:
         because this method is sync but `acknowledge` is async.
         """
         from sqlalchemy import text
-        from src.live._alert_dedup import acknowledge
 
         strategy.orphan_quarantined_at = None
         if hasattr(self, "_orphan_retry_state"):
@@ -2422,27 +2420,29 @@ class StrategyExecutor:
                 "orphan_clear_persist_failed: strategy_id=%d error=%s",
                 strategy.id, str(e),
             )
-        # Fire-and-forget — `acknowledge` swallows its own errors. If we're
-        # being called from a non-async context (e.g. clear_orphan CLI) and
-        # there's no running loop, fall back to a synchronous DELETE so the
-        # ack still lands.
+        # PR #230 review CRITICAL #3: do the ack DELETE SYNCHRONOUSLY here,
+        # not via asyncio.ensure_future. The fire-and-forget version had a
+        # real race: if _clear_orphan_state was called during shutdown, the
+        # scheduled task could be silently dropped when the loop closed,
+        # leaving a stale dedup row that suppresses the NEXT orphan alert
+        # for up to 120 minutes. Sync DELETE is fast (one round-trip on a
+        # PK-indexed row) and lands deterministically before this method
+        # returns. Errors swallowed — at worst the dedup row times out on
+        # the 120-min boundary anyway.
         try:
-            asyncio.ensure_future(acknowledge("orphan_quarantine", str(strategy.id)))
-        except RuntimeError:
-            try:
-                with get_db() as db:
-                    db.execute(
-                        text(
-                            "DELETE FROM alert_dedup "
-                            "WHERE alert_type = :t AND subject_id = :s"
-                        ),
-                        {"t": "orphan_quarantine", "s": str(strategy.id)},
-                    )
-            except Exception as e:
-                log.warning(
-                    "alert_dedup_acknowledge_sync_fallback_failed: strategy_id=%d error=%s",
-                    strategy.id, str(e),
+            with get_db() as db:
+                db.execute(
+                    text(
+                        "DELETE FROM alert_dedup "
+                        "WHERE alert_type = :t AND subject_id = :s"
+                    ),
+                    {"t": "orphan_quarantine", "s": str(strategy.id)},
                 )
+        except Exception as e:
+            log.warning(
+                "alert_dedup_acknowledge_inline_failed: strategy_id=%d error=%s",
+                strategy.id, str(e),
+            )
 
     async def _execute_crosstrade(
         self, strategy: LiveStrategy, action: str, quantity: int,

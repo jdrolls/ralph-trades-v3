@@ -36,6 +36,19 @@ from __future__ import annotations
 
 import logging
 
+# PR #230 review CRITICAL #1: import sqlalchemy.exc at module top so the
+# narrow exception class is in scope at function-tail except clauses below.
+# Lazy in the same try/except as `text` to keep the helper importable when
+# sqlalchemy isn't available (tests stub it).
+try:
+    from sqlalchemy import exc as sqlalchemy_exc
+except Exception:  # pragma: no cover — sqlalchemy unavailable in some tests
+    class _NoSqlalchemyExc:  # noqa: D401
+        """Shim so `except (sqlalchemy_exc.SQLAlchemyError, ...)` parses."""
+        SQLAlchemyError = type("SQLAlchemyError", (Exception,), {})
+
+    sqlalchemy_exc = _NoSqlalchemyExc()
+
 log = logging.getLogger(__name__)
 
 
@@ -129,9 +142,16 @@ async def should_fire(
                 return True
 
             return False
-    except Exception as e:
-        # Fail OPEN. The alert itself is the recovery signal — losing it
-        # to a dedup-infrastructure outage is worse than a duplicate.
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        # Fail OPEN ONLY on transport / DB errors. The alert itself is
+        # the recovery signal — losing it to a dedup-infra outage is
+        # worse than a duplicate.
+        # PR #230 review CRITICAL #1 (silent-failure-hunter): the prior
+        # blanket `except Exception` mirrored the bug PR #228 just fixed
+        # in `_send_telegram` — programming errors (NameError, TypeError,
+        # KeyError, ImportError) and `asyncio.CancelledError` would all
+        # be swallowed, producing permanent fail-OPEN spam with no stack
+        # trace pointing back to the actual bug. Narrowed.
         log.warning(
             "alert_dedup_should_fire_error: alert_type=%s subject_id=%s error=%s",
             alert_type, subject_id, str(e),
@@ -164,7 +184,10 @@ async def acknowledge(alert_type: str, subject_id: str) -> None:
     try:
         with get_db() as db:
             db.execute(sql, {"alert_type": alert_type, "subject_id": subject_id})
-    except Exception as e:
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        # PR #230 review CRITICAL #1: same narrowing as should_fire above —
+        # transport/DB errors only. Programming errors propagate so dev
+        # sees them.
         log.warning(
             "alert_dedup_acknowledge_error: alert_type=%s subject_id=%s error=%s",
             alert_type, subject_id, str(e),

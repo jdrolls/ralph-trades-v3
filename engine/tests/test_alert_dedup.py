@@ -66,7 +66,12 @@ class _StubDBCtx:
 
     def execute(self, stmt, params=None):
         if _state["raise_on_execute"]:
-            raise RuntimeError("simulated DB outage")
+            # Per PR #230 review CRITICAL #1: simulate a realistic DB-side
+            # exception. The helper's except clause was narrowed to catch
+            # (sqlalchemy.exc.SQLAlchemyError, OSError, ConnectionError);
+            # programming errors (RuntimeError, NameError, etc.) propagate
+            # so tests/dev see them. OSError is the simplest match here.
+            raise OSError("simulated DB outage")
         _state["executed_sqls"].append(stmt.sql)
         _state["executed_params"].append(params)
 
