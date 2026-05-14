@@ -115,6 +115,31 @@ ps aux | grep coordinator | grep -v grep | wc -l
 PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
 ```
 
+## Windows NinjaTrader Host
+
+The Windows machine running NinjaTrader 8 (`ninjatrader-jdr` on Tailscale, 100.70.48.95) has persistent SSH access from both Mac and dora. Default shell over SSH is PowerShell 5.1. Use this for any NinjaScript / addon / NT runtime inspection or fix.
+
+```bash
+# SSH access (PowerShell shell)
+ssh nt-windows
+ssh nt-windows "Get-Process NinjaTrader | Select Id, StartTime"
+ssh nt-windows "Get-ChildItem 'C:\backtests' | Sort LastWriteTime -Descending | Select -First 5"
+
+# Common inspection targets
+#   NT process state         : Get-Process NinjaTrader
+#   NT addon source          : %USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\AddOns\
+#   NT compiled assembly     : %USERPROFILE%\Documents\NinjaTrader 8\bin\Custom\NinjaTrader.Custom.dll
+#   Addon auto-export target : C:\backtests\          (per gotcha #80)
+#   Syncthing-watched folder : %USERPROFILE%\Documents\backtests   (bridged daily by scheduled task, gotcha #89)
+#   Syncthing config XML     : %LOCALAPPDATA%\Syncthing\config.xml
+#   Syncthing REST API       : http://localhost:8384/rest/...
+
+# Scheduled tasks we maintain
+#   CopyDailyNTGridCsv  → daily 15:15 CT, copies grid CSVs into Syncthing-watched folder
+```
+
+Authorized keys live in `C:\ProgramData\ssh\administrators_authorized_keys` (Windows OpenSSH treats Administrators-group accounts specially — keys in `%USERPROFILE%\.ssh\authorized_keys` are silently ignored for admins). Provisioning details + the GitHub-sideload workaround for DISM-stuck hosts are documented in gotcha #89.
+
 ## Critical Gotchas (Inline)
 
 Cross-cutting rules that bite in nearly every session. The full catalog is in [docs/GOTCHAS.md](docs/GOTCHAS.md) — read on demand when working in a specific subsystem. Numbering preserved from the original list so issue/PR references stay aligned.
