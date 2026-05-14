@@ -1576,25 +1576,31 @@ class StrategyExecutor:
     ) -> None:
         """V4.1.28: Per-follower alert + optional auto-flatten with dedup.
 
-        Dedup: 5-min window keyed (strategy_id, follower_account). Auto-flatten
-        is gated by ralph_auto_flatten_follower_divergence (default OFF) and
-        only fires when sim is flat AND follower is non-zero (no-stop risk).
-        Auto-flatten attempts share the same 300s dedup so we never spam
-        closeposition webhooks.
+        Dedup keyed (strategy_id, follower_account). Auto-flatten is gated by
+        ralph_auto_flatten_follower_divergence (default OFF) and only fires
+        when sim is flat AND follower is non-zero (no-stop risk).
+
+        V4.1.38 / issue #224: dedup moved from in-memory 300s window
+        (`_last_follower_alert_sent`) to Postgres-backed `alert_dedup` with a
+        30-minute window. Old behavior re-fired roughly every 5 min for hours
+        on persistent divergence (2026-05-13: 8 identical alerts in 35 min on
+        strategy 56). Auto-flatten attempts share the same dedup key so we
+        never spam closeposition webhooks.
         """
         if not divergences:
             return
 
         from src.config import get_settings
+        from src.live._alert_dedup import should_fire
         settings = get_settings()
         instrument = strategy.live_instrument_id or strategy.instrument_id
-        now_t = _time_mod.monotonic()
 
         for follower, sim_pos, follower_pos in divergences:
-            key = (strategy.id, follower)
-            if now_t - self._last_follower_alert_sent.get(key, 0.0) <= 300:
+            subject_id = f"{strategy.id}:{follower}"
+            if not await should_fire(
+                "follower_divergence", subject_id, window_minutes=30
+            ):
                 continue
-            self._last_follower_alert_sent[key] = now_t
 
             log.warning(
                 "follower_divergence: strategy_id=%d sim=%s follower=%s "
@@ -1812,7 +1818,20 @@ class StrategyExecutor:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
 
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
-        """V4.1.17: Telegram alert when daily bar export has a mid-session gap."""
+        """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
+
+        V4.1.38 / issue #224: deduped per-instrument via `alert_dedup` so a
+        single IBKR subscription drop affecting 7 instruments doesn't spam
+        7 simultaneous alerts every export tick. 60-min window per instrument.
+        (Roll-up across simultaneously-firing instruments — issue body's "one
+        Telegram, N instruments listed" — is a separate enhancement; this PR
+        stops the per-instrument repeat-fire, not the simultaneous fan-out.)
+        """
+        from src.live._alert_dedup import should_fire
+        if not await should_fire(
+            "bar_export_short", instrument, window_minutes=60
+        ):
+            return
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -1837,23 +1856,20 @@ class StrategyExecutor:
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
 
-        V4.1.37 (issue #221): single-shot per orphan event. The post-session
-        sweep used to retry quarantined strategies on a 60s / 5m / 15m / 1h
-        backoff and called this notify path on every failed retry, producing
-        an "ORPHANED POSITION" message blast on every tick. Now we dedup in
-        memory keyed by strategy_id and reset on clear_orphan_state (so a
-        fresh quarantine on the same strategy alerts again).
-
-        Forward-compat note for issue #224: the in-memory _orphan_alerted set
-        is a minimal fix scoped to this orphan path. #224 will replace this
-        with a general (alert_type, entity_id) dedup table — at that point
-        remove _orphan_alerted and route through the new dedup helper.
+        V4.1.38 / issue #224: deduped via Postgres-backed `alert_dedup` so the
+        same orphan-quarantined strategy can only re-alert every 120 minutes.
+        Replaces the in-memory `_orphan_alerted` set introduced in V4.1.37
+        (PR #228) — that was an explicit stopgap with a forward-compat note
+        pointing at #224. Window is 120 min, keyed on strategy_id, and
+        `_clear_orphan_state` calls `acknowledge` so a fresh orphan on the
+        same strategy in the next session re-alerts immediately instead of
+        being suppressed under the prior incident's window.
         """
-        if not hasattr(self, "_orphan_alerted"):
-            self._orphan_alerted: set[int] = set()
-        if strategy.id in self._orphan_alerted:
+        from src.live._alert_dedup import should_fire
+        if not await should_fire(
+            "orphan_quarantine", str(strategy.id), window_minutes=120
+        ):
             return
-        self._orphan_alerted.add(strategy.id)
 
         from src.config import get_settings
         settings = get_settings()
@@ -2379,18 +2395,20 @@ class StrategyExecutor:
         a hand-flatten in NinjaTrader) goes through the clear_orphan CLI
         instead, which adds DB-side verification of broker state.
 
-        V4.1.37 (issue #221): also resets the single-shot alert dedup so a
-        future quarantine on the same strategy fires a fresh "ORPHANED
-        POSITION" alert (otherwise back-to-back orphans on the same id
-        would be silent).
+        V4.1.38 / issue #224: also acknowledges the Postgres-backed orphan
+        dedup row so the NEXT orphan-quarantine on this strategy re-alerts
+        immediately instead of being suppressed under the prior incident's
+        120-min dedup window. This supersedes the V4.1.37 in-memory
+        `_orphan_alerted` set (PR #228) which was an explicit stopgap with
+        a forward-compat note pointing here. Fired as a background task
+        because this method is sync but `acknowledge` is async.
         """
         from sqlalchemy import text
+        from src.live._alert_dedup import acknowledge
 
         strategy.orphan_quarantined_at = None
         if hasattr(self, "_orphan_retry_state"):
             self._orphan_retry_state.pop(strategy.id, None)
-        if hasattr(self, "_orphan_alerted"):
-            self._orphan_alerted.discard(strategy.id)
         if hasattr(self, "_recovery_tasks"):
             self._recovery_tasks.pop(strategy.id, None)
         try:
@@ -2404,6 +2422,27 @@ class StrategyExecutor:
                 "orphan_clear_persist_failed: strategy_id=%d error=%s",
                 strategy.id, str(e),
             )
+        # Fire-and-forget — `acknowledge` swallows its own errors. If we're
+        # being called from a non-async context (e.g. clear_orphan CLI) and
+        # there's no running loop, fall back to a synchronous DELETE so the
+        # ack still lands.
+        try:
+            asyncio.ensure_future(acknowledge("orphan_quarantine", str(strategy.id)))
+        except RuntimeError:
+            try:
+                with get_db() as db:
+                    db.execute(
+                        text(
+                            "DELETE FROM alert_dedup "
+                            "WHERE alert_type = :t AND subject_id = :s"
+                        ),
+                        {"t": "orphan_quarantine", "s": str(strategy.id)},
+                    )
+            except Exception as e:
+                log.warning(
+                    "alert_dedup_acknowledge_sync_fallback_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
 
     async def _execute_crosstrade(
         self, strategy: LiveStrategy, action: str, quantity: int,
