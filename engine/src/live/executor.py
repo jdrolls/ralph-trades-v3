@@ -255,6 +255,24 @@ class StrategyExecutor:
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
         self._last_follower_alert_sent: dict[tuple[int, str], float] = {}
 
+        # V4.1.41 (issue #252 M1): Track (strategy_id, follower_account) pairs
+        # currently in the divergent state so we can call
+        # `_alert_dedup.acknowledge(...)` on transition-to-clear. Without this,
+        # the 30-min `follower_divergence` dedup window lingers after a
+        # divergence resolves and silently suppresses a new unrelated
+        # divergence on the same (strategy, follower) inside that window.
+        self._follower_divergence_active: set[tuple[int, str]] = set()
+
+        # V4.1.41 (issue #252 H3): Per-export-tick buffer for the
+        # bar-export-short rollup. Filled by `_export_daily_bars_per_instrument`
+        # as each instrument's completeness check fails, then flushed once via
+        # `_flush_bar_export_short_rollup` at the end of the tick — a SINGLE
+        # Telegram listing all affected instruments. Per-instrument dedup was
+        # reverted in PR #230 because suppressing N-1 of N concurrent fan-out
+        # alerts hid the fan-out signal operators needed for triage; this is
+        # the proper fix. Empty dict between ticks.
+        self._bar_export_short_pending: dict[str, tuple[object, int]] = {}
+
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
 
@@ -2055,16 +2073,27 @@ class StrategyExecutor:
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
         """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
 
-        V4.1.38 / issue #224: bar-export dedup is INTENTIONALLY NOT WIRED
-        in this PR. Per-instrument dedup was reverted on the silent-failure
-        review (PR #230) because suppressing N-1 of N concurrent
-        instrument-drop alerts hides the fan-out signal that the operator
-        needs to triage — "4 alerts" vs the real "7 instruments affected"
-        misleads diagnosis. The proper fix is a buffered roll-up emitting
-        ONE Telegram per tick listing all affected instruments; tracked
-        as a follow-up to #224. Until then, accept simultaneous fan-out
-        on the rare event (handful per quarter) rather than ship the worse
-        alternative.
+        V4.1.41 / issue #252 H3: this single-instrument formatter remains
+        for backward-compat with unit tests and for any caller that still
+        wants a per-instrument message. The production export path no
+        longer calls it directly — it routes through
+        `_buffer_bar_export_short` + `_flush_bar_export_short_rollup` so
+        the operator receives ONE Telegram per export tick listing every
+        affected instrument (60-min dedup on the combined-list signature
+        keyed `bar_export_short_rollup`). The fan-out signal that
+        per-instrument dedup hid is now preserved; the spam that
+        per-instrument-fire created is gone.
+
+        Background (issue #224 / PR #230 / PR #251 / #252):
+          - PR #228/V4.1.37 added in-memory per-instrument dedup; reverted
+            in PR #230 because suppressing N-1 of N concurrent fan-out
+            alerts hid the fan-out signal operators needed for triage.
+          - Until #252 H3 shipped, the executor accepted simultaneous
+            fan-out (handful per quarter) rather than ship the worse
+            alternative.
+          - #252 H3 adds buffered roll-up: SINGLE Telegram per tick
+            listing all affected instruments, 60-min dedup on the
+            combined-list signature.
         """
         from src.config import get_settings
         settings = get_settings()
@@ -2086,6 +2115,110 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_bar_export_short_failed: %s", str(e))
+
+    def _buffer_bar_export_short(
+        self, instrument: str, last_bar, gap_minutes: int
+    ) -> None:
+        """V4.1.41 / issue #252 H3: buffer one instrument for the rollup.
+
+        Synchronous and cheap — called per failing instrument inside the
+        export-tick loop. The buffer is flushed once at the end of the tick
+        by `_flush_bar_export_short_rollup` (which emits a SINGLE Telegram
+        listing every entry). Last-write-wins on the rare case the same
+        instrument lands twice in one tick — the gap/last-bar values are
+        from the most recent check.
+        """
+        self._bar_export_short_pending[instrument] = (last_bar, gap_minutes)
+
+    async def _flush_bar_export_short_rollup(self) -> None:
+        """V4.1.41 / issue #252 H3: flush the buffered bar-export-short list
+        as ONE Telegram per export tick.
+
+        Dedup:
+          - alert_type = "bar_export_short_rollup" (NEW; orphan-quarantine
+            and follower-divergence keep their existing alert_types).
+          - subject_id = sorted-tuple signature of root symbols (e.g.
+            "ES,NQ,RTY") so a different combination on the next tick is a
+            different dedup key and re-fires.
+          - window_minutes = 60.
+
+        Creds-check FIRST (per #231 M2 doctrine): if Telegram is not
+        configured, the dedup row is NOT mutated. The buffer IS cleared
+        at the end of every flush regardless so the next tick starts
+        fresh — dedup tracks "alerts sent" not "buffers seen".
+
+        Fail-OPEN: if the dedup helper or the Telegram POST fails, the
+        rollup alert is the recovery signal — we log and move on, never
+        crash the export loop.
+        """
+        # Always pop the buffer at the end of the flush, regardless of the
+        # path taken below. Capture-then-clear pattern so the next export
+        # tick starts with a fresh dict even if dedup/Telegram errors out.
+        pending = self._bar_export_short_pending
+        self._bar_export_short_pending = {}
+
+        if not pending:
+            return
+
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            # #231 M2 doctrine: never mutate dedup state for an alert we
+            # cannot send. The next real alert after creds appear would
+            # otherwise be silently suppressed by the dedup row this
+            # no-op wrote.
+            return
+
+        # Sorted root symbols → stable combined-list signature. The list
+        # of affected instruments IS the key — same set next tick is the
+        # same dedup row (suppressed within window); different set is a
+        # different row (re-fires).
+        roots = sorted(inst.split(".")[0] for inst in pending.keys())
+        subject_id = ",".join(roots)
+
+        from src.live._alert_dedup import should_fire
+        if not await should_fire(
+            "bar_export_short_rollup", subject_id, window_minutes=60
+        ):
+            log.info(
+                "bar_export_short_rollup_suppressed: instruments=%s "
+                "reason=dedup_window_active",
+                subject_id,
+            )
+            return
+
+        # Build the per-instrument list. Sorted alphabetically by root so
+        # the order is stable across ticks (helps operator triage).
+        lines = []
+        for instrument in sorted(pending.keys(), key=lambda i: i.split(".")[0]):
+            last_bar, gap_minutes = pending[instrument]
+            root = instrument.split(".")[0]
+            lines.append(f"• <b>{root}</b> — last bar {last_bar} UTC, gap {gap_minutes}m")
+
+        count = len(pending)
+        plural = "s" if count != 1 else ""
+        msg = (
+            f"⚠️ <b>Ralph Bar Export Short: {count} instrument{plural}</b>\n\n"
+            + "\n".join(lines)
+            + "\n\nPost-session audits will have a hole.\n"
+            + "Check IBKR logs for subscription drop."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url,
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                )
+        except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
+            # Narrow except per PR #230 review CRITICAL #1 — programming
+            # errors propagate. Transport-level failures are logged and
+            # swallowed (alert IS the recovery signal; one missed Telegram
+            # is preferable to crashing the export loop).
+            log.warning("telegram_bar_export_short_rollup_failed: %s", str(e))
 
     async def _notify_flatten_failure(self, strategy: LiveStrategy, instrument: str) -> None:
         """V4.1.2: Telegram alert when session flatten fails after retries.
@@ -3471,18 +3604,99 @@ class StrategyExecutor:
         contains a 3s anti-flap reconfirm) and routes results through
         _handle_follower_divergences for dedup + alert + optional auto-flatten.
         Errors swallowed — never raise into the executor.
+
+        V4.1.41 / issue #252 M1: routes through
+        `_check_and_track_follower_divergences` so a (strategy, follower) pair
+        that transitions back to clear has its dedup row acknowledged —
+        otherwise the 30-min `follower_divergence` window lingers and the
+        next unrelated divergence on the same key is silently suppressed.
         """
         for delay in (5.0, 10.0):  # absolute T+5s, then T+15s
             try:
                 await asyncio.sleep(delay)
-                divergences = await self._check_follower_divergence(strategy)
-                if divergences:
-                    await self._handle_follower_divergences(strategy, divergences)
+                await self._check_and_track_follower_divergences(strategy)
             except Exception as e:
                 log.warning(
                     "post_bracket_follower_check_error: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
+
+    async def _check_and_track_follower_divergences(
+        self, strategy: "LiveStrategy"
+    ) -> None:
+        """V4.1.41 / issue #252 M1: wrap divergence check + handle + ack-on-resolve.
+
+        Three states per (strategy.id, follower) pair, tracked across calls
+        via `_follower_divergence_active`:
+
+          1. Was-clear, still-clear  → no-op
+          2. Was-clear, now-divergent → add to tracker, handle via existing
+             `_handle_follower_divergences` (dedup-then-alert)
+          3. Was-divergent, now-clear → call
+             `_alert_dedup.acknowledge("follower_divergence", "{sid}:{follower}")`
+             so a fresh divergence on the same key inside the 30-min window
+             starts fresh instead of being suppressed under the old dedup row
+
+        Errors during the divergence check itself propagate to the caller
+        (existing behavior). Errors during acknowledge are swallowed by the
+        dedup helper's fail-OPEN posture.
+        """
+        if not strategy.follower_accounts or self.broker != "crosstrade":
+            # No-op + cheap guard. Important: also clean up any stale active
+            # tracker entries (e.g. the strategy lost its follower_accounts
+            # between calls).
+            self._follower_divergence_active = {
+                key
+                for key in self._follower_divergence_active
+                if key[0] != strategy.id
+            }
+            return
+
+        divergences = await self._check_follower_divergence(strategy)
+        # The set of follower accounts currently divergent for this strategy.
+        now_divergent_followers = {follower for follower, _, _ in divergences}
+
+        # Pairs that WERE divergent for this strategy on the prior check.
+        was_divergent_followers = {
+            key[1]
+            for key in self._follower_divergence_active
+            if key[0] == strategy.id
+        }
+
+        # Transition-to-clear: in was_divergent but not in now_divergent.
+        resolved_followers = was_divergent_followers - now_divergent_followers
+        if resolved_followers:
+            from src.live._alert_dedup import acknowledge
+            for follower in resolved_followers:
+                subject_id = f"{strategy.id}:{follower}"
+                log.info(
+                    "follower_divergence_resolved: strategy_id=%d follower=%s "
+                    "instrument=%s — acknowledging dedup row",
+                    strategy.id, follower,
+                    strategy.live_instrument_id or strategy.instrument_id,
+                )
+                try:
+                    await acknowledge("follower_divergence", subject_id)
+                except Exception as e:  # pragma: no cover — defensive
+                    # The acknowledge helper already fails open on DB errors;
+                    # this is a belt-and-suspenders catch for genuinely
+                    # unexpected failures so the tracker still updates and
+                    # we don't repeat the ack on the next tick.
+                    log.warning(
+                        "follower_divergence_ack_error: strategy_id=%d "
+                        "follower=%s error=%s",
+                        strategy.id, follower, str(e),
+                    )
+                self._follower_divergence_active.discard((strategy.id, follower))
+
+        # Add now-divergent pairs to the tracker (set semantics — re-add is
+        # idempotent). Existing dedup logic inside _handle_follower_divergences
+        # handles the alert side; we just track presence here.
+        for follower in now_divergent_followers:
+            self._follower_divergence_active.add((strategy.id, follower))
+
+        if divergences:
+            await self._handle_follower_divergences(strategy, divergences)
 
     def _try_nt_execution_recovery(self, pending: dict) -> bool:
         """V4.1.18: NT-execution-backed fill recovery for fast-SL race misses.
@@ -4283,13 +4497,17 @@ class StrategyExecutor:
         # _check_follower_divergence skips strategies without followers, so
         # the additional CT calls only fire for the (currently 6) prop-firm
         # accounts. Errors are caught inside the helper.
+        #
+        # V4.1.41 / issue #252 M1: route through
+        # `_check_and_track_follower_divergences` so transitions-to-clear
+        # ack the dedup row and the next unrelated divergence on the same
+        # (strategy, follower) inside the 30-min window is not silently
+        # suppressed.
         for strategy in self.strategies:
             if not strategy.follower_accounts:
                 continue
             try:
-                divergences = await self._check_follower_divergence(strategy)
-                if divergences:
-                    await self._handle_follower_divergences(strategy, divergences)
+                await self._check_and_track_follower_divergences(strategy)
             except Exception as e:
                 log.warning(
                     "follower_reconcile_error: strategy_id=%d error=%s",
@@ -4335,6 +4553,133 @@ class StrategyExecutor:
             # which the asyncio loop may swallow inside a Task.
             os._exit(1)
 
+    async def _probe_alert_dedup_table(self) -> None:
+        """V4.1.41 / issue #252 M3: startup probe for the `alert_dedup` table.
+
+        The dedup helper at `engine/src/live/_alert_dedup.py` fails OPEN if
+        the table is missing — better duplicate than drop, the alert IS the
+        recovery signal. But fail-OPEN means a missed migration silently
+        degrades to permanent spam (the very thing #224 / V4.1.38 fixed).
+        There is no loud signal during the deploy gap.
+
+        This probe runs once at executor startup and emits:
+          - log.error("MIGRATION_MISSING_alert_dedup") — NOT warning, because
+            the operator needs the migration applied loudly. Logged at error
+            so it pops in `journalctl -u ralph-live -p err`.
+          - one-shot Telegram if creds are present (creds-check FIRST per
+            #231 M2 doctrine — we do NOT mutate alert_dedup state here even
+            though that's the table we're probing; the probe is a pure SELECT).
+
+        Probe SQL is intentionally cheap: `SELECT 1 FROM alert_dedup LIMIT 1`.
+        Any SQLAlchemy/Postgres exception that names the table as missing is
+        treated as "migration not applied". Other failures (transient network,
+        auth) are logged and treated as a probe inconclusive — we do NOT
+        page Telegram in that case to avoid false alarms on flaky DB
+        connectivity. The dedup helper's own fail-OPEN logging already
+        surfaces transport errors on every alert attempt.
+        """
+        from sqlalchemy import text
+        from sqlalchemy import exc as sqlalchemy_exc
+        try:
+            from src.database.connection import get_async_db
+        except (ImportError, AttributeError) as e:  # pragma: no cover — defensive
+            log.warning(
+                "alert_dedup_probe_import_failed: error=%s — skipping migration probe",
+                str(e),
+            )
+            return
+
+        sql = text("SELECT 1 FROM alert_dedup LIMIT 1")
+
+        try:
+            async with get_async_db() as db:
+                await db.execute(sql)
+            log.info("alert_dedup_probe_ok: alert_dedup table exists")
+            return
+        except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+            # Narrow except per PR #230 review CRITICAL #1 — mirrors the
+            # exception posture in `_alert_dedup.should_fire` and
+            # `_alert_dedup.acknowledge`. Programming errors (NameError,
+            # TypeError, AttributeError) propagate so dev sees them;
+            # transport/DB errors are inspected for the missing-table
+            # signal below.
+            #
+            # Distinguish "table missing" (migration gap) from transient
+            # transport errors. ProgrammingError with 'UndefinedTableError'
+            # / 'relation "alert_dedup" does not exist' is the migration
+            # gap. Anything else gets a warning-level log and no Telegram.
+            err_str = str(e).lower()
+            is_missing_table = (
+                'relation "alert_dedup" does not exist' in err_str
+                or "undefinedtable" in err_str
+                or "no such table" in err_str
+            )
+            if not is_missing_table:
+                log.warning(
+                    "alert_dedup_probe_inconclusive: error=%s — "
+                    "migration status unknown, dedup helper will fail-OPEN",
+                    str(e),
+                )
+                return
+
+            # Migration gap — loud signal.
+            log.error(
+                "MIGRATION_MISSING_alert_dedup: alert_dedup table not found. "
+                "Apply scripts/migrate_v4-1-38_alert_dedup.sql before relying "
+                "on Telegram alert dedup. Helper will fail-OPEN until then "
+                "(every orphan_quarantine / follower_divergence / "
+                "bar_export_short_rollup alert will re-fire on its window "
+                "instead of being deduped)."
+            )
+
+            # One-shot Telegram if creds present. Creds-check FIRST per
+            # #231 M2 doctrine — even though the alert_dedup table is the
+            # subject here (not a dedup row we'd mutate), we still respect
+            # the "no silent state changes when creds missing" rule.
+            try:
+                from src.config import get_settings
+                settings = get_settings()
+                token = getattr(settings, "telegram_bot_token", None)
+                chat_id = getattr(settings, "telegram_chat_id", None)
+            except (ImportError, AttributeError) as cfg_e:  # pragma: no cover — defensive
+                # Narrow except — `from src.config import get_settings`
+                # can fail with ImportError under test stubbing or a
+                # genuine broken install; pydantic-settings validation
+                # surfaces as ValidationError which is its own type but
+                # is structurally an AttributeError-shaped failure for
+                # our purposes here. Anything wider would mask programming
+                # errors.
+                log.warning(
+                    "alert_dedup_probe_creds_check_failed: %s", str(cfg_e)
+                )
+                return
+            if not token or not chat_id:
+                return
+
+            msg = (
+                "\U0001f6a8 <b>Ralph MIGRATION MISSING: alert_dedup</b>\n\n"
+                "The <code>alert_dedup</code> table is not present in the "
+                "Postgres database. The dedup helper is failing OPEN — every "
+                "orphan_quarantine / follower_divergence / "
+                "bar_export_short_rollup alert will re-fire on its window "
+                "with no suppression.\n\n"
+                "Apply <code>scripts/migrate_v4-1-38_alert_dedup.sql</code> "
+                "and restart <code>ralph-live</code>."
+            )
+            url = f"https://api.telegram.org/bot{token}/sendMessage"
+            try:
+                import httpx
+                async with httpx.AsyncClient(timeout=10) as client:
+                    await client.post(
+                        url,
+                        json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"},
+                    )
+            except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as tg_e:
+                # Narrow except per PR #230 review — transport-level only.
+                log.warning(
+                    "alert_dedup_probe_telegram_failed: %s", str(tg_e)
+                )
+
     async def run(self) -> None:
         """Main execution loop."""
         self.running = True
@@ -4345,6 +4690,14 @@ class StrategyExecutor:
             loop.add_signal_handler(
                 sig, lambda s=sig: asyncio.create_task(self._graceful_shutdown(s))
             )
+
+        # V4.1.41 / issue #252 M3: probe alert_dedup table at startup.
+        # Fail-OPEN dedup helper silently degrades to permanent spam if the
+        # migration was never applied; the probe surfaces that gap with a
+        # log.error + one-shot Telegram instead of a quiet deploy. Runs
+        # before load_strategies so the failure mode is loud even on a
+        # zero-strategy environment.
+        await self._probe_alert_dedup_table()
 
         await self.load_strategies()
 
@@ -5076,7 +5429,13 @@ class StrategyExecutor:
                     if not bars.empty:
                         last_bar = bars.index.max()
 
-                # Final completeness assertion — log + alert if still short.
+                # Final completeness assertion — log + buffer for rollup if still short.
+                # V4.1.41 / issue #252 H3: route through the per-tick rollup
+                # buffer instead of firing an immediate per-instrument
+                # Telegram. The buffer is flushed once at the end of this
+                # export-tick by `_flush_bar_export_short_rollup` — ONE
+                # Telegram listing all affected instruments, 60-min dedup on
+                # the combined-list signature.
                 if last_bar < completeness_threshold:
                     gap_minutes = int((session_end_utc - last_bar).total_seconds() / 60)
                     log.warning(
@@ -5084,9 +5443,7 @@ class StrategyExecutor:
                         "expected_end=%s gap_minutes=%d",
                         instrument_id, last_bar, session_end_utc, gap_minutes,
                     )
-                    asyncio.ensure_future(
-                        self._notify_bar_export_short(instrument_id, last_bar, gap_minutes)
-                    )
+                    self._buffer_bar_export_short(instrument_id, last_bar, gap_minutes)
 
                 symbol = instrument_id.split(".")[0]
                 filepath = export_dir / f"{today_str}_{symbol}.parquet"
@@ -5105,6 +5462,13 @@ class StrategyExecutor:
                 "daily_bars_exported: count=%d symbols=%s date=%s path=%s",
                 len(exported_now), ",".join(sorted(exported_now)), today_str, str(export_dir),
             )
+
+        # V4.1.41 / issue #252 H3: flush the per-tick bar-export-short buffer.
+        # Emits at most ONE Telegram per export tick listing all affected
+        # instruments; no-op if nothing got buffered. Schedule rather than
+        # await so the export loop never blocks on Telegram I/O.
+        if self._bar_export_short_pending:
+            asyncio.ensure_future(self._flush_bar_export_short_rollup())
 
     async def _watchdog_loop(self) -> None:
         """V4.1.4: Independent heartbeat + watchdog task.
