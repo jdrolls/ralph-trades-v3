@@ -1,0 +1,14 @@
+[Unit]
+Description=Ralph IBKR Backfill Silent-Failure Watchdog Timer (issue #223)
+
+[Timer]
+# Daily at 15:00 UTC — after pre-market check (12:30) and prop-farm-balance
+# (13:30), well before post-close prop-farm-balance (20:05) and weekend refresh
+# (22:00 Fri / 22:30 Sun). Does NOT collide with any other ralph-* timer.
+# Watchdog fires only if the IBKR backfill pipeline has been silent > 3 days
+# (issue #223). Single Telegram per outage; clears on cache freshness recovery.
+OnCalendar=*-*-* 15:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
