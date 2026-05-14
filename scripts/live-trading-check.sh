@@ -564,6 +564,65 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 7 ==========
 
+    # ========== Gate 8: Silent-strategy detection (issue #222) ==========
+    # PROBLEM: A live_strategy can be is_enabled=true but never produce a
+    # signal — last_signal_time stays NULL forever. Root cause for issue #222:
+    # the IBKR market-data subscription for the strategy's instrument silently
+    # failed (or was never attempted) and the executor's signal generator
+    # short-circuits every tick on `md_feed.is_ready() == False`. The
+    # strategy looks "live" in the dashboard but has been paying its
+    # account-rent in silence for 12-15 days (strategy 93 on SimCT-Tradeify-1
+    # was the canary; the Tradeify eval paid for 12 days of zero activity).
+    #
+    # GATE: every is_enabled=true strategy that's been enabled for >3 days
+    # must have signaled within the last 5 days. Anything older is
+    # silent-since-deployment and blocks session-open as a HARD CRITICAL.
+    #
+    # The `ls.created_at < NOW() - INTERVAL '3 days'` clause excludes
+    # strategies that were just enabled and haven't had time to signal —
+    # those are caught by Gate 3's "redeploy without warmup" WARN.
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gate 7): a
+    # monitoring gate that returns "all clear" on DB outage is exactly the
+    # silent-failure class we're trying to surface.
+    GATE8_PSQL_RC=0
+    SILENT_STRATEGIES_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id,
+                sa.name,
+                w.instrument_id,
+                w.strategy_type_id,
+                COALESCE((EXTRACT(EPOCH FROM (NOW() - ls.last_signal_time))::int / 86400)::text, 'NEVER') AS days_silent,
+                (EXTRACT(EPOCH FROM (NOW() - ls.created_at))::int / 86400) AS days_since_create
+         FROM live_strategies ls
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         JOIN winners w ON w.id = ls.winner_id
+         WHERE ls.is_enabled = TRUE
+           AND sa.is_active = TRUE
+           AND (ls.last_signal_time IS NULL
+                OR ls.last_signal_time < NOW() - INTERVAL '5 days')
+           AND ls.created_at < NOW() - INTERVAL '3 days'
+         ORDER BY ls.id" 2>&1) || GATE8_PSQL_RC=$?
+
+    if (( GATE8_PSQL_RC != 0 )); then
+        log_critical "GATE_8" \
+            "psql query for silent strategies failed (rc=$GATE8_PSQL_RC). Cannot verify strategy signal liveness — refusing to pass."
+    else
+        SILENT_STRATEGIES=$(echo "$SILENT_STRATEGIES_RAW" | grep -v '^$' || true)
+        if [[ -n "$SILENT_STRATEGIES" ]]; then
+            SILENT_COUNT=$(echo "$SILENT_STRATEGIES" | wc -l | tr -d ' ')
+            # Format: "id=79 sim=SimRalph-1 NQ.v.0/bb_squeeze silent=15d; id=93 ..."
+            SILENT_DETAIL=$(echo "$SILENT_STRATEGIES" | awk -F'|' '{
+                days = ($5 == "NEVER") ? "NEVER" : $5"d"
+                printf "id=%s sim=%s %s/%s silent=%s; ", $1, $2, $3, $4, days
+            }' | sed 's/; $//')
+            log_critical "GATE_8" \
+                "${SILENT_COUNT} enabled live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
+        else
+            echo "Gate 8 OK: 0 silent-since-deployment strategies"
+        fi
+    fi
+    # ========== End Gate 8 ==========
+
 fi  # end pre-market gates
 
 
