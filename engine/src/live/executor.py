@@ -257,7 +257,7 @@ class StrategyExecutor:
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
                            ls.max_drawdown, ls.session_start, ls.session_end,
                            ls.trading_days, ls.current_position, ls.daily_pnl,
-                           ls.total_pnl, ls.last_trade_date, i.point_value,
+                           ls.total_pnl, ls.last_signal_time, ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
                            ls.orphan_quarantined_at,
                            -- V4.1.28 (issue #102): list of copy-trade follower account_names
@@ -364,6 +364,20 @@ class StrategyExecutor:
                 current_position=row.current_position or 0,
                 daily_pnl=daily_pnl,
                 total_pnl=float(row.total_pnl or 0),
+                # V4.1.40 (issue #236): hydrate last_signal_time from DB so that
+                # reload (every 60s when fingerprint changes) and process restart
+                # do NOT wipe accumulated signal-time history. Prior bug:
+                # load_strategies omitted this column from the SELECT, so the
+                # LiveStrategy dataclass default of None was carried into memory.
+                # The very next _save_strategy_state call (fill check, position
+                # close, P&L update — all of which fire before a fresh signal in
+                # the new process) overwrote DB last_signal_time to NULL.
+                # Result: Gate 8 silent-since-deployment detector false-positive
+                # fired daily on every actively-trading strategy.
+                last_signal_time=row.last_signal_time,
+                # V3.0+: last_trade_date is also persisted across restart so daily
+                # PnL reset logic above can compare against the right date.
+                last_trade_date=row.last_trade_date,
                 orphan_quarantined_at=row.orphan_quarantined_at,
                 # V4.1.28 (issue #102): copy-trade followers for divergence detection
                 follower_accounts=list(row.follower_accounts or []),
