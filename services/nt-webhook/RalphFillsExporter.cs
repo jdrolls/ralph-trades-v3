@@ -47,6 +47,9 @@ namespace NinjaTrader.NinjaScript.AddOns
     public class RalphFillsExporter : AddOnBase
     {
         // ── Configuration ──────────────────────────────────────────────────────
+        // Bump ADDON_VERSION on every recompile so the deploy step can visually
+        // confirm the new DLL loaded (look for the version string in NT Output).
+        private const string ADDON_VERSION   = "v2026-05-13-issue220";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
@@ -139,7 +142,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // Do NOT enumerate Account.All here — it races with NT's account init thread
                 // and causes "Object reference not set to an instance of an object" NRE on startup.
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
-                Log("Configure complete — waiting for accounts");
+                Log($"Configure complete version={ADDON_VERSION} grid_export_dir=C:\\backtests — waiting for accounts");
             }
             else if (State == State.Active)
             {
@@ -523,7 +526,7 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             _lastGridExportDateEt = sessionDateEt;  // mark done AFTER successful write
-            Log($"GRID_EXPORT_DONE file={filename} rows={rowCount} session_date={sessionDateEt:yyyy-MM-dd}");
+            Log($"GRID_EXPORT_DONE file={filename} rows={rowCount} session_date={sessionDateEt:yyyy-MM-dd} dir=C:\\backtests version={ADDON_VERSION}");
         }
 
         private void EnsureBacktestsDir()
