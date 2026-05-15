@@ -333,12 +333,25 @@ function fetchBenchRowDetails(ids: number[]): Map<number, BenchRowLite> {
   const safe = ids.filter((n) => Number.isInteger(n) && n > 0);
   if (safe.length === 0) return out;
   const idList = safe.join(',');
+  // R6 Cato HIGH 1 hot-fix (2026-05-15):
+  //   - winners.winner_name does NOT exist on dora — use winners.name AS winner_name
+  //   - forward_test_bench.phase does NOT exist — derive via CASE on graduated_*_at
+  //     (mirrors refresh_bench.ts:1112-1117 derivation)
+  //   - forward_test_bench.live_strategy_id does NOT exist — JOIN via
+  //     live_strategies.sim_account_id = b.sim_account_id AND ls.role = 'bench'
+  //
+  // Same blind-spot family as feedback_schema_column_existence_vs_population.md.
+  // schema_conformance.test.ts widened (separate commit) to scan this file too.
   const sql = `
     SELECT
       b.id AS bench_row_id,
       b.firm AS firm,
-      w.winner_name AS winner_name,
-      b.phase AS phase,
+      w.name AS winner_name,
+      CASE
+        WHEN b.graduated_pa_at   IS NOT NULL THEN 'pa'
+        WHEN b.graduated_eval_at IS NOT NULL THEN 'eval'
+        ELSE 'eval'
+      END AS phase,
       b.backtest_expectancy_per_trade AS backtest_expectancy_per_trade,
       CASE
         WHEN b.sim_trade_count > 0 AND ls.total_pnl IS NOT NULL
@@ -351,7 +364,9 @@ function fetchBenchRowDetails(ids: number[]): Map<number, BenchRowLite> {
       to_char(b.retired_at, 'YYYY-MM-DD"T"HH24:MI:SSZ') AS retired_at
     FROM forward_test_bench b
     LEFT JOIN winners w ON w.id = b.winner_id
-    LEFT JOIN live_strategies ls ON ls.id = b.live_strategy_id
+    LEFT JOIN live_strategies ls
+      ON ls.sim_account_id = b.sim_account_id
+     AND ls.role = 'bench'
     WHERE b.id IN (${idList})
   `;
   const rows = psqlOnDora(sql) as BenchRowLite[];

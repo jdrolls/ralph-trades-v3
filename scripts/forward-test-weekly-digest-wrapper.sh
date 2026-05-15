@@ -27,13 +27,45 @@ BUN_BIN="${BUN_BIN:-/home/administrator/.bun/bin/bun}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# R6 Cato MEDIUM 2 hot-fix (2026-05-15):
+# Distinguish 4 failure modes (no creds vs garbage creds vs rate-limit vs network).
+# Without this, a placeholder TELEGRAM_BOT_TOKEN like "your_bot_token_here"
+# returns 401 from Telegram and the wrapper silently reports OK — the
+# operator never learns that F7 is broken on dora until they go looking.
+# Captures HTTP status via curl -w; logs non-2xx to stderr (wrapper continues
+# so STARTING/FAILED flow still works; observability layer becomes journalctl).
 send_tg() {
-    [ -z "${TELEGRAM_BOT_TOKEN}" ] && return 0
-    [ -z "${TELEGRAM_CHAT_ID}"  ] && return 0
-    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ "${TELEGRAM_BOT_TOKEN}" = "your_bot_token_here" ]; then
+        echo "[forward-test-weekly-digest] WARN: TELEGRAM_BOT_TOKEN empty or placeholder — Telegram silenced (FU-2026-05-DORA-TELEGRAM-CREDS)" >&2
+        return 0
+    fi
+    if [ -z "${TELEGRAM_CHAT_ID}" ] || [ "${TELEGRAM_CHAT_ID}" = "your_chat_id_here" ]; then
+        echo "[forward-test-weekly-digest] WARN: TELEGRAM_CHAT_ID empty or placeholder — Telegram silenced" >&2
+        return 0
+    fi
+    local http_status
+    http_status="$(curl -s -o /dev/null -w '%{http_code}' \
+        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
         -d "chat_id=${TELEGRAM_CHAT_ID}" \
         --data-urlencode "text=$1" \
-        >/dev/null || true
+        || echo "000")"
+    case "${http_status}" in
+        2*)
+            : # success
+            ;;
+        000)
+            echo "[forward-test-weekly-digest] ERROR: Telegram POST network failure (curl exit non-zero)" >&2
+            ;;
+        401|403)
+            echo "[forward-test-weekly-digest] ERROR: Telegram POST ${http_status} — credential rejected (token wrong or chat_id mismatch)" >&2
+            ;;
+        429)
+            echo "[forward-test-weekly-digest] ERROR: Telegram POST 429 — rate limited" >&2
+            ;;
+        *)
+            echo "[forward-test-weekly-digest] ERROR: Telegram POST status ${http_status}" >&2
+            ;;
+    esac
 }
 
 send_tg "🪑 forward-test-weekly-digest STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
