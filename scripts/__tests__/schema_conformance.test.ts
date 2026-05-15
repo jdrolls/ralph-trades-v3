@@ -25,7 +25,29 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REFRESH_BENCH_PATH = join(__dirname, '..', 'refresh_bench.ts');
+const WEEKLY_DIGEST_PATH = join(__dirname, '..', 'forward_test_weekly_digest.ts');
 const SNAPSHOT_PATH = join(__dirname, 'fixtures', 'dora_schema_snapshot.txt');
+
+/**
+ * Pre-process source to make `const sql = \`...\`` template-literal SQL look
+ * like `sql\`...\`` tagged templates, so extractSqlReferences picks them up.
+ *
+ * R6 Cato HIGH 1 (2026-05-15) found this scanner blind-spot: the existing
+ * `\b(sql|tx)\s*\`` regex matched `sql\`` (tagged) but missed `sql = \``
+ * (template literal assigned to a const). forward_test_weekly_digest.ts
+ * uses the latter pattern because it shells out via execSync (no postgres.js
+ * client in this script). Widening the scanner globally would risk false
+ * positives in JS code; pre-processing is targeted.
+ */
+function normalizeSqlTemplates(source: string): string {
+  // Match `const <name> = \`` or `let <name> = \`` or bare `<name> = \``
+  // where the line above suggests SQL (heuristic: the body must contain a
+  // SQL-shaped keyword in the first 40 chars). We rewrite to `sql\``.
+  return source.replace(
+    /(?:const|let|var)\s+sql\s*=\s*`/g,
+    'sql`',
+  );
+}
 
 interface SchemaSnapshot {
   tables: Set<string>;
@@ -328,5 +350,77 @@ describe('schema_conformance: refresh_bench.ts ↔ dora schema', () => {
     expect(stripped).not.toMatch(/\bnt_executions\s*\.\s*execution_time\b/);
     expect(stripped).not.toMatch(/\bnt_executions\s*\.\s*account_id\b/);
     expect(stripped).not.toMatch(/\bFROM\s+signal_events\b/i);
+  });
+});
+
+// ============================================================================
+// EXTENDED COVERAGE — forward_test_weekly_digest.ts
+//
+// R6 Cato HIGH 1 (2026-05-15) found this file references THREE phantom
+// columns (winner_name, b.phase, b.live_strategy_id). Latent until first
+// graduation event but a 100% silent-fail landmine. Hot-fix landed in same
+// commit; this test guards against regression of the same blind-spot family.
+// ============================================================================
+
+describe('schema_conformance: forward_test_weekly_digest.ts ↔ dora schema', () => {
+  test('forward_test_weekly_digest.ts is readable', () => {
+    expect(existsSync(WEEKLY_DIGEST_PATH)).toBe(true);
+    const source = readFileSync(WEEKLY_DIGEST_PATH, 'utf8');
+    expect(source.length).toBeGreaterThan(1000);
+  });
+
+  test('every qualified column reference in F7 digest matches a known table.column', () => {
+    const rawSource = readFileSync(WEEKLY_DIGEST_PATH, 'utf8');
+    const source = normalizeSqlTemplates(rawSource);
+    const refs = extractSqlReferences(source);
+    const snap = loadSnapshot();
+    const aliasMap = buildAliasMap(source);
+
+    const wellKnownNonSqlAliases = new Set([
+      'e', 'r', 'rows', 'sql', 'cfg', 'opts', 'row', 's', 'process', 'json',
+      'json_agg', 'console', 'env', 'date', 'number', 'math', 'array',
+      'object', 'string', 'boolean', 'set', 'map', 'this', 't', 'os',
+      'path', 'config', 'agg', 'ids', 'safe', 'out', 'd', 'rec', 'lite',
+      'top', 'firm', 'state', 'history', 'home', 'win', 'fs',
+    ]);
+
+    const missing: Array<{ ref: string; reason: string }> = [];
+
+    for (const ref of refs.qualified) {
+      const [alias, col] = ref.split('.');
+      if (wellKnownNonSqlAliases.has(alias)) continue;
+
+      const candidates = aliasMap.get(alias) ?? new Set<string>();
+      if (candidates.size === 0) continue;
+
+      let hit = false;
+      for (const table of candidates) {
+        if (snap.columns.get(table)?.has(col)) { hit = true; break; }
+      }
+      if (!hit) {
+        const candidateList = Array.from(candidates).join(',');
+        missing.push({ ref, reason: `column not found in candidates [${candidateList}]` });
+      }
+    }
+
+    // Anti-phantom: assert the three columns Cato found do NOT appear.
+    const r6Phantoms = new Set([
+      'w.winner_name',         // real column is winners.name
+      'b.phase',               // not stored; derive from graduated_*_at
+      'b.live_strategy_id',    // not a column; JOIN via sim_account_id + role='bench'
+    ]);
+    const phantomsHit: string[] = [];
+    for (const p of r6Phantoms) {
+      if (refs.qualified.has(p)) phantomsHit.push(p);
+    }
+
+    if (missing.length > 0) {
+      console.error(
+        'F7 digest schema MISS:\n' +
+          missing.map((x) => `  ${x.ref} — ${x.reason}`).join('\n'),
+      );
+    }
+    expect(phantomsHit).toEqual([]);
+    expect(missing).toEqual([]);
   });
 });

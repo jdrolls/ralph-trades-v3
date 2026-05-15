@@ -24,6 +24,7 @@ import riskRouter from './routes/risk';
 import healthRouter from './routes/health';
 import scalingRouter from './routes/scaling';
 import homeRouter from './routes/home';
+import forwardTestRouter from './routes/forward-test';
 
 const app = new Hono();
 
@@ -49,6 +50,7 @@ app.route('/', learningRouter);
 app.route('/', riskRouter);
 app.route('/', scalingRouter);
 app.route('/', homeRouter);
+app.route('/', forwardTestRouter);
 
 const port = parseInt(process.env.PORT || '4000');
 
