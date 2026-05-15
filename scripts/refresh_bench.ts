@@ -546,16 +546,18 @@ async function assertNotLiveOnRealAccount(sql: Sql, simAccountId: number, benchR
  * skips this row and continues to the next.
  */
 async function assertFlatMaster(sql: Sql, simAccountId: number): Promise<{ deferred: boolean; reason?: string }> {
-  const rows = await sql<{ live_strategy_id: number; instrument_id: string }[]>`
-    SELECT lp.live_strategy_id, lp.instrument_id
+  // Schema-reality fix 2026-05-15: live_positions has `contract_symbol`, not `instrument_id`.
+  // Open-position check is `closed_at IS NULL`, not `is_flat = false` (phantom column).
+  const rows = await sql<{ live_strategy_id: number; contract_symbol: string }[]>`
+    SELECT lp.live_strategy_id, lp.contract_symbol
     FROM live_positions lp
     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
     WHERE ls.sim_account_id = ${simAccountId}
-      AND lp.is_flat = false
+      AND lp.closed_at IS NULL
     LIMIT 1
   `;
   if (rows.length > 0) {
-    return { deferred: true, reason: `open_position live_strategy_id=${rows[0].live_strategy_id} instrument=${rows[0].instrument_id}` };
+    return { deferred: true, reason: `open_position live_strategy_id=${rows[0].live_strategy_id} contract=${rows[0].contract_symbol}` };
   }
   return { deferred: false };
 }
@@ -921,8 +923,14 @@ async function retirePredicate(
 //     SELECT 1 FROM live_positions lp
 //     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
 //     WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-//       AND lp.is_flat = false
+//       AND lp.closed_at IS NULL
 //   )
+//
+// SCHEMA-REALITY NOTE (2026-05-15, issue #259):
+// PRD §9 L992 documents this clause as `lp.is_flat = false` — that is a PHANTOM.
+// `live_positions` has no `is_flat` column on dora prod. The open-position
+// check is `closed_at IS NULL` (a row is open until it's closed_at-stamped).
+// Code is canonical; PRD §9 must be edited to match.
 
 async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
   // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
@@ -942,7 +950,7 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
@@ -965,7 +973,7 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ ben
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id, false AS was_graduated
@@ -985,7 +993,7 @@ async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ be
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
@@ -1006,7 +1014,7 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ ben
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
@@ -1327,7 +1335,7 @@ async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ benc
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id
@@ -1355,7 +1363,7 @@ async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND lp.is_flat = false
+                AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id
