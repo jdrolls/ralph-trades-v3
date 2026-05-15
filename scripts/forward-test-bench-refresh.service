@@ -1,0 +1,18 @@
+[Unit]
+Description=Ralph V5.2 Forward-Test Bench Refresh
+After=network.target postgresql.service
+# Source spec: docs/forward-testing/PRD.md §7.4
+# DO NOT enable on dora until F2 (scripts/refresh_bench.ts) is shipped and dry-run verified.
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+# Wrapper script applies gotcha #81 pattern (EXIT_CODE=0; cmd || EXIT_CODE=$?)
+# so a non-zero exit from refresh_bench.ts produces a FAILED Telegram alert
+# (ISC-51 of design ISA — silent cron failure is the worst mode).
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/forward-test-bench-refresh-wrapper.sh
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=default.target

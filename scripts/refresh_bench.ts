@@ -1,0 +1,1575 @@
+/**
+ * refresh_bench.ts — F2 of the Forward-Test Bench pipeline
+ *
+ * Source spec : docs/forward-testing/PRD.md §7.3 (CLI), §8 (score formulas), §9 (state machine)
+ * Source ISA  : ~/.claude/PAI/MEMORY/WORK/20260514-forward-testing-pipeline-design/ISA.md
+ * Schema      : engine/migrations/v5.2.0_forward_test_bench.sql
+ * DB client   : postgres (porsager) — project convention (see api/src/db.ts)
+ * Status      : SCAFFOLD — predicate bodies marked TODO(F2-impl); safety guards real.
+ *
+ * Run: bun ~/live/ralph-trades-v3/scripts/refresh_bench.ts <command> [options]
+ * Lock: /tmp/refresh_bench.lock (PID-liveness reclaim)
+ * Dependencies (next session): bun add postgres @types/bun
+ */
+
+// `postgres` (porsager) — project DB client — imported lazily inside makeClient() so
+// --help works before `bun add postgres @types/bun`. No `pg`. No npm. No npx.
+import type postgresType from 'postgres';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+// ============================================================================
+// TYPES — explicit, no implicit any
+// ============================================================================
+
+type Command =
+  | 'update'
+  | 'graduate'
+  | 'retire'
+  | 'enroll'
+  | 'rotate'
+  | 'full'
+  | 'status';
+
+type Phase = 'pa' | 'eval';
+
+type BenchStatus = 'testing' | 'graduated' | 'retired' | 'failed' | 're_evaluate';
+
+type RetireReason =
+  | 'decay'
+  | 'timeout'
+  | 'rule_violation'
+  | 'quarantine'
+  | 'upstream_demoted'
+  | 'rotated_out';
+
+interface CliOptions {
+  command: Command | null;
+  firm: string | null;
+  dryRun: boolean;
+  json: boolean;
+  confirm: boolean;
+  allowRollTest: boolean;
+  force: boolean;
+  reEnrollWinnerId: string | null;
+  maxBenchPerFirm: number | null;
+  emitTelegram: boolean;
+  firstRun: boolean;
+  help: boolean;
+}
+
+interface ConfigRow {
+  firm: string;
+  target_bench_size: number;
+  target_pa_slots: number;
+  target_eval_slots: number;
+  enabled: boolean;
+  notes: string | null;
+}
+
+interface BenchRow {
+  id: number;
+  winner_id: string;
+  firm: string;
+  sim_account_id: number;
+  status: BenchStatus;
+  forward_score_pa: number | null;
+  forward_score_eval: number | null;
+  graduated_pa_at: Date | null;
+  graduated_eval_at: Date | null;
+  backtest_expectancy_per_trade: number;
+  backtest_pa_score_at_enrollment: number | null;
+  backtest_eval_score_at_enrollment: number | null;
+  backtest_training_end_date: Date;
+  expected_weekly_trades: number | null;
+  sim_trade_count: number;
+  sim_session_count: number;
+  sim_eligible_session_count: number;
+  last_fill_at: Date | null;
+  quarantine_events: number;
+  dll_breaches: number;
+  enrolled_at: Date;
+  retired_at: Date | null;
+  upstream_demoted_at: Date | null;
+  retire_reason: RetireReason | null;
+}
+
+interface Candidate {
+  winner_id: string;
+  firm: string;
+  phase: Phase;
+  // Snapshot fields required by NOT NULL columns on forward_test_bench.
+  // Cato hardening #3: all five must be supplied at INSERT time.
+  backtest_expectancy_per_trade: number;
+  backtest_pa_score_at_enrollment: number | null;
+  backtest_eval_score_at_enrollment: number | null;
+  backtest_training_end_date: string; // ISO date
+  expected_weekly_trades: number | null;
+  instrument_id: string;
+  // Derived bookkeeping
+  score: number;
+}
+
+interface EnrollmentResult {
+  firm: string;
+  phase: Phase;
+  winner_id: string;
+  sim_account_id: number;
+  bench_row_id: number;
+  status: 'enrolled' | 'skipped' | 'deferred';
+  reason?: string;
+}
+
+interface RotationResult {
+  firm: string;
+  retired_bench_row_id: number;
+  enrolled_winner_id: string;
+  enrolled_bench_row_id: number;
+}
+
+interface UpdateDelta {
+  bench_row_id: number;
+  forward_score_pa: number | null;
+  forward_score_eval: number | null;
+  sim_trade_count: number;
+  sim_session_count: number;
+  sim_eligible_session_count: number;
+}
+
+interface RetireDelta {
+  bench_row_id: number;
+  reason: RetireReason;
+  was_graduated: boolean;
+}
+
+interface GraduationDelta {
+  bench_row_id: number;
+  phase: Phase;
+}
+
+interface RefreshSummary {
+  startedAt: string;
+  finishedAt: string;
+  command: Command;
+  dryRun: boolean;
+  updates: UpdateDelta[];
+  retirements: RetireDelta[];
+  enrollments: EnrollmentResult[];
+  rotations: RotationResult[];
+  graduations: GraduationDelta[];
+  errors: string[];
+  bypassCount: number;
+}
+
+interface DigestPayload {
+  graduations: GraduationDelta[];
+  retirements: RetireDelta[];
+  enrollments: EnrollmentResult[];
+  rotations: RotationResult[];
+  bypassCount: number;
+  windowStart: string;
+}
+
+// Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
+// EXCLUDED (ISA ISC-39 — once enrolled, backtest_* fields are immutable).
+const UPDATE_ALLOWED_COLUMNS = [
+  'forward_score_pa',
+  'forward_score_eval',
+  'sim_trade_count',
+  'sim_session_count',
+  'sim_eligible_session_count',
+  'last_fill_at',
+  'quarantine_events',
+  'dll_breaches',
+] as const;
+
+// ============================================================================
+// CUSTOM ERROR TYPES — distinguishable in catch blocks
+// ============================================================================
+
+class RealAccountLinkError extends Error {
+  constructor(public readonly simAccountId: number, public readonly benchRowId?: number) {
+    super(`Bench master sim_account_id=${simAccountId} is linked to a real prop firm account; refusing to mutate.`);
+    this.name = 'RealAccountLinkError';
+  }
+}
+
+class LookAheadLeakageError extends Error {
+  constructor(public readonly winnerId: string, public readonly backtestEnd: string) {
+    super(`Winner ${winnerId} backtest_end ${backtestEnd} falls inside last-14-day training window; refusing to enroll.`);
+    this.name = 'LookAheadLeakageError';
+  }
+}
+
+class ContractRollError extends Error {
+  constructor(public readonly instrumentId: string, public readonly rollDate: string) {
+    super(`Instrument ${instrumentId} rolls within 14 days (${rollDate}); enrollment blocked. Override with --allow-roll-test.`);
+    this.name = 'ContractRollError';
+  }
+}
+
+class LockAcquisitionError extends Error {
+  constructor(public readonly heldByPid: number) {
+    super(`Lock /tmp/refresh_bench.lock held by live PID ${heldByPid}; another refresh in progress.`);
+    this.name = 'LockAcquisitionError';
+  }
+}
+
+// ============================================================================
+// USAGE / CLI PARSER
+// ============================================================================
+
+const USAGE = `bun ~/live/ralph-trades-v3/scripts/refresh_bench.ts <command> [options]
+
+Commands:
+  update            Update sim_trade_count, forward_scores, hit-rate for testing/graduated rows
+  graduate          Run graduation predicates; testing -> graduated where qualified
+  retire            Run retirement predicates; testing/graduated -> retired/failed where qualified
+  enroll            Fill empty bench seats by enrolling top-N firm/phase winners
+  rotate            For full benches: if better candidate available, replace worst
+  full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate)
+  status            Print per-firm bench inventory
+
+Options:
+  --firm <firm>                Limit to one firm (default: all enabled firms in forward_test_config)
+  --dry-run                    Print SQL it would execute, write nothing
+  --json                       JSON output for programmatic consumption
+  --confirm                    Required for first-run initial bench seeding
+  --first-run                  Initial bench seeding mode (pairs with --confirm)
+  --allow-roll-test            Permit enrollment of a winner with contract roll in next 14d (ISC-46 override)
+  --force                      Permit per-firm bench size > 4 (ISC-37 override; logs loudly)
+  --re-enroll <winner_id>      Re-enroll a previously-retired winner manually (ISC-50)
+  --max-bench-per-firm <N>     Override config (rare; logs warning)
+  --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
+  --help                       Print this usage and exit
+
+NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
+`;
+
+function parseCli(argv: string[]): CliOptions {
+  const opts: CliOptions = {
+    command: null,
+    firm: null,
+    dryRun: false,
+    json: false,
+    confirm: false,
+    allowRollTest: false,
+    force: false,
+    reEnrollWinnerId: null,
+    maxBenchPerFirm: null,
+    emitTelegram: false,
+    firstRun: false,
+    help: false,
+  };
+
+  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'full', 'status'];
+
+  if (argv.length === 0) {
+    return opts;
+  }
+
+  let i = 0;
+  // First non-flag arg is the command.
+  while (i < argv.length) {
+    const a = argv[i];
+    if (a === '--help' || a === '-h') {
+      opts.help = true;
+      i += 1;
+      continue;
+    }
+    if (!a.startsWith('--')) {
+      if (opts.command === null) {
+        if ((validCommands as readonly string[]).includes(a)) {
+          opts.command = a as Command;
+          i += 1;
+          continue;
+        }
+        // Unknown positional
+        process.stderr.write(`Error: unknown command '${a}'\n\n${USAGE}`);
+        process.exit(2);
+      }
+      // Extra positional after command is also an error
+      process.stderr.write(`Error: unexpected positional argument '${a}'\n\n${USAGE}`);
+      process.exit(2);
+    }
+
+    switch (a) {
+      case '--firm':
+        opts.firm = requireValue(argv, ++i, a);
+        i += 1;
+        break;
+      case '--dry-run':
+        opts.dryRun = true;
+        i += 1;
+        break;
+      case '--json':
+        opts.json = true;
+        i += 1;
+        break;
+      case '--confirm':
+        opts.confirm = true;
+        i += 1;
+        break;
+      case '--first-run':
+        opts.firstRun = true;
+        i += 1;
+        break;
+      case '--allow-roll-test':
+        opts.allowRollTest = true;
+        i += 1;
+        break;
+      case '--force':
+        opts.force = true;
+        i += 1;
+        break;
+      case '--re-enroll':
+        opts.reEnrollWinnerId = requireValue(argv, ++i, a);
+        i += 1;
+        break;
+      case '--max-bench-per-firm': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 1) {
+          process.stderr.write(`Error: --max-bench-per-firm requires a positive integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.maxBenchPerFirm = n;
+        i += 1;
+        break;
+      }
+      case '--emit-telegram':
+        opts.emitTelegram = true;
+        i += 1;
+        break;
+      default:
+        process.stderr.write(`Error: unknown flag '${a}'\n\n${USAGE}`);
+        process.exit(2);
+    }
+  }
+
+  return opts;
+}
+
+function requireValue(argv: string[], i: number, flag: string): string {
+  if (i >= argv.length || argv[i].startsWith('--')) {
+    process.stderr.write(`Error: ${flag} requires a value\n\n${USAGE}`);
+    process.exit(2);
+  }
+  return argv[i];
+}
+
+// ============================================================================
+// SINGLE-INSTANCE LOCK (PID-liveness reclaim)
+// ============================================================================
+
+const LOCK_PATH = '/tmp/refresh_bench.lock';
+
+function acquireLock(): void {
+  if (existsSync(LOCK_PATH)) {
+    const raw = readFileSync(LOCK_PATH, 'utf8').trim();
+    const heldPid = Number.parseInt(raw, 10);
+    if (Number.isFinite(heldPid) && heldPid > 0) {
+      if (isProcessAlive(heldPid)) {
+        throw new LockAcquisitionError(heldPid);
+      }
+      // Stale lock — reclaim.
+      process.stderr.write(`refresh_bench: reclaiming stale lock from dead PID ${heldPid}\n`);
+      try { unlinkSync(LOCK_PATH); } catch { /* race-safe */ }
+    } else {
+      // Garbage file — overwrite.
+      try { unlinkSync(LOCK_PATH); } catch { /* race-safe */ }
+    }
+  }
+  writeFileSync(LOCK_PATH, String(process.pid), { mode: 0o644, flag: 'wx' });
+}
+
+function releaseLock(): void {
+  try {
+    if (!existsSync(LOCK_PATH)) return;
+    const raw = readFileSync(LOCK_PATH, 'utf8').trim();
+    if (Number.parseInt(raw, 10) === process.pid) {
+      unlinkSync(LOCK_PATH);
+    }
+  } catch {
+    /* best-effort */
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  // kill -0 — POSIX liveness probe. No actual signal delivered.
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    const err = e as NodeJS.ErrnoException;
+    // EPERM means it exists but we can't signal it (still alive).
+    if (err.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+function installSignalHandlers(onExit: () => void): void {
+  const handle = (sig: NodeJS.Signals): void => {
+    onExit();
+    // Re-raise so default exit code reflects the signal.
+    process.kill(process.pid, sig);
+  };
+  process.on('SIGINT', () => handle('SIGINT'));
+  process.on('SIGTERM', () => handle('SIGTERM'));
+  process.on('uncaughtException', (err) => {
+    process.stderr.write(`refresh_bench: uncaught exception: ${err.message}\n${err.stack ?? ''}\n`);
+    onExit();
+    process.exit(1);
+  });
+}
+
+// ============================================================================
+// SCORE FORMULAS — PRD §8.3 / §8.4
+// IMPORTANT: read fills from nt_executions + live_positions ONLY.
+// NEVER read live_strategies.total_pnl / live_strategies.last_signal_time.
+// See: ~/.claude/projects/-Users-jdrolls-live-ralph-trades-v3/memory/feedback_verify_columns_against_fills.md
+// ============================================================================
+
+interface ForwardScoreInput {
+  simExpectancyPerTrade: number | null;
+  backtestExpectancyPerTrade: number;
+  quarantineEvents: number;
+  dllBreaches: number;
+  simSessionCount: number;
+}
+
+interface ForwardScoreOutput {
+  expectancyRatio: number | null;
+  survivalFactor: number;
+  forwardScore: number | null;
+}
+
+/**
+ * computeForwardScore — PRD §8.3.
+ *
+ * expectancy_ratio = sim_expectancy_per_trade / backtest_expectancy_per_trade
+ * survival_factor  = 1 - (quarantine_events + dll_breaches) / max(sim_session_count, 1)
+ * forward_score    = expectancy_ratio * survival_factor
+ *
+ * Clamping (PRD §8.4):
+ *   - survival_factor clamps to [0, 1]
+ *   - forward_score does NOT clamp at 1.5 (overshoots are real signal)
+ *
+ * Preconditions:
+ *   - backtestExpectancyPerTrade > 0 (snapshot taken at enrollment; if <= 0, enrollment should
+ *     have been rejected upstream). If we encounter <= 0 here mid-test, return null score
+ *     and let the caller emit an ALERT (PRD §8.4 last paragraph).
+ */
+function computeForwardScore(input: ForwardScoreInput): ForwardScoreOutput {
+  const { simExpectancyPerTrade, backtestExpectancyPerTrade, quarantineEvents, dllBreaches, simSessionCount } = input;
+
+  if (backtestExpectancyPerTrade <= 0) {
+    return { expectancyRatio: null, survivalFactor: clampSurvivalFactor(1), forwardScore: null };
+  }
+
+  const expectancyRatio = simExpectancyPerTrade === null
+    ? null
+    : simExpectancyPerTrade / backtestExpectancyPerTrade;
+
+  const denom = Math.max(simSessionCount, 1);
+  const rawSurvival = 1 - (quarantineEvents + dllBreaches) / denom;
+  const survivalFactor = clampSurvivalFactor(rawSurvival);
+
+  if (expectancyRatio === null) {
+    return { expectancyRatio: null, survivalFactor, forwardScore: null };
+  }
+
+  const forwardScore = clampForwardScore(expectancyRatio * survivalFactor);
+  return { expectancyRatio, survivalFactor, forwardScore };
+}
+
+/** PRD §8.4 — survival_factor clamps to [0, 1]. */
+function clampSurvivalFactor(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  if (v < 0) return 0;
+  if (v > 1) return 1;
+  return v;
+}
+
+/**
+ * PRD §8.4 — forward_score is identity. Overshoots above 1.5 are real signal, do NOT clamp.
+ * This function exists so the call site reads symmetrically with clampSurvivalFactor.
+ */
+function clampForwardScore(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return v;
+}
+
+// ============================================================================
+// DB CLIENT
+// ============================================================================
+
+type Sql = ReturnType<typeof postgresType>;
+
+async function makeClient(): Promise<Sql> {
+  // Lazy import — keeps --help / no-arg invocation working before `bun add postgres`.
+  const { default: postgres } = await import('postgres');
+  const cs = process.env.DATABASE_URL || 'postgres://ralph:ralph@127.0.0.1:5432/ralph';
+  return postgres(cs, { max: 5, idle_timeout: 10, connect_timeout: 10 });
+}
+
+// ============================================================================
+// SAFETY GUARDS — REAL, not stubbed. Predicate SQL bodies may be TODO but the
+// call-site contracts and Telegram-alert side-effects ARE implemented here.
+// ============================================================================
+
+/**
+ * assertNotLiveOnRealAccount — Cato hardening #5.
+ * The trigger `block_real_account_on_bench_master` is currently FAIL-OPEN in prod
+ * (v5.2.0b not yet applied). We MUST NOT rely on it. Do our own pre-check.
+ */
+async function assertNotLiveOnRealAccount(sql: Sql, simAccountId: number, benchRowId?: number): Promise<void> {
+  const rows = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM prop_farm_accounts
+      WHERE sim_account_id = ${simAccountId}
+        AND status IN ('pa_active','funded')
+    ) AS exists
+  `;
+  const hit = rows[0]?.exists === true;
+  if (hit) {
+    const err = new RealAccountLinkError(simAccountId, benchRowId);
+    await emitTelegramAlert(
+      `<b>refresh_bench ABORT</b>\nsim_account_id=${simAccountId} bench_row=${benchRowId ?? 'n/a'}\nLinked to live pa_active/funded prop firm account. Bench mutation refused.`
+    );
+    throw err;
+  }
+}
+
+/**
+ * assertFlatMaster — defer (don't throw) when an open position exists. The caller
+ * skips this row and continues to the next.
+ */
+async function assertFlatMaster(sql: Sql, simAccountId: number): Promise<{ deferred: boolean; reason?: string }> {
+  const rows = await sql<{ live_strategy_id: number; instrument_id: string }[]>`
+    SELECT lp.live_strategy_id, lp.instrument_id
+    FROM live_positions lp
+    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+    WHERE ls.sim_account_id = ${simAccountId}
+      AND lp.is_flat = false
+    LIMIT 1
+  `;
+  if (rows.length > 0) {
+    return { deferred: true, reason: `open_position live_strategy_id=${rows[0].live_strategy_id} instrument=${rows[0].instrument_id}` };
+  }
+  return { deferred: false };
+}
+
+/**
+ * Look-ahead leakage check — reject enrollment if backtest_end falls inside the
+ * last 14 days (training data overlaps the forward window).
+ */
+async function assertNoLookAheadLeakage(sql: Sql, winnerId: string): Promise<void> {
+  const rows = await sql<{ backtest_end: Date }[]>`
+    SELECT r.backtest_end
+    FROM runs r
+    JOIN winners w ON w.run_id = r.id
+    WHERE w.id = ${winnerId}
+    LIMIT 1
+  `;
+  if (rows.length === 0) {
+    throw new Error(`winner_id=${winnerId} has no runs row; cannot validate look-ahead.`);
+  }
+  const backtestEnd = rows[0].backtest_end;
+  const cutoff = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000);
+  if (backtestEnd >= cutoff) {
+    throw new LookAheadLeakageError(winnerId, backtestEnd.toISOString().slice(0, 10));
+  }
+}
+
+/**
+ * contractRollWithin14Days — implementation depends on whether
+ * `instruments.next_roll_date` exists. Currently no canonical roll calendar.
+ * Caller honors --allow-roll-test to override.
+ */
+async function assertNoContractRoll(sql: Sql, instrumentId: string, allowOverride: boolean): Promise<void> {
+  if (allowOverride) return;
+  // TODO(F2-impl): two options — (A) add column instruments.next_roll_date and query it,
+  // or (B) hardcode roll calendar from engine/src/core/apex.py INSTRUMENT_CONFIG. Skeleton (A):
+  //   const rows = await sql<{ next_roll_date: Date | null }[]>`SELECT next_roll_date FROM instruments WHERE id = ${instrumentId} LIMIT 1`;
+  //   if (rows[0]?.next_roll_date && rows[0].next_roll_date <= new Date(Date.now()+14*86400000))
+  //     throw new ContractRollError(instrumentId, rows[0].next_roll_date.toISOString().slice(0,10));
+  void sql; void instrumentId;
+  return;
+}
+
+// ============================================================================
+// TELEGRAM EMIT — silent no-op if env absent. Loud stderr if token missing but
+// chat_id present (per Cato hardening #7). 10s timeout via AbortController.
+// ============================================================================
+
+async function postTelegram(html: string): Promise<void> {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token && !chatId) {
+    // Both absent — silent no-op (standard non-cron path).
+    return;
+  }
+  if (!token || !chatId) {
+    process.stderr.write(`refresh_bench: Telegram env half-configured (token=${!!token} chat=${!!chatId}); skipping emit.\n`);
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      process.stderr.write(`refresh_bench: Telegram POST non-2xx (${res.status}): ${body.slice(0, 256)}\n`);
+    }
+  } catch (e) {
+    const err = e as Error;
+    process.stderr.write(`refresh_bench: Telegram POST failed: ${err.message}\n`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function emitTelegramAlert(html: string): Promise<void> {
+  // ALERT path — labeled distinctly so digest path can dedupe.
+  await postTelegram(`<b>[refresh_bench ALERT]</b>\n${html}`);
+}
+
+async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
+  // PRD §7.3 step 7: silent on zero activity.
+  if (payload.graduations.length + payload.retirements.length + payload.enrollments.length + payload.rotations.length === 0) {
+    return;
+  }
+  const lines: string[] = [];
+  lines.push('<b>Forward-Test Bench Digest</b>');
+  lines.push(`Window: ${payload.windowStart}`);
+  lines.push(`Graduations: ${payload.graduations.length}`);
+  lines.push(`Retirements: ${payload.retirements.length}`);
+  lines.push(`Enrollments: ${payload.enrollments.length}`);
+  lines.push(`Rotations: ${payload.rotations.length}`);
+  lines.push(`Bypasses (last 7d): ${payload.bypassCount}`);
+  await postTelegram(lines.join('\n'));
+}
+
+// ============================================================================
+// LEARNING JSONL APPEND — PRD §7.3 step 6
+// ============================================================================
+
+function appendLearning(summary: RefreshSummary): void {
+  const home = process.env.HOME ?? '/Users/jdrolls';
+  const path = `${home}/.pai/MEMORY/LEARNING/forward_test/forward_test_learnings.jsonl`;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const record = {
+      ts: summary.finishedAt,
+      command: summary.command,
+      dry_run: summary.dryRun,
+      counts: {
+        updates: summary.updates.length,
+        retirements: summary.retirements.length,
+        enrollments: summary.enrollments.length,
+        rotations: summary.rotations.length,
+        graduations: summary.graduations.length,
+        errors: summary.errors.length,
+        bypass: summary.bypassCount,
+      },
+      retirements: summary.retirements,
+      graduations: summary.graduations,
+      enrollments: summary.enrollments,
+      rotations: summary.rotations,
+      errors: summary.errors,
+    };
+    appendFileSync(path, JSON.stringify(record) + '\n');
+  } catch (e) {
+    process.stderr.write(`refresh_bench: learning JSONL append failed: ${(e as Error).message}\n`);
+  }
+}
+
+// ============================================================================
+// CONFIG / BENCH READS
+// ============================================================================
+
+async function loadConfig(sql: Sql, firmFilter: string | null): Promise<ConfigRow[]> {
+  if (firmFilter) {
+    return await sql<ConfigRow[]>`
+      SELECT firm, target_bench_size, target_pa_slots, target_eval_slots, enabled, notes
+      FROM forward_test_config
+      WHERE firm = ${firmFilter}
+    `;
+  }
+  return await sql<ConfigRow[]>`
+    SELECT firm, target_bench_size, target_pa_slots, target_eval_slots, enabled, notes
+    FROM forward_test_config
+    WHERE enabled = true
+    ORDER BY firm
+  `;
+}
+
+async function loadActiveBenchRows(sql: Sql, firmFilter: string | null): Promise<BenchRow[]> {
+  if (firmFilter) {
+    return await sql<BenchRow[]>`
+      SELECT * FROM forward_test_bench
+      WHERE status IN ('testing','graduated')
+        AND firm = ${firmFilter}
+      ORDER BY firm, enrolled_at
+    `;
+  }
+  return await sql<BenchRow[]>`
+    SELECT * FROM forward_test_bench
+    WHERE status IN ('testing','graduated')
+    ORDER BY firm, enrolled_at
+  `;
+}
+
+async function countBypassesLast7Days(sql: Sql): Promise<number> {
+  const rows = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n FROM bench_bypass_log
+    WHERE bypassed_at >= now() - INTERVAL '7 days'
+  `;
+  return rows[0]?.n ?? 0;
+}
+
+// ============================================================================
+// STEP 1: UPDATE — recompute sim observations + forward scores
+// ============================================================================
+
+async function runUpdate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const rows = await loadActiveBenchRows(sql, opts.firm);
+  for (const row of rows) {
+    try {
+      // Defer if master not flat. We can still read fills, but we want a quiescent
+      // read for score stability — and the LEARN step expects deltas, not jitter.
+      const flat = await assertFlatMaster(sql, row.sim_account_id);
+      if (flat.deferred) {
+        summary.errors.push(`update deferred bench_row=${row.id}: ${flat.reason}`);
+        continue;
+      }
+
+      const obs = await observeSim(sql, row);
+      const score = computeForwardScore({
+        simExpectancyPerTrade: obs.sim_expectancy_per_trade,
+        backtestExpectancyPerTrade: row.backtest_expectancy_per_trade,
+        quarantineEvents: row.quarantine_events,
+        dllBreaches: row.dll_breaches,
+        simSessionCount: obs.sim_session_count,
+      });
+
+      if (score.forwardScore === null && row.backtest_expectancy_per_trade > 0 && obs.sim_trade_count > 0) {
+        // Shouldn't be reachable; computeForwardScore returns null only when bt <= 0 or sim is null.
+        await emitTelegramAlert(`computeForwardScore returned null with positive sim trade count. bench_row=${row.id}`);
+      }
+
+      const delta: UpdateDelta = {
+        bench_row_id: row.id,
+        forward_score_pa: score.forwardScore,
+        forward_score_eval: score.forwardScore,
+        sim_trade_count: obs.sim_trade_count,
+        sim_session_count: obs.sim_session_count,
+        sim_eligible_session_count: obs.sim_eligible_session_count,
+      };
+      summary.updates.push(delta);
+
+      if (opts.dryRun) {
+        emitDrySql(opts, 'UPDATE forward_test_bench (allowlist columns only)', {
+          bench_row_id: row.id,
+          patch: delta,
+          allowedColumns: UPDATE_ALLOWED_COLUMNS,
+        });
+        continue;
+      }
+
+      // Snapshot immutability — UPDATE only the allowlist columns. NEVER touch
+      // backtest_expectancy_per_trade, backtest_*_at_enrollment, backtest_training_end_date,
+      // expected_weekly_trades, enrolled_at, winner_id, firm, sim_account_id.
+      await sql`
+        UPDATE forward_test_bench
+        SET
+          forward_score_pa = ${delta.forward_score_pa},
+          forward_score_eval = ${delta.forward_score_eval},
+          sim_trade_count = ${delta.sim_trade_count},
+          sim_session_count = ${delta.sim_session_count},
+          sim_eligible_session_count = ${delta.sim_eligible_session_count},
+          last_fill_at = ${obs.last_fill_at}
+        WHERE id = ${row.id}
+      `;
+    } catch (e) {
+      summary.errors.push(`update bench_row=${row.id}: ${(e as Error).message}`);
+    }
+  }
+}
+
+interface SimObservation {
+  sim_trade_count: number;
+  sim_total_pnl: number;
+  sim_expectancy_per_trade: number | null;
+  sim_session_count: number;
+  sim_eligible_session_count: number;
+  last_fill_at: Date | null;
+}
+
+/**
+ * observeSim — read fills from nt_executions (truth) and session events.
+ *
+ * Cato hardening #1: nt_executions keys by `account TEXT`, NOT sim_account_id.
+ * JOIN: nt_executions.account = sim_accounts.tradovate_account_id.
+ *
+ * Cato hardening #2: nt_executions.received_at is TIMESTAMPTZ — compare with NOW() directly.
+ */
+async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
+  // TODO(F2-impl): verify nt_executions column name for realized P&L (`realized_pnl` vs `pnl`
+  // — gotcha catalog references both in different places) and the signal_events.live_strategy_id
+  // FK before going live. Query body below mirrors PRD §8.2 verbatim.
+  const rows = await sql<{
+    sim_trade_count: number;
+    sim_total_pnl: string | number | null;
+    sim_expectancy_per_trade: string | number | null;
+    sim_session_count: number;
+    sim_eligible_session_count: number;
+    last_fill_at: Date | null;
+  }[]>`
+    WITH bench_fills AS (
+      SELECT e.execution_time, e.realized_pnl, DATE(e.execution_time) AS trade_date
+      FROM nt_executions e
+      JOIN sim_accounts sa ON sa.tradovate_account_id = e.account
+      WHERE sa.id = ${row.sim_account_id}
+        AND e.execution_time >= ${row.enrolled_at}
+        AND e.realized_pnl IS NOT NULL
+    ),
+    session_events AS (
+      SELECT DATE(se.signal_time) AS session_date
+      FROM signal_events se
+      JOIN live_strategies ls ON ls.id = se.live_strategy_id
+      WHERE ls.sim_account_id = ${row.sim_account_id}
+        AND se.signal_time >= ${row.enrolled_at}
+    )
+    SELECT
+      COUNT(*)::int                                                  AS sim_trade_count,
+      COALESCE(SUM(realized_pnl), 0)::numeric                        AS sim_total_pnl,
+      CASE WHEN COUNT(*) = 0 THEN NULL
+           ELSE SUM(realized_pnl) / COUNT(*) END::numeric            AS sim_expectancy_per_trade,
+      COUNT(DISTINCT trade_date)::int                                AS sim_session_count,
+      (SELECT COUNT(DISTINCT session_date) FROM session_events)::int AS sim_eligible_session_count,
+      MAX(execution_time)                                            AS last_fill_at
+    FROM bench_fills
+  `;
+  const r = rows[0] ?? {
+    sim_trade_count: 0,
+    sim_total_pnl: 0,
+    sim_expectancy_per_trade: null,
+    sim_session_count: 0,
+    sim_eligible_session_count: 0,
+    last_fill_at: null,
+  };
+  return {
+    sim_trade_count: r.sim_trade_count,
+    sim_total_pnl: Number(r.sim_total_pnl ?? 0),
+    sim_expectancy_per_trade: r.sim_expectancy_per_trade === null ? null : Number(r.sim_expectancy_per_trade),
+    sim_session_count: r.sim_session_count,
+    sim_eligible_session_count: r.sim_eligible_session_count,
+    last_fill_at: r.last_fill_at,
+  };
+}
+
+// ============================================================================
+// STEP 2: RETIRE — predicates from PRD §9
+// Cato hardening #4: every retire transition sets status AND retire_reason in
+// the SAME UPDATE statement. The CHECK constraint bench_terminal_has_reason
+// rejects two-statement transitions.
+// ============================================================================
+
+async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  await retirePredicate(sql, opts, summary, 'decay',          predicateRetireDecay);
+  await retirePredicate(sql, opts, summary, 'timeout',        predicateRetireTimeout);
+  await retirePredicate(sql, opts, summary, 'quarantine',     predicateFailQuarantine);
+  await retirePredicate(sql, opts, summary, 'rule_violation', predicateFailDllBreach);
+}
+
+type RetirePredicateFn = (sql: Sql, opts: CliOptions) => Promise<{ bench_row_id: number; was_graduated: boolean }[]>;
+
+async function retirePredicate(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  reason: RetireReason,
+  fn: RetirePredicateFn
+): Promise<void> {
+  try {
+    if (opts.dryRun) {
+      emitDrySql(opts, `RETIRE predicate=${reason}`, { firm: opts.firm });
+      return;
+    }
+    const rows = await fn(sql, opts);
+    for (const r of rows) {
+      summary.retirements.push({ bench_row_id: r.bench_row_id, reason, was_graduated: r.was_graduated });
+    }
+  } catch (e) {
+    summary.errors.push(`retire(${reason}): ${(e as Error).message}`);
+  }
+}
+
+// Shared race-protection clause for every retire/graduate UPDATE — never mutate
+// a row whose master has an open position. Inline this snippet verbatim in each
+// predicate's WHERE clause (postgres.js tagged-template doesn't compose cleanly):
+//
+//   AND NOT EXISTS (
+//     SELECT 1 FROM live_positions lp
+//     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+//     WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+//       AND lp.is_flat = false
+//   )
+
+async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+  // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
+  // on either phase, with enough trades and enough time to be a real signal (not noise).
+  // Race-protection clause inlined verbatim per L916-925; opts.firm filter parameterized per L1314.
+  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'decay'
+     WHERE status IN ('testing', 'graduated')
+       AND (forward_score_pa IS NOT NULL OR forward_score_eval IS NOT NULL)
+       AND (forward_score_pa < 0.40 OR forward_score_eval < 0.40)
+       AND sim_trade_count >= 15
+       AND (CURRENT_DATE - enrolled_at::date) >= 7
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id,
+               (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
+  `;
+}
+
+async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+  // PRD §9 RETIRE_TIMEOUT — verbatim. Testing rows that have aged past 60 days without graduating.
+  // Note: PRD §9 has NO sim_trade_count condition here (the inline TODO comment was wrong);
+  // testing-only by spec, so was_graduated is structurally always false.
+  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'timeout'
+     WHERE status = 'testing'
+       AND (CURRENT_DATE - enrolled_at::date) > 60
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id, false AS was_graduated
+  `;
+}
+
+async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+  // PRD §9 FAIL_QUARANTINE — verbatim. Any non-zero quarantine event terminally fails the row.
+  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+    UPDATE forward_test_bench
+       SET status = 'failed',
+           retired_at = now(),
+           retire_reason = 'quarantine'
+     WHERE status IN ('testing', 'graduated')
+       AND quarantine_events > 0
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id,
+               (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
+  `;
+}
+
+async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+  // PRD §9 FAIL_DLL_BREACH — verbatim. Any non-zero daily-loss-limit breach is a rule violation.
+  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+    UPDATE forward_test_bench
+       SET status = 'failed',
+           retired_at = now(),
+           retire_reason = 'rule_violation'
+     WHERE status IN ('testing', 'graduated')
+       AND dll_breaches > 0
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id,
+               (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
+  `;
+}
+
+// ============================================================================
+// STEP 3: ENROLL — fill empty (firm, phase) slots
+// ============================================================================
+
+async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const cfgs = await loadConfig(sql, opts.firm);
+  for (const cfg of cfgs) {
+    if (!cfg.enabled) continue;
+    await enrollFirm(sql, opts, summary, cfg);
+  }
+}
+
+async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
+  const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
+  if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
+    process.stderr.write(`refresh_bench: WARNING --max-bench-per-firm ${opts.maxBenchPerFirm} exceeds config ${cfg.target_bench_size} for ${cfg.firm}; pass --force to permit.\n`);
+    return;
+  }
+
+  // Per-phase slot accounting per PRD §8.5.
+  const slots = await sql<{ phase: Phase; n: number }[]>`
+    SELECT
+      CASE WHEN graduated_pa_at IS NOT NULL THEN 'pa'::text
+           WHEN graduated_eval_at IS NOT NULL THEN 'eval'::text
+           ELSE 'eval'::text END AS phase,
+      COUNT(*)::int AS n
+    FROM forward_test_bench
+    WHERE firm = ${cfg.firm}
+      AND status IN ('testing','graduated')
+    GROUP BY 1
+  `;
+  const paCount = slots.find((s: { phase: Phase; n: number }) => s.phase === 'pa')?.n ?? 0;
+  const evalCount = slots.find((s: { phase: Phase; n: number }) => s.phase === 'eval')?.n ?? 0;
+  const paOpen = Math.max(0, cfg.target_pa_slots - paCount);
+  const evalOpen = Math.max(0, cfg.target_eval_slots - evalCount);
+  const totalActive = paCount + evalCount;
+  const overallOpen = Math.max(0, targetTotal - totalActive);
+
+  if (overallOpen === 0) {
+    return;
+  }
+
+  // First-run guard.
+  if (totalActive === 0 && !opts.confirm) {
+    process.stderr.write(`refresh_bench: firm=${cfg.firm} has zero active bench rows; pass --first-run --confirm to seed.\n`);
+    return;
+  }
+
+  for (const [phase, openSlots] of [['eval', evalOpen], ['pa', paOpen]] as const) {
+    if (openSlots <= 0) continue;
+    const candidates = await fetchTopCandidates(cfg.firm, phase);
+    let filled = 0;
+    for (const cand of candidates) {
+      if (filled >= openSlots) break;
+      const res = await tryEnrollOne(sql, opts, cand, cfg.firm, phase);
+      summary.enrollments.push(res);
+      if (res.status === 'enrolled') filled += 1;
+    }
+  }
+}
+
+async function tryEnrollOne(
+  sql: Sql,
+  opts: CliOptions,
+  cand: Candidate,
+  firm: string,
+  phase: Phase
+): Promise<EnrollmentResult> {
+  // Guard chain — fail fast on any block.
+  // Snapshot validity (Cato hardening #3: enrollment INSERT requires 5 NOT NULL).
+  if (!(cand.backtest_expectancy_per_trade > 0)) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'bt_expectancy_non_positive' };
+  }
+  if (!cand.backtest_training_end_date) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
+  }
+
+  try {
+    await assertNoLookAheadLeakage(sql, cand.winner_id);
+    await assertNoContractRoll(sql, cand.instrument_id, opts.allowRollTest);
+  } catch (e) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: (e as Error).message };
+  }
+
+  // Predicate guards (instrument active, not blown recently, not live on real account, free seat).
+  if (!(await isInstrumentActive(sql, cand.instrument_id))) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'instrument_inactive' };
+  }
+  if (await blownRecently(sql, cand.winner_id, 30)) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'blown_within_30d' };
+  }
+  if (await isLiveOnRealAccount(sql, cand.winner_id)) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'live_on_real_account' };
+  }
+  const seat = await findFreeBenchSeat(sql);
+  if (seat === null) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'no_free_bench_seat' };
+  }
+
+  // Final safety: the seat itself must not be wired to a real account.
+  await assertNotLiveOnRealAccount(sql, seat);
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'ENROLL bench row + enable bench live_strategy', { firm, phase, winner_id: cand.winner_id, sim_account_id: seat });
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+  }
+
+  // Transactional insert. Cato hardening #3: ALL 5 NOT NULL columns supplied. The companion
+  // live_strategies INSERT (enabling bench strategy on `seat`) is the marked TODO below.
+  let benchRowId = -1;
+  await sql.begin(async (tx: Sql) => {
+    const rows = await tx<{ id: number }[]>`
+      INSERT INTO forward_test_bench (
+        winner_id,
+        firm,
+        sim_account_id,
+        status,
+        backtest_expectancy_per_trade,
+        backtest_pa_score_at_enrollment,
+        backtest_eval_score_at_enrollment,
+        backtest_training_end_date,
+        expected_weekly_trades,
+        enrolled_at
+      ) VALUES (
+        ${cand.winner_id},
+        ${firm},
+        ${seat},
+        'testing',
+        ${cand.backtest_expectancy_per_trade},
+        ${cand.backtest_pa_score_at_enrollment},
+        ${cand.backtest_eval_score_at_enrollment},
+        ${cand.backtest_training_end_date},
+        ${cand.expected_weekly_trades},
+        now()
+      )
+      RETURNING id
+    `;
+    benchRowId = rows[0].id;
+
+    // TODO(F2-impl): INSERT INTO live_strategies (...) to enable the bench strategy
+    //   on sim_account_id=seat. Must NOT collide with idx_bench_one_per_master.
+    //   Pseudocode:
+    //     INSERT INTO live_strategies (sim_account_id, winner_id, instrument_id, enabled, role, created_at)
+    //     VALUES (${seat}, ${cand.winner_id}, ${cand.instrument_id}, true, 'bench', now())
+  });
+
+  return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
+}
+
+async function fetchTopCandidates(firm: string, phase: Phase): Promise<Candidate[]> {
+  // TODO(F2-impl): GET https://ralph.rhds.dev/api/categories/firm/{firm}?phase={phase}&limit=20.
+  // Read-only endpoint; no bearer required as of 2026-05-14 (confirm before live cron). Map response
+  // to Candidate[] with all 5 NOT NULL snapshot fields populated. Dashboard may not surface
+  // backtest_training_end_date / backtest_expectancy_per_trade — JOIN locally against runs+winners
+  // to fill them. Skeleton:
+  //   const url = `https://ralph.rhds.dev/api/categories/firm/${firm}?phase=${phase}&limit=20`;
+  //   const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  //   if (!res.ok) throw new Error(`fetchTopCandidates ${url} -> ${res.status}`);
+  //   const body = await res.json() as { winners: Array<...> };
+  void firm; void phase;
+  return [];
+}
+
+async function isInstrumentActive(sql: Sql, instrumentId: string): Promise<boolean> {
+  const rows = await sql<{ active: boolean }[]>`
+    SELECT active FROM instruments WHERE id = ${instrumentId} LIMIT 1
+  `;
+  return rows[0]?.active === true;
+}
+
+async function blownRecently(sql: Sql, winnerId: string, days: number): Promise<boolean> {
+  // TODO(F2-impl): join live_strategies.winner_id -> sim_account_id -> prop_farm_accounts.status='blown'
+  // AND blown_date >= now() - INTERVAL '<days> days'. Confirm exact column name before live.
+  //   SELECT 1 FROM prop_farm_accounts pfa JOIN live_strategies ls ON ls.sim_account_id = pfa.sim_account_id
+  //   WHERE ls.winner_id = $1 AND pfa.status = 'blown' AND pfa.blown_date >= now() - INTERVAL '$2 days' LIMIT 1
+  void sql; void winnerId; void days;
+  return false;
+}
+
+async function isLiveOnRealAccount(sql: Sql, winnerId: string): Promise<boolean> {
+  const rows = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1
+      FROM live_strategies ls
+      JOIN prop_farm_accounts pfa ON pfa.sim_account_id = ls.sim_account_id
+      WHERE ls.winner_id = ${winnerId}
+        AND pfa.status IN ('pa_active','funded')
+    ) AS exists
+  `;
+  return rows[0]?.exists === true;
+}
+
+async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
+  const rows = await sql<{ id: number }[]>`
+    SELECT id FROM sim_accounts
+    WHERE role = 'bench'
+      AND id NOT IN (
+        SELECT sim_account_id FROM forward_test_bench
+        WHERE status IN ('testing','graduated')
+      )
+    ORDER BY id
+    LIMIT 1
+  `;
+  return rows[0]?.id ?? null;
+}
+
+// ============================================================================
+// STEP 4: ROTATE — replace worst-scoring testing row when better candidate exists
+// ============================================================================
+
+async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const cfgs = await loadConfig(sql, opts.firm);
+  for (const cfg of cfgs) {
+    if (!cfg.enabled) continue;
+    try {
+      await rotateFirm(sql, opts, summary, cfg);
+    } catch (e) {
+      summary.errors.push(`rotate(${cfg.firm}): ${(e as Error).message}`);
+    }
+  }
+}
+
+async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
+  // Only rotate when the firm bench is at capacity (no room to enroll).
+  const active = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n
+    FROM forward_test_bench
+    WHERE firm = ${cfg.firm}
+      AND status IN ('testing','graduated')
+  `;
+  const total = active[0]?.n ?? 0;
+  if (total < cfg.target_bench_size) return;
+
+  // Find the worst testing row.
+  const worst = await sql<{ id: number; sim_account_id: number; forward_score_pa: number | null; winner_id: string }[]>`
+    SELECT id, sim_account_id, forward_score_pa, winner_id
+    FROM forward_test_bench
+    WHERE firm = ${cfg.firm}
+      AND status = 'testing'
+    ORDER BY forward_score_pa NULLS LAST ASC
+    LIMIT 1
+  `;
+  if (worst.length === 0) return;
+  const w = worst[0];
+
+  // TODO(F2-impl): Candidate-vs-worst comparison. Pull top firm candidate via the
+  // dashboard leaderboard endpoint (same as enroll path), compare candidate's
+  // backtest-projected forward score (or recent rank) against w.forward_score_pa,
+  // and only proceed if the spread exceeds a minimum threshold (PRD §9 ROTATE_THRESHOLD).
+  //
+  // Skeleton:
+  //   const top = (await fetchTopCandidates(cfg.firm, 'pa'))[0];
+  //   if (!top || (w.forward_score_pa ?? -Infinity) >= top.score) return;
+  //
+  // For now, do nothing — rotation is off until comparison is implemented.
+  void summary; void w; void opts;
+}
+
+// ============================================================================
+// STEP 5: GRADUATE — predicates from PRD §9
+// ============================================================================
+
+async function runGraduate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  await graduatePhase(sql, opts, summary, 'eval', predicateGraduateEval);
+  await graduatePhase(sql, opts, summary, 'pa', predicateGraduatePa);
+}
+
+type GraduatePredicateFn = (sql: Sql, opts: CliOptions) => Promise<{ bench_row_id: number }[]>;
+
+async function graduatePhase(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  phase: Phase,
+  fn: GraduatePredicateFn
+): Promise<void> {
+  try {
+    if (opts.dryRun) {
+      emitDrySql(opts, `GRADUATE phase=${phase}`, { firm: opts.firm });
+      return;
+    }
+    const rows = await fn(sql, opts);
+    for (const r of rows) {
+      summary.graduations.push({ bench_row_id: r.bench_row_id, phase });
+    }
+  } catch (e) {
+    summary.errors.push(`graduate(${phase}): ${(e as Error).message}`);
+  }
+}
+
+async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // PRD §9 GRADUATE_EVAL — analogous to GRADUATE_PA at L949-958, swap forward_score_pa for forward_score_eval.
+  // Note: PRD §9 GRADUATE_PA explicitly gates on `quarantine_events = 0` only; dll_breaches is NOT in the spec
+  // (the inline TODO adds it; PRD wins per Principle 1). The session-eligibility ratio guard is included
+  // because PRD §9 GRADUATE_PA includes it and §8.5 says GRADUATE_EVAL is "analogous". Race-protection inline.
+  // Status widened to IN ('testing','graduated') to mirror GRADUATE_PA per §8.5 independent-phase rule —
+  // a PA-first graduation must not permanently block eval-graduation (Engineer audit 2026-05-15).
+  return sql<{ bench_row_id: number }[]>`
+    UPDATE forward_test_bench
+       SET status = 'graduated',
+           graduated_eval_at = COALESCE(graduated_eval_at, now())
+     WHERE status IN ('testing', 'graduated')
+       AND graduated_eval_at IS NULL
+       AND forward_score_eval >= 0.70
+       AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
+       AND (CURRENT_DATE - enrolled_at::date) >= 14
+       AND sim_eligible_session_count > 0
+       AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
+       AND quarantine_events = 0
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id
+  `;
+}
+
+async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // PRD §9 GRADUATE_PA — verbatim from L949-958. Per §8.5 "single seat scores both phases", a row
+  // already in status='graduated' (because eval graduated) may also need PA graduation; the
+  // `graduated_pa_at IS NULL` guard ensures idempotency. Status widened to include 'graduated' to
+  // honor §8.5 independent-phase graduation; this is the only deviation from §9's literal `status='testing'`.
+  return sql<{ bench_row_id: number }[]>`
+    UPDATE forward_test_bench
+       SET status = 'graduated',
+           graduated_pa_at = COALESCE(graduated_pa_at, now())
+     WHERE status IN ('testing', 'graduated')
+       AND graduated_pa_at IS NULL
+       AND forward_score_pa >= 0.70
+       AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
+       AND (CURRENT_DATE - enrolled_at::date) >= 14
+       AND sim_eligible_session_count > 0
+       AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
+       AND quarantine_events = 0
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND lp.is_flat = false
+           )
+       ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
+     RETURNING id AS bench_row_id
+  `;
+}
+
+// ============================================================================
+// STATUS — per-firm bench inventory
+// ============================================================================
+
+async function runStatus(sql: Sql, opts: CliOptions): Promise<void> {
+  const rows = await sql<{
+    firm: string;
+    target_bench_size: number;
+    target_pa_slots: number;
+    target_eval_slots: number;
+    testing_n: number;
+    graduated_n: number;
+    avg_fwd_pa: number | null;
+    avg_fwd_eval: number | null;
+  }[]>`
+    SELECT
+      cfg.firm,
+      cfg.target_bench_size,
+      cfg.target_pa_slots,
+      cfg.target_eval_slots,
+      COUNT(*) FILTER (WHERE b.status = 'testing')::int   AS testing_n,
+      COUNT(*) FILTER (WHERE b.status = 'graduated')::int AS graduated_n,
+      AVG(b.forward_score_pa)   AS avg_fwd_pa,
+      AVG(b.forward_score_eval) AS avg_fwd_eval
+    FROM forward_test_config cfg
+    LEFT JOIN forward_test_bench b
+      ON b.firm = cfg.firm AND b.status IN ('testing','graduated')
+    WHERE cfg.enabled = true
+      ${opts.firm ? sql`AND cfg.firm = ${opts.firm}` : sql``}
+    GROUP BY cfg.firm, cfg.target_bench_size, cfg.target_pa_slots, cfg.target_eval_slots
+    ORDER BY cfg.firm
+  `;
+
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
+    return;
+  }
+
+  process.stdout.write('firm        target  pa_target  eval_target  testing  graduated  avg_fwd_pa  avg_fwd_eval\n');
+  process.stdout.write('---------- ------- ---------- ------------ -------- ---------- ----------- -------------\n');
+  for (const r of rows) {
+    const pa = r.avg_fwd_pa === null ? '   n/a' : Number(r.avg_fwd_pa).toFixed(3);
+    const ev = r.avg_fwd_eval === null ? '   n/a' : Number(r.avg_fwd_eval).toFixed(3);
+    process.stdout.write(
+      `${r.firm.padEnd(10)}  ${String(r.target_bench_size).padStart(5)}  ${String(r.target_pa_slots).padStart(8)}  ${String(r.target_eval_slots).padStart(10)}  ${String(r.testing_n).padStart(7)}  ${String(r.graduated_n).padStart(9)}  ${pa.padStart(10)}  ${ev.padStart(12)}\n`
+    );
+  }
+}
+
+// ============================================================================
+// DRY-RUN EMITTER — prints either tagged SQL or JSON plan.
+// ============================================================================
+
+function emitDrySql(opts: CliOptions, tag: string, payload: unknown): void {
+  if (opts.json) {
+    process.stdout.write(JSON.stringify({ dry_run: true, action: tag, payload }) + '\n');
+  } else {
+    process.stdout.write(`-- DRY-RUN [${tag}]\n${JSON.stringify(payload, null, 2)}\n\n`);
+  }
+}
+
+// ============================================================================
+// FULL PIPELINE
+// PRD §7.3 order: UPDATE → RETIRE → ENROLL → ROTATE → GRADUATE → LEARN → DIGEST → ALERT
+// ============================================================================
+
+async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
+  const summary = freshSummary(opts);
+
+  try {
+    await runUpdate(sql, opts, summary);
+    await runRetire(sql, opts, summary);
+    await runEnroll(sql, opts, summary);
+    await runRotate(sql, opts, summary);
+    await runGraduate(sql, opts, summary);
+  } catch (e) {
+    summary.errors.push(`runFull aborted: ${(e as Error).message}`);
+    await emitTelegramAlert(`refresh_bench full pipeline aborted: ${(e as Error).message}`);
+  }
+
+  summary.bypassCount = await countBypassesLast7Days(sql).catch(() => 0);
+  summary.finishedAt = new Date().toISOString();
+
+  // Step 6: LEARN (always, even on partial errors).
+  if (!opts.dryRun) {
+    appendLearning(summary);
+  }
+
+  // Step 7: DIGEST.
+  if (opts.emitTelegram && !opts.dryRun) {
+    await emitTelegramDigest({
+      graduations: summary.graduations,
+      retirements: summary.retirements,
+      enrollments: summary.enrollments,
+      rotations: summary.rotations,
+      bypassCount: summary.bypassCount,
+      windowStart: summary.startedAt,
+    });
+  }
+
+  return summary;
+}
+
+/**
+ * runSingleStep — execute a single named step (update/retire/enroll/rotate/graduate),
+ * write a learning record (unless dry-run), emit JSON if requested, return exit code.
+ * Used for the per-command CLI invocations; `full` uses runFull() instead.
+ */
+async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
+  const s = freshSummary(opts);
+  switch (opts.command) {
+    case 'update':   await runUpdate(sql, opts, s);   break;
+    case 'retire':   await runRetire(sql, opts, s);   break;
+    case 'enroll':   await runEnroll(sql, opts, s);   break;
+    case 'rotate':   await runRotate(sql, opts, s);   break;
+    case 'graduate': await runGraduate(sql, opts, s); break;
+    default:
+      process.stderr.write(`refresh_bench: runSingleStep called with unsupported command ${opts.command}\n`);
+      return 2;
+  }
+  s.finishedAt = new Date().toISOString();
+  if (!opts.dryRun) appendLearning(s);
+  if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
+  return s.errors.length > 0 ? 5 : 0;
+}
+
+function freshSummary(opts: CliOptions): RefreshSummary {
+  const now = new Date().toISOString();
+  return {
+    startedAt: now,
+    finishedAt: now,
+    command: opts.command ?? 'full',
+    dryRun: opts.dryRun,
+    updates: [],
+    retirements: [],
+    enrollments: [],
+    rotations: [],
+    graduations: [],
+    errors: [],
+    bypassCount: 0,
+  };
+}
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+async function main(): Promise<number> {
+  const opts = parseCli(process.argv.slice(2));
+
+  if (opts.help) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (opts.command === null) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+
+  // TODO(F2-impl): --re-enroll path. Steps: (1) load retired row for winner_id, (2) re-run all guards
+  // EXCEPT snapshot-freshness (we're re-enrolling with the original snapshot), (3) INSERT new bench row
+  // status='testing' — partial unique idx_bench_unique_active permits this only if no active row exists,
+  // (4) Telegram alert: "re-enrolled winner X on firm Y by operator OP".
+  if (opts.reEnrollWinnerId) {
+    process.stderr.write(`refresh_bench: --re-enroll is not yet implemented in this scaffold (winner=${opts.reEnrollWinnerId}).\n`);
+    return 3;
+  }
+
+  try {
+    acquireLock();
+  } catch (e) {
+    if (e instanceof LockAcquisitionError) {
+      process.stderr.write(`refresh_bench: ${e.message}\n`);
+      return 4;
+    }
+    throw e;
+  }
+
+  installSignalHandlers(() => releaseLock());
+
+  const sql = await makeClient();
+  let exitCode = 0;
+  try {
+    if (opts.command === 'status') {
+      await runStatus(sql, opts);
+    } else if (opts.command === 'full') {
+      const s = await runFull(sql, opts);
+      if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
+      if (s.errors.length > 0) exitCode = 5;
+    } else {
+      exitCode = await runSingleStep(sql, opts);
+    }
+  } catch (e) {
+    const err = e as Error;
+    process.stderr.write(`refresh_bench: fatal: ${err.message}\n${err.stack ?? ''}\n`);
+    await emitTelegramAlert(`refresh_bench fatal: ${err.message}`).catch(() => { /* best effort */ });
+    exitCode = 1;
+  } finally {
+    try { await sql.end({ timeout: 5 }); } catch { /* ignore */ }
+    releaseLock();
+  }
+
+  return exitCode;
+}
+
+// Bun entrypoint.
+main().then((code) => process.exit(code)).catch((e) => {
+  process.stderr.write(`refresh_bench: unhandled rejection: ${(e as Error).message}\n`);
+  releaseLock();
+  process.exit(1);
+});
