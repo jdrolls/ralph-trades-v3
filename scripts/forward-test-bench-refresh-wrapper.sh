@@ -2,12 +2,11 @@
 # =============================================================================
 # forward-test-bench-refresh-wrapper.sh
 #
-# PRECONDITION: scripts/refresh_bench.ts MUST exist and pass `bunx tsc --noEmit`
-# before the systemd timer that calls this wrapper is enabled on dora. As of
-# 2026-05-15, refresh_bench.ts has NOT shipped (Forge background scaffold
-# blocked by codex rate limit until 2026-05-16 18:47). DO NOT run
-# `systemctl --user enable forward-test-bench-refresh.timer` until F2 ships,
-# type-checks clean, and dry-runs pass.
+# F2 SHIPPED 2026-05-15 (commit on feat/f2-predicate-fills + PR closing issue #259):
+# scripts/refresh_bench.ts type-checks clean, schema-conformance test + 7-scenario
+# integration test green, local docker + dora-staging dry-runs exit 0. Timer is
+# enabled in conservative dry-run posture; switch to live mode after ~3 successful
+# refresh cycles (operator action — flip --emit-telegram + drop --dry-run if used).
 #
 # Wraps `bun scripts/refresh_bench.ts full --emit-telegram` with:
 #   - gotcha #81 EXIT_CODE pattern (set -e + EXIT_CODE=$? is silently broken)
