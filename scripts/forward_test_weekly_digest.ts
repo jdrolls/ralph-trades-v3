@@ -40,6 +40,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { execSync } from 'node:child_process';
+import * as os from 'node:os';
 
 // ============================================================================
 // TYPES — mirror the on-disk schema of forward_test_learnings.jsonl as written
@@ -277,7 +278,16 @@ function aggregate(records: LearningRecord[]): AggregateResult {
 function psqlOnDora(sql: string): unknown[] {
   const wrappedSql = `SELECT COALESCE(json_agg(t), '[]'::json) FROM (${sql}) t;`;
   // -A unaligned, -t tuples-only, -X no .psqlrc, -q quiet. Read SQL from stdin.
-  const cmd = `ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -X -q -f -"`;
+  // When running ON dora itself (cron path), use psql directly — there's no
+  // SSH key for dora→dora and the wrapping `ssh dora` would prompt for password
+  // and fail. When running from Mac (smoke test), wrap in SSH.
+  const isOnDora =
+    os.hostname() === 'dora' ||
+    os.hostname().startsWith('dora.') ||
+    process.env.RALPH_LOCAL_PSQL === '1';
+  const cmd = isOnDora
+    ? `PGPASSWORD=${process.env.PGPASSWORD || 'ralph'} psql -h localhost -U ralph -d ralph -A -t -X -q -f -`
+    : `ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -X -q -f -"`;
   try {
     const out = execSync(cmd, {
       encoding: 'utf-8',
