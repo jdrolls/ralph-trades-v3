@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph V5.2 Forward-Test Bench Refresh Timer
+# Source spec: docs/forward-testing/PRD.md §7.4
+# Source ISA:  ~/.claude/PAI/MEMORY/WORK/20260514-forward-testing-pipeline-design/ISA.md (ISC-24..27, 51)
+# Satisfies:   ISC-24 (cron registered), ISC-26 (no collisions — verified 2026-05-15)
+
+[Timer]
+# 00:00 UTC daily = 5pm MST winter, 6pm MDT summer (DST drift accepted per PRD §14).
+# Chosen for clean separation from neighboring timers:
+#   23:00 UTC ralph-data-refresh  (1h buffer before)
+#   23:30 UTC ralph-winner-reeval (30m buffer before)
+#   00:30 UTC ralph-live-eval     (30m buffer after)
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

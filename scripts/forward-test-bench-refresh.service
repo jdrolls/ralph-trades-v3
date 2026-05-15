@@ -1,0 +1,21 @@
+[Unit]
+Description=Ralph V5.2 Forward-Test Bench Refresh
+After=network.target postgresql.service
+# Source spec: docs/forward-testing/PRD.md §7.4
+# F2 (scripts/refresh_bench.ts) shipped 2026-05-15 via PR closing issue #259.
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+# fail-loud on missing .env (Cato L2 finding from parent ISA close-out):
+# the leading `-` prefix would have made systemd ignore the missing env file
+# and let the wrapper start without TELEGRAM_BOT_TOKEN, producing silent runs.
+EnvironmentFile=/home/administrator/live/ralph-trades-v3/.env
+# Wrapper script applies gotcha #81 pattern (EXIT_CODE=0; cmd || EXIT_CODE=$?)
+# so a non-zero exit from refresh_bench.ts produces a FAILED Telegram alert
+# (ISC-51 of design ISA — silent cron failure is the worst mode).
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/forward-test-bench-refresh-wrapper.sh
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=default.target

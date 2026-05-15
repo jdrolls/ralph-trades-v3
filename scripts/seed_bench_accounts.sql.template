@@ -1,0 +1,51 @@
+-- =====================================================================
+-- seed_bench_accounts.sql.template
+-- Populate sim_accounts with the 10 new bench seats created in NT by
+-- Jonathan per F8-RUNBOOK.md.
+--
+-- Usage:
+--   1. Paste Jonathan's CSV into the VALUES list below.
+--   2. Dry-run: psql ... -f /tmp/seed.sql --set ON_ERROR_STOP=1
+--      (transaction will COMMIT — wrap in BEGIN; ROLLBACK; locally first
+--      if you want a pure dry-run.)
+--   3. Apply to dora.
+-- =====================================================================
+
+BEGIN;
+
+-- Replace these placeholder rows with the 10 entries from Jonathan's CSV.
+-- broker_account_name may be NULL/empty if not applicable.
+INSERT INTO sim_accounts (name, tradovate_account_id, broker_account_name, environment, is_active, balance, role)
+VALUES
+    ('SimRalph-21', '<TRADOVATE_ID_21>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-22', '<TRADOVATE_ID_22>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-23', '<TRADOVATE_ID_23>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-24', '<TRADOVATE_ID_24>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-25', '<TRADOVATE_ID_25>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-26', '<TRADOVATE_ID_26>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-27', '<TRADOVATE_ID_27>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-28', '<TRADOVATE_ID_28>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-29', '<TRADOVATE_ID_29>', NULL, 'demo', true, 50000, 'bench'),
+    ('SimRalph-30', '<TRADOVATE_ID_30>', NULL, 'demo', true, 50000, 'bench');
+
+-- Verify row count BEFORE commit
+DO $$
+DECLARE
+    new_count INTEGER;
+BEGIN
+    SELECT COUNT(*) INTO new_count FROM sim_accounts
+    WHERE name BETWEEN 'SimRalph-21' AND 'SimRalph-29'
+       OR name = 'SimRalph-30';
+    IF new_count <> 10 THEN
+        RAISE EXCEPTION 'Expected 10 new bench seats, found %', new_count;
+    END IF;
+END $$;
+
+COMMIT;
+
+-- Post-apply verification:
+--   SELECT id, name, role, is_active, tradovate_account_id
+--   FROM sim_accounts
+--   WHERE role = 'bench' AND (name LIKE 'SimRalph-2_' OR name = 'SimRalph-30')
+--   ORDER BY id;
+-- Expected: 10 rows, role='bench', is_active=true, tradovate_account_id <> '<TRADOVATE_ID_...>' placeholder
