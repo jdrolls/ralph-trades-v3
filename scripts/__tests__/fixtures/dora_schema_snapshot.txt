@@ -1,0 +1,840 @@
+alert_dedup|ack_at|timestamp with time zone
+alert_dedup|alert_type|text
+alert_dedup|first_fired|timestamp with time zone
+alert_dedup|last_fired|timestamp with time zone
+alert_dedup|subject_id|text
+apex_heatmap_phase1|avg_pass_rate|numeric
+apex_heatmap_phase1|best_pass_rate|numeric
+apex_heatmap_phase1|instrument_id|text
+apex_heatmap_phase1|strategy_type_id|text
+apex_heatmap_phase1|total_runs|bigint
+apex_heatmap_phase1|win_rate|numeric
+apex_heatmap_phase1|wins|bigint
+apex_heatmap_phase2|avg_pass_rate|numeric
+apex_heatmap_phase2|best_pass_rate|numeric
+apex_heatmap_phase2|instrument_id|text
+apex_heatmap_phase2|strategy_type_id|text
+apex_heatmap_phase2|total_runs|bigint
+apex_heatmap_phase2|win_rate|numeric
+apex_heatmap_phase2|wins|bigint
+apex_heatmap_phase3|avg_pass_rate|numeric
+apex_heatmap_phase3|best_pass_rate|numeric
+apex_heatmap_phase3|instrument_id|text
+apex_heatmap_phase3|strategy_type_id|text
+apex_heatmap_phase3|total_runs|bigint
+apex_heatmap_phase3|win_rate|numeric
+apex_heatmap_phase3|wins|bigint
+apex_leaderboard|apex_avg_days|real
+apex_leaderboard|apex_contracts|real
+apex_leaderboard|apex_pass_rate|real
+apex_leaderboard|apex_phase|integer
+apex_leaderboard|apex_potential_score|double precision
+apex_leaderboard|created_at|timestamp without time zone
+apex_leaderboard|deflated_sharpe|real
+apex_leaderboard|id|uuid
+apex_leaderboard|instrument_id|text
+apex_leaderboard|net_profit|real
+apex_leaderboard|parameters|jsonb
+apex_leaderboard|phase1_score|double precision
+apex_leaderboard|phase2_score|double precision
+apex_leaderboard|phase3_score|double precision
+apex_leaderboard|sharpe_ratio|real
+apex_leaderboard|strategy_type_id|text
+apex_leaderboard|trades_per_tradeable_day|double precision
+bandit_weights|alpha|real
+bandit_weights|beta|real
+bandit_weights|id|integer
+bandit_weights|instrument_id|text
+bandit_weights|last_updated|timestamp without time zone
+bandit_weights|mode|character varying
+bandit_weights|regime_id|integer
+bandit_weights|strategy_type_id|text
+bandit_weights|total_trials|integer
+bandit_weights|total_wins|integer
+bandit_weights_backup_20260130|alpha|real
+bandit_weights_backup_20260130|beta|real
+bandit_weights_backup_20260130|id|integer
+bandit_weights_backup_20260130|instrument_id|text
+bandit_weights_backup_20260130|last_updated|timestamp without time zone
+bandit_weights_backup_20260130|regime_id|integer
+bandit_weights_backup_20260130|strategy_type_id|text
+bandit_weights_backup_20260130|total_trials|integer
+bandit_weights_backup_20260130|total_wins|integer
+bench_bypass_log|bypassed_at|timestamp without time zone
+bench_bypass_log|firm|character varying
+bench_bypass_log|id|integer
+bench_bypass_log|operator|character varying
+bench_bypass_log|phase|character varying
+bench_bypass_log|reason|text
+bench_bypass_log|target_account_name|character varying
+bench_bypass_log|winner_id|uuid
+category_leaderboard|apex_pass_rate|real
+category_leaderboard|apex_phase|integer
+category_leaderboard|avg_score|numeric
+category_leaderboard|best_eval_winner_id|uuid
+category_leaderboard|best_pa_winner_id|uuid
+category_leaderboard|best_pa_winner_name|character varying
+category_leaderboard|best_score|numeric
+category_leaderboard|best_winner_id|uuid
+category_leaderboard|best_winner_name|character varying
+category_leaderboard|best_winner_params|jsonb
+category_leaderboard|category_key|text
+category_leaderboard|confidence_tier|text
+category_leaderboard|first_discovered|timestamp without time zone
+category_leaderboard|instrument_id|text
+category_leaderboard|last_discovered|timestamp without time zone
+category_leaderboard|max_drawdown|real
+category_leaderboard|pa_max_drawdown|real
+category_leaderboard|pa_profit_factor|real
+category_leaderboard|phase1_avg_days|numeric
+category_leaderboard|phase1_pass_rate|numeric
+category_leaderboard|phase1_score|numeric
+category_leaderboard|phase2_avg_days|numeric
+category_leaderboard|phase2_pass_rate|numeric
+category_leaderboard|phase2_score|numeric
+category_leaderboard|phase3_avg_days|numeric
+category_leaderboard|phase3_pass_rate|numeric
+category_leaderboard|phase3_score|numeric
+category_leaderboard|profit_factor|real
+category_leaderboard|refined_count|bigint
+category_leaderboard|refinement_status|character varying
+category_leaderboard|strategy_type_id|text
+category_leaderboard|timeframe|character varying
+category_leaderboard|variant_count|bigint
+category_leaderboard_all|apex_pass_rate|real
+category_leaderboard_all|apex_phase|integer
+category_leaderboard_all|avg_score|numeric
+category_leaderboard_all|best_eval_winner_id|uuid
+category_leaderboard_all|best_pa_winner_id|uuid
+category_leaderboard_all|best_pa_winner_name|character varying
+category_leaderboard_all|best_score|numeric
+category_leaderboard_all|best_winner_id|uuid
+category_leaderboard_all|best_winner_name|character varying
+category_leaderboard_all|best_winner_params|jsonb
+category_leaderboard_all|category_key|text
+category_leaderboard_all|confidence_tier|text
+category_leaderboard_all|first_discovered|timestamp without time zone
+category_leaderboard_all|instrument_id|text
+category_leaderboard_all|last_discovered|timestamp without time zone
+category_leaderboard_all|max_drawdown|real
+category_leaderboard_all|pa_max_drawdown|real
+category_leaderboard_all|pa_profit_factor|real
+category_leaderboard_all|phase1_avg_days|numeric
+category_leaderboard_all|phase1_pass_rate|numeric
+category_leaderboard_all|phase1_score|numeric
+category_leaderboard_all|phase2_avg_days|numeric
+category_leaderboard_all|phase2_pass_rate|numeric
+category_leaderboard_all|phase2_score|numeric
+category_leaderboard_all|phase3_avg_days|numeric
+category_leaderboard_all|phase3_pass_rate|numeric
+category_leaderboard_all|phase3_score|numeric
+category_leaderboard_all|profit_factor|real
+category_leaderboard_all|refined_count|bigint
+category_leaderboard_all|refinement_status|character varying
+category_leaderboard_all|strategy_type_id|text
+category_leaderboard_all|timeframe|character varying
+category_leaderboard_all|variant_count|bigint
+category_summary|avg_score|double precision
+category_summary|best_eval_winner_id|uuid
+category_summary|best_pa_winner_id|uuid
+category_summary|best_score|double precision
+category_summary|best_winner_id|uuid
+category_summary|first_discovered|timestamp without time zone
+category_summary|instrument_id|text
+category_summary|last_discovered|timestamp without time zone
+category_summary|phase1_avg_days|double precision
+category_summary|phase1_pass_rate|double precision
+category_summary|phase1_score|double precision
+category_summary|phase2_avg_days|double precision
+category_summary|phase2_pass_rate|double precision
+category_summary|phase2_score|double precision
+category_summary|phase3_avg_days|double precision
+category_summary|phase3_pass_rate|double precision
+category_summary|phase3_score|double precision
+category_summary|refined_count|bigint
+category_summary|strategy_type_id|text
+category_summary|timeframe|character varying
+category_summary|variant_count|bigint
+category_summary_all|avg_score|double precision
+category_summary_all|best_eval_winner_id|uuid
+category_summary_all|best_pa_winner_id|uuid
+category_summary_all|best_score|double precision
+category_summary_all|best_winner_id|uuid
+category_summary_all|first_discovered|timestamp without time zone
+category_summary_all|instrument_id|text
+category_summary_all|last_discovered|timestamp without time zone
+category_summary_all|phase1_avg_days|double precision
+category_summary_all|phase1_pass_rate|double precision
+category_summary_all|phase1_score|double precision
+category_summary_all|phase2_avg_days|double precision
+category_summary_all|phase2_pass_rate|double precision
+category_summary_all|phase2_score|double precision
+category_summary_all|phase3_avg_days|double precision
+category_summary_all|phase3_pass_rate|double precision
+category_summary_all|phase3_score|double precision
+category_summary_all|refined_count|bigint
+category_summary_all|strategy_type_id|text
+category_summary_all|timeframe|character varying
+category_summary_all|variant_count|bigint
+daily_stats|avg_execution_ms|numeric
+daily_stats|date|date
+daily_stats|runs|bigint
+daily_stats|winners|bigint
+family_param_ranges|created_at|timestamp without time zone
+family_param_ranges|default_value|double precision
+family_param_ranges|family|character varying
+family_param_ranges|id|integer
+family_param_ranges|max_value|double precision
+family_param_ranges|min_value|double precision
+family_param_ranges|param_name|character varying
+family_param_ranges|strategy_type_id|character varying
+family_stats|bandit_alpha|double precision
+family_stats|bandit_beta|double precision
+family_stats|best_phase1_pr|double precision
+family_stats|best_phase2_pr|double precision
+family_stats|best_phase3_pr|double precision
+family_stats|coverage_pct|double precision
+family_stats|family|character varying
+family_stats|last_updated|timestamp without time zone
+family_stats|total_runs|integer
+family_stats|total_winners|integer
+firm_score_runs|data_end_timestamp|timestamp without time zone
+firm_score_runs|errors|integer
+firm_score_runs|finished_at|timestamp without time zone
+firm_score_runs|id|integer
+firm_score_runs|notes|text
+firm_score_runs|run_mode|character varying
+firm_score_runs|scored|integer
+firm_score_runs|skipped|integer
+firm_score_runs|started_at|timestamp without time zone
+firm_score_runs|time_budget_hit|boolean
+firm_score_runs|unscored_remaining|integer
+forward_test_bench|backtest_eval_score_at_enrollment|numeric
+forward_test_bench|backtest_expectancy_per_trade|numeric
+forward_test_bench|backtest_pa_score_at_enrollment|numeric
+forward_test_bench|backtest_training_end_date|date
+forward_test_bench|dll_breaches|integer
+forward_test_bench|enrolled_at|timestamp without time zone
+forward_test_bench|expected_weekly_trades|numeric
+forward_test_bench|firm|character varying
+forward_test_bench|forward_score_eval|numeric
+forward_test_bench|forward_score_pa|numeric
+forward_test_bench|graduated_eval_at|timestamp without time zone
+forward_test_bench|graduated_pa_at|timestamp without time zone
+forward_test_bench|id|integer
+forward_test_bench|last_fill_at|timestamp without time zone
+forward_test_bench|quarantine_events|integer
+forward_test_bench|retire_reason|character varying
+forward_test_bench|retired_at|timestamp without time zone
+forward_test_bench|sim_account_id|integer
+forward_test_bench|sim_eligible_session_count|integer
+forward_test_bench|sim_session_count|integer
+forward_test_bench|sim_trade_count|integer
+forward_test_bench|status|character varying
+forward_test_bench|upstream_demoted_at|timestamp without time zone
+forward_test_bench|winner_id|uuid
+forward_test_config|created_at|timestamp without time zone
+forward_test_config|enabled|boolean
+forward_test_config|firm|character varying
+forward_test_config|notes|text
+forward_test_config|target_bench_size|integer
+forward_test_config|target_eval_slots|integer
+forward_test_config|target_pa_slots|integer
+forward_test_config|updated_at|timestamp without time zone
+frequency_distribution|avg_apex_score|double precision
+frequency_distribution|avg_phase1_score|double precision
+frequency_distribution|avg_phase2_score|double precision
+frequency_distribution|avg_phase3_score|double precision
+frequency_distribution|frequency_category|text
+frequency_distribution|run_count|bigint
+global_stats|key|character varying
+global_stats|updated_at|timestamp without time zone
+global_stats|value_float|double precision
+global_stats|value_int|integer
+health_check_runs|check_type|text
+health_check_runs|completed_at|timestamp with time zone
+health_check_runs|failed_step_names|ARRAY
+health_check_runs|failed_steps|integer
+health_check_runs|full_report|jsonb
+health_check_runs|id|integer
+health_check_runs|invoked_by|text
+health_check_runs|passed_steps|integer
+health_check_runs|started_at|timestamp with time zone
+health_check_runs|status|text
+health_check_runs|summary|text
+health_check_runs|total_steps|integer
+instruments|active|boolean
+instruments|created_at|timestamp without time zone
+instruments|databento_symbol|text
+instruments|default_regime|text
+instruments|description|text
+instruments|family|character varying
+instruments|family_order|integer
+instruments|fee|real
+instruments|id|text
+instruments|metadata|jsonb
+instruments|next_roll_date|date
+instruments|point_value|real
+instruments|slippage_pessimistic_ticks|integer
+instruments|slippage_ticks|integer
+instruments|symbol|text
+instruments|tick_size|real
+instruments|tick_value|real
+instruments|tradovate_symbol|character varying
+instruments|updated_at|timestamp without time zone
+instruments_active_backup|active|boolean
+instruments_active_backup|id|text
+instruments_active_backup|symbol|text
+live_fills|fee|numeric
+live_fills|filled_at|timestamp without time zone
+live_fills|id|integer
+live_fills|live_order_id|integer
+live_fills|price|numeric
+live_fills|quantity|integer
+live_fills|tradovate_fill_id|integer
+live_orders|action|character varying
+live_orders|avg_fill_price|numeric
+live_orders|cancelled_at|timestamp without time zone
+live_orders|contract_symbol|character varying
+live_orders|created_at|timestamp without time zone
+live_orders|error_message|text
+live_orders|filled_at|timestamp without time zone
+live_orders|filled_quantity|integer
+live_orders|id|integer
+live_orders|live_strategy_id|integer
+live_orders|order_type|character varying
+live_orders|price|numeric
+live_orders|quantity|integer
+live_orders|signal_reason|text
+live_orders|status|character varying
+live_orders|stop_price|numeric
+live_orders|tradovate_order_id|bigint
+live_positions|avg_entry_price|numeric
+live_positions|closed_at|timestamp without time zone
+live_positions|contract_symbol|character varying
+live_positions|current_price|numeric
+live_positions|id|integer
+live_positions|live_strategy_id|integer
+live_positions|opened_at|timestamp without time zone
+live_positions|quantity|integer
+live_positions|realized_pnl|numeric
+live_positions|stop_order_id|text
+live_positions|take_profit_order_id|text
+live_positions|unrealized_pnl|numeric
+live_strategies|contract_size|numeric
+live_strategies|created_at|timestamp without time zone
+live_strategies|current_position|integer
+live_strategies|daily_loss_limit|numeric
+live_strategies|daily_pnl|numeric
+live_strategies|id|integer
+live_strategies|is_enabled|boolean
+live_strategies|last_signal_time|timestamp without time zone
+live_strategies|last_trade_date|date
+live_strategies|max_drawdown|numeric
+live_strategies|max_positions|integer
+live_strategies|orphan_quarantined_at|timestamp without time zone
+live_strategies|role|character varying
+live_strategies|session_end|time without time zone
+live_strategies|session_start|time without time zone
+live_strategies|sim_account_id|integer
+live_strategies|total_pnl|numeric
+live_strategies|trading_days|character varying
+live_strategies|updated_at|timestamp without time zone
+live_strategies|winner_id|uuid
+nt_account_snapshots|account_name|character varying
+nt_account_snapshots|buying_power|numeric
+nt_account_snapshots|cash_value|numeric
+nt_account_snapshots|id|bigint
+nt_account_snapshots|net_liquidation|numeric
+nt_account_snapshots|observed_at|timestamp with time zone
+nt_account_snapshots|realized_pnl|numeric
+nt_account_snapshots|received_at|timestamp with time zone
+nt_account_snapshots|unrealized_pnl|numeric
+nt_executions|account|text
+nt_executions|classification|text
+nt_executions|execution_id|text
+nt_executions|id|integer
+nt_executions|instrument|text
+nt_executions|matched_order_id|integer
+nt_executions|matched_position_id|integer
+nt_executions|nt_time|timestamp with time zone
+nt_executions|order_id|text
+nt_executions|price|numeric
+nt_executions|quantity|integer
+nt_executions|raw_json|jsonb
+nt_executions|received_at|timestamp with time zone
+nt_executions|reconciled_at|timestamp with time zone
+nt_executions|side|text
+nt_rejection_events|action_taken|text
+nt_rejection_events|detected_at|timestamp without time zone
+nt_rejection_events|event_type|text
+nt_rejection_events|follower_account|text
+nt_rejection_events|follower_pos|integer
+nt_rejection_events|id|integer
+nt_rejection_events|instrument|text
+nt_rejection_events|reason|text
+nt_rejection_events|sim_account|text
+nt_rejection_events|sim_pos|integer
+nt_rejection_events|strategy_id|integer
+optimizer_state|best_params|jsonb
+optimizer_state|best_score|real
+optimizer_state|exhausted|boolean
+optimizer_state|id|integer
+optimizer_state|instrument_id|text
+optimizer_state|last_updated|timestamp without time zone
+optimizer_state|mode|character varying
+optimizer_state|model_pickle|bytea
+optimizer_state|observation_count|integer
+optimizer_state|regime_id|integer
+optimizer_state|strategy_type_id|text
+overall_leaderboard|dsr_confidence|double precision
+overall_leaderboard|id|uuid
+overall_leaderboard|instrument_id|text
+overall_leaderboard|net_profit|real
+overall_leaderboard|optimization_score|double precision
+overall_leaderboard|overall_rank|bigint
+overall_leaderboard|parameters|jsonb
+overall_leaderboard|phase1_score|double precision
+overall_leaderboard|phase2_score|double precision
+overall_leaderboard|phase3_score|double precision
+overall_leaderboard|run_timestamp|timestamp without time zone
+overall_leaderboard|sharpe_ratio|real
+overall_leaderboard|strategy_type_id|text
+phase1_leaderboard|apex_phase1_avg_days|real
+phase1_leaderboard|apex_phase1_pr90|real
+phase1_leaderboard|global_rank|bigint
+phase1_leaderboard|id|uuid
+phase1_leaderboard|instrument_id|text
+phase1_leaderboard|instrument_rank|bigint
+phase1_leaderboard|net_profit|real
+phase1_leaderboard|parameters|jsonb
+phase1_leaderboard|phase1_score|double precision
+phase1_leaderboard|run_timestamp|timestamp without time zone
+phase1_leaderboard|sharpe_ratio|real
+phase1_leaderboard|strategy_type_id|text
+phase2_leaderboard|apex_phase2_avg_days|real
+phase2_leaderboard|apex_phase2_consistency_margin|double precision
+phase2_leaderboard|apex_phase2_pr90|real
+phase2_leaderboard|global_rank|bigint
+phase2_leaderboard|id|uuid
+phase2_leaderboard|instrument_id|text
+phase2_leaderboard|instrument_rank|bigint
+phase2_leaderboard|net_profit|real
+phase2_leaderboard|parameters|jsonb
+phase2_leaderboard|phase2_score|double precision
+phase2_leaderboard|run_timestamp|timestamp without time zone
+phase2_leaderboard|sharpe_ratio|real
+phase2_leaderboard|strategy_type_id|text
+phase3_leaderboard|apex_phase3_avg_days|real
+phase3_leaderboard|apex_phase3_consistency_margin|double precision
+phase3_leaderboard|apex_phase3_mini_cycles|double precision
+phase3_leaderboard|apex_phase3_pr365|real
+phase3_leaderboard|global_rank|bigint
+phase3_leaderboard|id|uuid
+phase3_leaderboard|instrument_id|text
+phase3_leaderboard|instrument_rank|bigint
+phase3_leaderboard|net_profit|real
+phase3_leaderboard|parameters|jsonb
+phase3_leaderboard|phase3_score|double precision
+phase3_leaderboard|run_timestamp|timestamp without time zone
+phase3_leaderboard|sharpe_ratio|real
+phase3_leaderboard|strategy_type_id|text
+prop_farm_accounts|account_name|character varying
+prop_farm_accounts|account_size|integer
+prop_farm_accounts|activation_cost|numeric
+prop_farm_accounts|balance_updated_at|timestamp without time zone
+prop_farm_accounts|blown_date|date
+prop_farm_accounts|created_at|timestamp without time zone
+prop_farm_accounts|current_balance|numeric
+prop_farm_accounts|drawdown_type|character varying
+prop_farm_accounts|eval_cost|numeric
+prop_farm_accounts|eval_pass_date|date
+prop_farm_accounts|eval_start_date|date
+prop_farm_accounts|firm|character varying
+prop_farm_accounts|first_payout_date|date
+prop_farm_accounts|high_water_mark|numeric
+prop_farm_accounts|id|integer
+prop_farm_accounts|instrument|character varying
+prop_farm_accounts|notes|text
+prop_farm_accounts|pa_activation_date|date
+prop_farm_accounts|sim_account_id|integer
+prop_farm_accounts|status|character varying
+prop_farm_accounts|strategy_type|character varying
+prop_farm_accounts|total_payouts|numeric
+prop_farm_accounts|updated_at|timestamp without time zone
+prop_farm_accounts|winner_id|uuid
+prop_farm_decisions|accounts_purchased|integer
+prop_farm_decisions|created_at|timestamp without time zone
+prop_farm_decisions|decision_date|date
+prop_farm_decisions|id|integer
+prop_farm_decisions|portfolio_status|jsonb
+prop_farm_decisions|rationale|text
+prop_farm_decisions|strategies_selected|jsonb
+prop_farm_decisions|total_spent|numeric
+prop_farm_payouts|account_id|integer
+prop_farm_payouts|amount|numeric
+prop_farm_payouts|created_at|timestamp without time zone
+prop_farm_payouts|id|integer
+prop_farm_payouts|notes|text
+prop_farm_payouts|payout_date|date
+prop_farm_payouts|processing_days|integer
+regime_history|adx_14d|real
+regime_history|atr_20d|real
+regime_history|atr_pct|real
+regime_history|date|date
+regime_history|id|integer
+regime_history|instrument_id|text
+regime_history|price_vs_sma200|real
+regime_history|raw_features|jsonb
+regime_history|regime_id|integer
+regimes|color|text
+regimes|created_at|timestamp without time zone
+regimes|description|text
+regimes|detection_rules|jsonb
+regimes|id|integer
+regimes|name|text
+regimes|trend_direction|text
+regimes|volatility_range|text
+research_papers|abstract|text
+research_papers|analyzed_at|timestamp without time zone
+research_papers|authors|text
+research_papers|extracted_strategies|jsonb
+research_papers|fetched_at|timestamp without time zone
+research_papers|full_text|text
+research_papers|id|integer
+research_papers|relevance_score|real
+research_papers|reviewed|boolean
+research_papers|source|text
+research_papers|summary|text
+research_papers|title|text
+research_papers|url|text
+research_trigger|exhausted_spaces|bigint
+research_trigger|exhaustion_pct|numeric
+research_trigger|total_spaces|bigint
+runs|apex_best_phase|integer
+runs|apex_best_pr|real
+runs|apex_phase1_avg_days|real
+runs|apex_phase1_contracts|real
+runs|apex_phase1_pr90|real
+runs|apex_phase1_tradeable_days|double precision
+runs|apex_phase2_avg_days|real
+runs|apex_phase2_consistency_margin|double precision
+runs|apex_phase2_contracts|real
+runs|apex_phase2_pr90|real
+runs|apex_phase2_tradeable_days|double precision
+runs|apex_phase3_avg_days|real
+runs|apex_phase3_consistency_margin|double precision
+runs|apex_phase3_contracts|real
+runs|apex_phase3_mini_cycles|double precision
+runs|apex_phase3_pr365|real
+runs|apex_phase3_tradeable_days|double precision
+runs|apex_potential_score|double precision
+runs|avg_trade_value|real
+runs|backtest_end|date
+runs|backtest_start|date
+runs|base_timeframe|character varying
+runs|contract_size|real
+runs|dsr_confidence|double precision
+runs|engine_version|text
+runs|execution_time_ms|integer
+runs|failure_reason|text
+runs|id|uuid
+runs|instrument_id|text
+runs|is_refinement|boolean
+runs|max_drawdown|real
+runs|max_drawdown_pct|real
+runs|net_profit|real
+runs|optimization_mode|character varying
+runs|optimization_score|double precision
+runs|parameter_hash|text
+runs|parameters|jsonb
+runs|passed_filter|boolean
+runs|phase1_score|double precision
+runs|phase2_score|double precision
+runs|phase3_score|double precision
+runs|phase_weights|jsonb
+runs|profit_factor|real
+runs|raw_results|jsonb
+runs|refinement_parent_id|uuid
+runs|regime_id|integer
+runs|required_timeframes|ARRAY
+runs|run_timestamp|timestamp without time zone
+runs|sharpe_ratio|real
+runs|sortino_ratio|real
+runs|strategy_type_id|text
+runs|total_trades|integer
+runs|tradeable_days_in_backtest|integer
+runs|trades_per_tradeable_day|double precision
+runs|win_rate|real
+runs|worker_id|integer
+sim_accounts|balance|numeric
+sim_accounts|broker_account_name|character varying
+sim_accounts|created_at|timestamp without time zone
+sim_accounts|environment|character varying
+sim_accounts|id|integer
+sim_accounts|is_active|boolean
+sim_accounts|name|character varying
+sim_accounts|role|character varying
+sim_accounts|tradovate_account_id|character varying
+sim_accounts|updated_at|timestamp without time zone
+space_exhaustion|coverage_pct|real
+space_exhaustion|exhausted_at|timestamp without time zone
+space_exhaustion|id|integer
+space_exhaustion|instrument_id|text
+space_exhaustion|regime_id|integer
+space_exhaustion|strategy_type_id|text
+space_exhaustion|total_possible|integer
+space_exhaustion|total_tested|integer
+strategy_ideas|created_at|timestamp without time zone
+strategy_ideas|description|text
+strategy_ideas|entry_rules|text
+strategy_ideas|estimated_complexity|text
+strategy_ideas|exit_rules|text
+strategy_ideas|id|integer
+strategy_ideas|implementation_notes|text
+strategy_ideas|implemented|boolean
+strategy_ideas|logic_pseudocode|text
+strategy_ideas|name|text
+strategy_ideas|parameter_suggestions|jsonb
+strategy_ideas|source_paper_id|integer
+strategy_ideas|strategy_type_id|text
+strategy_ideas|suitable_instruments|ARRAY
+strategy_types|active|boolean
+strategy_types|category|text
+strategy_types|created_at|timestamp without time zone
+strategy_types|description|text
+strategy_types|id|text
+strategy_types|name|text
+strategy_types|parameter_schema|jsonb
+unvalidated_winners|apex_potential_score|double precision
+unvalidated_winners|created_at|timestamp without time zone
+unvalidated_winners|hours_waiting|numeric
+unvalidated_winners|id|uuid
+unvalidated_winners|instrument_id|text
+unvalidated_winners|sharpe_ratio|real
+unvalidated_winners|strategy_type_id|text
+winner_firm_scores|account_size|integer
+winner_firm_scores|contract_compatible|boolean
+winner_firm_scores|data_end_timestamp|timestamp without time zone
+winner_firm_scores|error_message|text
+winner_firm_scores|eval_avg_days|double precision
+winner_firm_scores|eval_pass_rate|double precision
+winner_firm_scores|eval_score|double precision
+winner_firm_scores|firm|character varying
+winner_firm_scores|id|integer
+winner_firm_scores|news_n_trades_in_lockout|integer
+winner_firm_scores|news_pct_pnl|double precision
+winner_firm_scores|news_safe|boolean
+winner_firm_scores|pa_avg_cycles|double precision
+winner_firm_scores|pa_avg_extracted|double precision
+winner_firm_scores|pa_score|double precision
+winner_firm_scores|pa_survival_rate|double precision
+winner_firm_scores|score_version|smallint
+winner_firm_scores|scored_at|timestamp without time zone
+winner_firm_scores|scoring_duration_ms|integer
+winner_firm_scores|winner_id|uuid
+winner_latest_scores|computed_at|timestamp without time zone
+winner_latest_scores|data_end|timestamp without time zone
+winner_latest_scores|forward_score|real
+winner_latest_scores|fresh_score|real
+winner_latest_scores|max_drawdown|real
+winner_latest_scores|net_profit|real
+winner_latest_scores|profit_factor|real
+winner_latest_scores|recent_score|real
+winner_latest_scores|total_trades|integer
+winner_latest_scores|trigger_type|character varying
+winner_latest_scores|win_rate|real
+winner_latest_scores|winner_id|uuid
+winner_performance|apex_score_delta|numeric
+winner_performance|created_at|timestamp without time zone
+winner_performance|current_apex_score|numeric
+winner_performance|current_max_drawdown|numeric
+winner_performance|current_net_profit|numeric
+winner_performance|current_p1_pass_rate|numeric
+winner_performance|current_p2_pass_rate|numeric
+winner_performance|current_p3_pass_rate|numeric
+winner_performance|current_profit_factor|numeric
+winner_performance|current_sharpe|numeric
+winner_performance|current_total_trades|integer
+winner_performance|current_win_rate|numeric
+winner_performance|degradation_flag|boolean
+winner_performance|degradation_reason|text
+winner_performance|eval_date|date
+winner_performance|id|integer
+winner_performance|profit_delta|numeric
+winner_performance|sharpe_delta|numeric
+winner_performance|winner_id|uuid
+winner_score_history|avg_trade|real
+winner_score_history|computed_at|timestamp without time zone
+winner_score_history|data_days|integer
+winner_score_history|data_end|timestamp without time zone
+winner_score_history|data_start|timestamp without time zone
+winner_score_history|forward_score|real
+winner_score_history|fresh_score|real
+winner_score_history|id|integer
+winner_score_history|max_drawdown|real
+winner_score_history|net_profit|real
+winner_score_history|notes|text
+winner_score_history|profit_factor|real
+winner_score_history|recent_score|real
+winner_score_history|total_trades|integer
+winner_score_history|trigger_type|character varying
+winner_score_history|win_rate|real
+winner_score_history|winner_id|uuid
+winners|apex_avg_days|real
+winners|apex_contracts|real
+winners|apex_pass_rate|real
+winners|apex_phase|integer
+winners|apex_potential_score|double precision
+winners|base_timeframe|character varying
+winners|contract_size|real
+winners|created_at|timestamp without time zone
+winners|critical_params|ARRAY
+winners|deflated_sharpe|real
+winners|deployed_at|timestamp without time zone
+winners|discovery_source|character varying
+winners|forward_score|real
+winners|forward_score_at|timestamp without time zone
+winners|fresh_data_end|timestamp without time zone
+winners|fresh_max_drawdown|real
+winners|fresh_net_profit|real
+winners|fresh_profit_factor|real
+winners|fresh_score|real
+winners|fresh_score_at|timestamp without time zone
+winners|fresh_total_trades|integer
+winners|fresh_win_rate|real
+winners|id|uuid
+winners|instrument_id|text
+winners|live_enabled|boolean
+winners|name|character varying
+winners|net_profit|real
+winners|ninja_script|text
+winners|notified_sheets|boolean
+winners|notified_telegram|boolean
+winners|parameters|jsonb
+winners|phase1_score|double precision
+winners|phase2_score|double precision
+winners|phase3_score|double precision
+winners|profit_factor|double precision
+winners|recent_score|real
+winners|recent_score_at|timestamp without time zone
+winners|refined_improvement_pct|double precision
+winners|refined_run_id|uuid
+winners|refinement_claimed_at|timestamp without time zone
+winners|refinement_status|character varying
+winners|required_timeframes|ARRAY
+winners|robustness_completed_at|timestamp without time zone
+winners|robustness_queued_at|timestamp without time zone
+winners|robustness_score|double precision
+winners|robustness_validated|boolean
+winners|rule_version|character varying
+winners|run_id|uuid
+winners|sensitivity_scores|jsonb
+winners|sharpe_ratio|real
+winners|sheets_row_id|text
+winners|status|text
+winners|strategy_type_id|text
+winners|trades_per_tradeable_day|double precision
+winners|trials_at_discovery|integer
+winners|validated_at|timestamp without time zone
+winners|winner_mode|character varying
+winners_backup_v4|apex_avg_days|real
+winners_backup_v4|apex_contracts|real
+winners_backup_v4|apex_pass_rate|real
+winners_backup_v4|apex_phase|integer
+winners_backup_v4|apex_potential_score|double precision
+winners_backup_v4|base_timeframe|character varying
+winners_backup_v4|contract_size|real
+winners_backup_v4|created_at|timestamp without time zone
+winners_backup_v4|critical_params|ARRAY
+winners_backup_v4|deflated_sharpe|real
+winners_backup_v4|deployed_at|timestamp without time zone
+winners_backup_v4|discovery_source|character varying
+winners_backup_v4|id|uuid
+winners_backup_v4|instrument_id|text
+winners_backup_v4|live_enabled|boolean
+winners_backup_v4|name|character varying
+winners_backup_v4|net_profit|real
+winners_backup_v4|ninja_script|text
+winners_backup_v4|notified_sheets|boolean
+winners_backup_v4|notified_telegram|boolean
+winners_backup_v4|parameters|jsonb
+winners_backup_v4|phase1_score|double precision
+winners_backup_v4|phase2_score|double precision
+winners_backup_v4|phase3_score|double precision
+winners_backup_v4|profit_factor|double precision
+winners_backup_v4|refined_improvement_pct|double precision
+winners_backup_v4|refined_run_id|uuid
+winners_backup_v4|refinement_claimed_at|timestamp without time zone
+winners_backup_v4|refinement_status|character varying
+winners_backup_v4|required_timeframes|ARRAY
+winners_backup_v4|robustness_completed_at|timestamp without time zone
+winners_backup_v4|robustness_queued_at|timestamp without time zone
+winners_backup_v4|robustness_score|double precision
+winners_backup_v4|robustness_validated|boolean
+winners_backup_v4|run_id|uuid
+winners_backup_v4|sensitivity_scores|jsonb
+winners_backup_v4|sharpe_ratio|real
+winners_backup_v4|sheets_row_id|text
+winners_backup_v4|status|text
+winners_backup_v4|strategy_type_id|text
+winners_backup_v4|trades_per_tradeable_day|double precision
+winners_backup_v4|trials_at_discovery|integer
+winners_backup_v4|validated_at|timestamp without time zone
+winners_pre_databento_20260426|apex_avg_days|real
+winners_pre_databento_20260426|apex_contracts|real
+winners_pre_databento_20260426|apex_pass_rate|real
+winners_pre_databento_20260426|apex_phase|integer
+winners_pre_databento_20260426|apex_potential_score|double precision
+winners_pre_databento_20260426|base_timeframe|character varying
+winners_pre_databento_20260426|contract_size|real
+winners_pre_databento_20260426|created_at|timestamp without time zone
+winners_pre_databento_20260426|critical_params|ARRAY
+winners_pre_databento_20260426|deflated_sharpe|real
+winners_pre_databento_20260426|deployed_at|timestamp without time zone
+winners_pre_databento_20260426|discovery_source|character varying
+winners_pre_databento_20260426|forward_score|real
+winners_pre_databento_20260426|forward_score_at|timestamp without time zone
+winners_pre_databento_20260426|fresh_data_end|timestamp without time zone
+winners_pre_databento_20260426|fresh_max_drawdown|real
+winners_pre_databento_20260426|fresh_net_profit|real
+winners_pre_databento_20260426|fresh_profit_factor|real
+winners_pre_databento_20260426|fresh_score|real
+winners_pre_databento_20260426|fresh_score_at|timestamp without time zone
+winners_pre_databento_20260426|fresh_total_trades|integer
+winners_pre_databento_20260426|fresh_win_rate|real
+winners_pre_databento_20260426|id|uuid
+winners_pre_databento_20260426|instrument_id|text
+winners_pre_databento_20260426|live_enabled|boolean
+winners_pre_databento_20260426|name|character varying
+winners_pre_databento_20260426|net_profit|real
+winners_pre_databento_20260426|ninja_script|text
+winners_pre_databento_20260426|notified_sheets|boolean
+winners_pre_databento_20260426|notified_telegram|boolean
+winners_pre_databento_20260426|parameters|jsonb
+winners_pre_databento_20260426|phase1_score|double precision
+winners_pre_databento_20260426|phase2_score|double precision
+winners_pre_databento_20260426|phase3_score|double precision
+winners_pre_databento_20260426|profit_factor|double precision
+winners_pre_databento_20260426|recent_score|real
+winners_pre_databento_20260426|recent_score_at|timestamp without time zone
+winners_pre_databento_20260426|refined_improvement_pct|double precision
+winners_pre_databento_20260426|refined_run_id|uuid
+winners_pre_databento_20260426|refinement_claimed_at|timestamp without time zone
+winners_pre_databento_20260426|refinement_status|character varying
+winners_pre_databento_20260426|required_timeframes|ARRAY
+winners_pre_databento_20260426|robustness_completed_at|timestamp without time zone
+winners_pre_databento_20260426|robustness_queued_at|timestamp without time zone
+winners_pre_databento_20260426|robustness_score|double precision
+winners_pre_databento_20260426|robustness_validated|boolean
+winners_pre_databento_20260426|rule_version|character varying
+winners_pre_databento_20260426|run_id|uuid
+winners_pre_databento_20260426|sensitivity_scores|jsonb
+winners_pre_databento_20260426|sharpe_ratio|real
+winners_pre_databento_20260426|sheets_row_id|text
+winners_pre_databento_20260426|status|text
+winners_pre_databento_20260426|strategy_type_id|text
+winners_pre_databento_20260426|trades_per_tradeable_day|double precision
+winners_pre_databento_20260426|trials_at_discovery|integer
+winners_pre_databento_20260426|validated_at|timestamp without time zone
+winners_pre_databento_20260426|winner_mode|character varying
