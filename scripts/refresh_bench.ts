@@ -589,21 +589,30 @@ async function assertNoLookAheadLeakage(sql: Sql, winnerId: string): Promise<voi
 }
 
 /**
- * contractRollWithin14Days — Option (A) from issue #259 design. Column
- * `instruments.next_roll_date` added by migration v5.2.0e. NULL → no roll-calendar
- * data for this instrument; pass-through (caller honors --allow-roll-test).
+ * contractRollWithin14Days — queries `instrument_roll_calendar` (v5.2.0f) for the
+ * next upcoming roll date for this instrument. Throws `ContractRollError` if any
+ * roll is within 14 calendar days.
  *
- * Roll-calendar population is a separate engine concern (a weekly job that reads CME
- * futures calendars and updates per-instrument). Tracked in follow-up:
- * FU-2026-05-25-INSTRUMENT-ROLL-CALENDAR.
+ * Population: `instrument_roll_calendar` is hardcoded for ~24 months in migration
+ * v5.2.0g. Automated CME-calendar refresh remains future work (issue #264 follow-up).
+ *
+ * Empty result set (no roll data for this instrument) → pass-through. New instrument
+ * additions should land with a paired roll-calendar entry; if they don't, the guard
+ * silently does nothing rather than failing-closed, which matches the conservative
+ * "only block when we have positive evidence of an imminent roll" semantics.
  */
 async function assertNoContractRoll(sql: Sql, instrumentId: string, allowOverride: boolean): Promise<void> {
   if (allowOverride) return;
-  const rows = await sql<{ next_roll_date: Date | null }[]>`
-    SELECT next_roll_date FROM instruments WHERE id = ${instrumentId} LIMIT 1
+  const rows = await sql<{ roll_date: Date }[]>`
+    SELECT roll_date
+    FROM instrument_roll_calendar
+    WHERE instrument_id = ${instrumentId}
+      AND roll_date >= CURRENT_DATE
+    ORDER BY roll_date ASC
+    LIMIT 1
   `;
-  const next = rows[0]?.next_roll_date ?? null;
-  if (next === null) return; // no roll-calendar data yet
+  const next = rows[0]?.roll_date ?? null;
+  if (next === null) return; // no roll-calendar data for this instrument (pass-through)
   const cutoff = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
   if (next <= cutoff) {
     throw new ContractRollError(instrumentId, next.toISOString().slice(0, 10));
@@ -1128,6 +1137,24 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
   }
 
+  // Already-enrolled-for-firm check. Partial unique idx_bench_unique_active covers
+  // (winner_id, firm) WHERE status IN ('testing','graduated') — per PRD §8.5 a single
+  // bench seat tests BOTH eval and PA phases. The enrollment loop runs phase-eval and
+  // phase-pa sequentially; the second pass would otherwise hit the unique constraint
+  // when fetchTopCandidates returns the same top winners for both phases (which is
+  // correct now that scoring is firm-agnostic, pending F5 firm-specific scoring).
+  const already = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM forward_test_bench
+      WHERE winner_id = ${cand.winner_id}
+        AND firm = ${firm}
+        AND status IN ('testing','graduated')
+    ) AS exists
+  `;
+  if (already[0]?.exists === true) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'already_enrolled_for_firm' };
+  }
+
   try {
     await assertNoLookAheadLeakage(sql, cand.winner_id);
     await assertNoContractRoll(sql, cand.instrument_id, opts.allowRollTest);
@@ -1228,17 +1255,22 @@ async function tryEnrollOne(
 }
 
 async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise<Candidate[]> {
-  // SCHEMA-REALITY (2026-05-15, issue #259 Phantom-4 close-out):
-  // Dropped the HTTP path to https://ralph.rhds.dev/api/categories/firm/{firm}?phase=... entirely.
-  // The public route is behind Cloudflare Access self-hosted (live 302 → jdrolls.cloudflareaccess.com)
-  // and `refresh_bench` runs ON dora anyway — same Postgres, single source of truth, zero auth surface.
+  // SCHEMA-REALITY (2026-05-15, issue #259 Phantom-4 close-out + 2026-05-15 hot-fix):
   //
-  // The public endpoint internally just SELECTs from `winners` + projects firm-specific scoring;
-  // we replicate that here. If the project-snapshot scoring formula diverges from the dashboard's
-  // (e.g., dashboard applies a freshness decay), document divergence in the run ISA's ## Decisions.
+  // 1. Dropped HTTP path to https://ralph.rhds.dev/api/categories/firm/{firm}?phase=... entirely.
+  //    The public route is behind Cloudflare Access self-hosted and refresh_bench runs ON dora
+  //    anyway — same Postgres, single source of truth, zero auth surface.
   //
-  // Phase-scoring: PA uses phase1_score, EVAL uses phase2_score (per dashboard convention).
-  const scoreCol = phase === 'pa' ? sql`w.phase1_score` : sql`w.phase2_score`;
+  // 2. The PRD §10 ISC-7 originally specified phase1_score/phase2_score columns for ranking. On
+  //    dora prod those columns are 0%-populated (72/72 NULL). Real ranking signal is
+  //    `apex_potential_score` (100% populated, firm-agnostic apex-style PA viability score —
+  //    matches what PROJECTS.md "100 winners scored across 3 firms / apex_pot=100" references).
+  //    Same column used for PA and EVAL ranking; firm-specific scoring (Bulenox/Tradeify/MFFU
+  //    bench-aware scoring) is the F5 follow-up — not gating seed.
+  //
+  // 3. `validated_at` and `phase1_score`/`phase2_score` are also unpopulated. The snapshot columns
+  //    use `runs.backtest_end` (via JOIN) and `apex_potential_score` as the carry-forward score.
+  void firm; void phase; // firm + phase filter is an F5 follow-up; today, top-20 globally
   const rows = await sql<{
     winner_id: string;
     instrument_id: string;
@@ -1255,18 +1287,19 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
       CASE WHEN w.trials_at_discovery > 0
            THEN w.net_profit::numeric / w.trials_at_discovery
            ELSE NULL END                                          AS backtest_expectancy_per_trade,
-      w.phase1_score                                              AS backtest_pa_score_at_enrollment,
-      w.phase2_score                                              AS backtest_eval_score_at_enrollment,
-      w.validated_at::date                                        AS backtest_training_end_date,
+      w.apex_potential_score                                      AS backtest_pa_score_at_enrollment,
+      w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
+      r.backtest_end                                              AS backtest_training_end_date,
       COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
-      ${scoreCol}                                                 AS score
+      w.apex_potential_score                                      AS score
     FROM winners w
+    JOIN runs r ON r.id = w.run_id
     WHERE w.status IN ('validated','deployed')
-      AND w.validated_at IS NOT NULL
       AND w.net_profit > 0
       AND w.trials_at_discovery > 0
-      AND ${scoreCol} IS NOT NULL
-    ORDER BY ${scoreCol} DESC NULLS LAST
+      AND w.apex_potential_score IS NOT NULL
+      AND r.backtest_end IS NOT NULL
+    ORDER BY w.apex_potential_score DESC NULLS LAST
     LIMIT 20
   `;
   return rows.map((r): Candidate => ({
