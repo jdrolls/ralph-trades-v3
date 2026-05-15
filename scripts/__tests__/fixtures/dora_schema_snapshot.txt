@@ -263,6 +263,13 @@ health_check_runs|started_at|timestamp with time zone
 health_check_runs|status|text
 health_check_runs|summary|text
 health_check_runs|total_steps|integer
+instrument_roll_calendar|contract_month|character varying
+instrument_roll_calendar|created_at|timestamp with time zone
+instrument_roll_calendar|id|bigint
+instrument_roll_calendar|instrument_id|text
+instrument_roll_calendar|notes|text
+instrument_roll_calendar|roll_date|date
+instrument_roll_calendar|source|text
 instruments|active|boolean
 instruments|created_at|timestamp without time zone
 instruments|databento_symbol|text
