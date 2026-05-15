@@ -819,10 +819,10 @@ Weekly digest surfaces:
 |---|---|---|
 | `backtest_expectancy_per_trade` | `SELECT runs.avg_trade_value FROM runs JOIN winners ON winners.run_id = runs.id WHERE winners.id = <winner_id>` | Snapshot at enrollment, written to `forward_test_bench.backtest_expectancy_per_trade`. **NEVER overwrite** (ISC-39). |
 | `backtest_training_end_date` | `runs.backtest_end` via the same JOIN | Snapshot at enrollment to `forward_test_bench.backtest_training_end_date`. |
-| `sim_expectancy_per_trade` | computed from `nt_executions` — see §8.2 canonical query | Read on every refresh from fills, NOT from `live_strategies.total_pnl` (ISC-52). |
-| `sim_trade_count` | `nt_executions` rows attributed to bench master, after enrolled_at | See §8.2. |
-| `sim_session_count` | distinct trading dates between enrolled_at and now | See §8.2. |
-| `sim_eligible_session_count` | distinct trading dates with ≥1 `signal_events` row for this strategy | Requires `signal_events` table (existing; written by engine when strategy fires). |
+| `sim_expectancy_per_trade` | computed from closed `live_positions` (where ralph-live writes `realized_pnl` at exit) — see §8.2 canonical query | Read on every refresh from fills, NOT from `live_strategies.total_pnl` (ISC-52). |
+| `sim_trade_count` | closed `live_positions` rows attributed to bench master (via `live_strategies.role='bench'`), after enrolled_at | See §8.2. |
+| `sim_session_count` | distinct trading dates with at least one closed bench position between enrolled_at and now | See §8.2. |
+| `sim_eligible_session_count` | distinct `nt_executions.nt_time::date` for the master sim_account since enrolled_at | **Approximation** — true session eligibility requires a future `session_events` table (FU-2026-05-20-SESSION-EVENTS-TABLE). nt_executions distinct-date gives reasonable cardinality without a new writer. |
 | `expected_sessions` (for survival_factor) | `sim_session_count` (i.e., trading days elapsed since enrollment, not calendar days) | Trading days; excludes weekends + futures holidays. |
 | `expected_weekly_trades` | `winners.trades_per_tradeable_day * 5` | Snapshot at enrollment. |
 | `quarantine_events` | `COUNT(*)` from `live_strategies.orphan_quarantined_at` history (or equivalent audit log) for this strategy since enrolled_at | Incremented at every quarantine entry. |
@@ -830,28 +830,39 @@ Weekly digest surfaces:
 
 ### 8.2 Canonical SQL to compute sim observations (per bench row)
 
+> **Schema-reality (2026-05-15, issue #259):** This block was rewritten to match dora prod.
+> The prior version referenced `nt_executions.realized_pnl`, `nt_executions.execution_time`,
+> `nt_executions.account_id`, and a `signal_events` table — all four were phantoms.
+> The corrected query reads closed-position rollups from `live_positions` (where ralph-live
+> already writes `realized_pnl` at exit) and approximates session-eligibility from
+> `nt_executions.nt_time` distinct dates. Code is canonical at `scripts/refresh_bench.ts`.
+
 ```sql
 WITH bench_fills AS (
-    SELECT e.execution_time, e.realized_pnl, DATE(e.execution_time) AS trade_date
-    FROM nt_executions e
-    JOIN sim_accounts sa ON sa.tradovate_account_id = e.account_id
-    WHERE sa.id = $sim_account_id
-      AND e.execution_time >= $enrolled_at
-      AND e.realized_pnl IS NOT NULL  -- realized fills only
+    SELECT lp.realized_pnl,
+           lp.closed_at,
+           DATE(lp.closed_at) AS trade_date
+    FROM live_positions lp
+    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+    WHERE ls.sim_account_id = $sim_account_id
+      AND ls.role = 'bench'
+      AND lp.closed_at IS NOT NULL
+      AND lp.closed_at >= $enrolled_at
 ),
-session_events AS (
-    SELECT DATE(se.signal_time) AS session_date
-    FROM signal_events se
-    WHERE se.live_strategy_id = $live_strategy_id
-      AND se.signal_time >= $enrolled_at
+session_dates AS (
+    SELECT DISTINCT DATE(e.nt_time) AS session_date
+    FROM nt_executions e
+    JOIN sim_accounts sa ON sa.tradovate_account_id = e.account
+    WHERE sa.id = $sim_account_id
+      AND e.nt_time >= $enrolled_at
 )
 SELECT
     COUNT(*)::int AS sim_trade_count,
     COALESCE(SUM(realized_pnl), 0)::numeric AS sim_total_pnl,
     CASE WHEN COUNT(*) = 0 THEN NULL ELSE SUM(realized_pnl) / COUNT(*) END::numeric AS sim_expectancy_per_trade,
     COUNT(DISTINCT trade_date)::int AS sim_session_count,
-    (SELECT COUNT(DISTINCT session_date) FROM session_events)::int AS sim_eligible_session_count,
-    MAX(execution_time) AS last_fill_at
+    (SELECT COUNT(*) FROM session_dates)::int AS sim_eligible_session_count,
+    MAX(closed_at) AS last_fill_at
 FROM bench_fills;
 ```
 
@@ -989,7 +1000,7 @@ WHERE status IN ('testing','graduated')
   AND dll_breaches > 0;
 ```
 
-**Race protection (all UPDATEs):** `AND NOT EXISTS (SELECT 1 FROM live_positions lp JOIN live_strategies ls ON lp.live_strategy_id = ls.id WHERE ls.sim_account_id = forward_test_bench.sim_account_id AND lp.is_flat = false)` — defer if a position is open (ISC-47).
+**Race protection (all UPDATEs):** `AND NOT EXISTS (SELECT 1 FROM live_positions lp JOIN live_strategies ls ON lp.live_strategy_id = ls.id WHERE ls.sim_account_id = forward_test_bench.sim_account_id AND ls.role = 'bench' AND lp.closed_at IS NULL)` — defer if a bench position is open (ISC-47). **Schema-reality (issue #259 R1):** the prior phrasing `lp.is_flat = false` named a phantom column. Real open-position check is `closed_at IS NULL`. The `ls.role = 'bench'` narrowing relies on migration v5.2.0c.
 
 ---
 
@@ -1006,7 +1017,7 @@ Copy from the source ISA. Each is one binary tool probe.
 
 ### Enrollment & Selection (5)
 - [ ] ISC-6: `refresh_bench.ts enroll --firm <firm> --dry-run` enrolls top-N PA-scored AND top-N Eval-scored winners
-- [ ] ISC-7: Tool reads `https://ralph.rhds.dev/api/categories/firm/{firm}?phase={pa|eval}` — `grep -r ralph.rhds.dev refresh_bench.ts`
+- [ ] ISC-7: Tool reads winner candidates directly from the `winners` table via `postgres.js` (Phantom-4 close-out, issue #259 R1 — see also FU-2026-05-17-CATO-RERUN-FORWARD-TEST for the original HTTP-path design). `refresh_bench.ts` runs on dora; identical PG connection eliminates the CF Access auth surface. Probe: `grep -n "FROM winners" scripts/refresh_bench.ts && ! grep -n "ralph.rhds.dev" scripts/refresh_bench.ts`.
 - [ ] ISC-8: Concurrent cross-firm enrollment of same winner allowed — dry-run output across 2 firms
 - [ ] ISC-9: **Anti** — Tool refuses to enroll a winner currently on a `live_strategies` row tied to `prop_farm_accounts.status IN (pa_active, funded)` — refusal test
 - [ ] ISC-10: **Anti** — Tool refuses winners with `instruments.active=false` — refusal test
@@ -1091,7 +1102,7 @@ Copy from the source ISA. Each is one binary tool probe.
 - [ ] ISC-67: **MEDIUM** — Migration `v5.2.0_forward_test_bench.sql` includes a `DOWN` section that reverses the migration atomically. Rollback test
 - [ ] ISC-68: **MEDIUM** — Retired/failed rows retained for 365 days then archived to `forward_test_bench_archive` table; learning-loop reads both. Retention check
 - [ ] ISC-69: **HIGH** — `backtest_expectancy_per_trade_at_enrollment` sourced from `runs.avg_trade_value` via `winners.run_id` JOIN; ISC-69 invariant: at every enrollment, `backtest_expectancy_per_trade` is non-null and matches `runs.avg_trade_value` at enrollment time. JOIN-test
-- [ ] ISC-70: **MEDIUM** — `ralph.rhds.dev/api/categories/firm/<firm>` API auth for the cron: bench cron uses same auth method as existing `refresh_winner_scores.py` (or runs DB-direct, not API); the agent picks one and documents in implementation log
+- [x] ISC-70: Resolved — bench cron uses DB-direct (postgres.js against the winners table on dora), not the HTTP API. The `ralph.rhds.dev` route is behind Cloudflare Access self-hosted, and refresh_bench runs on dora anyway. Closed by issue #259 Phantom-4 in R1.
 - [ ] ISC-71: **MEDIUM** — Three Telegram digest events (daily refresh delta, cron failure, weekly learnings) use the same chat_id but distinct message-format conventions; spec'd in §7.4 and §7.8
 - [ ] ISC-72: **HIGH** — Implementation does NOT run as a single `/fixissue` invocation (token-cap pattern per `feedback_fixissue_token_cap.md`); F1, F2, F3+F4+F5, F6+F7 chunked into separate sessions OR explicit chunking strategy in agent's plan
 

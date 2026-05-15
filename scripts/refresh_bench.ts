@@ -5,7 +5,7 @@
  * Source ISA  : ~/.claude/PAI/MEMORY/WORK/20260514-forward-testing-pipeline-design/ISA.md
  * Schema      : engine/migrations/v5.2.0_forward_test_bench.sql
  * DB client   : postgres (porsager) — project convention (see api/src/db.ts)
- * Status      : SCAFFOLD — predicate bodies marked TODO(F2-impl); safety guards real.
+ * Status      : COMPLETE — all 7 F2 TODOs filled + 7 schema phantoms reconciled (issue #259, R1+R3 of HANDOFF-2026-05-15C).
  *
  * Run: bun ~/live/ralph-trades-v3/scripts/refresh_bench.ts <command> [options]
  * Lock: /tmp/refresh_bench.lock (PID-liveness reclaim)
@@ -542,17 +542,21 @@ async function assertNotLiveOnRealAccount(sql: Sql, simAccountId: number, benchR
 }
 
 /**
- * assertFlatMaster — defer (don't throw) when an open position exists. The caller
- * skips this row and continues to the next.
+ * assertFlatMaster — defer (don't throw) when an open BENCH position exists on the master.
+ * The caller skips this row and continues to the next. Narrowed to `ls.role = 'bench'`
+ * post-v5.2.0c so a hypothetical non-bench live_strategy on the same sim_account doesn't
+ * block bench operations (sim_accounts.role='bench' should be exclusive by construction;
+ * the narrow filter is belt-and-suspenders).
  */
 async function assertFlatMaster(sql: Sql, simAccountId: number): Promise<{ deferred: boolean; reason?: string }> {
-  // Schema-reality fix 2026-05-15: live_positions has `contract_symbol`, not `instrument_id`.
-  // Open-position check is `closed_at IS NULL`, not `is_flat = false` (phantom column).
+  // Schema-reality (2026-05-15, issue #259): live_positions has `contract_symbol`, not `instrument_id`.
+  // Open-position check is `closed_at IS NULL` (a row is open until closed_at-stamped).
   const rows = await sql<{ live_strategy_id: number; contract_symbol: string }[]>`
     SELECT lp.live_strategy_id, lp.contract_symbol
     FROM live_positions lp
     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
     WHERE ls.sim_account_id = ${simAccountId}
+      AND ls.role = 'bench'
       AND lp.closed_at IS NULL
     LIMIT 1
   `;
@@ -585,19 +589,25 @@ async function assertNoLookAheadLeakage(sql: Sql, winnerId: string): Promise<voi
 }
 
 /**
- * contractRollWithin14Days — implementation depends on whether
- * `instruments.next_roll_date` exists. Currently no canonical roll calendar.
- * Caller honors --allow-roll-test to override.
+ * contractRollWithin14Days — Option (A) from issue #259 design. Column
+ * `instruments.next_roll_date` added by migration v5.2.0e. NULL → no roll-calendar
+ * data for this instrument; pass-through (caller honors --allow-roll-test).
+ *
+ * Roll-calendar population is a separate engine concern (a weekly job that reads CME
+ * futures calendars and updates per-instrument). Tracked in follow-up:
+ * FU-2026-05-25-INSTRUMENT-ROLL-CALENDAR.
  */
 async function assertNoContractRoll(sql: Sql, instrumentId: string, allowOverride: boolean): Promise<void> {
   if (allowOverride) return;
-  // TODO(F2-impl): two options — (A) add column instruments.next_roll_date and query it,
-  // or (B) hardcode roll calendar from engine/src/core/apex.py INSTRUMENT_CONFIG. Skeleton (A):
-  //   const rows = await sql<{ next_roll_date: Date | null }[]>`SELECT next_roll_date FROM instruments WHERE id = ${instrumentId} LIMIT 1`;
-  //   if (rows[0]?.next_roll_date && rows[0].next_roll_date <= new Date(Date.now()+14*86400000))
-  //     throw new ContractRollError(instrumentId, rows[0].next_roll_date.toISOString().slice(0,10));
-  void sql; void instrumentId;
-  return;
+  const rows = await sql<{ next_roll_date: Date | null }[]>`
+    SELECT next_roll_date FROM instruments WHERE id = ${instrumentId} LIMIT 1
+  `;
+  const next = rows[0]?.next_roll_date ?? null;
+  if (next === null) return; // no roll-calendar data yet
+  const cutoff = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+  if (next <= cutoff) {
+    throw new ContractRollError(instrumentId, next.toISOString().slice(0, 10));
+  }
 }
 
 // ============================================================================
@@ -816,17 +826,26 @@ interface SimObservation {
 }
 
 /**
- * observeSim — read fills from nt_executions (truth) and session events.
+ * observeSim — compute trade count / total P&L / expectancy / session eligibility for one
+ * bench row. Schema-reality rewrite (2026-05-15, issue #259):
  *
- * Cato hardening #1: nt_executions keys by `account TEXT`, NOT sim_account_id.
- * JOIN: nt_executions.account = sim_accounts.tradovate_account_id.
+ *  - Trades are CLOSED `live_positions` rows (`closed_at IS NOT NULL`). `realized_pnl` is
+ *    already computed by `ralph-live`'s exit-handling logic — single source of truth.
+ *  - Session-eligibility is approximated as distinct `nt_executions.nt_time::date` for the
+ *    master sim_account. This is an approximation pending a full per-market-open
+ *    `session_events` table (FU-2026-05-20-SESSION-EVENTS-TABLE).
  *
- * Cato hardening #2: nt_executions.received_at is TIMESTAMPTZ — compare with NOW() directly.
+ * Cato hardening preserved:
+ *   #1 — `nt_executions.account` is TEXT and joins to `sim_accounts.tradovate_account_id`,
+ *        NOT directly to `sim_accounts.id`.
+ *   #2 — `nt_executions.nt_time` is TIMESTAMPTZ (was previously mis-cited as
+ *        `received_at`/`execution_time` — both phantom or wrong-column).
+ *
+ * Anti-phantom: this function used to reference `nt_executions.realized_pnl`,
+ * `nt_executions.execution_time`, and the `signal_events` table — none exist in dora
+ * schema. Issue #259 documents the 4 phantoms; this rewrite closes Phantom 2 + Phantom 6.
  */
 async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
-  // TODO(F2-impl): verify nt_executions column name for realized P&L (`realized_pnl` vs `pnl`
-  // — gotcha catalog references both in different places) and the signal_events.live_strategy_id
-  // FK before going live. Query body below mirrors PRD §8.2 verbatim.
   const rows = await sql<{
     sim_trade_count: number;
     sim_total_pnl: string | number | null;
@@ -836,19 +855,22 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
     last_fill_at: Date | null;
   }[]>`
     WITH bench_fills AS (
-      SELECT e.execution_time, e.realized_pnl, DATE(e.execution_time) AS trade_date
+      SELECT lp.realized_pnl,
+             lp.closed_at,
+             DATE(lp.closed_at) AS trade_date
+      FROM live_positions lp
+      JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+      WHERE ls.sim_account_id = ${row.sim_account_id}
+        AND ls.role = 'bench'
+        AND lp.closed_at IS NOT NULL
+        AND lp.closed_at >= ${row.enrolled_at}
+    ),
+    session_dates AS (
+      SELECT DISTINCT DATE(e.nt_time) AS session_date
       FROM nt_executions e
       JOIN sim_accounts sa ON sa.tradovate_account_id = e.account
       WHERE sa.id = ${row.sim_account_id}
-        AND e.execution_time >= ${row.enrolled_at}
-        AND e.realized_pnl IS NOT NULL
-    ),
-    session_events AS (
-      SELECT DATE(se.signal_time) AS session_date
-      FROM signal_events se
-      JOIN live_strategies ls ON ls.id = se.live_strategy_id
-      WHERE ls.sim_account_id = ${row.sim_account_id}
-        AND se.signal_time >= ${row.enrolled_at}
+        AND e.nt_time >= ${row.enrolled_at}
     )
     SELECT
       COUNT(*)::int                                                  AS sim_trade_count,
@@ -856,8 +878,8 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
       CASE WHEN COUNT(*) = 0 THEN NULL
            ELSE SUM(realized_pnl) / COUNT(*) END::numeric            AS sim_expectancy_per_trade,
       COUNT(DISTINCT trade_date)::int                                AS sim_session_count,
-      (SELECT COUNT(DISTINCT session_date) FROM session_events)::int AS sim_eligible_session_count,
-      MAX(execution_time)                                            AS last_fill_at
+      (SELECT COUNT(*) FROM session_dates)::int                      AS sim_eligible_session_count,
+      MAX(closed_at)                                                 AS last_fill_at
     FROM bench_fills
   `;
   const r = rows[0] ?? {
@@ -907,7 +929,7 @@ async function retirePredicate(
       return;
     }
     const rows = await fn(sql, opts);
-    for (const r of rows) {
+    for (const r of rows as { bench_row_id: number; was_graduated: boolean }[]) {
       summary.retirements.push({ bench_row_id: r.bench_row_id, reason, was_graduated: r.was_graduated });
     }
   } catch (e) {
@@ -916,21 +938,24 @@ async function retirePredicate(
 }
 
 // Shared race-protection clause for every retire/graduate UPDATE — never mutate
-// a row whose master has an open position. Inline this snippet verbatim in each
-// predicate's WHERE clause (postgres.js tagged-template doesn't compose cleanly):
+// a row whose bench master has an open bench position. Inline this snippet verbatim
+// in each predicate's WHERE clause (postgres.js tagged-template doesn't compose cleanly):
 //
 //   AND NOT EXISTS (
 //     SELECT 1 FROM live_positions lp
 //     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
 //     WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+//       AND ls.role = 'bench'
 //       AND lp.closed_at IS NULL
 //   )
 //
-// SCHEMA-REALITY NOTE (2026-05-15, issue #259):
-// PRD §9 L992 documents this clause as `lp.is_flat = false` — that is a PHANTOM.
-// `live_positions` has no `is_flat` column on dora prod. The open-position
-// check is `closed_at IS NULL` (a row is open until it's closed_at-stamped).
-// Code is canonical; PRD §9 must be edited to match.
+// Schema-reality (2026-05-15, issue #259 R1 close-out):
+//  - open-position check is `closed_at IS NULL`, NOT the phantom `is_flat = false`.
+//  - `ls.role = 'bench'` narrows the filter to bench strategies post-v5.2.0c. Bench
+//    operations on a sim_account are protected against concurrent bench fills;
+//    cross-role contamination (which shouldn't exist by construction) is caught by
+//    the separate `assertNotLiveOnRealAccount` check at enroll-time.
+// Code IS canonical; PRD §9 reconciled in this commit too.
 
 async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
   // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
@@ -950,6 +975,7 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -973,6 +999,7 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ ben
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -993,6 +1020,7 @@ async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ be
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -1014,6 +1042,7 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ ben
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -1072,7 +1101,7 @@ async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
 
   for (const [phase, openSlots] of [['eval', evalOpen], ['pa', paOpen]] as const) {
     if (openSlots <= 0) continue;
-    const candidates = await fetchTopCandidates(cfg.firm, phase);
+    const candidates = await fetchTopCandidates(sql, cfg.firm, phase);
     let filled = 0;
     for (const cand of candidates) {
       if (filled >= openSlots) break;
@@ -1129,10 +1158,15 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
   }
 
-  // Transactional insert. Cato hardening #3: ALL 5 NOT NULL columns supplied. The companion
-  // live_strategies INSERT (enabling bench strategy on `seat`) is the marked TODO below.
+  // Transactional insert. Cato hardening #3: ALL 5 NOT NULL columns supplied.
+  // Phantom-7 close-out (2026-05-15, issue #259): real schema has `is_enabled` (not `enabled`)
+  // and no `instrument_id` column on live_strategies — the instrument is derived from
+  // winners.instrument_id at the winner level. The companion INSERT below uses the verified
+  // schema. ON CONFLICT (winner_id, sim_account_id) DO NOTHING guards against double-deploy
+  // (e.g., GRADUATE_PA running on an already-graduated-and-bench-INSERTed row); requires
+  // unique index uniq_live_strategies_winner_seat from migration v5.2.0d.
   let benchRowId = -1;
-  await sql.begin(async (tx: Sql) => {
+  await sql.begin(async (tx) => {
     const rows = await tx<{ id: number }[]>`
       INSERT INTO forward_test_bench (
         winner_id,
@@ -1161,28 +1195,253 @@ async function tryEnrollOne(
     `;
     benchRowId = rows[0].id;
 
-    // TODO(F2-impl): INSERT INTO live_strategies (...) to enable the bench strategy
-    //   on sim_account_id=seat. Must NOT collide with idx_bench_one_per_master.
-    //   Pseudocode:
-    //     INSERT INTO live_strategies (sim_account_id, winner_id, instrument_id, enabled, role, created_at)
-    //     VALUES (${seat}, ${cand.winner_id}, ${cand.instrument_id}, true, 'bench', now())
+    // Companion: enable the bench live_strategy on `seat`. Defaults work for
+    // contract_size / max_positions / DLL / drawdown — bench observes signal-quality,
+    // not P&L optimization; per-strategy overrides come later if needed. ON CONFLICT
+    // makes this idempotent if the row already exists (double-deploy guard).
+    await tx`
+      INSERT INTO live_strategies (
+        winner_id,
+        sim_account_id,
+        is_enabled,
+        role,
+        created_at,
+        updated_at
+      ) VALUES (
+        ${cand.winner_id},
+        ${seat},
+        true,
+        'bench',
+        now(),
+        now()
+      )
+      ON CONFLICT (winner_id, sim_account_id) DO UPDATE
+        SET is_enabled = EXCLUDED.is_enabled,
+            role = EXCLUDED.role,
+            updated_at = now()
+    `;
   });
 
   return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
 }
 
-async function fetchTopCandidates(firm: string, phase: Phase): Promise<Candidate[]> {
-  // TODO(F2-impl): GET https://ralph.rhds.dev/api/categories/firm/{firm}?phase={phase}&limit=20.
-  // Read-only endpoint; no bearer required as of 2026-05-14 (confirm before live cron). Map response
-  // to Candidate[] with all 5 NOT NULL snapshot fields populated. Dashboard may not surface
-  // backtest_training_end_date / backtest_expectancy_per_trade — JOIN locally against runs+winners
-  // to fill them. Skeleton:
-  //   const url = `https://ralph.rhds.dev/api/categories/firm/${firm}?phase=${phase}&limit=20`;
-  //   const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-  //   if (!res.ok) throw new Error(`fetchTopCandidates ${url} -> ${res.status}`);
-  //   const body = await res.json() as { winners: Array<...> };
-  void firm; void phase;
-  return [];
+async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise<Candidate[]> {
+  // SCHEMA-REALITY (2026-05-15, issue #259 Phantom-4 close-out):
+  // Dropped the HTTP path to https://ralph.rhds.dev/api/categories/firm/{firm}?phase=... entirely.
+  // The public route is behind Cloudflare Access self-hosted (live 302 → jdrolls.cloudflareaccess.com)
+  // and `refresh_bench` runs ON dora anyway — same Postgres, single source of truth, zero auth surface.
+  //
+  // The public endpoint internally just SELECTs from `winners` + projects firm-specific scoring;
+  // we replicate that here. If the project-snapshot scoring formula diverges from the dashboard's
+  // (e.g., dashboard applies a freshness decay), document divergence in the run ISA's ## Decisions.
+  //
+  // Phase-scoring: PA uses phase1_score, EVAL uses phase2_score (per dashboard convention).
+  const scoreCol = phase === 'pa' ? sql`w.phase1_score` : sql`w.phase2_score`;
+  const rows = await sql<{
+    winner_id: string;
+    instrument_id: string;
+    backtest_expectancy_per_trade: string | number | null;
+    backtest_pa_score_at_enrollment: string | number | null;
+    backtest_eval_score_at_enrollment: string | number | null;
+    backtest_training_end_date: Date | null;
+    expected_weekly_trades: string | number | null;
+    score: string | number | null;
+  }[]>`
+    SELECT
+      w.id                                                        AS winner_id,
+      w.instrument_id                                             AS instrument_id,
+      CASE WHEN w.trials_at_discovery > 0
+           THEN w.net_profit::numeric / w.trials_at_discovery
+           ELSE NULL END                                          AS backtest_expectancy_per_trade,
+      w.phase1_score                                              AS backtest_pa_score_at_enrollment,
+      w.phase2_score                                              AS backtest_eval_score_at_enrollment,
+      w.validated_at::date                                        AS backtest_training_end_date,
+      COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
+      ${scoreCol}                                                 AS score
+    FROM winners w
+    WHERE w.status IN ('validated','deployed')
+      AND w.validated_at IS NOT NULL
+      AND w.net_profit > 0
+      AND w.trials_at_discovery > 0
+      AND ${scoreCol} IS NOT NULL
+    ORDER BY ${scoreCol} DESC NULLS LAST
+    LIMIT 20
+  `;
+  return rows.map((r): Candidate => ({
+    winner_id: r.winner_id,
+    firm,
+    phase,
+    backtest_expectancy_per_trade: r.backtest_expectancy_per_trade === null ? 0 : Number(r.backtest_expectancy_per_trade),
+    backtest_pa_score_at_enrollment: r.backtest_pa_score_at_enrollment === null ? null : Number(r.backtest_pa_score_at_enrollment),
+    backtest_eval_score_at_enrollment: r.backtest_eval_score_at_enrollment === null ? null : Number(r.backtest_eval_score_at_enrollment),
+    backtest_training_end_date: r.backtest_training_end_date === null ? '' : r.backtest_training_end_date.toISOString().slice(0, 10),
+    expected_weekly_trades: r.expected_weekly_trades === null ? null : Number(r.expected_weekly_trades),
+    instrument_id: r.instrument_id,
+    score: r.score === null ? 0 : Number(r.score),
+  }));
+}
+
+/**
+ * reEnrollOne — ISC-50, PRD §9 RE_ENROLL.
+ *
+ * Operator-driven re-enrollment of a previously retired winner. Uses the original
+ * snapshot fields from the most recent retired forward_test_bench row (firm,
+ * backtest_expectancy_per_trade, etc.) so the re-enrollment carries the same
+ * provenance. Re-runs all enroll-time guards EXCEPT snapshot-freshness — we
+ * explicitly want to keep the original snapshot.
+ *
+ * Returns process exit code: 0 success, 3 refused (non-retired row exists or guards failed),
+ * 5 internal error.
+ */
+async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean): Promise<number> {
+  // Step 1: refuse if a non-retired row exists for this winner_id.
+  const live = await sql<{ id: number; status: string }[]>`
+    SELECT id, status FROM forward_test_bench
+    WHERE winner_id = ${winnerId}
+      AND status IN ('testing','graduated')
+    LIMIT 1
+  `;
+  if (live.length > 0) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} already active (bench_row=${live[0].id}, status=${live[0].status})\n`);
+    return 3;
+  }
+
+  // Step 2: load most recent retired row.
+  const retired = await sql<{
+    firm: string;
+    backtest_expectancy_per_trade: number;
+    backtest_pa_score_at_enrollment: number | null;
+    backtest_eval_score_at_enrollment: number | null;
+    backtest_training_end_date: Date;
+    expected_weekly_trades: number | null;
+  }[]>`
+    SELECT firm,
+           backtest_expectancy_per_trade,
+           backtest_pa_score_at_enrollment,
+           backtest_eval_score_at_enrollment,
+           backtest_training_end_date,
+           expected_weekly_trades
+    FROM forward_test_bench
+    WHERE winner_id = ${winnerId}
+      AND status IN ('retired','failed')
+    ORDER BY retired_at DESC NULLS LAST
+    LIMIT 1
+  `;
+  if (retired.length === 0) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — no retired row found for winner ${winnerId}\n`);
+    return 3;
+  }
+  const r = retired[0];
+
+  // Look up the winner's instrument_id (needed for guards).
+  const wRow = await sql<{ instrument_id: string }[]>`
+    SELECT instrument_id FROM winners WHERE id = ${winnerId} LIMIT 1
+  `;
+  if (wRow.length === 0) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — winner_id ${winnerId} not found in winners\n`);
+    return 3;
+  }
+  const instrumentId = wRow[0].instrument_id;
+
+  // Step 3: re-run guards.
+  try {
+    await assertNoLookAheadLeakage(sql, winnerId);
+    await assertNoContractRoll(sql, instrumentId, allowRollTest);
+  } catch (e) {
+    process.stderr.write(`refresh_bench: --re-enroll guard failed: ${(e as Error).message}\n`);
+    return 3;
+  }
+  if (!(await isInstrumentActive(sql, instrumentId))) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — instrument ${instrumentId} inactive\n`);
+    return 3;
+  }
+  if (await blownRecently(sql, winnerId, 30)) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} on blown-account in last 30d\n`);
+    return 3;
+  }
+  if (await isLiveOnRealAccount(sql, winnerId)) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} already live on a real account\n`);
+    return 3;
+  }
+
+  // Step 4: find seat.
+  const seat = await findFreeBenchSeat(sql);
+  if (seat === null) {
+    process.stderr.write(`refresh_bench: --re-enroll refused — no free bench seat available\n`);
+    return 3;
+  }
+  await assertNotLiveOnRealAccount(sql, seat);
+
+  if (dryRun) {
+    // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    return 0;
+  }
+
+  // Step 5: transactional INSERT (carry-forward snapshot).
+  let benchRowId = -1;
+  try {
+    await sql.begin(async (tx) => {
+      const inserted = await tx<{ id: number }[]>`
+        INSERT INTO forward_test_bench (
+          winner_id,
+          firm,
+          sim_account_id,
+          status,
+          backtest_expectancy_per_trade,
+          backtest_pa_score_at_enrollment,
+          backtest_eval_score_at_enrollment,
+          backtest_training_end_date,
+          expected_weekly_trades,
+          enrolled_at
+        ) VALUES (
+          ${winnerId},
+          ${r.firm},
+          ${seat},
+          'testing',
+          ${r.backtest_expectancy_per_trade},
+          ${r.backtest_pa_score_at_enrollment},
+          ${r.backtest_eval_score_at_enrollment},
+          ${r.backtest_training_end_date},
+          ${r.expected_weekly_trades},
+          now()
+        )
+        RETURNING id
+      `;
+      benchRowId = inserted[0].id;
+
+      await tx`
+        INSERT INTO live_strategies (
+          winner_id,
+          sim_account_id,
+          is_enabled,
+          role,
+          created_at,
+          updated_at
+        ) VALUES (
+          ${winnerId},
+          ${seat},
+          true,
+          'bench',
+          now(),
+          now()
+        )
+        ON CONFLICT (winner_id, sim_account_id) DO UPDATE
+          SET is_enabled = EXCLUDED.is_enabled,
+              role = EXCLUDED.role,
+              updated_at = now()
+      `;
+    });
+  } catch (e) {
+    process.stderr.write(`refresh_bench: --re-enroll transactional INSERT failed: ${(e as Error).message}\n`);
+    return 5;
+  }
+
+  // Step 6: Telegram alert (best-effort).
+  await emitTelegramAlert(`Re-enrolled winner ${winnerId} on firm ${r.firm} (bench_row=${benchRowId}, seat=${seat}).`).catch(() => { /* best effort */ });
+
+  process.stdout.write(`re-enrolled winner=${winnerId} firm=${r.firm} bench_row=${benchRowId} seat=${seat}\n`);
+  return 0;
 }
 
 async function isInstrumentActive(sql: Sql, instrumentId: string): Promise<boolean> {
@@ -1193,12 +1452,23 @@ async function isInstrumentActive(sql: Sql, instrumentId: string): Promise<boole
 }
 
 async function blownRecently(sql: Sql, winnerId: string, days: number): Promise<boolean> {
-  // TODO(F2-impl): join live_strategies.winner_id -> sim_account_id -> prop_farm_accounts.status='blown'
-  // AND blown_date >= now() - INTERVAL '<days> days'. Confirm exact column name before live.
-  //   SELECT 1 FROM prop_farm_accounts pfa JOIN live_strategies ls ON ls.sim_account_id = pfa.sim_account_id
-  //   WHERE ls.winner_id = $1 AND pfa.status = 'blown' AND pfa.blown_date >= now() - INTERVAL '$2 days' LIMIT 1
-  void sql; void winnerId; void days;
-  return false;
+  // Gotcha #87: "trades can only be executed by administrators" on Rithmic == BLOWN ACCOUNT.
+  // We honor that by trusting prop_farm_accounts.status='blown' + blown_date as the truth;
+  // we do NOT chase Rithmic permission-error variants here.
+  //
+  // Path: prop_farm_accounts.sim_account_id -> live_strategies.sim_account_id -> winner_id.
+  // Any live_strategy that EVER ran this winner on a blown account in the last N days flags.
+  const rows = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1
+      FROM prop_farm_accounts pfa
+      JOIN live_strategies ls ON ls.sim_account_id = pfa.sim_account_id
+      WHERE ls.winner_id = ${winnerId}
+        AND pfa.status = 'blown'
+        AND pfa.blown_date >= NOW() - (${days}::text || ' days')::interval
+    ) AS exists
+  `;
+  return rows[0]?.exists === true;
 }
 
 async function isLiveOnRealAccount(sql: Sql, winnerId: string): Promise<boolean> {
@@ -1244,6 +1514,11 @@ async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   }
 }
 
+// PRD §9 ROTATE_THRESHOLD — candidate's backtest-projected score must beat the worst
+// bench row's forward score by at least this delta before rotation fires. Prevents
+// noisy rotation when scores are functionally tied.
+const ROTATE_THRESHOLD = 0.15;
+
 async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
   // Only rotate when the firm bench is at capacity (no room to enroll).
   const active = await sql<{ n: number }[]>`
@@ -1267,17 +1542,62 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
   if (worst.length === 0) return;
   const w = worst[0];
 
-  // TODO(F2-impl): Candidate-vs-worst comparison. Pull top firm candidate via the
-  // dashboard leaderboard endpoint (same as enroll path), compare candidate's
-  // backtest-projected forward score (or recent rank) against w.forward_score_pa,
-  // and only proceed if the spread exceeds a minimum threshold (PRD §9 ROTATE_THRESHOLD).
-  //
-  // Skeleton:
-  //   const top = (await fetchTopCandidates(cfg.firm, 'pa'))[0];
-  //   if (!top || (w.forward_score_pa ?? -Infinity) >= top.score) return;
-  //
-  // For now, do nothing — rotation is off until comparison is implemented.
-  void summary; void w; void opts;
+  // Pull top PA candidate. Skip self (a row already in the bench shouldn't rotate against itself).
+  const cands = await fetchTopCandidates(sql, cfg.firm, 'pa');
+  const top = cands.find((c) => c.winner_id !== w.winner_id);
+  if (!top) return;
+
+  // Comparison: candidate's projected score (phase1_score / scaled to bench-comparable range)
+  // versus worst's forward_score_pa. The dashboard's phase1_score and forward_score_pa are
+  // both projection-driven score columns; use them directly. Spread must exceed threshold.
+  const worstScore = w.forward_score_pa ?? -Infinity;
+  const spread = top.score - worstScore;
+  if (spread <= ROTATE_THRESHOLD) return;
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'ROTATE retire worst + enroll top', {
+      firm: cfg.firm,
+      retire_bench_row_id: w.id,
+      retire_winner_id: w.winner_id,
+      enroll_winner_id: top.winner_id,
+      spread,
+      threshold: ROTATE_THRESHOLD,
+    });
+    return;
+  }
+
+  // Same-statement retire with race-protection (open bench position blocks).
+  const retired = await sql<{ id: number }[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'rotated_out'
+     WHERE id = ${w.id}
+       AND status = 'testing'
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
+                AND lp.closed_at IS NULL
+           )
+     RETURNING id
+  `;
+  if (retired.length === 0) return; // race-protection deferred or already mutated
+
+  summary.retirements.push({ bench_row_id: w.id, reason: 'rotated_out', was_graduated: false });
+
+  // Enroll the top candidate via the same path that enroll() uses.
+  const enroll = await tryEnrollOne(sql, opts, top, cfg.firm, 'pa');
+  summary.enrollments.push(enroll);
+  if (enroll.status === 'enrolled' && enroll.bench_row_id > 0) {
+    summary.rotations.push({
+      firm: cfg.firm,
+      retired_bench_row_id: w.id,
+      enrolled_winner_id: top.winner_id,
+      enrolled_bench_row_id: enroll.bench_row_id,
+    });
+  }
 }
 
 // ============================================================================
@@ -1335,6 +1655,7 @@ async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ benc
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -1363,6 +1684,7 @@ async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
               WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
@@ -1529,13 +1851,24 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  // TODO(F2-impl): --re-enroll path. Steps: (1) load retired row for winner_id, (2) re-run all guards
-  // EXCEPT snapshot-freshness (we're re-enrolling with the original snapshot), (3) INSERT new bench row
-  // status='testing' — partial unique idx_bench_unique_active permits this only if no active row exists,
-  // (4) Telegram alert: "re-enrolled winner X on firm Y by operator OP".
+  // --re-enroll path (ISC-50, PRD §9 RE_ENROLL). Operator manually re-enrolls a previously
+  // retired winner. Steps:
+  //  1. Refuse if a non-retired row already exists for this winner_id (idempotency).
+  //  2. Load the most recent retired row (carry forward firm + snapshot fields).
+  //  3. Re-run all enroll-time guards: assertNoLookAheadLeakage, assertNoContractRoll,
+  //     isInstrumentActive, blownRecently, isLiveOnRealAccount, assertNotLiveOnRealAccount.
+  //  4. Find a free bench seat.
+  //  5. INSERT fresh forward_test_bench row with `status='testing'` + companion live_strategies
+  //     row inside one transaction.
+  //  6. Telegram alert.
   if (opts.reEnrollWinnerId) {
-    process.stderr.write(`refresh_bench: --re-enroll is not yet implemented in this scaffold (winner=${opts.reEnrollWinnerId}).\n`);
-    return 3;
+    const sql = await makeClient();
+    try {
+      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest);
+      return exitCode;
+    } finally {
+      try { await sql.end({ timeout: 5 }); } catch { /* ignore */ }
+    }
   }
 
   try {

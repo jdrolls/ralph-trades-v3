@@ -1,0 +1,14 @@
+{
+  "name": "ralph-trades-scripts",
+  "version": "0.1.0",
+  "description": "Bun TS scripts for the Ralph Trades platform — refresh_bench, audit_runs_today, etc.",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "postgres": "^3.4.5"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.1.13",
+    "typescript": "^5.6.0"
+  }
+}
