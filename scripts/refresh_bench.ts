@@ -1072,6 +1072,35 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   }
 }
 
+/**
+ * F5b strategic refactor (2026-05-15, ISC-52..ISC-65, supersedes PR #266 tactical guard):
+ *
+ * PRD §8.5 invariant — "a single bench seat scores BOTH eval and PA phases." A bench row's
+ * `phase` tag is bookkeeping for which slot counter it consumes against
+ * `forward_test_config.target_eval_slots` / `target_pa_slots`; it does NOT mean the seat
+ * only observes one phase.
+ *
+ * The pre-refactor design ran TWO sequential `fetchTopCandidates(...)` passes (eval, then
+ * pa) over the SAME globally-ranked candidate list. Because `fetchTopCandidates` is
+ * firm-agnostic + phase-agnostic today (per Phantom-4 hot-fix comment block at the function
+ * site), the second pass always returned the same top-20 winners as the first. The
+ * `already_enrolled_for_firm` guard in `tryEnrollOne` (PR #266) prevented duplicate INSERTs
+ * but the pattern was structurally confused: it conflated "phase the seat tests" with
+ * "phase predicate that filters the candidate pool".
+ *
+ * Single-pass replacement: fetch candidates ONCE, walk them in score order, and assign each
+ * candidate to whichever phase has an open slot via `assignPhaseForCandidate`. Eval slots
+ * fill first per existing convention (matches the pre-refactor inner loop order). The
+ * `already_enrolled_for_firm` guard is PRESERVED in `tryEnrollOne` as defense-in-depth —
+ * the partial unique idx_bench_unique_active still gates duplicate inserts and would still
+ * raise even if this refactor regresses.
+ */
+function assignPhaseForCandidate(remainingEval: number, remainingPa: number): Phase | null {
+  if (remainingEval > 0) return 'eval';
+  if (remainingPa > 0) return 'pa';
+  return null;
+}
+
 async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
   const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
   if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
@@ -1108,15 +1137,24 @@ async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
     return;
   }
 
-  for (const [phase, openSlots] of [['eval', evalOpen], ['pa', paOpen]] as const) {
-    if (openSlots <= 0) continue;
-    const candidates = await fetchTopCandidates(sql, cfg.firm, phase);
-    let filled = 0;
-    for (const cand of candidates) {
-      if (filled >= openSlots) break;
-      const res = await tryEnrollOne(sql, opts, cand, cfg.firm, phase);
-      summary.enrollments.push(res);
-      if (res.status === 'enrolled') filled += 1;
+  // Single-pass enrollment (F5b refactor, replaces two-loop design).
+  // Phase passed to fetchTopCandidates is firm-agnostic + phase-agnostic per the
+  // Phantom-4 hot-fix comment block at the function site; we pass 'eval' as the
+  // canonical default here purely for the (currently void) parameter.
+  const candidates = await fetchTopCandidates(sql, cfg.firm, 'eval');
+  let remainingEval = evalOpen;
+  let remainingPa = paOpen;
+  let totalFilled = 0;
+  for (const cand of candidates) {
+    if (totalFilled >= overallOpen) break;
+    const phase = assignPhaseForCandidate(remainingEval, remainingPa);
+    if (phase === null) break; // both slot counters exhausted
+    const res = await tryEnrollOne(sql, opts, cand, cfg.firm, phase);
+    summary.enrollments.push(res);
+    if (res.status === 'enrolled') {
+      if (phase === 'eval') remainingEval -= 1;
+      else remainingPa -= 1;
+      totalFilled += 1;
     }
   }
 }
