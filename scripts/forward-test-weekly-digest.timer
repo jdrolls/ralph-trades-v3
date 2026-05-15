@@ -1,0 +1,20 @@
+[Unit]
+Description=Ralph V5.2 Forward-Test Weekly Digest Timer
+# Source spec: docs/forward-testing/PRD.md §7.8
+# Source ISA:  ~/.claude/PAI/MEMORY/WORK/20260515-f4-through-f7-finishline/ISA.md
+#              ISCs ISC-93, ISC-100..102.
+# Satisfies:   ISC-93 (Mon 12:00 UTC + Persistent), ISC-102 (next firing visible).
+
+[Timer]
+# Mon 12:00 UTC = 5am MST winter / 6am MDT summer (DST drift accepted).
+# Chosen to fire AFTER weekly winner-refresh window completes (per PRD §7.8)
+# and to avoid collisions with the daily forward-test-bench-refresh.timer
+# (00:00 UTC) and existing daily timers (ralph-data-refresh 23:00,
+# ralph-winner-reeval 23:30, ralph-live-eval 00:30, ralph-health-check 12:00 —
+# different service, no collision).
+OnCalendar=Mon *-*-* 12:00:00
+# Persistent=true: if dora was offline at 12:00 UTC Mon, fire on next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
