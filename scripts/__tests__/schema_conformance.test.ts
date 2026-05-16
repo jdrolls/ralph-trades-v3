@@ -16,6 +16,14 @@
  *     > scripts/__tests__/fixtures/dora_schema_snapshot.txt
  *
  * Bypass: add // schema-conformance:ignore on the line above the dynamic ref.
+ *
+ * LIVE PROBE (issue #81 / PAI Upgrade R18): grep against a snapshot is necessary
+ * but not sufficient — snapshots go stale and grep misses dynamically constructed
+ * column references. The probe at the bottom of this file resolves each
+ * (schema, table, column) triple against the LIVE `information_schema.columns`
+ * via an injectable probe callable. PR #269 R6 found 3 phantoms that the
+ * snapshot-grep test could not have caught. See also:
+ *   feedback_schema_column_existence_vs_population.md
  */
 
 import { describe, expect, test } from 'bun:test';
@@ -350,6 +358,275 @@ describe('schema_conformance: refresh_bench.ts ↔ dora schema', () => {
     expect(stripped).not.toMatch(/\bnt_executions\s*\.\s*execution_time\b/);
     expect(stripped).not.toMatch(/\bnt_executions\s*\.\s*account_id\b/);
     expect(stripped).not.toMatch(/\bFROM\s+signal_events\b/i);
+  });
+});
+
+// ============================================================================
+// information_schema.columns LIVE PROBE — issue #81 (PAI Upgrade R18)
+// ============================================================================
+//
+// Why this exists: PR #269 R6 found 3 non-existent dora columns in
+// `forward_test_weekly_digest.ts`. The snapshot-grep test above can be defeated
+// by stale snapshots, dynamic references, or columns the snapshot extractor
+// didn't capture. A live probe against `information_schema.columns` is the only
+// canonical truth check.
+//
+// This probe is intentionally split from the snapshot test so:
+//   1. Unit tests (mock probe) run offline and deterministically in CI.
+//   2. Live tests (real psql to dora) are opt-in via env var so they don't make
+//      the suite flaky when dora is unreachable.
+//
+
+export type ColumnTriple = { schema: string; table: string; column: string };
+
+/**
+ * Build (schema, table, column) triples from SQL references extracted from a TS
+ * source file. `schema` defaults to 'public'. Aliases are resolved against the
+ * file's own FROM/JOIN/INTO/UPDATE clauses; refs that can't resolve to a real
+ * table (e.g. JS object property access via alias) are dropped — the snapshot
+ * test above already covers the conservative case.
+ *
+ * `excludeCtes` filters out refs whose alias resolves only to CTE names.
+ */
+export function buildColumnTriples(
+  source: string,
+  opts: { schema?: string; excludeCtes?: boolean } = {},
+): ColumnTriple[] {
+  const schema = opts.schema ?? 'public';
+  const refs = extractSqlReferences(source);
+  const aliasMap = buildAliasMap(source);
+
+  // Collect CTE names so we can drop them when `excludeCtes` is set.
+  const cteRe = /\b(?:WITH|,)\s+([a-z_][a-z0-9_]*)\s+AS\s*\(/gi;
+  const ctes = new Set<string>();
+  let cm: RegExpExecArray | null;
+  while ((cm = cteRe.exec(source)) !== null) {
+    ctes.add(cm[1].toLowerCase());
+  }
+
+  const wellKnownNonSqlAliases = new Set([
+    'e', 'r', 'rows', 'sql', 'tx', 'cfg', 'cand', 'top', 'opts', 'row', 's',
+    'controller', 'err', 'process', 'json', 'res', 'body', 'win', 'wrow', 'inserted',
+    'cm', 'tm', 'am', 'm', 'w', 'pa', 'ev', 'fn', 'pid', 'now', 'cs', 'console',
+    'env', 'date', 'number', 'math', 'array', 'object', 'string', 'boolean',
+    'promise', 'set', 'map', 'abortcontroller', 'abortsignal', 'fetch',
+    'this', 'super', 'self', 'arguments', 'value', 'len', 'flag', 'host',
+    'snap', 'refs', 't', 'col', 'alias', 'depth', 'ch', 'errno', 'kill',
+  ]);
+
+  const triples: ColumnTriple[] = [];
+  const seen = new Set<string>();
+
+  for (const ref of refs.qualified) {
+    const [alias, col] = ref.split('.');
+    if (wellKnownNonSqlAliases.has(alias)) continue;
+
+    const candidates = aliasMap.get(alias);
+    if (!candidates || candidates.size === 0) continue;
+
+    for (const table of candidates) {
+      if (opts.excludeCtes && ctes.has(table)) continue;
+      const key = `${schema}.${table}.${col}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      triples.push({ schema, table, column: col });
+    }
+  }
+
+  return triples;
+}
+
+/**
+ * Injectable probe contract — takes triples, returns the set of triples that
+ * exist in some schema/catalog. Implementations:
+ *   - tests use an in-memory mock (see `mockProbe` below)
+ *   - the LIVE-PROBE test uses a real psql query to dora
+ *
+ * Implementations MUST run probes in parallel (Promise.all) — sequential probes
+ * against dora over the WAN exceed the test timeout.
+ */
+export type ColumnProbe = (triples: ColumnTriple[]) => Promise<Set<string>>;
+
+const tripleKey = (t: ColumnTriple) => `${t.schema}.${t.table}.${t.column}`;
+
+/**
+ * Resolves each triple against `probe()`, returns the list of phantom triples
+ * (those NOT present in the probe's result set), formatted as
+ * "phantom column: <table>.<column>".
+ */
+export async function findPhantomColumns(
+  triples: ColumnTriple[],
+  probe: ColumnProbe,
+): Promise<string[]> {
+  if (triples.length === 0) return [];
+  const found = await probe(triples);
+  const phantoms: string[] = [];
+  for (const t of triples) {
+    if (!found.has(tripleKey(t))) {
+      phantoms.push(`phantom column: ${t.table}.${t.column}`);
+    }
+  }
+  return phantoms;
+}
+
+/**
+ * In-memory probe builder for unit tests. `known` is a map of table → set of
+ * column names that "exist". Triples whose (table, column) is not in `known`
+ * are treated as phantoms.
+ *
+ * Resolution is parallel via Promise.all (mirroring the live probe's contract)
+ * so the unit test also exercises the parallel-resolve path.
+ */
+export function mockProbe(known: Map<string, Set<string>>): ColumnProbe {
+  return async (triples) => {
+    const results = await Promise.all(
+      triples.map(async (t) => {
+        const cols = known.get(t.table);
+        return cols?.has(t.column) ? tripleKey(t) : null;
+      }),
+    );
+    return new Set(results.filter((k): k is string => k !== null));
+  };
+}
+
+describe('schema_conformance: information_schema.columns probe (unit fixture)', () => {
+  test('buildColumnTriples extracts (schema, table, column) from sql`` templates', () => {
+    const fakeSource = `
+      const sql = postgres();
+      async function q1(sql) {
+        return sql\`SELECT lp.entry_price, lp.closed_at FROM live_positions lp WHERE lp.id = 1\`;
+      }
+      async function q2(sql) {
+        return sql\`SELECT ls.id, ls.role FROM live_strategies ls\`;
+      }
+    `;
+    const triples = buildColumnTriples(fakeSource);
+    const keys = new Set(triples.map(tripleKey));
+    expect(keys.has('public.live_positions.entry_price')).toBe(true);
+    expect(keys.has('public.live_positions.closed_at')).toBe(true);
+    expect(keys.has('public.live_strategies.role')).toBe(true);
+  });
+
+  test('findPhantomColumns flags refs that the probe does not return', async () => {
+    const triples: ColumnTriple[] = [
+      { schema: 'public', table: 'live_positions', column: 'entry_price' },     // real
+      { schema: 'public', table: 'live_positions', column: 'is_flat' },          // phantom (#259)
+      { schema: 'public', table: 'nt_executions', column: 'account' },           // real
+      { schema: 'public', table: 'nt_executions', column: 'realized_pnl' },      // phantom (#259)
+    ];
+    const known = new Map<string, Set<string>>([
+      ['live_positions', new Set(['entry_price', 'closed_at'])],
+      ['nt_executions', new Set(['account', 'price', 'qty'])],
+    ]);
+    const phantoms = await findPhantomColumns(triples, mockProbe(known));
+    expect(phantoms.sort()).toEqual([
+      'phantom column: live_positions.is_flat',
+      'phantom column: nt_executions.realized_pnl',
+    ]);
+  });
+
+  test('findPhantomColumns returns empty when every triple resolves', async () => {
+    const triples: ColumnTriple[] = [
+      { schema: 'public', table: 'live_strategies', column: 'role' },
+      { schema: 'public', table: 'live_positions', column: 'closed_at' },
+    ];
+    const known = new Map<string, Set<string>>([
+      ['live_strategies', new Set(['id', 'role', 'winner_id'])],
+      ['live_positions', new Set(['closed_at', 'entry_price'])],
+    ]);
+    const phantoms = await findPhantomColumns(triples, mockProbe(known));
+    expect(phantoms).toEqual([]);
+  });
+
+  test('findPhantomColumns short-circuits empty input', async () => {
+    // Probe must not be called when there are no triples — verifies the early-return guard.
+    const probe: ColumnProbe = async () => {
+      throw new Error('probe should not be called for empty input');
+    };
+    const phantoms = await findPhantomColumns([], probe);
+    expect(phantoms).toEqual([]);
+  });
+
+  test('refresh_bench.ts ↔ mock probe (snapshot-backed) — every real-table column resolves', async () => {
+    // Use the existing dora_schema_snapshot.txt as the "known" set; this exercises the
+    // full extract → triples → probe path end-to-end against a static fixture.
+    //
+    // Note: refresh_bench.ts is heavily CTE-mediated, so `excludeCtes: true` may legitimately
+    // produce zero real-table triples — most column references resolve through CTE bodies.
+    // The mock-probe path proves the probe machinery is wired; the LIVE-PROBE block below
+    // exercises the same code path against actual `information_schema.columns` rows.
+    const source = readFileSync(REFRESH_BENCH_PATH, 'utf8');
+    const triples = buildColumnTriples(source, { excludeCtes: true });
+
+    const snap = loadSnapshot();
+    const phantoms = await findPhantomColumns(triples, mockProbe(snap.columns));
+
+    // Whatever survives `excludeCtes` MUST be a real column in dora prod.
+    if (phantoms.length > 0) {
+      // eslint-disable-next-line no-console
+      console.error('Mock-probe phantoms:\n  ' + phantoms.join('\n  '));
+    }
+    expect(phantoms).toEqual([]);
+  });
+});
+
+describe('schema_conformance: information_schema.columns LIVE probe', () => {
+  const liveEnabled = process.env.RALPH_LIVE_SCHEMA_PROBE === '1';
+
+  test.if(liveEnabled)('refresh_bench.ts has zero phantoms against live dora schema', async () => {
+    const source = readFileSync(REFRESH_BENCH_PATH, 'utf8');
+    const triples = buildColumnTriples(source, { excludeCtes: true });
+
+    // Lazy-import postgres so the rest of the suite stays runnable without it.
+    const { default: postgres } = await import('postgres');
+    const cs = process.env.DATABASE_URL || 'postgres://ralph:ralph@127.0.0.1:5432/ralph';
+    const sql = postgres(cs, { max: 8, idle_timeout: 5, connect_timeout: 10 });
+
+    try {
+      // Promise.all over all triples — each query is small and indexed.
+      const probe: ColumnProbe = async (ts) => {
+        const results = await Promise.all(
+          ts.map(async (t) => {
+            const rows = await sql<{ exists: boolean }[]>`
+              SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_schema = ${t.schema}
+                  AND table_name   = ${t.table}
+                  AND column_name  = ${t.column}
+              ) AS exists
+            `;
+            return rows[0]?.exists ? tripleKey(t) : null;
+          }),
+        );
+        return new Set(results.filter((k): k is string => k !== null));
+      };
+
+      // Sanity: probe a known-real triple and a known-phantom triple to prove the
+      // live-probe machinery is connected to a real database BEFORE we trust a
+      // zero-phantom result over the extracted triples (which may legitimately be
+      // empty for a CTE-heavy file).
+      const sanityTriples: ColumnTriple[] = [
+        { schema: 'public', table: 'live_strategies', column: 'role' },          // real
+        { schema: 'public', table: 'live_positions',  column: 'is_flat' },        // phantom (#259)
+      ];
+      const sanityPhantoms = await findPhantomColumns(sanityTriples, probe);
+      expect(sanityPhantoms).toEqual(['phantom column: live_positions.is_flat']);
+
+      const phantoms = await findPhantomColumns(triples, probe);
+      if (phantoms.length > 0) {
+        // eslint-disable-next-line no-console
+        console.error('LIVE-PROBE phantoms:\n  ' + phantoms.join('\n  '));
+      }
+      expect(phantoms).toEqual([]);
+    } finally {
+      await sql.end({ timeout: 5 });
+    }
+  }, 60_000);
+
+  test.if(!liveEnabled)('live probe skipped (set RALPH_LIVE_SCHEMA_PROBE=1 to enable)', () => {
+    // Visibility test — surfaces in `bun test` output so the live probe's absence
+    // is never a silent skip. Pre-merge gate: run with the env var set before merge.
+    expect(liveEnabled).toBe(false);
   });
 });
 
