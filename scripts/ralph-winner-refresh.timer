@@ -1,11 +1,15 @@
 [Unit]
-Description=Ralph V4.1.9 Weekly Winner Score Refresh Timer
+Description=Ralph V4.1.15 Daily Winner Score Refresh Timer (Mon-Fri)
 
 [Timer]
-# Monday 11:00 UTC (7 AM ET) — after Sunday 22:30 UTC IBKR backfill completes
-# and before Monday 13:30 UTC market open. Validates that all live winners
-# still hold up on fresh data before the trading week begins.
-OnCalendar=Mon *-*-* 11:00:00
+# Mon-Fri 11:00 UTC (7 AM ET) — daily incremental refresh of stale winners.
+# Bounds the workload so each fire targets only ~1 day of accumulated staleness
+# (~1,200 winners, ~1-2h). Keeps the weekend job (ralph-weekend-refresh.timer
+# Fri 22:00 UTC) small enough to fit inside its window even as winner count
+# grows. Saturday is skipped because the weekend job may still be running;
+# Sunday is skipped because markets are closed (no new winners).
+# See issue #272.
+OnCalendar=Mon..Fri *-*-* 11:00:00
 Persistent=true
 
 [Install]
