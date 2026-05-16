@@ -870,13 +870,29 @@ interface SimObservation {
 
 /**
  * observeSim — compute trade count / total P&L / expectancy / session eligibility for one
- * bench row. Schema-reality rewrite (2026-05-15, issue #259):
+ * bench row.
  *
  *  - Trades are CLOSED `live_positions` rows (`closed_at IS NOT NULL`). `realized_pnl` is
  *    already computed by `ralph-live`'s exit-handling logic — single source of truth.
- *  - Session-eligibility is approximated as distinct `nt_executions.nt_time::date` for the
- *    master sim_account. This is an approximation pending a full per-market-open
- *    `session_events` table (FU-2026-05-20-SESSION-EVENTS-TABLE).
+ *  - Session-eligibility is queried from the `session_events` table (issue #262 ships the
+ *    per-market-open writer in `engine/src/live/executor.py::_write_session_events`). If
+ *    the table is empty for this bench's enrollment window (older row enrolled before
+ *    the writer landed, OR the engine has not yet crossed a day-boundary since v5.2.1
+ *    deployed), the fallback path uses the legacy `nt_executions` distinct-dates
+ *    approximation so the gate still resolves to a defined value.
+ *
+ * Architecture (post issue #262):
+ *
+ *   PRIMARY  : COUNT(*) FROM session_events JOIN live_strategies role='bench'
+ *              filtered by (sim_account_id, session_date >= enrolled_at).
+ *              True eligibility — engine writes one row per enabled bench
+ *              strategy at every market-open day-boundary, signal or no signal.
+ *
+ *   FALLBACK : COUNT(DISTINCT DATE(nt_executions.nt_time)) — the legacy
+ *              approximation. Fires only when session_events count is 0. Marked
+ *              for removal once the writer has produced data covering every
+ *              active bench row's enrollment window (tracked via
+ *              `using_session_events_fallback` log line below).
  *
  * Cato hardening preserved:
  *   #1 — `nt_executions.account` is TEXT and joins to `sim_accounts.tradovate_account_id`,
@@ -887,6 +903,10 @@ interface SimObservation {
  * Anti-phantom: this function used to reference `nt_executions.realized_pnl`,
  * `nt_executions.execution_time`, and the `signal_events` table — none exist in dora
  * schema. Issue #259 documents the 4 phantoms; this rewrite closes Phantom 2 + Phantom 6.
+ *
+ * Anti-phantom (issue #262): `session_events.session_date` and
+ * `session_events.live_strategy_id` were verified via a schema-conformance probe
+ * before this rewrite landed. See `engine/migrations/v5.2.1_session_events.sql`.
  */
 async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
   const rows = await sql<{
@@ -894,7 +914,8 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
     sim_total_pnl: string | number | null;
     sim_expectancy_per_trade: string | number | null;
     sim_session_count: number;
-    sim_eligible_session_count: number;
+    sim_eligible_session_count_primary: number;
+    sim_eligible_session_count_fallback: number;
     last_fill_at: Date | null;
   }[]>`
     WITH bench_fills AS (
@@ -908,7 +929,22 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
         AND lp.closed_at IS NOT NULL
         AND lp.closed_at >= ${row.enrolled_at}
     ),
-    session_dates AS (
+    -- PRIMARY: rows the engine wrote at each market-open day-boundary.
+    -- Counts distinct session_date for THIS bench seat's live_strategy
+    -- (filtered via sim_account_id + role='bench'). True eligibility
+    -- regardless of whether a signal/fill occurred.
+    primary_session_dates AS (
+      SELECT DISTINCT se.session_date
+      FROM session_events se
+      JOIN live_strategies ls ON se.live_strategy_id = ls.id
+      WHERE ls.sim_account_id = ${row.sim_account_id}
+        AND ls.role = 'bench'
+        AND se.session_date >= DATE(${row.enrolled_at})
+    ),
+    -- FALLBACK: nt_executions distinct-dates approximation. Used ONLY when
+    -- primary returns 0 rows (writer hadn't fired during this enrollment
+    -- window). Lives here as a single SQL pass so we never have to round-trip.
+    fallback_session_dates AS (
       SELECT DISTINCT DATE(e.nt_time) AS session_date
       FROM nt_executions e
       JOIN sim_accounts sa ON sa.tradovate_account_id = e.account
@@ -921,7 +957,8 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
       CASE WHEN COUNT(*) = 0 THEN NULL
            ELSE SUM(realized_pnl) / COUNT(*) END::numeric            AS sim_expectancy_per_trade,
       COUNT(DISTINCT trade_date)::int                                AS sim_session_count,
-      (SELECT COUNT(*) FROM session_dates)::int                      AS sim_eligible_session_count,
+      (SELECT COUNT(*) FROM primary_session_dates)::int              AS sim_eligible_session_count_primary,
+      (SELECT COUNT(*) FROM fallback_session_dates)::int             AS sim_eligible_session_count_fallback,
       MAX(closed_at)                                                 AS last_fill_at
     FROM bench_fills
   `;
@@ -930,15 +967,34 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
     sim_total_pnl: 0,
     sim_expectancy_per_trade: null,
     sim_session_count: 0,
-    sim_eligible_session_count: 0,
+    sim_eligible_session_count_primary: 0,
+    sim_eligible_session_count_fallback: 0,
     last_fill_at: null,
   };
+
+  // Primary path wins when session_events has any row for this bench's window.
+  // Fallback only fires when primary is exactly zero — protects bench rows
+  // enrolled before v5.2.1 deployed.
+  const usedPrimary = r.sim_eligible_session_count_primary > 0;
+  const sim_eligible_session_count = usedPrimary
+    ? r.sim_eligible_session_count_primary
+    : r.sim_eligible_session_count_fallback;
+
+  if (!usedPrimary && r.sim_eligible_session_count_fallback > 0) {
+    // Loud-but-not-fatal: a bench row is still on the legacy approximation.
+    // Will quiet down once the writer has produced rows covering the row's
+    // enrollment window.
+    console.warn(
+      `[observeSim] using_session_events_fallback bench_row=${row.id} sim_account_id=${row.sim_account_id} fallback_sessions=${r.sim_eligible_session_count_fallback}`,
+    );
+  }
+
   return {
     sim_trade_count: r.sim_trade_count,
     sim_total_pnl: Number(r.sim_total_pnl ?? 0),
     sim_expectancy_per_trade: r.sim_expectancy_per_trade === null ? null : Number(r.sim_expectancy_per_trade),
     sim_session_count: r.sim_session_count,
-    sim_eligible_session_count: r.sim_eligible_session_count,
+    sim_eligible_session_count,
     last_fill_at: r.last_fill_at,
   };
 }

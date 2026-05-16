@@ -2931,6 +2931,94 @@ class StrategyExecutor:
                 },
             )
 
+    def _write_session_events(self, session_date: date) -> None:
+        """Write one session_events row per enabled live_strategy for the given session_date.
+
+        Wired into the daily-reset boundary in run() (and once at startup) so the
+        session_events table records true session-eligibility — every enabled
+        strategy gets a row regardless of whether it actually fired a signal that
+        day. scripts/refresh_bench.ts observeSim queries this table directly.
+
+        Idempotent: ON CONFLICT (session_date, live_strategy_id) DO NOTHING means a
+        same-day re-invocation (post-restart, post-reload) is a no-op.
+
+        Source spec: GitHub issue #262 (FU-2026-05-20-SESSION-EVENTS-TABLE).
+        Migration:   engine/migrations/v5.2.1_session_events.sql.
+
+        ANTI-CRITERION: this method does NOT touch the signal-emission or
+        trade-execution path. It writes one INSERT per strategy at a day-boundary
+        moment that the executor is already at; nothing downstream branches on
+        its success or failure.
+        """
+        from sqlalchemy import text
+
+        if not self.strategies:
+            return
+
+        rows_written = 0
+        errors = 0
+        for strat in self.strategies:
+            session = strat.session
+            if session is None:
+                # No session config = always-on strategy; skip eligibility tracking.
+                # (load_strategies always attaches a SessionConfig from
+                # session_start/session_end DB columns, so this branch is
+                # defensive.)
+                continue
+
+            try:
+                tz = ZoneInfo(session.timezone)
+                start_dt = datetime.combine(session_date, session.start_time, tzinfo=tz)
+                # Overnight window: end_time falls on the next calendar day.
+                if session.start_time > session.end_time:
+                    end_date = session_date.fromordinal(session_date.toordinal() + 1)
+                else:
+                    end_date = session_date
+                end_dt = datetime.combine(end_date, session.end_time, tzinfo=tz)
+
+                with get_db() as db:
+                    result = db.execute(
+                        text("""
+                            INSERT INTO session_events (
+                                session_date,
+                                live_strategy_id,
+                                sim_account_id,
+                                eligibility_window_start,
+                                eligibility_window_end
+                            ) VALUES (
+                                :session_date,
+                                :live_strategy_id,
+                                :sim_account_id,
+                                :window_start,
+                                :window_end
+                            )
+                            ON CONFLICT (session_date, live_strategy_id) DO NOTHING
+                        """),
+                        {
+                            "session_date": session_date,
+                            "live_strategy_id": strat.id,
+                            "sim_account_id": strat.sim_account_id,
+                            "window_start": start_dt,
+                            "window_end": end_dt,
+                        },
+                    )
+                    if result.rowcount and result.rowcount > 0:
+                        rows_written += 1
+            except Exception as e:
+                errors += 1
+                # Failure-mode discipline (feedback_schema_column_existence_vs_population):
+                # log.error so the operator sees the gap, but DO NOT propagate.
+                # session_events writes are non-blocking for trade execution.
+                log.error(
+                    "session_event_write_failed: strategy_id=%d session_date=%s err=%s",
+                    strat.id, session_date, str(e),
+                )
+
+        log.info(
+            "session_events_written: session_date=%s rows=%d errors=%d total_strategies=%d",
+            session_date, rows_written, errors, len(self.strategies),
+        )
+
     def _record_order(self, strategy: LiveStrategy, signal: dict, result) -> Optional[int]:
         """Record an order in the live_orders table. Returns the DB row id."""
         from sqlalchemy import text
@@ -4742,6 +4830,12 @@ class StrategyExecutor:
         self._last_reload_check = _time_mod.monotonic()
         self._last_reconcile_check = _time_mod.monotonic()  # startup reconcile already ran
 
+        # Issue #262 — startup session_events write so the FIRST trading day
+        # after a deploy/restart records eligibility, not just subsequent
+        # day-boundaries. Idempotent via ON CONFLICT, so a restart inside the
+        # same session_date does NOT create duplicates.
+        self._write_session_events(last_daily_reset)
+
         # V4.1.7: Log startup risk state so operators can see if risk gate will fire
         _startup_pnl = sum(s.daily_pnl for s in self.strategies)
         _startup_limit = self.risk.global_limits.global_daily_loss_limit
@@ -4765,6 +4859,12 @@ class StrategyExecutor:
                         s._last_entry_bar_time = None  # V4.1.12: Reset signal dedup
                         self._save_strategy_state(s)
                     last_daily_reset = today
+                    # Issue #262 — write session_events row per enabled strategy
+                    # at the day-boundary. This is the per-market-open writer
+                    # PRD §8.1/§8.2 expects; refresh_bench.ts observeSim queries
+                    # this table for true session-eligibility (vs the legacy
+                    # nt_executions distinct-dates approximation).
+                    self._write_session_events(today)
 
                 # Update global risk state
                 total_pos = sum(abs(s.current_position) for s in self.strategies)

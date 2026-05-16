@@ -822,7 +822,7 @@ Weekly digest surfaces:
 | `sim_expectancy_per_trade` | computed from closed `live_positions` (where ralph-live writes `realized_pnl` at exit) — see §8.2 canonical query | Read on every refresh from fills, NOT from `live_strategies.total_pnl` (ISC-52). |
 | `sim_trade_count` | closed `live_positions` rows attributed to bench master (via `live_strategies.role='bench'`), after enrolled_at | See §8.2. |
 | `sim_session_count` | distinct trading dates with at least one closed bench position between enrolled_at and now | See §8.2. |
-| `sim_eligible_session_count` | distinct `nt_executions.nt_time::date` for the master sim_account since enrolled_at | **Approximation** — true session eligibility requires a future `session_events` table (FU-2026-05-20-SESSION-EVENTS-TABLE). nt_executions distinct-date gives reasonable cardinality without a new writer. |
+| `sim_eligible_session_count` | **PRIMARY**: `COUNT(DISTINCT session_date)` FROM `session_events` JOIN `live_strategies` (role='bench') WHERE sim_account_id matches and session_date ≥ enrolled_at. **FALLBACK**: distinct `nt_executions.nt_time::date` when primary returns 0 rows (bench row enrolled before v5.2.1 writer landed). | Engine writes one `session_events` row per enabled live_strategy at each market-open day-boundary (`engine/src/live/executor.py::_write_session_events`, issue #262, migration `v5.2.1_session_events.sql`). True eligibility — counts every session the strategy was theoretically eligible to trade, regardless of whether it actually fired. |
 | `expected_sessions` (for survival_factor) | `sim_session_count` (i.e., trading days elapsed since enrollment, not calendar days) | Trading days; excludes weekends + futures holidays. |
 | `expected_weekly_trades` | `winners.trades_per_tradeable_day * 5` | Snapshot at enrollment. |
 | `quarantine_events` | `COUNT(*)` from `live_strategies.orphan_quarantined_at` history (or equivalent audit log) for this strategy since enrolled_at | Incremented at every quarantine entry. |
@@ -830,12 +830,18 @@ Weekly digest surfaces:
 
 ### 8.2 Canonical SQL to compute sim observations (per bench row)
 
-> **Schema-reality (2026-05-15, issue #259):** This block was rewritten to match dora prod.
+> **Schema-reality (2026-05-15, issue #259):** Rewritten to match dora prod.
 > The prior version referenced `nt_executions.realized_pnl`, `nt_executions.execution_time`,
 > `nt_executions.account_id`, and a `signal_events` table — all four were phantoms.
 > The corrected query reads closed-position rollups from `live_positions` (where ralph-live
-> already writes `realized_pnl` at exit) and approximates session-eligibility from
-> `nt_executions.nt_time` distinct dates. Code is canonical at `scripts/refresh_bench.ts`.
+> already writes `realized_pnl` at exit).
+>
+> **Session-eligibility primary+fallback (2026-05-16, issue #262):** session-eligibility
+> now reads PRIMARY from `session_events` (engine writer at every market-open day-boundary,
+> see `engine/src/live/executor.py::_write_session_events`) and FALLBACK to the legacy
+> `nt_executions.nt_time` distinct-date approximation. Fallback fires only when primary
+> returns 0 — protects bench rows enrolled before `v5.2.1_session_events.sql` deployed.
+> Code is canonical at `scripts/refresh_bench.ts`.
 
 ```sql
 WITH bench_fills AS (
@@ -849,7 +855,17 @@ WITH bench_fills AS (
       AND lp.closed_at IS NOT NULL
       AND lp.closed_at >= $enrolled_at
 ),
-session_dates AS (
+-- PRIMARY: true session-eligibility from the engine writer.
+primary_session_dates AS (
+    SELECT DISTINCT se.session_date
+    FROM session_events se
+    JOIN live_strategies ls ON se.live_strategy_id = ls.id
+    WHERE ls.sim_account_id = $sim_account_id
+      AND ls.role = 'bench'
+      AND se.session_date >= DATE($enrolled_at)
+),
+-- FALLBACK: legacy approximation, used only when primary count is 0.
+fallback_session_dates AS (
     SELECT DISTINCT DATE(e.nt_time) AS session_date
     FROM nt_executions e
     JOIN sim_accounts sa ON sa.tradovate_account_id = e.account
@@ -861,7 +877,9 @@ SELECT
     COALESCE(SUM(realized_pnl), 0)::numeric AS sim_total_pnl,
     CASE WHEN COUNT(*) = 0 THEN NULL ELSE SUM(realized_pnl) / COUNT(*) END::numeric AS sim_expectancy_per_trade,
     COUNT(DISTINCT trade_date)::int AS sim_session_count,
-    (SELECT COUNT(*) FROM session_dates)::int AS sim_eligible_session_count,
+    -- Caller picks PRIMARY when >0, else FALLBACK.
+    (SELECT COUNT(*) FROM primary_session_dates)::int  AS sim_eligible_session_count_primary,
+    (SELECT COUNT(*) FROM fallback_session_dates)::int AS sim_eligible_session_count_fallback,
     MAX(closed_at) AS last_fill_at
 FROM bench_fills;
 ```
