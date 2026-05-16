@@ -509,7 +509,41 @@ type Sql = ReturnType<typeof postgresType>;
 async function makeClient(): Promise<Sql> {
   // Lazy import — keeps --help / no-arg invocation working before `bun add postgres`.
   const { default: postgres } = await import('postgres');
-  const cs = process.env.DATABASE_URL || 'postgres://ralph:ralph@127.0.0.1:5432/ralph';
+
+  // Connection-string resolution (2026-05-16 hardening, F3 cron crash):
+  //
+  // systemd's EnvironmentFile= directive does NOT expand $VAR references in .env
+  // values, while `bash source` does. dora's .env had a DATABASE_URL containing a
+  // literal `$RALPH_DB_PASS` that was meant for bash-source expansion. Under cron
+  // → systemd → wrapper → bun, the unexpanded `$` reached the WHATWG URL parser
+  // and threw "cannot be parsed as a URL", crashing the entrypoint with exit 1.
+  //
+  // Resolution order (most-specific to least):
+  //   1. Discrete POSTGRES_HOST/PORT/DB/USER/PASSWORD vars when all present — these
+  //      are set unambiguously on dora and never have shell metachars.
+  //   2. DATABASE_URL when valid (URL parses AND does not contain unexpanded `$X`).
+  //   3. Hardcoded local-dev fallback.
+  const host = process.env.POSTGRES_HOST;
+  const port = process.env.POSTGRES_PORT;
+  const db = process.env.POSTGRES_DB;
+  const user = process.env.POSTGRES_USER;
+  const password = process.env.POSTGRES_PASSWORD;
+  const haveDiscrete = !!(host && port && db && user && password);
+
+  let cs: string;
+  if (haveDiscrete) {
+    cs = `postgres://${encodeURIComponent(user!)}:${encodeURIComponent(password!)}@${host}:${port}/${db}`;
+  } else {
+    const dbUrl = process.env.DATABASE_URL;
+    if (dbUrl && !/(?<!\\)\$[A-Za-z_]/.test(dbUrl)) {
+      try { new URL(dbUrl); cs = dbUrl; }
+      catch { cs = 'postgres://ralph:ralph@127.0.0.1:5432/ralph'; }
+    } else {
+      if (dbUrl) process.stderr.write('refresh_bench: ignoring DATABASE_URL (contains unexpanded $VAR or unparseable); using discrete vars or fallback.\n');
+      cs = 'postgres://ralph:ralph@127.0.0.1:5432/ralph';
+    }
+  }
+
   return postgres(cs, { max: 5, idle_timeout: 10, connect_timeout: 10 });
 }
 
@@ -1609,7 +1643,7 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
     FROM forward_test_bench
     WHERE firm = ${cfg.firm}
       AND status = 'testing'
-    ORDER BY forward_score_pa NULLS LAST ASC
+    ORDER BY forward_score_pa ASC NULLS LAST
     LIMIT 1
   `;
   if (worst.length === 0) return;
@@ -1964,7 +1998,18 @@ async function main(): Promise<number> {
     } else if (opts.command === 'full') {
       const s = await runFull(sql, opts);
       if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
-      if (s.errors.length > 0) exitCode = 5;
+      if (s.errors.length > 0) {
+        // Always emit errors to stderr — without this, --emit-telegram cron path
+        // (no --json) loses every error from s.errors[] except via the silent
+        // exit code 5 that the wrapper turns into a generic FAILED Telegram with
+        // no context. Found 2026-05-16: dora cron exit 5 / cron silent because
+        // postgres auth failure inside runFull was caught into s.errors[] but
+        // never printed. Cron's wrapper FAILED Telegram now carries real context.
+        for (const errMsg of s.errors) {
+          process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
+        }
+        exitCode = 5;
+      }
     } else {
       exitCode = await runSingleStep(sql, opts);
     }
