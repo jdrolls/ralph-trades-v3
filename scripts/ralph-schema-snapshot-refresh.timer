@@ -1,0 +1,21 @@
+[Unit]
+Description=Ralph Schema-Snapshot Drift Detector Timer (issue #263)
+# Source spec: GitHub issue #263 — "Schedule: Sunday 04:00 UTC (clear of all existing timers)".
+# Verified against `systemctl --user list-timers --all` on dora 2026-05-16:
+# Sunday 04:00 UTC slot has no existing user timer (closest neighbors are
+# ralph-firm-score.timer at Sun 01:30 UTC and ralph-health-check.timer at
+# Sun 12:00 UTC).
+
+[Timer]
+# Sun 04:00 UTC = 22:00 MST winter / 23:00 MDT summer Saturday.
+# Far from every other Ralph timer: previous = ralph-firm-score (Sun 01:30 UTC),
+# next = ralph-health-check (Sun 12:00 UTC). Eight-hour silence window before
+# and after, no contention with daily 23:00 / 23:30 / 00:00 / 00:30 cluster.
+OnCalendar=Sun *-*-* 04:00:00
+# Persistent=true: if dora was offline at 04:00 UTC Sunday, fire on next boot.
+# Drift detection is weekly hygiene, never urgent — but we still want a fire
+# every week, not skipped on power events.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
