@@ -8,9 +8,12 @@ WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
 EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/weekend_winner_refresh.sh
-TimeoutStartSec=43200
-# V4.1.14: 12h timeout — original 6h was too tight (backfill 4h + refresh 5h
-# exceeded the window and triggered a mid-refresh SIGTERM on 2026-04-17).
+TimeoutStartSec=0
+# V4.1.15: no systemd cap — wrapper's `timeout 36000` (10h) is the only ceiling.
+# Bash trap handles graceful cleanup; systemd SIGTERM hit the whole cgroup and
+# killed Python workers without coordination (incident 2026-05-16, exit 143 at
+# 12h boundary). Daily winner-refresh.timer keeps weekend workload bounded.
+# See issue #272.
 
 [Install]
 WantedBy=default.target
