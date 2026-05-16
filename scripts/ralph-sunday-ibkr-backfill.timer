@@ -2,11 +2,17 @@
 Description=Ralph Sunday IBKR Backfill Timer
 
 [Timer]
-# Sunday 22:30 UTC = 5:30 PM MT / 6:30 PM ET
-# After Friday weekend refresh (22:00 UTC) and before Monday market open (13:30 UTC).
-# Backfills the 7 disabled instruments (ZS,ZL,ZW,ZC,ZM,MET,6S).
+# Saturday 23:00 UTC = 5:00 PM MT / 6:00 PM ET (issue #268)
+# WHY Sat 23:00 not Sun 22:30: IBKR runs a daily maintenance/restart window
+# centered on Sunday evening UTC during which IB Gateway is intermittently
+# unreachable. Four consecutive Sun 22:30 UTC runs (2026-05-03, -10, plus two
+# earlier) exited code=1 after ~31min — exact match for `--wait-for-gateway`'s
+# 30-min cap polling a Gateway that was down for IBKR's weekly maintenance.
+# Saturday 23:00 UTC is well outside the maintenance window AND still leaves
+# >36h before Monday 13:30 UTC market open for engine restart + Gate 7 check.
+# Filename still says "sunday" for log/journal compatibility; semantics changed.
 # Persistent=true catches up if the system was off at the scheduled time.
-OnCalendar=Sun *-*-* 22:30:00
+OnCalendar=Sat *-*-* 23:00:00
 Persistent=true
 
 [Install]

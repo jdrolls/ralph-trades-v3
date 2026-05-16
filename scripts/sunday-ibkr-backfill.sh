@@ -1,8 +1,12 @@
 #!/bin/bash
-# Sunday Evening IBKR Backfill
-# Waits for IB Gateway, backfills all instruments, re-enables disabled instruments, restarts engine
-# Scheduled via systemd: ralph-sunday-ibkr-backfill.timer (Sun 22:30 UTC = 5:30 PM MT / 6:30 PM ET)
-# DO NOT add a matching crontab entry — the lockfile guard will catch it but the duplicate wastes 30 min.
+# Weekend IBKR Backfill (formerly "Sunday Evening")
+# Waits for IB Gateway, backfills all instruments, re-enables disabled instruments, restarts engine.
+# Scheduled via systemd: ralph-sunday-ibkr-backfill.timer (Sat 23:00 UTC = 5:00 PM MT / 6:00 PM ET).
+# Rescheduled from Sun 22:30 UTC to Sat 23:00 UTC in issue #268 — Sunday evening UTC sits inside
+# IBKR's weekly maintenance window and four consecutive runs timed out on `--wait-for-gateway`.
+# Filename + service name preserved for log/journal continuity.
+# DO NOT add a matching crontab entry — the lockfile guard will catch it but the duplicate wastes
+# the wait window before any python execution.
 
 set -euo pipefail
 
@@ -72,7 +76,8 @@ source .venv/bin/activate
 # EXIT_CODE capture and the failure-Telegram block can run. That bug masked four
 # consecutive Sunday cron failures (issue #181). See gotcha in CLAUDE.md.
 #
-# --wait-for-gateway: capped to 30 min in ibkr_backfill.py (was 60).
+# --wait-for-gateway: cap defaults to 30 min in ibkr_backfill.py, overridable via env
+#                     IBKR_GATEWAY_WAIT_MINUTES (issue #268). Set in .env to dial up.
 # --reenable: re-enable instruments that successfully receive data; instruments
 #             that return no_data stay disabled until the underlying issue is resolved.
 # --restart-engine: restart ralph-engine to pick up new data + re-enabled instruments.
