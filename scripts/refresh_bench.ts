@@ -1263,9 +1263,9 @@ async function tryEnrollOne(
   // winners.instrument_id at the winner level. The companion INSERT below uses the verified
   // schema. ON CONFLICT (winner_id, sim_account_id) DO UPDATE re-enables and corrects role
   // on a stale row (double-deploy guard, e.g., GRADUATE_PA running on an already-graduated-
-  // and-bench-INSERTed row); requires unique index on (winner_id, sim_account_id) — both
-  // the pre-existing live_strategies_winner_id_sim_account_id_key and v5.2.0d's
-  // uniq_live_strategies_winner_seat satisfy this.
+  // and-bench-INSERTed row); requires unique index on (winner_id, sim_account_id), which
+  // is supplied by the pre-existing live_strategies_winner_id_sim_account_id_key.
+  // (v5.2.0d's redundant uniq_live_strategies_winner_seat was dropped in v5.2.0h, issue #265.)
   let benchRowId = -1;
   await sql.begin(async (tx) => {
     const rows = await tx<{ id: number }[]>`
