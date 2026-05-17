@@ -35,11 +35,30 @@ services/nt-webhook/RalphFillsExporter.cs   # NT webhook actively touched
 
 When you add a file, the gate is "would it cause a silent production regression if it drifted?" Examples that **belong** in the set: any file the `ralph-live` systemd service reads at runtime, any cron-invoked script, any `.cs` addon that exports to disk. Examples that **don't** belong: test files (drift caught by CI), config templates that need per-host customization, generated artifacts.
 
-If you add a file, also add it to RalphUpgrade Phase 1a (`~/.claude/skills/RalphUpgrade/Workflows/Audit.md:89-95`) and confirm it exists on both Mac (`$HOME/live/ralph-trades-v3/<path>`) and dora (`~/live/ralph-trades-v3/<path>`).
+### Relationship to RalphUpgrade Phase 1a (intentional divergence)
+
+This check and `~/.claude/skills/RalphUpgrade/Workflows/Audit.md:89-95` are NOT the same canonical set, and intentionally so:
+
+| Check | Cadence | Surface it protects |
+|-------|---------|---------------------|
+| This (continuous) | Every 30 min | **Production runtime invariants** — `executor.py`, `coordinator.py`, `main.py`, `refresh_bench.ts`, `RalphFillsExporter.cs`. These five files are what `ralph-live`, the F3 cron, and the NinjaTrader addon read at runtime. Drift here = real-money silent regression. |
+| RalphUpgrade Phase 1a (weekly) | Weekly | **User-visible feature surface** — `refresh_bench.ts`, `forward_test_weekly_digest.ts`, `api/src/routes/forward-test.ts`, `dashboard/src/app/forward-test/page.tsx`, `main.py`. Drift here = a dashboard feature looks fresh but isn't, or an audit emails the wrong digest. |
+
+Only `refresh_bench.ts` and `main.py` overlap. That's by design: the two checks have different blast radii and different urgency tiers. Don't reconcile them under the misconception that "they should mirror each other"; treat them as overlapping concentric circles.
+
+If you add a file, ask: is the failure mode "production trades wrong / runs stale code" (continuous set) or "user-visible feature shows wrong state" (weekly set)? Pick the right list. If both, add to both.
 
 ## Registering the cron (Mac, launchctl)
 
-The check runs from Mac because Mac is source-of-truth. Save the plist below as `~/Library/LaunchAgents/com.jdrolls.parity-check.plist`, then bootstrap.
+The check runs from Mac because Mac is source-of-truth.
+
+**Pre-bootstrap step** (silent-failure review F3): the plist below hardcodes `/Users/jdrolls/Library/Logs/parity-check.{out,err}.log`. If the `Logs` directory doesn't exist (fresh user, or you're adapting this to another machine), launchctl silently redirects stderr to `/dev/null` and you lose your only diagnostic when Telegram itself fails. Run this first:
+
+```bash
+mkdir -p ~/Library/Logs && touch ~/Library/Logs/parity-check.out.log ~/Library/Logs/parity-check.err.log
+```
+
+Then save the plist below as `~/Library/LaunchAgents/com.jdrolls.parity-check.plist` and bootstrap.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -107,15 +126,26 @@ If you prefer crontab over launchctl, `crontab -e` and add:
 
 ## Telegram alert interpretation
 
-The wrapper sends three message shapes:
+The wrapper sends four message shapes:
 
 | Shape | Meaning | Action |
 |-------|---------|--------|
-| `🔍 [parity-check] STARTING <timestamp>` | Wrapper started. Fires every run. | None — silence in this slot means cron itself failed. |
+| `🔍 [parity-check] STARTING <timestamp>` | Wrapper started. Fires every run. | None — silence in this slot means the alarm itself is down (see fallback sentinel below). |
 | `✅ [parity-check] OK — Mac↔dora parity verified ...` | All canonical files hash-match. | None. |
-| `🚨 [parity-check] FAILED exit=<N> ...` | One or more files diverged or ssh failed. Body includes per-file diff. | Investigate Syncthing health (`syncthing.service` on dora, Mac's `.stignore`, sync-conflict files). If a deploy was expected, manually push via `cat <local> \| ssh dora "cat > <remote>"` and re-run the check via `launchctl kickstart`. |
+| `🚨 [parity-check] FAILED exit=<N> ...` | One or more files diverged or ssh failed. Body includes per-file diff. | Investigate Syncthing health (`syncthing.service` on dora, Mac's `.stignore`, sync-conflict files). If a deploy was expected, manually push the affected file(s) and re-run the check via `launchctl kickstart`. |
+| `🚨 [parity-check] HUNG exit=124 ...` | Parity script exceeded its 90s wall-clock budget. dora is likely unreachable or sshd is slow. | Check `ssh dora "true"` from Mac. If unreachable, the alarm is correctly reporting an infra problem — investigate the Tailscale + ssh path before chasing parity drift. |
 
-A `STARTING` without a following `OK`/`FAILED` within ~60s means the cron hung or crashed. Check `~/Library/Logs/parity-check.err.log`.
+The 90s wall-clock budget comes from `timeout 90 "$PARITY_SCRIPT"` in the wrapper (PR #291 review F2). Without it, a hung ssh would block the wrapper indefinitely under launchctl's `StartInterval=1800` semantics, accumulating parallel hung processes.
+
+### Fallback sentinel — when Telegram itself is unreachable
+
+If the wrapper hits exit 4 (STARTING Telegram post failed), it writes a sentinel file at `~/Library/Logs/parity-check.alarm-down` with the failure timestamp. This is the non-Telegram channel that distinguishes "Mac asleep" from "alarm dead" — silence in Telegram could be either, but presence of the sentinel narrows it to alarm-dead.
+
+A separate watcher (RalphUpgrade Phase 1a in the weekly audit, or a future Pulse module) reads the sentinel's mtime to surface "the alarm has been Telegram-blind for N hours." The wrapper auto-clears the sentinel on the first successful STARTING after recovery.
+
+### Body-OK guard (review C2 / F5)
+
+The wrapper greps the Telegram response body for `"ok":true` in addition to checking the HTTP status code. The Bot API can return HTTP 200 with `{"ok":false,...}` in obscure edge cases (revoked-but-format-valid token, chat-migrated, deprecated-method warning). HTTP-200-alone is no longer sufficient — the body assertion catches the 401-flavored silent fail that `feedback_curl_silent_telegram_failure.md` was filed for.
 
 ## Stub-harness test
 

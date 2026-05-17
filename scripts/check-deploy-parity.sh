@@ -38,9 +38,25 @@
 # and re-run the parity check to confirm the file exists on both sides.
 # =============================================================================
 
-set -uo pipefail   # intentional: NOT `-e`. Gotcha #81 — `set -e + EXIT_CODE=$?`
-                   # silently drops captured exits. We branch on explicit
-                   # numeric checks below.
+set -euo pipefail   # matches `forward-test-bench-refresh-wrapper.sh` convention.
+                    # Gotcha #81 (`set -e + EXIT_CODE=$?` silently drops captured
+                    # exits) is neutralized at the captured call site below via
+                    # the `|| EXIT_CODE=$?` pattern, NOT by dropping `-e`
+                    # globally — which would let unanticipated failures (broken
+                    # `cd` resolution, missing `awk`, etc.) continue past the
+                    # break point and surface as confusing later errors.
+
+# ssh transport guards — defense against the silent-hang class that would
+# block this very wrapper indefinitely under launchctl's `StartInterval=1800`
+# semantics (PR review finding F2). ConnectTimeout limits the TCP handshake
+# wait, ServerAliveInterval+CountMax detect a hung session post-connect, and
+# BatchMode forbids interactive prompts that would never receive input.
+SSH_OPTS=(
+  -o ConnectTimeout=10
+  -o ServerAliveInterval=5
+  -o ServerAliveCountMax=2
+  -o BatchMode=yes
+)
 
 DORA_HOST="${DORA_HOST:-dora}"
 REPO_LOCAL="${HOME}/live/ralph-trades-v3"
@@ -82,13 +98,22 @@ for REL in "${CANONICAL_FILES[@]}"; do
   fi
 
   # Single ssh call per file (~50-200ms each). For 5 files that's <2s round-trip,
-  # well under the 60s budget the cron wrapper enforces.
-  DORA_HASH="$(ssh "$DORA_HOST" "if [ -f $REPO_DORA/$REL ]; then sha256sum $REPO_DORA/$REL | awk '{print \$1}'; else echo missing; fi" 2>/dev/null)"
+  # well under the 60s budget the cron wrapper enforces via `timeout`. ssh opts
+  # cap any single call at 10s connect + ~10s post-connect hang detection.
+  # `|| true` neutralizes `set -e` for the ssh non-zero exit so we fall into
+  # the explicit sentinel-string check below.
+  DORA_HASH="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "if [ -f $REPO_DORA/$REL ]; then sha256sum $REPO_DORA/$REL | awk '{print \$1}'; else echo missing; fi" 2>/dev/null || true)"
   # ssh non-zero exit → DORA_HASH may be empty. Treat as "ssh_failed" so
   # an SSH outage is loud, not silently OK.
   [[ -z "$DORA_HASH" ]] && DORA_HASH="ssh_failed"
 
-  if [[ "$LOCAL_HASH" == "$DORA_HASH" ]] && [[ "$LOCAL_HASH" != "missing" ]] && [[ "$LOCAL_HASH" != "hash_failed" ]]; then
+  # Defensive sentinel guards — both sides. If a future refactor allows
+  # LOCAL_HASH or DORA_HASH to land on a sentinel string ("missing",
+  # "hash_failed", "ssh_failed"), the equality check below MUST NOT silently
+  # pass when both sides are the SAME sentinel.
+  if [[ "$LOCAL_HASH" == "$DORA_HASH" ]] \
+       && [[ "$LOCAL_HASH" != "missing" ]] && [[ "$LOCAL_HASH" != "hash_failed" ]] && [[ "$LOCAL_HASH" != "ssh_failed" ]] \
+       && [[ "$DORA_HASH" != "missing" ]] && [[ "$DORA_HASH" != "hash_failed" ]] && [[ "$DORA_HASH" != "ssh_failed" ]]; then
     echo "OK:      $REL"
     OK_COUNT=$((OK_COUNT + 1))
   else
