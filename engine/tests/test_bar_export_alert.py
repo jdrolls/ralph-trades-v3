@@ -7,8 +7,9 @@ is the regression we're pinning against.
 """
 
 import asyncio
+import logging
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -142,3 +143,58 @@ class TestBarExportShortAlert:
         text = captured["json"]["text"]
         assert "Ralph Bar Export Short: ES" in text, text
         assert "Gap: 301m of session data missing" in text, text
+
+
+class TestExportDailyBarsTradingDayGate:
+    """Issue #279: `_export_daily_bars_per_instrument` must early-return on
+    closed-market days (weekends + CME holidays). Without this gate the export
+    tick fires at "today 16:00 ET" on Saturday/Sunday/holiday, finds no new
+    bars since the prior session close, and emits a junk Ralph Bar Export
+    Short Telegram for every active instrument plus writes a stale parquet
+    under today's date."""
+
+    @pytest.mark.parametrize(
+        "test_date,is_trading_day_expected,label",
+        [
+            (date(2026, 5, 16), False, "Saturday"),
+            (date(2026, 5, 17), False, "Sunday"),
+            (date(2026, 5, 25), False, "Memorial Day (CME holiday)"),
+            (date(2026, 5, 19), True, "Tuesday (trading day)"),
+        ],
+    )
+    def test_gate_blocks_non_trading_days(
+        self, test_date, is_trading_day_expected, label, caplog,
+    ):
+        """On Saturday/Sunday/CME holiday: gate fires, md_feed never probed.
+        On a weekday trading day: gate does NOT fire (loop proceeds; empty
+        strategies list means the loop is a no-op but no skip log appears)."""
+        executor = MagicMock(spec=StrategyExecutor)
+        executor.strategies = []  # empty → by_instr empty → loop is no-op
+        executor._bars_exported_today = {}
+        executor.md_feed = MagicMock()
+        executor._bar_export_short_pending = {}
+
+        caplog.set_level(logging.DEBUG, logger="src.live.executor")
+
+        with patch("src.live.executor.datetime") as mock_dt:
+            fake_dt = datetime.combine(test_date, datetime.min.time())
+            mock_dt.now = MagicMock(return_value=fake_dt)
+            mock_dt.utcnow = MagicMock(return_value=fake_dt)
+            mock_dt.combine = datetime.combine
+            mock_dt.min = datetime.min
+            _run(StrategyExecutor._export_daily_bars_per_instrument(
+                executor, test_date.isoformat(),
+            ))
+
+        gate_msg = "daily_bar_export_skipped_non_trading_day"
+        if is_trading_day_expected:
+            assert gate_msg not in caplog.text, (
+                f"{label}: gate should NOT have fired on a trading day, "
+                f"but skip log was present: {caplog.text!r}"
+            )
+        else:
+            assert gate_msg in caplog.text, (
+                f"{label}: expected gate to fire and emit "
+                f"{gate_msg!r}, got: {caplog.text!r}"
+            )
+            executor.md_feed.get_bars.assert_not_called()

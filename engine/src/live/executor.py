@@ -5460,6 +5460,21 @@ class StrategyExecutor:
         et_tz = ZoneInfo("America/New_York")
         today_et = datetime.now(et_tz).date()
 
+        # Issue #279: skip the entire export sweep on closed-market days
+        # (weekends + CME holidays). Otherwise the export tick fires at
+        # "today 16:00 ET" on Saturday/Sunday/holiday, finds no new bars
+        # since the prior session close, and emits a junk Ralph Bar
+        # Export Short Telegram for every active instrument plus writes
+        # a stale parquet under today's date. `is_trading_day` is already
+        # used by apex.py + main.py for backtest math; weekend- and CME-
+        # holiday-aware.
+        from src.utils.trading_calendar import is_trading_day
+        if not is_trading_day(today_et):
+            log.debug(
+                "daily_bar_export_skipped_non_trading_day: date=%s", today_et,
+            )
+            return
+
         for instrument_id, strats in by_instr.items():
             if self._bars_exported_today.get(instrument_id) == today_iso:
                 continue
