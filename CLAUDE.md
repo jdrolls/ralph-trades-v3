@@ -12,6 +12,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Gotchas live in [docs/GOTCHAS.md](docs/GOTCHAS.md).** A condensed "blast-radius" subset is inline below; the full catalog (87+ entries, grouped by subsystem) is in `docs/GOTCHAS.md`. Read on demand when working in a specific subsystem.
 
+**Deploy parity (Mac → dora) is monitored — assume it works, but check the alarm.** A continuous-cadence Mac launchctl job (`scripts/check-deploy-parity-cron.sh`, every 30 min) hashes a canonical file set on both sides and posts to Telegram on STARTING / OK / FAILED. If a recent merge isn't taking effect in production, look for a `🚨 [parity-check] FAILED` Telegram message before re-tracing the code; the deploy plane is the more common culprit than the merge being wrong. Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
+
 ## Build & Run Commands
 
 ### Engine (Python 3.11+)
