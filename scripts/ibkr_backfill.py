@@ -185,8 +185,22 @@ def get_base_symbol(instrument_id: str) -> str:
     return instrument_id.split(".")[0].upper()
 
 
-async def wait_for_gateway(max_wait_minutes: int = 30) -> bool:
-    """Wait for IB Gateway to become available."""
+async def wait_for_gateway(max_wait_minutes: int | None = None) -> bool:
+    """Wait for IB Gateway to become available.
+
+    Cap is configurable via env var `IBKR_GATEWAY_WAIT_MINUTES` (default 30, issue #268).
+    Raising the cap is the right move when Sunday cron historically hit a 30-min
+    timeout against the IBKR maintenance window; setting `IBKR_GATEWAY_WAIT_MINUTES=60`
+    in the systemd EnvironmentFile gives the Gateway login flow more slack without
+    requiring a code change. The explicit `max_wait_minutes` argument still wins if
+    a caller passes one, so unit tests are unaffected.
+    """
+    if max_wait_minutes is None:
+        try:
+            max_wait_minutes = int(os.environ.get("IBKR_GATEWAY_WAIT_MINUTES", "30"))
+        except ValueError:
+            log.warning("IBKR_GATEWAY_WAIT_MINUTES is not an int, falling back to 30")
+            max_wait_minutes = 30
     log.info(f"Waiting for IB Gateway on {IB_HOST}:{IB_PORT} (max {max_wait_minutes} min)...")
     start = time.time()
     ib = IB()
@@ -432,12 +446,16 @@ async def run_backfill(
 ) -> dict:
     """Run the full backfill pipeline."""
 
-    # Wait for gateway if requested. Capped at 30 min — historically this was 60 min,
-    # which let Sunday cron runs poll silently for an hour before exiting non-zero.
-    # The wrapper (sunday-ibkr-backfill.sh) already runs an `nc -z` pre-flight, so a
-    # 30-min wait is a generous upper bound for the IB Gateway login flow to settle.
+    # Wait for gateway if requested. Cap defaults to 30 min but is overridable via
+    # env var IBKR_GATEWAY_WAIT_MINUTES (issue #268). Background: historically this
+    # was 60 min, lowered to 30 to bound Sunday cron silent-polling. After the timer
+    # was rescheduled off the IBKR maintenance window (Sun 22:30 UTC → Sat 23:00 UTC,
+    # also issue #268), the env-var hook lets ops dial the cap up to 60+ if Saturday
+    # login flow ever proves slower than 30 min without code/redeploy.
+    # The wrapper (sunday-ibkr-backfill.sh) runs an `nc -z` pre-flight first so
+    # an unreachable Gateway aborts in ~5s before this path is even entered.
     if wait_for_gw:
-        available = await wait_for_gateway(max_wait_minutes=30)
+        available = await wait_for_gateway()
         if not available:
             return {"success": False, "error": "IB Gateway not available"}
 
@@ -567,7 +585,10 @@ def main():
     parser.add_argument(
         "--wait-for-gateway",
         action="store_true",
-        help="Wait up to 30 minutes for IB Gateway to become available",
+        help=(
+            "Wait for IB Gateway to become available. Cap defaults to 30 minutes; "
+            "override with env IBKR_GATEWAY_WAIT_MINUTES=<int> (issue #268)."
+        ),
     )
     args = parser.parse_args()
 
