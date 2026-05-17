@@ -19,7 +19,7 @@
 //     (issue #201) instead of sim-master P&L (gotcha #83).
 //   - CSV audit trail: Documents\NinjaTrader 8\outputs\RalphFills-YYYYMMDD.csv
 //   - Auto-exports an NT Grid CSV at session close (16:05 ET) to
-//     C:\backtests\ for post-market audit.
+//     %USERPROFILE%\Documents\backtests\ (Syncthing-watched) for post-market audit.
 //
 // DEPLOY NOTES:
 //   - Do not commit AUTH_TOKEN to git. This file lives in the repo as a
@@ -49,7 +49,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-05-13-issue220";
+        private const string ADDON_VERSION   = "v2026-05-16-issue253-258";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
@@ -64,6 +64,14 @@ namespace NinjaTrader.NinjaScript.AddOns
 
         // Account snapshot push cadence (issue #201) — every 60s, all subscribed accounts.
         private static readonly TimeSpan SNAPSHOT_INTERVAL = TimeSpan.FromSeconds(60);
+
+        // Per-account staleness guard (issue #253). If `AccountItemUpdate` stops
+        // firing for an account but the buffered values remain populated, the
+        // addon used to ship the same `observed_at` forever. Skip the POST and
+        // emit `SNAPSHOT_STALE` when `LastUpdateUtc` is older than this window;
+        // operator can grep `journalctl -u ralph-live` for the log line and the
+        // dashboard falls back to em-dash (graceful degradation per #240A).
+        private static readonly TimeSpan SNAPSHOT_STALE_THRESHOLD = TimeSpan.FromMinutes(5);
 
         private struct ExecRow
         {
@@ -80,6 +88,13 @@ namespace NinjaTrader.NinjaScript.AddOns
         private HttpClient _http;
         private readonly object _csvLock = new object();
         private readonly HashSet<Account> _subscribed = new HashSet<Account>();
+
+        // Grid CSV export folder (issue #258). Resolved at Configure time so
+        // the value is computed once per addon lifecycle and reused in
+        // EnsureBacktestsDir() and FireGridExport(). Points at
+        // %USERPROFILE%\Documents\backtests — the actual Syncthing-watched
+        // folder on this Windows host (gotcha #80 + #89).
+        private string _gridExportDir;
 
         private readonly List<ExecRow> _execBuffer = new List<ExecRow>();
         private readonly object _bufferLock = new object();
@@ -121,6 +136,7 @@ namespace NinjaTrader.NinjaScript.AddOns
 
                 EnsureOutputDir();
                 _etZone = ResolveEasternZone();
+                _gridExportDir = ResolveGridExportDir();
                 EnsureBacktestsDir();
                 _gridTimer = new Timer(
                     _ => SafeMaybeFireGridExport(),
@@ -142,7 +158,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 // Do NOT enumerate Account.All here — it races with NT's account init thread
                 // and causes "Object reference not set to an instance of an object" NRE on startup.
                 Account.AccountStatusUpdate += OnAccountStatusUpdate;
-                Log($"Configure complete version={ADDON_VERSION} grid_export_dir=C:\\backtests — waiting for accounts");
+                Log($"Configure complete version={ADDON_VERSION} grid_export_dir={_gridExportDir} — waiting for accounts");
             }
             else if (State == State.Active)
             {
@@ -359,6 +375,23 @@ namespace NinjaTrader.NinjaScript.AddOns
                     continue;
                 }
 
+                // Per-account staleness guard (issue #253). If NT silently stops
+                // firing AccountItemUpdate for one account (observed on
+                // BX103090-04 stalled 487 min while addon kept POSTing the same
+                // observed_at), the buffered values remain populated but
+                // LastUpdateUtc never advances. Skip the POST so the dashboard
+                // falls back to em-dash (graceful degradation per #240A) and
+                // operators get a greppable log line for triage. Operator
+                // workaround: restart NinjaTrader to force re-subscription via
+                // the State.Active block's Account.All enumeration.
+                TimeSpan staleness = DateTime.UtcNow - snap.LastUpdateUtc;
+                if (staleness > SNAPSHOT_STALE_THRESHOLD)
+                {
+                    Log($"SNAPSHOT_STALE account={accountName} staleness_min={staleness.TotalMinutes:F1} threshold_min={SNAPSHOT_STALE_THRESHOLD.TotalMinutes:F1} skipping_post");
+                    skipped++;
+                    continue;
+                }
+
                 string observedAtIso = DateTime.SpecifyKind(snap.LastUpdateUtc, DateTimeKind.Utc).ToString("o");
                 var payloadDict = new Dictionary<string, object>
                 {
@@ -485,10 +518,13 @@ namespace NinjaTrader.NinjaScript.AddOns
                 snapshot = new List<ExecRow>(_execBuffer);
             }
 
-            // C:\backtests is the Syncthing-watched folder on the Windows NT host.
-            // %USERPROFILE%\live\ninjatrader\backtests is NOT synced — auto-export CSVs
-            // landed there and were stranded on the box (observed 2026-05-06).
-            string dir = @"C:\backtests";
+            // %USERPROFILE%\Documents\backtests is the actual Syncthing-watched
+            // folder on this Windows host (gotcha #80 + #89, issue #258).
+            // The previous target C:\backtests was NOT under Syncthing's watched
+            // set — exports landed there and stranded on the box until a Windows
+            // scheduled task copied them across. Writing direct to
+            // Documents\backtests removes the scheduled-task hop entirely.
+            string dir = _gridExportDir;
 
             DateTime nowEt = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, _etZone);
             string timeStr = nowEt.ToString("hh-mm", CultureInfo.InvariantCulture);
@@ -526,20 +562,44 @@ namespace NinjaTrader.NinjaScript.AddOns
             }
 
             _lastGridExportDateEt = sessionDateEt;  // mark done AFTER successful write
-            Log($"GRID_EXPORT_DONE file={filename} rows={rowCount} session_date={sessionDateEt:yyyy-MM-dd} dir=C:\\backtests version={ADDON_VERSION}");
+            Log($"GRID_EXPORT_DONE file={filename} rows={rowCount} session_date={sessionDateEt:yyyy-MM-dd} dir={dir} version={ADDON_VERSION}");
         }
 
         private void EnsureBacktestsDir()
         {
             try
             {
-                string dir = @"C:\backtests";
-                if (!Directory.Exists(dir))
-                    Directory.CreateDirectory(dir);
+                if (!Directory.Exists(_gridExportDir))
+                    Directory.CreateDirectory(_gridExportDir);
             }
             catch (Exception ex)
             {
-                Log($"GRID_DIR_FAILED err={ex.Message}");
+                Log($"GRID_DIR_FAILED dir={_gridExportDir} err={ex.Message}");
+            }
+        }
+
+        // Resolve the Syncthing-watched export folder for this host (issue #258).
+        // Uses %USERPROFILE%\Documents\backtests via Environment.GetFolderPath so
+        // the path is correct regardless of which Windows user runs the addon.
+        // Falls back to a literal Administrator path if MyDocuments resolves to
+        // an empty string (rare — e.g. corrupted user profile) so the export
+        // never silently writes to the current-working-directory.
+        private string ResolveGridExportDir()
+        {
+            try
+            {
+                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (string.IsNullOrWhiteSpace(docs))
+                {
+                    Log("GRID_DIR_RESOLVE_FALLBACK MyDocuments=empty — using C:\\Users\\Administrator\\Documents\\backtests");
+                    return @"C:\Users\Administrator\Documents\backtests";
+                }
+                return Path.Combine(docs, "backtests");
+            }
+            catch (Exception ex)
+            {
+                Log($"GRID_DIR_RESOLVE_FAILED err={ex.Message} — falling back to C:\\Users\\Administrator\\Documents\\backtests");
+                return @"C:\Users\Administrator\Documents\backtests";
             }
         }
 
