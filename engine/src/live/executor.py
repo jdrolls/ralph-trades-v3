@@ -3981,11 +3981,18 @@ class StrategyExecutor:
                             {"sid": strategy.id},
                         ).fetchone()
                         if recovery_pos:
+                            # Issue #280: also persist classification='matched_position'
+                            # so audit queries reading the column directly see this
+                            # exit-fill link. Without this, NULL classification + non-NULL
+                            # matched_position_id silently accumulates on copy-trade sim
+                            # accounts (SimCT-*-*) where nt_recovery handles the exit
+                            # after the reconciler's match window has elapsed.
                             db.execute(
                                 text("""
                                     UPDATE nt_executions
                                     SET matched_position_id = :pos_id,
-                                        reconciled_at = NOW()
+                                        reconciled_at = NOW(),
+                                        classification = 'matched_position'
                                     WHERE id = :nt_id
                                       AND reconciled_at IS NULL
                                 """),
