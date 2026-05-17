@@ -12,6 +12,7 @@ import pytest
 from datetime import date, timedelta
 import pandas as pd
 
+from src.utils import trading_calendar as tc
 from src.utils.trading_calendar import (
     is_trading_day,
     count_trading_days,
@@ -21,6 +22,7 @@ from src.utils.trading_calendar import (
     estimate_calendar_days_for_trading_days,
     get_next_trading_day,
     get_previous_trading_day,
+    refresh_holidays,
     CME_HOLIDAYS,
 )
 
@@ -76,6 +78,24 @@ class TestIsTradingDay:
         # 2026: July 4 is Saturday, observed Friday July 3
         assert is_trading_day(date(2026, 7, 3)) is False  # Observed
         assert is_trading_day(date(2026, 7, 4)) is False  # Saturday
+
+    def test_future_holidays_autosourced(self):
+        """Issue #287 — holidays past the hardcoded seed (2027) must still be
+        flagged correctly once ``pandas_market_calendars`` is loaded.
+
+        Skipped if pandas_market_calendars is not installed (e.g. test env
+        intentionally exercising the fallback path)."""
+        try:
+            import pandas_market_calendars  # noqa: F401
+        except ImportError:
+            pytest.skip("pandas_market_calendars not installed; future-year coverage relies on it")
+
+        # 2028 MLK Day (Monday Jan 17, 2028).
+        assert is_trading_day(date(2028, 1, 17)) is False
+        # 2028 Memorial Day (Monday May 29, 2028).
+        assert is_trading_day(date(2028, 5, 29)) is False
+        # 2030 Christmas (Wednesday Dec 25, 2030).
+        assert is_trading_day(date(2030, 12, 25)) is False
 
 
 class TestCountTradingDays:
@@ -293,3 +313,68 @@ class TestHolidaySet:
         for year in [2024, 2025, 2026]:
             year_holidays = [h for h in CME_HOLIDAYS if h.year == year]
             assert 9 <= len(year_holidays) <= 11
+
+
+class TestAutoSourcedHolidays:
+    """Issue #287 — holiday set is sourced from pandas_market_calendars.
+
+    These tests validate the auto-source machinery and the fallback path.
+    """
+
+    def test_set_covers_future_years(self):
+        """The auto-sourced set must cover at least the next two calendar years.
+
+        Skipped if pandas_market_calendars is not installed (fallback path
+        intentionally caps at 2027 — covered separately)."""
+        try:
+            import pandas_market_calendars  # noqa: F401
+        except ImportError:
+            pytest.skip("pandas_market_calendars not installed; coverage test relies on it")
+
+        from datetime import datetime as _dt
+        current_year = _dt.utcnow().year
+        max_year = max(h.year for h in CME_HOLIDAYS)
+        assert max_year >= current_year + 2, (
+            f"CME_HOLIDAYS only extends to {max_year}; "
+            f"expected ≥ {current_year + 2} so 2028+ holidays resolve correctly"
+        )
+
+    def test_refresh_holidays_returns_same_set(self):
+        """refresh_holidays() must repopulate the module-level set in place."""
+        original_size = len(CME_HOLIDAYS)
+        refreshed = refresh_holidays()
+        # Same object identity — callers holding a reference to CME_HOLIDAYS
+        # must continue to see the refreshed contents.
+        assert refreshed is CME_HOLIDAYS
+        # Refresh should never shrink the set drastically.
+        assert len(CME_HOLIDAYS) >= original_size - 1
+
+    def test_fallback_seed_intact(self):
+        """The fallback seed must cover 2024-2027 at minimum so the engine
+        keeps running even if pandas_market_calendars import fails."""
+        seed = tc._CME_HOLIDAYS_SEED
+        for year in [2024, 2025, 2026, 2027]:
+            year_holidays = [h for h in seed if h.year == year]
+            assert 9 <= len(year_holidays) <= 11, (
+                f"fallback seed missing year {year}"
+            )
+
+    def test_build_emits_warning_when_pmc_missing(self, monkeypatch):
+        """If pandas_market_calendars import fails, _build_cme_holidays must
+        emit a UserWarning and return the fallback seed."""
+        import builtins
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "pandas_market_calendars":
+                raise ImportError("forced for test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+
+        with pytest.warns(UserWarning, match="pandas_market_calendars"):
+            result = tc._build_cme_holidays()
+
+        # Returned the fallback seed contents.
+        assert date(2025, 12, 25) in result
+        assert date(2027, 12, 24) in result
