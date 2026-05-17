@@ -662,6 +662,19 @@ async function postTelegram(html: string): Promise<{ ok: boolean; reason?: strin
   if (!token || !chatId) {
     return { ok: false, reason: `env_half_configured token=${!!token} chat=${!!chatId}` };
   }
+  // CATO-R6 HIGH 1 hot-fix (2026-05-17, post-real-Cato re-audit):
+  // Mirror wrapper hot-fix — detect placeholder values from .env.example.
+  // Without this, inner script hits api.telegram.org with placeholder token,
+  // gets 401, sets telegramOk=false, main returns 1. F7 wrapper then exits 1
+  // and produces journalctl noise without any Telegram delivery. Treating
+  // placeholder as ok-but-skipped matches wrapper semantics; operator-side
+  // fix is FU-2026-05-DORA-TELEGRAM-CREDS (write real creds to dora .env).
+  if (token === 'your_bot_token_here' || chatId === 'your_chat_id_here') {
+    process.stderr.write(
+      `forward_test_weekly_digest: Telegram POST skipped — placeholder creds (FU-2026-05-DORA-TELEGRAM-CREDS)\n`,
+    );
+    return { ok: true, reason: 'placeholder_creds_skipped' };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
