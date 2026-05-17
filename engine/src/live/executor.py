@@ -145,6 +145,15 @@ class LiveStrategy:
     # without this, the executor re-enters 4x in 90 seconds on tight-SL strategies.
     _last_entry_bar_time: Optional[datetime] = None
 
+    # V4.1.42 (issues #270, #271): Watermark of newest bar evaluated by
+    # generate_signal. When set, generate_signal evaluates only bars NEW since
+    # this timestamp — preventing phantom trades from data-revision-induced
+    # signal flips (#270) and widening the lookback after a gap to catch missed
+    # signals (#271). Reset to None on the daily boundary so each session
+    # starts fresh; also None on startup/restart, in which case the narrow
+    # base_lookback runs to preserve V4.1.7 startup semantics.
+    _last_evaluated_bar_time: Optional[datetime] = None
+
     # V4.1.16: Orphan-quarantine state. Set when a flatten fails after retries —
     # the broker still holds the position but Ralph cannot close it. Cleared
     # only by clear_orphan CLI after operator verifies broker is flat. While
@@ -957,17 +966,76 @@ class StrategyExecutor:
         if signals.empty:
             return None
 
-        lookback = 3 if base_tf == "1m" else 2
-        lookback = min(lookback, len(signals))
+        # V4.1.42 (issues #270, #271): Watermark-bounded lookback.
+        # - First call after startup/restart (watermark None): use base_lookback,
+        #   preserving V4.1.7's narrow window so we don't re-fire on signals from
+        #   prior days that still sit in the data buffer.
+        # - Normal operation (watermark set): evaluate only bars truly NEW since
+        #   the last call. This both:
+        #     (a) prevents phantom trades when a previously-False bar flips True
+        #         due to data revision (issue #270), and
+        #     (b) widens the lookback to up to MAX_LOOKBACK_BARS to catch
+        #         signals from gaps >3 min — IBKR bar formation lag, executor
+        #         pause, or any blocked tick (issue #271).
+        # - Per-bar age ceiling at max_age below is the final stale-bar guard.
+        MAX_LOOKBACK_BARS = 30
+        base_lookback = 3 if base_tf == "1m" else 2
+
+        if strategy._last_evaluated_bar_time is None:
+            # Startup/restart — narrow window, preserves V4.1.7 semantics.
+            lookback = min(base_lookback, len(signals))
+        else:
+            # Normalize watermark + index for tz-naive comparison.
+            # IBKR feed strips tzinfo (ibkr_feed.py:528-536); other feeds may differ.
+            last_eval = pd.Timestamp(strategy._last_evaluated_bar_time)
+            if last_eval.tzinfo is not None:
+                last_eval = last_eval.tz_convert("UTC").tz_localize(None)
+            sig_idx = pd.DatetimeIndex(signals.index)
+            if sig_idx.tz is not None:
+                sig_idx_naive = sig_idx.tz_convert("UTC").tz_localize(None)
+            else:
+                sig_idx_naive = sig_idx
+            unseen_count = int((sig_idx_naive > last_eval).sum())
+            if unseen_count == 0:
+                # No new bars since last call — phantom prevention (issue #270).
+                return None
+            lookback = min(MAX_LOOKBACK_BARS, max(base_lookback, unseen_count), len(signals))
+
         recent = signals.iloc[-lookback:]
-        now_utc = pd.Timestamp.utcnow()
-        max_age = pd.Timedelta(minutes=5)
+
+        # V4.1.42 (issue #271): Tz-naive max_age check that actually fires.
+        # Pre-V4.1.42 code gated this on bar_time.tzinfo is not None, but
+        # IBKR feed always strips tzinfo, so the age filter never ran on live
+        # bars — silently letting stale signals slip through after a long pause.
+        # Raised ceiling from 5 to 30 min to match the widened lookback window.
+        now_utc = pd.Timestamp.utcnow().tz_localize(None)
+        max_age = pd.Timedelta(minutes=30)
+
+        # V4.1.42 (issue #270): Advance watermark BEFORE the dedup/return path
+        # so a no-signal or dedup-skipped bar still moves the watermark forward
+        # and we don't re-evaluate it next tick (phantom prevention).
+        newest_idx = signals.index[-1]
+        nt = pd.Timestamp(newest_idx)
+        if nt.tzinfo is not None:
+            nt = nt.tz_convert("UTC").tz_localize(None)
+        strategy._last_evaluated_bar_time = nt.to_pydatetime()
 
         for i in range(len(recent) - 1, -1, -1):  # Most recent first
             bar_time = recent.index[i]
-            if hasattr(bar_time, 'tzinfo') and bar_time.tzinfo is not None:
-                if now_utc - bar_time > max_age:
-                    continue  # Signal too old
+            # V4.1.42 (issue #271): Tz-strip the bar for comparison so the
+            # max_age check actually runs (was dead code).
+            bt = pd.Timestamp(bar_time)
+            if bt.tzinfo is not None:
+                bt = bt.tz_convert("UTC").tz_localize(None)
+            if now_utc - bt > max_age:
+                # V4.1.42 (issue #271): break, not continue — loop runs
+                # newest-to-oldest, so once we hit a stale bar every older bar
+                # is also stale.
+                log.info(
+                    "signal_lookback_stale_break: strategy_id=%d bar_time=%s age=%s",
+                    strategy.id, bt, (now_utc - bt),
+                )
+                break
             bar = recent.iloc[i]
             bars_ago = len(recent) - 1 - i
             if bar.get("entry_long", False) or bar.get("entry_short", False):
@@ -993,9 +1061,21 @@ class StrategyExecutor:
 
                 if bar.get("entry_long", False):
                     reason = f"entry_long (bars_ago={bars_ago})" if bars_ago > 0 else "entry_long"
+                    log.info(
+                        "signal_emit: strategy_id=%d strategy_type=%s instrument=%s "
+                        "bar_time=%s bars_ago=%d action=Buy lookback=%d",
+                        strategy.id, strategy.strategy_type_id,
+                        strategy.instrument_id, bar_time, bars_ago, lookback,
+                    )
                     return {"action": "Buy", "reason": reason, "_bar_time": bar_time}
                 elif bar.get("entry_short", False):
                     reason = f"entry_short (bars_ago={bars_ago})" if bars_ago > 0 else "entry_short"
+                    log.info(
+                        "signal_emit: strategy_id=%d strategy_type=%s instrument=%s "
+                        "bar_time=%s bars_ago=%d action=Sell lookback=%d",
+                        strategy.id, strategy.strategy_type_id,
+                        strategy.instrument_id, bar_time, bars_ago, lookback,
+                    )
                     return {"action": "Sell", "reason": reason, "_bar_time": bar_time}
 
         return None
@@ -4857,6 +4937,7 @@ class StrategyExecutor:
                         s.daily_pnl = 0.0
                         s.entries_today = 0  # V4.1.9: Reset daily entry counter
                         s._last_entry_bar_time = None  # V4.1.12: Reset signal dedup
+                        s._last_evaluated_bar_time = None  # V4.1.42 (issues #270, #271): Reset evaluation watermark
                         self._save_strategy_state(s)
                     last_daily_reset = today
                     # Issue #262 — write session_events row per enabled strategy
