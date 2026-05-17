@@ -125,11 +125,63 @@ for REL in "${CANONICAL_FILES[@]}"; do
   fi
 done
 
+# ── F7 (issue #295) — Canonical-set drift detector ─────────────────────────
+# The hand-curated CANONICAL_FILES list above leaves us blind to a NEW
+# runtime-critical Python file landing under engine/src/live/ without anyone
+# remembering to extend this script. That class of failure is the same shape
+# as the original `.stignore`-silently-excludes-engine/ bug (issue #290): the
+# meta-divergence is invisible because nothing alerts on the meta.
+#
+# Defence: count the *.py files under engine/src/live/ on Mac and on dora.
+# Any count mismatch (file added or removed on either side without the other
+# catching up) trips a count_drift mismatch. This sits BESIDE the hand-curated
+# hash check — both must pass for ALL_PARITY_OK.
+#
+# Why count-drift and not glob-the-whole-directory: a glob would silently
+# stretch the hash budget on every PR that adds a private helper module
+# under engine/src/live/. The count check stays cheap (two `find | wc -l`),
+# loud, and gives the operator a clear next step ("inspect the directory,
+# extend CANONICAL_FILES if the new file is runtime-critical").
+LIVE_DIR_REL="engine/src/live"
+LOCAL_LIVE_COUNT="missing"
+DORA_LIVE_COUNT="missing"
+
+if [[ -d "$REPO_LOCAL/$LIVE_DIR_REL" ]]; then
+  LOCAL_LIVE_COUNT="$(find "$REPO_LOCAL/$LIVE_DIR_REL" -maxdepth 1 -name '*.py' -type f 2>/dev/null | wc -l | awk '{print $1}')"
+  [[ -z "$LOCAL_LIVE_COUNT" ]] && LOCAL_LIVE_COUNT="count_failed"
+fi
+
+# Single ssh call. The remote-side command runs entirely in dora's shell:
+# `find ... 2>/dev/null | wc -l | awk '{print $1}'`. The `\$1` is escaped so
+# awk sees `$1` on the remote side (not the local shell's positional arg).
+# `|| true` neutralizes `set -e` so we always reach the sentinel-string check.
+DORA_LIVE_COUNT="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "find $REPO_DORA/$LIVE_DIR_REL -maxdepth 1 -name '*.py' -type f 2>/dev/null | wc -l | awk '{print \$1}'" 2>/dev/null || true)"
+[[ -z "$DORA_LIVE_COUNT" ]] && DORA_LIVE_COUNT="ssh_failed"
+
+# Defensive sentinel guard — same shape as the per-file hash check above.
+# If LOCAL or DORA count landed on a sentinel string, treat as drift even
+# when both sides happen to share the same sentinel (e.g. both "missing" =
+# both directories missing = silent failure mode).
+if [[ "$LOCAL_LIVE_COUNT" == "$DORA_LIVE_COUNT" ]] \
+     && [[ "$LOCAL_LIVE_COUNT" != "missing" ]] && [[ "$LOCAL_LIVE_COUNT" != "count_failed" ]] && [[ "$LOCAL_LIVE_COUNT" != "ssh_failed" ]]; then
+  echo "OK:      $LIVE_DIR_REL/*.py count=$LOCAL_LIVE_COUNT (meta-drift check)"
+  OK_COUNT=$((OK_COUNT + 1))
+else
+  echo "COUNT_DRIFT: $LIVE_DIR_REL/*.py"
+  echo "  Mac:  $LOCAL_LIVE_COUNT files"
+  echo "  dora: $DORA_LIVE_COUNT files"
+  MISMATCH_LIST+=("$LIVE_DIR_REL/*.py count drift (mac=$LOCAL_LIVE_COUNT dora=$DORA_LIVE_COUNT)")
+  EXIT_CODE=1
+fi
+
+# Total checks = canonical files + meta-drift check (1 extra row).
+TOTAL_CHECKS=$(( ${#CANONICAL_FILES[@]} + 1 ))
+
 echo "---"
 if [[ $EXIT_CODE -eq 0 ]]; then
-  echo "ALL_PARITY_OK ($OK_COUNT / ${#CANONICAL_FILES[@]} files match)"
+  echo "ALL_PARITY_OK ($OK_COUNT / ${TOTAL_CHECKS} checks match)"
 else
-  echo "PARITY_FAILED (${#MISMATCH_LIST[@]} / ${#CANONICAL_FILES[@]} files diverged)"
+  echo "PARITY_FAILED (${#MISMATCH_LIST[@]} / ${TOTAL_CHECKS} checks diverged)"
   for entry in "${MISMATCH_LIST[@]}"; do
     echo "  - $entry"
   done
