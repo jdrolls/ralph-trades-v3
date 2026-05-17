@@ -17,7 +17,7 @@ Two shell artifacts in `scripts/`:
 | `scripts/check-deploy-parity.sh` | Read-only hash differ. Computes SHA-256 of N canonical files on Mac (local) and on dora (via `ssh dora "sha256sum ..."`). Exits 0 on full parity, 1 on any mismatch, 2 on operational error (missing local repo, refusing to run on dora itself). |
 | `scripts/check-deploy-parity-cron.sh` | launchctl/cron wrapper. Posts a STARTING line to Telegram unconditionally so silence is itself a diagnostic signal. Runs the parity script via gotcha-#81-safe `\|\| EXIT_CODE=$?` pattern. Posts OK or FAILED line with details. |
 
-A stub-harness test (`scripts/test_check_deploy_parity.sh`) proves the wrapper handles the six failure shapes that matter: happy path, hash mismatch, remote-missing file, SSH failure, Telegram unreachable on STARTING, and missing chat-id credentials.
+A stub-harness test (`scripts/test_check_deploy_parity.sh`) proves the wrapper handles every failure shape that matters. The set grew across PRs #291 / #296 / and the post-merge ultrareview hot-fix; rather than enumerate here (it goes stale fast), read the `run_case` invocations in the test file for the current canonical list. `bash scripts/test_check_deploy_parity.sh` prints `ALL_TESTS_PASS` when every case lands.
 
 ## Canonical file set
 
@@ -119,10 +119,10 @@ launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jdrolls.parity-check.p
 If you prefer crontab over launchctl, `crontab -e` and add:
 
 ```
-*/30 * * * * /Users/jdrolls/live/ralph-trades-v3/scripts/check-deploy-parity-cron.sh > /Users/jdrolls/Library/Logs/parity-check.out.log 2>&1
+*/30 * * * * /Users/jdrolls/live/ralph-trades-v3/scripts/check-deploy-parity-cron.sh >> /Users/jdrolls/Library/Logs/parity-check.out.log 2>&1
 ```
 
-(launchctl is preferred on macOS — survives reboots more reliably and integrates with `pmset` sleep/wake.)
+(launchctl is preferred on macOS — survives reboots more reliably, integrates with `pmset` sleep/wake, and uses `O_APPEND` by default on `StandardOutPath`. Under crontab the `>>` (append) redirect is intentional: a single `>` would truncate the log on every 30-min run and silently destroy the wrapper's `FATAL:` lines before the operator could read them.)
 
 ## Telegram alert interpretation
 
@@ -155,7 +155,7 @@ Run before any change to the wrapper:
 bash scripts/test_check_deploy_parity.sh
 ```
 
-Pass condition: exits 0 and prints `ALL_TESTS_PASS`. Covers six scenarios: happy path, hash mismatch, remote-missing, ssh-failure, Telegram-404-on-STARTING, missing-chat-id. The harness stubs `curl`, `ssh`, and `shasum` so no live infrastructure is touched.
+Pass condition: exits 0 and prints `ALL_TESTS_PASS`. The harness stubs `curl`, `ssh`, and `shasum` so no live infrastructure is touched. The case list lives in the script's `run_case` invocations — read those as the source of truth rather than relying on a count documented here that will drift.
 
 ## Relationship to RalphUpgrade Phase 1a
 

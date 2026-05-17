@@ -130,7 +130,22 @@ elif command -v gtimeout >/dev/null 2>&1; then
   TIMEOUT_CMD=(gtimeout 90)
 else
   # Final fallback: perl-based timeout (always present on macOS).
-  TIMEOUT_CMD=(perl -e 'alarm shift; exec @ARGV' 90)
+  # `or exit(127)` mirrors timeout(1)/coreutils exit code on a missing or
+  # non-executable target — without it, perl's `exec` returns false on
+  # failure, falls through to end-of-script, and exits 0. Bash's `$(...)`
+  # capture would then see exit-0, the `|| EXIT_CODE=$?` clause never
+  # fires, EXIT_CODE stays at 0, and the wrapper would post a phantom
+  # `✅ [parity-check] OK` to Telegram while PARITY_OUTPUT is empty —
+  # the EXACT silent-failure class issue #290 was filed to prevent.
+  # Verified post-merge by /ultrareview on PR #291 (bug_003).
+  #
+  # Production path note: launchd's default user-agent PATH
+  # (`/usr/bin:/bin:/usr/sbin:/sbin`) excludes Homebrew's coreutils
+  # location, so neither `timeout` nor `gtimeout` resolves and this
+  # perl branch IS the active fallback under launchctl. Hence the
+  # exit-code contract here must match the GNU `timeout` contract the
+  # wrapper's downstream branches rely on.
+  TIMEOUT_CMD=(perl -e 'alarm shift; exec(@ARGV) or exit(127)' 90)
 fi
 PARITY_OUTPUT="$("${TIMEOUT_CMD[@]}" "$PARITY_SCRIPT" 2>&1)" || EXIT_CODE=$?
 

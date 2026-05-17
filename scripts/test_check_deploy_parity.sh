@@ -429,6 +429,77 @@ run_case "malformed_env"          "$SSH_ALL_MATCH"      "200"     "$OK_BODY"    
 # "match if dora also returns empty."
 run_case "local_shasum_fails"     "$SSH_ALL_MATCH"      "200,200" "$OK_BODY"    "1" "FAILED"                "✅ [parity-check]" "$FAKE_ENV" "fail" || FAIL_COUNT=$((FAIL_COUNT+1))
 
+# Case 14 (PR #291 ultrareview bug_003) — perl-fallback exec failure must be loud.
+#
+# The wrapper falls back to `perl -e 'alarm shift; exec(@ARGV) or exit(127)' 90`
+# on macOS hosts where launchd's default PATH excludes Homebrew's coreutils
+# (so neither `timeout` nor `gtimeout` resolves). Without the `or exit(127)`
+# clause, `perl exec` returns false on failure (missing target, lost +x bit,
+# broken shebang), falls through to end-of-script, and exits 0 — making the
+# wrapper post a phantom `✅ [parity-check] OK` to Telegram with empty
+# PARITY_OUTPUT. The EXACT silent-failure class issue #290 was filed to
+# prevent. Verified by /ultrareview post-merge.
+#
+# Test path must EXERCISE the perl branch. That requires:
+#   (a) curl stubbed (in PATH via $STUB_BIN) so STARTING succeeds and the
+#       wrapper reaches the timeout-fallback selection block.
+#   (b) Neither `timeout` nor `gtimeout` resolvable from PATH. macOS does
+#       not ship either in `/usr/bin` or `/bin`; both live only in Homebrew
+#       (`/opt/homebrew/bin` or `/usr/local/bin`). The STUB_BIN dir
+#       contains stubs for curl/ssh/shasum but not timeout/gtimeout.
+#   (c) Parity script chmod -x so perl's `exec` fails on the target.
+#
+# Expected post-fix: perl exits 127 → wrapper EXIT_CODE=127 → else branch
+# fires → FAILED Telegram line posted → wrapper exits 127.
+# Expected pre-fix (regression target): perl exits 0 → wrapper EXIT_CODE=0
+# → ✅ OK Telegram line posted → wrapper exits 0.
+#
+# Reset the +x bit after the case so subsequent runs (manual or CI) are
+# unaffected.
+PARITY_IN_FAKE="$FAKE_REPO/scripts/check-deploy-parity.sh"
+chmod -x "$PARITY_IN_FAKE"
+: > "$CURL_LOG"
+echo 0 > "$CURL_COUNTER"
+echo 0 > "$SSH_COUNTER"
+perl_case_exit=0
+env -i \
+  PATH="$STUB_BIN:/usr/bin:/bin" \
+  HOME="$FAKE_HOME" \
+  STUB_CURL_LOG="$CURL_LOG" \
+  STUB_CURL_COUNTER="$CURL_COUNTER" \
+  STUB_CURL_HTTP_CODES="200,200" \
+  STUB_CURL_BODY="$OK_BODY" \
+  STUB_SSH_MODES="$SSH_ALL_MATCH" \
+  STUB_SSH_MODE_COUNTER="$SSH_COUNTER" \
+  STUB_SHASUM_MODE="ok" \
+  DORA_ENV="$FAKE_ENV" \
+  HOSTNAME="macbookpro" \
+  bash "$FAKE_WRAPPER" >/dev/null 2>&1 || perl_case_exit=$?
+chmod +x "$PARITY_IN_FAKE"
+# Three assertions, ranked by strength:
+#   (i)   wrapper must NOT exit 0 (no silent success)
+#   (ii)  CURL_LOG must NOT contain the ✅ OK prefix
+#   (iii) CURL_LOG must contain FAILED (loud-failure-by-prefix)
+# (i) and (ii) alone would let an unrelated STARTING-failure-exit-4 pass
+# the case; (iii) confirms the wrapper specifically reached the parity
+# else-branch, proving we exercised the perl path.
+if [[ "$perl_case_exit" == "0" ]]; then
+  echo "FAIL [perl_exec_failure_loud]: wrapper exited 0 despite parity script being non-executable"
+  echo "  CURL log:"
+  sed 's/^/    /' "$CURL_LOG" 2>/dev/null || true
+  FAIL_COUNT=$((FAIL_COUNT+1))
+elif grep -qF "✅ [parity-check]" "$CURL_LOG"; then
+  echo "FAIL [perl_exec_failure_loud]: wrapper exited $perl_case_exit but posted ✅ OK"
+  sed 's/^/    /' "$CURL_LOG" 2>/dev/null || true
+  FAIL_COUNT=$((FAIL_COUNT+1))
+elif ! grep -qF "FAILED" "$CURL_LOG"; then
+  echo "FAIL [perl_exec_failure_loud]: wrapper exited $perl_case_exit but no FAILED line posted (path-coverage gap — STARTING may have failed before reaching the perl branch)"
+  sed 's/^/    /' "$CURL_LOG" 2>/dev/null || true
+  FAIL_COUNT=$((FAIL_COUNT+1))
+else
+  echo "PASS [perl_exec_failure_loud]: exit=$perl_case_exit (loud-fail, FAILED posted, no ✅)"
+fi
+
 if [[ $FAIL_COUNT -eq 0 ]]; then
   echo "ALL_TESTS_PASS"
   exit 0
