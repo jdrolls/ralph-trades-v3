@@ -54,7 +54,7 @@ def _settings_stub() -> SimpleNamespace:
 
 sys.modules["src.config"].get_settings = lambda: _settings_stub()
 
-from src.live.executor import StrategyExecutor  # noqa: E402
+from src.live.executor import LiveStrategy, StrategyExecutor  # noqa: E402
 
 
 def _run(coro):
@@ -166,11 +166,32 @@ class TestExportDailyBarsTradingDayGate:
         self, test_date, is_trading_day_expected, label, caplog,
     ):
         """On Saturday/Sunday/CME holiday: gate fires, md_feed never probed.
-        On a weekday trading day: gate does NOT fire (loop proceeds; empty
-        strategies list means the loop is a no-op but no skip log appears)."""
+        On a weekday trading day: gate does NOT fire and the post-gate loop
+        body actually executes — proven by observing that
+        `_bars_exported_today.get(instrument_id)` was consulted for the
+        seeded strategy's instrument. Issue #288: without a populated
+        `strategies` list the loop was a no-op, so an inverted gate
+        (`if is_trading_day(today_et): return`) would have silently
+        passed this test.
+        """
         executor = MagicMock(spec=StrategyExecutor)
-        executor.strategies = []  # empty → by_instr empty → loop is no-op
-        executor._bars_exported_today = {}
+
+        # Issue #288: seed at least one strategy so `by_instr` is non-empty
+        # and the loop body in `_export_daily_bars_per_instrument` is
+        # exercised on the positive (trading-day) case. Without this the
+        # loop is a no-op and an inverted gate would still pass.
+        strat = MagicMock(spec=LiveStrategy)
+        strat.instrument_id = "NQ.v.0"
+        executor.strategies = [strat]
+
+        # Use a MagicMock for `_bars_exported_today` so we can assert the
+        # loop body fired (`.get` was called) on the trading-day case.
+        # Configure `.get` to return today's iso so the `continue` on
+        # executor.py:5560 fires and short-circuits the rest of the loop
+        # body (avoids needing to mock the deeper session / md_feed path).
+        today_iso = test_date.isoformat()
+        executor._bars_exported_today = MagicMock()
+        executor._bars_exported_today.get = MagicMock(return_value=today_iso)
         executor.md_feed = MagicMock()
         executor._bar_export_short_pending = {}
 
@@ -183,7 +204,7 @@ class TestExportDailyBarsTradingDayGate:
             mock_dt.combine = datetime.combine
             mock_dt.min = datetime.min
             _run(StrategyExecutor._export_daily_bars_per_instrument(
-                executor, test_date.isoformat(),
+                executor, today_iso,
             ))
 
         gate_msg = "daily_bar_export_skipped_non_trading_day"
@@ -192,9 +213,19 @@ class TestExportDailyBarsTradingDayGate:
                 f"{label}: gate should NOT have fired on a trading day, "
                 f"but skip log was present: {caplog.text!r}"
             )
+            # Issue #288: prove the post-gate loop body actually executed.
+            # If the gate were inverted (`if is_trading_day: return`) the
+            # function would early-return BEFORE this `.get` and this
+            # assertion would fail — which is exactly the coverage gap
+            # this strengthening closes.
+            executor._bars_exported_today.get.assert_called_with("NQ.v.0")
         else:
             assert gate_msg in caplog.text, (
                 f"{label}: expected gate to fire and emit "
                 f"{gate_msg!r}, got: {caplog.text!r}"
             )
             executor.md_feed.get_bars.assert_not_called()
+            # Strengthen negative cases too: the gate must early-return
+            # BEFORE the loop body, so `_bars_exported_today.get` must
+            # never be consulted either.
+            executor._bars_exported_today.get.assert_not_called()
