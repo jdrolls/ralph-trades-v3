@@ -683,10 +683,11 @@ def parse_executor_logs(ssh_date_str):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_price_estimate_failed"] += 1
-            elif "entry_skipped" in line:
-                m = re.search(r"strategy_id=(\d+)", line)
-                if m:
-                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_skipped"] += 1
+            # NOTE: there is no `entry_skipped` marker emitted by executor.py.
+            # Verified 2026-05-19 against engine/src/live/executor.py — the
+            # canonical entry-refusal markers are the seven cases above.
+            # If a new marker is added there, append the branch HERE and
+            # add the gate key to SUPPRESSION_GATE_ORDER below.
     except Exception as e:
         print(f"Log parse failed: {e}", file=sys.stderr)
 
@@ -1263,7 +1264,6 @@ SUPPRESSION_GATE_ORDER = [
     "daily_loss_limit",
     "failure_pause",
     "zero_quantity",
-    "entry_skipped",
     "entry_price_estimate_failed",
     "startup_no_daily_loss_limit",
 ]
