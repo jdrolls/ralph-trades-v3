@@ -122,10 +122,19 @@ PMAUDIT_TELEGRAM_CMD="${PMAUDIT_TELEGRAM_CMD:-bash $SCRIPT_DIR/send_post_market_
 PMAUDIT_LOG_CMD_DEFAULT="ssh dora \"bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh\""
 PMAUDIT_LOG_CMD="${PMAUDIT_LOG_CMD:-$PMAUDIT_LOG_CMD_DEFAULT}"
 
-# DB probe command. Returns two integers separated by '|' on a single line:
-#   ORPHAN_COUNT|PHANTOM_COUNT
+# DB probe command. Receives SQL on stdin, returns two integers separated
+# by '|' on a single line: ORPHAN_COUNT|PHANTOM_COUNT.
 # Both are bench-cohort-excluded per Audit.md Step 3b/3c.
-PMAUDIT_DB_CMD_DEFAULT="ssh dora"
+#
+# Tokens form `ssh dora <env> psql <flags>` so stdin streams Mac → ssh →
+# dora psql, which reads SQL from stdin directly. Tests substitute a mock
+# (`bash /tmp/.../mock_db.sh`) that ignores stdin and echoes a canned
+# response. Replaces the pre-#305 design that wrapped SQL in `-c "..."`
+# and eval'd a constructed string — that path silently corrupted the
+# orphan/phantom counts because bash reparsed the multi-line SQL through
+# its own quoting machinery (newlines became command separators, `(`
+# opened a subshell, embedded single quotes broke alignment).
+PMAUDIT_DB_CMD_DEFAULT="ssh dora PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A"
 PMAUDIT_DB_CMD="${PMAUDIT_DB_CMD:-$PMAUDIT_DB_CMD_DEFAULT}"
 
 log() {
@@ -245,10 +254,16 @@ DB_SQL="WITH orphans AS (
 )
 SELECT orphans.c || '|' || phantoms.c FROM orphans, phantoms;"
 
-# Build the command. PMAUDIT_DB_CMD defaults to "ssh dora" so we append the
-# inner psql invocation here, keeping the SQL string single-source-of-truth.
-DB_PSQL="PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A -c \"$DB_SQL\""
-DB_RAW="$(eval "$PMAUDIT_DB_CMD \"$DB_PSQL\"" 2>&1)" || {
+# Invoke DB command with SQL on stdin — no eval. `read -ra` splits
+# PMAUDIT_DB_CMD on whitespace into a token array, then we pipe SQL
+# through. Pre-#305 the script wrapped SQL in `-c "..."` and eval'd a
+# constructed string; bash reparsed the multi-line WITH ... SELECT block
+# and produced silent failures whenever the inner string contained `(`,
+# newlines, or single quotes (which it always did). Default tokens
+# (`ssh dora PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A`)
+# form an ssh invocation that streams local stdin to remote psql.
+read -ra DB_CMD_ARRAY <<<"$PMAUDIT_DB_CMD"
+DB_RAW="$(printf '%s\n' "$DB_SQL" | "${DB_CMD_ARRAY[@]}" 2>&1)" || {
   log "DB probe failed; raw output: $DB_RAW"
   # Don't abort — continue with degraded counts.
   DB_RAW="|"

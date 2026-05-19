@@ -293,6 +293,47 @@ assert "T4.cat_f_bugs=0" "printf '%s' \"\$OUTPUT_4\" | grep -q '^cat_f_bugs=0$'"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
+# Test 4b: real-dora DB integration (manual gate, RUN_LIVE_DB_TEST=1)
+# ────────────────────────────────────────────────────────────────────────
+# Skipped by default. Exercises the actual production-style invocation
+# (no mock — uses the default `ssh dora PGPASSWORD=ralph psql ...` path).
+# The mock-based TEST 4 above covers the eval-quoting regression (#305);
+# this test covers the rest of the contract: the default invocation
+# actually reaches dora and returns a parseable `orphan|phantom` line.
+#
+# Run manually:
+#   RUN_LIVE_DB_TEST=1 bash scripts/__tests__/test_post_market_audit_pipeline.sh
+#
+# Requirements:
+#   - `ssh dora` works without password (key auth)
+#   - dora's postgres is reachable at localhost with ralph/ralph
+if [[ "${RUN_LIVE_DB_TEST:-0}" == "1" ]]; then
+  echo
+  echo "=== TEST 4b: real-dora DB integration (gated by RUN_LIVE_DB_TEST=1) ==="
+  setup_tmp
+  write_mock_audit SAMPLE_PASS_OUTPUT
+  # Intentionally DO NOT write_mock_db — let pipeline use the real default.
+  unset PMAUDIT_DB_CMD
+  write_mock_gh
+  write_mock_telegram
+  write_mock_log
+
+  # Yesterday's UTC date as a known-quiet window (any well-formed YYYY-MM-DD works).
+  LIVE_TEST_DATE="$(date -u -v-1d +%Y-%m-%d 2>/dev/null || date -u -d 'yesterday' +%Y-%m-%d)"
+
+  OUTPUT_4B="$(bash "$PIPELINE" "$LIVE_TEST_DATE" 2>"$TMPDIR/stderr.log")"
+  EXIT_4B=$?
+
+  assert "T4b.exit==0" "[ $EXIT_4B -eq 0 ]"
+  assert "T4b.orphans is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^orphans=[0-9]+$'"
+  assert "T4b.phantoms is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^phantoms=[0-9]+$'"
+  cleanup_tmp
+else
+  echo
+  echo "=== TEST 4b: real-dora DB integration (SKIPPED — set RUN_LIVE_DB_TEST=1 to run) ==="
+fi
+
+# ────────────────────────────────────────────────────────────────────────
 # Test 5: MEMORY-missing anti-regression — read-only report dir → exit 1
 # ────────────────────────────────────────────────────────────────────────
 echo
