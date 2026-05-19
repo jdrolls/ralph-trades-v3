@@ -34,6 +34,7 @@ from src.database.connection import SyncSessionLocal
 # generate_signals_for_strategy() — only loaded when --run-backtests is passed.
 
 ET = pytz.timezone("America/New_York")
+MT = pytz.timezone("America/Denver")  # Issue #312 — MT-local civil-day windows
 RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
@@ -203,20 +204,48 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
 
 
 def load_live_data(db, target_date):
-    """Load enabled strategies, live positions, and orders for the target date."""
-    start_dt = datetime.combine(target_date, dtime.min)
-    end_dt = start_dt + timedelta(days=1)
+    """Load enabled strategies, live positions, and orders for the target date.
 
-    strats = db.execute(text("""
+    All time filters use America/Denver (MT) civil-day windows via
+    `AT TIME ZONE 'America/Denver'`. Dora postgres runs in UTC, so a naive
+    `::date = CURRENT_DATE` cast loses the MT business day for evening or
+    overnight audit runs (feedback_postgres_tz_cast_date_trap.md).
+
+    The bench cohort (sim_accounts.role = 'bench') is returned separately
+    so the signal-parity step (issue #312) can exclude bench strategies
+    from HARD alerts and Category I findings — bench seats are paper
+    forward-tests, not execution-fidelity-critical.
+    """
+    # MT-local civil day → UTC bounds. timedelta(days=1) is safe across DST
+    # because the resulting boundaries are still strict half-open ordinals
+    # against UTC-stamped rows; we only lose/gain ≤1h of fringe coverage
+    # twice a year, which post_market reruns naturally absorb.
+    mt_start = MT.localize(datetime.combine(target_date, dtime.min))
+    mt_end = MT.localize(datetime.combine(target_date + timedelta(days=1), dtime.min))
+    start_dt = mt_start.astimezone(pytz.utc).replace(tzinfo=None)
+    end_dt = mt_end.astimezone(pytz.utc).replace(tzinfo=None)
+
+    strat_rows = db.execute(text("""
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
                sa.name, ls.contract_size, ls.daily_loss_limit, ls.max_drawdown,
-               ls.session_start, ls.session_end
+               ls.session_start, ls.session_end, sa.role
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
         WHERE ls.is_enabled = true
         ORDER BY ls.id
     """)).fetchall()
+    # Carve role into a side-table; keep `strats` shape backward-compatible
+    # so the existing loop indices [0]=id, [1]=strategy_type_id, etc. still
+    # work without touching every call site.
+    bench_strategy_ids: set[int] = set()
+    strats = []
+    for r in strat_rows:
+        sid = int(r[0])
+        role = r[10] if len(r) > 10 else None
+        if isinstance(role, str) and role.strip().lower() == "bench":
+            bench_strategy_ids.add(sid)
+        strats.append(tuple(r[:10]))
 
     positions = db.execute(text("""
         SELECT live_strategy_id, quantity, avg_entry_price, realized_pnl,
@@ -234,7 +263,7 @@ def load_live_data(db, target_date):
         ORDER BY live_strategy_id, created_at
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
-    return strats, positions, orders
+    return strats, positions, orders, bench_strategy_ids
 
 
 def _ts_naive(value):
@@ -557,6 +586,13 @@ def parse_executor_logs(ssh_date_str):
         # Per-strategy ID sets — used for log-based classification
         "emergency_disabled_strategy_ids": set(),
         "daily_loss_limit_strategy_ids": set(),
+        # Issue #312 — signal-emission parity. Per-strategy counts of
+        # `signal_emit:` log lines and per-strategy per-gate suppression-
+        # marker counts so we can detect signal-suppression divergence
+        # (live engine emitted N signals but executed M < N because some
+        # downstream gate refused them).
+        "signal_emit_by_strategy": defaultdict(int),
+        "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
     }
 
     try:
@@ -605,6 +641,53 @@ def parse_executor_logs(ssh_date_str):
                     patterns["orphan_quarantined_strategy_ids"].add(int(m.group(1)))
             elif "orphan_quarantine_auto_cleared" in line:
                 patterns["orphan_quarantine_auto_cleared"] += 1
+            # Issue #312 — signal-emission parity (per-strategy)
+            # signal_emit: each occurrence is one live signal emission. The
+            # classifier compares this count against fills + backtest
+            # signals to surface "live engine emitted but downstream gate
+            # refused" — exactly the V4.1.24 class PMC missed for weeks.
+            elif "signal_emit:" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["signal_emit_by_strategy"][int(m.group(1))] += 1
+            # Issue #312 — per-strategy suppression-marker counts. Each gate
+            # below intercepts a signal-shaped event between emission and
+            # execution. When emitted > executed for a strategy, the gate
+            # that fired most often is the explanation.
+            elif "sl_bar_overlap_observed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["sl_bar_overlap"] += 1
+            elif "bulenox_news_lockout_suppressed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["news_lockout"] += 1
+            elif "zero_quantity:" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["zero_quantity"] += 1
+            elif "failure_pause_activated" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["failure_pause"] += 1
+            elif "daily_loss_limit_unrealized_hit" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["daily_loss_limit"] += 1
+            elif "startup_no_daily_loss_limit" in line:
+                # Session-wide marker — strategy_ids=[a,b,c] list, not a single id.
+                ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
+                for sid in ids:
+                    patterns["suppression_gates_by_strategy"][int(sid)]["startup_no_daily_loss_limit"] += 1
+            elif "entry_price_estimate_failed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_price_estimate_failed"] += 1
+            # NOTE: there is no `entry_skipped` marker emitted by executor.py.
+            # Verified 2026-05-19 against engine/src/live/executor.py — the
+            # canonical entry-refusal markers are the seven cases above.
+            # If a new marker is added there, append the branch HERE and
+            # add the gate key to SUPPRESSION_GATE_ORDER below.
     except Exception as e:
         print(f"Log parse failed: {e}", file=sys.stderr)
 
@@ -1167,7 +1250,495 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     return findings
 
 
-def main():
+# =============================================================================
+# Issue #312 — Signal-Emission Parity
+# =============================================================================
+
+# Known suppression-gate codes, ordered most→least specific. The first key
+# in this dict wins the "top gate" label for the Telegram summary so noisy
+# session-wide markers (startup_no_daily_loss_limit) don't outrank specific
+# strategy-day events (news_lockout, sl_bar_overlap).
+SUPPRESSION_GATE_ORDER = [
+    "sl_bar_overlap",
+    "news_lockout",
+    "daily_loss_limit",
+    "failure_pause",
+    "zero_quantity",
+    "entry_price_estimate_failed",
+    "startup_no_daily_loss_limit",
+]
+
+# Suppression gates whose presence makes a non-zero
+# expected_but_not_emitted EXPLAINABLE (Category A-E behaviour) and
+# therefore MUST NOT trigger a HARD alert. Bulenox news lockout is the
+# canonical example — firm-side admin lockout is by design.
+EXPLAINABLE_GATES = frozenset({
+    "news_lockout",
+    "daily_loss_limit",
+    "startup_no_daily_loss_limit",
+})
+
+
+def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
+    """Return (status, reason). status ∈ {'fresh', 'stale', 'unknown'}.
+
+    Tri-state lets the HARD-alert gate distinguish three operationally
+    distinct cases that were previously collapsed into a single False:
+
+      'fresh'   → bars exist and cover the session close. HARD-alert
+                  fires on `expected_but_not_emitted > 0`. This is the
+                  V4.1.24 silent-suppression signature.
+      'stale'   → bars exist but are old. Category G, no HARD alert.
+      'unknown' → parquet load failed (corrupt file, fs error, OSError,
+                  MemoryError, etc.). NEITHER fresh nor stale — the
+                  freshness probe ITSELF is broken. Operator MUST see
+                  this in the audit row.
+
+    The previous (False, "data_load_failed:...") return silently gated
+    out Category I findings on every strategy whose parquet was
+    unreadable. Verifier silent-failure-hunter flagged this as the
+    backdoor by which V4.1.24 could re-appear: corrupt-parquet day →
+    HARD alert never fires → silent suppression goes undetected.
+
+    Emits an explicit log line on 'unknown' so operators see the
+    probe failure even when the JSONL field is read by a downstream
+    tool that hasn't been updated for tri-state.
+    """
+    instr = strategy_tuple[2]
+    symbol = instr.split(".")[0]
+    try:
+        df = load_combined_data(symbol, target_date)
+    except (OSError, MemoryError, ValueError) as exc:
+        # Corrupt parquet, fs error, memory pressure, etc.
+        reason = f"data_load_failed:{type(exc).__name__}:{exc!s}"
+        print(
+            f"signal_parity_unavailable: strategy_id={strategy_tuple[0]} "
+            f"reason={reason}",
+            file=sys.stderr,
+        )
+        return "unknown", reason
+    except Exception as exc:  # pragma: no cover — defense for unforeseen
+        reason = f"data_load_failed:{type(exc).__name__}:{exc!s}"
+        print(
+            f"signal_parity_unavailable: strategy_id={strategy_tuple[0]} "
+            f"reason={reason}",
+            file=sys.stderr,
+        )
+        return "unknown", reason
+    if df is None or df.empty:
+        # Empty DF is "no bars loaded" — knowable, not a probe failure.
+        # Treat as stale so HARD gate stays closed but the row surfaces
+        # the explanation. (Prior behaviour also returned False here.)
+        return "stale", "no_bars_loaded"
+    freshness_status, freshness_reason = _check_bar_freshness(df, target_date)
+    if freshness_status == "OK":
+        return "fresh", "ok"
+    return "stale", f"{freshness_status}:{freshness_reason or 'unknown'}"
+
+
+def compute_signal_parity(
+    strats,
+    pos_map,
+    log_info,
+    bench_strategy_ids: set,
+    target_date,
+    run_backtests: bool,
+    bt_entry_counts: dict | None = None,
+) -> list[dict]:
+    """Per-strategy signal-emission parity (issue #312).
+
+    Returns one record per enabled live_strategy with:
+      - strategy_id
+      - is_bench (excluded from HARD alerts / Category I)
+      - signals_emitted_today      (journalctl `signal_emit:` count)
+      - signals_executed_today     (count of live_positions opened today)
+      - backtest_signals_today     (count of bt_entries when --run-backtests,
+                                    otherwise None)
+      - matched                    (= signals_executed_today)
+      - emitted_but_not_executed   (max(emitted - executed, 0))
+      - expected_but_not_emitted   (max(backtest - emitted, 0) when bt known)
+      - suppression_gates_fired    ({"gate_name": count, ...})
+      - top_gate                   (name of the leading gate, or None)
+      - data_fresh                 (bool — Category G suppressor for HARD)
+      - data_fresh_reason
+      - explainable                (True iff every suppressed signal maps
+                                    to an EXPLAINABLE_GATES marker hit)
+
+    Loud-on-empty: every numeric field is an `int`, never `None` masked to
+    0; consumers can rely on `>= 1` semantics without `${VAR:-0}` fallback
+    (gotcha #81). When a count is genuinely unknown (no --run-backtests),
+    the value is Python `None`, not 0 — so a downstream `if bt is None`
+    check never collides with a real zero.
+    """
+    emit_counts = log_info.get("signal_emit_by_strategy", {}) if log_info else {}
+    gate_counts = log_info.get("suppression_gates_by_strategy", {}) if log_info else {}
+    bt_counts = bt_entry_counts or {}
+
+    records: list[dict] = []
+    for s in strats:
+        sid = int(s[0])
+        is_bench = sid in bench_strategy_ids
+
+        emitted = int(emit_counts.get(sid, 0))
+        executed = len(pos_map.get(sid, []))
+        backtest = bt_counts.get(sid) if run_backtests else None
+
+        # max(...,0) defends against the rare case where a position was
+        # opened from a stale signal carried across an executor restart
+        # (V4.1.41 watermark backfill scope). Reporting a negative
+        # `emitted_but_not_executed` is meaningless — clamp at zero and
+        # let the explanation field carry the nuance.
+        emitted_but_not_executed = max(emitted - executed, 0)
+        expected_but_not_emitted = (
+            max(backtest - emitted, 0) if isinstance(backtest, int) else 0
+        )
+
+        gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
+        gates = {k: int(v) for k, v in gates_raw.items() if int(v) > 0}
+
+        top_gate = None
+        for name in SUPPRESSION_GATE_ORDER:
+            if gates.get(name, 0) > 0:
+                top_gate = name
+                break
+
+        data_freshness, data_reason = _is_data_fresh_for_strategy(s, target_date)
+        # Backwards-compatibility: existing JSONL consumers + the
+        # HARD-gate logic below still read `data_fresh` as a bool.
+        # 'fresh' → True. 'stale' AND 'unknown' → False (HARD stays
+        # closed; the new `data_freshness` field carries the nuance).
+        data_fresh = (data_freshness == "fresh")
+
+        # A signal-gap is "explainable" iff every refused signal maps to
+        # an EXPLAINABLE gate AND the gate counts cover the gap. If the
+        # gate counts cover only part of the gap, we treat the remainder
+        # as unexplained — a partial Category I finding.
+        explainable_gate_hits = sum(
+            gates.get(name, 0) for name in EXPLAINABLE_GATES
+        )
+        explainable = (
+            emitted_but_not_executed >= 1
+            and explainable_gate_hits >= emitted_but_not_executed
+        )
+
+        records.append({
+            "strategy_id": sid,
+            "is_bench": is_bench,
+            "signals_emitted_today": emitted,
+            "signals_executed_today": executed,
+            "backtest_signals_today": backtest,
+            "matched": executed,
+            "emitted_but_not_executed": emitted_but_not_executed,
+            "expected_but_not_emitted": expected_but_not_emitted,
+            "suppression_gates_fired": gates,
+            "top_gate": top_gate,
+            "data_fresh": data_fresh,                  # legacy bool
+            "data_freshness": data_freshness,          # tri-state #315
+            "data_fresh_reason": data_reason,
+            "explainable": explainable,
+        })
+
+    return records
+
+
+def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
+    """Produce the operator-facing SIGNAL PARITY block + Category I findings.
+
+    Returns (printable_lines, category_i_findings). The findings list is
+    a flat list of dicts ready to merge into the existing `categories`
+    dict under the new key "I_SUPPRESSION_DIVERGENCE".
+    """
+    lines: list[str] = []
+    findings: list[dict] = []
+
+    non_bench = [r for r in records if not r["is_bench"]]
+    bench = [r for r in records if r["is_bench"]]
+
+    lines.append("\nSIGNAL-EMISSION PARITY (issue #312)")
+    if not non_bench:
+        lines.append("  (no non-bench strategies enabled — nothing to compare)")
+        return lines, findings
+
+    # Aggregate roll-up
+    total_emitted = sum(r["signals_emitted_today"] for r in non_bench)
+    total_executed = sum(r["signals_executed_today"] for r in non_bench)
+    total_emitted_gap = sum(r["emitted_but_not_executed"] for r in non_bench)
+    total_expected_gap = sum(r["expected_but_not_emitted"] for r in non_bench)
+    backtest_known = [r for r in non_bench if isinstance(r["backtest_signals_today"], int)]
+    total_backtest = sum(r["backtest_signals_today"] for r in backtest_known)
+
+    bt_label = (
+        f"backtest={total_backtest} ({len(backtest_known)}/{len(non_bench)} strategies)"
+        if backtest_known else "backtest=N/A (log-based mode)"
+    )
+    lines.append(
+        f"  Non-bench: emitted={total_emitted} executed={total_executed} "
+        f"emit_gap={total_emitted_gap} expect_gap={total_expected_gap} {bt_label}"
+    )
+
+    # Per-strategy detail — only show strategies with non-zero activity
+    # OR a non-zero gap. Silent strategies are not interesting.
+    interesting = [
+        r for r in non_bench
+        if r["signals_emitted_today"] > 0
+        or r["signals_executed_today"] > 0
+        or r["emitted_but_not_executed"] > 0
+        or r["expected_but_not_emitted"] > 0
+    ]
+    if interesting:
+        lines.append(
+            f"  {'ID':>4}  {'Emit':>4}  {'Exec':>4}  {'BT':>4}  "
+            f"{'EmitGap':>7}  {'ExpGap':>7}  Top gate (count)"
+        )
+        for r in sorted(interesting, key=lambda x: x["strategy_id"]):
+            bt_cell = (
+                str(r["backtest_signals_today"])
+                if isinstance(r["backtest_signals_today"], int)
+                else "—"
+            )
+            gate_cell = (
+                f"{r['top_gate']}={r['suppression_gates_fired'].get(r['top_gate'], 0)}"
+                if r["top_gate"] else ""
+            )
+            explain_flag = "  [explainable]" if r["explainable"] else ""
+            lines.append(
+                f"  {r['strategy_id']:>4}  {r['signals_emitted_today']:>4}  "
+                f"{r['signals_executed_today']:>4}  {bt_cell:>4}  "
+                f"{r['emitted_but_not_executed']:>7}  "
+                f"{r['expected_but_not_emitted']:>7}  {gate_cell}{explain_flag}"
+            )
+    else:
+        lines.append("  (no non-bench strategies had signals or fills today)")
+
+    # Tri-state freshness telemetry — operators MUST see how many
+    # strategies couldn't be probed for freshness. 'unknown' means the
+    # parquet load failed; HARD alerts are closed for that strategy
+    # until the operator fixes the data layer. Silent before #315.
+    unknown_freshness = [
+        r for r in non_bench if r.get("data_freshness") == "unknown"
+    ]
+    if unknown_freshness:
+        lines.append(
+            f"  ⚠ data_freshness=unknown for {len(unknown_freshness)} "
+            "strategy/strategies — parquet probe failed; HARD gate closed. "
+            f"Strategy IDs: {sorted(r['strategy_id'] for r in unknown_freshness)}"
+        )
+
+    # Bench cohort — paper forward tests; report separately, never findings.
+    if bench:
+        b_emit = sum(r["signals_emitted_today"] for r in bench)
+        b_exec = sum(r["signals_executed_today"] for r in bench)
+        lines.append(
+            f"  🪑 Bench cohort: emit={b_emit} exec={b_exec} "
+            f"strategies={len(bench)} (excluded from Category I + HARD alerts)"
+        )
+
+    # Build Category I findings — ONLY for non-bench, non-explainable rows.
+    for r in non_bench:
+        if r["is_bench"]:
+            continue
+        if r["emitted_but_not_executed"] >= 1 and not r["explainable"]:
+            findings.append({
+                "kind": "I_SUPPRESSION_DIVERGENCE",
+                "strategy_id": r["strategy_id"],
+                "subkind": "emitted_but_not_executed",
+                "count": r["emitted_but_not_executed"],
+                "top_gate": r["top_gate"],
+                "gates": dict(r["suppression_gates_fired"]),
+                "detail": (
+                    f"Engine emitted {r['signals_emitted_today']} signal(s) but only "
+                    f"{r['signals_executed_today']} reached the broker. Top gate: "
+                    f"{r['top_gate'] or 'unknown'}."
+                ),
+            })
+        if (
+            r["expected_but_not_emitted"] >= 1
+            and isinstance(r["backtest_signals_today"], int)
+            and r["data_fresh"]
+        ):
+            findings.append({
+                "kind": "I_SUPPRESSION_DIVERGENCE",
+                "strategy_id": r["strategy_id"],
+                "subkind": "expected_but_not_emitted",
+                "count": r["expected_but_not_emitted"],
+                "top_gate": None,
+                "gates": {},
+                "detail": (
+                    f"Backtest produced {r['backtest_signals_today']} signal(s) "
+                    f"but live engine emitted only {r['signals_emitted_today']}. "
+                    f"Bars are fresh ({r['data_fresh_reason']}) — possible "
+                    f"market-data feed gap, bar-export issue, or strategy-eval drift."
+                ),
+            })
+
+    if findings:
+        lines.append("")
+        lines.append(
+            f"  ⚠ CATEGORY I — SUPPRESSION DIVERGENCE: {len(findings)} finding(s)"
+        )
+        for f in findings:
+            lines.append(
+                f"    [I/{f['subkind']}] strategy_id={f['strategy_id']} "
+                f"count={f['count']} top_gate={f['top_gate']}"
+            )
+            lines.append(f"      {f['detail']}")
+    else:
+        lines.append("  ✓ No Category I findings")
+
+    return lines, findings
+
+
+def write_signal_parity_jsonl(
+    records: list[dict],
+    findings: list[dict],
+    target_date,
+) -> str | None:
+    """Append one JSON line per audit run to the parity sidecar log.
+
+    Loud on failure — never silently swallow a write error; the operator
+    must know when the parity log went dark (gotcha #81). Returns the
+    path written to, or None when the LOG_DIR is unwritable.
+    """
+    log_dir = os.path.expanduser("~/live/ralph-trades-v3/logs")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except OSError as exc:
+        print(
+            f"signal_parity_jsonl: cannot create {log_dir}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+    path = os.path.join(log_dir, "signal_parity.jsonl")
+    payload = {
+        "audit_date": target_date.isoformat(),
+        "completed_at": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "signal_parity": [
+            {
+                "strategy_id": r["strategy_id"],
+                "is_bench": r["is_bench"],
+                "matched": r["matched"],
+                "emitted_but_not_executed": r["emitted_but_not_executed"],
+                "expected_but_not_emitted": r["expected_but_not_emitted"],
+                "signals_emitted_today": r["signals_emitted_today"],
+                "signals_executed_today": r["signals_executed_today"],
+                "backtest_signals_today": r["backtest_signals_today"],
+                # #315 BLOCKER 4: tri-state freshness — surfaces 'unknown'
+                # so operators see parquet-probe failures rather than
+                # silently inheriting "stale → HARD gate closed".
+                "data_freshness": r.get("data_freshness", "stale"),
+                "data_fresh_reason": r.get("data_fresh_reason"),
+            }
+            for r in records
+        ],
+        "suppression_gates_fired": {
+            str(r["strategy_id"]): r["suppression_gates_fired"]
+            for r in records
+            if r["suppression_gates_fired"]
+        },
+        "category_i_findings": findings,
+    }
+    line = json.dumps(payload, separators=(",", ":"), default=str)
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError as exc:
+        print(
+            f"signal_parity_jsonl: write failed at {path}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+    return path
+
+
+def send_hard_telegram_alert(
+    findings: list[dict],
+    target_date,
+    transport=None,
+) -> bool:
+    """Fire a HARD Telegram alert for unexplained Category I findings.
+
+    Loud on failure — captures HTTP status, fails the audit run when the
+    Telegram POST returns non-2xx so silent suppression of HARD alerts
+    can't accumulate (feedback_curl_silent_telegram_failure.md). Returns
+    True iff Telegram acknowledged the message (HTTP 200).
+
+    `transport` is the urllib.request.urlopen seam (#315 HIGH 7). Tests
+    pass a stub; production passes None and we use the real urlopen.
+    Signature: `transport(request, timeout=...) -> response`. The
+    response object must support .status (int) and .read(int) (bytes).
+    """
+    hard = [f for f in findings if f["subkind"] == "expected_but_not_emitted"]
+    if not hard:
+        return False
+
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        print(
+            "send_hard_telegram_alert: TELEGRAM_BOT_TOKEN/CHAT_ID missing — "
+            "skipping HARD alert dispatch (findings still in stdout + jsonl).",
+            file=sys.stderr,
+        )
+        return False
+    # Refuse placeholder credentials silently — F4-F7 session had `your_bot_token_here`
+    # masking 4 silent runs (issue #285 / FU-2026-05-DORA-TELEGRAM-CREDS).
+    if "your_" in bot_token.lower() or "placeholder" in bot_token.lower():
+        print(
+            "send_hard_telegram_alert: TELEGRAM_BOT_TOKEN looks like a placeholder "
+            f"({bot_token[:10]}…) — refusing to POST. Set real creds in dora .env.",
+            file=sys.stderr,
+        )
+        return False
+
+    parts = [f"⚠️ HARD — POST-MARKET AUDIT — {target_date.isoformat()}"]
+    for f in hard:
+        parts.append(
+            f"Strategy {f['strategy_id']}: live engine missed {f['count']} "
+            f"signal(s) backtest saw. {f['detail']}"
+        )
+    text_body = "\n".join(parts)
+
+    try:
+        import urllib.request
+        import urllib.parse
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        data = urllib.parse.urlencode({
+            "chat_id": chat_id,
+            "text": text_body,
+        }).encode()
+        req = urllib.request.Request(url, data=data, method="POST")
+        if transport is None:
+            transport = urllib.request.urlopen
+        with transport(req, timeout=15) as resp:
+            status = getattr(resp, "status", None)
+            body = resp.read(2048).decode("utf-8", errors="replace")
+        if status == 200:
+            return True
+        print(
+            f"send_hard_telegram_alert: Telegram returned HTTP {status}: {body[:200]}",
+            file=sys.stderr,
+        )
+        return False
+    except Exception as exc:
+        print(
+            f"send_hard_telegram_alert: POST failed: {exc!s}",
+            file=sys.stderr,
+        )
+        return False
+
+
+def main() -> int:
+    """Return exit code (0 = clean, non-zero = HARD-alert dispatch failure
+    or other downstream silent-failure path the cron wrapper MUST see).
+
+    Cron contract (gotcha #81): the wrapper greps for STARTING/FAILED + a
+    non-zero exit. Returning 0 when a HARD alert silently failed to
+    dispatch would re-create the V4.1.24-class blind spot. So:
+      - exit 0 only when HARD alerts succeeded OR none were due
+      - exit 2 when a HARD alert was DUE but dispatch failed (creds
+        missing/placeholder, HTTP non-200, network)
+    """
     parser = argparse.ArgumentParser(description="PostMarketCheck audit script")
     parser.add_argument("--date", type=str, default=None,
                         help="Audit date YYYY-MM-DD (default: today)")
@@ -1229,7 +1800,7 @@ def main():
 
     db = SyncSessionLocal()
     try:
-        strats, positions, orders = load_live_data(db, target_date)
+        strats, positions, orders, bench_strategy_ids = load_live_data(db, target_date)
     finally:
         db.close()
 
@@ -1405,16 +1976,100 @@ def main():
             "live_trades": live_trades,
         })
 
+    # Issue #312 — Signal-Emission Parity. Compute BEFORE the summary
+    # so Category I can appear alongside A-H in the all_cats roster, and
+    # so the JSONL sidecar lands even when the rest of the audit later
+    # raises (sidecar = primary observability artifact for #312).
+    bt_entry_counts: dict[int, int] = {}
+    if args.run_backtests:
+        for cat_list in categories.values():
+            for item in cat_list:
+                if item.get("bt_entries") is not None:
+                    bt_entry_counts[int(item["id"])] = len(item["bt_entries"])
+
+    parity_records = compute_signal_parity(
+        strats=strats,
+        pos_map=pos_map,
+        log_info=log_info,
+        bench_strategy_ids=bench_strategy_ids,
+        target_date=target_date,
+        run_backtests=args.run_backtests,
+        bt_entry_counts=bt_entry_counts,
+    )
+    parity_lines, parity_findings = render_signal_parity(parity_records)
+    for line in parity_lines:
+        print(line)
+    # Add Category I findings into the categorical roster so summary
+    # roll-ups + recommendations downstream see them. We attach minimal
+    # per-strategy rows compatible with the existing dict shape used by
+    # the printed PER-STRATEGY SUMMARY block.
+    if parity_findings:
+        sid_to_strat = {int(s[0]): s for s in strats}
+        for f in parity_findings:
+            s = sid_to_strat.get(int(f["strategy_id"]))
+            if s is None:
+                continue
+            categories["I_SUPPRESSION_DIVERGENCE"].append({
+                "id": int(s[0]),
+                "type": s[1],
+                "instr": s[2],
+                "account": s[4],
+                "bt_count": None,
+                "live_count": 0,
+                "live_pnl": 0.0,
+                "rejections": 0,
+                "explanation": (
+                    f"[{f['subkind']}] count={f['count']} top_gate={f['top_gate']}"
+                ),
+                "bt_entries": None,
+                "live_trades": [],
+            })
+
+    parity_jsonl_path = write_signal_parity_jsonl(
+        parity_records, parity_findings, target_date
+    )
+    if parity_jsonl_path:
+        print(f"  ✓ Signal-parity record appended to {parity_jsonl_path}")
+    else:
+        print("  ⚠ Signal-parity JSONL write FAILED — see stderr")
+
+    # HARD alert dispatch — only for `expected_but_not_emitted` findings
+    # (data is fresh + non-bench + not explainable). emitted_but_not_executed
+    # is Category I but NOT HARD: the gate hit is already in the audit
+    # log and the operator reads the summary.
+    hard_due = any(
+        f["subkind"] == "expected_but_not_emitted" for f in parity_findings
+    )
+    hard_sent = send_hard_telegram_alert(parity_findings, target_date)
+    hard_alert_failed = hard_due and not hard_sent
+    if hard_sent:
+        print("  📨 HARD Telegram alert dispatched (Category I expected_but_not_emitted)")
+    elif hard_due:
+        # send_hard_telegram_alert already printed the failure reason to
+        # stderr; surface it loudly in stdout too so the audit summary
+        # is self-contained and operators don't need to grep stderr.
+        print(
+            "  🚨 HARD Telegram alert DUE but DISPATCH FAILED — "
+            "see stderr for cause (placeholder creds, HTTP non-200, network). "
+            "Exit code 2 → cron wrapper FAILED line."
+        )
+
     # Summary
     all_cats = [
         "A_MATCH", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
         "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
-        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
+        "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE",
+        "I_SUPPRESSION_DIVERGENCE",
+        "LIVE_NO_BT", "UNKNOWN", "ERROR",
     ]
     for cat in all_cats:
         count = len(categories.get(cat, []))
         if count > 0:
-            marker = "⚠" if cat.startswith("F_") or cat in {"G_DATA_QUALITY_DEGRADED", "UNKNOWN"} else " "
+            marker = (
+                "⚠" if cat.startswith("F_")
+                or cat in {"G_DATA_QUALITY_DEGRADED", "UNKNOWN", "I_SUPPRESSION_DIVERGENCE"}
+                else " "
+            )
             print(f"  {marker} {cat:30} {count} strategies")
 
     audit_degradation = compute_audit_degradation(
@@ -1587,6 +2242,31 @@ def main():
     for sid in sorted(log_info.get("emergency_disabled_strategy_ids", set())):
         recs.append(f"OPS: Strategy {sid} is emergency-disabled (max_drawdown exceeded) — will re-disable on restart. Consider replacing winner.")
 
+    # Issue #312 — Category I roll-up recommendation. Surface unexplained
+    # suppression divergence so the operator opens an investigation row
+    # rather than dismissing the finding as "audit noise".
+    if parity_findings:
+        emit_gap = sum(
+            f["count"] for f in parity_findings
+            if f["subkind"] == "emitted_but_not_executed"
+        )
+        expect_gap = sum(
+            f["count"] for f in parity_findings
+            if f["subkind"] == "expected_but_not_emitted"
+        )
+        if emit_gap:
+            recs.append(
+                f"INVESTIGATE: {emit_gap} live signal(s) suppressed downstream of emission "
+                f"(Category I — see SIGNAL-EMISSION PARITY above for which gate fired). "
+                "This is the V4.1.24 class of bug — confirm each gate is firing intentionally."
+            )
+        if expect_gap:
+            recs.append(
+                f"HARD: {expect_gap} backtest signal(s) never emitted by live engine "
+                "despite fresh bars — possible market-data feed gap or strategy-eval drift. "
+                "See HARD Telegram alert and Category I details above."
+            )
+
     if not recs:
         recs.append("No actionable issues found — executor is running faithfully")
 
@@ -1595,6 +2275,11 @@ def main():
 
     print("\n" + "=" * 80)
 
+    # Non-zero exit when a HARD alert was DUE but dispatch failed.
+    # Cron wrapper must see this — silent dispatch failure is exactly the
+    # blind spot issue #312 set out to eliminate.
+    return 2 if hard_alert_failed else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
