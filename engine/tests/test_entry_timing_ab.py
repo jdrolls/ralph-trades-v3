@@ -300,3 +300,235 @@ def test_default_value_signal_close_for_existing_rows():
         "LiveStrategy.entry_timing_mode must default to 'signal_close' "
         "to preserve V4.1.43 behavior for any defensively-constructed instance"
     )
+
+
+# ---------------------------------------------------------------------------
+# CATO-R3 / pr-test-analyzer HIGH 5 — sl_bar_overlap_observed mode-gating
+#
+# The V4.1.43 diagnostic `sl_bar_overlap_observed` is wired inside
+# `_send_order_now` at line ~1415. It MUST fire under mode='signal_close'
+# (the legacy entry-on-signal-bar's-close path) and MUST be suppressed
+# under mode='next_bar_open' (where the entry bar is the bar AFTER the
+# signal bar — the overlap semantic is undefined for that path).
+#
+# Without these two tests, a refactor that silently dropped the mode-gate
+# would re-attribute the log to the wrong bar (signal-bar high/low printed
+# alongside a next-bar-open fill timestamp) and that drift would only
+# surface during operator audit of the PMC report — exactly the failure
+# class V4.1.44 was meant to eliminate.
+#
+# Fixture geometry is calibrated so the overlap predicate fires:
+#   Bar Open=5000, High=5002, Low=4999, Close=5001
+#   tick_size=0.25, sl_ticks=8 → sl_dist=2.0
+#   Action=Buy: entry_price=Close=5001, bar_low(4999) <= 5001 - 2.0 → True
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sl_bar_overlap_observed_fires_in_signal_close_mode(caplog):
+    """signal_close mode: the V4.1.43 sl_bar_overlap_observed log MUST emit.
+
+    Geometry of _make_executor() / _make_strategy() is deliberately tuned to
+    trip the bar-range-vs-SL overlap predicate (Buy action, bar_low=4999,
+    entry=5001, sl_dist=2.0).
+    """
+    ex = _make_executor()
+    strat = _make_strategy(mode="signal_close")
+    signal = {"action": "Buy", "reason": "test_overlap_fires"}
+
+    with caplog.at_level(logging.INFO, logger="src.live.executor"):
+        await ex._send_order_now(strat, signal, mode="signal_close")
+
+    assert any(
+        "sl_bar_overlap_observed" in r.getMessage() for r in caplog.records
+    ), (
+        "sl_bar_overlap_observed log MUST fire under mode=signal_close when "
+        "the signal bar's range has already swept the SL distance"
+    )
+    # Real-money invariant: V4.1.43 observability is non-blocking — the
+    # broker dispatch must still happen.
+    assert ex._execute_crosstrade.await_count == 1, (
+        "signal_close mode must still dispatch to broker even when the "
+        "overlap is observed (observability is non-blocking per V4.1.43)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sl_bar_overlap_observed_suppressed_in_next_bar_open_mode(caplog):
+    """next_bar_open mode: the sl_bar_overlap_observed log MUST NOT emit.
+
+    Same bar geometry as the signal_close test (so the predicate WOULD fire
+    if the gate were removed), but mode='next_bar_open'. The gate at
+    executor.py:~1415 (`if mode == "signal_close" and sl_ticks > 0 ...`)
+    must keep the log silent.
+
+    Reaching this code path requires calling _send_order_now directly with
+    mode='next_bar_open' — that's what _process_pending_next_bar_entries does
+    when the deferred entry fires.
+    """
+    ex = _make_executor()
+    strat = _make_strategy(mode="next_bar_open")
+    signal = {"action": "Buy", "reason": "test_overlap_suppressed"}
+
+    with caplog.at_level(logging.INFO, logger="src.live.executor"):
+        await ex._send_order_now(strat, signal, mode="next_bar_open")
+
+    assert not any(
+        "sl_bar_overlap_observed" in r.getMessage() for r in caplog.records
+    ), (
+        "sl_bar_overlap_observed log MUST be suppressed under mode=next_bar_open "
+        "— the entry bar is the bar AFTER the signal bar, so the overlap "
+        "semantic from V4.1.43 ('signal bar's range swept SL') does not apply."
+    )
+    # Dispatch should still happen (mode-gating governs observability only).
+    assert ex._execute_crosstrade.await_count == 1, (
+        "next_bar_open dispatch from _send_order_now must still call broker"
+    )
+    # The executing_signal log SHOULD carry mode=next_bar_open.
+    assert any(
+        "executing_signal" in r.getMessage() and "mode=next_bar_open" in r.getMessage()
+        for r in caplog.records
+    ), "executing_signal log must reflect mode=next_bar_open"
+
+
+# ---------------------------------------------------------------------------
+# CATO-R3 / pr-test-analyzer HIGH 4 — migration smoke test
+#
+# Strategy: validate the migration SQL structurally (idempotent guarantee,
+# DEFAULT clause, NOT NULL, CHECK constraint) WITHOUT depending on a live
+# Postgres. The full apply-and-check test would need a Postgres test DB,
+# which the CI does not currently provision for this package. The
+# structural test catches the failure modes that mattered in past migration
+# regressions: missing IF NOT EXISTS (idempotency break), missing DEFAULT
+# (silent NULL fallback), missing CHECK (invalid values accepted), and
+# missing DO-guard around ADD CONSTRAINT (PG version portability break).
+#
+# An integration test path is provided behind RALPH_TEST_DB_URL for any
+# future CI/dev box that exposes a writable Postgres; absent that env var,
+# the integration test is skipped (xfail-style, with rationale).
+# ---------------------------------------------------------------------------
+
+
+def _read_migration_sql() -> str:
+    """Read the v4-1-44 migration file from disk relative to repo root."""
+    import pathlib
+    here = pathlib.Path(__file__).resolve()
+    # engine/tests/<this> → engine/.. → repo root
+    repo_root = here.parents[2]
+    migration = repo_root / "scripts" / "migrate_v4-1-44_entry_timing_mode.sql"
+    assert migration.exists(), f"migration file missing at {migration}"
+    return migration.read_text(encoding="utf-8")
+
+
+def test_migration_structural_default_and_not_null():
+    """Migration adds entry_timing_mode column with NOT NULL DEFAULT 'signal_close'."""
+    sql = _read_migration_sql()
+    assert "ADD COLUMN IF NOT EXISTS entry_timing_mode" in sql, (
+        "migration must use ADD COLUMN IF NOT EXISTS for idempotency"
+    )
+    assert "NOT NULL" in sql and "DEFAULT 'signal_close'" in sql, (
+        "migration must set NOT NULL DEFAULT 'signal_close' so existing rows "
+        "and any future inserts default to legacy V4.1.43 behavior"
+    )
+
+
+def test_migration_structural_check_constraint():
+    """Migration adds CHECK constraint pinning entry_timing_mode to {signal_close, next_bar_open}."""
+    sql = _read_migration_sql()
+    assert "live_strategies_entry_timing_mode_check" in sql, (
+        "migration must name the CHECK constraint deterministically so "
+        "idempotency can be verified via pg_constraint lookup"
+    )
+    assert "CHECK (entry_timing_mode IN ('signal_close', 'next_bar_open'))" in sql, (
+        "CHECK constraint must restrict to the two known modes — silent "
+        "fallback to an unknown mode is the dangerous direction"
+    )
+    # Guard that ADD CONSTRAINT is wrapped in a DO block (portability across
+    # PG versions that lack ADD CONSTRAINT IF NOT EXISTS).
+    assert "DO $$" in sql and "pg_constraint" in sql, (
+        "ADD CONSTRAINT must be inside a DO block that probes pg_constraint "
+        "for idempotency — past migrations have regressed on this"
+    )
+
+
+def test_migration_structural_idempotent_envelope():
+    """Migration wraps mutations in BEGIN/COMMIT and the UPDATE backfill is a no-op."""
+    sql = _read_migration_sql()
+    assert "BEGIN;" in sql and "COMMIT;" in sql, (
+        "migration must wrap mutations in a transaction"
+    )
+    # Defense-in-depth UPDATE — must scope to NULL rows so re-running on a
+    # fully-backfilled table is a true no-op. Anything else is a regression.
+    assert "WHERE entry_timing_mode IS NULL" in sql, (
+        "backfill UPDATE must be scoped to NULL rows so re-running the "
+        "migration on a populated table touches zero rows"
+    )
+
+
+@pytest.mark.skipif(
+    not __import__("os").environ.get("RALPH_TEST_DB_URL"),
+    reason="RALPH_TEST_DB_URL not set — integration migration test requires a "
+           "writable Postgres test DB. Structural tests above cover the "
+           "non-integration contract; this test is the integration-tier "
+           "complement.",
+)
+def test_migration_apply_and_check_constraint_rejects_invalid():
+    """Integration: apply migration to a fresh test DB and verify constraint.
+
+    Requires `RALPH_TEST_DB_URL=postgresql://user:pw@host:port/db` to point at
+    a TEST database (not prod — the test creates and drops a table). Skipped
+    if unset so the structural tests above remain the always-on guarantee.
+    """
+    import os
+
+    import psycopg2
+
+    url = os.environ["RALPH_TEST_DB_URL"]
+    sql = _read_migration_sql()
+    conn = psycopg2.connect(url)
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            # Build a minimal live_strategies stand-in so the migration's
+            # ALTER TABLE works against this test DB without depending on the
+            # full schema. This is the integration test of the SQL itself,
+            # not of the full Ralph schema.
+            cur.execute("DROP TABLE IF EXISTS live_strategies CASCADE")
+            cur.execute("CREATE TABLE live_strategies (id INT PRIMARY KEY)")
+            cur.execute("INSERT INTO live_strategies (id) VALUES (1), (2)")
+
+            # First apply — column should be added with DEFAULT.
+            cur.execute(sql)
+            cur.execute(
+                "SELECT entry_timing_mode FROM live_strategies ORDER BY id"
+            )
+            modes = [r[0] for r in cur.fetchall()]
+            assert modes == ["signal_close", "signal_close"], (
+                f"DEFAULT clause must backfill existing rows to signal_close, "
+                f"got {modes}"
+            )
+
+            # CHECK constraint must reject invalid values.
+            try:
+                cur.execute(
+                    "INSERT INTO live_strategies (id, entry_timing_mode) "
+                    "VALUES (99, 'bogus')"
+                )
+                raise AssertionError(
+                    "CHECK constraint did not reject 'bogus' entry_timing_mode"
+                )
+            except psycopg2.errors.CheckViolation:
+                conn.rollback()  # clear the aborted transaction state
+
+            # Idempotency: re-running the migration must be a no-op.
+            cur.execute(sql)
+            cur.execute("SELECT COUNT(*) FROM live_strategies")
+            assert cur.fetchone()[0] == 2, (
+                "re-running the migration must not change row count"
+            )
+        conn.commit()
+    finally:
+        with conn.cursor() as cur:
+            cur.execute("DROP TABLE IF EXISTS live_strategies CASCADE")
+        conn.commit()
+        conn.close()
