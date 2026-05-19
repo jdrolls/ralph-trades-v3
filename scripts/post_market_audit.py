@@ -1279,24 +1279,61 @@ EXPLAINABLE_GATES = frozenset({
 })
 
 
-def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[bool, str]:
-    """Return (is_fresh, reason). Fresh = today's stitched/daily parquet
-    covers the strategy's session window. Used by the HARD-alert gate to
-    distinguish "live engine missed signals" (real bug) from
-    "live engine had no fresh data to act on" (Category G).
+def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
+    """Return (status, reason). status ∈ {'fresh', 'stale', 'unknown'}.
+
+    Tri-state lets the HARD-alert gate distinguish three operationally
+    distinct cases that were previously collapsed into a single False:
+
+      'fresh'   → bars exist and cover the session close. HARD-alert
+                  fires on `expected_but_not_emitted > 0`. This is the
+                  V4.1.24 silent-suppression signature.
+      'stale'   → bars exist but are old. Category G, no HARD alert.
+      'unknown' → parquet load failed (corrupt file, fs error, OSError,
+                  MemoryError, etc.). NEITHER fresh nor stale — the
+                  freshness probe ITSELF is broken. Operator MUST see
+                  this in the audit row.
+
+    The previous (False, "data_load_failed:...") return silently gated
+    out Category I findings on every strategy whose parquet was
+    unreadable. Verifier silent-failure-hunter flagged this as the
+    backdoor by which V4.1.24 could re-appear: corrupt-parquet day →
+    HARD alert never fires → silent suppression goes undetected.
+
+    Emits an explicit log line on 'unknown' so operators see the
+    probe failure even when the JSONL field is read by a downstream
+    tool that hasn't been updated for tri-state.
     """
     instr = strategy_tuple[2]
     symbol = instr.split(".")[0]
     try:
         df = load_combined_data(symbol, target_date)
-    except Exception as exc:  # corrupt parquet, fs error, etc.
-        return False, f"data_load_failed:{exc!s}"
+    except (OSError, MemoryError, ValueError) as exc:
+        # Corrupt parquet, fs error, memory pressure, etc.
+        reason = f"data_load_failed:{type(exc).__name__}:{exc!s}"
+        print(
+            f"signal_parity_unavailable: strategy_id={strategy_tuple[0]} "
+            f"reason={reason}",
+            file=sys.stderr,
+        )
+        return "unknown", reason
+    except Exception as exc:  # pragma: no cover — defense for unforeseen
+        reason = f"data_load_failed:{type(exc).__name__}:{exc!s}"
+        print(
+            f"signal_parity_unavailable: strategy_id={strategy_tuple[0]} "
+            f"reason={reason}",
+            file=sys.stderr,
+        )
+        return "unknown", reason
     if df is None or df.empty:
-        return False, "no_bars_loaded"
+        # Empty DF is "no bars loaded" — knowable, not a probe failure.
+        # Treat as stale so HARD gate stays closed but the row surfaces
+        # the explanation. (Prior behaviour also returned False here.)
+        return "stale", "no_bars_loaded"
     freshness_status, freshness_reason = _check_bar_freshness(df, target_date)
     if freshness_status == "OK":
-        return True, "ok"
-    return False, f"{freshness_status}:{freshness_reason or 'unknown'}"
+        return "fresh", "ok"
+    return "stale", f"{freshness_status}:{freshness_reason or 'unknown'}"
 
 
 def compute_signal_parity(
@@ -1365,7 +1402,12 @@ def compute_signal_parity(
                 top_gate = name
                 break
 
-        data_fresh, data_reason = _is_data_fresh_for_strategy(s, target_date)
+        data_freshness, data_reason = _is_data_fresh_for_strategy(s, target_date)
+        # Backwards-compatibility: existing JSONL consumers + the
+        # HARD-gate logic below still read `data_fresh` as a bool.
+        # 'fresh' → True. 'stale' AND 'unknown' → False (HARD stays
+        # closed; the new `data_freshness` field carries the nuance).
+        data_fresh = (data_freshness == "fresh")
 
         # A signal-gap is "explainable" iff every refused signal maps to
         # an EXPLAINABLE gate AND the gate counts cover the gap. If the
@@ -1390,7 +1432,8 @@ def compute_signal_parity(
             "expected_but_not_emitted": expected_but_not_emitted,
             "suppression_gates_fired": gates,
             "top_gate": top_gate,
-            "data_fresh": data_fresh,
+            "data_fresh": data_fresh,                  # legacy bool
+            "data_freshness": data_freshness,          # tri-state #315
             "data_fresh_reason": data_reason,
             "explainable": explainable,
         })
@@ -1466,6 +1509,20 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             )
     else:
         lines.append("  (no non-bench strategies had signals or fills today)")
+
+    # Tri-state freshness telemetry — operators MUST see how many
+    # strategies couldn't be probed for freshness. 'unknown' means the
+    # parquet load failed; HARD alerts are closed for that strategy
+    # until the operator fixes the data layer. Silent before #315.
+    unknown_freshness = [
+        r for r in non_bench if r.get("data_freshness") == "unknown"
+    ]
+    if unknown_freshness:
+        lines.append(
+            f"  ⚠ data_freshness=unknown for {len(unknown_freshness)} "
+            "strategy/strategies — parquet probe failed; HARD gate closed. "
+            f"Strategy IDs: {sorted(r['strategy_id'] for r in unknown_freshness)}"
+        )
 
     # Bench cohort — paper forward tests; report separately, never findings.
     if bench:
@@ -1566,6 +1623,11 @@ def write_signal_parity_jsonl(
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],
+                # #315 BLOCKER 4: tri-state freshness — surfaces 'unknown'
+                # so operators see parquet-probe failures rather than
+                # silently inheriting "stale → HARD gate closed".
+                "data_freshness": r.get("data_freshness", "stale"),
+                "data_fresh_reason": r.get("data_fresh_reason"),
             }
             for r in records
         ],
