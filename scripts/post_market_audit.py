@@ -557,6 +557,13 @@ def parse_executor_logs(ssh_date_str):
         # Per-strategy ID sets — used for log-based classification
         "emergency_disabled_strategy_ids": set(),
         "daily_loss_limit_strategy_ids": set(),
+        # Issue #312 — signal-emission parity. Per-strategy counts of
+        # `signal_emit:` log lines and per-strategy per-gate suppression-
+        # marker counts so we can detect signal-suppression divergence
+        # (live engine emitted N signals but executed M < N because some
+        # downstream gate refused them).
+        "signal_emit_by_strategy": defaultdict(int),
+        "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
     }
 
     try:
@@ -605,6 +612,52 @@ def parse_executor_logs(ssh_date_str):
                     patterns["orphan_quarantined_strategy_ids"].add(int(m.group(1)))
             elif "orphan_quarantine_auto_cleared" in line:
                 patterns["orphan_quarantine_auto_cleared"] += 1
+            # Issue #312 — signal-emission parity (per-strategy)
+            # signal_emit: each occurrence is one live signal emission. The
+            # classifier compares this count against fills + backtest
+            # signals to surface "live engine emitted but downstream gate
+            # refused" — exactly the V4.1.24 class PMC missed for weeks.
+            elif "signal_emit:" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["signal_emit_by_strategy"][int(m.group(1))] += 1
+            # Issue #312 — per-strategy suppression-marker counts. Each gate
+            # below intercepts a signal-shaped event between emission and
+            # execution. When emitted > executed for a strategy, the gate
+            # that fired most often is the explanation.
+            elif "sl_bar_overlap_observed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["sl_bar_overlap"] += 1
+            elif "bulenox_news_lockout_suppressed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["news_lockout"] += 1
+            elif "zero_quantity:" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["zero_quantity"] += 1
+            elif "failure_pause_activated" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["failure_pause"] += 1
+            elif "daily_loss_limit_unrealized_hit" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["daily_loss_limit"] += 1
+            elif "startup_no_daily_loss_limit" in line:
+                # Session-wide marker — strategy_ids=[a,b,c] list, not a single id.
+                ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
+                for sid in ids:
+                    patterns["suppression_gates_by_strategy"][int(sid)]["startup_no_daily_loss_limit"] += 1
+            elif "entry_price_estimate_failed" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_price_estimate_failed"] += 1
+            elif "entry_skipped" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_skipped"] += 1
     except Exception as e:
         print(f"Log parse failed: {e}", file=sys.stderr)
 
