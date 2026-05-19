@@ -1,0 +1,115 @@
+"""
+Discovery-side stop-loss realism scoring for winner candidates.
+
+Implements the issue #314 bar-range filter used to compare a candidate's
+configured stop size against recent observed median bar movement.
+The score is defined as `sl_ticks / median_bar_range_in_ticks` over the latest
+lookback window of parquet-backed market data.
+Scores below the configured threshold indicate a stop that is tight relative to
+recent bar ranges and return a discovery penalty reason for downstream handling.
+"""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import pandas as pd
+import structlog
+from sqlalchemy.orm import Session
+
+from src.data.loader import DataLoader, resample_to_timeframe
+from src.database.connection import get_db
+from src.database.models import Instrument
+
+log = structlog.get_logger(__name__)
+
+
+def _resolve_tick_size(db: Session, instrument_id: str) -> Optional[float]:
+    """Resolve tick size using exact instrument id first, then base symbol.
+
+    Returns None whenever the resolved tick_size is missing OR <= 0 so the
+    call site emits 'instrument_not_found' instead of relying on the outer
+    try/except to catch ZeroDivisionError (which would mask the root cause
+    behind a generic 'error:ZeroDivisionError' taxonomy bucket). Per
+    issue #317 silent-failure-hunter mitigation.
+    """
+    instrument = (
+        db.query(Instrument).filter(Instrument.id == instrument_id).first()
+    )
+    if (
+        instrument is not None
+        and instrument.tick_size is not None
+        and float(instrument.tick_size) > 0
+    ):
+        return float(instrument.tick_size)
+
+    base_symbol = instrument_id.split(".")[0].upper()
+    if base_symbol == instrument_id:
+        return None
+
+    instrument = db.query(Instrument).filter(Instrument.id == base_symbol).first()
+    if (
+        instrument is not None
+        and instrument.tick_size is not None
+        and float(instrument.tick_size) > 0
+    ):
+        return float(instrument.tick_size)
+
+    return None
+
+
+def compute_bar_range_realism_score(
+    instrument_id: str,
+    base_timeframe: str,
+    sl_ticks: int,
+    lookback_days: int = 180,
+    k: float = 0.5,
+) -> Tuple[Optional[float], Optional[str]]:
+    """Score SL realism against the latest median bar range in ticks."""
+    if sl_ticks <= 0:
+        return None, "invalid_sl_ticks"
+
+    try:
+        with get_db() as db:
+            tick_size = _resolve_tick_size(db, instrument_id)
+        if tick_size is None:
+            return None, "instrument_not_found"
+
+        df = DataLoader().get_data(instrument_id)
+        if df.empty:
+            return None, "no_bars_in_lookback"
+
+        if base_timeframe != "1m":
+            bars = resample_to_timeframe(df, base_timeframe)
+        else:
+            bars = df
+    except Exception as exc:
+        error_code = f"error:{exc.__class__.__name__}"
+        log.exception(
+            "bar_range_realism_data_load_failed",
+            instrument_id=instrument_id,
+            base_timeframe=base_timeframe,
+            sl_ticks=sl_ticks,
+            lookback_days=lookback_days,
+            error_code=error_code,
+        )
+        return None, error_code
+
+    cutoff = bars.index.max() - pd.Timedelta(days=lookback_days)
+    bars = bars.loc[bars.index >= cutoff]
+    if len(bars) == 0:
+        return None, "no_bars_in_lookback"
+
+    median_range = (bars["High"] - bars["Low"]).median()
+    if pd.isna(median_range) or median_range <= 0:
+        return None, "no_bars_in_lookback"
+
+    median_bar_range_in_ticks = median_range / tick_size
+    if median_bar_range_in_ticks <= 0:
+        return None, "no_bars_in_lookback"
+
+    score = sl_ticks / median_bar_range_in_ticks
+    if score < k:
+        return float(score), "tight_sl_vs_bar_range"
+
+    return float(score), None

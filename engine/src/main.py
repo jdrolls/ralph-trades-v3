@@ -41,6 +41,7 @@ from src.learning import (
     RefinementOptimizer,
     RefinementResult,
 )
+from src.learning.realism import compute_bar_range_realism_score  # Issue #314
 from src.core.apex import (
     evaluate_strategy_for_apex,
     evaluate_strategy_for_apex_v310,
@@ -1364,6 +1365,53 @@ class RalphEngine:
             strategy_type["id"], instrument["symbol"], clean_params
         )
 
+        # Issue #314: Discovery-side SL realism check.
+        # Computed BEFORE the get_db() block to avoid nested sessions
+        # (compute_bar_range_realism_score opens its own session).
+        # Strategies without sl_ticks (e.g. ATR-based stops) get None/None
+        # and are not derated.
+        settings = get_settings()
+        base_timeframe_for_realism = result.get("base_timeframe", "1m")
+        raw_sl_ticks = clean_params.get("sl_ticks")
+        if raw_sl_ticks is not None:
+            try:
+                realism_score, realism_penalty = compute_bar_range_realism_score(
+                    instrument_id=instrument["id"],
+                    base_timeframe=base_timeframe_for_realism,
+                    sl_ticks=int(raw_sl_ticks),
+                    lookback_days=180,
+                    k=float(settings.ralph_realism_threshold),
+                )
+            except Exception as exc:
+                # Loud-on-failure: log but do not block winner promotion.
+                log.exception(
+                    "realism_score_compute_failed",
+                    instrument_id=instrument["id"],
+                    base_timeframe=base_timeframe_for_realism,
+                    sl_ticks=raw_sl_ticks,
+                    error_class=exc.__class__.__name__,
+                )
+                realism_score, realism_penalty = None, f"error:{exc.__class__.__name__}"
+        else:
+            realism_score, realism_penalty = None, None
+
+        # Derate apex_potential_score on penalty (NEW discovery only — backfill
+        # does NOT mutate apex_potential_score per ISC-11/23).
+        raw_apex_potential_score = float(result.get("apex_potential_score", 0))
+        if realism_penalty == "tight_sl_vs_bar_range":
+            derated_apex_potential_score = raw_apex_potential_score * 0.5
+            log.info(
+                "winner_apex_score_derated_for_realism",
+                instrument_id=instrument["id"],
+                sl_ticks=raw_sl_ticks,
+                realism_score=realism_score,
+                raw_apex_potential_score=raw_apex_potential_score,
+                derated_apex_potential_score=derated_apex_potential_score,
+                threshold=float(settings.ralph_realism_threshold),
+            )
+        else:
+            derated_apex_potential_score = raw_apex_potential_score
+
         with get_db() as db:
             winner = Winner(
                 run_id=run_id,
@@ -1380,7 +1428,10 @@ class RalphEngine:
                 apex_pass_rate=float(apex_best_pr) if apex_best_pr else None,
                 apex_contracts=float(apex_contracts) if apex_contracts else None,
                 apex_avg_days=float(apex_avg_days) if apex_avg_days else None,
-                apex_potential_score=float(result.get("apex_potential_score", 0)),
+                apex_potential_score=derated_apex_potential_score,
+                # Issue #314: discovery-side SL realism
+                bar_range_realism_score=realism_score,
+                discovery_realism_penalty=realism_penalty,
                 # V3.5.1: Winner qualification metrics
                 profit_factor=float(result.get("profit_factor", 0)),
                 trades_per_tradeable_day=float(
