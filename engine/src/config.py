@@ -114,6 +114,10 @@ class Settings(BaseSettings):
         default=True,
         description="Enable consistency penalty for Phase 1 strategies that can't pass Phase 2",
     )
+    ralph_realism_threshold: float = Field(
+        default=0.5,
+        description="SL realism filter threshold (sl_ticks / median_bar_range_in_ticks). Below this, apex_potential_score gets derated 0.5x at discovery time. Issue #314.",
+    )
     ralph_use_ucb_acquisition: bool = Field(
         default=True,
         description="Use UCB/LCB acquisition instead of EI for more exploration",

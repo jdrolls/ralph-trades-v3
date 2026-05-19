@@ -277,6 +277,9 @@ class Winner(Base):
     apex_contracts: Mapped[Optional[float]] = mapped_column(Float)
     apex_avg_days: Mapped[Optional[float]] = mapped_column(Float)
     apex_potential_score: Mapped[Optional[float]] = mapped_column(Float)
+    # V5.2.2: Discovery-side SL realism
+    bar_range_realism_score: Mapped[Optional[float]] = mapped_column(Float)
+    discovery_realism_penalty: Mapped[Optional[str]] = mapped_column(Text)
 
     # V3.5.1: Winner qualification metrics
     profit_factor: Mapped[Optional[float]] = mapped_column(Float)
