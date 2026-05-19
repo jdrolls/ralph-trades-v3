@@ -262,37 +262,82 @@ SELECT orphans.c || '|' || phantoms.c FROM orphans, phantoms;"
 # newlines, or single quotes (which it always did). Default tokens
 # (`ssh dora PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A`)
 # form an ssh invocation that streams local stdin to remote psql.
+#
+# Override authors: PMAUDIT_DB_CMD must be whitespace-tokenizable. No
+# embedded quoted args like `ssh dora "psql -d foo bar"` — `read -ra`
+# splits on whitespace and treats quotes as literal characters.
 read -ra DB_CMD_ARRAY <<<"$PMAUDIT_DB_CMD"
-DB_RAW="$(printf '%s\n' "$DB_SQL" | "${DB_CMD_ARRAY[@]}" 2>&1)" || {
-  log "DB probe failed; raw output: $DB_RAW"
-  # Don't abort — continue with degraded counts.
-  DB_RAW="|"
+
+# Empty-config guard. Without this, `"${DB_CMD_ARRAY[@]}"` expands to
+# nothing, the pipe consumer disappears, printf SIGPIPEs, DB_RAW ends
+# up empty, both counts default to 0 — silent PASS on a misconfiguration.
+[[ ${#DB_CMD_ARRAY[@]} -gt 0 ]] || abort "PMAUDIT_DB_CMD is empty — refusing to silently default orphan/phantom counts"
+
+# Capture stderr SEPARATELY (not 2>&1). The previous design merged
+# stderr into stdout, and the downstream regex defense
+# (`[[ ... =~ ^[0-9]+$ ]] || COUNT=0`) silently re-cast warning text
+# (psql NOTICEs, ssh connection errors) to 0 — the exact silent-PASS
+# class #305 was about, just triggered by a different mechanism.
+DB_STDERR_FILE="$(mktemp -t pmaudit_db_stderr.XXXXXX)"
+trap 'rm -f "$DB_STDERR_FILE"' EXIT
+
+DB_PROBE_OK=true
+DB_RAW="$(printf '%s\n' "$DB_SQL" | "${DB_CMD_ARRAY[@]}" 2>"$DB_STDERR_FILE")" || {
+  DB_EXIT=$?
+  log "DB probe FAILED (exit=$DB_EXIT)"
+  while IFS= read -r line; do log "  db-stderr: $line"; done < "$DB_STDERR_FILE"
+  DB_PROBE_OK=false
+  DB_RAW=""
 }
-DB_LINE="$(printf '%s\n' "$DB_RAW" | head -1 | tr -d ' \n')"
-ORPHAN_COUNT="${DB_LINE%%|*}"
-PHANTOM_COUNT="${DB_LINE##*|}"
-ORPHAN_COUNT="${ORPHAN_COUNT:-0}"
-PHANTOM_COUNT="${PHANTOM_COUNT:-0}"
 
-# Defense against malformed output: if neither parsed as integers, force 0.
-[[ "$ORPHAN_COUNT" =~ ^[0-9]+$ ]] || ORPHAN_COUNT=0
-[[ "$PHANTOM_COUNT" =~ ^[0-9]+$ ]] || PHANTOM_COUNT=0
+# Strict parse: stdout must contain a line matching ^[0-9]+\|[0-9]+$
+# (the exact format the SQL emits via `SELECT a.c || '|' || b.c`).
+# Anything else — empty output, multi-line prose, error text — is a
+# probe failure, not a silent zero-cast.
+DB_LINE="$(printf '%s\n' "$DB_RAW" | grep -oE '^[0-9]+\|[0-9]+$' | head -1)"
+if [[ -z "$DB_LINE" ]]; then
+  if [[ "$DB_PROBE_OK" == "true" ]]; then
+    log "DB probe returned non-conforming output (expected '<int>|<int>'); raw[0:200]: ${DB_RAW:0:200}"
+    DB_PROBE_OK=false
+  fi
+  ORPHAN_COUNT=0
+  PHANTOM_COUNT=0
+else
+  ORPHAN_COUNT="${DB_LINE%%|*}"
+  PHANTOM_COUNT="${DB_LINE##*|}"
+fi
 
-log "db: orphans=$ORPHAN_COUNT phantoms=$PHANTOM_COUNT"
+# Surface DB stderr even on success — psql NOTICEs / WARNINGs that
+# exited 0 but emitted text become observable, not invisible.
+if [[ "$DB_PROBE_OK" == "true" && -s "$DB_STDERR_FILE" ]]; then
+  log "DB probe succeeded but emitted stderr (informational):"
+  while IFS= read -r line; do log "  db-stderr: $line"; done < "$DB_STDERR_FILE"
+fi
+
+log "db: orphans=$ORPHAN_COUNT phantoms=$PHANTOM_COUNT db_probe_ok=$DB_PROBE_OK"
 
 # ────────────────────────────────────────────────────────────────────────
 # Step 4 — Compute verdict
 # ────────────────────────────────────────────────────────────────────────
 BUG_COUNT=$(( CAT_F_COUNT + ORPHAN_COUNT + PHANTOM_COUNT ))
 
+# Verdict precedence:
+#   FAIL    — any bug count > 0
+#   PARTIAL — DB probe did NOT return a parseable answer (counts are
+#             unverified, so we cannot claim PASS); OR NT CSV skipped.
+#             Critical: a DB-probe failure on a real-orphan day used
+#             to silent-PASS pre-#305-hardening.
+#   PASS    — everything green
 if [[ "$BUG_COUNT" -gt 0 ]]; then
   VERDICT="FAIL"
+elif [[ "$DB_PROBE_OK" != "true" ]]; then
+  VERDICT="PARTIAL"
 elif [[ "$CSV_SKIPPED" == "true" ]]; then
   VERDICT="PARTIAL"
 else
   VERDICT="PASS"
 fi
-log "verdict=$VERDICT bug_count=$BUG_COUNT"
+log "verdict=$VERDICT bug_count=$BUG_COUNT db_probe_ok=$DB_PROBE_OK"
 
 # ────────────────────────────────────────────────────────────────────────
 # Step 5 — File a gh issue per Cat F finding (Mac-local, dedup-guarded)
@@ -432,8 +477,11 @@ case "$VERDICT" in
   FAIL)    VERDICT_ICON="⚠️ FAIL" ;;
 esac
 
-DEGRADED_NOTE="none"
-[[ "$CSV_SKIPPED" == "true" ]] && DEGRADED_NOTE="NT CSV cross-reference skipped (single-layer attestation)"
+DEGRADED_NOTES=""
+[[ "$CSV_SKIPPED" == "true" ]] && DEGRADED_NOTES+="NT CSV cross-reference skipped (single-layer attestation); "
+[[ "$DB_PROBE_OK" != "true" ]] && DEGRADED_NOTES+="DB-side reconciler did not return parseable output (orphan/phantom counts unverified); "
+DEGRADED_NOTE="${DEGRADED_NOTES%; }"
+[[ -z "$DEGRADED_NOTE" ]] && DEGRADED_NOTE="none"
 
 ISSUES_NOTE="$ISSUE_LIST"
 [[ -z "$ISSUES_NOTE" ]] && ISSUES_NOTE="none — clean day"
@@ -573,6 +621,7 @@ trades=$TRADE_COUNT
 cat_f_bugs=$CAT_F_COUNT
 orphans=$ORPHAN_COUNT
 phantoms=$PHANTOM_COUNT
+db_probe_ok=$DB_PROBE_OK
 issues=$ISSUE_LIST
 report_path=$REPORT_PATH
 report_landed=$REPORT_LANDED

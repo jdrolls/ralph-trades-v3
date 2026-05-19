@@ -290,6 +290,7 @@ assert "T4.exit==0" "[ $EXIT_4 -eq 0 ]"
 assert "T4.verdict=FAIL" "printf '%s' \"\$OUTPUT_4\" | grep -q '^verdict=FAIL$'"
 assert "T4.orphans=2" "printf '%s' \"\$OUTPUT_4\" | grep -q '^orphans=2$'"
 assert "T4.cat_f_bugs=0" "printf '%s' \"\$OUTPUT_4\" | grep -q '^cat_f_bugs=0$'"
+assert "T4.db_probe_ok=true" "printf '%s' \"\$OUTPUT_4\" | grep -q '^db_probe_ok=true$'"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
@@ -310,28 +311,158 @@ cleanup_tmp
 if [[ "${RUN_LIVE_DB_TEST:-0}" == "1" ]]; then
   echo
   echo "=== TEST 4b: real-dora DB integration (gated by RUN_LIVE_DB_TEST=1) ==="
-  setup_tmp
-  write_mock_audit SAMPLE_PASS_OUTPUT
-  # Intentionally DO NOT write_mock_db — let pipeline use the real default.
-  unset PMAUDIT_DB_CMD
-  write_mock_gh
-  write_mock_telegram
-  write_mock_log
 
-  # Yesterday's UTC date as a known-quiet window (any well-formed YYYY-MM-DD works).
-  LIVE_TEST_DATE="$(date -u -v-1d +%Y-%m-%d 2>/dev/null || date -u -d 'yesterday' +%Y-%m-%d)"
+  # Precondition: ssh dora reachable. If not, SKIP loudly — never silent-pass.
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 dora 'true' 2>/dev/null; then
+    echo "  SKIP  T4b: ssh dora unreachable — skipping to avoid silent pass"
+  else
+    setup_tmp
+    write_mock_audit SAMPLE_PASS_OUTPUT
+    # Intentionally DO NOT write_mock_db — let pipeline use the real default.
+    unset PMAUDIT_DB_CMD
+    write_mock_gh
+    write_mock_telegram
+    write_mock_log
 
-  OUTPUT_4B="$(bash "$PIPELINE" "$LIVE_TEST_DATE" 2>"$TMPDIR/stderr.log")"
-  EXIT_4B=$?
+    # Yesterday's UTC date as a known-quiet window (any well-formed YYYY-MM-DD works).
+    LIVE_TEST_DATE="$(date -u -v-1d +%Y-%m-%d 2>/dev/null || date -u -d 'yesterday' +%Y-%m-%d)"
+    [[ -n "$LIVE_TEST_DATE" ]] || LIVE_TEST_DATE="$(date -u +%Y-%m-%d)"
 
-  assert "T4b.exit==0" "[ $EXIT_4B -eq 0 ]"
-  assert "T4b.orphans is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^orphans=[0-9]+$'"
-  assert "T4b.phantoms is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^phantoms=[0-9]+$'"
-  cleanup_tmp
+    OUTPUT_4B="$(bash "$PIPELINE" "$LIVE_TEST_DATE" 2>"$TMPDIR/stderr.log")"
+    EXIT_4B=$?
+
+    assert "T4b.exit==0" "[ $EXIT_4B -eq 0 ]"
+    assert "T4b.orphans is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^orphans=[0-9]+$'"
+    assert "T4b.phantoms is integer" "printf '%s' \"\$OUTPUT_4B\" | grep -qE '^phantoms=[0-9]+$'"
+    assert "T4b.db_probe_ok=true (real ssh succeeded)" "printf '%s' \"\$OUTPUT_4B\" | grep -q '^db_probe_ok=true$'"
+    assert "T4b.no DB probe FAILED in stderr" "! grep -q 'DB probe FAILED' \"$TMPDIR/stderr.log\""
+    cleanup_tmp
+  fi
 else
   echo
   echo "=== TEST 4b: real-dora DB integration (SKIPPED — set RUN_LIVE_DB_TEST=1 to run) ==="
 fi
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 4c: DB-side phantom-only triggers FAIL (verifies phantoms != orphans)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 4c: DB-side phantom-only triggers FAIL ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 3
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_4C="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_4C=$?
+
+assert "T4c.exit==0" "[ $EXIT_4C -eq 0 ]"
+assert "T4c.verdict=FAIL" "printf '%s' \"\$OUTPUT_4C\" | grep -q '^verdict=FAIL$'"
+assert "T4c.orphans=0" "printf '%s' \"\$OUTPUT_4C\" | grep -q '^orphans=0$'"
+assert "T4c.phantoms=3" "printf '%s' \"\$OUTPUT_4C\" | grep -q '^phantoms=3$'"
+assert "T4c.cat_f_bugs=0" "printf '%s' \"\$OUTPUT_4C\" | grep -q '^cat_f_bugs=0$'"
+assert "T4c.db_probe_ok=true" "printf '%s' \"\$OUTPUT_4C\" | grep -q '^db_probe_ok=true$'"
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 4d: whitespace-only PMAUDIT_DB_CMD aborts (no silent PASS on misconfig)
+# ────────────────────────────────────────────────────────────────────────
+# Bash `${VAR:-default}` treats an *empty* PMAUDIT_DB_CMD as unset and
+# falls back to the default — that path is fine. The dangerous case is
+# whitespace-only (e.g. a config file that wrote "  " when something
+# upstream got truncated): `${VAR:-default}` does NOT trigger the
+# fallback, `read -ra` produces a zero-element array, and pre-hardening
+# the pipeline would silently pipe SQL to nothing → DB_RAW empty →
+# counts default to 0 → verdict=PASS. Empty-array guard must fire.
+echo
+echo "=== TEST 4d: whitespace-only PMAUDIT_DB_CMD aborts (no silent PASS) ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+# Whitespace-only — bypasses ${:-default} substitution.
+export PMAUDIT_DB_CMD="   "
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_4D="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_4D=$?
+
+assert "T4d.exit!=0 (refuses to silent-pass on misconfig)" "[ $EXIT_4D -ne 0 ]"
+assert "T4d.stderr mentions empty PMAUDIT_DB_CMD" "grep -q 'PMAUDIT_DB_CMD is empty' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_DB_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 4e: DB probe failure (ssh down) downgrades verdict to PARTIAL
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#305-hardening, an unreachable DB returned DB_RAW="|" via the ||
+# fallback, both counts defaulted to 0, and verdict was PASS — silent
+# failure on a day where the orphan check was effectively skipped.
+echo
+echo "=== TEST 4e: DB probe failure downgrades verdict to PARTIAL ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+
+cat > "$TMPDIR/mock_db_fail.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "ssh: connect to host dora: Connection refused" >&2
+exit 1
+EOF
+chmod +x "$TMPDIR/mock_db_fail.sh"
+export PMAUDIT_DB_CMD="bash $TMPDIR/mock_db_fail.sh"
+
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_4E="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_4E=$?
+
+assert "T4e.exit==0 (report still lands)" "[ $EXIT_4E -eq 0 ]"
+assert "T4e.verdict=PARTIAL (NOT PASS)" "printf '%s' \"\$OUTPUT_4E\" | grep -q '^verdict=PARTIAL$'"
+assert "T4e.db_probe_ok=false" "printf '%s' \"\$OUTPUT_4E\" | grep -q '^db_probe_ok=false$'"
+assert "T4e.MEMORY notes DB degradation" "grep -q 'DB-side reconciler did not return parseable output' \"$PMAUDIT_REPORT_DIR/2026-05-19.md\""
+cleanup_tmp
+unset PMAUDIT_DB_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 4f: stderr noise (psql NOTICE) does NOT poison DB_RAW
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#305-hardening, stderr was merged into stdout via 2>&1. A psql
+# NOTICE landed on the first line, `head -1` grabbed it, the regex
+# defense `[[ ... =~ ^[0-9]+$ ]] || COUNT=0` silently re-cast it to 0,
+# and verdict was PASS — silent failure on a day with real orphans.
+echo
+echo "=== TEST 4f: stderr noise does not poison parsed counts ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+
+cat > "$TMPDIR/mock_db_noisy.sh" <<'EOF'
+#!/usr/bin/env bash
+# Emit a psql-style NOTICE on stderr, then valid data on stdout. Pre-#305
+# hardening would have ingested the NOTICE as DB_RAW's first line.
+echo "NOTICE:  function pg_stat_clear_snapshot deprecation pending" >&2
+echo "2|0"
+EOF
+chmod +x "$TMPDIR/mock_db_noisy.sh"
+export PMAUDIT_DB_CMD="bash $TMPDIR/mock_db_noisy.sh"
+
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_4F="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_4F=$?
+
+assert "T4f.exit==0" "[ $EXIT_4F -eq 0 ]"
+assert "T4f.verdict=FAIL (orphans parsed correctly despite stderr)" "printf '%s' \"\$OUTPUT_4F\" | grep -q '^verdict=FAIL$'"
+assert "T4f.orphans=2 (not silenced to 0 by stderr)" "printf '%s' \"\$OUTPUT_4F\" | grep -q '^orphans=2$'"
+assert "T4f.db_probe_ok=true" "printf '%s' \"\$OUTPUT_4F\" | grep -q '^db_probe_ok=true$'"
+assert "T4f.stderr NOTICE surfaced in logs" "grep -q 'NOTICE:  function pg_stat_clear_snapshot' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_DB_CMD
 
 # ────────────────────────────────────────────────────────────────────────
 # Test 5: MEMORY-missing anti-regression — read-only report dir → exit 1
