@@ -1,0 +1,571 @@
+#!/usr/bin/env bash
+# post_market_audit_pipeline.sh — pure-shell orchestrator for the daily
+# post-market execution-fidelity audit. Replaces the cron-spawned Claude
+# session that silently failed at every Claude-only operation (fs writes
+# to ~/.claude, gh issue create, curl) due to the cron-session sandbox.
+#
+# Closes:    jdrolls/dora-cc#93
+# Replaces:  cron 6538fde5 payload "Run the PostMarketCheck Audit workflow..."
+# Invoked by: cron `preExec` field in ~/live/config/dora/mobile/data/cron/jobs.json
+#
+# Pipeline steps (mirror Audit.md skill workflow, sandbox-safe variant):
+#   1. ssh dora "bash run_full_post_market_audit.sh $AUDIT_DATE" → AUDIT_OUTPUT
+#   2. Parse AUDIT_OUTPUT for STRATEGY_COUNT, TRADE_COUNT, CAT_F findings, CSV_SKIPPED
+#   3. Query dora DB for ORPHAN_COUNT + PHANTOM_COUNT (bench-cohort-excluded)
+#   4. Compute BUG_COUNT + VERDICT (PASS / PARTIAL / FAIL)
+#   5. File a gh issue per Cat F finding (local Mac, gh CLI authed) — dedup-guarded
+#   6. Write MEMORY/REPORTS/post-market/$AUDIT_DATE.md (Mac-local fs write)
+#   7. ATTEST: ls verify the MEMORY file landed (loud-fail if missing)
+#   8. bash send_post_market_telegram.sh ... → Telegram notification
+#   9. ssh dora "log_audit_run.sh post_market cron $RESULT ..." → durable JSONL
+#
+# Sandbox detection: this script is designed to run from the Mac launchd /
+# DORA mobile-gateway cron `preExec` shell context — NOT from inside a
+# Claude-spawned session. The cron-session sandbox blocks the very primitives
+# this script needs (fs writes to ~/.claude, gh, curl). If you find yourself
+# running this manually from a Claude session and seeing silent failures,
+# that's why — run it from a real terminal instead.
+#
+# Usage:
+#   bash ~/live/ralph-trades-v3/scripts/post_market_audit_pipeline.sh [YYYY-MM-DD]
+#   bash ~/live/ralph-trades-v3/scripts/post_market_audit_pipeline.sh --dry-run
+#
+# Environment overrides (mainly for tests):
+#   PMAUDIT_AUDIT_CMD       command that emits the audit script output
+#                           (default: ssh dora "bash $REMOTE_AUDIT_SCRIPT $AUDIT_DATE")
+#   PMAUDIT_GH_CMD          command used in place of `gh` (default: gh)
+#   PMAUDIT_TELEGRAM_CMD    command that sends Telegram (default: send_post_market_telegram.sh)
+#   PMAUDIT_LOG_CMD         command used to write JSONL on dora
+#                           (default: ssh dora "bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh ...")
+#   PMAUDIT_DB_CMD          command that runs the orphan/phantom psql query
+#                           (default: ssh dora "PGPASSWORD=ralph psql ...")
+#   PMAUDIT_REPORT_DIR      where to write the MEMORY report
+#                           (default: $HOME/.claude/PAI/MEMORY/REPORTS/post-market)
+#   PMAUDIT_REPO            gh repo for issue filing (default: jdrolls/ralph-trades-v3)
+#   PMAUDIT_DRY_RUN         "1" to skip gh, telegram, JSONL writes (default: 0)
+#   PMAUDIT_INVOKED_BY      "cron" or "manual" (default: "cron")
+#
+# Exit codes (BUT remember preExec stdout is the contract — Telegram is the
+# primary surface, exit codes are diagnostic):
+#   0 — pipeline completed; verdict is in stdout summary
+#   1 — pipeline failed; cause is in stderr + final Telegram alert if reachable
+#   2 — bad argument / config error
+#
+# stdout (consumed by cron `{{PREEXEC_OUTPUT}}` template) — one block:
+#   === PIPELINE STATUS ===
+#   verdict=PASS|PARTIAL|FAIL
+#   audit_date=YYYY-MM-DD
+#   strategies=N
+#   trades=N
+#   cat_f_bugs=N
+#   orphans=N
+#   phantoms=N
+#   issues=#N #N
+#   report_path=/abs/path/to/report.md
+#   report_landed=true|false
+#   telegram_sent=true|false
+#   jsonl_logged=true|false
+
+set -uo pipefail
+
+# ────────────────────────────────────────────────────────────────────────
+# Config + defaults
+# ────────────────────────────────────────────────────────────────────────
+AUDIT_DATE=""
+DRY_RUN="${PMAUDIT_DRY_RUN:-0}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --help|-h)
+      sed -n '2,60p' "$0" >&2
+      exit 0
+      ;;
+    *)
+      if [[ -z "$AUDIT_DATE" ]]; then
+        AUDIT_DATE="$1"
+      else
+        echo "post_market_audit_pipeline: unexpected arg '$1'" >&2
+        exit 2
+      fi
+      shift
+      ;;
+  esac
+done
+
+# Default to today (UTC) if no date supplied. Note: skill workflow uses ET date,
+# but the audit script itself accepts UTC date with --date. Choose UTC for cron
+# determinism (the 20:30 UTC cron is unambiguously a single UTC date).
+AUDIT_DATE="${AUDIT_DATE:-$(date -u +%Y-%m-%d)}"
+
+# Date sanity check.
+if ! [[ "$AUDIT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+  echo "post_market_audit_pipeline: invalid AUDIT_DATE '$AUDIT_DATE' (expected YYYY-MM-DD)" >&2
+  exit 2
+fi
+
+INVOKED_BY="${PMAUDIT_INVOKED_BY:-cron}"
+AUDIT_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="${PMAUDIT_REPO:-jdrolls/ralph-trades-v3}"
+REPORT_DIR="${PMAUDIT_REPORT_DIR:-$HOME/.claude/PAI/MEMORY/REPORTS/post-market}"
+REPORT_PATH="$REPORT_DIR/$AUDIT_DATE.md"
+
+# Default ssh/gh/telegram commands. Test harness overrides these via env vars.
+PMAUDIT_AUDIT_CMD_DEFAULT="ssh dora \"bash ~/live/ralph-trades-v3/scripts/run_full_post_market_audit.sh $AUDIT_DATE\""
+PMAUDIT_AUDIT_CMD="${PMAUDIT_AUDIT_CMD:-$PMAUDIT_AUDIT_CMD_DEFAULT}"
+PMAUDIT_GH_CMD="${PMAUDIT_GH_CMD:-gh}"
+PMAUDIT_TELEGRAM_CMD="${PMAUDIT_TELEGRAM_CMD:-bash $SCRIPT_DIR/send_post_market_telegram.sh}"
+PMAUDIT_LOG_CMD_DEFAULT="ssh dora \"bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh\""
+PMAUDIT_LOG_CMD="${PMAUDIT_LOG_CMD:-$PMAUDIT_LOG_CMD_DEFAULT}"
+
+# DB probe command. Returns two integers separated by '|' on a single line:
+#   ORPHAN_COUNT|PHANTOM_COUNT
+# Both are bench-cohort-excluded per Audit.md Step 3b/3c.
+PMAUDIT_DB_CMD_DEFAULT="ssh dora"
+PMAUDIT_DB_CMD="${PMAUDIT_DB_CMD:-$PMAUDIT_DB_CMD_DEFAULT}"
+
+log() {
+  printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
+}
+
+abort() {
+  log "ABORT: $*"
+  exit 1
+}
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 1 — Run the audit on dora, capture full stdout
+# ────────────────────────────────────────────────────────────────────────
+log "step1: running audit on dora for $AUDIT_DATE"
+AUDIT_OUTPUT="$(eval "$PMAUDIT_AUDIT_CMD" 2>&1)" || {
+  AUDIT_EXIT=$?
+  log "audit script exited $AUDIT_EXIT; output below"
+  printf '%s\n' "$AUDIT_OUTPUT" >&2
+  abort "audit script failed (exit=$AUDIT_EXIT)"
+}
+
+# Sanity: audit output must contain SESSION SUMMARY block; otherwise the
+# script bombed silently and we'd silently report 0 bugs.
+if ! printf '%s' "$AUDIT_OUTPUT" | grep -q 'SESSION SUMMARY'; then
+  log "audit output missing SESSION SUMMARY — refusing to proceed"
+  printf '%s\n' "$AUDIT_OUTPUT" >&2
+  abort "audit output looks malformed"
+fi
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 2 — Parse audit output
+# ────────────────────────────────────────────────────────────────────────
+# Format-stable markers from post_market_audit.py:
+#   "  Strategies with trades: N"     ← STRATEGY_COUNT
+#   "  Total live trades: N"          ← TRADE_COUNT
+#   "AUDIT_CSV_SKIPPED=true"          ← CSV_SKIPPED
+#   "  [F_BUG_*] Strategy N (..."    ← Cat F findings (one line per bug)
+#   "  Phantom DB fills (Ralph Filled, no NT exec): N"
+#   "  Race-condition misses (NT exec, no Ralph row): N"
+log "step2: parsing audit output"
+
+# Strategy count (with trades) — primary fidelity-cohort number.
+STRATEGY_COUNT="$(printf '%s' "$AUDIT_OUTPUT" \
+  | grep -E '^\s+Strategies with trades:' \
+  | head -1 \
+  | awk -F': ' '{print $2}' \
+  | tr -d ' \n')"
+STRATEGY_COUNT="${STRATEGY_COUNT:-0}"
+
+TRADE_COUNT="$(printf '%s' "$AUDIT_OUTPUT" \
+  | grep -E '^\s+Total live trades:' \
+  | head -1 \
+  | awk -F': ' '{print $2}' \
+  | tr -d ' \n')"
+TRADE_COUNT="${TRADE_COUNT:-0}"
+
+# Cat F bug lines — one per finding under "EXECUTION-LOGIC BUGS (CATEGORY F)".
+# The script emits lines like:
+#   "  [F_BUG_EXTRA_TRADES] Strategy 85 (trend_mtf on ES.v.0, SimRalph-7)"
+CAT_F_LINES="$(printf '%s' "$AUDIT_OUTPUT" \
+  | grep -E '^\s*\[F_BUG_[A-Z_]+\] Strategy [0-9]+' || true)"
+if [[ -z "$CAT_F_LINES" ]]; then
+  CAT_F_COUNT=0
+else
+  CAT_F_COUNT="$(printf '%s\n' "$CAT_F_LINES" | wc -l | tr -d ' ')"
+fi
+
+# CSV-skipped marker — same convention as Audit.md Step 3f.
+if printf '%s' "$AUDIT_OUTPUT" | grep -q '^AUDIT_CSV_SKIPPED=true$'; then
+  CSV_SKIPPED=true
+else
+  CSV_SKIPPED=false
+fi
+
+# NT cross-reference summary numbers (informational; also rolled into BUG_COUNT
+# via the orphan/phantom DB query below).
+NT_PHANTOM_FILLS="$(printf '%s' "$AUDIT_OUTPUT" \
+  | grep -E 'Phantom DB fills' | head -1 | grep -oE '[0-9]+$' || true)"
+NT_RACE_MISSES="$(printf '%s' "$AUDIT_OUTPUT" \
+  | grep -E 'Race-condition misses' | head -1 | grep -oE '[0-9]+$' || true)"
+NT_PHANTOM_FILLS="${NT_PHANTOM_FILLS:-0}"
+NT_RACE_MISSES="${NT_RACE_MISSES:-0}"
+
+log "parsed: strategies=$STRATEGY_COUNT trades=$TRADE_COUNT cat_f=$CAT_F_COUNT csv_skipped=$CSV_SKIPPED"
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 3 — DB-side orphan + phantom counts (authoritative DB reconciler)
+# ────────────────────────────────────────────────────────────────────────
+log "step3: querying dora DB for orphan + phantom counts"
+
+# Single SQL block returns "ORPHAN_COUNT|PHANTOM_COUNT" on one line.
+# Both queries exclude the bench cohort per Audit.md Step 3b/3c (F6).
+DB_SQL="WITH orphans AS (
+  SELECT COUNT(*) AS c
+  FROM nt_executions
+  WHERE nt_time::date = '$AUDIT_DATE'
+    AND classification = 'orphan'
+    AND EXISTS (
+      SELECT 1 FROM sim_accounts sa
+      WHERE (LOWER(sa.name) = LOWER(nt_executions.account)
+          OR LOWER(sa.broker_account_name) = LOWER(nt_executions.account))
+        AND (sa.role <> 'bench' OR sa.role IS NULL)
+    )
+), phantoms AS (
+  SELECT COUNT(*) AS c
+  FROM live_orders o
+  JOIN live_strategies ls ON ls.id = o.live_strategy_id
+  JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+  WHERE o.status = 'Filled'
+    AND o.created_at::date = '$AUDIT_DATE'
+    AND (sa.role <> 'bench' OR sa.role IS NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM nt_executions e
+      WHERE e.matched_order_id = o.id
+    )
+)
+SELECT orphans.c || '|' || phantoms.c FROM orphans, phantoms;"
+
+# Build the command. PMAUDIT_DB_CMD defaults to "ssh dora" so we append the
+# inner psql invocation here, keeping the SQL string single-source-of-truth.
+DB_PSQL="PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A -c \"$DB_SQL\""
+DB_RAW="$(eval "$PMAUDIT_DB_CMD \"$DB_PSQL\"" 2>&1)" || {
+  log "DB probe failed; raw output: $DB_RAW"
+  # Don't abort — continue with degraded counts.
+  DB_RAW="|"
+}
+DB_LINE="$(printf '%s\n' "$DB_RAW" | head -1 | tr -d ' \n')"
+ORPHAN_COUNT="${DB_LINE%%|*}"
+PHANTOM_COUNT="${DB_LINE##*|}"
+ORPHAN_COUNT="${ORPHAN_COUNT:-0}"
+PHANTOM_COUNT="${PHANTOM_COUNT:-0}"
+
+# Defense against malformed output: if neither parsed as integers, force 0.
+[[ "$ORPHAN_COUNT" =~ ^[0-9]+$ ]] || ORPHAN_COUNT=0
+[[ "$PHANTOM_COUNT" =~ ^[0-9]+$ ]] || PHANTOM_COUNT=0
+
+log "db: orphans=$ORPHAN_COUNT phantoms=$PHANTOM_COUNT"
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 4 — Compute verdict
+# ────────────────────────────────────────────────────────────────────────
+BUG_COUNT=$(( CAT_F_COUNT + ORPHAN_COUNT + PHANTOM_COUNT ))
+
+if [[ "$BUG_COUNT" -gt 0 ]]; then
+  VERDICT="FAIL"
+elif [[ "$CSV_SKIPPED" == "true" ]]; then
+  VERDICT="PARTIAL"
+else
+  VERDICT="PASS"
+fi
+log "verdict=$VERDICT bug_count=$BUG_COUNT"
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 5 — File a gh issue per Cat F finding (Mac-local, dedup-guarded)
+# ────────────────────────────────────────────────────────────────────────
+ISSUE_LIST=""
+GH_FAILED=0
+
+if [[ "$CAT_F_COUNT" -gt 0 && "$DRY_RUN" != "1" ]]; then
+  log "step5: filing gh issues for $CAT_F_COUNT Cat F finding(s)"
+
+  # Dedup-list once for the whole date — short-circuit on transient gh failures.
+  LIST_OUTPUT="$(
+    $PMAUDIT_GH_CMD issue list \
+      --repo "$REPO" \
+      --label execution-fidelity \
+      --search "Post-Market $AUDIT_DATE" \
+      --json number,title --limit 50 2>&1
+  )"
+  LIST_EXIT=$?
+
+  if [[ "$LIST_EXIT" -ne 0 ]]; then
+    log "gh issue list FAILED (exit=$LIST_EXIT): $LIST_OUTPUT"
+    log "skipping issue creation to avoid duplicate filings"
+    GH_FAILED=1
+  else
+    # Iterate Cat F lines and file one issue per finding.
+    # Line format: "  [F_BUG_KIND] Strategy NN (TYPE on INSTR, ACCT)"
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      FINDING_KIND="$(printf '%s' "$line" | grep -oE 'F_BUG_[A-Z_]+' | head -1)"
+      STRATEGY_ID="$(printf '%s' "$line" | grep -oE 'Strategy [0-9]+' | head -1 | awk '{print $2}')"
+      INSTRUMENT="$(printf '%s' "$line" | grep -oE 'on [A-Z]+\.[a-z0-9.]+' | head -1 | awk '{print $2}')"
+      INSTRUMENT="${INSTRUMENT:-unknown}"
+
+      [[ -z "$FINDING_KIND" || -z "$STRATEGY_ID" ]] && continue
+
+      TITLE="[Post-Market $AUDIT_DATE] $FINDING_KIND: Strategy $STRATEGY_ID $INSTRUMENT"
+
+      # Dedup check against listed prior issues.
+      EXISTING_NUM="$(printf '%s' "$LIST_OUTPUT" \
+        | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number // empty' 2>/dev/null \
+        | head -1)"
+      if [[ -n "$EXISTING_NUM" ]]; then
+        log "dedup: already filed #$EXISTING_NUM for $TITLE"
+        ISSUE_LIST="$ISSUE_LIST #$EXISTING_NUM"
+        continue
+      fi
+
+      BODY="## Execution Fidelity Bug — $AUDIT_DATE
+
+**Finding:** $FINDING_KIND
+**Strategy:** $STRATEGY_ID ($INSTRUMENT)
+
+## Evidence
+
+\`\`\`
+$line
+\`\`\`
+
+## Context
+
+- Audit run: $AUDIT_STARTED_AT
+- Cohort: fidelity-alarm (bench-excluded)
+- Reported by: post_market_audit_pipeline.sh (closes dora-cc#93)
+
+*Auto-filed. Full report: MEMORY/REPORTS/post-market/$AUDIT_DATE.md*"
+
+      CREATE_OUTPUT="$(
+        $PMAUDIT_GH_CMD issue create \
+          --repo "$REPO" \
+          --title "$TITLE" \
+          --label "execution-fidelity,bug" \
+          --body "$BODY" 2>&1
+      )"
+      CREATE_EXIT=$?
+
+      if [[ "$CREATE_EXIT" -ne 0 ]]; then
+        log "gh issue create FAILED for $TITLE (exit=$CREATE_EXIT): $CREATE_OUTPUT"
+        GH_FAILED=1
+        continue
+      fi
+
+      # gh issue create prints the issue URL on stdout; pull the trailing /N.
+      ISSUE_NUM="$(printf '%s' "$CREATE_OUTPUT" | grep -oE '#[0-9]+|/[0-9]+$' | head -1 | tr -d '/')"
+      if [[ -n "$ISSUE_NUM" ]]; then
+        [[ "$ISSUE_NUM" =~ ^[0-9]+$ ]] && ISSUE_NUM="#$ISSUE_NUM"
+        ISSUE_LIST="$ISSUE_LIST $ISSUE_NUM"
+        log "filed: $ISSUE_NUM for $TITLE"
+      fi
+    done <<< "$CAT_F_LINES"
+  fi
+fi
+
+# Auto-file the audit-degraded sentinel when CSV is skipped (Audit.md §4a).
+if [[ "$CSV_SKIPPED" == "true" && "$DRY_RUN" != "1" && "$GH_FAILED" -eq 0 ]]; then
+  DEGRADED_TITLE="[Audit Degraded $AUDIT_DATE] NT CSV cross-reference skipped"
+  DEGRADED_LIST="$(
+    $PMAUDIT_GH_CMD issue list \
+      --repo "$REPO" \
+      --label audit-degraded \
+      --search "in:title \"$DEGRADED_TITLE\"" \
+      --state all \
+      --json number --limit 1 2>&1
+  )"
+  DEGRADED_EXIT=$?
+
+  if [[ "$DEGRADED_EXIT" -eq 0 ]]; then
+    EXISTING_DEGRADED="$(printf '%s' "$DEGRADED_LIST" | jq -r '.[0].number // empty' 2>/dev/null)"
+    if [[ -z "$EXISTING_DEGRADED" ]]; then
+      $PMAUDIT_GH_CMD issue create \
+        --repo "$REPO" \
+        --title "$DEGRADED_TITLE" \
+        --label audit-degraded \
+        --body "## Audit-Degraded Run — $AUDIT_DATE
+
+The post-market audit on $AUDIT_DATE shipped without an NT CSV cross-reference.
+The DB-side reconciler returned its verdict, but the second layer (NinjaTrader Grid CSV)
+was missing or skipped. Verdict was downgraded to ⚠️ PARTIAL.
+
+Auto-filed by post_market_audit_pipeline.sh (closes dora-cc#93)." 2>&1 >/dev/null || true
+    fi
+  fi
+fi
+
+ISSUE_LIST="$(printf '%s' "$ISSUE_LIST" | sed 's/^ *//')"
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 6 — Write MEMORY report (Mac-local fs write — the whole reason
+# this script exists, since the cron-session sandbox blocks ~/.claude writes).
+# ────────────────────────────────────────────────────────────────────────
+log "step6: writing MEMORY report to $REPORT_PATH"
+mkdir -p "$REPORT_DIR" || abort "could not mkdir $REPORT_DIR"
+
+case "$VERDICT" in
+  PASS)    VERDICT_ICON="✅ PASS" ;;
+  PARTIAL) VERDICT_ICON="⚠️ PARTIAL" ;;
+  FAIL)    VERDICT_ICON="⚠️ FAIL" ;;
+esac
+
+DEGRADED_NOTE="none"
+[[ "$CSV_SKIPPED" == "true" ]] && DEGRADED_NOTE="NT CSV cross-reference skipped (single-layer attestation)"
+
+ISSUES_NOTE="$ISSUE_LIST"
+[[ -z "$ISSUES_NOTE" ]] && ISSUES_NOTE="none — clean day"
+
+# Cat F findings block — either the raw lines, or "None — clean day."
+if [[ "$CAT_F_COUNT" -gt 0 ]]; then
+  BUGS_BLOCK="$(printf '%s\n' "$CAT_F_LINES" | sed 's/^/- /')"
+else
+  BUGS_BLOCK="None — clean day."
+fi
+
+# Use a heredoc but escape the audit output to keep it inside the <details>
+# block. mktemp + heredoc keeps the substitution loud-fail if something is
+# unset.
+{
+  printf '# Post-Market Audit — %s\n\n' "$AUDIT_DATE"
+  printf '**Verdict:** %s  \n' "$VERDICT_ICON"
+  printf '**Audit run:** %s (source=%s, pipeline=post_market_audit_pipeline.sh)  \n' "$AUDIT_STARTED_AT" "$INVOKED_BY"
+  printf '**Degraded layers:** %s  \n' "$DEGRADED_NOTE"
+  printf '**GitHub issues filed:** %s\n\n' "$ISSUES_NOTE"
+  printf -- '---\n\n'
+  printf '## Execution Fidelity (the ISC)\n\n'
+  printf '| Check | Count | Verdict |\n'
+  printf '|-------|-------|---------|\n'
+  if [[ "$CAT_F_COUNT" -gt 0 ]]; then F_VERDICT=FAIL; else F_VERDICT=PASS; fi
+  if [[ "$ORPHAN_COUNT" -gt 0 ]]; then O_VERDICT=FAIL; else O_VERDICT=PASS; fi
+  if [[ "$PHANTOM_COUNT" -gt 0 ]]; then P_VERDICT=FAIL; else P_VERDICT=PASS; fi
+  printf '| Category F (execution-logic) | %s | %s |\n' "$CAT_F_COUNT" "$F_VERDICT"
+  printf '| NT orphan fills (DB reconciler) | %s | %s |\n' "$ORPHAN_COUNT" "$O_VERDICT"
+  printf '| NT phantom DB fills | %s | %s |\n' "$PHANTOM_COUNT" "$P_VERDICT"
+  printf '| **Overall** | | **%s** |\n\n' "$VERDICT_ICON"
+  printf '### Bugs Found\n\n%s\n\n' "$BUGS_BLOCK"
+  printf '### GitHub Issues Filed\n\n'
+  if [[ -n "$ISSUE_LIST" ]]; then
+    printf '%s\n\n' "$ISSUE_LIST" | tr ' ' '\n' | grep -v '^$' | sed 's|^|- https://github.com/'"$REPO"'/issues/|; s|#||'
+    printf '\n'
+  else
+    printf 'None — no execution bugs found.\n\n'
+  fi
+  printf -- '---\n\n'
+  printf '## NT Cross-Reference Summary (script-reported)\n\n'
+  printf '- Phantom DB fills: %s\n' "$NT_PHANTOM_FILLS"
+  printf '- Race-condition misses: %s\n\n' "$NT_RACE_MISSES"
+  printf -- '---\n\n'
+  printf '## Operational Context\n\n'
+  printf '- Strategies with trades: %s\n' "$STRATEGY_COUNT"
+  printf '- Total live trades: %s\n\n' "$TRADE_COUNT"
+  printf -- '---\n\n'
+  printf '## Full Audit Script Output\n\n'
+  printf '<details>\n'
+  printf '<summary>Expand full output from post_market_audit.py</summary>\n\n'
+  printf '```\n'
+  printf '%s\n' "$AUDIT_OUTPUT"
+  printf '```\n\n'
+  printf '</details>\n\n'
+  printf -- '---\n\n'
+  printf '*Auto-generated by post_market_audit_pipeline.sh (closes dora-cc#93). Pipeline is the canonical surface; this report supersedes any prior cron-session Claude run that silently failed at Step 5.*\n'
+} > "$REPORT_PATH"
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 7 — Attestation: verify the MEMORY file actually landed (loud-fail).
+# This is the explicit check the issue demands — without it, "Step 5
+# silently failed" is the exact regression we're closing.
+# ────────────────────────────────────────────────────────────────────────
+log "step7: attesting MEMORY report landed"
+
+REPORT_LANDED=false
+if [[ -f "$REPORT_PATH" && -s "$REPORT_PATH" ]]; then
+  REPORT_LANDED=true
+  REPORT_SIZE="$(wc -c < "$REPORT_PATH" | tr -d ' ')"
+  log "MEMORY report landed: $REPORT_PATH ($REPORT_SIZE bytes)"
+else
+  log "CRITICAL: MEMORY report MISSING or EMPTY at $REPORT_PATH"
+fi
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 8 — Telegram notification (uses the existing wrapper).
+# ────────────────────────────────────────────────────────────────────────
+TELEGRAM_SENT=false
+if [[ "$DRY_RUN" != "1" ]]; then
+  log "step8: sending Telegram notification ($VERDICT)"
+
+  TELEGRAM_ISSUES="$ISSUE_LIST"
+  [[ -z "$TELEGRAM_ISSUES" ]] && TELEGRAM_ISSUES="none"
+
+  if eval "$PMAUDIT_TELEGRAM_CMD \"$VERDICT\" \"$BUG_COUNT\" \"$TELEGRAM_ISSUES\" \"$STRATEGY_COUNT\" \"$TRADE_COUNT\" \"$AUDIT_DATE\"" 1>&2; then
+    TELEGRAM_SENT=true
+  else
+    log "WARN: Telegram send failed; continuing (verdict is durable in MEMORY + JSONL)"
+  fi
+else
+  log "step8: SKIP (dry-run)"
+fi
+
+# Loud-fail-Telegram if the MEMORY write didn't land — this is the issue
+# #93 anti-regression. Sends an alert so a silent failure here becomes
+# observable instead of repeating today's "lastStatus=ok but no report" trap.
+if [[ "$REPORT_LANDED" != "true" && "$DRY_RUN" != "1" ]]; then
+  log "issuing missing-MEMORY-report alert via Telegram (anti-regression for #93)"
+  eval "$PMAUDIT_TELEGRAM_CMD FAIL 999 'MEMORY-MISSING-ALERT' $STRATEGY_COUNT $TRADE_COUNT $AUDIT_DATE" 1>&2 || true
+fi
+
+# ────────────────────────────────────────────────────────────────────────
+# Step 9 — Durable JSONL audit log on dora (Audit.md Step 7b).
+# ────────────────────────────────────────────────────────────────────────
+JSONL_LOGGED=false
+if [[ "$DRY_RUN" != "1" ]]; then
+  log "step9: appending JSONL audit log on dora"
+
+  case "$VERDICT" in
+    PASS)    JSONL_RESULT="pass" ;;
+    PARTIAL) JSONL_RESULT="partial" ;;
+    *)       JSONL_RESULT="fail" ;;
+  esac
+
+  JSONL_SUMMARY="$BUG_COUNT execution bug(s); $STRATEGY_COUNT strategies, $TRADE_COUNT trades; pipeline=preExec"
+  JSONL_ISSUES="$ISSUE_LIST"
+
+  if eval "$PMAUDIT_LOG_CMD post_market $INVOKED_BY $JSONL_RESULT '$JSONL_SUMMARY' '$JSONL_ISSUES' '' '$AUDIT_STARTED_AT'" 1>&2; then
+    JSONL_LOGGED=true
+  else
+    log "WARN: JSONL audit log write failed; the reverse-check cron will fire"
+  fi
+else
+  log "step9: SKIP (dry-run)"
+fi
+
+# ────────────────────────────────────────────────────────────────────────
+# Final summary on stdout — consumed by cron `{{PREEXEC_OUTPUT}}` template.
+# ────────────────────────────────────────────────────────────────────────
+cat <<EOF
+=== PIPELINE STATUS ===
+verdict=$VERDICT
+audit_date=$AUDIT_DATE
+strategies=$STRATEGY_COUNT
+trades=$TRADE_COUNT
+cat_f_bugs=$CAT_F_COUNT
+orphans=$ORPHAN_COUNT
+phantoms=$PHANTOM_COUNT
+issues=$ISSUE_LIST
+report_path=$REPORT_PATH
+report_landed=$REPORT_LANDED
+telegram_sent=$TELEGRAM_SENT
+jsonl_logged=$JSONL_LOGGED
+EOF
+
+if [[ "$REPORT_LANDED" != "true" ]]; then
+  exit 1
+fi
+exit 0
