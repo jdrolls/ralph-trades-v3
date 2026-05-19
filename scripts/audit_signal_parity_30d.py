@@ -72,6 +72,39 @@ def load_jsonl_rows(path: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _strict_int(
+    row: dict[str, Any],
+    field: str,
+    malformed_counter: list[int],
+) -> int | None:
+    """Return `int(row[field])` or None on missing/malformed.
+
+    Increments `malformed_counter[0]` (list-of-int wrapper for mutability
+    across closures) so the report can surface JSONL corruption rather
+    than silently zeroing it. See feedback_sql_grep_verification_insufficient.md
+    + gotcha #81 — the `${VAR:-0}` family of patterns hides real bugs.
+
+    Distinguishes two failure modes:
+      - field truly absent (row has no such key)        → None + counter++
+      - field present but not int-coercible             → None + counter++
+    Caller decides whether None means "no contribution" or "skip the row".
+    """
+    val = row.get(field)
+    if val is None:
+        # Field absent. Counts as malformed if the row clearly should have
+        # had this field (the caller threading the counter has the
+        # context to decide whether that's expected — e.g. backtest_signals_today
+        # is legitimately None in log-based mode, so callers can either
+        # special-case it OR accept the malformed bump as a freshness signal).
+        malformed_counter[0] += 1
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        malformed_counter[0] += 1
+        return None
+
+
 def filter_window(
     rows: list[dict[str, Any]], start: date, end: date
 ) -> list[dict[str, Any]]:
@@ -107,8 +140,12 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "total_findings": int,
         "audit_days_seen": int,
         "audit_dates_seen": set[str],
+        "malformed_rows": int,  # rows where a numeric field was missing/
+                                # uncoerceable — surfaced loudly in report.
       }
     """
+    malformed_counter = [0]
+
     by_strategy: dict[int, dict[str, Any]] = defaultdict(
         lambda: {
             "sum_emitted": 0,
@@ -139,26 +176,44 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         if d_str:
             by_date[d_str]["findings_count"] += len(findings)
             for f in findings:
+                cnt = _strict_int(f, "count", malformed_counter)
+                if cnt is None:
+                    continue
                 if f.get("subkind") == "emitted_but_not_executed":
-                    by_date[d_str]["sum_emit_gap"] += int(f.get("count", 0))
+                    by_date[d_str]["sum_emit_gap"] += cnt
                 elif f.get("subkind") == "expected_but_not_emitted":
-                    by_date[d_str]["sum_expect_gap"] += int(f.get("count", 0))
+                    by_date[d_str]["sum_expect_gap"] += cnt
         for p in parity:
             sid = int(p["strategy_id"])
             agg = by_strategy[sid]
             agg["days_seen"] += 1
             agg["is_bench"] = agg["is_bench"] or bool(p.get("is_bench"))
-            agg["sum_emitted"] += int(p.get("signals_emitted_today", 0))
-            agg["sum_executed"] += int(p.get("signals_executed_today", 0))
+            emitted = _strict_int(p, "signals_emitted_today", malformed_counter)
+            executed = _strict_int(p, "signals_executed_today", malformed_counter)
+            if emitted is not None:
+                agg["sum_emitted"] += emitted
+            if executed is not None:
+                agg["sum_executed"] += executed
+            # backtest_signals_today is LEGITIMATELY None in log-based mode;
+            # treat None as expected, not malformed.
             bt = p.get("backtest_signals_today")
             if isinstance(bt, int):
                 agg["sum_bt"] += bt
                 agg["sum_bt_known"] += 1
-            agg["sum_emit_gap"] += int(p.get("emitted_but_not_executed", 0))
-            agg["sum_expect_gap"] += int(p.get("expected_but_not_emitted", 0))
+            elif bt is not None:
+                # Non-int, non-None → corruption.
+                malformed_counter[0] += 1
+            emit_gap = _strict_int(p, "emitted_but_not_executed", malformed_counter)
+            expect_gap = _strict_int(p, "expected_but_not_emitted", malformed_counter)
+            if emit_gap is not None:
+                agg["sum_emit_gap"] += emit_gap
+            if expect_gap is not None:
+                agg["sum_expect_gap"] += expect_gap
             sid_gates = gates_by_sid.get(str(sid), {})
             for gate_name, count in sid_gates.items():
-                agg["top_gates"][gate_name] += int(count)
+                gc = _strict_int({"_v": count}, "_v", malformed_counter)
+                if gc is not None:
+                    agg["top_gates"][gate_name] += gc
 
     return {
         "by_strategy": by_strategy,
@@ -166,6 +221,7 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "total_findings": total_findings,
         "audit_days_seen": len(audit_dates_seen),
         "audit_dates_seen": audit_dates_seen,
+        "malformed_rows": malformed_counter[0],
     }
 
 
@@ -196,6 +252,19 @@ def render_markdown(
     lines.append(f"- total_category_i_findings: {summary['total_findings']}")
     if malformed_count:
         lines.append(f"- ⚠ malformed_jsonl_lines: {malformed_count}")
+    # `malformed_rows` is a different corruption signal than
+    # `malformed_jsonl_lines`. The latter means a whole line failed to
+    # JSON-decode (very rare — process-crash mid-write). The former means
+    # a JSON line parsed but a numeric field was missing or non-coerceable
+    # (much more common — silent JSONL schema drift). Surface BOTH loudly
+    # so the operator never trusts a zero-finding window without checking
+    # whether the rows themselves were healthy.
+    if summary.get("malformed_rows", 0):
+        lines.append(
+            f"- ⚠ malformed_field_count: {summary['malformed_rows']} "
+            "(missing or non-numeric values in signal_parity / "
+            "category_i_findings — was silently zeroed before #315)"
+        )
     lines.append("")
 
     if summary["audit_days_seen"] == 0:
