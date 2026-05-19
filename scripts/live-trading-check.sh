@@ -983,20 +983,39 @@ if [[ "$INVOCATION_PHASE" == "post_market" ]] && [[ "${RALPH_SKIP_POST_MARKET_AU
     else
         # Run from engine dir so relative parquet paths resolve. Cap at 25 min
         # to leave headroom under the 30-min Mon-Fri health-check cycle.
+        #
+        # Issue #302: --skip-nt-csv removed. Per PostMarketCheck Workflows/Audit.md
+        # gotcha #11, CSV-skipped runs are PARTIAL, not PASS. The historical reason
+        # for --skip-nt-csv was audit speed; today's full audit ran in ~2 min, well
+        # under the 25-min timeout, so the flag is no longer needed for the fast
+        # log-based cron path either.
         AUDIT_OUT=$(cd "$ENGINE_DIR" && timeout 1500 "$AUDIT_VENV" "$AUDIT_PY" \
-            --skip-nt-csv --date "$TODAY_UTC" 2>&1) && AUDIT_RC=0 || AUDIT_RC=$?
+            --date "$TODAY_UTC" 2>&1) && AUDIT_RC=0 || AUDIT_RC=$?
         if [[ "$AUDIT_RC" -eq 0 ]]; then
-            AUDIT_RESULT="pass"
-            # Compact summary: last non-empty line of audit output.
-            AUDIT_SUMMARY=$(echo "$AUDIT_OUT" | grep -v '^[[:space:]]*$' | tail -1 | head -c 200)
+            # Issue #302: tri-state verdict. The audit script prints
+            # `AUDIT_VERDICT=PARTIAL` when data quality is degraded; otherwise
+            # exit 0 means PASS. Detect both so the JSONL `result` field matches
+            # Audit.md Step 3h verdict logic (PASS | PARTIAL | FAIL).
+            if echo "$AUDIT_OUT" | grep -q '^AUDIT_VERDICT=PARTIAL'; then
+                AUDIT_RESULT="partial"
+            else
+                AUDIT_RESULT="pass"
+            fi
+            # Issue #302: grep for the actual verdict/summary line, not the
+            # closing `===` separator that `tail -1` was capturing.
+            AUDIT_SUMMARY=$(echo "$AUDIT_OUT" | grep -E 'AUDIT_VERDICT|EXECUTION-LOGIC BUGS|execution.bug|bug\(s\) filed|No actionable issues|Total live trades|FAIL —|PASS —' | tail -1 | head -c 200)
+            if [[ -z "$AUDIT_SUMMARY" ]]; then
+                # Fallback: last non-empty, non-separator line.
+                AUDIT_SUMMARY=$(echo "$AUDIT_OUT" | grep -v '^[[:space:]]*$' | grep -v '^=*$' | tail -1 | head -c 200)
+            fi
             FIXES="${FIXES}post_market_audit.py invoked (TODAY=${TODAY_UTC}); see logs/audit-runs.jsonl\n"
         else
             AUDIT_RESULT="fail"
             AUDIT_ERR=$(echo "$AUDIT_OUT" | tail -3 | head -c 400)
             log_critical "GATE_5" "post_market_audit.py exited rc=${AUDIT_RC} (TODAY=${TODAY_UTC}): ${AUDIT_ERR}"
         fi
-        if [[ "$AUDIT_RESULT" == "pass" && -x "$AUDIT_LOG_HELPER" ]]; then
-            "$AUDIT_LOG_HELPER" post_market cron pass \
+        if [[ ( "$AUDIT_RESULT" == "pass" || "$AUDIT_RESULT" == "partial" ) && -x "$AUDIT_LOG_HELPER" ]]; then
+            "$AUDIT_LOG_HELPER" post_market cron "$AUDIT_RESULT" \
                 "live-trading-check post_market invocation: ${AUDIT_SUMMARY:-ok}" \
                 "" "" "" >/dev/null 2>&1 || true
         fi
