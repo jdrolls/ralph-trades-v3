@@ -516,6 +516,275 @@ assert "T6.no jsonl calls" "! [ -s \"$PMAUDIT_LOG_LOG\" ]"
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
+# Test 8: AUDIT_CMD argv preserves special characters verbatim (#307)
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#307 the script eval'd "$PMAUDIT_AUDIT_CMD" — any `;`, `(`, `\``,
+# single-quote, or `$(...)` in the command string or its expanded value
+# would re-parse. The argv-array refactor passes the command as tokens;
+# the test asserts a mock audit binary receives args verbatim and the
+# special-character payload reaches downstream stages intact.
+echo
+echo "=== TEST 8: AUDIT_CMD argv passes special chars verbatim (#307) ==="
+setup_tmp
+
+# Audit output containing every character the issue calls out: semicolon,
+# parens, single quote, backtick. Pre-#307 these could trigger eval reparse
+# inside the AUDIT_CMD invocation surface; post-#307 they flow as data.
+SAMPLE_SPECIAL_OUTPUT='Auditing 2026-05-19
+
+SESSION SUMMARY
+  Enabled strategies: 30
+  Strategies with trades: 25
+  Total live trades: 79
+  Total live P&L: $1,234.56; was previously (parens) `backtick` test `'\''quoted'\''`
+
+DIVERGENCE CLASSIFICATION
+   A_MATCH                       25 strategies
+
+NT EXECUTION CROSS-REFERENCE
+  Phantom DB fills (Ralph Filled, no NT exec): 0
+  Race-condition misses (NT exec, no Ralph row): 0
+'
+write_mock_audit SAMPLE_SPECIAL_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+
+OUTPUT_8="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_8=$?
+
+assert "T8.exit==0" "[ $EXIT_8 -eq 0 ]"
+assert "T8.verdict=PASS (no eval reparse on special chars)" "printf '%s' \"\$OUTPUT_8\" | grep -q '^verdict=PASS$'"
+assert "T8.strategies=25 parsed correctly" "printf '%s' \"\$OUTPUT_8\" | grep -q '^strategies=25$'"
+assert "T8.MEMORY contains literal backtick from audit output" "grep -q 'backtick' \"$PMAUDIT_REPORT_DIR/2026-05-19.md\""
+assert "T8.no eval-related stderr error" "! grep -qE 'syntax error|unexpected|unbound variable' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 9: TELEGRAM_CMD argv preserves special chars verbatim (#307)
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#307: `eval "$PMAUDIT_TELEGRAM_CMD \"$VERDICT\" \"$BUG_COUNT\" ..."`
+# would re-parse any `;`, `(`, backtick, or single quote in the issue list
+# (gh issue titles can contain arbitrary text). The argv refactor passes
+# each value as a single argv token to the telegram binary.
+echo
+echo "=== TEST 9: TELEGRAM_CMD argv passes special chars verbatim (#307) ==="
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+
+# Custom gh mock — synthesizes a fake issue URL where the title would have
+# included problematic characters in a real gh server response. The mock
+# emits a URL with `#NNN`; the script extracts NNN via grep -oE '#[0-9]+'.
+# We then verify the telegram mock records the issue list verbatim.
+write_mock_gh
+
+# Telegram mock that records each argv token on its own line so we can
+# assert exact boundary preservation (the bug class #307 closes).
+cat > "$TMPDIR/mock_telegram_argv.sh" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'BEGIN_ARGV\n'
+  for arg in "$@"; do
+    printf 'ARG: %s\n' "$arg"
+  done
+  printf 'END_ARGV\n'
+} >> "$PMAUDIT_TG_LOG"
+exit 0
+EOF
+chmod +x "$TMPDIR/mock_telegram_argv.sh"
+export PMAUDIT_TELEGRAM_CMD="bash $TMPDIR/mock_telegram_argv.sh"
+
+write_mock_log
+
+OUTPUT_9="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_9=$?
+
+assert "T9.exit==0" "[ $EXIT_9 -eq 0 ]"
+assert "T9.verdict=FAIL" "printf '%s' \"\$OUTPUT_9\" | grep -q '^verdict=FAIL$'"
+# Verify each known argv landed as a discrete token:
+#   verdict=FAIL  bug_count=1  issues=#999  strategies=25  trades=79  date=2026-05-19
+assert "T9.argv: VERDICT is its own token" "grep -qE '^ARG: FAIL$' \"$PMAUDIT_TG_LOG\""
+assert "T9.argv: BUG_COUNT is its own token" "grep -qE '^ARG: 1$' \"$PMAUDIT_TG_LOG\""
+assert "T9.argv: STRATEGIES is its own token" "grep -qE '^ARG: 25$' \"$PMAUDIT_TG_LOG\""
+assert "T9.argv: TRADES is its own token" "grep -qE '^ARG: 79$' \"$PMAUDIT_TG_LOG\""
+assert "T9.argv: AUDIT_DATE is its own token" "grep -qE '^ARG: 2026-05-19$' \"$PMAUDIT_TG_LOG\""
+assert "T9.argv: 6 args per telegram call (FAIL invocation)" "[ \"\$(grep -c '^ARG: ' \"$PMAUDIT_TG_LOG\")\" -ge 6 ]"
+cleanup_tmp
+unset PMAUDIT_TELEGRAM_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 10: MEMORY-MISSING-ALERT passes as single argv token (#307)
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#307: `eval "$PMAUDIT_TELEGRAM_CMD FAIL 999 'MEMORY-MISSING-ALERT' ..."`
+# — the single quotes were eval-time grouping, easy to break by future
+# format change. argv pattern guarantees the sentinel arrives as one arg.
+echo
+echo "=== TEST 10: MEMORY-MISSING-ALERT is a single argv token (#307) ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+
+cat > "$TMPDIR/mock_telegram_argv.sh" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'BEGIN_ARGV\n'
+  for arg in "$@"; do
+    printf 'ARG: %s\n' "$arg"
+  done
+  printf 'END_ARGV\n'
+} >> "$PMAUDIT_TG_LOG"
+exit 0
+EOF
+chmod +x "$TMPDIR/mock_telegram_argv.sh"
+export PMAUDIT_TELEGRAM_CMD="bash $TMPDIR/mock_telegram_argv.sh"
+
+write_mock_log
+
+# Force the MEMORY-MISSING path: read-only report dir.
+NONWRITABLE_10="$TMPDIR/nonwritable10"
+mkdir -p "$NONWRITABLE_10"
+chmod 555 "$NONWRITABLE_10"
+export PMAUDIT_REPORT_DIR="$NONWRITABLE_10"
+
+OUTPUT_10="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_10=$?
+
+chmod 755 "$NONWRITABLE_10"
+
+assert "T10.exit==1 (MEMORY missing)" "[ $EXIT_10 -eq 1 ]"
+assert "T10.sentinel landed as ONE argv token" "grep -qE '^ARG: MEMORY-MISSING-ALERT$' \"$PMAUDIT_TG_LOG\""
+# Anti-test: the sentinel must NOT have been split (no token containing literal `'`).
+assert "T10.sentinel not surrounded by literal single-quotes" "! grep -qE \"ARG: 'MEMORY\" \"$PMAUDIT_TG_LOG\""
+cleanup_tmp
+unset PMAUDIT_TELEGRAM_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 11: LOG_CMD argv preserves special chars verbatim (#307)
+# ────────────────────────────────────────────────────────────────────────
+# Pre-#307: `eval "$PMAUDIT_LOG_CMD ... '$JSONL_SUMMARY' ..."` — the
+# production JSONL_SUMMARY value contains `(s)` and `;` already
+# (`1 execution bug(s); 25 strategies, ...`); the single-quote layer was
+# the only thing preventing eval reparse. argv pattern eliminates that
+# fragility — the value passes as a single token regardless of contents.
+echo
+echo "=== TEST 11: LOG_CMD argv passes special chars verbatim (#307) ==="
+setup_tmp
+write_mock_audit SAMPLE_FAIL_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+
+# Replace mock_log with argv-recording variant.
+cat > "$TMPDIR/mock_log_argv.sh" <<'EOF'
+#!/usr/bin/env bash
+{
+  printf 'BEGIN_ARGV\n'
+  for arg in "$@"; do
+    printf 'ARG: %s\n' "$arg"
+  done
+  printf 'END_ARGV\n'
+} >> "$PMAUDIT_LOG_LOG"
+exit 0
+EOF
+chmod +x "$TMPDIR/mock_log_argv.sh"
+export PMAUDIT_LOG_CMD="bash $TMPDIR/mock_log_argv.sh"
+
+OUTPUT_11="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_11=$?
+
+assert "T11.exit==0" "[ $EXIT_11 -eq 0 ]"
+# The production JSONL_SUMMARY has `(s); ` — was the eval-reparse landmine.
+# Under argv it MUST arrive as a single ARG line with the parens and semicolons intact.
+# The integer fields (bug count, strategy count, trade count) are parameterized
+# rather than hardcoded so future SAMPLE_FAIL_OUTPUT changes don't false-fail
+# this assertion (per pr-test-analyzer Finding 2). The boundary check — that
+# `(s);` is preserved INSIDE one token, no fragmentation across tokens — is
+# preserved by anchoring on `^ARG: ` / `$` and the literal `execution bug(s);`
+# substring.
+assert "T11.JSONL_SUMMARY arrives as ONE argv token (parens + semicolon intact)" \
+  "grep -qE '^ARG: [0-9]+ execution bug\\(s\\); [0-9]+ strategies, [0-9]+ trades; pipeline=preExec$' \"$PMAUDIT_LOG_LOG\""
+assert "T11.check_type=post_market is its own token" "grep -qE '^ARG: post_market$' \"$PMAUDIT_LOG_LOG\""
+assert "T11.source=cron is its own token" "grep -qE '^ARG: cron$' \"$PMAUDIT_LOG_LOG\""
+assert "T11.result=fail is its own token" "grep -qE '^ARG: fail$' \"$PMAUDIT_LOG_LOG\""
+# Anti-test: the summary must NOT have been split — no `ARG: ` line of just
+# a bare integer (would mean ssh fragmented the summary across multiple tokens).
+assert "T11.summary not fragmented (no bare-integer arg)" "! grep -qE '^ARG: [0-9]+$' \"$PMAUDIT_LOG_LOG\""
+# Anti-test: the literal `(` did NOT open a subshell (no error trace in stderr).
+assert "T11.no subshell error in stderr" "! grep -qE 'unexpected|syntax error|command not found' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_LOG_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 12: Empty-array guards — each refactored *_CMD aborts on whitespace-only (#307)
+# ────────────────────────────────────────────────────────────────────────
+# Mirror Test 4d's PMAUDIT_DB_CMD whitespace-only check for the three new
+# argv vars. `${VAR:-default}` does not trigger on whitespace-only — `read
+# -ra` produces a zero-element array — silent default to noop without
+# the guard. Each guard message names the offending var.
+echo
+echo "=== TEST 12a: PMAUDIT_AUDIT_CMD whitespace-only aborts (no silent skip) ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+write_mock_log
+export PMAUDIT_AUDIT_CMD="   "
+
+OUTPUT_12A="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_12A=$?
+
+assert "T12a.exit!=0" "[ $EXIT_12A -ne 0 ]"
+assert "T12a.stderr names PMAUDIT_AUDIT_CMD" "grep -q 'PMAUDIT_AUDIT_CMD is empty' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_AUDIT_CMD
+
+echo
+echo "=== TEST 12b: PMAUDIT_TELEGRAM_CMD whitespace-only aborts ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_log
+export PMAUDIT_TELEGRAM_CMD="   "
+
+OUTPUT_12B="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_12B=$?
+
+assert "T12b.exit!=0" "[ $EXIT_12B -ne 0 ]"
+assert "T12b.stderr names PMAUDIT_TELEGRAM_CMD" "grep -q 'PMAUDIT_TELEGRAM_CMD is empty' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_TELEGRAM_CMD
+
+echo
+echo "=== TEST 12c: PMAUDIT_LOG_CMD whitespace-only aborts ==="
+setup_tmp
+write_mock_audit SAMPLE_PASS_OUTPUT
+write_mock_db 0 0
+write_mock_gh
+write_mock_telegram
+export PMAUDIT_LOG_CMD="   "
+
+OUTPUT_12C="$(bash "$PIPELINE" 2026-05-19 2>"$TMPDIR/stderr.log")"
+EXIT_12C=$?
+
+assert "T12c.exit!=0" "[ $EXIT_12C -ne 0 ]"
+assert "T12c.stderr names PMAUDIT_LOG_CMD" "grep -q 'PMAUDIT_LOG_CMD is empty' \"$TMPDIR/stderr.log\""
+cleanup_tmp
+unset PMAUDIT_LOG_CMD
+
+# ────────────────────────────────────────────────────────────────────────
+# Test 13: zero `eval` invocations remain in pipeline.sh (#307 ISC-3)
+# ────────────────────────────────────────────────────────────────────────
+echo
+echo "=== TEST 13: pipeline.sh has zero eval invocations (#307) ==="
+EVAL_HITS="$(grep -cE '^[[:space:]]*eval\b|eval "' "$PIPELINE" || true)"
+assert "T13.no eval in pipeline.sh" "[ \"$EVAL_HITS\" -eq 0 ]"
+
+# ────────────────────────────────────────────────────────────────────────
 # Test 7: malformed audit output (missing SESSION SUMMARY) → abort
 # ────────────────────────────────────────────────────────────────────────
 echo
