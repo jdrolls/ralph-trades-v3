@@ -1658,7 +1658,17 @@ def send_hard_telegram_alert(
         return False
 
 
-def main():
+def main() -> int:
+    """Return exit code (0 = clean, non-zero = HARD-alert dispatch failure
+    or other downstream silent-failure path the cron wrapper MUST see).
+
+    Cron contract (gotcha #81): the wrapper greps for STARTING/FAILED + a
+    non-zero exit. Returning 0 when a HARD alert silently failed to
+    dispatch would re-create the V4.1.24-class blind spot. So:
+      - exit 0 only when HARD alerts succeeded OR none were due
+      - exit 2 when a HARD alert was DUE but dispatch failed (creds
+        missing/placeholder, HTTP non-200, network)
+    """
     parser = argparse.ArgumentParser(description="PostMarketCheck audit script")
     parser.add_argument("--date", type=str, default=None,
                         help="Audit date YYYY-MM-DD (default: today)")
@@ -1957,9 +1967,22 @@ def main():
     # (data is fresh + non-bench + not explainable). emitted_but_not_executed
     # is Category I but NOT HARD: the gate hit is already in the audit
     # log and the operator reads the summary.
+    hard_due = any(
+        f["subkind"] == "expected_but_not_emitted" for f in parity_findings
+    )
     hard_sent = send_hard_telegram_alert(parity_findings, target_date)
+    hard_alert_failed = hard_due and not hard_sent
     if hard_sent:
         print("  📨 HARD Telegram alert dispatched (Category I expected_but_not_emitted)")
+    elif hard_due:
+        # send_hard_telegram_alert already printed the failure reason to
+        # stderr; surface it loudly in stdout too so the audit summary
+        # is self-contained and operators don't need to grep stderr.
+        print(
+            "  🚨 HARD Telegram alert DUE but DISPATCH FAILED — "
+            "see stderr for cause (placeholder creds, HTTP non-200, network). "
+            "Exit code 2 → cron wrapper FAILED line."
+        )
 
     # Summary
     all_cats = [
@@ -2182,6 +2205,11 @@ def main():
 
     print("\n" + "=" * 80)
 
+    # Non-zero exit when a HARD alert was DUE but dispatch failed.
+    # Cron wrapper must see this — silent dispatch failure is exactly the
+    # blind spot issue #312 set out to eliminate.
+    return 2 if hard_alert_failed else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
