@@ -33,11 +33,13 @@ _MONTH_CODES = {
 _QUARTERLY = {"ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K", "NKD", "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF", "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M", "M6A", "M6B", "M6E"}
 _BIMONTHLY = {"GC", "MGC"}          # Gold: Feb/Apr/Jun/Aug/Oct/Dec (even months)
 _SILVER = {"SI", "SIL"}             # Silver: Mar/May/Jul/Sep/Dec (H/K/N/U/Z)
-# All others are monthly (CL, MCL, NG, HG, PL, etc.)
+_PLATINUM_CYCLE = {"PL"}            # Platinum (NYMEX): Jan/Apr/Jul/Oct (F/J/N/V); monthly-style roll
+# All others are monthly (CL, MCL, NG, HG, etc.)
 
 _QUARTERLY_MONTHS = {3, 6, 9, 12}
 _BIMONTHLY_MONTHS = {2, 4, 6, 8, 10, 12}
 _SILVER_MONTHS = {3, 5, 7, 9, 12}
+_PLATINUM_MONTHS = {1, 4, 7, 10}
 
 # Per-instrument early-roll offsets (days before standard expiry).
 # Prop firms may flag near-expiry contracts as "Liquidation only" before
@@ -74,10 +76,20 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
         valid_months = sorted(_BIMONTHLY_MONTHS)
     elif base_symbol in _SILVER:
         valid_months = sorted(_SILVER_MONTHS)
+    elif base_symbol in _PLATINUM_CYCLE:
+        # NYMEX PL trades Jan/Apr/Jul/Oct but expires last business day of
+        # month BEFORE delivery — same roll convention as monthly-cycle
+        # contracts. Keep is_monthly=True below so the 25th-of-prior-month
+        # roll math applies; only the valid-months grid changes.
+        valid_months = sorted(_PLATINUM_MONTHS)
     else:
         valid_months = list(range(1, 13))
 
-    is_monthly = base_symbol not in _QUARTERLY and base_symbol not in _BIMONTHLY and base_symbol not in _SILVER
+    is_monthly = (
+        base_symbol not in _QUARTERLY
+        and base_symbol not in _BIMONTHLY
+        and base_symbol not in _SILVER
+    )
 
     # Find the first contract that hasn't expired yet
     roll_day = 25 - _MONTHLY_EARLY_ROLL_DAYS.get(base_symbol, 0)
