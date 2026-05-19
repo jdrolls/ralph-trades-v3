@@ -333,6 +333,7 @@ live_strategies|created_at|timestamp without time zone
 live_strategies|current_position|integer
 live_strategies|daily_loss_limit|numeric
 live_strategies|daily_pnl|numeric
+live_strategies|entry_timing_mode|text
 live_strategies|id|integer
 live_strategies|is_enabled|boolean
 live_strategies|last_signal_time|timestamp without time zone
