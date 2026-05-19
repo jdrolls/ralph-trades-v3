@@ -600,6 +600,12 @@ class StrategyExecutor:
             s.session.end_time if s.session else _default_end,
             ",".join(s.session.trading_days) if s.session else _default_days,
             s.orphan_quarantined_at is not None,
+            # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so an
+            # operator flip via DB UPDATE picks up within the 60s reload tick
+            # instead of waiting for an executor restart. Without this entry
+            # the in-memory mode stays stale and the A/B report starts lying
+            # from minute zero of the first flip.
+            getattr(s, "entry_timing_mode", "signal_close") or "signal_close",
         )
 
     async def _maybe_reload_strategies(self) -> None:
@@ -611,7 +617,7 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
-                           ls.orphan_quarantined_at
+                           ls.orphan_quarantined_at, ls.entry_timing_mode
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -656,6 +662,11 @@ class StrategyExecutor:
                 # writes orphan_quarantined_at = NULL) actually triggers a reload
                 # within 60s instead of waiting for an executor restart.
                 row.orphan_quarantined_at is not None,
+                # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so
+                # an operator UPDATE flips the in-memory strategy mode within
+                # the next 60s reload tick. Order matches
+                # _strategy_field_fingerprint above so equality compares.
+                row.entry_timing_mode or "signal_close",
             )
             if db_fp != self._strategy_field_fingerprint(s):
                 diverged.append(row.id)
