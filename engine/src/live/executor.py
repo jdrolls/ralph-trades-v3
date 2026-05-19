@@ -1128,9 +1128,18 @@ class StrategyExecutor:
         except Exception as _e:
             log.debug("entry_price_estimate_failed: strategy_id=%d err=%s", strategy.id, str(_e))
 
-        # V4.1.24: Bar-range SL-proximity guard — skip entry if the signal bar's
-        # range already covers the SL level (sub-tick churn prevention).
-        # Fail-safe: if bar data unavailable, guard is bypassed and entry proceeds.
+        # V4.1.43 (modified from V4.1.24): Bar-range SL-proximity OBSERVABILITY only.
+        # Previously this guard SKIPPED entries when the signal bar's range had already
+        # swept the SL distance, on the heuristic that the next bar would too. That
+        # diverged from backtest semantics (engine/src/backtest/vectorized.py:185 —
+        # backtest enters at next bar's open and counts immediate-SL-on-entry-bar as
+        # a normal SL loss already priced into the strategy's win-rate, PF, max DD).
+        # Refusing the trade live made the live strategy a strict subset of backtest
+        # and stripped asymmetric-R winners (e.g. ls 97 Turbo Giant YM 5m donchian
+        # 35:1 R: 3 valid signals blocked on 2026-05-18; 2 fills in 30 days vs ~66
+        # expected). We now log the overlap for audit and let the trade proceed; the
+        # bracket OCO order handles the immediate-SL case the same way backtest's
+        # exit-on-entry-bar logic does.
         if sl_ticks > 0 and entry_price is not None and _bars is not None and not _bars.empty:
             _bar_high = float(_bars.iloc[-1]["High"])
             _bar_low  = float(_bars.iloc[-1]["Low"])
@@ -1140,13 +1149,14 @@ class StrategyExecutor:
                 (action == "Sell" and _bar_high >= entry_price + _sl_dist)
             )
             if _overlaps_sl:
-                log.warning(
-                    "sl_bar_overlap_skip: strategy_id=%d instrument=%s action=%s "
-                    "entry=%.4f bar_hi=%.4f bar_lo=%.4f sl_dist=%.4f sl_ticks=%d",
+                log.info(
+                    "sl_bar_overlap_observed: strategy_id=%d instrument=%s action=%s "
+                    "entry=%.4f bar_hi=%.4f bar_lo=%.4f sl_dist=%.4f sl_ticks=%d "
+                    "(proceeding — backtest counts these as SL losses)",
                     strategy.id, instrument, action,
                     entry_price, _bar_high, _bar_low, _sl_dist, sl_ticks,
                 )
-                return
+                # V4.1.43: no return — control falls through to broker dispatch below.
 
         # V4.1.33 (issue #186): Bulenox news-lockout pre-trade gate.
         # Bulenox firm-side admin auto-locks eval/PA accounts during high-impact
