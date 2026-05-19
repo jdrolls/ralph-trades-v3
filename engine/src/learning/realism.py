@@ -25,11 +25,22 @@ log = structlog.get_logger(__name__)
 
 
 def _resolve_tick_size(db: Session, instrument_id: str) -> Optional[float]:
-    """Resolve tick size using exact instrument id first, then base symbol."""
+    """Resolve tick size using exact instrument id first, then base symbol.
+
+    Returns None whenever the resolved tick_size is missing OR <= 0 so the
+    call site emits 'instrument_not_found' instead of relying on the outer
+    try/except to catch ZeroDivisionError (which would mask the root cause
+    behind a generic 'error:ZeroDivisionError' taxonomy bucket). Per
+    issue #317 silent-failure-hunter mitigation.
+    """
     instrument = (
         db.query(Instrument).filter(Instrument.id == instrument_id).first()
     )
-    if instrument is not None and instrument.tick_size is not None:
+    if (
+        instrument is not None
+        and instrument.tick_size is not None
+        and float(instrument.tick_size) > 0
+    ):
         return float(instrument.tick_size)
 
     base_symbol = instrument_id.split(".")[0].upper()
@@ -37,7 +48,11 @@ def _resolve_tick_size(db: Session, instrument_id: str) -> Optional[float]:
         return None
 
     instrument = db.query(Instrument).filter(Instrument.id == base_symbol).first()
-    if instrument is not None and instrument.tick_size is not None:
+    if (
+        instrument is not None
+        and instrument.tick_size is not None
+        and float(instrument.tick_size) > 0
+    ):
         return float(instrument.tick_size)
 
     return None
