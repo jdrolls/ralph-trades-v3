@@ -246,32 +246,71 @@ def _ts_naive(value):
 
 
 def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs):
-    """Greedy 1:1 BT → live mapping within timing tolerance.
+    """Symmetric mutual-nearest BT ↔ live mapping within timing tolerance.
 
     Used by the B_DATA_SOURCE_DRIFT branch in classify_divergence (#308).
     Returns four sets: (mapped_bt_idx, mapped_live_idx, unmapped_bt_idx, unmapped_live_idx).
+
+    Mutual-nearest semantics — pair (i, j) is kept only if:
+      - lt[j] is the closest action-matched live trade to bt[i] within tolerance, AND
+      - bt[i] is the closest action-matched BT entry to lt[j] within tolerance.
+
+    Why not greedy: greedy `BT order → nearest live` silently mis-pairs a BT
+    signal with an EXTRA live trade when the true match is later, hiding a
+    compound F_BUG (missed signal + extra) as B_DATA_SOURCE_DRIFT. Hunter
+    H-2 receipts: BT [A@10:00, B@10:03] + Live [X@10:02 extra, Y@10:03 real B]
+    → greedy maps A→X (dt=120s), B→Y (dt=0s), bt_unmatched=0, FALSE DRIFT.
+    Mutual-nearest correctly drops A→X (X is closer to B than to A) and
+    surfaces bt_unmatched=1 → F_BUG.
+
+    Action-direction guard — a Buy signal does not pair with a Sell live
+    trade regardless of timing. Reduces false pairings when adjacent BT
+    entries flip direction.
     """
     entries = bt_entries or []
-    mapped_bt = set()
-    mapped_live = set()
+    bt_count = len(entries)
+    live_count = len(live_trades)
+
+    # Forward: for each BT, closest action-matched live within tolerance.
+    forward = {}
     for i, bt in enumerate(entries):
         bt_ts = _ts_naive(bt["time"])
-        best_j = None
-        best_dt = None
+        bt_action = bt.get("action")
+        best_j, best_dt = None, None
         for j, lt in enumerate(live_trades):
-            if j in mapped_live:
+            if lt.get("action") != bt_action:
                 continue
             lt_ts = _ts_naive(lt["opened_at"])
             dt = abs((bt_ts - lt_ts).total_seconds())
             if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
-                best_j = j
-                best_dt = dt
+                best_j, best_dt = j, dt
         if best_j is not None:
-            mapped_bt.add(i)
-            mapped_live.add(best_j)
+            forward[i] = best_j
 
-    bt_count = len(entries)
-    live_count = len(live_trades)
+    # Reverse: for each live, closest action-matched BT within tolerance.
+    reverse = {}
+    for j, lt in enumerate(live_trades):
+        lt_ts = _ts_naive(lt["opened_at"])
+        lt_action = lt.get("action")
+        best_i, best_dt = None, None
+        for i, bt in enumerate(entries):
+            if bt.get("action") != lt_action:
+                continue
+            bt_ts = _ts_naive(bt["time"])
+            dt = abs((bt_ts - lt_ts).total_seconds())
+            if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
+                best_i, best_dt = i, dt
+        if best_i is not None:
+            reverse[j] = best_i
+
+    # Keep only mutually-nearest pairs — these are the unambiguous mappings.
+    mapped_bt = set()
+    mapped_live = set()
+    for i, j in forward.items():
+        if reverse.get(j) == i:
+            mapped_bt.add(i)
+            mapped_live.add(j)
+
     unmapped_bt = {i for i in range(bt_count) if i not in mapped_bt}
     unmapped_live = {j for j in range(live_count) if j not in mapped_live}
     return mapped_bt, mapped_live, unmapped_bt, unmapped_live
@@ -400,6 +439,17 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     # new branch must not mask real dedup failures; the three checks plus
     # the F_BUG fallback enforce that explicitly.
     if live_count > bt_count + 2:
+        # Conservative-default rule (hunter H-1): if we can't identify the
+        # strategy ID, the dedup-evidence axis is unreachable. Routing to
+        # B_DATA_SOURCE_DRIFT on missing metadata would silently downgrade
+        # real bugs; route to F_BUG_EXTRA_TRADES (loud) instead.
+        strategy_id = _strategy_id_of(strategy)
+        if strategy_id is None:
+            return "F_BUG_EXTRA_TRADES", (
+                f"Live={live_count} > BT={bt_count} "
+                "(strategy_id unavailable from row metadata — cannot validate drift hypothesis)"
+            )
+
         bar_seconds = tf_minutes_val * 60
         bt_unmatched = count_unmatched_bt_entries(
             bt_entries, live_trades, timing_tolerance_secs
@@ -407,10 +457,8 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         extras_clustered = check_extras_clustered_on_single_bar(
             live_trades, bt_entries, timing_tolerance_secs, bar_seconds
         )
-        strategy_id = _strategy_id_of(strategy)
-        dedup_misfired_for_strategy = (
-            strategy_id is not None
-            and check_dedup_log_for_strategy(strategy_id, log_info)
+        dedup_misfired_for_strategy = check_dedup_log_for_strategy(
+            strategy_id, log_info
         )
 
         if bt_unmatched == 0 and not extras_clustered and not dedup_misfired_for_strategy:

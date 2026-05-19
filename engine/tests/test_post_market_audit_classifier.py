@@ -14,9 +14,9 @@ its anti-criteria (clustered extras, dedup misfire, unmapped BT).
 from __future__ import annotations
 
 import importlib.util
+from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 
 def load_post_market_audit_module():
@@ -33,16 +33,16 @@ def _utc(*args):
     return datetime(*args, tzinfo=timezone.utc)
 
 
-def _strategy_row(strategy_id: int = 85):
-    """SimpleNamespace stand-in for a SQLAlchemy Row.
+# namedtuple supports BOTH `.id` attribute AND `[0]` indexing — the same
+# duck-typed contract SQLAlchemy Row exposes to `_strategy_id_of()`.
+# (SimpleNamespace + monkey-patched __getitem__ would NOT — Python ignores
+# instance-attribute dunders during operator dispatch.)
+_StrategyRow = namedtuple("_StrategyRow", ["id"])
 
-    `classify_divergence._strategy_id_of()` accepts either `.id` attribute
-    access or `strategy[0]` indexing — we use the attribute form so the
-    fixtures stay readable.
-    """
-    s = SimpleNamespace(id=strategy_id)
-    s.__getitem__ = lambda self, key: strategy_id if key == 0 else None
-    return s
+
+def _strategy_row(strategy_id: int = 85):
+    """Stand-in for a SQLAlchemy Row — supports `.id` AND `row[0]`."""
+    return _StrategyRow(id=strategy_id)
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -306,6 +306,142 @@ def test_check_dedup_log_for_strategy_handles_missing_log_info():
     assert audit.check_dedup_log_for_strategy(85, {"dedup_skip_strategy_ids": {42}}) is False
     # Strategy in set → True.
     assert audit.check_dedup_log_for_strategy(85, {"dedup_skip_strategy_ids": {85}}) is True
+
+
+# ────────────────────────────────────────────────────────────────────────
+# _strategy_id_of fallback coverage (pr-test-analyzer top-3)
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_strategy_id_of_handles_namedtuple_attribute_access():
+    """SQLAlchemy-Row-shaped fixture — `.id` succeeds first try."""
+    audit = load_post_market_audit_module()
+    assert audit._strategy_id_of(_strategy_row(123)) == 123
+
+
+def test_strategy_id_of_handles_plain_tuple_via_index_fallback():
+    """Plain tuple has no `.id` — must fall through to `strategy[0]`.
+
+    Real SQLAlchemy `Row.tuple()` calls return this shape. The pre-fix
+    test fixture used SimpleNamespace with a monkey-patched __getitem__,
+    which Python silently ignores (instance dunders are not consulted by
+    operator dispatch) — the fallback path was never actually exercised.
+    """
+    audit = load_post_market_audit_module()
+    plain_tuple = (456, "trend_mtf", "ES.v.0")
+    assert audit._strategy_id_of(plain_tuple) == 456
+
+
+def test_strategy_id_of_returns_none_on_unparseable_row():
+    """Bad metadata → None → caller routes to conservative F_BUG (H-1)."""
+    audit = load_post_market_audit_module()
+    # Neither `.id` nor `[0]` resolves to an int → None.
+    assert audit._strategy_id_of(None) is None
+    assert audit._strategy_id_of(()) is None
+    assert audit._strategy_id_of(("non-int-string",)) is None
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Conservative F_BUG fallback when strategy_id is unavailable (H-1)
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_unparseable_strategy_row_routes_to_f_bug_not_drift():
+    """Anti-criterion H-1 — silent DRIFT downgrade on metadata failure.
+
+    A row that fails BOTH `.id` and `strategy[0]` (e.g., upstream SQL
+    refactor breaks both accessors at once) must not silently relabel a
+    bug-eligible diff as drift. Default to the loud verdict.
+    """
+    audit = load_post_market_audit_module()
+    log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
+    cat, explanation = audit.classify_divergence(
+        strategy=("non-int-string",),  # _strategy_id_of returns None
+        bt_entries=STRATEGY_85_BT_ENTRIES,
+        live_trades=STRATEGY_85_LIVE_TRADES,
+        rejections=[],
+        tf_minutes_val=1,
+        log_info=log_info,
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "strategy_id unavailable" in explanation
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Mutual-nearest mapping guards compound F_BUG (H-2)
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_mutual_nearest_unmasks_compound_f_bug_from_greedy_mismatch():
+    """Anti-criterion H-2 — greedy nearest-neighbor can pair a BT with an
+    extra, hiding the genuinely-missed signal. Mutual-nearest mapping
+    drops the ambiguous pair so unmapped_bt > 0 → F_BUG fires.
+
+    Receipts: BT [A@10:00 Buy, B@10:03 Buy] + Live [X@10:02 Buy (extra),
+    Y@10:03 Buy (real B match)]. Greedy maps A→X (dt=120s), B→Y (dt=0s),
+    bt_unmatched=0 → false DRIFT. Mutual-nearest: X's closest BT is B
+    (dt=60s) not A (dt=120s); drop A→X; mapped={B→Y}; unmapped_bt={A};
+    F_BUG fires with `unmapped BT` reason. Real-world cause: executor
+    missed signal A AND emitted extra X — compound badness.
+
+    Tolerance: 180s (default for 1m strategy).
+    """
+    audit = load_post_market_audit_module()
+    # live_count must be > bt_count + 2 for this branch to be reached.
+    bt_entries = [
+        {"time": _utc(2026, 5, 18, 10, 0), "action": "Buy"},
+        {"time": _utc(2026, 5, 18, 10, 3), "action": "Buy"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 5, 18, 10, 2,  0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA (X)
+        {"opened_at": _utc(2026, 5, 18, 10, 3,  0), "action": "Buy",  "pnl": 50.0, "duration_secs": 100},  # mapped (Y)
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA (far)
+        {"opened_at": _utc(2026, 5, 18, 14, 30, 0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA (far)
+        {"opened_at": _utc(2026, 5, 18, 15, 0,  0), "action": "Buy",  "pnl":  5.0, "duration_secs": 30},   # EXTRA (far)
+    ]
+    log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(99),
+        bt_entries,
+        live_trades,
+        [],
+        1,
+        log_info,
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "unmapped BT" in explanation
+
+
+def test_direction_mismatch_in_pairing_blocks_drift():
+    """A Buy BT does not pair with a Sell live trade regardless of timing.
+
+    Without the action-direction guard in _map_bt_to_live, a Sell live
+    trade adjacent to a Buy BT signal would absorb the mapping and let
+    the genuine matched-direction live show up as 'extra' — a different
+    flavor of the H-2 silent-DRIFT downgrade.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 5, 18, 10, 0), "action": "Buy"},
+        {"time": _utc(2026, 5, 18, 11, 0), "action": "Buy"},
+    ]
+    # Adjacent Sell live trade close to bt[0]; real Buy match is farther.
+    live_trades = [
+        {"opened_at": _utc(2026, 5, 18, 10, 0, 10), "action": "Sell", "pnl": 0.0,  "duration_secs": 60},   # wrong dir, close
+        {"opened_at": _utc(2026, 5, 18, 10, 2,  0), "action": "Buy",  "pnl": 50.0, "duration_secs": 60},   # right dir, slower
+        {"opened_at": _utc(2026, 5, 18, 11, 0,  5), "action": "Buy",  "pnl": 40.0, "duration_secs": 60},   # mapped
+        {"opened_at": _utc(2026, 5, 18, 12, 0,  0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA
+        {"opened_at": _utc(2026, 5, 18, 13, 0,  0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  0), "action": "Buy",  "pnl": -5.0, "duration_secs": 30},   # EXTRA
+    ]
+    log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
+    _, _, unmapped_bt, _ = audit._map_bt_to_live(bt_entries, live_trades, 180)
+    # Both BT entries should map to their direction-correct Buy lives,
+    # NOT to the close-but-wrong-direction Sell.
+    assert len(unmapped_bt) == 0, (
+        "BT entries failed to pair with correct-direction live trades — "
+        "action-direction guard regression"
+    )
 
 
 # ────────────────────────────────────────────────────────────────────────

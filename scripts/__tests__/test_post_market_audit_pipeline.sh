@@ -698,13 +698,20 @@ EXIT_11=$?
 assert "T11.exit==0" "[ $EXIT_11 -eq 0 ]"
 # The production JSONL_SUMMARY has `(s); ` — was the eval-reparse landmine.
 # Under argv it MUST arrive as a single ARG line with the parens and semicolons intact.
+# The integer fields (bug count, strategy count, trade count) are parameterized
+# rather than hardcoded so future SAMPLE_FAIL_OUTPUT changes don't false-fail
+# this assertion (per pr-test-analyzer Finding 2). The boundary check — that
+# `(s);` is preserved INSIDE one token, no fragmentation across tokens — is
+# preserved by anchoring on `^ARG: ` / `$` and the literal `execution bug(s);`
+# substring.
 assert "T11.JSONL_SUMMARY arrives as ONE argv token (parens + semicolon intact)" \
-  "grep -qE '^ARG: 1 execution bug\\(s\\); 25 strategies, 79 trades; pipeline=preExec$' \"$PMAUDIT_LOG_LOG\""
+  "grep -qE '^ARG: [0-9]+ execution bug\\(s\\); [0-9]+ strategies, [0-9]+ trades; pipeline=preExec$' \"$PMAUDIT_LOG_LOG\""
 assert "T11.check_type=post_market is its own token" "grep -qE '^ARG: post_market$' \"$PMAUDIT_LOG_LOG\""
 assert "T11.source=cron is its own token" "grep -qE '^ARG: cron$' \"$PMAUDIT_LOG_LOG\""
 assert "T11.result=fail is its own token" "grep -qE '^ARG: fail$' \"$PMAUDIT_LOG_LOG\""
-# Anti-test: the summary must NOT have been split — no `ARG: ` line with just `1` or `25`.
-assert "T11.summary not fragmented (no bare '1' arg)" "! grep -qE '^ARG: 1$' \"$PMAUDIT_LOG_LOG\""
+# Anti-test: the summary must NOT have been split — no `ARG: ` line of just
+# a bare integer (would mean ssh fragmented the summary across multiple tokens).
+assert "T11.summary not fragmented (no bare-integer arg)" "! grep -qE '^ARG: [0-9]+$' \"$PMAUDIT_LOG_LOG\""
 # Anti-test: the literal `(` did NOT open a subshell (no error trace in stderr).
 assert "T11.no subshell error in stderr" "! grep -qE 'unexpected|syntax error|command not found' \"$TMPDIR/stderr.log\""
 cleanup_tmp

@@ -1052,7 +1052,13 @@ class StrategyExecutor:
                     elif last_ts.tzinfo is None and curr_ts.tzinfo is not None:
                         curr_ts = curr_ts.tz_localize(None)
                     if last_ts == curr_ts:
-                        log.debug(
+                        # INFO (not DEBUG) — post_market_audit.parse_executor_logs
+                        # greps this line to populate dedup_skip_strategy_ids,
+                        # which feeds the B_DATA_SOURCE_DRIFT classifier
+                        # branch (#308). At DEBUG it never lands in the log
+                        # file under the executor's level=INFO config, leaving
+                        # the dedup-evidence axis silently dead in production.
+                        log.info(
                             "signal_bar_dedup_skip: strategy_id=%d bar_time=%s "
                             "— already traded this signal bar",
                             strategy.id, bar_time,
