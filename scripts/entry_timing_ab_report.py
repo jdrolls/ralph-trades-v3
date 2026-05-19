@@ -46,45 +46,97 @@ except ImportError as e:  # pragma: no cover - hard fail with a clear message
     sys.exit(2)
 
 
+-- V4.1.44 / issue #313 — A/B SQL rewritten against real dora schema (post-verifier fix).
+--
+-- Schema reality check (probed against dora_schema_snapshot.txt):
+--   - nt_executions has NO live_strategy_id / realized_pnl / fill_price /
+--     estimated_entry_price / executed_at columns. The execution log carries
+--     {id, account, instrument, nt_time, price, quantity, side, matched_*}.
+--   - The strategy mapping for an execution is:
+--         nt_executions.account
+--           -> sim_accounts.tradovate_account_id
+--           -> sim_accounts.id
+--           -> live_strategies.sim_account_id
+--     (mirrors the Step 2.5 cohort SQL in PostMarketCheck/Audit.md).
+--   - Realized PnL lives on live_positions.realized_pnl (closed positions),
+--     keyed by live_strategy_id. We aggregate PnL from live_positions, NOT
+--     from nt_executions.
+--   - winners.name (not winners.winner_name) is the display label.
+--   - instruments PK is `id` (not `instrument_id`).
+--   - "estimated_entry_price" was a phantom; there is no such column on any
+--     surface. We drop the column-delta metric and replace it with a real
+--     fill_price summary: avg/median of nt_executions.price per cohort.
+--
+-- Two CTEs, joined by strategy_id+mode:
+--   `fill_stats`     -> n_fills, avg_fill_price  (from nt_executions)
+--   `position_stats` -> n_closed, total_pnl, avg_pnl, win_rate
+--                       (from live_positions where closed_at is in window)
+--
+-- LEFT JOINs are deliberate. A strategy can have fills in the window with no
+-- closed positions (still open) and vice versa (positions closed today from
+-- entries that fired before the window). Both signals are useful; the report
+-- surfaces n_fills and n_closed separately so the reader can see when the
+-- two diverge.
+
 SQL = """
-WITH window_fills AS (
+WITH fill_stats AS (
   SELECT
-    ls.id                                AS strategy_id,
-    ls.entry_timing_mode                 AS mode,
-    w.winner_name                        AS winner_name,
-    ls.instrument_id                     AS instrument_id,
-    e.realized_pnl                       AS pnl,
-    e.fill_price                         AS fill_price,
-    e.estimated_entry_price              AS estimated_entry_price,
-    i.tick_size                          AS tick_size
+    ls.id                AS strategy_id,
+    ls.entry_timing_mode AS mode,
+    COUNT(*)::int        AS n_fills,
+    COALESCE(AVG(e.price), 0.0)::double precision AS avg_fill_price
   FROM nt_executions e
-  JOIN live_strategies ls ON ls.id = e.live_strategy_id
-  LEFT JOIN winners w     ON w.id  = ls.winner_id
-  LEFT JOIN instruments i ON i.instrument_id = ls.instrument_id
-  WHERE e.executed_at >= NOW() - (%(days)s || ' days')::interval
-    AND e.executed_at <  NOW()
+  JOIN sim_accounts sa    ON sa.tradovate_account_id = e.account
+  JOIN live_strategies ls ON ls.sim_account_id = sa.id
+  WHERE e.nt_time >= NOW() - (%(days)s || ' days')::interval
+    AND e.nt_time <  NOW()
+  GROUP BY ls.id, ls.entry_timing_mode
+),
+position_stats AS (
+  SELECT
+    ls.id                AS strategy_id,
+    ls.entry_timing_mode AS mode,
+    COUNT(*)::int        AS n_closed,
+    COALESCE(SUM(lp.realized_pnl), 0.0)::double precision AS total_pnl,
+    COALESCE(AVG(lp.realized_pnl), 0.0)::double precision AS avg_pnl,
+    COALESCE(
+      SUM(CASE WHEN lp.realized_pnl > 0 THEN 1 ELSE 0 END)::double precision
+        / NULLIF(COUNT(*), 0),
+      0.0
+    )::double precision AS win_rate
+  FROM live_positions lp
+  JOIN live_strategies ls ON ls.id = lp.live_strategy_id
+  WHERE lp.closed_at >= NOW() - (%(days)s || ' days')::interval
+    AND lp.closed_at <  NOW()
+    AND lp.realized_pnl IS NOT NULL
+  GROUP BY ls.id, ls.entry_timing_mode
+),
+keyed AS (
+  SELECT strategy_id, mode FROM fill_stats
+  UNION
+  SELECT strategy_id, mode FROM position_stats
 )
 SELECT
-  strategy_id,
-  mode,
-  MIN(winner_name)   AS winner_name,
-  MIN(instrument_id) AS instrument_id,
-  MIN(tick_size)     AS tick_size,
-  COUNT(*)                                                   AS n_fills,
-  COALESCE(SUM(pnl), 0.0)                                    AS total_pnl,
-  COALESCE(AVG(pnl), 0.0)                                    AS avg_pnl,
-  COALESCE(
-    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END)::float
-      / NULLIF(COUNT(*), 0),
-    0.0
-  )                                                          AS win_rate,
-  COALESCE(
-    AVG(fill_price - estimated_entry_price),
-    0.0
-  )                                                          AS avg_fill_minus_estimate
-FROM window_fills
-GROUP BY strategy_id, mode
-ORDER BY strategy_id, mode;
+  k.strategy_id,
+  k.mode,
+  w.name                                                AS winner_name,
+  w.instrument_id                                       AS instrument_id,
+  i.tick_size::double precision                         AS tick_size,
+  COALESCE(fs.n_fills, 0)                               AS n_fills,
+  COALESCE(fs.avg_fill_price, 0.0)                      AS avg_fill_price,
+  COALESCE(ps.n_closed, 0)                              AS n_closed,
+  COALESCE(ps.total_pnl, 0.0)                           AS total_pnl,
+  COALESCE(ps.avg_pnl, 0.0)                             AS avg_pnl,
+  COALESCE(ps.win_rate, 0.0)                            AS win_rate
+FROM keyed k
+JOIN live_strategies ls ON ls.id = k.strategy_id
+LEFT JOIN winners w     ON w.id = ls.winner_id
+LEFT JOIN instruments i ON i.id = w.instrument_id
+LEFT JOIN fill_stats fs
+       ON fs.strategy_id = k.strategy_id AND fs.mode = k.mode
+LEFT JOIN position_stats ps
+       ON ps.strategy_id = k.strategy_id AND ps.mode = k.mode
+ORDER BY k.strategy_id, k.mode;
 """
 
 
@@ -95,11 +147,12 @@ class ModeRow:
     winner_name: Optional[str]
     instrument_id: Optional[str]
     tick_size: Optional[float]
-    n_fills: int
-    total_pnl: float
+    n_fills: int                # rows in nt_executions in window
+    avg_fill_price: float       # AVG(nt_executions.price) in window
+    n_closed: int               # closed positions in window
+    total_pnl: float            # SUM(live_positions.realized_pnl) in window
     avg_pnl: float
     win_rate: float
-    avg_fill_minus_estimate: float
 
 
 @dataclass
@@ -111,7 +164,7 @@ class StrategyAB:
     next_bar_open: Optional[ModeRow]
     pnl_delta: Optional[float]
     win_rate_delta: Optional[float]
-    fill_price_delta_ticks: Optional[float]
+    fill_price_delta_ticks: Optional[float]  # (nbo.avg_fill_price - sc.avg_fill_price) / tick_size
 
 
 def _connect():
@@ -146,10 +199,11 @@ def _fetch(days: int) -> list[ModeRow]:
                 instrument_id=r["instrument_id"],
                 tick_size=float(r["tick_size"]) if r["tick_size"] is not None else None,
                 n_fills=int(r["n_fills"]),
+                avg_fill_price=float(r["avg_fill_price"]),
+                n_closed=int(r["n_closed"]),
                 total_pnl=float(r["total_pnl"]),
                 avg_pnl=float(r["avg_pnl"]),
                 win_rate=float(r["win_rate"]),
-                avg_fill_minus_estimate=float(r["avg_fill_minus_estimate"]),
             )
         )
     return out
@@ -175,10 +229,16 @@ def _pair(rows: list[ModeRow]) -> list[StrategyAB]:
         if sc is not None and nbo is not None:
             pnl_delta = nbo.total_pnl - sc.total_pnl
             wr_delta = nbo.win_rate - sc.win_rate
-            ts = meta.tick_size
-            if ts and ts > 0:
+            # Delta in raw fill price between modes, expressed in ticks for
+            # cross-instrument comparability. Useful only when both modes
+            # produced fills in the window AND we know the instrument's
+            # tick_size. The metric is direction-aware in the same sense as
+            # backtest fill-price comparisons: a positive number means
+            # next_bar_open is paying more per fill than signal_close.
+            ts = meta.tick_size if meta else None
+            if ts and ts > 0 and sc.n_fills > 0 and nbo.n_fills > 0:
                 fp_delta_ticks = (
-                    nbo.avg_fill_minus_estimate - sc.avg_fill_minus_estimate
+                    nbo.avg_fill_price - sc.avg_fill_price
                 ) / ts
 
         out.append(
@@ -203,7 +263,11 @@ def _format_markdown(pairs: list[StrategyAB], days: int) -> str:
     lines.append("")
     lines.append(f"- Window: last **{days} days**")
     lines.append(f"- Generated: {now_iso}")
-    lines.append(f"- Source: live `nt_executions` joined to `live_strategies.entry_timing_mode`")
+    lines.append(
+        "- Source: `nt_executions` (fill counts + avg fill price) UNIONed with "
+        "`live_positions` (closed-trade realized_pnl), both joined to "
+        "`live_strategies.entry_timing_mode` via `sim_accounts`."
+    )
     lines.append("")
     lines.append("## Per-strategy A/B")
     lines.append("")
@@ -212,10 +276,10 @@ def _format_markdown(pairs: list[StrategyAB], days: int) -> str:
         return "\n".join(lines) + "\n"
 
     lines.append(
-        "| strategy_id | winner | instrument | mode | n_fills | total_pnl | avg_pnl | win_rate | avg(fill - est) |"
+        "| strategy_id | winner | instrument | mode | n_fills | avg_fill_price | n_closed | total_pnl | avg_pnl | win_rate |"
     )
     lines.append(
-        "|---:|---|---|---|---:|---:|---:|---:|---:|"
+        "|---:|---|---|---|---:|---:|---:|---:|---:|---:|"
     )
     for p in pairs:
         for r in (p.signal_close, p.next_bar_open):
@@ -223,8 +287,8 @@ def _format_markdown(pairs: list[StrategyAB], days: int) -> str:
                 continue
             lines.append(
                 f"| {p.strategy_id} | {p.winner_name or '-'} | {p.instrument_id or '-'} "
-                f"| {r.mode} | {r.n_fills} | {r.total_pnl:.2f} | {r.avg_pnl:.2f} "
-                f"| {r.win_rate:.3f} | {r.avg_fill_minus_estimate:.4f} |"
+                f"| {r.mode} | {r.n_fills} | {r.avg_fill_price:.4f} | {r.n_closed} "
+                f"| {r.total_pnl:.2f} | {r.avg_pnl:.2f} | {r.win_rate:.3f} |"
             )
 
     lines.append("")
@@ -238,15 +302,27 @@ def _format_markdown(pairs: list[StrategyAB], days: int) -> str:
                 f"| {p.strategy_id} | {p.winner_name or '-'} | n/a | n/a | n/a |"
             )
             continue
+        fp = p.fill_price_delta_ticks
+        fp_str = f"{fp:.3f}" if fp is not None else "n/a"
         lines.append(
             f"| {p.strategy_id} | {p.winner_name or '-'} | "
             f"{p.pnl_delta:.2f} | {p.win_rate_delta:.3f} | "
-            f"{p.fill_price_delta_ticks:.3f} |"
+            f"{fp_str} |"
         )
     lines.append("")
     lines.append(
-        "_n/a deltas: only one mode has fills in this window. Flip a bench seat "
-        "via DB UPDATE and wait for fills before re-running._"
+        "_n/a deltas: only one mode has fills (or closed positions) in this "
+        "window. Flip a bench seat via DB UPDATE and wait for fills before "
+        "re-running. `fill_price_delta_ticks=n/a` separately means tick_size "
+        "is unknown or one cohort has zero fills._"
+    )
+    lines.append("")
+    lines.append(
+        "**Known limitation:** A/B attribution joins to the CURRENT value of "
+        "`live_strategies.entry_timing_mode`. A mid-window operator flip will "
+        "re-attribute historical fills. Persisting the executed mode per fill "
+        "is tracked in a follow-up issue and must land before any production "
+        "strategy is flipped to `next_bar_open`."
     )
     lines.append("")
     return "\n".join(lines) + "\n"
