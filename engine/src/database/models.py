@@ -503,6 +503,19 @@ class LiveStrategyModel(Base):
     last_signal_time: Mapped[Optional[datetime]] = mapped_column(DateTime)
     last_trade_date: Mapped[Optional[DateObj]] = mapped_column(Date)
 
+    # V4.1.44 (issue #313): Per-strategy entry-timing A/B flag.
+    # 'signal_close' (DEFAULT) preserves V4.1.43 behavior verbatim — order
+    # submitted at the signal bar's close. 'next_bar_open' defers the order
+    # until the next bar prints in the live md_feed, matching backtest
+    # semantics (engine/src/backtest/vectorized.py:185 enters at next bar's
+    # open). Migration scripts/migrate_v4-1-44_entry_timing_mode.sql guards
+    # the column with NOT NULL + CHECK (entry_timing_mode IN
+    # ('signal_close', 'next_bar_open')) so a NULL or unknown value can never
+    # reach the executor's branch.
+    entry_timing_mode: Mapped[str] = mapped_column(
+        String, nullable=False, server_default="signal_close", default="signal_close"
+    )
+
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

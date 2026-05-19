@@ -173,6 +173,18 @@ class LiveStrategy:
     # in _check_bulenox_news_lockout to decide whether to suppress entries.
     follower_firms: list[str] = field(default_factory=list)
 
+    # V4.1.44 (issue #313): Per-strategy entry-timing A/B flag.
+    # 'signal_close' (DEFAULT) — V4.1.43 behavior verbatim, market order
+    # submitted on the signal bar's close.
+    # 'next_bar_open' — order is deferred until the next bar prints in the
+    # live md_feed; the deferred dispatch fires from
+    # StrategyExecutor._process_pending_next_bar_entries on the tick after
+    # the next bar's close is observed. Default value is 'signal_close' so
+    # any defensively-constructed in-memory LiveStrategy (tests, future
+    # refactors) inherits legacy semantics. DB-side NOT NULL + CHECK
+    # constraint (migration v4-1-44) is the canonical guarantee.
+    entry_timing_mode: str = "signal_close"
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -242,6 +254,25 @@ class StrategyExecutor:
         self._pending_orders: list[dict] = []  # Orders waiting for fill confirmation
         self._last_fill_check: float = 0.0
         self._fill_check_interval: float = 5.0  # Check every 5 seconds (V4.1.2: reduced from 10s)
+
+        # V4.1.44 (issue #313): Pending deferred entries for next_bar_open mode.
+        # Keyed by strategy.id (one pending entry per strategy at a time — the
+        # signal-bar dedup at line 1097 already guarantees only one pending
+        # signal per bar; a second signal on a fresh bar would replace any
+        # older pending record, which is what we want because a strategy
+        # re-firing means a stronger fresh signal). Each value is a dict:
+        #   {
+        #     "strategy": LiveStrategy,
+        #     "signal": dict (the original signal payload),
+        #     "bar_close_ts": str | datetime (the signal bar's close time),
+        #     "registered_at": datetime (UTC),
+        #     "timeout_at": float (monotonic clock deadline; absolute drop
+        #       after this — NO fallback to signal_close, the signal is
+        #       discarded with an entry_deferred_timed_out log line).
+        #   }
+        # Cleared per-tick by _process_pending_next_bar_entries when either
+        # the next bar prints or the timeout elapses.
+        self._pending_next_bar_entries: dict[int, dict] = {}
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
@@ -316,6 +347,12 @@ class StrategyExecutor:
                            ls.total_pnl, ls.last_signal_time, ls.last_trade_date, i.point_value,
                            i.tick_value, st.name as strategy_name,
                            ls.orphan_quarantined_at,
+                           -- V4.1.44 (issue #313): per-strategy entry-timing A/B flag.
+                           -- DB column is TEXT NOT NULL DEFAULT 'signal_close' with a CHECK
+                           -- constraint enforcing IN ('signal_close', 'next_bar_open').
+                           -- Hydrated into LiveStrategy.entry_timing_mode below; the
+                           -- executor branches on it inside execute_signal.
+                           ls.entry_timing_mode,
                            -- V4.1.28 (issue #102): list of copy-trade follower account_names
                            -- for this sim master. status filter excludes 'blown' / 'paid_out' /
                            -- 'closed' rows so retired accounts don't trigger divergence alerts.
@@ -441,6 +478,13 @@ class StrategyExecutor:
                 follower_firms=[
                     f.lower() for f in (row.follower_firms or []) if f
                 ],
+                # V4.1.44 (issue #313): A/B flag hydrated from DB. The CHECK
+                # constraint guarantees the value is one of the two known modes;
+                # the `or "signal_close"` is defense-in-depth against an
+                # unexpected NULL slipping past the NOT NULL constraint (only
+                # possible during a partial-migration rollout — fail SAFE to the
+                # legacy behavior, never to next_bar_open).
+                entry_timing_mode=(row.entry_timing_mode or "signal_close"),
             )
 
             if strat.follower_accounts:
@@ -556,6 +600,12 @@ class StrategyExecutor:
             s.session.end_time if s.session else _default_end,
             ",".join(s.session.trading_days) if s.session else _default_days,
             s.orphan_quarantined_at is not None,
+            # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so an
+            # operator flip via DB UPDATE picks up within the 60s reload tick
+            # instead of waiting for an executor restart. Without this entry
+            # the in-memory mode stays stale and the A/B report starts lying
+            # from minute zero of the first flip.
+            getattr(s, "entry_timing_mode", "signal_close") or "signal_close",
         )
 
     async def _maybe_reload_strategies(self) -> None:
@@ -567,7 +617,7 @@ class StrategyExecutor:
                 text("""
                     SELECT ls.id, ls.daily_loss_limit, ls.max_drawdown, ls.contract_size,
                            ls.max_positions, ls.session_start, ls.session_end, ls.trading_days,
-                           ls.orphan_quarantined_at
+                           ls.orphan_quarantined_at, ls.entry_timing_mode
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
@@ -612,6 +662,11 @@ class StrategyExecutor:
                 # writes orphan_quarantined_at = NULL) actually triggers a reload
                 # within 60s instead of waiting for an executor restart.
                 row.orphan_quarantined_at is not None,
+                # V4.1.44 (issue #313 / #316 CATO-R2): include the A/B flag so
+                # an operator UPDATE flips the in-memory strategy mode within
+                # the next 60s reload tick. Order matches
+                # _strategy_field_fingerprint above so equality compares.
+                row.entry_timing_mode or "signal_close",
             )
             if db_fp != self._strategy_field_fingerprint(s):
                 diverged.append(row.id)
@@ -1087,14 +1142,235 @@ class StrategyExecutor:
         return None
 
     async def execute_signal(self, strategy: LiveStrategy, signal: dict) -> None:
-        """Execute a trading signal via the selected broker."""
-        action = signal["action"]
+        """Execute a trading signal via the selected broker.
 
+        V4.1.44 (issue #313): Per-strategy A/B branch on strategy.entry_timing_mode.
+
+          'signal_close' (DEFAULT) — preserves V4.1.43 behavior verbatim: pop the
+          signal's _bar_time for dedup, then synchronously call _send_order_now.
+
+          'next_bar_open' — defer the broker dispatch until the next bar prints
+          in the live md_feed. Registers a pending entry record keyed by
+          strategy.id; _process_pending_next_bar_entries (called once per
+          executor tick) probes md_feed.get_bars() each tick and fires the
+          deferred dispatch once the next bar's close timestamp exceeds the
+          signal bar's close timestamp. Times out at base_timeframe * 1.5 with
+          NO fallback to signal_close — the signal is dropped with an
+          entry_deferred_timed_out log marker.
+        """
         # V4.1.12: Record signal bar time for deduplication BEFORE placing order.
         # This prevents re-entry on the same signal bar if the SL exits in seconds.
         bar_time = signal.pop("_bar_time", None)
         if bar_time is not None:
             strategy._last_entry_bar_time = bar_time
+
+        # V4.1.44 (issue #313): A/B branch.
+        mode = getattr(strategy, "entry_timing_mode", "signal_close") or "signal_close"
+        if mode == "next_bar_open":
+            self._register_pending_next_bar_entry(strategy, signal, bar_time)
+            return
+
+        # mode == 'signal_close' (DEFAULT) — synchronous dispatch.
+        # Anti-criterion ISC-24: if mode is somehow neither 'signal_close' nor
+        # 'next_bar_open' (DB CHECK constraint should make this impossible, but
+        # defense-in-depth matters in real-money code), we fall through to the
+        # legacy synchronous path. We do NOT silently treat an unknown mode as
+        # next_bar_open (which would be the dangerous direction — it would defer
+        # a real-money order on a flag value the operator never set).
+        await self._send_order_now(strategy, signal, mode="signal_close")
+
+    def _register_pending_next_bar_entry(
+        self,
+        strategy: "LiveStrategy",
+        signal: dict,
+        bar_time: object,
+    ) -> None:
+        """V4.1.44 (issue #313): Register a deferred-entry record for next_bar_open mode.
+
+        Called from execute_signal on the signal bar's close. Stores the
+        signal in self._pending_next_bar_entries keyed by strategy.id; the
+        actual broker dispatch fires from _process_pending_next_bar_entries
+        on the tick after the next bar prints in md_feed.
+
+        Timeout = base_timeframe seconds * 1.5. If the next bar fails to print
+        within that window, the pending entry is dropped (ISC-23: NO fallback
+        to signal_close on timeout).
+        """
+        from datetime import timezone as _timezone
+        import time as _time
+
+        # Compute timeout from base_timeframe. Matches the cooldown _tf_secs
+        # table in the run() loop so a 5m strategy gets 7.5min, a 1m strategy
+        # gets 90s, a 15m strategy gets 22.5min — generous enough that a
+        # transient md_feed stall doesn't drop signals, tight enough that a
+        # stuck mode doesn't silently accumulate stale pending entries.
+        _tf_secs = {
+            "1m": 60, "2m": 120, "5m": 300, "10m": 600,
+            "15m": 900, "30m": 1800, "60m": 3600,
+        }
+        base_tf = strategy.parameters.get("base_timeframe", "1m")
+        timeout_seconds = _tf_secs.get(base_tf, 60) * 1.5
+
+        now_utc = datetime.now(_timezone.utc)
+        pending = {
+            "strategy": strategy,
+            "signal": dict(signal),  # defensive copy — caller may mutate
+            "bar_close_ts": bar_time,
+            "registered_at": now_utc,
+            # Monotonic-clock deadline for the timeout path. We use
+            # time.monotonic() (not wall-clock) so a system clock jump
+            # cannot cause an early-drop or stuck-pending entry.
+            "timeout_at_monotonic": _time.monotonic() + timeout_seconds,
+            "timeout_seconds": timeout_seconds,
+        }
+        # Replace any older pending entry for the same strategy (a fresh signal
+        # on a newer bar supersedes a stale one).
+        self._pending_next_bar_entries[strategy.id] = pending
+
+        log.info(
+            "entry_deferred_registered: strategy_id=%d bar_close_ts=%s mode=next_bar_open "
+            "base_tf=%s timeout_s=%.1f instrument=%s action=%s",
+            strategy.id, bar_time, base_tf, timeout_seconds,
+            strategy.instrument_id, signal.get("action", "<unknown>"),
+        )
+
+    async def _process_pending_next_bar_entries(self) -> None:
+        """V4.1.44 (issue #313): Tick handler for deferred-entry dispatch.
+
+        Called once per executor tick from run(). For each strategy with a
+        pending entry:
+
+          (1) Probe self.md_feed.get_bars(strategy.instrument_id, limit=1)
+              for the most recent bar's timestamp.
+
+          (2) If that timestamp is strictly greater than the pending entry's
+              bar_close_ts → the next bar has printed. Pop, log
+              entry_deferred_fired, dispatch via _send_order_now with
+              mode='next_bar_open' (which gates off the sl_bar_overlap_observed
+              log; that diagnostic is signal_close-only by design).
+
+          (3) Else if time.monotonic() > timeout_at_monotonic → drop with
+              entry_deferred_timed_out. NO fallback. Caller-visible behavior is
+              "the strategy did not fire" — same as if a risk gate had blocked
+              it. This is ISC-23 / ISC-26 (no sleep, no silent fallback).
+
+        Iterates a snapshot of keys so a concurrent mutation (e.g., a fresh
+        signal during dispatch) can't break the loop.
+        """
+        if not self._pending_next_bar_entries:
+            return
+
+        from datetime import timezone as _timezone
+        import time as _time
+        import pandas as _pd
+
+        now_mono = _time.monotonic()
+        now_utc = datetime.now(_timezone.utc)
+
+        for strategy_id in list(self._pending_next_bar_entries.keys()):
+            pending = self._pending_next_bar_entries.get(strategy_id)
+            if pending is None:
+                continue
+
+            strategy: "LiveStrategy" = pending["strategy"]
+            signal: dict = pending["signal"]
+            signal_bar_close_ts = pending["bar_close_ts"]
+
+            # Timeout check first — if the next bar never printed, drop the
+            # signal regardless of any subsequent bar that might arrive.
+            if now_mono > pending["timeout_at_monotonic"]:
+                self._pending_next_bar_entries.pop(strategy_id, None)
+                log.warning(
+                    "entry_deferred_timed_out: strategy_id=%d bar_close_ts=%s "
+                    "reason=next_bar_did_not_print timeout_s=%.1f instrument=%s action=%s",
+                    strategy_id, signal_bar_close_ts, pending["timeout_seconds"],
+                    strategy.instrument_id, signal.get("action", "<unknown>"),
+                )
+                continue
+
+            # Probe the live md_feed for the most recent bar's timestamp.
+            try:
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            except Exception as e:
+                # md_feed transient failure — do NOT drop the pending entry,
+                # the timeout path will eventually catch a persistent failure.
+                log.debug(
+                    "entry_deferred_bar_probe_failed: strategy_id=%d err=%s",
+                    strategy_id, str(e),
+                )
+                continue
+
+            if bars is None or getattr(bars, "empty", True):
+                continue
+
+            # Latest bar's index value is the bar-close timestamp in
+            # md_feed's convention (matches the bar_time string emitted by
+            # generate_signal at line ~1020).
+            try:
+                latest_idx = bars.index[-1]
+                latest_ts = _pd.Timestamp(latest_idx)
+                signal_ts = _pd.Timestamp(signal_bar_close_ts)
+                # Normalize tz so the comparison is well-defined (matches
+                # the V4.1.12 dedup normalization at line ~1050).
+                if latest_ts.tzinfo is not None and signal_ts.tzinfo is None:
+                    latest_ts = latest_ts.tz_localize(None)
+                elif latest_ts.tzinfo is None and signal_ts.tzinfo is not None:
+                    signal_ts = signal_ts.tz_localize(None)
+            except Exception as e:
+                log.debug(
+                    "entry_deferred_ts_parse_failed: strategy_id=%d err=%s",
+                    strategy_id, str(e),
+                )
+                continue
+
+            if latest_ts > signal_ts:
+                # The next bar has printed. Pop, log, dispatch.
+                self._pending_next_bar_entries.pop(strategy_id, None)
+                log.info(
+                    "entry_deferred_fired: strategy_id=%d bar_close_ts=%s "
+                    "dispatched_at=%s next_bar_ts=%s instrument=%s action=%s",
+                    strategy_id, signal_bar_close_ts, now_utc.isoformat(),
+                    latest_ts, strategy.instrument_id,
+                    signal.get("action", "<unknown>"),
+                )
+                # Re-inject _bar_time for downstream _record_order audit trails
+                # (the synchronous path popped it before the dispatcher branch).
+                signal_for_dispatch = dict(signal)
+                if "_bar_time" not in signal_for_dispatch and signal_bar_close_ts is not None:
+                    signal_for_dispatch["_bar_time"] = signal_bar_close_ts
+                try:
+                    await self._send_order_now(
+                        strategy, signal_for_dispatch, mode="next_bar_open"
+                    )
+                except Exception as e:
+                    # _send_order_now mirrors the original execute_signal body
+                    # and contains its own broker-error handling. A bare
+                    # exception escaping here would only come from a defect.
+                    log.error(
+                        "entry_deferred_dispatch_error: strategy_id=%d err=%s",
+                        strategy_id, str(e),
+                    )
+
+    async def _send_order_now(
+        self,
+        strategy: "LiveStrategy",
+        signal: dict,
+        mode: str = "signal_close",
+    ) -> None:
+        """V4.1.44 (issue #313): Synchronous broker dispatch.
+
+        This is the body of the legacy execute_signal — broker-call + state
+        save + Telegram notify. Factored out so both 'signal_close' (the
+        legacy path, called directly from execute_signal) and 'next_bar_open'
+        (called from _process_pending_next_bar_entries after the next bar
+        prints) hit identical broker-dispatch logic.
+
+        Only one path differs across modes: the V4.1.43 sl_bar_overlap_observed
+        observability log is signal_close-only (ISC-13). Under next_bar_open
+        the entry-bar is the bar AFTER the signal bar, so the overlap concept
+        is undefined for that mode — the log block is gated off.
+        """
+        action = signal["action"]
 
         # V4.0.4: Use translated quantity if available (fractional → mini)
         quantity = strategy.live_quantity or int(strategy.contract_size)
@@ -1111,9 +1387,9 @@ class StrategyExecutor:
         instrument = strategy.live_instrument_id or strategy.instrument_id
 
         log.info(
-            "executing_signal: strategy_id=%d instrument=%s action=%s quantity=%d tp_ticks=%d sl_ticks=%d reason=%s broker=%s",
+            "executing_signal: strategy_id=%d instrument=%s action=%s quantity=%d tp_ticks=%d sl_ticks=%d reason=%s broker=%s mode=%s",
             strategy.id, instrument, action, quantity, tp_ticks, sl_ticks,
-            signal["reason"], self.broker,
+            signal["reason"], self.broker, mode,
         )
 
         # Capture send-time and entry-price estimate (latest IBKR bar close).
@@ -1140,7 +1416,14 @@ class StrategyExecutor:
         # expected). We now log the overlap for audit and let the trade proceed; the
         # bracket OCO order handles the immediate-SL case the same way backtest's
         # exit-on-entry-bar logic does.
-        if sl_ticks > 0 and entry_price is not None and _bars is not None and not _bars.empty:
+        #
+        # V4.1.44 (issue #313, ISC-13): This block is signal_close-only. Under
+        # next_bar_open the entry bar is the bar AFTER the signal bar — the
+        # "overlap" semantic from V4.1.43 ("signal bar's range swept SL") does
+        # not apply, because we are NOT entering on the signal bar anymore.
+        # Gating prevents a misleading log line that would attribute the
+        # overlap to the wrong bar.
+        if mode == "signal_close" and sl_ticks > 0 and entry_price is not None and _bars is not None and not _bars.empty:
             _bar_high = float(_bars.iloc[-1]["High"])
             _bar_low  = float(_bars.iloc[-1]["Low"])
             _sl_dist  = sl_ticks * strategy.tick_size
@@ -5089,6 +5372,22 @@ class StrategyExecutor:
                             )
                         finally:
                             self._flatten_pending.discard(_s.id)
+
+                # V4.1.44 (issue #313): Tick handler for deferred-entry dispatch.
+                # Fires BEFORE the signal-evaluation loop so the next bar's
+                # presence is checked promptly: a deferred entry registered on
+                # tick T (signal bar close) can fire as early as the first tick
+                # AFTER the next bar appears in md_feed — typically the very
+                # next executor tick (1s cadence) after the bar's wall-clock
+                # close. Calls _send_order_now internally; errors there are
+                # logged but do not break the surrounding tick — the legacy
+                # signal-evaluation loop below still runs for every strategy.
+                try:
+                    await self._process_pending_next_bar_entries()
+                except Exception as _e:
+                    log.error(
+                        "process_pending_next_bar_entries_error: error=%s", str(_e),
+                    )
 
                 for strategy in self.strategies:
                     # Check session
