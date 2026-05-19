@@ -115,11 +115,16 @@ REPORT_DIR="${PMAUDIT_REPORT_DIR:-$HOME/.claude/PAI/MEMORY/REPORTS/post-market}"
 REPORT_PATH="$REPORT_DIR/$AUDIT_DATE.md"
 
 # Default ssh/gh/telegram commands. Test harness overrides these via env vars.
-PMAUDIT_AUDIT_CMD_DEFAULT="ssh dora \"bash ~/live/ralph-trades-v3/scripts/run_full_post_market_audit.sh $AUDIT_DATE\""
+# IMPORTANT: each *_CMD value must be whitespace-tokenizable into argv form
+# (no embedded quoted args). `read -ra` splits on whitespace and treats quotes
+# as literal characters — `ssh dora "bash foo.sh"` would yield broken tokens.
+# This is the post-#307 convention; the eval-reparse hazard #305 closed is the
+# same pattern we're locking out here.
+PMAUDIT_AUDIT_CMD_DEFAULT="ssh dora bash ~/live/ralph-trades-v3/scripts/run_full_post_market_audit.sh $AUDIT_DATE"
 PMAUDIT_AUDIT_CMD="${PMAUDIT_AUDIT_CMD:-$PMAUDIT_AUDIT_CMD_DEFAULT}"
 PMAUDIT_GH_CMD="${PMAUDIT_GH_CMD:-gh}"
 PMAUDIT_TELEGRAM_CMD="${PMAUDIT_TELEGRAM_CMD:-bash $SCRIPT_DIR/send_post_market_telegram.sh}"
-PMAUDIT_LOG_CMD_DEFAULT="ssh dora \"bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh\""
+PMAUDIT_LOG_CMD_DEFAULT="ssh dora bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh"
 PMAUDIT_LOG_CMD="${PMAUDIT_LOG_CMD:-$PMAUDIT_LOG_CMD_DEFAULT}"
 
 # DB probe command. Receives SQL on stdin, returns two integers separated
@@ -150,7 +155,17 @@ abort() {
 # Step 1 — Run the audit on dora, capture full stdout
 # ────────────────────────────────────────────────────────────────────────
 log "step1: running audit on dora for $AUDIT_DATE"
-AUDIT_OUTPUT="$(eval "$PMAUDIT_AUDIT_CMD" 2>&1)" || {
+
+# Invoke audit command as argv — no eval reparse. `read -ra` splits
+# PMAUDIT_AUDIT_CMD on whitespace into a token array. Pre-#307 the script
+# eval'd `$PMAUDIT_AUDIT_CMD`, which silently re-interpreted any embedded
+# `;`, `(`, backtick, or single-quote in the constructed string (same
+# class of bug #305 fixed for DB_CMD). Default tokens form a clean
+# ssh-to-dora invocation; tests substitute `bash $TMPDIR/mock_audit.sh`.
+read -ra AUDIT_CMD_ARRAY <<<"$PMAUDIT_AUDIT_CMD"
+[[ ${#AUDIT_CMD_ARRAY[@]} -gt 0 ]] || abort "PMAUDIT_AUDIT_CMD is empty — refusing to silently fall through audit step"
+
+AUDIT_OUTPUT="$("${AUDIT_CMD_ARRAY[@]}" 2>&1)" || {
   AUDIT_EXIT=$?
   log "audit script exited $AUDIT_EXIT; output below"
   printf '%s\n' "$AUDIT_OUTPUT" >&2
@@ -560,6 +575,13 @@ fi
 # ────────────────────────────────────────────────────────────────────────
 # Step 8 — Telegram notification (uses the existing wrapper).
 # ────────────────────────────────────────────────────────────────────────
+# Tokenize PMAUDIT_TELEGRAM_CMD once for reuse — the verdict send and the
+# anti-regression MEMORY-MISSING alert both invoke it. Same argv-array
+# pattern as AUDIT_CMD / DB_CMD: args pass verbatim, no eval reparse on
+# `;`, `(`, backtick, or single-quote.
+read -ra TG_CMD_ARRAY <<<"$PMAUDIT_TELEGRAM_CMD"
+[[ ${#TG_CMD_ARRAY[@]} -gt 0 ]] || abort "PMAUDIT_TELEGRAM_CMD is empty — refusing to silently swallow Telegram alerts"
+
 TELEGRAM_SENT=false
 if [[ "$DRY_RUN" != "1" ]]; then
   log "step8: sending Telegram notification ($VERDICT)"
@@ -567,7 +589,7 @@ if [[ "$DRY_RUN" != "1" ]]; then
   TELEGRAM_ISSUES="$ISSUE_LIST"
   [[ -z "$TELEGRAM_ISSUES" ]] && TELEGRAM_ISSUES="none"
 
-  if eval "$PMAUDIT_TELEGRAM_CMD \"$VERDICT\" \"$BUG_COUNT\" \"$TELEGRAM_ISSUES\" \"$STRATEGY_COUNT\" \"$TRADE_COUNT\" \"$AUDIT_DATE\"" 1>&2; then
+  if "${TG_CMD_ARRAY[@]}" "$VERDICT" "$BUG_COUNT" "$TELEGRAM_ISSUES" "$STRATEGY_COUNT" "$TRADE_COUNT" "$AUDIT_DATE" 1>&2; then
     TELEGRAM_SENT=true
   else
     log "WARN: Telegram send failed; continuing (verdict is durable in MEMORY + JSONL)"
@@ -581,7 +603,7 @@ fi
 # observable instead of repeating today's "lastStatus=ok but no report" trap.
 if [[ "$REPORT_LANDED" != "true" && "$DRY_RUN" != "1" ]]; then
   log "issuing missing-MEMORY-report alert via Telegram (anti-regression for #93)"
-  eval "$PMAUDIT_TELEGRAM_CMD FAIL 999 'MEMORY-MISSING-ALERT' $STRATEGY_COUNT $TRADE_COUNT $AUDIT_DATE" 1>&2 || true
+  "${TG_CMD_ARRAY[@]}" FAIL 999 MEMORY-MISSING-ALERT "$STRATEGY_COUNT" "$TRADE_COUNT" "$AUDIT_DATE" 1>&2 || true
 fi
 
 # ────────────────────────────────────────────────────────────────────────
@@ -600,7 +622,23 @@ if [[ "$DRY_RUN" != "1" ]]; then
   JSONL_SUMMARY="$BUG_COUNT execution bug(s); $STRATEGY_COUNT strategies, $TRADE_COUNT trades; pipeline=preExec"
   JSONL_ISSUES="$ISSUE_LIST"
 
-  if eval "$PMAUDIT_LOG_CMD post_market $INVOKED_BY $JSONL_RESULT '$JSONL_SUMMARY' '$JSONL_ISSUES' '' '$AUDIT_STARTED_AT'" 1>&2; then
+  # Tokenize PMAUDIT_LOG_CMD into argv form — no eval reparse. JSONL_SUMMARY
+  # contains `(s)` and `;`; under the pre-#307 eval form bash re-evaluated
+  # those (the `(` opening a subshell, `;` ending the statement) and could
+  # silently break the call if the format ever shifted. The argv pattern
+  # passes each value as a single token regardless of contents.
+  #
+  # NOTE on ssh-side flattening: PMAUDIT_LOG_CMD_DEFAULT goes through ssh,
+  # which still joins remote argv with spaces — so a multi-word JSONL_SUMMARY
+  # arrives at log_audit_run.sh fragmented today (pre-existing behavior, not
+  # introduced here). The eval form had the same ssh-flattening since the
+  # single-quote layer evaporates at the bash→ssh boundary. Filing a
+  # follow-up for ssh-side %q quoting; out of scope for #307 which only
+  # closes the eval surface.
+  read -ra LOG_CMD_ARRAY <<<"$PMAUDIT_LOG_CMD"
+  [[ ${#LOG_CMD_ARRAY[@]} -gt 0 ]] || abort "PMAUDIT_LOG_CMD is empty — refusing to silently skip audit JSONL log"
+
+  if "${LOG_CMD_ARRAY[@]}" post_market "$INVOKED_BY" "$JSONL_RESULT" "$JSONL_SUMMARY" "$JSONL_ISSUES" "" "$AUDIT_STARTED_AT" 1>&2; then
     JSONL_LOGGED=true
   else
     log "WARN: JSONL audit log write failed; the reverse-check cron will fire"
