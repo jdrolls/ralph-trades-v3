@@ -1654,6 +1654,7 @@ def write_signal_parity_jsonl(
 def send_hard_telegram_alert(
     findings: list[dict],
     target_date,
+    transport=None,
 ) -> bool:
     """Fire a HARD Telegram alert for unexplained Category I findings.
 
@@ -1661,6 +1662,11 @@ def send_hard_telegram_alert(
     Telegram POST returns non-2xx so silent suppression of HARD alerts
     can't accumulate (feedback_curl_silent_telegram_failure.md). Returns
     True iff Telegram acknowledged the message (HTTP 200).
+
+    `transport` is the urllib.request.urlopen seam (#315 HIGH 7). Tests
+    pass a stub; production passes None and we use the real urlopen.
+    Signature: `transport(request, timeout=...) -> response`. The
+    response object must support .status (int) and .read(int) (bytes).
     """
     hard = [f for f in findings if f["subkind"] == "expected_but_not_emitted"]
     if not hard:
@@ -1702,8 +1708,10 @@ def send_hard_telegram_alert(
             "text": text_body,
         }).encode()
         req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            status = resp.status
+        if transport is None:
+            transport = urllib.request.urlopen
+        with transport(req, timeout=15) as resp:
+            status = getattr(resp, "status", None)
             body = resp.read(2048).decode("utf-8", errors="replace")
         if status == 200:
             return True
