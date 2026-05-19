@@ -237,8 +237,109 @@ def load_live_data(db, target_date):
     return strats, positions, orders
 
 
-def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val):
-    """Classify the divergence into categories A-H (requires backtest signals)."""
+def _ts_naive(value):
+    """Return pandas Timestamp, dropped to tz-naive for comparison."""
+    ts = pd.Timestamp(value)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(None) if hasattr(ts, "tz_convert") else ts.tz_localize(None)
+    return ts
+
+
+def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs):
+    """Greedy 1:1 BT → live mapping within timing tolerance.
+
+    Used by the B_DATA_SOURCE_DRIFT branch in classify_divergence (#308).
+    Returns four sets: (mapped_bt_idx, mapped_live_idx, unmapped_bt_idx, unmapped_live_idx).
+    """
+    entries = bt_entries or []
+    mapped_bt = set()
+    mapped_live = set()
+    for i, bt in enumerate(entries):
+        bt_ts = _ts_naive(bt["time"])
+        best_j = None
+        best_dt = None
+        for j, lt in enumerate(live_trades):
+            if j in mapped_live:
+                continue
+            lt_ts = _ts_naive(lt["opened_at"])
+            dt = abs((bt_ts - lt_ts).total_seconds())
+            if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
+                best_j = j
+                best_dt = dt
+        if best_j is not None:
+            mapped_bt.add(i)
+            mapped_live.add(best_j)
+
+    bt_count = len(entries)
+    live_count = len(live_trades)
+    unmapped_bt = {i for i in range(bt_count) if i not in mapped_bt}
+    unmapped_live = {j for j in range(live_count) if j not in mapped_live}
+    return mapped_bt, mapped_live, unmapped_bt, unmapped_live
+
+
+def count_unmatched_bt_entries(bt_entries, live_trades, timing_tolerance_secs):
+    """Number of BT entries with no live trade within timing_tolerance_secs (#308)."""
+    _, _, unmapped_bt, _ = _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs)
+    return len(unmapped_bt)
+
+
+def check_extras_clustered_on_single_bar(
+    live_trades, bt_entries, timing_tolerance_secs, bar_seconds
+):
+    """True iff the 'extras' (unmapped live trades) share a single bar window (#308).
+
+    Clustered extras = the classic dedup-failure signature: one signal bar
+    triggered N entries within ~90s of each other (#43 + V4.1.12 history).
+    Distributed extras = different bars fired in live but not in BT, i.e.
+    data-source drift between the live IBKR feed and the BT parquet cache.
+
+    Returns False when there are 0 or 1 extras (insufficient evidence to
+    label as a cluster) — those are routed through the unmapped_bt /
+    dedup-log gates instead.
+    """
+    _, _, _, unmapped_live = _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs)
+    if len(unmapped_live) <= 1:
+        return False
+    if bar_seconds <= 0:
+        return False
+
+    bar_buckets = set()
+    for j in unmapped_live:
+        lt_ts = _ts_naive(live_trades[j]["opened_at"])
+        bar_idx = int(lt_ts.timestamp() // bar_seconds)
+        bar_buckets.add(bar_idx)
+    return len(bar_buckets) == 1
+
+
+def check_dedup_log_for_strategy(strategy_id, log_info):
+    """True iff the executor emitted a signal_bar_dedup_skip for this strategy (#308)."""
+    if not log_info:
+        return False
+    return strategy_id in log_info.get("dedup_skip_strategy_ids", set())
+
+
+def _strategy_id_of(strategy):
+    """Extract the strategy ID from the strategy row (SQLAlchemy Row or tuple)."""
+    if hasattr(strategy, "id"):
+        try:
+            return int(getattr(strategy, "id"))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return int(strategy[0])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None):
+    """Classify the divergence into categories A-H (requires backtest signals).
+
+    `log_info` (optional, #308): the parse_executor_logs() result. When
+    passed, the F_BUG_EXTRA_TRADES branch consults dedup_skip_strategy_ids
+    to distinguish data-source drift (`B_DATA_SOURCE_DRIFT`) from an
+    actual executor bug. When `log_info` is None (legacy callers, unit
+    tests without log fixtures), behavior is unchanged.
+    """
     bt_count = len(bt_entries) if bt_entries else 0
     live_count = len(live_trades)
 
@@ -283,9 +384,50 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
             return "F_BUG_DIRECTION_MISMATCH", f"{mismatches} direction mismatches mid-session"
         return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing drift)"
 
-    # Live > BT significantly (possible dedup issue)
+    # Live > BT significantly — distinguish data-source drift from executor bug (#308).
+    #
+    # B_DATA_SOURCE_DRIFT (NOT an executor bug): live IBKR feed produced
+    # crossovers that BT's parquet cache missed. Three conjunctive checks:
+    #   1. Every BT entry maps to a live entry within timing tolerance
+    #      (i.e., live didn't miss any BT signal; live just has extras)
+    #   2. The extras are NOT clustered on a single bar (clustering = dedup
+    #      failure signature; one bar firing N entries within seconds)
+    #   3. This strategy did NOT log a signal_bar_dedup_skip (per-strategy,
+    #      from the executor log via parse_executor_logs)
+    #
+    # If any of those fail, this remains F_BUG_EXTRA_TRADES — the existing
+    # executor-bug classification. The anti-criterion in #308 is that the
+    # new branch must not mask real dedup failures; the three checks plus
+    # the F_BUG fallback enforce that explicitly.
     if live_count > bt_count + 2:
-        return "F_BUG_EXTRA_TRADES", f"Live={live_count} > BT={bt_count} (dedup failure?)"
+        bar_seconds = tf_minutes_val * 60
+        bt_unmatched = count_unmatched_bt_entries(
+            bt_entries, live_trades, timing_tolerance_secs
+        )
+        extras_clustered = check_extras_clustered_on_single_bar(
+            live_trades, bt_entries, timing_tolerance_secs, bar_seconds
+        )
+        strategy_id = _strategy_id_of(strategy)
+        dedup_misfired_for_strategy = (
+            strategy_id is not None
+            and check_dedup_log_for_strategy(strategy_id, log_info)
+        )
+
+        if bt_unmatched == 0 and not extras_clustered and not dedup_misfired_for_strategy:
+            return "B_DATA_SOURCE_DRIFT", (
+                f"Live={live_count} > BT={bt_count} but all BT entries mapped to live "
+                f"({live_count - bt_count} extras likely from data-feed drift, not executor bug)"
+            )
+
+        reasons = []
+        if bt_unmatched > 0:
+            reasons.append(f"{bt_unmatched} unmapped BT")
+        if extras_clustered:
+            reasons.append("extras clustered on single bar")
+        if dedup_misfired_for_strategy:
+            reasons.append("dedup misfired this strategy")
+        reason_str = "; ".join(reasons) if reasons else "dedup failure?"
+        return "F_BUG_EXTRA_TRADES", f"Live={live_count} > BT={bt_count} ({reason_str})"
 
     # BT > Live, not grid-like
     if bt_count > live_count:
@@ -344,6 +486,11 @@ def parse_executor_logs(ssh_date_str):
         "risk_block_breakdown": [],
         "order_rejected": [],
         "signal_bar_dedup_skip": 0,
+        # Per-strategy dedup-misfire IDs. The classifier's
+        # B_DATA_SOURCE_DRIFT branch (#308) needs to distinguish "this
+        # strategy had a dedup skip" from "some other strategy in the
+        # session had one" — the global count above is too coarse.
+        "dedup_skip_strategy_ids": set(),
         "ibkr_stale_bars_detected": 0,
         "session_close_flattening": 0,
         "post_session_sweep_flattening": 0,
@@ -376,6 +523,9 @@ def parse_executor_logs(ssh_date_str):
                 patterns["order_rejected"].append(line)
             elif "signal_bar_dedup_skip" in line:
                 patterns["signal_bar_dedup_skip"] += 1
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["dedup_skip_strategy_ids"].add(int(m.group(1)))
             elif "ibkr_stale_bars_detected" in line:
                 patterns["ibkr_stale_bars_detected"] += 1
             elif "session_close_flattening" in line:
@@ -1157,7 +1307,9 @@ def main():
             elif error and error.startswith("BT_DATA_DEGRADED"):
                 base_tf = params.get("base_timeframe", "1m")
                 tf_mins = TF_MINUTES.get(base_tf, 1)
-                divergence_cat, divergence_explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
+                divergence_cat, divergence_explanation = classify_divergence(
+                    s, entries, live_trades, rejections, tf_mins, log_info
+                )
                 base_sym = instr.split(".")[0]
                 if base_sym in rolled_instruments and divergence_cat.startswith("F_"):
                     divergence_cat = "B_DATA_SOURCE"
@@ -1178,7 +1330,9 @@ def main():
             else:
                 base_tf = params.get("base_timeframe", "1m")
                 tf_mins = TF_MINUTES.get(base_tf, 1)
-                cat, explanation = classify_divergence(s, entries, live_trades, rejections, tf_mins)
+                cat, explanation = classify_divergence(
+                    s, entries, live_trades, rejections, tf_mins, log_info
+                )
                 # G: downgrade F_BUG to B_DATA_SOURCE if the instrument rolled today
                 # (contract-roll divergence is expected, not an executor bug)
                 base_sym = instr.split(".")[0]
@@ -1205,7 +1359,7 @@ def main():
 
     # Summary
     all_cats = [
-        "A_MATCH", "B_DATA_SOURCE", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
+        "A_MATCH", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
         "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
         "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE", "LIVE_NO_BT", "UNKNOWN", "ERROR",
     ]
