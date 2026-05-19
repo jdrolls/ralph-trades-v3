@@ -34,6 +34,7 @@ from src.database.connection import SyncSessionLocal
 # generate_signals_for_strategy() — only loaded when --run-backtests is passed.
 
 ET = pytz.timezone("America/New_York")
+MT = pytz.timezone("America/Denver")  # Issue #312 — MT-local civil-day windows
 RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
@@ -203,20 +204,48 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
 
 
 def load_live_data(db, target_date):
-    """Load enabled strategies, live positions, and orders for the target date."""
-    start_dt = datetime.combine(target_date, dtime.min)
-    end_dt = start_dt + timedelta(days=1)
+    """Load enabled strategies, live positions, and orders for the target date.
 
-    strats = db.execute(text("""
+    All time filters use America/Denver (MT) civil-day windows via
+    `AT TIME ZONE 'America/Denver'`. Dora postgres runs in UTC, so a naive
+    `::date = CURRENT_DATE` cast loses the MT business day for evening or
+    overnight audit runs (feedback_postgres_tz_cast_date_trap.md).
+
+    The bench cohort (sim_accounts.role = 'bench') is returned separately
+    so the signal-parity step (issue #312) can exclude bench strategies
+    from HARD alerts and Category I findings — bench seats are paper
+    forward-tests, not execution-fidelity-critical.
+    """
+    # MT-local civil day → UTC bounds. timedelta(days=1) is safe across DST
+    # because the resulting boundaries are still strict half-open ordinals
+    # against UTC-stamped rows; we only lose/gain ≤1h of fringe coverage
+    # twice a year, which post_market reruns naturally absorb.
+    mt_start = MT.localize(datetime.combine(target_date, dtime.min))
+    mt_end = MT.localize(datetime.combine(target_date + timedelta(days=1), dtime.min))
+    start_dt = mt_start.astimezone(pytz.utc).replace(tzinfo=None)
+    end_dt = mt_end.astimezone(pytz.utc).replace(tzinfo=None)
+
+    strat_rows = db.execute(text("""
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
                sa.name, ls.contract_size, ls.daily_loss_limit, ls.max_drawdown,
-               ls.session_start, ls.session_end
+               ls.session_start, ls.session_end, sa.role
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
         WHERE ls.is_enabled = true
         ORDER BY ls.id
     """)).fetchall()
+    # Carve role into a side-table; keep `strats` shape backward-compatible
+    # so the existing loop indices [0]=id, [1]=strategy_type_id, etc. still
+    # work without touching every call site.
+    bench_strategy_ids: set[int] = set()
+    strats = []
+    for r in strat_rows:
+        sid = int(r[0])
+        role = r[10] if len(r) > 10 else None
+        if isinstance(role, str) and role.strip().lower() == "bench":
+            bench_strategy_ids.add(sid)
+        strats.append(tuple(r[:10]))
 
     positions = db.execute(text("""
         SELECT live_strategy_id, quantity, avg_entry_price, realized_pnl,
@@ -234,7 +263,7 @@ def load_live_data(db, target_date):
         ORDER BY live_strategy_id, created_at
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
-    return strats, positions, orders
+    return strats, positions, orders, bench_strategy_ids
 
 
 def _ts_naive(value):
@@ -1282,7 +1311,7 @@ def main():
 
     db = SyncSessionLocal()
     try:
-        strats, positions, orders = load_live_data(db, target_date)
+        strats, positions, orders, bench_strategy_ids = load_live_data(db, target_date)
     finally:
         db.close()
 
