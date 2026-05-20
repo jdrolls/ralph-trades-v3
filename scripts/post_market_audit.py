@@ -548,11 +548,72 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
     )
 
 
-def parse_executor_logs(ssh_date_str):
+def _mt_business_day_utc_range(target_date) -> tuple[datetime, datetime]:
+    """Return the (utc_start, utc_end) datetime pair bounding the MT-local
+    civil day for `target_date` (issue #322 MEDIUM 1).
+
+    The MT business day [00:00 MT, 23:59:59 MT] straddles a UTC date
+    boundary — its UTC range is [06:00 UTC `target_date`, 05:59:59 UTC
+    `target_date + 1`] (DST-aware via pytz). Returning the UTC datetimes
+    lets the log-line filter accept lines stamped either UTC date.
+
+    Critical fix shape for `parse_executor_logs`: a substring-grep for
+    `target_date.isoformat()` against UTC-stamped log lines silently
+    skips signals emitted 21:00-23:59 MT (which are stamped with the
+    NEXT UTC calendar date). See issue #322 for receipts.
+    """
+    if isinstance(target_date, datetime):
+        target_date = target_date.date()
+    mt_midnight = MT.localize(datetime.combine(target_date, dtime(0, 0, 0)))
+    mt_end_of_day = MT.localize(
+        datetime.combine(target_date, dtime(23, 59, 59, 999999))
+    )
+    utc_start = mt_midnight.astimezone(pytz.UTC)
+    utc_end = mt_end_of_day.astimezone(pytz.UTC)
+    return utc_start, utc_end
+
+
+# Log timestamp format produced by engine/src/live/__main__.py — `logging.basicConfig`
+# emits `%(asctime)s` = `YYYY-MM-DD HH:MM:SS,mmm` in UTC (dora VPS runs UTC).
+# Anchored at column 0 with a 4-digit year so we never substring-match a stray
+# date elsewhere in the line body.
+_LOG_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")
+
+
+def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bool:
+    """Return True iff the UTC-stamped log line falls inside the MT-day
+    [utc_start, utc_end] window. Lines that don't begin with a parseable
+    timestamp are rejected (defense — they cannot be assigned to any day).
+    """
+    m = _LOG_TIMESTAMP_RE.match(line)
+    if not m:
+        return False
+    try:
+        ts = datetime.strptime(
+            f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=pytz.UTC)
+    except ValueError:
+        return False
+    return utc_start <= ts <= utc_end
+
+
+def parse_executor_logs(ssh_date_str, target_date=None):
     """Parse today's executor logs for gate/dedup/rejection events.
 
     This runs on the VPS where the script is executed, so the log file is local.
     Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
+
+    Issue #322 MEDIUM 1 — UTC log-grep drift:
+      Pre-fix, this function ran `grep ssh_date_str log_file`, matching
+      lines whose UTC timestamp substring contained the audit date. Signals
+      emitted between 21:00-23:59 MT on `target_date` are UTC-stamped with
+      the NEXT calendar day and were silently missed.
+
+      Post-fix, when `target_date` is provided we compute the MT-bounded
+      UTC range and grep BOTH candidate UTC dates (current + next), then
+      Python-filter each line precisely against the UTC range. Backwards-
+      compatible: callers passing only `ssh_date_str` fall back to the
+      legacy single-date grep.
     """
     import subprocess
     log_file = os.path.expanduser("~/live/ralph-trades-v3/engine/live-executor.log")
@@ -595,12 +656,49 @@ def parse_executor_logs(ssh_date_str):
         "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
     }
 
+    # Issue #322 MEDIUM 1 — compute MT-bounded UTC range so signals emitted
+    # 21:00-23:59 MT (stamped with the NEXT UTC date) are not silently missed.
+    utc_start = utc_end = None
+    if target_date is not None:
+        utc_start, utc_end = _mt_business_day_utc_range(target_date)
+
     try:
-        result = subprocess.run(
-            ["grep", ssh_date_str, log_file],
-            capture_output=True, text=True, timeout=30,
-        )
-        for line in result.stdout.splitlines():
+        if utc_start is not None and utc_end is not None:
+            # Grep BOTH candidate UTC dates that the MT business day can
+            # straddle, then Python-filter each line precisely against the
+            # UTC range. egrep's `|` alternation keeps the I/O bound the same
+            # as the legacy single-date grep but admits the second date.
+            utc_start_date_str = utc_start.strftime("%Y-%m-%d")
+            utc_end_date_str = utc_end.strftime("%Y-%m-%d")
+            if utc_start_date_str == utc_end_date_str:
+                grep_pattern = utc_start_date_str
+            else:
+                grep_pattern = f"{utc_start_date_str}|{utc_end_date_str}"
+            result = subprocess.run(
+                ["grep", "-E", grep_pattern, log_file],
+                capture_output=True, text=True, timeout=30,
+            )
+            candidate_lines = [
+                line for line in result.stdout.splitlines()
+                if _line_within_mt_day(line, utc_start, utc_end)
+            ]
+        else:
+            # Legacy substring-grep path — kept for callers that haven't been
+            # updated to pass `target_date`. Logs an UTC-drift warning so the
+            # operator sees that the fix is not engaged.
+            result = subprocess.run(
+                ["grep", ssh_date_str, log_file],
+                capture_output=True, text=True, timeout=30,
+            )
+            candidate_lines = result.stdout.splitlines()
+            print(
+                "parse_executor_logs: target_date=None — falling back to legacy "
+                "UTC-substring grep. Signals 21:00-23:59 MT may be silently "
+                "missed (issue #322 MEDIUM 1).",
+                file=sys.stderr,
+            )
+
+        for line in candidate_lines:
             if "risk_block_breakdown" in line:
                 patterns["risk_block_breakdown"].append(line)
             elif "order_rejected" in line:
@@ -1651,6 +1749,189 @@ def write_signal_parity_jsonl(
     return path
 
 
+def _resolve_telegram_creds(caller_label: str) -> tuple[str, str] | None:
+    """Resolve TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID with loud-on-empty +
+    loud-on-placeholder defenses. Returns (token, chat_id) or None.
+
+    Shared by send_hard_telegram_alert and send_daily_signal_parity_summary
+    so the placeholder-refusal logic (#285 / FU-2026-05-DORA-TELEGRAM-CREDS)
+    is consistent across both Telegram paths.
+    """
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not bot_token or not chat_id:
+        print(
+            f"{caller_label}: TELEGRAM_BOT_TOKEN/CHAT_ID missing — "
+            "skipping Telegram dispatch (findings still in stdout + jsonl).",
+            file=sys.stderr,
+        )
+        return None
+    if "your_" in bot_token.lower() or "placeholder" in bot_token.lower():
+        print(
+            f"{caller_label}: TELEGRAM_BOT_TOKEN looks like a placeholder "
+            f"({bot_token[:10]}…) — refusing to POST. Set real creds in dora .env.",
+            file=sys.stderr,
+        )
+        return None
+    return bot_token, chat_id
+
+
+def _post_telegram_loud(
+    bot_token: str,
+    chat_id: str,
+    text_body: str,
+    caller_label: str,
+    transport=None,
+) -> bool:
+    """POST to Telegram with loud-on-non-200 error handling. Returns True
+    iff Telegram returned HTTP 200. Reuses urlopen seam for test stubs.
+    """
+    try:
+        import urllib.request
+        import urllib.parse
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        data = urllib.parse.urlencode({
+            "chat_id": chat_id,
+            "text": text_body,
+        }).encode()
+        req = urllib.request.Request(url, data=data, method="POST")
+        if transport is None:
+            transport = urllib.request.urlopen
+        with transport(req, timeout=15) as resp:
+            status = getattr(resp, "status", None)
+            body = resp.read(2048).decode("utf-8", errors="replace")
+        if status == 200:
+            return True
+        print(
+            f"{caller_label}: Telegram returned HTTP {status}: {body[:200]}",
+            file=sys.stderr,
+        )
+        return False
+    except Exception as exc:
+        print(
+            f"{caller_label}: POST failed: {exc!s}",
+            file=sys.stderr,
+        )
+        return False
+
+
+def send_daily_signal_parity_summary(
+    parity_records: list[dict],
+    target_date,
+    transport=None,
+) -> bool:
+    """Fire the daily signal-parity Telegram summary on EVERY non-bench-only
+    audit run (issue #322 MEDIUM 2).
+
+    Pre-fix, the audit only emitted Telegram traffic when
+    `expected_but_not_emitted >= 1` triggered the HARD alert. Operators
+    saw nothing on normal days — the new audit dimension was invisible
+    during steady-state.
+
+    Post-fix, on EVERY run with at least one non-bench strategy, emit:
+        🎯 Signal parity: <matched>/<emitted>/<backtest> (gates: <top-gate>=<count>)
+
+    Bench-only days (the entire enabled roster is on bench seats) skip the
+    dispatch — bench fills are paper-trade observability with no fidelity
+    obligation, so a daily ping would be noise.
+
+    Loud on failure — captures HTTP status, returns False on non-200.
+    `transport` is the urllib.request.urlopen seam for tests.
+    """
+    non_bench = [r for r in parity_records if not r.get("is_bench")]
+    if not non_bench:
+        # Bench-only or empty roster — no daily summary. Surface to stdout
+        # so operators see why no Telegram fired.
+        print(
+            "send_daily_signal_parity_summary: bench-only or empty roster — "
+            "skipping daily Telegram summary.",
+            file=sys.stderr,
+        )
+        return False
+
+    matched = sum(r["matched"] for r in non_bench)
+    emitted = sum(r["signals_emitted_today"] for r in non_bench)
+    backtest_total = sum(
+        r["backtest_signals_today"] for r in non_bench
+        if isinstance(r["backtest_signals_today"], int)
+    )
+    # When no strategy had a backtest count (log-based mode, no --run-backtests)
+    # render '-' rather than '0' so operators don't read it as "backtest produced
+    # zero signals" — that's an unknown, not a zero.
+    bt_known = any(
+        isinstance(r["backtest_signals_today"], int) for r in non_bench
+    )
+    backtest_cell = str(backtest_total) if bt_known else "-"
+
+    # Aggregate top-gate counts across all non-bench strategies. Pick the
+    # gate that fired most across the cohort; if no gates fired, omit the
+    # parenthetical so the line stays short.
+    gate_totals: dict[str, int] = defaultdict(int)
+    for r in non_bench:
+        for gate_name, gate_count in (r.get("suppression_gates_fired") or {}).items():
+            gate_totals[gate_name] += int(gate_count)
+
+    if gate_totals:
+        top_gate, top_count = max(gate_totals.items(), key=lambda kv: kv[1])
+        gate_cell = f" (gates: {top_gate}={top_count})"
+    else:
+        gate_cell = ""
+
+    summary_line = (
+        f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}"
+    )
+    text_body = (
+        f"POST-MARKET AUDIT — {target_date.isoformat()}\n{summary_line}"
+    )
+
+    creds = _resolve_telegram_creds("send_daily_signal_parity_summary")
+    if creds is None:
+        return False
+    bot_token, chat_id = creds
+
+    return _post_telegram_loud(
+        bot_token, chat_id, text_body,
+        "send_daily_signal_parity_summary",
+        transport=transport,
+    )
+
+
+def build_daily_signal_parity_summary_line(parity_records: list[dict]) -> str | None:
+    """Pure-function variant of the daily summary line — returns the
+    `🎯 Signal parity: ...` string for non-bench-only runs, or None for
+    bench-only / empty rosters. Exposed for callers (live-trading-check.sh
+    wrapper, tests) that want to inject the line into an existing
+    Telegram payload rather than dispatch a separate message.
+    """
+    non_bench = [r for r in parity_records if not r.get("is_bench")]
+    if not non_bench:
+        return None
+
+    matched = sum(r["matched"] for r in non_bench)
+    emitted = sum(r["signals_emitted_today"] for r in non_bench)
+    backtest_total = sum(
+        r["backtest_signals_today"] for r in non_bench
+        if isinstance(r["backtest_signals_today"], int)
+    )
+    bt_known = any(
+        isinstance(r["backtest_signals_today"], int) for r in non_bench
+    )
+    backtest_cell = str(backtest_total) if bt_known else "-"
+
+    gate_totals: dict[str, int] = defaultdict(int)
+    for r in non_bench:
+        for gate_name, gate_count in (r.get("suppression_gates_fired") or {}).items():
+            gate_totals[gate_name] += int(gate_count)
+
+    if gate_totals:
+        top_gate, top_count = max(gate_totals.items(), key=lambda kv: kv[1])
+        gate_cell = f" (gates: {top_gate}={top_count})"
+    else:
+        gate_cell = ""
+
+    return f"🎯 Signal parity: {matched}/{emitted}/{backtest_cell}{gate_cell}"
+
+
 def send_hard_telegram_alert(
     findings: list[dict],
     target_date,
@@ -1672,24 +1953,10 @@ def send_hard_telegram_alert(
     if not hard:
         return False
 
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not bot_token or not chat_id:
-        print(
-            "send_hard_telegram_alert: TELEGRAM_BOT_TOKEN/CHAT_ID missing — "
-            "skipping HARD alert dispatch (findings still in stdout + jsonl).",
-            file=sys.stderr,
-        )
+    creds = _resolve_telegram_creds("send_hard_telegram_alert")
+    if creds is None:
         return False
-    # Refuse placeholder credentials silently — F4-F7 session had `your_bot_token_here`
-    # masking 4 silent runs (issue #285 / FU-2026-05-DORA-TELEGRAM-CREDS).
-    if "your_" in bot_token.lower() or "placeholder" in bot_token.lower():
-        print(
-            "send_hard_telegram_alert: TELEGRAM_BOT_TOKEN looks like a placeholder "
-            f"({bot_token[:10]}…) — refusing to POST. Set real creds in dora .env.",
-            file=sys.stderr,
-        )
-        return False
+    bot_token, chat_id = creds
 
     parts = [f"⚠️ HARD — POST-MARKET AUDIT — {target_date.isoformat()}"]
     for f in hard:
@@ -1699,33 +1966,11 @@ def send_hard_telegram_alert(
         )
     text_body = "\n".join(parts)
 
-    try:
-        import urllib.request
-        import urllib.parse
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({
-            "chat_id": chat_id,
-            "text": text_body,
-        }).encode()
-        req = urllib.request.Request(url, data=data, method="POST")
-        if transport is None:
-            transport = urllib.request.urlopen
-        with transport(req, timeout=15) as resp:
-            status = getattr(resp, "status", None)
-            body = resp.read(2048).decode("utf-8", errors="replace")
-        if status == 200:
-            return True
-        print(
-            f"send_hard_telegram_alert: Telegram returned HTTP {status}: {body[:200]}",
-            file=sys.stderr,
-        )
-        return False
-    except Exception as exc:
-        print(
-            f"send_hard_telegram_alert: POST failed: {exc!s}",
-            file=sys.stderr,
-        )
-        return False
+    return _post_telegram_loud(
+        bot_token, chat_id, text_body,
+        "send_hard_telegram_alert",
+        transport=transport,
+    )
 
 
 def main() -> int:
@@ -1860,7 +2105,10 @@ def main() -> int:
             rej_map[o[0]].append(o[2])
 
     # Parse executor logs
-    log_info = parse_executor_logs(target_date.isoformat())
+    # Issue #322 MEDIUM 1: pass `target_date` so the MT-bounded UTC range
+    # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
+    # NEXT day) are silently missed by the legacy date-substring grep.
+    log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
 
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
@@ -2052,6 +2300,34 @@ def main() -> int:
             "  🚨 HARD Telegram alert DUE but DISPATCH FAILED — "
             "see stderr for cause (placeholder creds, HTTP non-200, network). "
             "Exit code 2 → cron wrapper FAILED line."
+        )
+
+    # Daily signal-parity summary (#322 MEDIUM 2) — fires on EVERY non-bench-only
+    # audit run regardless of HARD-alert state. Steady-state runs were invisible
+    # pre-fix; operators only saw Telegram traffic on `expected_but_not_emitted`
+    # findings. Now the daily 🎯 Signal parity line lands every day so the new
+    # audit dimension is observable during normal operation.
+    summary_line = build_daily_signal_parity_summary_line(parity_records)
+    if summary_line is not None:
+        # Print the line to stdout regardless of Telegram dispatch outcome so
+        # the audit-run log captures it (cron wrapper greps stdout).
+        print(f"\n  {summary_line}")
+        summary_sent = send_daily_signal_parity_summary(parity_records, target_date)
+        if summary_sent:
+            print("  📨 Daily signal-parity summary dispatched to Telegram")
+        else:
+            # Loud-but-non-fatal: missing/placeholder creds, HTTP non-200, etc.
+            # The reason is already on stderr from send_daily_signal_parity_summary.
+            # Daily summary failure does NOT flip exit code 2 (only HARD alerts do)
+            # — the line still landed in stdout + JSONL for downstream inspection.
+            print(
+                "  ⚠ Daily signal-parity summary NOT dispatched — see stderr "
+                "(creds missing/placeholder, HTTP non-200, or network)."
+            )
+    else:
+        print(
+            "\n  ℹ Daily signal-parity summary skipped — bench-only or empty "
+            "non-bench roster (no fidelity-checked strategies today)."
         )
 
     # Summary
