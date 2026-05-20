@@ -2319,8 +2319,12 @@ class StrategyExecutor:
             "⚠️ <b>Ralph Follower Divergence</b>"
         )
         recommend = (
-            "Sim is FLAT but follower is OPEN — likely protective stop rejected. "
-            "Manually flatten on broker NOW or set RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true."
+            "Sim is FLAT but follower is OPEN — most likely cause is a "
+            "broker-side PARTIAL fill of the SL bracket (the rest may still "
+            "execute) but it could also be a rejected stop. Check the broker "
+            "now: if order is still working you may see it complete in a few "
+            "minutes; if it is gone, flatten manually or set "
+            "RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=true. See gotcha #88."
             if is_critical
             else "Investigate broker: copy-trade may have missed a fill or rejected an order."
         )

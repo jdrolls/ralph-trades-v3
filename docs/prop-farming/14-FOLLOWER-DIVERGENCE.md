@@ -1,0 +1,155 @@
+# Follower Divergence — Triage & Operator Playbook
+
+> **Status:** Active. Authored 2026-05-19 after the Strategy 56 / APEX2573690000054 / M2K
+> incident (GitHub issue #326). Pairs with gotcha #88 in `docs/GOTCHAS.md`.
+
+## What a "follower divergence" alert really means
+
+A "follower divergence" fires when the sim master's net position differs from a
+real-money copy-trade follower's net position for the same strategy + base symbol.
+The alert is a *symptom*, not a *cause*. Three causes that share the same
+detection signature:
+
+| Cause | Frequency | Self-resolving? | Operator action |
+|---|---|---|---|
+| **A. Broker-side PARTIAL fill of a working SL/TP bracket** | Most common on micros (M2K, MES, MNQ, MCL) | YES — broker eventually completes the order | None. Watch broker GUI; alert dedup will resolve. |
+| **B. Genuine rejected SL/TP order at the broker** | Rare. Bulenox/Rithmic on blown account hits this. | NO | Flatten manually on broker GUI. Investigate broker connectivity / account status. |
+| **C. Copy-trade replication latency exceeded the 10s anti-flap window** | Goat Tradovate at >8s propagation (gotcha #84) | YES — broker catches up | None. If alerts keep firing on same firm, widen the anti-flap delays. |
+
+**Default operator response: open the broker GUI for the follower account and
+look at "Working orders" for that symbol.** This single observation
+disambiguates A vs B vs C in seconds.
+
+## Why CRITICAL — Follower Has No Stop is misleading
+
+The CRITICAL severity tag fires when `sim_pos == 0 AND follower_pos != 0`. The
+old alert text said "likely protective stop rejected." That text was wrong about
+the *most common* scenario:
+
+In a partial fill (A), the protective stop is *still working* at the broker; the
+broker is just chewing through it in pieces. The follower is exposed only for the
+remaining quantity, the SL is still defending against runaway loss at the
+configured SL price, and most cases self-heal within 5-10 minutes when liquidity
+returns.
+
+The new alert text (V4.1.44, issue #326) names partial-fill as the most likely
+cause and instructs the operator to check the broker GUI before flattening.
+
+## The 2026-05-19 M2K reference case
+
+Used as the canonical receipt for this gotcha. Reproduce by querying:
+
+```sql
+SELECT id, account, instrument, side, price, quantity,
+  nt_time AT TIME ZONE 'America/Denver' AS nt_time_mt,
+  classification
+FROM nt_executions
+WHERE account = 'APEX2573690000054'
+  AND instrument = 'M2K JUN26'
+  AND nt_time BETWEEN '2026-05-19 13:30:00+00' AND '2026-05-19 14:30:00+00'
+ORDER BY nt_time;
+```
+
+Key observations:
+
+1. The 07:49:03 follower fill (qty=1 @ 2746.9) and the 07:54:29 follower fill
+   (qty=1 @ 2747.1) share the same broker order id `494267341216`. They are
+   parts 1 and 2 of the **same SL bracket order**, not separate orders.
+2. The sim master got an instant qty=2 fill at 07:49:04 — single broker order
+   completed in one tick, fully closing the sim position.
+3. `nt_rejection_events` shows ONE row (`event_type=follower_divergence`,
+   `action_taken=telegram_sent`) — no auto-flatten attempt, no broker
+   rejection record.
+4. Final daily P&L for the account: $0.00 net realized; the second leg of the
+   SL filled $1 worse than the first (the entire slippage cost of the partial
+   fill on a 1-contract micro).
+
+## Why we keep `RALPH_AUTO_FLATTEN_FOLLOWER_DIVERGENCE=false`
+
+Documented decision per issue #326 acceptance criteria:
+
+| Scenario | What happens with `false` (current) | What happens with `true` |
+|---|---|---|
+| **A. Partial fill** (this issue) | Broker completes the SL at the stop price. Slippage = whatever the second leg fills at. | We close at market, walking the bid through the offer. Slippage almost always ≥ what the broker would have given us by completing the SL; also adds round-trip commissions. |
+| **B. Rejected stop** | Position runs uncapped until operator manually flattens. ~Minutes of risk on a real-money account. | Position closes at market within seconds of the alert. Damage capped. |
+| **C. Replication latency** | Alert clears on its own when the follower fill propagates. No action. | We close a position that was about to mirror correctly anyway. Round-trip cost for nothing. |
+
+**A is by far the most common path; flipping `true` to defend against the rare
+B harms us on every A.** The current default is correct. We may revisit this
+on a per-firm or per-instrument basis once the new audit step (below) gives us
+a population-level partial-fill rate per firm.
+
+The override path remains available for high-risk moments — set the env var
+before a known-volatile event (FOMC, NFP) where B is more likely, then unset
+it after.
+
+## Detection cadence
+
+`_check_and_track_follower_divergences` is called from two places in
+`engine/src/live/executor.py`:
+
+1. **`_post_bracket_follower_check`** — fires at T+20s and T+50s relative to a
+   new bracket placement on the sim master (`_post_bracket_follower_check`).
+   Anti-flap window 10s (gotcha #84). Covers entries, not exits.
+2. **`_reconcile_positions`** — every 300s during active sessions, walks every
+   `live_strategy` with `follower_accounts`. Covers exits and any drift the
+   bracket-fired path missed.
+
+A SL-exit divergence is therefore detected by the second path, not the first
+— there is no T+5s / T+15s check tied to the sim master's SL fill, because
+that fill is not a new bracket placement. Worst-case detection latency for a
+SL-exit divergence is ~5 minutes (one reconcile cycle).
+
+**Should we add a T+5s/T+15s check on sim master EXIT fills too?** Not without
+new evidence. The 5-minute detection window matched the broker's own
+partial-fill completion time on M2K (5m 26s). The alert fired at 07:53; the
+broker completed the SL at 07:54. A T+5s check on the sim master's 07:49 fill
+would have alerted at 07:49:05 — 4m earlier — and a panicky operator who
+flipped `AUTO_FLATTEN=true` would have closed the follower at market when the
+SL would have completed naturally 4 minutes later. The cost of detection
+latency is currently zero in the dominant case (A); we should not pay
+operator-attention or auto-flatten cost to remove it.
+
+## Audit step (PostMarketCheck)
+
+`~/.claude/skills/PostMarketCheck/Workflows/Audit.md` now includes Step 3i:
+"Follower-Divergence Triage" that classifies each `nt_rejection_events` row
+with `event_type='follower_divergence'` from the audited session into one of
+{partial_fill_resolved, rejection_unresolved, replication_latency,
+unclassified} by cross-referencing the `nt_executions` timeline:
+
+- **partial_fill_resolved**: a follower fill on the same broker order ID landed
+  *after* the divergence detection time, completing the original quantity →
+  category A.
+- **rejection_unresolved**: the original entry's full quantity was never closed
+  by a broker fill matching the SL/TP bracket order ID → category B. Files a
+  P1 issue with the broker order ID + transcript link.
+- **replication_latency**: a follower fill landed within `propagation_delay`
+  seconds of the divergence detection (firm-specific from gotcha #84) →
+  category C. Counted but not alerted.
+- **unclassified**: nothing matches. Files a follow-up issue for hand triage.
+
+Output appended to the Telegram daily summary and to
+`PAI/MEMORY/WORK/{slug}/follower-divergence-audit.md`.
+
+## Open follow-ups
+
+- **FU-1**: Establish a per-firm baseline partial-fill rate (A) once 30+ days
+  of `nt_rejection_events` accumulate post-audit-step. If rate exceeds 1% of
+  trades on a firm, consider widening SL bracket size on the *follower side
+  only* to give the broker more room.
+- **FU-2**: Consider firm-specific `AUTO_FLATTEN` overrides — Bulenox/Rithmic
+  blown accounts produce reliable B-class rejections, while Apex/Tradovate
+  produces almost-exclusively A-class partial fills. A configuration key like
+  `follower_firms.<firm>.auto_flatten = true` keyed off the firm would let us
+  protect against B on the slow firms without harming us on the fast ones.
+
+## Cross-references
+
+- gotcha #84 (Goat Tradovate propagation delay; the >8s anti-flap fix)
+- gotcha #87 (BLOWN ACCOUNT signature on Rithmic — the canonical B case)
+- gotcha #88 (this incident — the canonical A case)
+- `engine/src/live/executor.py:_check_follower_divergence` (detection)
+- `engine/src/live/executor.py:_handle_follower_divergences` (dedup + alert + optional auto-flatten)
+- `engine/src/live/executor.py:_notify_follower_divergence` (Telegram payload)
+- issue #326 (this issue)
