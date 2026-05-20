@@ -25,9 +25,32 @@ set -euo pipefail
 EXIT_CODE=0
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
-BUN_BIN="${BUN_BIN:-/home/administrator/.bun/bin/bun}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Bun resolution — wrapper runs on dora (cron path: dora's installer puts bun at
+# /home/administrator/.bun/bin/bun) AND on Mac (dora-cc gateway path: /Users/jdrolls/.bun/bin/bun).
+# Honor an explicit override first, then walk a candidate list, then fall back
+# to PATH lookup. Failure exits non-zero so the FAILED Telegram alert fires.
+if [[ -z "${BUN_BIN:-}" ]]; then
+    for candidate in \
+        "${HOME}/.bun/bin/bun" \
+        "/home/administrator/.bun/bin/bun" \
+        "/Users/jdrolls/.bun/bin/bun" \
+        "/usr/local/bin/bun"; do
+        if [[ -x "${candidate}" ]]; then
+            BUN_BIN="${candidate}"
+            break
+        fi
+    done
+fi
+if [[ -z "${BUN_BIN:-}" ]] && command -v bun >/dev/null 2>&1; then
+    BUN_BIN="$(command -v bun)"
+fi
+if [[ -z "${BUN_BIN:-}" ]] || [[ ! -x "${BUN_BIN}" ]]; then
+    echo "[copy-trade-silent-check] ERROR: bun binary not found (set BUN_BIN env var to override)" >&2
+    exit 3
+fi
 
 # Source .env if present and Telegram creds not already in environment. The
 # DORA cron path inherits env from the gateway; the dora interactive path
