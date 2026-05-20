@@ -12,6 +12,7 @@ Architecture: IBKR provides data only. Tradovate handles order execution.
 
 import asyncio
 import logging
+import os
 import time as _time
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -48,6 +49,21 @@ MAX_RECONNECT_DELAY = 60.0
 # 2026-04-10: the gateway's 09:00 UTC daily restart left clientId=10
 # registered as "in use," causing 22 hours of silent reconnect failures.
 STUCK_RECONNECT_THRESHOLD = 5
+
+# Issue #309: live_bars instrumentation.
+# Tag stamped on every live_bars row so the diff script can attribute
+# observed drift to a specific deploy. Bump on any change to the writer
+# semantics or the bar-arrival timing path.
+LIVE_BARS_WRITER_VERSION = "v5.2.4-live-bars-instr"
+
+# Allow operators to disable the writer at runtime without redeploying
+# (e.g. if PG load becomes a concern). Defaults to enabled.
+LIVE_BARS_WRITER_ENABLED = os.environ.get("LIVE_BARS_WRITER_ENABLED", "1") != "0"
+
+# 1m bars are the only granularity the IBKR feed produces directly. Higher
+# timeframes are derived via pandas resample at signal-eval time. The
+# `timeframe` column in live_bars is reserved for forward-compat.
+_LIVE_BARS_TIMEFRAME = "1m"
 
 
 def _in_ibkr_maintenance_window() -> bool:
@@ -467,8 +483,15 @@ class IBKRFeed:
         """Process the initial historical bar load."""
         buf = self._bars[instrument_id]
 
+        # Issue #309: capture historical bars to live_bars too. The PK
+        # ON CONFLICT DO NOTHING means re-runs across restarts/reconnects
+        # are no-ops; the FIRST historical load after live_bars goes live
+        # populates the past ~2000 bars of trailing context.
+        records: list[dict] = []
         for bar in bars:
-            buf.append(self._bar_to_dict(bar))
+            d = self._bar_to_dict(bar)
+            buf.append(d)
+            records.append(d)
 
         # Trim to max size
         if len(buf) > MAX_BARS_PER_INSTRUMENT:
@@ -481,6 +504,10 @@ class IBKRFeed:
             instrument_id, len(self._bars[instrument_id]),
         )
 
+        # Bulk write historical bars to live_bars (best-effort, non-blocking).
+        if records:
+            self._record_live_bars(instrument_id, records, source="historical")
+
     def _on_bar_update(self, instrument_id: str, bars: list, has_new_bar: bool) -> None:
         """Callback for real-time bar updates from keepUpToDate."""
         if not bars:
@@ -491,11 +518,17 @@ class IBKRFeed:
             self._last_bar_update[instrument_id] = _time.monotonic()
             bar = bars[-1]
             buf = self._bars[instrument_id]
-            buf.append(self._bar_to_dict(bar))
+            new_bar_dict = self._bar_to_dict(bar)
+            buf.append(new_bar_dict)
 
             # Trim to max size
             if len(buf) > MAX_BARS_PER_INSTRUMENT:
                 self._bars[instrument_id] = buf[-MAX_BARS_PER_INSTRUMENT:]
+
+            # Issue #309: write the just-completed 1m bar to live_bars.
+            # This is the steady-state arrival path — one DB upsert per
+            # (instrument, minute). Idempotent via PK ON CONFLICT DO NOTHING.
+            self._record_live_bars(instrument_id, [new_bar_dict], source="live")
         else:
             # Update to the current (incomplete) bar — update last entry
             bar = bars[-1]
@@ -543,6 +576,120 @@ class IBKRFeed:
             "close": bar.close,
             "volume": int(bar.volume),
         }
+
+    def _record_live_bars(
+        self,
+        instrument_id: str,
+        records: list[dict],
+        source: str = "live",
+    ) -> None:
+        """Issue #309: write captured bars to the `live_bars` table.
+
+        Best-effort, non-blocking, idempotent. The signal-evaluation path
+        does NOT consume this table — it remains a write-through audit
+        ledger for post-hoc drift diffing against the parquet cache.
+
+        Parameters
+        ----------
+        instrument_id
+            Ralph canonical instrument id (e.g. "NQ.v.0"). Stored verbatim.
+        records
+            List of bar dicts as produced by ``_bar_to_dict`` —
+            keys: ``timestamp``, ``open``, ``high``, ``low``, ``close``, ``volume``.
+            ``timestamp`` is UTC-naive ``datetime``.
+        source
+            Free-form tag for the log line ("historical" | "live"). Used to
+            diagnose write-rate spikes (historical replays write hundreds of
+            rows at once; live writes write one row per minute per instrument).
+
+        Failure semantics
+        -----------------
+        Per feedback_schema_column_existence_vs_population: a DB-side schema
+        miss (table does not exist, migration not applied) must NOT crash the
+        executor. Log at ``log.error`` so the operator sees the gap, then
+        return. Same for transient DB errors — the next bar arrival will
+        retry, and historical replays on reconnect fill any gaps.
+        """
+        if not LIVE_BARS_WRITER_ENABLED:
+            return
+        if not records:
+            return
+
+        # Import inside the method so unit tests can stub the IBKRFeed
+        # without dragging the SQLAlchemy stack into the import graph.
+        try:
+            from sqlalchemy import text
+
+            from src.database.connection import get_db
+        except Exception as e:  # pragma: no cover — dev-only path
+            log.error("live_bars_import_failed: err=%s", str(e))
+            return
+
+        try:
+            with get_db() as db:
+                rows_attempted = 0
+                rows_written = 0
+                for rec in records:
+                    ts = rec["timestamp"]
+                    # _bar_to_dict produces UTC-naive datetime. Attach UTC
+                    # explicitly so Postgres TIMESTAMPTZ stores the correct
+                    # instant — feeding a naive value gets coerced via
+                    # the session's TimeZone setting and silently drifts
+                    # by the dora-host offset.
+                    if isinstance(ts, datetime) and ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                    elif isinstance(ts, pd.Timestamp):
+                        ts = ts.to_pydatetime()
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=timezone.utc)
+
+                    result = db.execute(
+                        text(
+                            """
+                            INSERT INTO live_bars (
+                                instrument_id, timeframe, bar_start_utc,
+                                open, high, low, close, volume,
+                                executor_version
+                            ) VALUES (
+                                :instrument_id, :timeframe, :bar_start_utc,
+                                :open, :high, :low, :close, :volume,
+                                :executor_version
+                            )
+                            ON CONFLICT (instrument_id, timeframe, bar_start_utc)
+                                DO NOTHING
+                            """
+                        ),
+                        {
+                            "instrument_id": instrument_id,
+                            "timeframe": _LIVE_BARS_TIMEFRAME,
+                            "bar_start_utc": ts,
+                            "open": float(rec["open"]),
+                            "high": float(rec["high"]),
+                            "low": float(rec["low"]),
+                            "close": float(rec["close"]),
+                            "volume": int(rec["volume"]),
+                            "executor_version": LIVE_BARS_WRITER_VERSION,
+                        },
+                    )
+                    rows_attempted += 1
+                    if result.rowcount and result.rowcount > 0:
+                        rows_written += 1
+
+                # Quiet log on the steady-state single-bar path; informative on
+                # historical batches and on any duplicate-drop deltas.
+                if source != "live" or rows_written != rows_attempted:
+                    log.info(
+                        "live_bars_written: instrument=%s source=%s "
+                        "attempted=%d written=%d duplicates=%d",
+                        instrument_id, source,
+                        rows_attempted, rows_written,
+                        rows_attempted - rows_written,
+                    )
+        except Exception as e:
+            log.error(
+                "live_bars_write_failed: instrument=%s source=%s count=%d err=%s",
+                instrument_id, source, len(records), str(e),
+            )
 
     async def subscribe_instrument(self, instrument_id: str) -> bool:
         """Subscribe to a new instrument after initial connection.
@@ -826,6 +973,13 @@ class IBKRFeed:
                 "ibkr_fetch_gap_bars_ok: instrument=%s fetched=%d from=%s",
                 instrument_id, len(gap_dicts), from_dt,
             )
+
+            # Issue #309: capture gap-fill bars to live_bars too. ON CONFLICT
+            # DO NOTHING means an overlap with the live-arrival path or with
+            # an earlier gap-fill on the same minute is a no-op.
+            if gap_dicts:
+                self._record_live_bars(instrument_id, gap_dicts, source="gap-fill")
+
             return gap_dicts
         except Exception as e:
             log.warning("ibkr_fetch_gap_bars_failed: instrument=%s error=%s", instrument_id, str(e))
@@ -918,6 +1072,12 @@ class IBKRFeed:
                 "ibkr_fetch_gap_bars_chunk_ok: instrument=%s chunk=%d/%d fetched=%d",
                 instrument_id, idx, len(chunks), len(chunk_dicts),
             )
+
+            # Issue #309: capture chunked gap-fill bars to live_bars too.
+            if chunk_dicts:
+                self._record_live_bars(
+                    instrument_id, chunk_dicts, source="gap-fill-chunked"
+                )
 
         if not all_bars:
             log.warning(
