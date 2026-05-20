@@ -1513,7 +1513,11 @@ class StrategyExecutor:
             if daily_count == 1:
                 asyncio.ensure_future(self._notify_rejection_alert(strategy, instrument, daily_count))
             try:
-                self._record_order(strategy, signal, result)
+                # v5.2.3 / issue #320: pass the entry_timing_mode the order was
+                # dispatched under (the parameter `mode`), NOT the current live
+                # value on `strategy`. The latter is mutable and would defeat
+                # the whole point of the per-fill snapshot.
+                self._record_order(strategy, signal, result, entry_timing_mode=mode)
             except Exception as e:
                 log.error("record_order_failed: strategy_id=%d error=%s", strategy.id, str(e))
             return
@@ -1533,8 +1537,12 @@ class StrategyExecutor:
         # Persist state to DB
         self._save_strategy_state(strategy)
 
-        # Record order in live_orders table
-        order_db_id = self._record_order(strategy, signal, result)
+        # Record order in live_orders table.
+        # v5.2.3 / issue #320: pass the entry_timing_mode the order was
+        # dispatched under (the parameter `mode`), NOT the current live value
+        # on `strategy`. The latter is mutable and would defeat the per-fill
+        # snapshot the A/B report depends on.
+        order_db_id = self._record_order(strategy, signal, result, entry_timing_mode=mode)
 
         # Track pending order for fill checking
         order_id = getattr(result, "order_id", 0) or getattr(result, "entry_order_id", 0)
@@ -3398,8 +3406,27 @@ class StrategyExecutor:
             session_date, rows_written, errors, len(self.strategies),
         )
 
-    def _record_order(self, strategy: LiveStrategy, signal: dict, result) -> Optional[int]:
-        """Record an order in the live_orders table. Returns the DB row id."""
+    def _record_order(
+        self,
+        strategy: LiveStrategy,
+        signal: dict,
+        result,
+        entry_timing_mode: Optional[str] = None,
+    ) -> Optional[int]:
+        """Record an order in the live_orders table. Returns the DB row id.
+
+        v5.2.3 / issue #320: persist `entry_timing_mode` as an immutable
+        per-fill snapshot at INSERT time. The caller (`_send_order_now`) passes
+        the mode the order was dispatched under — NOT the current live value
+        on `strategy.entry_timing_mode`, which is mutable and would re-attribute
+        historical fills if an operator flips the strategy mid-window. The
+        A/B report (scripts/entry_timing_ab_report.py) GROUPs BY this column
+        instead of live_strategies.entry_timing_mode for exactly this reason.
+
+        Backwards-compatible: `entry_timing_mode=None` leaves the column NULL,
+        which the backfill in migration v5.2.3 will set to 'signal_close' for
+        legacy rows. New rows must always pass the mode.
+        """
         from sqlalchemy import text
 
         order_id = getattr(result, "order_id", 0) or getattr(
@@ -3414,8 +3441,10 @@ class StrategyExecutor:
                 text("""
                     INSERT INTO live_orders
                     (live_strategy_id, tradovate_order_id, contract_symbol,
-                     action, order_type, quantity, status, signal_reason, error_message)
-                    VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status, :reason, :err)
+                     action, order_type, quantity, status, signal_reason,
+                     error_message, entry_timing_mode)
+                    VALUES (:sid, :oid, :sym, :act, :otype, :qty, :status,
+                            :reason, :err, :etm)
                     RETURNING id
                 """),
                 {
@@ -3428,6 +3457,7 @@ class StrategyExecutor:
                     "status": status,
                     "reason": signal.get("reason", ""),
                     "err": error_msg[:500] if error_msg else None,
+                    "etm": entry_timing_mode,
                 },
             ).fetchone()
             return row[0] if row else None

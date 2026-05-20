@@ -46,12 +46,24 @@ except ImportError as e:  # pragma: no cover - hard fail with a clear message
     sys.exit(2)
 
 
--- V4.1.44 / issue #313 — A/B SQL rewritten against real dora schema (post-verifier fix).
+-- V4.1.44 / issue #313 — A/B SQL.
+-- v5.2.3 / issue #320 — switch GROUP BY from the mutable
+-- live_strategies.entry_timing_mode to the per-fill snapshot columns added
+-- by migration v5.2.3 (live_orders.entry_timing_mode and
+-- nt_executions.entry_timing_mode). The per-strategy column is the operator
+-- knob; the per-fill columns are the immutable audit trail. Without the
+-- switch, an operator flip mid-window silently re-attributes historical
+-- fills to the new mode in the next report run (silent-failure-hunter
+-- finding on PR #313).
 --
--- Schema reality check (probed against dora_schema_snapshot.txt):
+-- Schema reality check (probed against dora_schema_snapshot.txt + v5.2.3):
 --   - nt_executions has NO live_strategy_id / realized_pnl / fill_price /
 --     estimated_entry_price / executed_at columns. The execution log carries
 --     {id, account, instrument, nt_time, price, quantity, side, matched_*}.
+--   - v5.2.3 added nt_executions.entry_timing_mode (TEXT, NULL allowed —
+--     copied from matched live_orders by the reconciler on classification=
+--     'matched_order'). Unmatched executions (mirrors, exits, partial
+--     siblings on positions, pre-deploy legacy rows) remain NULL.
 --   - The strategy mapping for an execution is:
 --         nt_executions.account
 --           -> sim_accounts.tradovate_account_id
@@ -61,6 +73,10 @@ except ImportError as e:  # pragma: no cover - hard fail with a clear message
 --   - Realized PnL lives on live_positions.realized_pnl (closed positions),
 --     keyed by live_strategy_id. We aggregate PnL from live_positions, NOT
 --     from nt_executions.
+--   - live_positions has no entry_timing_mode column; we attribute closed
+--     positions to the mode of the most recent live_orders row created
+--     for the same strategy at or before the position opened (lateral
+--     lookup `entry_mode_for_position`).
 --   - winners.name (not winners.winner_name) is the display label.
 --   - instruments PK is `id` (not `instrument_id`).
 --   - "estimated_entry_price" was a phantom; there is no such column on any
@@ -68,9 +84,11 @@ except ImportError as e:  # pragma: no cover - hard fail with a clear message
 --     fill_price summary: avg/median of nt_executions.price per cohort.
 --
 -- Two CTEs, joined by strategy_id+mode:
---   `fill_stats`     -> n_fills, avg_fill_price  (from nt_executions)
---   `position_stats` -> n_closed, total_pnl, avg_pnl, win_rate
---                       (from live_positions where closed_at is in window)
+--   `fill_stats`     -> n_fills, avg_fill_price  (from nt_executions, grouped
+--                       by nt_executions.entry_timing_mode; filters NULL)
+--   `position_stats` -> n_closed, total_pnl, avg_pnl, win_rate (from
+--                       live_positions, grouped by the lateral mode lookup
+--                       against live_orders)
 --
 -- LEFT JOINs are deliberate. A strategy can have fills in the window with no
 -- closed positions (still open) and vice versa (positions closed today from
@@ -81,21 +99,32 @@ except ImportError as e:  # pragma: no cover - hard fail with a clear message
 SQL = """
 WITH fill_stats AS (
   SELECT
-    ls.id                AS strategy_id,
-    ls.entry_timing_mode AS mode,
-    COUNT(*)::int        AS n_fills,
+    ls.id                  AS strategy_id,
+    e.entry_timing_mode    AS mode,
+    COUNT(*)::int          AS n_fills,
     COALESCE(AVG(e.price), 0.0)::double precision AS avg_fill_price
   FROM nt_executions e
   JOIN sim_accounts sa    ON sa.tradovate_account_id = e.account
   JOIN live_strategies ls ON ls.sim_account_id = sa.id
   WHERE e.nt_time >= NOW() - (%(days)s || ' days')::interval
     AND e.nt_time <  NOW()
-  GROUP BY ls.id, ls.entry_timing_mode
+    -- v5.2.3 / issue #320: only count fills where the executed mode was
+    -- captured. NULL bucket = unmatched executions (mirrors, exit fills,
+    -- pre-deploy legacy rows) which are not part of the A/B entry cohort.
+    AND e.entry_timing_mode IS NOT NULL
+  GROUP BY ls.id, e.entry_timing_mode
 ),
 position_stats AS (
   SELECT
-    ls.id                AS strategy_id,
-    ls.entry_timing_mode AS mode,
+    lp.live_strategy_id  AS strategy_id,
+    -- v5.2.3 / issue #320: lateral lookup attributes the closed position to
+    -- the entry_timing_mode of the entry order. Without this, positions
+    -- would either be UNATTRIBUTED (no column on live_positions) or
+    -- re-attributed via the mutable live_strategies column. The lateral
+    -- picks the most recent live_orders row created at or before the
+    -- position opened on the same strategy — the natural definition of
+    -- "the entry order for this position".
+    em.entry_timing_mode AS mode,
     COUNT(*)::int        AS n_closed,
     COALESCE(SUM(lp.realized_pnl), 0.0)::double precision AS total_pnl,
     COALESCE(AVG(lp.realized_pnl), 0.0)::double precision AS avg_pnl,
@@ -105,11 +134,20 @@ position_stats AS (
       0.0
     )::double precision AS win_rate
   FROM live_positions lp
-  JOIN live_strategies ls ON ls.id = lp.live_strategy_id
+  LEFT JOIN LATERAL (
+    SELECT lo.entry_timing_mode
+      FROM live_orders lo
+     WHERE lo.live_strategy_id = lp.live_strategy_id
+       AND lo.created_at      <= lp.opened_at
+       AND lo.entry_timing_mode IS NOT NULL
+     ORDER BY lo.created_at DESC
+     LIMIT 1
+  ) em ON TRUE
   WHERE lp.closed_at >= NOW() - (%(days)s || ' days')::interval
     AND lp.closed_at <  NOW()
     AND lp.realized_pnl IS NOT NULL
-  GROUP BY ls.id, ls.entry_timing_mode
+    AND em.entry_timing_mode IS NOT NULL
+  GROUP BY lp.live_strategy_id, em.entry_timing_mode
 ),
 keyed AS (
   SELECT strategy_id, mode FROM fill_stats
@@ -318,11 +356,14 @@ def _format_markdown(pairs: list[StrategyAB], days: int) -> str:
     )
     lines.append("")
     lines.append(
-        "**Known limitation:** A/B attribution joins to the CURRENT value of "
-        "`live_strategies.entry_timing_mode`. A mid-window operator flip will "
-        "re-attribute historical fills. Persisting the executed mode per fill "
-        "is tracked in a follow-up issue and must land before any production "
-        "strategy is flipped to `next_bar_open`."
+        "**Attribution model (v5.2.3 / issue #320):** A/B attribution groups "
+        "by the per-fill `nt_executions.entry_timing_mode` snapshot and the "
+        "lateral `live_orders.entry_timing_mode` lookup for closed positions, "
+        "not by the mutable `live_strategies.entry_timing_mode`. Mid-window "
+        "operator flips are safe — historical fills retain the mode they were "
+        "dispatched under. Fills with `entry_timing_mode IS NULL` (mirrors, "
+        "exits, partial-fill siblings on positions, pre-v5.2.3 legacy rows) "
+        "are excluded from both cohorts."
     )
     lines.append("")
     return "\n".join(lines) + "\n"

@@ -554,6 +554,15 @@ class LiveOrder(Base):
     signal_reason: Mapped[Optional[str]] = mapped_column(Text)
     error_message: Mapped[Optional[str]] = mapped_column(Text)
 
+    # v5.2.3 / issue #320: per-fill snapshot of the strategy's entry_timing_mode
+    # at the moment the order was created. Immutable after INSERT — the A/B
+    # report (scripts/entry_timing_ab_report.py) groups by this column instead
+    # of the mutable live_strategies.entry_timing_mode so a mid-window flip
+    # does not silently re-attribute historical fills to the new mode. NULL on
+    # legacy rows pre-migration (backfilled to 'signal_close' by
+    # engine/migrations/v5.2.3_entry_timing_mode_per_fill.sql).
+    entry_timing_mode: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
 
 class LivePosition(Base):
     """Active or historical position from live trading."""
