@@ -159,9 +159,15 @@ class InstrumentDiff:
 # ----------------------------------------------------------------------------
 
 def _get_db_url() -> str:
-    """Resolve DATABASE_URL from env, with the same fallback the engine uses."""
+    """Resolve DATABASE_URL from env, with the same fallback the engine uses.
+
+    Heroku-style ``postgres://`` is normalized to ``postgresql://`` because
+    SQLAlchemy 1.4+ removed the bare ``postgres`` dialect alias.
+    """
     url = os.environ.get("DATABASE_URL")
     if url:
+        if url.startswith("postgres://"):
+            url = "postgresql://" + url[len("postgres://"):]
         return url
     # Fallback to discrete POSTGRES_* (mirrors makeClient() in scripts/refresh_bench.ts)
     host = os.environ.get("POSTGRES_HOST", "localhost")
