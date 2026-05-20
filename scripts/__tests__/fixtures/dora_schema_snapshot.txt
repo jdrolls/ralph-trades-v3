@@ -304,6 +304,7 @@ live_orders|avg_fill_price|numeric
 live_orders|cancelled_at|timestamp without time zone
 live_orders|contract_symbol|character varying
 live_orders|created_at|timestamp without time zone
+live_orders|entry_timing_mode|text
 live_orders|error_message|text
 live_orders|filled_at|timestamp without time zone
 live_orders|filled_quantity|integer
@@ -360,6 +361,7 @@ nt_account_snapshots|received_at|timestamp with time zone
 nt_account_snapshots|unrealized_pnl|numeric
 nt_executions|account|text
 nt_executions|classification|text
+nt_executions|entry_timing_mode|text
 nt_executions|execution_id|text
 nt_executions|id|integer
 nt_executions|instrument|text

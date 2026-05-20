@@ -364,11 +364,21 @@ def reconcile_once():
                 if order_match is not None:
                     order_id, order_quantity = order_match
                     is_partial = row["quantity"] < order_quantity
+                    # v5.2.3 / issue #320: copy the entry_timing_mode snapshot
+                    # from the matched live_orders row onto this nt_executions
+                    # row, so the A/B report can GROUP BY the per-fill column
+                    # without joining back through live_strategies (which is
+                    # mutable). Sub-query reads live_orders in the same
+                    # transaction; matched_order_id is set to the same value
+                    # so the read is guaranteed consistent.
                     cur.execute(
                         "UPDATE nt_executions SET matched_order_id = %s, "
-                        "reconciled_at = NOW(), classification = 'matched_order' "
+                        "reconciled_at = NOW(), classification = 'matched_order', "
+                        "entry_timing_mode = ("
+                        "  SELECT entry_timing_mode FROM live_orders WHERE id = %s"
+                        ") "
                         "WHERE id = %s",
-                        (order_id, row["id"]),
+                        (order_id, order_id, row["id"]),
                     )
                     if is_partial:
                         log.info(
