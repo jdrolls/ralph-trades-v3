@@ -548,11 +548,72 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
     )
 
 
-def parse_executor_logs(ssh_date_str):
+def _mt_business_day_utc_range(target_date) -> tuple[datetime, datetime]:
+    """Return the (utc_start, utc_end) datetime pair bounding the MT-local
+    civil day for `target_date` (issue #322 MEDIUM 1).
+
+    The MT business day [00:00 MT, 23:59:59 MT] straddles a UTC date
+    boundary — its UTC range is [06:00 UTC `target_date`, 05:59:59 UTC
+    `target_date + 1`] (DST-aware via pytz). Returning the UTC datetimes
+    lets the log-line filter accept lines stamped either UTC date.
+
+    Critical fix shape for `parse_executor_logs`: a substring-grep for
+    `target_date.isoformat()` against UTC-stamped log lines silently
+    skips signals emitted 21:00-23:59 MT (which are stamped with the
+    NEXT UTC calendar date). See issue #322 for receipts.
+    """
+    if isinstance(target_date, datetime):
+        target_date = target_date.date()
+    mt_midnight = MT.localize(datetime.combine(target_date, dtime(0, 0, 0)))
+    mt_end_of_day = MT.localize(
+        datetime.combine(target_date, dtime(23, 59, 59, 999999))
+    )
+    utc_start = mt_midnight.astimezone(pytz.UTC)
+    utc_end = mt_end_of_day.astimezone(pytz.UTC)
+    return utc_start, utc_end
+
+
+# Log timestamp format produced by engine/src/live/__main__.py — `logging.basicConfig`
+# emits `%(asctime)s` = `YYYY-MM-DD HH:MM:SS,mmm` in UTC (dora VPS runs UTC).
+# Anchored at column 0 with a 4-digit year so we never substring-match a stray
+# date elsewhere in the line body.
+_LOG_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")
+
+
+def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bool:
+    """Return True iff the UTC-stamped log line falls inside the MT-day
+    [utc_start, utc_end] window. Lines that don't begin with a parseable
+    timestamp are rejected (defense — they cannot be assigned to any day).
+    """
+    m = _LOG_TIMESTAMP_RE.match(line)
+    if not m:
+        return False
+    try:
+        ts = datetime.strptime(
+            f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=pytz.UTC)
+    except ValueError:
+        return False
+    return utc_start <= ts <= utc_end
+
+
+def parse_executor_logs(ssh_date_str, target_date=None):
     """Parse today's executor logs for gate/dedup/rejection events.
 
     This runs on the VPS where the script is executed, so the log file is local.
     Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
+
+    Issue #322 MEDIUM 1 — UTC log-grep drift:
+      Pre-fix, this function ran `grep ssh_date_str log_file`, matching
+      lines whose UTC timestamp substring contained the audit date. Signals
+      emitted between 21:00-23:59 MT on `target_date` are UTC-stamped with
+      the NEXT calendar day and were silently missed.
+
+      Post-fix, when `target_date` is provided we compute the MT-bounded
+      UTC range and grep BOTH candidate UTC dates (current + next), then
+      Python-filter each line precisely against the UTC range. Backwards-
+      compatible: callers passing only `ssh_date_str` fall back to the
+      legacy single-date grep.
     """
     import subprocess
     log_file = os.path.expanduser("~/live/ralph-trades-v3/engine/live-executor.log")
@@ -595,12 +656,49 @@ def parse_executor_logs(ssh_date_str):
         "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
     }
 
+    # Issue #322 MEDIUM 1 — compute MT-bounded UTC range so signals emitted
+    # 21:00-23:59 MT (stamped with the NEXT UTC date) are not silently missed.
+    utc_start = utc_end = None
+    if target_date is not None:
+        utc_start, utc_end = _mt_business_day_utc_range(target_date)
+
     try:
-        result = subprocess.run(
-            ["grep", ssh_date_str, log_file],
-            capture_output=True, text=True, timeout=30,
-        )
-        for line in result.stdout.splitlines():
+        if utc_start is not None and utc_end is not None:
+            # Grep BOTH candidate UTC dates that the MT business day can
+            # straddle, then Python-filter each line precisely against the
+            # UTC range. egrep's `|` alternation keeps the I/O bound the same
+            # as the legacy single-date grep but admits the second date.
+            utc_start_date_str = utc_start.strftime("%Y-%m-%d")
+            utc_end_date_str = utc_end.strftime("%Y-%m-%d")
+            if utc_start_date_str == utc_end_date_str:
+                grep_pattern = utc_start_date_str
+            else:
+                grep_pattern = f"{utc_start_date_str}|{utc_end_date_str}"
+            result = subprocess.run(
+                ["grep", "-E", grep_pattern, log_file],
+                capture_output=True, text=True, timeout=30,
+            )
+            candidate_lines = [
+                line for line in result.stdout.splitlines()
+                if _line_within_mt_day(line, utc_start, utc_end)
+            ]
+        else:
+            # Legacy substring-grep path — kept for callers that haven't been
+            # updated to pass `target_date`. Logs an UTC-drift warning so the
+            # operator sees that the fix is not engaged.
+            result = subprocess.run(
+                ["grep", ssh_date_str, log_file],
+                capture_output=True, text=True, timeout=30,
+            )
+            candidate_lines = result.stdout.splitlines()
+            print(
+                "parse_executor_logs: target_date=None — falling back to legacy "
+                "UTC-substring grep. Signals 21:00-23:59 MT may be silently "
+                "missed (issue #322 MEDIUM 1).",
+                file=sys.stderr,
+            )
+
+        for line in candidate_lines:
             if "risk_block_breakdown" in line:
                 patterns["risk_block_breakdown"].append(line)
             elif "order_rejected" in line:
@@ -1860,7 +1958,10 @@ def main() -> int:
             rej_map[o[0]].append(o[2])
 
     # Parse executor logs
-    log_info = parse_executor_logs(target_date.isoformat())
+    # Issue #322 MEDIUM 1: pass `target_date` so the MT-bounded UTC range
+    # filter engages. Without it, signals emitted 21:00-23:59 MT (UTC-stamped
+    # NEXT day) are silently missed by the legacy date-substring grep.
+    log_info = parse_executor_logs(target_date.isoformat(), target_date=target_date)
 
     if args.run_backtests:
         print(f"\n⏳ Running backtest signal generation for {len(strats)} strategies...")
