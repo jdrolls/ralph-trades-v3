@@ -8,7 +8,8 @@
 #   log_audit_run.sh <check_type> <source> <result> <summary> [github_issues] [error_msg] [started_at]
 #
 # Args:
-#   check_type     pre_market | post_market   (required)
+#   check_type     pre_market | post_market | pre_market_reverse_check | post_market_reverse_check
+#                  (required)
 #   source         cron | manual              (required, but no validation)
 #   result         pass | fail | partial | no_trades | error  (required)
 #   summary        one-line human summary     (required, may be empty string "")
@@ -52,9 +53,13 @@ ISSUES="${5:-}"
 ERROR_MSG="${6:-}"
 STARTED_AT="${7:-}"
 
+# Cutover 2026-05-20 (issue #328): added *_reverse_check variants so the
+# Mac-side reverse-check writer (live-trading-check.sh) no longer collides
+# with the real PostMarketCheck audit dedup. Real audit = post_market;
+# reverse-check = post_market_reverse_check.
 case "$CHECK_TYPE" in
-  pre_market|post_market) ;;
-  *) echo "log_audit_run: invalid check_type '$CHECK_TYPE' (expected pre_market|post_market)" >&2; exit 2 ;;
+  pre_market|post_market|pre_market_reverse_check|post_market_reverse_check) ;;
+  *) echo "log_audit_run: invalid check_type '$CHECK_TYPE' (expected pre_market|post_market|pre_market_reverse_check|post_market_reverse_check)" >&2; exit 2 ;;
 esac
 
 case "$RESULT" in
