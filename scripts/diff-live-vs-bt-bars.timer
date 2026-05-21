@@ -1,0 +1,31 @@
+[Unit]
+Description=Ralph V5.2.4 Live-Bars vs Backtest Drift Diff Timer
+# Source issue: GitHub #309.
+# Cadence selected per the issue spec: "daily 23:30 UTC (after market
+# close)". Globex equity-index/commodity sessions roll at 22:00 UTC; the
+# 90-minute buffer lets the last live_bars row from the closing minute
+# settle (UPSERT lag is sub-second but better safe than racing).
+#
+# Collision check (per Gate B+ Cron Reconciliation):
+#   ralph-data-refresh.timer        OnCalendar=*-*-* 23:00:00
+#   ralph-winner-reeval.timer       OnCalendar=*-*-* 23:30:00  <-- SAME MINUTE
+#   ralph-live-eval.timer           OnCalendar=*-*-* 00:30:00
+#   ralph-schema-snapshot-refresh.timer  OnCalendar=Sun *-*-* 04:00:00
+#   forward-test-bench-refresh.timer OnCalendar=*-*-* 00:00:00
+#   forward-test-weekly-digest.timer OnCalendar=Mon *-*-* 12:00:00
+#
+# ralph-winner-reeval at 23:30 reads runs+winners, not live_bars; PG
+# concurrency is fine (two SELECT-heavy oneshots). But to avoid wall-
+# clock noise in journalctl and any disk-cache contention on the
+# parquet read, we offset to 23:35 — still well within the
+# "after market close" intent.
+
+[Timer]
+OnCalendar=*-*-* 23:35:00
+# Persistent=true: if dora was offline at 23:35 UTC, fire on next boot.
+# Note that catch-up runs will diff the most recent live_bars rows (still
+# today MT) and produce the same report — idempotent.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
