@@ -102,11 +102,15 @@ log_critical() {
     CRITICAL_FAILURES="${CRITICAL_FAILURES}${gate_id}: ${summary}\n"
     ALL_OK=false
     send_telegram "<b>🚨 Ralph CRITICAL — ${gate_id}</b>%0A${summary}" || true
-    # log_audit_run.sh only accepts check_type ∈ {pre_market, post_market}; skip
-    # otherwise so we don't silently drop the CRITICAL line into the void.
+    # Cutover 2026-05-20 (issue #328): live-trading-check.sh is the Mac-side
+    # reverse-check writer (per issue #204). Its audit-runs.jsonl rows MUST
+    # use the *_reverse_check check_type so the real PostMarketCheck audit
+    # dedup (Step -1) does not see them as a real audit run. The canonical
+    # writers for check_type=post_market remain post_market_audit_pipeline.sh
+    # and any in-skill direct log_audit_run.sh call.
     if [[ -x "$AUDIT_LOG_HELPER" ]] && \
        [[ "$INVOCATION_PHASE" == "pre_market" || "$INVOCATION_PHASE" == "post_market" ]]; then
-        "$AUDIT_LOG_HELPER" "$INVOCATION_PHASE" cron fail "${gate_id}: ${summary}" "" "" "" \
+        "$AUDIT_LOG_HELPER" "${INVOCATION_PHASE}_reverse_check" cron fail "${gate_id}: ${summary}" "" "" "" \
             >/dev/null 2>&1 || true
     fi
 }
@@ -1015,7 +1019,13 @@ if [[ "$INVOCATION_PHASE" == "post_market" ]] && [[ "${RALPH_SKIP_POST_MARKET_AU
             log_critical "GATE_5" "post_market_audit.py exited rc=${AUDIT_RC} (TODAY=${TODAY_UTC}): ${AUDIT_ERR}"
         fi
         if [[ ( "$AUDIT_RESULT" == "pass" || "$AUDIT_RESULT" == "partial" ) && -x "$AUDIT_LOG_HELPER" ]]; then
-            "$AUDIT_LOG_HELPER" post_market cron "$AUDIT_RESULT" \
+            # Cutover 2026-05-20 (issue #328): this is the reverse-check writer
+            # (live-trading-check.sh from issue #204). Use post_market_reverse_check
+            # so PostMarketCheck Step -1 dedup ignores us. The post_market_audit.py
+            # invocation above did the real work; the canonical audit row is
+            # written by the PostMarketCheck skill / post_market_audit_pipeline.sh
+            # under check_type=post_market.
+            "$AUDIT_LOG_HELPER" post_market_reverse_check cron "$AUDIT_RESULT" \
                 "live-trading-check post_market invocation: ${AUDIT_SUMMARY:-ok}" \
                 "" "" "" >/dev/null 2>&1 || true
         fi

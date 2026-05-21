@@ -4,17 +4,33 @@
 # Issue #182: answers "did the post-market check run today?" in one file read.
 # Issue #204: extended to filter by check_type so the Mac-side reverse-check
 #   cron can ask specifically "did post_market run today?"
+# Issue #328 (cutover 2026-05-20): added pre_market_reverse_check and
+#   post_market_reverse_check filter types. Real audit writers (the
+#   PostMarketCheck skill, post_market_audit_pipeline.sh) emit check_type
+#   `post_market`. The Mac-side reverse-check (live-trading-check.sh) now
+#   emits `post_market_reverse_check` so the dedup query `post_market today`
+#   no longer falsely concludes "audit ran today" when only the reverse-check
+#   fired. Filter is exact-match: pass the new check_type explicitly to query
+#   the reverse-check log.
 #
 # Usage:
 #   audit_runs_today.sh                          # legacy: all check_types, 1 day
 #   audit_runs_today.sh <days>                   # legacy: all check_types, N days
-#   audit_runs_today.sh <type> [days|today]      # filter by pre_market | post_market | all
+#   audit_runs_today.sh <type> [days|today]      # filter by exact check_type
+#
+# Accepted <type> values:
+#   all                          (every row)
+#   pre_market                   (real pre-market audit only)
+#   post_market                  (real post-market audit only — for dedup)
+#   pre_market_reverse_check     (live-trading-check.sh reverse-check, pre)
+#   post_market_reverse_check    (live-trading-check.sh reverse-check, post)
 #
 # Examples:
 #   audit_runs_today.sh                          # all in last 1 day
 #   audit_runs_today.sh 3                        # all in last 3 days
 #   audit_runs_today.sh post_market              # post_market in last 1 day
-#   audit_runs_today.sh post_market today        # post_market on today's UTC date only
+#   audit_runs_today.sh post_market today        # real post_market audit only, today UTC
+#   audit_runs_today.sh post_market_reverse_check today   # reverse-check only, today UTC
 #   audit_runs_today.sh all 7                    # all check_types in last 7 days
 #
 # Reads $RALPH_AUDIT_LOG (default $HOME/live/ralph-trades-v3/logs/audit-runs.jsonl)
@@ -41,7 +57,7 @@ DAYS_BACK="1"
 TODAY_ONLY="0"
 
 case "${1:-}" in
-  pre_market|post_market|all)
+  pre_market|post_market|pre_market_reverse_check|post_market_reverse_check|all)
     CHECK_TYPE="$1"
     case "${2:-}" in
       today) TODAY_ONLY="1" ;;
@@ -68,7 +84,7 @@ case "${1:-}" in
     if [[ "$1" =~ ^[0-9]+$ ]]; then
       DAYS_BACK="$1"
     else
-      echo "audit_runs_today: invalid first arg '$1' (expected pre_market|post_market|all|<days>)" >&2
+      echo "audit_runs_today: invalid first arg '$1' (expected pre_market|post_market|pre_market_reverse_check|post_market_reverse_check|all|<days>)" >&2
       exit 2
     fi
     ;;
@@ -102,14 +118,26 @@ fi
 
 # jq filter: parse ISO timestamps with trailing Z via fromdateiso8601 (jq 1.6+),
 # filter by cutoff and (optionally) check_type, format human-readable, newest-first.
+# Display column rules (issue #328):
+#   pre_market                  → "PRE_MARKET "  (11 chars, real audit)
+#   post_market                 → "POST_MARKET"  (11 chars, real audit)
+#   pre_market_reverse_check    → "PRE_MKT_RVC"  (11 chars, reverse-check)
+#   post_market_reverse_check   → "POST_MKT_RVC" (12 chars, reverse-check)
+# The 11-char column is preserved so legacy parsers do not break; reverse-check
+# rows get a visually distinct token so operators can tell them apart from real
+# audit rows in mixed-listing output (e.g. `audit_runs_today.sh all today`).
 OUTPUT="$(jq -rs --argjson cutoff "$CUTOFF_EPOCH" --arg type "$CHECK_TYPE" '
+  def display_type(ct):
+    if   ct == "post_market_reverse_check" then "POST_MKT_RVC"
+    elif ct == "pre_market_reverse_check"  then "PRE_MKT_RVC "
+    else (ct | ascii_upcase | .[0:11]) end;
   map(select(
     (.completed_at | fromdateiso8601) >= $cutoff
     and ($type == "all" or .check_type == $type)
   ))
   | reverse
   | .[]
-  | "\(.completed_at)  \(.check_type | ascii_upcase | .[0:11])  \(.result | ascii_upcase)  src=\(.source)  \(.summary)\(if (.github_issues // "") != "" then "  issues=\(.github_issues)" else "" end)\(if (.error // "") != "" then "  error=\(.error)" else "" end)"
+  | "\(.completed_at)  \(display_type(.check_type))  \(.result | ascii_upcase)  src=\(.source)  \(.summary)\(if (.github_issues // "") != "" then "  issues=\(.github_issues)" else "" end)\(if (.error // "") != "" then "  error=\(.error)" else "" end)"
 ' "$LOG_FILE")"
 
 if [ -z "$OUTPUT" ]; then
