@@ -48,11 +48,13 @@ from typing import Any, Optional
 
 import requests
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader
 from src.database.connection import get_db
+from src.live._alert_dedup import should_fire as _alert_should_fire
 
 log = logging.getLogger(__name__)
 
@@ -195,6 +197,12 @@ def send_telegram(message: str, no_telegram: bool) -> None:
 
     feedback_curl_silent_telegram_failure.md — never trust requests.post()
     silently. Capture status_code and log loudly on non-200.
+
+    Issue #340 / M3: do NOT set parse_mode. No message constructed by this
+    module uses HTML formatting; a stray `<` from a CrossTrade error body,
+    instrument name, or `exc` repr would otherwise cause Telegram to return
+    400 and the message would be silently lost (the operator never sees the
+    eval-pass / refuse alert that the message was supposed to carry).
     """
     if no_telegram:
         return
@@ -208,7 +216,6 @@ def send_telegram(message: str, no_telegram: bool) -> None:
             json={
                 "chat_id": TELEGRAM_CHAT_ID,
                 "text": message,
-                "parse_mode": "HTML",
             },
             timeout=TELEGRAM_HTTP_TIMEOUT,
         )
@@ -222,6 +229,44 @@ def send_telegram(message: str, no_telegram: bool) -> None:
             log.debug("telegram_send_ok")
     except Exception as exc:
         log.warning("telegram_send_exception: %s", exc)
+
+
+def should_send_null_target_warning(account_id: int, no_telegram: bool) -> bool:
+    """Issue #340 / M1: gate NULL-target Telegram warnings to ≤1/day/account.
+
+    The job runs ~96×/RTH-day. Without dedup, every NULL `profit_target_amount`
+    row (Tradeify/MFFU/Goat/Blusky/Tradeday/BlueGuardian intentionally leave
+    it NULL) produces 96 redundant Telegrams per day. We piggyback on the
+    existing `alert_dedup` infrastructure (#224 / `_alert_should_fire`) with
+    a 24h window keyed by the prop_farm_accounts.id.
+
+    Returns False on:
+      - `--no-telegram` (caller already opted out — save the DB round-trip)
+      - alert_dedup says suppress (already fired within 24h)
+    Returns True on first fire and after the 24h window elapses.
+    Fail-OPEN: any unexpected exception returns True (better duplicate
+    Telegram than lose the warning entirely).
+
+    Exposed as a module-level helper so future writers (e.g. #341's
+    mark_eval_passed.py CLI) can reuse the same dedup posture.
+    """
+    if no_telegram:
+        return False
+    try:
+        return asyncio.run(
+            _alert_should_fire(
+                "eval_monitor_null_target",
+                f"pfa:{account_id}",
+                window_minutes=24 * 60,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-OPEN per alert_dedup contract
+        log.warning(
+            "null_target_dedup_check_failed: account_id=%s err=%s — failing OPEN",
+            account_id,
+            exc,
+        )
+        return True
 
 
 def fetch_eval_accounts(session) -> list[dict]:
@@ -365,11 +410,41 @@ def handle_eval_pass(
             session.rollback()
             return "refused_open"  # treat as refused so counter increments visibly
 
-        for s in strategies:
-            if s.get("is_enabled"):
-                session.execute(DISABLE_STRATEGY_QUERY, {"strategy_id": s["id"]})
-                disabled.append(int(s["id"]))
-        session.commit()
+        try:
+            for s in strategies:
+                if s.get("is_enabled"):
+                    session.execute(
+                        DISABLE_STRATEGY_QUERY, {"strategy_id": s["id"]}
+                    )
+                    disabled.append(int(s["id"]))
+            session.commit()
+        except SQLAlchemyError as exc:
+            # Issue #340 / H1: the BEFORE UPDATE trigger
+            # `live_strategies_block_disable_with_open_position` raises
+            # when an open `live_positions` row exists for the strategy
+            # being disabled — exact gotcha-#83 backstop. The trigger fires
+            # AFTER L283's Gate A snapshot because a new position can open
+            # in the TOCTOU window between Gate A and this UPDATE. The
+            # transaction aborts atomically (no half-state), the
+            # MARK_EVAL_PASSED UPDATE is rolled back too, and we emit a
+            # per-strategy REFUSE Telegram naming the failed strategy.
+            session.rollback()
+            log.warning(
+                "[REFUSE-TRIGGER] #%s %s (%s): trigger blocked disable — %s",
+                account_id,
+                account_name,
+                firm,
+                exc,
+            )
+            msg = (
+                f"⚠️ EVAL-PASS REFUSED — gotcha-#83 trigger raised\n"
+                f"Account: {account_name} ({firm})\n"
+                f"Balance: {format_money(new_balance)} (target {format_money(target_balance)})\n"
+                f"Trigger: {exc}\n"
+                f"Action: rolled back. Close positions then next run will re-evaluate."
+            )
+            send_telegram(msg, args.no_telegram)
+            return "refused_open"
     else:
         for s in strategies:
             if s.get("is_enabled"):
@@ -501,17 +576,23 @@ def run(args: argparse.Namespace) -> int:
                     target_amount = row.get("profit_target_amount")
                     if target_amount is None:
                         counters["skipped_no_target"] += 1
-                        msg = (
-                            f"⚠️ eval_threshold_monitor: {account_name} ({firm}) has "
-                            f"profit_target_amount=NULL — set it via UPDATE prop_farm_accounts."
-                        )
                         log.warning(
                             "[SKIP-NULL-TARGET] #%s %s (%s)",
                             account_id,
                             account_name,
                             firm,
                         )
-                        send_telegram(msg, args.no_telegram)
+                        # Issue #340 / M1: dedup to ≤1/day/account so a
+                        # legitimately-NULL row on Tradeify/MFFU/Goat/Blusky/
+                        # Tradeday/BlueGuardian doesn't spam ~96 messages
+                        # per RTH-day. `alert_dedup` already exists for
+                        # exactly this pattern (#224).
+                        if should_send_null_target_warning(account_id, args.no_telegram):
+                            msg = (
+                                f"⚠️ eval_threshold_monitor: {account_name} ({firm}) has "
+                                f"profit_target_amount=NULL — set it via UPDATE prop_farm_accounts."
+                            )
+                            send_telegram(msg, args.no_telegram)
                         continue
 
                     snap_observed = row["snap_observed_at"]

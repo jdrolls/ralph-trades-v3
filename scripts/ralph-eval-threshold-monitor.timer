@@ -8,13 +8,18 @@ Description=Ralph eval threshold monitor timer — every 5 min during RTH, hourl
 # 5-min monitor cadence sees 5 snapshots per check — plenty of resolution
 # without hammering CrossTrade /positions.
 #
-# RTH:        Mon–Fri 13:30–21:00 UTC, every 5 min
-# Off-hours:  rest of the time, every 1h (NT closed; snapshots stale anyway)
+# RTH (Mon..Fri):  13:30–21:00 UTC, every 5 min
+# Off-hours:       every other hour of every day (hourly)
+#
+# Issue #340 / M2: the prior version had a Sat/Sun 13:00-20:00 UTC gap
+# because the off-hours line excluded those hours (they belong to the
+# RTH range, but the RTH line was Mon..Fri only). Added explicit weekend
+# coverage so the timer never has a zero-firing window.
 #
 # Persistent=true so a missed run (boot lag, package update) fires on next
 # resume rather than silently skipping.
 
-# RTH cadence
+# RTH cadence (Mon..Fri 13:30-21:00 UTC, every 5 min)
 OnCalendar=Mon..Fri *-*-* 13:30/5:00 UTC
 OnCalendar=Mon..Fri *-*-* 14:00/5:00 UTC
 OnCalendar=Mon..Fri *-*-* 15:00/5:00 UTC
@@ -23,8 +28,12 @@ OnCalendar=Mon..Fri *-*-* 17:00/5:00 UTC
 OnCalendar=Mon..Fri *-*-* 18:00/5:00 UTC
 OnCalendar=Mon..Fri *-*-* 19:00/5:00 UTC
 OnCalendar=Mon..Fri *-*-* 20:00/5:00 UTC
-# Off-hours cadence (hourly)
+# Off-hours cadence (hourly): Mon..Fri outside RTH, plus every hour on weekends
+# (Sat..Sun all 24h, since NT is closed but a balance edit or manual flip is
+# still possible)
 OnCalendar=*-*-* 00,01,02,03,04,05,06,07,08,09,10,11,12,21,22,23:00:00 UTC
+# Issue #340 / M2: weekend 13:00-20:00 UTC coverage (RTH-line is Mon..Fri only)
+OnCalendar=Sat..Sun *-*-* 13,14,15,16,17,18,19,20:00:00 UTC
 
 Persistent=true
 
