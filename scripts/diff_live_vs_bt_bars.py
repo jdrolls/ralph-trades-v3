@@ -31,13 +31,21 @@ Exit codes
 ----------
     0   ran successfully (report written); drift may or may not be present
     2   missing parquet cache, missing live_bars table, or PG connection failure
-    3   nothing-to-diff: live_bars has no rows for the requested date
+    3   nothing-to-diff: live_bars has no rows for the requested date, OR the
+        parquet cache is stale (newest parquet mtime < MT session date) — both
+        are benign skips. The wrapper treats exit 3 as success-with-no-alert.
 
 Per gotchas:
   - feedback_postgres_tz_cast_date_trap: every date filter uses
     `AT TIME ZONE 'America/Denver'` so we compare on MT business days.
   - feedback_curl_silent_telegram_failure: Telegram POST captures
     %{http_code} and branches on it.
+
+Issue #334:
+  Parquet-freshness preflight prevents false-positive drift alerts on every
+  weekday between Saturday-night IBKR backfills. If the newest parquet mtime
+  is older than the MT session date, the script writes a stub report and
+  exits 3 — same benign path as empty live_bars.
 """
 from __future__ import annotations
 
@@ -100,6 +108,89 @@ def _candidate_parquet_paths(symbol: str, custom_dir: Optional[str]) -> list[Pat
         repo_root / "engine" / "data" / "nt_exports" / "cache" / f"{symbol}_stitched.parquet"
     )
     return paths
+
+
+# Cache-dir resolution order for the preflight: same as the per-symbol
+# resolver, but at the DIRECTORY level so we can glob `*_stitched.parquet`
+# and probe newest mtime without knowing which instruments will be queried.
+def _candidate_cache_dirs(custom_dir: Optional[str]) -> list[Path]:
+    dirs: list[Path] = []
+    if custom_dir:
+        dirs.append(Path(custom_dir).expanduser())
+    dirs.append(Path.home() / "vault" / "Trading" / "data" / "cache")
+    repo_root = Path(__file__).resolve().parent.parent
+    dirs.append(repo_root / "engine" / "data" / "nt_exports" / "cache")
+    return dirs
+
+
+def _newest_parquet_date(custom_dir: Optional[str]) -> tuple[Optional[date], Optional[Path]]:
+    """Probe newest *_stitched.parquet mtime across candidate cache dirs.
+
+    Returns (date_of_newest_mtime_utc, cache_dir_used) or (None, None) if no
+    cache dir has any *_stitched.parquet files. Sync-conflict files (the
+    `* sync-conflict-*` suffix Syncthing creates) are excluded — they
+    represent stale duplicates, not the canonical cache state.
+
+    Issue #334: this is the gate for the parquet-freshness preflight. If
+    the returned date is < session_date_mt, we exit 3 instead of running
+    the diff loop (which would emit false-positive DRIFT alerts because
+    BT=0 for every instrument).
+    """
+    for cache_dir in _candidate_cache_dirs(custom_dir):
+        if not cache_dir.is_dir():
+            continue
+        parquets = [
+            p for p in cache_dir.glob("*_stitched.parquet")
+            if "sync-conflict" not in p.name
+        ]
+        if not parquets:
+            continue
+        newest_mtime = max(p.stat().st_mtime for p in parquets)
+        newest_date = datetime.utcfromtimestamp(newest_mtime).date()
+        return newest_date, cache_dir
+    return None, None
+
+
+def write_stub_report(
+    report_dir: str,
+    session_date_mt: date,
+    reason: str,
+    max_close_delta: float,
+    max_count_delta: int,
+) -> Path:
+    """Write a stub Markdown report for a benign skip (issue #334).
+
+    Used for both empty live_bars and stale-parquet cache paths so the
+    operator gets a daily breadcrumb even when the diff is short-circuited.
+    Returns the report path.
+    """
+    lines: list[str] = []
+    lines.append(f"# Bar-Drift Diff — {session_date_mt.isoformat()} (MT)")
+    lines.append("")
+    lines.append(
+        f"Generated: {datetime.now(timezone.utc).isoformat()} UTC  •  "
+        f"Source: `live_bars` table vs `*_stitched.parquet`"
+    )
+    lines.append("")
+    lines.append(
+        f"Drift thresholds: max_abs_close_delta ≥ {max_close_delta}  "
+        f"OR  (live_only + bt_only bars) > {max_count_delta}"
+    )
+    lines.append("")
+    lines.append(f"**Skipped — {reason}**")
+    lines.append("")
+    lines.append(
+        "This is a benign skip (exit 3). No Telegram alert is fired. "
+        "The diff will resume normal operation when the precondition is satisfied "
+        "(live_bars populated for the MT session date AND parquet cache mtime ≥ that date)."
+    )
+    lines.append("")
+
+    report = "\n".join(lines) + "\n"
+    report_path = Path(os.path.expanduser(report_dir)) / f"{session_date_mt.isoformat()}.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+    return report_path
 
 
 # ----------------------------------------------------------------------------
@@ -531,8 +622,53 @@ def main() -> int:
             # zoneinfo missing — last-ditch fallback. Should never hit on dora.
             session_date_mt = date.today()
 
+    # Issue #334: parquet-freshness preflight.
+    #
+    # The diff verdict `(live_only + bt_only) > 5 → DRIFT` fires when BT=0,
+    # but BT=0 is not actual drift — it's just stale parquet cache. IBKR
+    # backfill runs weekly (Sat 23:00 UTC), so the parquet cache will
+    # always lag live by 1-6 days. Without this preflight, the cron emits
+    # 12/12 DRIFTING every weekday between backfills.
+    #
+    # Fix: if newest parquet mtime is older than the MT session date, write
+    # a stub report and exit 3 (wrapper treats 3 as benign, suppresses
+    # Telegram). Real drift signal is restored — only fires when parquet
+    # AND live both cover the same day.
+    newest_parquet_date, cache_dir_used = _newest_parquet_date(args.cache_dir)
+    if newest_parquet_date is None:
+        # No cache dir had any *_stitched.parquet at all — treat as a hard
+        # missing-cache failure (distinct from "cache exists but stale").
+        # Exit 2 mirrors the other "missing parquet cache" path documented
+        # in the module docstring.
+        msg = (
+            f"diff_live_vs_bt_bars: no parquet cache found under any of "
+            f"{[str(p) for p in _candidate_cache_dirs(args.cache_dir)]}"
+        )
+        print(msg, file=sys.stderr)
+        return 2
+    if newest_parquet_date < session_date_mt:
+        reason = (
+            f"cache_stale: newest_parquet_date={newest_parquet_date.isoformat()}, "
+            f"session_date_mt={session_date_mt.isoformat()}, "
+            f"cache_dir={cache_dir_used}"
+        )
+        msg = f"diff_live_vs_bt_bars: {reason} — emitting stub report and exiting 3"
+        print(msg, file=sys.stderr)
+        report_path = write_stub_report(
+            args.report_dir,
+            session_date_mt,
+            reason,
+            args.threshold_close,
+            args.threshold_count,
+        )
+        print(f"report_written: {report_path}", file=sys.stderr)
+        return 3
+
     live_by_inst = _fetch_live_bars(session_date_mt, args.instrument)
     if not live_by_inst:
+        reason = (
+            f"live_bars_empty: instrument={args.instrument or 'ALL'}"
+        )
         msg = (
             f"diff_live_vs_bt_bars: live_bars empty for session_date_mt="
             f"{session_date_mt.isoformat()}  (instrument="
@@ -540,15 +676,13 @@ def main() -> int:
         )
         print(msg, file=sys.stderr)
         # Still write a stub report so the cron leaves a daily breadcrumb.
-        report = render_report(
-            [],
+        report_path = write_stub_report(
+            args.report_dir,
             session_date_mt,
+            reason,
             args.threshold_close,
             args.threshold_count,
         )
-        report_path = Path(os.path.expanduser(args.report_dir)) / f"{session_date_mt.isoformat()}.md"
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(report, encoding="utf-8")
         print(f"report_written: {report_path}", file=sys.stderr)
         return 3
 
