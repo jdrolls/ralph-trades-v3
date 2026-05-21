@@ -1,0 +1,284 @@
+"""Unit tests for `engine/src/jobs/eval_threshold_monitor.py` — issue #340.
+
+Covers all four sub-fixes:
+
+  H1 — trigger raise → REFUSE Telegram + rollback + outcome="refused_open"
+       (the actual BEFORE UPDATE trigger lives in
+       `engine/migrations/v5.2.4_live_strategies_disable_open_position_guard.sql`
+       and only runs against real Postgres; this unit test simulates the
+       trigger by having the stubbed session raise SQLAlchemyError on
+       DISABLE_STRATEGY_QUERY, then asserts the catch path fires).
+
+  M1 — NULL-target Telegram warning is dedup'd via `should_send_null_target_warning`
+       (alert_dedup window=1440 minutes). First call returns True
+       (Telegram fires), second call within window returns False (suppressed).
+       Fail-OPEN: `_alert_should_fire` raising returns True (Telegram fires).
+
+  M3 — `send_telegram` does NOT include `parse_mode` in the POST payload.
+       A literal '<' character in the message body survives the path
+       end-to-end (no Telegram 400). Verified by capturing the requests.post
+       kwargs.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+# We rely on the real `sqlalchemy.exc` for `SQLAlchemyError` so the catch
+# path matches production. Skip the whole module cleanly if sqlalchemy isn't
+# installed in the runner's venv.
+try:
+    from sqlalchemy.exc import SQLAlchemyError  # noqa: E402
+except ImportError:  # pragma: no cover — only fires in stripped envs
+    pytest.skip("sqlalchemy not installed", allow_module_level=True)
+
+# Stub `src.database.connection` and `src.crosstrade.*` BEFORE importing the
+# module under test — these pull psycopg / httpx etc. that aren't needed for
+# the logic we're testing.
+_stub_db = type(sys)("src.database.connection")
+_stub_db.get_db = lambda: MagicMock()
+sys.modules.setdefault("src.database.connection", _stub_db)
+
+for sub in ("auth", "client", "trading"):
+    name = f"src.crosstrade.{sub}"
+    if name not in sys.modules:
+        mod = type(sys)(name)
+        if sub == "auth":
+            mod.CrossTradeAuth = MagicMock
+        elif sub == "client":
+            mod.CrossTradeAPIError = type("CrossTradeAPIError", (Exception,), {})
+            mod.CrossTradeClient = MagicMock
+        elif sub == "trading":
+            mod.CrossTradeTrader = MagicMock
+        sys.modules[name] = mod
+
+# `_alert_dedup` is the real module — we patch its `should_fire` inline per-test.
+
+from src.jobs import eval_threshold_monitor as etm  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _args(**kwargs) -> argparse.Namespace:
+    """Build an args namespace with the defaults the monitor expects."""
+    defaults = dict(dry_run=False, no_telegram=False, no_crosstrade=True)
+    defaults.update(kwargs)
+    return argparse.Namespace(**defaults)
+
+
+class _FakeSession:
+    """Records execute(...) calls; returns canned rows or raises."""
+
+    def __init__(
+        self,
+        strategies: list[dict] | None = None,
+        update_rowcount: int = 1,
+        raise_on_disable: bool = False,
+    ):
+        self.strategies = strategies or []
+        self.update_rowcount = update_rowcount
+        self.raise_on_disable = raise_on_disable
+        self.calls: list[str] = []  # SQL-text fragments for assertions
+        self.committed = False
+        self.rolled_back = False
+
+    def execute(self, stmt, params=None):
+        sql = str(stmt)
+        self.calls.append(sql)
+        # Match by SQL substring rather than the bound `text()` object.
+        if "FROM live_strategies ls" in sql:
+            class _Result:
+                def __init__(self, rows):
+                    self._rows = rows
+
+                def fetchall(self_):
+                    return [
+                        SimpleNamespace(_mapping=dict(r)) for r in self_._rows
+                    ]
+
+            return _Result(self.strategies)
+        if "UPDATE prop_farm_accounts" in sql:
+            return SimpleNamespace(rowcount=self.update_rowcount)
+        if "UPDATE live_strategies" in sql:
+            if self.raise_on_disable:
+                raise SQLAlchemyError(
+                    "gotcha_83_violation: cannot disable live_strategies.id=42 "
+                    "— 1 open live_positions row(s) exist"
+                )
+            return SimpleNamespace(rowcount=1)
+        return SimpleNamespace(rowcount=0)
+
+    def commit(self):
+        self.committed = True
+
+    def rollback(self):
+        self.rolled_back = True
+
+
+# ---------------------------------------------------------------------------
+# H1 — trigger raise on DISABLE → catch path
+# ---------------------------------------------------------------------------
+
+def test_h1_trigger_raise_returns_refused_open_and_rolls_back():
+    """Simulates the gotcha-#83 BEFORE UPDATE trigger raising during the
+    per-strategy DISABLE loop. handle_eval_pass MUST:
+      - rollback the transaction (MARK_EVAL_PASSED is also undone)
+      - emit a REFUSE-TRIGGER Telegram naming the failure
+      - return "refused_open" so the counter increments visibly
+    """
+    # Strategies snapshot shows zero open positions at Gate A (the TOCTOU
+    # window opens a NEW position between Gate A and the disable UPDATE).
+    strategies = [{"id": 42, "is_enabled": True, "open_positions": 0}]
+    session = _FakeSession(strategies=strategies, raise_on_disable=True)
+    row = {
+        "id": 1,
+        "account_name": "BX103090-04",
+        "firm": "Bulenox",
+        "sim_account_id": 7,
+    }
+    sent = []
+
+    with patch.object(etm, "send_telegram", lambda msg, no_tg: sent.append(msg)):
+        outcome = etm.handle_eval_pass(
+            session, row, etm.Decimal("60000"), etm.Decimal("60000"),
+            trader=None, args=_args(),
+        )
+
+    assert outcome == "refused_open"
+    assert session.rolled_back is True
+    assert session.committed is False
+    assert len(sent) == 1, "exactly one REFUSE-TRIGGER Telegram"
+    assert "REFUSED" in sent[0]
+    assert "gotcha-#83" in sent[0] or "gotcha_83" in sent[0]
+    assert "BX103090-04" in sent[0]
+
+
+def test_h1_no_trigger_raise_completes_normally():
+    """Same setup but no trigger raise — normal pass workflow runs."""
+    strategies = [{"id": 42, "is_enabled": True, "open_positions": 0}]
+    session = _FakeSession(strategies=strategies, raise_on_disable=False)
+    row = {
+        "id": 1,
+        "account_name": "BX103090-04",
+        "firm": "Bulenox",
+        "sim_account_id": 7,
+    }
+    sent = []
+    with patch.object(etm, "send_telegram", lambda msg, no_tg: sent.append(msg)):
+        outcome = etm.handle_eval_pass(
+            session, row, etm.Decimal("60000"), etm.Decimal("60000"),
+            trader=None, args=_args(),
+        )
+
+    assert outcome == "passed"
+    assert session.committed is True
+    assert session.rolled_back is False
+
+
+# ---------------------------------------------------------------------------
+# M1 — NULL-target Telegram dedup
+# ---------------------------------------------------------------------------
+
+def test_m1_dedup_first_call_returns_true():
+    """First fire — alert_dedup says should_fire=True → helper returns True."""
+    async def _fire(alert_type, subject_id, window_minutes):
+        return True
+
+    with patch.object(etm, "_alert_should_fire", _fire):
+        assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is True
+
+
+def test_m1_dedup_second_call_within_window_returns_false():
+    """Suppressed — alert_dedup says should_fire=False → helper returns False."""
+    async def _fire(alert_type, subject_id, window_minutes):
+        return False
+
+    with patch.object(etm, "_alert_should_fire", _fire):
+        assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is False
+
+
+def test_m1_dedup_window_is_24h():
+    """Validate the helper passes window_minutes=1440 (24h) not the default 60."""
+    captured = {}
+
+    async def _fire(alert_type, subject_id, window_minutes):
+        captured["alert_type"] = alert_type
+        captured["subject_id"] = subject_id
+        captured["window_minutes"] = window_minutes
+        return True
+
+    with patch.object(etm, "_alert_should_fire", _fire):
+        etm.should_send_null_target_warning(account_id=99, no_telegram=False)
+    assert captured["window_minutes"] == 24 * 60
+    assert captured["alert_type"] == "eval_monitor_null_target"
+    assert captured["subject_id"] == "pfa:99"
+
+
+def test_m1_dedup_no_telegram_short_circuits():
+    """--no-telegram → never even consult alert_dedup."""
+    called = {"hit": False}
+
+    async def _fire(alert_type, subject_id, window_minutes):
+        called["hit"] = True
+        return True
+
+    with patch.object(etm, "_alert_should_fire", _fire):
+        assert etm.should_send_null_target_warning(account_id=99, no_telegram=True) is False
+    assert called["hit"] is False, "no_telegram must short-circuit before alert_dedup"
+
+
+def test_m1_dedup_fail_open_on_alert_dedup_exception():
+    """If alert_dedup raises, fail OPEN (return True) — better duplicate than miss."""
+    async def _fire(alert_type, subject_id, window_minutes):
+        raise RuntimeError("simulated alert_dedup outage")
+
+    with patch.object(etm, "_alert_should_fire", _fire):
+        assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is True
+
+
+# ---------------------------------------------------------------------------
+# M3 — parse_mode HTML dropped from Telegram payload
+# ---------------------------------------------------------------------------
+
+def test_m3_send_telegram_drops_parse_mode():
+    """send_telegram MUST NOT include parse_mode in the POST kwargs.
+
+    A raw `<` from a CrossTrade error body / instrument name would
+    otherwise cause Telegram to return 400 (Bad Request) and the alert
+    would silently go missing.
+    """
+    captured = {}
+
+    class _FakeResp:
+        status_code = 200
+        text = "ok"
+
+    def _fake_post(url, json=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return _FakeResp()
+
+    with patch.object(etm, "TELEGRAM_BOT_TOKEN", "xxx"), \
+         patch.object(etm, "TELEGRAM_CHAT_ID", "111"), \
+         patch.object(etm.requests, "post", _fake_post):
+        etm.send_telegram(
+            "instrument <NQ.v.0> failed: <oops>",
+            no_telegram=False,
+        )
+
+    assert captured, "requests.post must have been called"
+    assert "parse_mode" not in captured["json"], (
+        "M3 regression: parse_mode reappeared in Telegram payload — "
+        "an unescaped '<' in user-controlled strings will 400 the request"
+    )
+    # The raw '<' must survive end-to-end (no escaping done client-side
+    # since the issue spec said 'drop is simpler').
+    assert "<NQ.v.0>" in captured["json"]["text"]
+    assert "<oops>" in captured["json"]["text"]
