@@ -1,0 +1,32 @@
+[Unit]
+Description=Ralph eval threshold monitor timer — every 5 min during RTH, hourly off-hours (issue #336)
+
+[Timer]
+# Issue #336: tight cadence during US futures RTH so a target crossing
+# can't slip past us between snapshots (Bulenox 2026-05-20 crossed and
+# re-crossed within minutes). NT AccountItemUpdate fires ~60s, so a
+# 5-min monitor cadence sees 5 snapshots per check — plenty of resolution
+# without hammering CrossTrade /positions.
+#
+# RTH:        Mon–Fri 13:30–21:00 UTC, every 5 min
+# Off-hours:  rest of the time, every 1h (NT closed; snapshots stale anyway)
+#
+# Persistent=true so a missed run (boot lag, package update) fires on next
+# resume rather than silently skipping.
+
+# RTH cadence
+OnCalendar=Mon..Fri *-*-* 13:30/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 14:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 15:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 16:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 17:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 18:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 19:00/5:00 UTC
+OnCalendar=Mon..Fri *-*-* 20:00/5:00 UTC
+# Off-hours cadence (hourly)
+OnCalendar=*-*-* 00,01,02,03,04,05,06,07,08,09,10,11,12,21,22,23:00:00 UTC
+
+Persistent=true
+
+[Install]
+WantedBy=timers.target

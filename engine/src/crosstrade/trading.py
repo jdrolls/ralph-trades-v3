@@ -311,6 +311,103 @@ class CrossTradeTrader:
             log.error("flatten_failed: account=%s instrument=%s error=%s", account_name, instrument, str(e))
             return False
 
+    async def flatten_account(self, account_name: str) -> dict:
+        """Close every open position on an account (defense-in-depth flatten).
+
+        Issue #336 — eval-threshold-monitor calls this when an eval account
+        crosses its profit target. The pre-check should already have
+        confirmed zero open positions, but we still send the per-instrument
+        `closeposition` for every position CrossTrade reports back. If the
+        position list is empty, this is a no-op that returns ok=True with
+        flattened=0.
+
+        Returns:
+            {
+              "ok": bool,           # True iff every flatten succeeded (or 0 positions)
+              "account": str,
+              "flattened": int,     # count of `closeposition` signals sent ok
+              "failed": int,        # count of `closeposition` signals that errored
+              "positions": list[dict],  # raw position list at flatten time (for log)
+              "error": Optional[str],   # set when `ok=False`
+            }
+        """
+        log.info("flatten_account_starting: account=%s", account_name)
+
+        # 1. Snapshot positions via REST (raises on network failure — caller wraps).
+        try:
+            positions = await self.get_positions(account_name=account_name)
+        except Exception as e:
+            log.error("flatten_account_get_positions_failed: account=%s error=%s", account_name, str(e))
+            return {
+                "ok": False,
+                "account": account_name,
+                "flattened": 0,
+                "failed": 0,
+                "positions": [],
+                "error": f"get_positions failed: {e}",
+            }
+
+        if not positions:
+            log.info("flatten_account_no_positions: account=%s (already flat)", account_name)
+            return {
+                "ok": True,
+                "account": account_name,
+                "flattened": 0,
+                "failed": 0,
+                "positions": [],
+                "error": None,
+            }
+
+        # 2. Fire `closeposition` per instrument. CrossTrade returns the NT
+        #    front-month instrument string verbatim (e.g. "MES JUN26"); we
+        #    pass it straight back, NOT through _instrument_for_nt — that
+        #    helper expects Ralph IDs (ES.v.0). Build the signal directly.
+        flattened = 0
+        failed = 0
+        positions_log = []
+        for pos in positions:
+            instrument_str = pos.instrument
+            positions_log.append({
+                "instrument": instrument_str,
+                "net_pos": pos.net_pos,
+                "avg_price": pos.avg_price,
+            })
+            signal = self._build_signal(
+                command="closeposition",
+                account=account_name,
+                instrument=instrument_str,
+            )
+            try:
+                result = await self.client.send_webhook(signal)
+                if isinstance(result, dict) and result.get("error"):
+                    log.error(
+                        "flatten_account_closepos_error: account=%s instrument=%s error=%s",
+                        account_name, instrument_str, result["error"],
+                    )
+                    failed += 1
+                else:
+                    log.info(
+                        "flatten_account_closepos_sent: account=%s instrument=%s",
+                        account_name, instrument_str,
+                    )
+                    flattened += 1
+            except Exception as e:
+                log.error(
+                    "flatten_account_closepos_failed: account=%s instrument=%s error=%s",
+                    account_name, instrument_str, str(e),
+                )
+                failed += 1
+
+        ok = failed == 0
+        return {
+            "ok": ok,
+            "account": account_name,
+            "flattened": flattened,
+            "failed": failed,
+            "positions": positions_log,
+            "error": None if ok else f"{failed}/{flattened + failed} flatten signals failed",
+        }
+
     async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
         """Cancel all pending orders.
 
