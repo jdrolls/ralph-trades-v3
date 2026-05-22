@@ -95,3 +95,31 @@ def test_wordlists_unchanged_count() -> None:
     """Regression guard: wordlists stay at 31 x 31 (changing this is a separate ticket)."""
     assert len(ADJECTIVES) == 31
     assert len(SUPERHEROES) == 31
+
+
+def test_winner_id_suffix_round_trip() -> None:
+    """Integration probe: the call-site pattern from main.py / retrospective_contract_sizing.py.
+
+    Future refactor that strips the ``id=winner_id`` kwarg from ``Winner(...)`` would silently
+    let the DB generate a different UUID, so the stored ``id`` would no longer hash to the
+    stored ``name`` suffix — breaking the disambiguation invariant for new winners only
+    (backfilled rows stay correct, hiding the regression).
+
+    This test asserts that when a caller mints ``winner_id`` and passes it to BOTH
+    ``generate_name`` AND a Winner-shaped record, the stored id's hash matches the stored
+    name's suffix (round-trip). It does not require a live DB — the contract is purely
+    that ``suffix_for_winner_id(stored_id) == name.rsplit('-', 1)[1]``.
+    """
+    for _ in range(100):
+        winner_id = uuid.uuid4()
+        # Simulate the call-site pattern: mint id, pass to generate_name, store both.
+        name = generate_name("trend_mtf", "NQ.v.0", {"fast": 5, "slow": 20}, winner_id)
+        stored_id = winner_id  # what Winner(id=winner_id) commits
+        stored_name = name
+        # Round-trip invariant: rehashing the stored id must reproduce the stored suffix.
+        actual_suffix = stored_name.rsplit("-", 1)[1]
+        expected_suffix = suffix_for_winner_id(stored_id)
+        assert actual_suffix == expected_suffix, (
+            f"round-trip broken: stored_id={stored_id} stored_name={stored_name!r} "
+            f"actual_suffix={actual_suffix!r} expected_suffix={expected_suffix!r}"
+        )

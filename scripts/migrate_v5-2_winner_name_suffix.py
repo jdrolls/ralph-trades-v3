@@ -198,9 +198,19 @@ def apply_notes_backfill(db, dry_run: bool) -> dict:
     return {"candidates": len(candidates), "applied": applied}
 
 
-def verify_postmigration(db) -> None:
-    """Post-apply sanity probes — match ISC-12/13/14/15."""
+def verify_postmigration(db) -> bool:
+    """Post-apply sanity probes — match ISC-12/13/14/15.
+
+    Returns True if every probe passes. False on ANY violation so the caller
+    can fail loudly (silent-failure-hunter F1 from PR #354 review).
+
+    ISC-13 (collision count) is the only soft probe — the 4-char hex suffix
+    has a small birthday-paradox residual within shared (adj,noun) buckets;
+    on the 15K-winner corpus the theoretical expectation is ~1.83 and we
+    accept up to 5 without failing (follow-up tracks per-bucket disambiguation).
+    """
     print("\n[verify] post-migration probes:")
+    ok = True
     unsuffixed = db.execute(
         text("SELECT COUNT(*) FROM winners WHERE name IS NOT NULL AND name !~ '-[0-9a-f]{4}$'")
     ).scalar()
@@ -215,8 +225,18 @@ def verify_postmigration(db) -> None:
     print(f"  total winners (named): {total}")
     print(f"  unsuffixed remaining:  {unsuffixed}  (ISC-12 = 0)")
     print(f"  distinct names:        {distinct}")
-    print(f"  name collisions:       {collisions}  (ISC-13 = 0)")
+    print(f"  name collisions:       {collisions}  (ISC-13 <= 5)")
     print(f"  max name length:       {maxlen}      (ISC-15 <= 30)")
+
+    if unsuffixed:
+        print(f"  [FAIL] ISC-12: {unsuffixed} winners still un-suffixed")
+        ok = False
+    if collisions > 5:
+        print(f"  [FAIL] ISC-13: {collisions} collisions exceeds birthday-paradox tolerance (5)")
+        ok = False
+    if maxlen is not None and maxlen > 30:
+        print(f"  [FAIL] ISC-15: max name length {maxlen} > 30")
+        ok = False
 
     # ISC-14: spot-check Python suffix == Postgres suffix
     sample = db.execute(
@@ -236,6 +256,10 @@ def verify_postmigration(db) -> None:
         actual_suffix = name.rsplit("-", 1)[1]
         agree = (py_suffix == pg_suffix == actual_suffix)
         print(f"  {wid} {name} py={py_suffix} pg={pg_suffix} actual={actual_suffix} ok={agree}")
+        if not agree:
+            print(f"  [FAIL] ISC-14: suffix mismatch on {wid}")
+            ok = False
+    return ok
 
 
 def main() -> int:
@@ -254,13 +278,14 @@ def main() -> int:
 
     dry_run = args.dry_run
 
+    verify_ok = True
     with get_db() as db:
         winner_stats = apply_winner_suffix(db, dry_run=dry_run)
         notes_stats: dict | None = None
         if args.backfill_notes or dry_run:
             notes_stats = apply_notes_backfill(db, dry_run=dry_run)
         if args.apply:
-            verify_postmigration(db)
+            verify_ok = verify_postmigration(db)
 
     print("\nsummary:")
     print(f"  winners: targets={winner_stats['targets']} applied={winner_stats['applied']}")
@@ -268,6 +293,9 @@ def main() -> int:
         print(
             f"  notes:   candidates={notes_stats['candidates']} applied={notes_stats['applied']}"
         )
+    if args.apply and not verify_ok:
+        print("  [FAIL] post-migration verification reported violations — see above")
+        return 1
     return 0
 
 
