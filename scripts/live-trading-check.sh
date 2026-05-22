@@ -862,8 +862,14 @@ fi
 # Check parquet files for active instruments only. Inactive instruments
 # (active=false in DB) are excluded — their stale cache is expected and
 # intentional (e.g. no IBKR subscription, or deliberately disabled).
-# Threshold: 3 days (Friday 22:00 UTC backfill + Monday 12:00 UTC
-# health check = ~2.5 days max gap, so 3 days avoids false positives).
+# Threshold: 2 days (issue #349). The daily Mon-Fri IBKR backfill at
+# 22:30 UTC + a pre-market check at 12:30 UTC = ~14h since last refresh
+# on a normal weekday, so 2 days catches a SINGLE missed daily run while
+# still giving a holiday/weekend gap (e.g. Thu-Mon = 4 days) explicit
+# headroom — those days are caught by the Gate 7 hard pre-market gate
+# above (7d hard cap). Previous 3d threshold (pre-#349) tolerated three
+# consecutive silent days before any human-visible signal; tightening
+# to 2d means a single dropped daily run shows up the next morning.
 STALE_DATA_DETAIL=""
 STALE_DATA_COUNT=0
 DATA_CACHE_DIR="$ENGINE_DIR/data/nt_exports/cache"
@@ -881,7 +887,7 @@ is_inactive() {
 }
 
 if [[ -d "$DATA_CACHE_DIR" ]]; then
-    STALE_THRESHOLD_DAYS=3
+    STALE_THRESHOLD_DAYS=2
     NOW_EPOCH=$(date +%s)
     STALE_EPOCH=$((NOW_EPOCH - STALE_THRESHOLD_DAYS * 86400))
 
@@ -1030,6 +1036,52 @@ if [[ "$INVOCATION_PHASE" == "post_market" ]] && [[ "${RALPH_SKIP_POST_MARKET_AU
                 "" "" "" >/dev/null 2>&1 || true
         fi
     fi
+fi
+
+
+# ============================================================
+# 9b. Timer-health check (issue #349)
+# ============================================================
+# Critical user-systemd timers that, if missing or disabled, surface as silent
+# operational gaps days later (parquet staleness, missed audits). We do NOT
+# auto-fix here — re-enabling a deliberately-disabled timer would clobber an
+# operator decision. We only alert.
+#
+# Membership rule: a timer earns a slot in this list when its absence has been
+# observed (or is likely) to silently degrade live trading or its audit trail.
+#   - ralph-daily-ibkr-backfill.timer  (issue #349) — Mon-Fri parquet refresh
+#   - ralph-sunday-ibkr-backfill.timer (issue #181) — weekly 365-day re-baseline
+#   - ralph-live-eval.timer            (V4.0 daily live-vs-backtest comparison)
+#   - ralph-winner-reeval.timer        (V4.0 nightly winner-degradation check)
+# Intentionally NOT in this list: ralph-data-refresh.timer — deprecated by
+# #349; if it's still enabled after the #349 migration completes that's an
+# operator concern, not a critical-gate.
+TIMER_HEALTH_DETAIL=""
+TIMER_HEALTH_BAD=0
+CRITICAL_TIMERS=(
+    "ralph-daily-ibkr-backfill.timer"
+    "ralph-sunday-ibkr-backfill.timer"
+    "ralph-live-eval.timer"
+    "ralph-winner-reeval.timer"
+)
+for T in "${CRITICAL_TIMERS[@]}"; do
+    # user_systemctl wraps the cron/sudo XDG_RUNTIME_DIR dance from Section 0.
+    # is-enabled returns:
+    #   "enabled"        — fine
+    #   "disabled"       — operator-disabled, surface as alert
+    #   "static"         — not relevant for our timers (they all have [Install])
+    #   "" / non-zero    — unit file missing entirely, surface as alert
+    T_STATE=$(user_systemctl is-enabled "$T" 2>/dev/null || echo "missing")
+    T_STATE="${T_STATE:-missing}"
+    if [[ "$T_STATE" != "enabled" ]]; then
+        TIMER_HEALTH_DETAIL="${TIMER_HEALTH_DETAIL}  ${T}: ${T_STATE}\n"
+        TIMER_HEALTH_BAD=$((TIMER_HEALTH_BAD + 1))
+    fi
+done
+
+if [[ "$TIMER_HEALTH_BAD" -gt 0 ]]; then
+    ALERTS="${ALERTS}Critical user-systemd timers not enabled (${TIMER_HEALTH_BAD}):\n${TIMER_HEALTH_DETAIL}Fix: ssh dora; systemctl --user enable --now <timer-name>\n"
+    ALL_OK=false
 fi
 
 
