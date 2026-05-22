@@ -1,0 +1,197 @@
+#!/bin/bash
+# Daily IBKR Backfill (Mon-Fri)
+# Light-touch 3-day window refresh of the _stitched.parquet cache so the
+# weekday cache never goes more than 1 trading-day stale. Companion to
+# scripts/sunday-ibkr-backfill.sh (weekly 365-day re-baseline + --reenable).
+#
+# Scheduled via systemd: ralph-daily-ibkr-backfill.timer (Mon..Fri 22:30 UTC).
+#
+# WHY THIS EXISTS — issue #349:
+#   - ralph-data-refresh.timer (Tradovate Demo path) runs daily but writes
+#     <sym>_1m.parquet (NOT *_stitched.parquet) and has been returning
+#     no_bars_returned on every symbol for weeks — silent no-op deprecated path.
+#   - ralph-sunday-ibkr-backfill.timer (IBKR path) runs ONCE per week. When
+#     it succeeds, cache is fresh Monday; by Friday it's 5d old. When it
+#     fails, cache goes 7+ days stale before any human notices.
+#   - This wrapper closes that gap: a daily Mon-Fri IBKR refresh that
+#     LOUDLY reports STARTING / COMPLETED / FAILED with last-20-log-lines
+#     on failure. Silent failure is the bug class issue #181 + #223 +
+#     gotcha #81 + feedback_silent_failures_cluster.md all chase.
+#
+# DO NOT add a matching crontab entry — the lockfile guard catches duplicates
+# but the duplicate wastes the gateway-wait window before any python execution.
+#
+# OUT OF SCOPE for this wrapper (Sunday's job):
+#   - --reenable (instrument lifecycle changes belong to the weekly job)
+#   - --restart-engine (engine restart belongs to the weekly job; daily
+#     refresh updates the parquet on disk and ralph-engine picks it up on
+#     its own ~hourly data-reload cycle — no executor downtime needed)
+#   - --days 365 full re-baseline (overkill for daily incremental gap)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENGINE_DIR="$SCRIPT_DIR/../engine"
+LOG_FILE="$ENGINE_DIR/ibkr_backfill.log"
+ENV_FILE="$ENGINE_DIR/.env"
+# Distinct lockfile from the Sunday wrapper so the two can co-exist if their
+# windows ever overlap (e.g. Friday 22:30 UTC daily + Saturday 23:00 UTC weekly,
+# 24.5h apart in normal operation — but a hung Friday run could spill into
+# Saturday's window and we must not block the weekly re-baseline). Each wrapper
+# guards its OWN lock; the systemd timer schedule guarantees no overlap within
+# a single wrapper.
+LOCK_FILE="/tmp/ralph-daily-ibkr-backfill.lock"
+
+# Prevent concurrent runs (e.g. systemd timer firing while a previous run
+# still has the gateway open). Lock is released automatically when the
+# script exits (fd 9 closes).
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
+
+# Load Telegram credentials from engine .env so the systemd timer fires loud
+# alerts without depending on the systemd EnvironmentFile alone. (EnvironmentFile
+# is set in the service unit too, but the wrapper does its own grep so an
+# operator running it manually from any shell still gets Telegram output.)
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+
+send_telegram() {
+    local msg="$1"
+    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" \
+            -d parse_mode="HTML" \
+            --data-urlencode "text=${msg}" \
+            > /dev/null 2>&1 || true
+    fi
+}
+
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Market-day gate. The timer schedule is `Mon..Fri *-*-* 22:30:00` so weekdays
+# are already covered by systemd, but US futures holidays (New Year's, MLK,
+# Presidents', Good Friday, Memorial Day, Juneteenth, Independence Day, Labor
+# Day, Thanksgiving, Christmas) still fall on weekdays. Skipping on those days
+# avoids the IBKR rate-limit hit + the noisy Telegram for a no-op pass.
+#
+# Approach: use US-futures-holiday rough check via `python3 -c` against pandas
+# (always installed in engine venv). Falls open if pandas/holidays is missing
+# so a typo here never blocks a real refresh.
+HOLIDAY_CHECK_PY="$ENGINE_DIR/.venv/bin/python3"
+TODAY_US_DATE=$(TZ='America/New_York' date '+%Y-%m-%d')
+IS_HOLIDAY=0
+if [[ -x "$HOLIDAY_CHECK_PY" ]]; then
+    # Defensive: any python exception leaves IS_HOLIDAY=0 (run anyway). The
+    # gate is OPT-IN — wrong "false-not-holiday" never blocks; wrong
+    # "false-holiday" wastes one no-op pass against IBKR. Failing open is
+    # the strictly safer side for a cache-refresh job.
+    IS_HOLIDAY=$("$HOLIDAY_CHECK_PY" -c "
+import datetime
+try:
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    cal = USFederalHolidayCalendar()
+    today = datetime.date.fromisoformat('${TODAY_US_DATE}')
+    holidays = cal.holidays(start=today, end=today)
+    print(1 if len(holidays) > 0 else 0)
+except Exception:
+    print(0)
+" 2>/dev/null || echo 0)
+fi
+
+if [[ "$IS_HOLIDAY" == "1" ]]; then
+    echo "$START_TS Skipped — US holiday (${TODAY_US_DATE})" >> "$LOG_FILE"
+    send_telegram "🗓️ <b>Daily IBKR Backfill: SKIPPED</b>
+${TODAY_US_DATE} is a US federal holiday — futures session was closed.
+Cache stays at prior business-day mtime. Sunday weekly re-baseline still runs Sat 23:00 UTC."
+    exit 0
+fi
+
+# Send STARTING Telegram FIRST, before any redirect to $LOG_FILE. If the log
+# directory is missing/unwritable, the redirect fails under `set -e` and aborts
+# the script — sending the alert first guarantees at least one human-visible
+# signal even in that edge case. (Pattern from sunday-ibkr-backfill.sh after
+# silent-failure-hunter review of #181.)
+send_telegram "🟡 <b>Daily IBKR Backfill: STARTING</b>
+Started at ${START_TS}
+Host: $(hostname)
+Log: ${LOG_FILE}"
+
+echo "$START_TS Starting daily IBKR backfill (3-day window)..." >> "$LOG_FILE"
+
+# Pre-flight: verify IB Gateway is reachable before spending time in .venv
+# activation. Mirrors sunday-ibkr-backfill.sh exactly.
+IB_HOST="127.0.0.1"
+IB_PORT="4001"
+if ! nc -z -w5 "$IB_HOST" "$IB_PORT" 2>/dev/null; then
+    MSG="❌ <b>Daily IBKR Backfill: ABORTED</b>
+IB Gateway not reachable at ${IB_HOST}:${IB_PORT} — backfill skipped.
+Start IB Gateway and re-run manually: <code>scripts/daily-ibkr-backfill.sh</code>"
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: IB Gateway not reachable — aborting" >> "$LOG_FILE"
+    send_telegram "$MSG"
+    exit 1
+fi
+
+cd "$ENGINE_DIR"
+source .venv/bin/activate
+
+# Run backfill. CAUTION: the `|| EXIT_CODE=$?` recovery operator is REQUIRED
+# because `set -e` would otherwise abort the script on a non-zero python3
+# exit before the EXIT_CODE capture and the failure-Telegram block can run.
+# That bug masked four consecutive Sunday cron failures (issue #181, gotcha #81).
+# Initialize EXIT_CODE=0 explicitly — `set -e + EXIT_CODE=$?` is the documented
+# silent-failure pattern; `EXIT_CODE=0; ... || EXIT_CODE=$?` is the fix.
+#
+# --wait-for-gateway: cap defaults to 30 min in ibkr_backfill.py, overridable
+#                     via env IBKR_GATEWAY_WAIT_MINUTES (issue #268).
+# --days 3:           daily incremental gap is ≤1 trading-day after a successful
+#                     prior daily run, ≤4 days after a Friday gap or one missed
+#                     daily; 3 days is the minimum window that covers a single-
+#                     day miss without paying the cost of a full re-baseline.
+# NO --reenable:      lifecycle changes belong to the weekly Sunday job.
+# NO --restart-engine: ralph-engine reloads parquet on its own cycle; no
+#                     reason to incur restart blast-radius on a daily refresh.
+# python3 -u:         unbuffered output so logs appear in real-time through
+#                     any pipeline.
+EXIT_CODE=0
+python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
+    --wait-for-gateway \
+    --days 3 \
+    >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+if [ "$EXIT_CODE" -eq 0 ]; then
+    echo "$END_TS Daily backfill completed successfully" >> "$LOG_FILE"
+    send_telegram "✅ <b>Daily IBKR Backfill: COMPLETED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+Log: ${LOG_FILE}"
+else
+    echo "$END_TS Daily backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    # Include last 20 lines of the log so the operator can see WHY without
+    # SSHing in. Escape HTML-special characters because the log routinely
+    # contains things like `<Future ...>`, `<Contract ...>`, and `<stdin>`
+    # from Python tracebacks — Telegram parse_mode=HTML returns 400 on a
+    # stray `<` and our `curl ... || true` would swallow that, re-creating
+    # the silent-failure mode this wrapper is meant to eliminate.
+    # Order matters: ampersand must be replaced first.
+    LOG_TAIL_RAW="$(tail -n 20 "$LOG_FILE" 2>/dev/null || echo '(unable to read log)')"
+    LOG_TAIL="$(printf '%s' "$LOG_TAIL_RAW" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+    send_telegram "❌ <b>Daily IBKR Backfill: FAILED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+Exit code: ${EXIT_CODE}
+Log: ${LOG_FILE}
+
+<b>Last 20 log lines:</b>
+<pre>${LOG_TAIL}</pre>"
+fi
+
+exit "$EXIT_CODE"
