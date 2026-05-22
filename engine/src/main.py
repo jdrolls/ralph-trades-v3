@@ -15,6 +15,7 @@ import asyncio
 import random
 import signal
 import sys
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional, Any
@@ -1360,9 +1361,10 @@ class RalphEngine:
             apex_contracts = result.get("v5", {}).get("eval", {}).get("avg_days_to_pass") if result.get("v5") else None
             apex_avg_days = apex_contracts  # Use eval avg days as best metric
 
-        # Generate Name
+        # Mint winner_id upfront so the hero_name carries its deterministic suffix (issue #348).
+        winner_id = uuid.uuid4()
         hero_name = generate_name(
-            strategy_type["id"], instrument["symbol"], clean_params
+            strategy_type["id"], instrument["symbol"], clean_params, winner_id
         )
 
         # Issue #314: Discovery-side SL realism check.
@@ -1414,6 +1416,7 @@ class RalphEngine:
 
         with get_db() as db:
             winner = Winner(
+                id=winner_id,
                 run_id=run_id,
                 name=hero_name,
                 strategy_type_id=strategy_type["id"],

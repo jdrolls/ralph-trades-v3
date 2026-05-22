@@ -243,7 +243,7 @@ function CorrelationMatrix({ data }: { data: RiskCorrelationResponse | null }) {
               style={{ width: cellSize, height: 80, transform: 'rotate(-60deg) translate(0, 50px)' }}
               title={`${s.winner_name} (${s.strategy_type} · ${shortInstrument(s.instrument)} · ${s.account})`}
             >
-              {s.winner_name.slice(0, 16)}
+              {s.winner_name.slice(0, 21)}
             </div>
           ))}
         </div>
