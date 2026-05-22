@@ -1,0 +1,27 @@
+[Unit]
+Description=Ralph Daily IBKR Backfill Timer (Mon-Fri)
+
+[Timer]
+# Mon-Fri 22:30 UTC = 4:30 PM MT / 6:30 PM ET — ~2 hours after CME equity-
+# index session close (21:00 UTC futures close + 1.5h settlement buffer).
+# Companion to ralph-sunday-ibkr-backfill.timer (Sat 23:00 UTC), which does
+# the weekly 365-day re-baseline + --reenable. This daily timer does a
+# lightweight 3-day refresh so the parquet cache never goes more than 1
+# trading-day stale.
+#
+# Why 22:30 UTC and not later: IBKR's daily maintenance window starts ~23:45
+# ET (03:45 UTC). 22:30 UTC gives us a wide gap on both ends. Also matches
+# Section 7b in live-trading-check.sh's 22:00 UTC post-market invocation:
+# Gate 7b will report fresh data on the NEXT pre-market check (12:30 UTC).
+#
+# Persistent=true catches up if the system was off at the scheduled time
+# (e.g. host reboot during the window — backfill still runs as soon as the
+# user-systemd manager comes back up).
+#
+# DO NOT add a parallel crontab entry — the lockfile guard catches duplicates
+# but the duplicate wastes the gateway-wait window before any python execution.
+OnCalendar=Mon..Fri *-*-* 22:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

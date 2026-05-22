@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph Daily IBKR Backfill (Mon-Fri parquet cache refresh)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/daily-ibkr-backfill.sh
+# 3600s = 60 min budget. Daily 3-day refresh on ~30 instruments at ~30s each
+# is well under this cap; the Sunday weekly job uses 7200s because it does
+# a 365-day re-baseline. Tighter cap here so a hung gateway-wait surfaces
+# faster as a systemd timeout rather than silently consuming a slot.
+TimeoutStartSec=3600
+
+[Install]
+WantedBy=default.target
