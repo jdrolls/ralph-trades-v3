@@ -20,6 +20,7 @@ Usage:
 
 import argparse
 import sys
+import uuid
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
@@ -288,11 +289,13 @@ def create_winner_from_analysis(
     params["_retrospective_parent_id"] = run["id"]
     params["_retrospective_timestamp"] = datetime.now().isoformat()
 
-    # Generate name
+    # Mint winner_id upfront so the hero_name carries its deterministic suffix (issue #348).
+    winner_id = uuid.uuid4()
     hero_name = generate_name(
         run["strategy_type_id"],
         run["instrument_id"].split(".")[0],
         params,
+        winner_id,
     )
 
     # Calculate DSR (approximation - use original trial count)
@@ -303,6 +306,7 @@ def create_winner_from_analysis(
 
     with get_db() as db:
         winner = Winner(
+            id=winner_id,
             run_id=run["id"],
             name=hero_name,
             strategy_type_id=run["strategy_type_id"],
