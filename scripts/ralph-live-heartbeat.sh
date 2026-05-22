@@ -15,6 +15,17 @@
 # those hours we alert via Telegram but do NOT auto-restart, since the engine
 # may be intentionally stopped over weekends/holidays.
 #
+# Boot grace (BOOT_GRACE_SEC=900, i.e. 15 min) — the executor's cold-start
+# sequence runs IBKR contract qualification + bar loading sequentially across
+# all active instruments (~5-15s each), then strategy registration, before
+# emitting the first `executor_heartbeat`. Empirically measured 2026-05-22:
+# 11 active instruments → 8m48s from systemd ActiveEnterTimestamp to first
+# heartbeat. The original 60s grace caused a runaway restart loop that day
+# (every 2 min, ~35 min of churn, zero fills until 14:05 UTC) — the watchdog
+# kept SIGTERM-ing the executor mid-boot, which guaranteed it never emitted
+# a heartbeat and triggered another restart. We now wait 15 min after any
+# ActiveEnterTimestamp before evaluating heartbeat staleness.
+#
 # Pairs with: ralph-live-heartbeat.timer (every 2 min)
 # Coupled with: engine/ralph-live.service (V4.1.35 watchdog non-zero exit)
 #
@@ -26,6 +37,10 @@ set -uo pipefail
 
 VERBOSE=false
 [[ "${1:-}" == "--verbose" ]] && VERBOSE=true
+
+# Boot grace: how long to wait after systemd ActiveEnterTimestamp before
+# trusting heartbeat-staleness signals. See header for incident context.
+BOOT_GRACE_SEC=900
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
@@ -109,14 +124,17 @@ LAST_HEARTBEAT=$(journalctl -u ralph-live --since "10 minutes ago" --no-pager 2>
 
 if [[ -z "$LAST_HEARTBEAT" ]]; then
     # No heartbeat in last 10 min — definitely stale (or freshly started).
-    # Check uptime — if service started <60s ago, give it time to emit one.
+    # Check uptime — if service started <BOOT_GRACE_SEC ago, give the cold-start
+    # sequence (IBKR contract qual + bar load + strategy registration) time to
+    # finish before declaring the heartbeat stalled. See header for the
+    # 2026-05-22 runaway-loop incident that motivates this grace window.
     START_TS=$(systemctl show ralph-live --property=ActiveEnterTimestamp --value 2>/dev/null || echo "")
     if [[ -n "$START_TS" ]]; then
         START_EPOCH=$(date -d "$START_TS" +%s 2>/dev/null || echo 0)
         NOW_EPOCH=$(date +%s)
         UPTIME=$((NOW_EPOCH - START_EPOCH))
-        if [[ "$UPTIME" -lt 60 ]]; then
-            log "ralph-live just started (${UPTIME}s ago) — skipping stale-heartbeat check"
+        if [[ "$UPTIME" -lt "$BOOT_GRACE_SEC" ]]; then
+            log "ralph-live within boot grace (${UPTIME}s < ${BOOT_GRACE_SEC}s) — no heartbeat yet is expected, skipping restart"
             exit 0
         fi
     fi
@@ -140,6 +158,22 @@ NOW_EPOCH=$(date +%s)
 HEARTBEAT_AGE=$((NOW_EPOCH - HEARTBEAT_EPOCH))
 
 log "last heartbeat: ${LAST_HEARTBEAT} (age=${HEARTBEAT_AGE}s)"
+
+# Boot-grace short-circuit (BEFORE the staleness check): an old heartbeat
+# line from a prior PID can linger in `journalctl --since "10 minutes ago"`
+# after a fresh restart, which would falsely trigger a stale-heartbeat
+# restart during cold-start. If the service has been up less than
+# BOOT_GRACE_SEC, trust ActiveEnterTimestamp over any heartbeat we found.
+START_TS=$(systemctl show ralph-live --property=ActiveEnterTimestamp --value 2>/dev/null || echo "")
+if [[ -n "$START_TS" ]]; then
+    START_EPOCH=$(date -d "$START_TS" +%s 2>/dev/null || echo 0)
+    NOW_EPOCH=$(date +%s)
+    UPTIME=$((NOW_EPOCH - START_EPOCH))
+    if [[ "$UPTIME" -lt "$BOOT_GRACE_SEC" ]]; then
+        log "ralph-live within boot grace (${UPTIME}s < ${BOOT_GRACE_SEC}s) — ignoring stale heartbeat (age=${HEARTBEAT_AGE}s) from prior PID, skipping restart"
+        exit 0
+    fi
+fi
 
 if [[ "$HEARTBEAT_AGE" -gt 300 ]]; then
     if in_market_session; then
