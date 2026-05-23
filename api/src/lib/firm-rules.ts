@@ -13,6 +13,17 @@
  *
  * Do NOT add firm-specific math anywhere else. If a new firm needs a different
  * floor formula, extend this file and surface drawdown_type per firm.
+ *
+ * --- Profit target lookup (issue #356) ---
+ *
+ * `FIRM_PROFIT_TARGET` mirrors the `profit_target` field on every FirmConfig
+ * in engine/src/core/firm_configs.py. The Python side is canonical; if you
+ * add a firm or account_size there, mirror it here OR scoring/threshold
+ * monitoring will silently regress.
+ *
+ * Apex isn't in firm_configs.py (native discovery target), but its profit
+ * targets are defined in engine/src/core/apex.py:1461-1482 — mirrored here
+ * because operators add apex accounts through this same POST endpoint.
  */
 
 // Firm drawdown limits by (firm, account_size). Mirrors firm_configs.py
@@ -82,4 +93,47 @@ export function computeDrawdownConsumedPct(
   const consumed = accountSize - Number(currentBalance);
   if (consumed <= 0) return 0;
   return Math.min(1, consumed / drawdownLimit);
+}
+
+// ============================================================================
+// Profit-target lookup (issue #356)
+// ============================================================================
+//
+// Canonical source: engine/src/core/firm_configs.py (FirmConfig.profit_target)
+// + engine/src/core/apex.py:1461-1482 (apex sizes — not in firm_configs.py).
+//
+// Used by POST /api/prop-farm/accounts INSERT to populate
+// `profit_target_amount` so eval_threshold_monitor (which alerts on NULL —
+// engine/src/jobs/eval_threshold_monitor.py:593) doesn't fire on every new row.
+//
+// DRIFT RISK: if engine/src/core/firm_configs.py FirmConfig.profit_target
+// changes for any (firm, account_size) pair, this table MUST be updated. The
+// Python side is single source of truth — this is a deliberate JS mirror, not
+// a fork. Same shape may exist on high_water_mark / trailing_drawdown /
+// max_drawdown columns (audit deferred per issue #356 acceptance criteria).
+export const FIRM_PROFIT_TARGET: Record<string, Record<number, number>> = {
+  apex:         { 25000: 1500, 50000: 3000, 100000: 6000, 150000: 9000 },
+  tradeify:     { 50000: 3000, 100000: 6000 },
+  bulenox:      { 50000: 3000, 100000: 6000 },
+  mffu:         { 50000: 3000 },
+  lucid:        { 50000: 3000, 100000: 6000 },
+  blusky:       { 50000: 3000, 100000: 6000 },
+  goat:         { 50000: 3000, 100000: 6000 },
+  tradeday:     { 50000: 3000, 100000: 6000 },
+  blueguardian: { 50000: 3000, 100000: 6000 },
+};
+
+/**
+ * Look up the canonical `profit_target_amount` for a (firm, account_size) tuple.
+ *
+ * Returns null when the firm or size is unknown — caller should still allow
+ * the INSERT (the row will be NULL and eval_threshold_monitor will alert,
+ * which is the existing behavior for unknown firms). Logging unknown lookups
+ * is the caller's responsibility.
+ */
+export function getProfitTargetAmount(
+  firm: string,
+  accountSize: number,
+): number | null {
+  return FIRM_PROFIT_TARGET[firm]?.[accountSize] ?? null;
 }

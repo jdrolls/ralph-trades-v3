@@ -7,7 +7,7 @@
 import { Hono } from 'hono';
 import { sql } from '../db';
 import { authMiddleware } from '../middleware/auth';
-import { computeDrawdownRemaining } from '../lib/firm-rules';
+import { computeDrawdownRemaining, getProfitTargetAmount } from '../lib/firm-rules';
 
 const router = new Hono();
 router.use('*', authMiddleware);
@@ -64,27 +64,42 @@ router.get('/api/prop-farm/accounts', async (c) => {
 });
 
 // POST /api/prop-farm/accounts - Create new prop farm account
+//
+// Issue #356: `profit_target_amount` is looked up from firm-rules.ts on insert
+// so `eval_threshold_monitor` (engine/src/jobs/eval_threshold_monitor.py) does
+// NOT alert on every new account. Caller can override by passing
+// `profit_target_amount` in the body; unknown (firm, size) tuples fall back to
+// NULL with the existing alert behavior.
 router.post('/api/prop-farm/accounts', async (c) => {
   const body = await c.req.json();
   const {
     firm, account_name, account_size, drawdown_type, winner_id,
     sim_account_id, strategy_type, instrument, status = 'eval',
-    eval_cost, activation_cost, eval_start_date, current_balance, notes
+    eval_cost, activation_cost, eval_start_date, current_balance, notes,
+    profit_target_amount: overrideProfitTarget,
   } = body;
 
   if (!firm || !account_size) {
     return c.json({ error: 'firm and account_size are required' }, 400);
   }
 
+  // Canonical profit-target lookup. Caller override wins if explicitly passed.
+  const profitTargetAmount =
+    overrideProfitTarget !== undefined && overrideProfitTarget !== null
+      ? overrideProfitTarget
+      : getProfitTargetAmount(firm, Number(account_size));
+
   const result = await sql`
     INSERT INTO prop_farm_accounts (
       firm, account_name, account_size, drawdown_type, winner_id,
       sim_account_id, strategy_type, instrument, status,
-      eval_cost, activation_cost, eval_start_date, current_balance, notes
+      eval_cost, activation_cost, eval_start_date, current_balance, notes,
+      profit_target_amount
     ) VALUES (
       ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
       ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
-      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${current_balance || null}, ${notes || null}
+      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${current_balance || null}, ${notes || null},
+      ${profitTargetAmount}
     )
     RETURNING *
   `;
@@ -101,7 +116,10 @@ router.put('/api/prop-farm/accounts/:id', async (c) => {
     'sim_account_id', 'strategy_type', 'instrument', 'status',
     'eval_cost', 'activation_cost', 'eval_start_date', 'eval_pass_date',
     'pa_activation_date', 'first_payout_date', 'blown_date',
-    'current_balance', 'total_payouts', 'notes'
+    'current_balance', 'total_payouts', 'notes',
+    // issue #356: allow PUT to patch profit_target_amount via API (was
+    // previously SQL-only — operator had to PGPASSWORD=ralph psql ... UPDATE).
+    'profit_target_amount'
   ];
 
   const updates: Record<string, unknown> = {};
