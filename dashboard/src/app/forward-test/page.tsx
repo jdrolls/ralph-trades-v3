@@ -54,6 +54,41 @@ type BenchRow = {
   instrument_id: string | null;
   strategy_type_id: string | null;
   sim_account_name: string | null;
+  // Optional tier label — populated when /api/forward-test/bench is called
+  // with ?include_provisional=1, or always present on rows from
+  // /api/forward-test/bench/provisional. See PRD §7.6.
+  tier?: 'graduated' | 'provisional' | 'testing' | 'retired' | 'failed' | 're_evaluate';
+};
+
+// Returned by GET /api/forward-test/bench/provisional. Tier 2 of the
+// three-tier FindStrategy ranking (PRD §7.6). Each row is enrolled with
+// trades but NOT yet graduated; deployment requires --bypass-bench.
+type BenchProvisionalRow = BenchRow & {
+  tier: 'provisional';
+  requires_bypass_bench: true;
+  forward_score_phase: number | null;
+  trades_to_graduation: number;
+  days_to_graduation: number;
+  graduation_distance: {
+    trades: string; // e.g., "8/20"
+    days: string;   // e.g., "3/14"
+    score_phase: 'eval' | 'pa';
+    score_threshold: number; // typically 0.70
+  };
+};
+
+type BenchProvisionalResponse = {
+  tier: 'provisional';
+  phase: 'eval' | 'pa';
+  firm: string | null;
+  requires_bypass_bench_to_deploy: true;
+  thresholds: {
+    trades: number;
+    days: number;
+    forward_score: number;
+  };
+  rows: BenchProvisionalRow[];
+  error?: string;
 };
 
 const FIRM_COLORS: Record<string, string> = {
