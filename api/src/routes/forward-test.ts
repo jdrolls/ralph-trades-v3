@@ -1,24 +1,34 @@
 /**
  * /api/forward-test/* — read-only Forward-Test Bench views.
  *
- * Three GET endpoints power the dashboard `/forward-test` route (F4):
- *   1. summary    — per-firm rollup of bench size + status counts
- *   2. bench      — full bench rows with winner JOIN + days_on_bench
- *   3. learnings  — recent forward-test learning records from JSONL log
+ * Four GET endpoints power the dashboard `/forward-test` route (F4) and the
+ * FindStrategy skill's three-tier ranking (PRD §7.6, issue #353):
+ *   1. summary             — per-firm rollup of bench size + status counts
+ *   2. bench               — full bench rows with winner JOIN + days_on_bench
+ *   3. bench/provisional   — bench-provisional tier (enrolled with trades, NOT graduated)
+ *   4. learnings           — recent forward-test learning records from JSONL log
  *
  * No mutations, no auth middleware (matches `leaderboard.ts` pattern).
  *
- * Schema notes (verified live on dora 2026-05-15):
+ * Schema notes (verified live on dora 2026-05-22):
  *   - `forward_test_bench` has `winner_id`, `firm`, `sim_account_id`, `status`,
  *     `forward_score_pa`, `forward_score_eval`, `sim_trade_count`,
  *     `sim_session_count`, `sim_eligible_session_count`, `enrolled_at`,
  *     `retired_at`, `retire_reason`, etc. Status check: testing | graduated |
  *     retired | failed | re_evaluate.
+ *   - `graduated_pa_at` / `graduated_eval_at` are 0%-populated on dora today
+ *     (0/64 rows). Tier-1 graduated query returns 0 — bench-provisional tier
+ *     is the empirically actionable tier. See PRD §7.6.
  *   - `forward_test_config` has 6 firms with `target_bench_size`,
  *     `target_pa_slots`, `target_eval_slots`.
  *   - `winners` JOIN columns used: `name`, `instrument_id`, `strategy_type_id`.
  *     Avoid `phase1_score`/`phase2_score`/`validated_at` (0%-populated; see
  *     PR #260 / #266 follow-up).
+ *
+ * Backwards-compat: existing /summary, /bench, /learnings consumers unchanged.
+ * The new /bench/provisional endpoint is additive. The existing /bench endpoint
+ * also accepts `?include_provisional=1` to attach a tier label to each row
+ * without changing the existing row shape.
  */
 
 import { Hono } from 'hono';
@@ -69,6 +79,11 @@ router.get('/api/forward-test/summary', async (c) => {
 router.get('/api/forward-test/bench', async (c) => {
   const firm = c.req.query('firm');
   const status = c.req.query('status');
+  // Optional flag: when set, each row is decorated with a `tier` label
+  // ('graduated' | 'provisional' | 'testing' | 'retired' | 'failed') so
+  // consumers can render the three-tier FindStrategy view from a single
+  // /bench call. Existing consumers (no flag) get the unchanged row shape.
+  const includeProvisional = c.req.query('include_provisional') === '1';
 
   // Validate status against the CHECK constraint values; ignore garbage.
   const validStatuses = new Set(['testing', 'graduated', 'retired', 'failed', 're_evaluate']);
@@ -110,10 +125,153 @@ router.get('/api/forward-test/bench', async (c) => {
       ORDER BY b.firm ASC, b.enrolled_at DESC
     `;
 
-    return c.json(rows);
+    if (!includeProvisional) {
+      // Backwards-compat: no flag → exact unchanged row shape.
+      return c.json(rows);
+    }
+
+    // include_provisional=1 → attach a tier label per row.
+    // tier semantics (PRD §7.6):
+    //   graduated  — graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL
+    //   provisional — status='testing' AND sim_trade_count > 0 (and not graduated)
+    //   testing    — status='testing' but no trades yet
+    //   retired/failed/re_evaluate — pass through status
+    const decorated = (rows as any[]).map((r) => {
+      let tier: string;
+      if (r.graduated_pa_at !== null || r.graduated_eval_at !== null) {
+        tier = 'graduated';
+      } else if (r.status === 'testing' && (r.sim_trade_count ?? 0) > 0) {
+        tier = 'provisional';
+      } else {
+        tier = r.status;
+      }
+      return { ...r, tier };
+    });
+    return c.json(decorated);
   } catch (error) {
     console.error('Forward-test bench error:', error);
     return c.json([]);
+  }
+});
+
+// ────────────────────────────────────────────────────────────────────────
+// GET /api/forward-test/bench/provisional?firm=<firm>&phase=<eval|pa>
+// Returns the BENCH-PROVISIONAL tier — strategies enrolled on the bench with
+// trades observed but NOT YET GRADUATED. Designed for the three-tier
+// FindStrategy ranking (PRD §7.6, issue #353).
+//
+// Ranking rule (byte-aligned with PRD §7.6):
+//   - Latest snapshot per (firm, winner_id): collapse multi-row history via
+//     MAX(enrolled_at).
+//   - Filter: status='testing' AND sim_trade_count > 0
+//             AND graduated_pa_at IS NULL AND graduated_eval_at IS NULL.
+//   - Order: sim_trade_count DESC, forward_score_<phase> DESC NULLS LAST.
+//
+// Each row includes graduation-distance columns so operators see at a glance
+// how far the row is from graduation thresholds (≥14 days, ≥20 trades,
+// ≥0.70 forward_score per phase).
+//
+// Response shape includes `tier: 'provisional'` and explicit `graduation_distance`
+// per row, so dashboard / skill consumers can render the loud "NOT graduated"
+// warning without inferring it from joined fields.
+// ────────────────────────────────────────────────────────────────────────
+router.get('/api/forward-test/bench/provisional', async (c) => {
+  const firm = c.req.query('firm');
+  const phase = c.req.query('phase') === 'pa' ? 'pa' : 'eval';
+  const firmFilter = firm ? sql`AND b.firm = ${firm}` : sql``;
+  const scoreCol = phase === 'pa' ? sql`b.forward_score_pa` : sql`b.forward_score_eval`;
+
+  // Graduation thresholds — see PRD §7.6 "Graduation thresholds (arithmetic)".
+  const TRADES_THRESHOLD = 20;
+  const DAYS_THRESHOLD = 14;
+  const SCORE_THRESHOLD = 0.70;
+
+  try {
+    const rows = await sql`
+      WITH latest_snapshot AS (
+        SELECT firm, winner_id, MAX(enrolled_at) AS latest_enrolled_at
+        FROM forward_test_bench
+        WHERE status = 'testing'
+          AND sim_trade_count > 0
+          AND graduated_pa_at IS NULL
+          AND graduated_eval_at IS NULL
+        GROUP BY firm, winner_id
+      )
+      SELECT
+        b.id                                   AS bench_row_id,
+        b.winner_id,
+        b.firm,
+        b.sim_account_id,
+        b.sim_trade_count,
+        b.sim_session_count,
+        b.sim_eligible_session_count,
+        b.forward_score_pa,
+        b.forward_score_eval,
+        ${scoreCol}                            AS forward_score_phase,
+        b.enrolled_at,
+        ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int AS days_on_bench,
+        GREATEST(0, ${TRADES_THRESHOLD} - b.sim_trade_count)::int       AS trades_to_graduation,
+        GREATEST(
+          0,
+          ${DAYS_THRESHOLD} - ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int
+        )::int AS days_to_graduation,
+        w.name             AS winner_name,
+        w.instrument_id,
+        w.strategy_type_id,
+        sa.name            AS sim_account_name
+      FROM forward_test_bench b
+      JOIN latest_snapshot ls
+        ON ls.firm = b.firm
+       AND ls.winner_id = b.winner_id
+       AND ls.latest_enrolled_at = b.enrolled_at
+      JOIN winners w ON w.id = b.winner_id
+      LEFT JOIN sim_accounts sa ON sa.id = b.sim_account_id
+      WHERE 1 = 1
+      ${firmFilter}
+      ORDER BY b.sim_trade_count DESC, ${scoreCol} DESC NULLS LAST
+    `;
+
+    // Decorate each row with the tier label + explicit graduation_distance
+    // object so consumers don't have to reconstruct the "X/20 trades" strings.
+    const decorated = rows.map((r: any) => ({
+      ...r,
+      tier: 'provisional' as const,
+      requires_bypass_bench: true as const,
+      graduation_distance: {
+        trades: `${r.sim_trade_count}/${TRADES_THRESHOLD}`,
+        days: `${r.days_on_bench}/${DAYS_THRESHOLD}`,
+        score_phase: phase,
+        score_threshold: SCORE_THRESHOLD,
+      },
+    }));
+
+    return c.json({
+      tier: 'provisional',
+      phase,
+      firm: firm || null,
+      requires_bypass_bench_to_deploy: true,
+      thresholds: {
+        trades: TRADES_THRESHOLD,
+        days: DAYS_THRESHOLD,
+        forward_score: SCORE_THRESHOLD,
+      },
+      rows: decorated,
+    });
+  } catch (error) {
+    console.error('Forward-test bench/provisional error:', error);
+    return c.json({
+      tier: 'provisional',
+      phase,
+      firm: firm || null,
+      requires_bypass_bench_to_deploy: true,
+      thresholds: {
+        trades: TRADES_THRESHOLD,
+        days: DAYS_THRESHOLD,
+        forward_score: SCORE_THRESHOLD,
+      },
+      rows: [],
+      error: String(error),
+    });
   }
 });
 

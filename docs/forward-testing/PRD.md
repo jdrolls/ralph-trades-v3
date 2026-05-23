@@ -694,27 +694,121 @@ GET /api/forward-test/learnings?days=14
 **Deploy SQL widget:**
 When user clicks "Copy Deploy SQL", produce the same SQL FindStrategy emits today (the 2-row pattern: `prop_farm_accounts` INSERT + `live_strategies` UPSERT — per FindStrategy gotcha #8). Toggle controls whether to use bench's sim master or user's target SimCT master.
 
-### 7.6 FindStrategy Integration (F5)
+### 7.6 FindStrategy Integration (F5) — Three-Tier Bench-First Ranking
 
 **Touched files:**
-- `~/.claude/skills/FindStrategy/Tools/Recommend.ts` — read bench first
-- `~/.claude/skills/FindStrategy/Workflows/RecommendEval.md` — describe bench-first ranking
+- `~/.claude/skills/FindStrategy/Tools/Recommend.ts` — read bench first, three-tier
+- `~/.claude/skills/FindStrategy/Workflows/RecommendEval.md` — describe three-tier ranking
 - `~/.claude/skills/FindStrategy/Workflows/RecommendPA.md` — same
+- `api/src/routes/forward-test.ts` — exposes `/api/forward-test/bench/provisional` endpoint (this PR)
 
-**Modified ranking logic:**
+**Why three tiers (revised 2026-05-22 — issue #353):**
+
+The original two-tier design ("graduated" OR "backtest-only fallback") collapses to the **backtest-only fallback in every empirical case today**, because `forward_test_bench.graduated_pa_at` and `graduated_eval_at` are 0%-populated on dora (verified 2026-05-22: 0/64 rows). Strategies on the bench accumulating trades and forward scores are **invisible** to FindStrategy, so operators get "NO FORWARD-TESTED STRATEGIES" and fall through to raw backtest picks — defeating the bench's purpose.
+
+The fix: introduce a **bench-provisional tier** between graduated and backtest-only. Bench-provisional = "enrolled with trades, NOT yet graduated". Operators can deploy from this tier with `--bypass-bench` and an explicit reason, knowing the strategy has at least some live-sim observation but has not cleared the full graduation threshold.
+
+**Three-tier output:**
+
+1. ✅ **Forward-tested winners (graduated)** — full bench observation cleared graduation thresholds. Recommended for deploy without caveat. (Today: 0 rows — see graduation gap below.)
+2. ⚠️ **Bench-provisional winners (enrolled with trades, NOT graduated)** — strategy is observable on the bench accumulating trades and forward_score, but has not yet hit graduation. Deploy requires `--bypass-bench` flag. **Display loudly with graduation-distance columns.**
+3. ⚠️ **Backtest-only winners (no bench data)** — fallback. No live-sim observation. Highest deployment risk.
+
+**Ranking rule for tier 2 (bench-provisional):**
+
+```sql
+-- Latest snapshot per (firm, winner_id) — collapse multi-row history via MAX(enrolled_at).
+-- Bench-provisional definition: status='testing' AND sim_trade_count > 0 AND
+-- (graduated_pa_at IS NULL AND graduated_eval_at IS NULL).
+WITH latest_snapshot AS (
+  SELECT firm, winner_id, MAX(enrolled_at) AS latest_enrolled_at
+  FROM forward_test_bench
+  WHERE firm = $1
+    AND status = 'testing'
+    AND sim_trade_count > 0
+    AND graduated_pa_at IS NULL
+    AND graduated_eval_at IS NULL
+  GROUP BY firm, winner_id
+)
+SELECT
+  b.winner_id,
+  w.name AS winner_name,
+  b.firm,
+  b.sim_trade_count,
+  b.forward_score_pa,
+  b.forward_score_eval,
+  b.enrolled_at,
+  ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int AS days_on_bench,
+  20 - b.sim_trade_count AS trades_to_graduation,
+  14 - ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int AS days_to_graduation
+FROM forward_test_bench b
+JOIN latest_snapshot ls ON ls.firm = b.firm
+                       AND ls.winner_id = b.winner_id
+                       AND ls.latest_enrolled_at = b.enrolled_at
+JOIN winners w ON w.id = b.winner_id
+ORDER BY b.sim_trade_count DESC, COALESCE(b.forward_score_pa, b.forward_score_eval) DESC NULLS LAST;
+```
+
+**Display columns for tier 2 rows:**
+
+| Column | Source | Rationale |
+|---|---|---|
+| Winner name | `winners.name` | Identification |
+| Trades | `sim_trade_count` | Primary signal — how much live observation |
+| Forward score | `forward_score_pa` or `forward_score_eval` (phase-keyed) | Quality of observation |
+| Enrolled (date) | `enrolled_at` | When observation began |
+| Days-in-bench | derived from `enrolled_at` | How long observed |
+| **Graduation distance — trades** | `"sim_trade_count/20"` (e.g., `"8/20"`) | Loud reminder this row is NOT graduated |
+| **Graduation distance — days** | `"days_on_bench/14"` (e.g., `"3/14"`) | Same |
+
+**Graduation thresholds (arithmetic):**
+
+A bench row graduates when ALL three conditions are met:
+- `days_on_bench >= 14`, AND
+- `sim_trade_count >= 20`, AND
+- `forward_score_<phase> >= 0.70`
+
+Sources: `engine/src/jobs/forward_test_bench.py` and the §7.1 schema spec. Each threshold has independent validation purpose (time = regime exposure; trades = sample size; score = quality floor).
+
+**Modified ranking logic (replaces original 5-step):**
 
 ```
-1. Query forward_test_bench WHERE firm=<firm> AND
-     (phase='eval' AND graduated_eval_at IS NOT NULL)
-       OR (phase='pa' AND graduated_pa_at IS NOT NULL).
-2. Order by forward_score_<phase> DESC.
-3. If results: present as "✅ Forward-tested winners (recommended)" tier.
-4. Then query dashboard leaderboard API as fallback for "⚠️ Backtest-only winners".
-5. If step 1 returned 0 rows for the firm: flag loudly:
-   "⚠️ NO FORWARD-TESTED STRATEGIES FOR <firm>. Bench is empty.
+1. Query forward_test_bench tier 1 (graduated) per firm:
+     WHERE firm=<firm>
+       AND ((phase='eval' AND graduated_eval_at IS NOT NULL)
+         OR (phase='pa' AND graduated_pa_at IS NOT NULL))
+     ORDER BY forward_score_<phase> DESC NULLS LAST.
+   If results: present as "✅ Forward-tested winners (graduated)" tier.
+
+2. Query forward_test_bench tier 2 (bench-provisional) per firm:
+     Latest snapshot per (firm, winner_id) — see SQL above.
+     ORDER BY sim_trade_count DESC, forward_score_<phase> DESC NULLS LAST.
+   If results: present as "⚠️ Bench-provisional winners (NOT graduated — `--bypass-bench` required)" tier
+   WITH per-row graduation-distance columns (`X/20 trades`, `Y/14 days`).
+
+3. Query dashboard leaderboard API for tier 3 (backtest-only).
+   Present as "⚠️ Backtest-only winners (no bench data)" tier.
+
+4. "NO FORWARD-TESTED STRATEGIES" fallback fires ONLY when both tier 1 AND tier 2 are empty:
+   "⚠️ NO FORWARD-TESTED OR BENCH-PROVISIONAL STRATEGIES FOR <firm>.
+   Bench is empty or no enrolled candidates have trades.
    Consider running `bun refresh_bench.ts enroll --firm <firm>` or use --bypass-bench
    for this purchase with operator reason."
 ```
+
+**Risk surface (deliberate UX):** bench-provisional rows MUST be visually distinct from graduated rows. Operators have historically conflated "looked good in backtest" with "safe to deploy" (see §2.2 cost-of-gap incidents). Provisional rows include the graduation-distance columns as a forcing function — operator sees `12/20 trades` and `7/14 days` and is reminded the row has NOT met the bench gate.
+
+**Empirical state at PRD-revision time (2026-05-22, verified on dora `forward_test_bench`):**
+
+| Tier | Count (all firms) | Count (bulenox) |
+|---|---|---|
+| Tier 1 (graduated, `graduated_*_at IS NOT NULL`) | **0** | **0** |
+| Tier 2 (bench-provisional, `status='testing' AND sim_trade_count > 0`, latest snapshot per `(firm, winner_id)`) | **6** | **1** |
+| Tier 3 (backtest-only, via `winner_firm_scores`) | hundreds | hundreds |
+
+The bench-provisional tier rescues 6 rows that today fall through to backtest-only fallback. The two concrete test cases from issue #353 (Alpha Monk `21aa8527…`, Phantom Storm `515e015d…`) both appear in tier 2 history snapshots; Alpha Monk is currently the sole bulenox tier-2 row.
+
+**Endpoint (this PR adds):** `GET /api/forward-test/bench/provisional?firm=<firm>` returns the tier 2 rows. See §7.5 for the full forward-test API surface.
 
 ### 7.7 Audit Cohort Integration (F6)
 
