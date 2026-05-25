@@ -4349,6 +4349,128 @@ class StrategyExecutor:
             log.error("nt_recovery_record_error: strategy_id=%d error=%s", strategy.id, str(e))
             return False
 
+    def _try_nt_entry_only_recovery(self, pending: dict) -> bool:
+        """Issue #352: NT-execution-backed entry-only recovery for CT-lag misses.
+
+        When a pending order hits the 60s discard threshold, CT REST still shows
+        no open position, AND `_try_nt_execution_recovery` failed because no
+        exit fill exists yet — but an entry fill IS already present in
+        `nt_executions` — that means the entry was real and the position is
+        genuinely still open. CrossTrade's `/positions` REST cache simply lagged
+        long enough to miss the 60s window (observed lag: 30-120s on bracket
+        fills per existing V4.1 notes around line 4363).
+
+        Without this recovery, ~$450/week of realized P&L silently disappears
+        across 6 SimRalph forward-test accounts (8-29% discard rate per
+        account, biased against fast-SL strategies that hit this race more
+        often). Wave 1 / Agent C confirmed 100% of `Discarded` orders in the
+        last 5 days have a matching `nt_executions` entry row.
+
+        Returns True if recovery succeeded (caller should mark order Filled
+        and let the existing exit-detection path close the position normally
+        when CT lag clears OR an exit fill lands in nt_executions). Returns
+        False if no matching entry fill exists — caller MUST still fire the
+        V4.1.16 discard path to preserve the phantom-position guard for the
+        genuine "CT acked, NT silently refused" case (April 22 episode).
+
+        Sibling of `_try_nt_execution_recovery`: that method requires BOTH
+        entry AND exit fills (closes the position in one shot). This method
+        requires only the entry and lets the regular exit-detection loop
+        close it later. The two recovery paths are non-overlapping: caller
+        invokes the entry+exit recovery first, then falls through to this
+        entry-only recovery, then finally to the discard fallback.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        strategy = pending.get("strategy")
+        if not strategy:
+            return False
+
+        instrument = pending.get("instrument", strategy.instrument_id)
+        base_symbol = instrument.replace(".v.0", "")
+        action = pending.get("action", "")
+        if not action:
+            return False
+
+        entry_side = "Long" if action == "Buy" else "Short"
+        placed_at = pending["placed_at"]  # naive UTC datetime
+        account = strategy.broker_account_name or ""
+        if not account:
+            return False
+
+        try:
+            # Same 120s entry-search window as `_try_nt_execution_recovery` —
+            # covers the full CT discard threshold (60s) plus latency between
+            # NT fill timestamp and Ralph's discard tick. Wider than 60s on
+            # purpose: nt_time is broker-clock not Ralph-clock.
+            search_end = placed_at + timedelta(seconds=120)
+            with get_db() as db:
+                entry_row = db.execute(
+                    text("""
+                        SELECT id, price, quantity, nt_time
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "start_t": placed_at,
+                        "end_t": search_end,
+                    },
+                ).fetchone()
+
+                if not entry_row:
+                    # No entry fill → V4.1.16 phantom-position guard fires.
+                    # Caller's discard path takes over.
+                    return False
+
+                entry_price = float(entry_row.price)
+
+        except Exception as e:
+            log.debug(
+                "nt_entry_only_recovery_query_error: strategy_id=%d error=%s",
+                strategy.id, str(e),
+            )
+            return False
+
+        try:
+            self._update_order_fill(
+                pending["order_db_id"],
+                fill_price=entry_price,
+                quantity=pending["quantity"],
+            )
+            self._record_fill(
+                pending["order_db_id"], entry_price, pending["quantity"],
+            )
+            # _create_position is idempotent — guards against duplicate open rows
+            self._create_position(strategy, pending, entry_price)
+            # V4.1.19 parity with the regular CT entry-fill path: best-effort
+            # bracket order ID capture so a later restart can cancel TP/SL legs.
+            # Note: scheduled outside the try-without-await scope intentionally
+            # — this is a sync method; callers awaiting it is handled in
+            # `_check_fills_crosstrade` if we ever need it. For now we mirror
+            # `_try_nt_execution_recovery` which also omits the bracket-ID call.
+            log.info(
+                "nt_entry_only_recovery_fill_created: strategy_id=%d instrument=%s "
+                "entry=%.4f side=%s — position open, exit-detection will close normally",
+                strategy.id, instrument, entry_price, entry_side,
+            )
+            return True
+        except Exception as e:
+            log.error(
+                "nt_entry_only_recovery_record_error: strategy_id=%d error=%s",
+                strategy.id, str(e),
+            )
+            return False
+
     async def _check_fills_crosstrade(self) -> None:
         """Check CrossTrade positions via REST API for fill detection.
 
@@ -4507,13 +4629,29 @@ class StrategyExecutor:
                             self._consecutive_failures[strategy.id] = 0
                             resolved.append(pending)
                         else:
-                            # Real discard — no broker fill, no phantom row.
-                            log.info(
-                                "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
-                                strategy.id, instrument,
-                            )
-                            self._mark_order_discarded(pending["order_db_id"])
-                            resolved.append(pending)
+                            # Issue #352: Before discarding, check nt_executions
+                            # for an entry-only fill — position is genuinely
+                            # open in NT but CT REST `/positions` cache lagged
+                            # past the 60s window. Recovers the bulk of the
+                            # 8-29%-per-account silent-discard class (~$450/wk
+                            # unrecorded P&L across 6 SimRalph accounts). Exit
+                            # will close normally via the regular ct exit-
+                            # detection loop OR a later nt_executions exit row.
+                            recovered_entry_only = self._try_nt_entry_only_recovery(pending)
+                            if recovered_entry_only:
+                                self._consecutive_failures[strategy.id] = 0
+                                resolved.append(pending)
+                            else:
+                                # V4.1.16 phantom-position guard preserved:
+                                # nt_executions has NO entry row → CT acked
+                                # but NT silently refused (April 22 episode).
+                                # Real discard — no broker fill, no phantom row.
+                                log.info(
+                                    "ct_fill_discarded: strategy_id=%d instrument=%s — no CT position after 60s",
+                                    strategy.id, instrument,
+                                )
+                                self._mark_order_discarded(pending["order_db_id"])
+                                resolved.append(pending)
 
         for p in resolved:
             if p in self._pending_orders:
