@@ -1,0 +1,28 @@
+[Unit]
+Description=Ralph fill-parity check timer — every 15 min during RTH + nightly catch (issue #352)
+
+[Timer]
+# Issue #352: surface silent fill drops within ~15 min of occurrence so the
+# operator can intervene before the day's results are evaluated. The
+# current observed drift rate is ~6-28 Discarded-with-NT-fill orders per
+# trading day; tight cadence keeps the alert relevant.
+#
+# Market hours (Mon..Fri 14:00-21:00 UTC = 8am-3pm MT, every 15 min)
+# Nightly catch:  *-*-* 23:30:00 UTC — picks up any late drift the
+#                 market-hours cadence missed (boot lag, package update,
+#                 weekend backfill, etc.).
+#
+# Per-order dedup inside the script (24h window via _alert_should_fire)
+# bounds Telegram volume regardless of how often the timer fires — a
+# given Discarded order_id only alerts once per 24h.
+#
+# Persistent=true so a missed run (boot lag, package update) fires on
+# next resume rather than silently skipping.
+
+OnCalendar=Mon..Fri *-*-* 14,15,16,17,18,19,20,21:*/15:00 UTC
+OnCalendar=*-*-* 23:30:00 UTC
+
+Persistent=true
+
+[Install]
+WantedBy=timers.target
