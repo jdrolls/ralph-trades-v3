@@ -114,9 +114,20 @@ import pandas as pd
 
 DEFAULT_REPORT_DIR = "engine/reports/bar_drift"
 
-# Threshold for tagging a per-bar Close delta as BAR_DATA_DELTA.
-# ES.v.0 ticks are 0.25; a 0.5 delta (2 ticks) is meaningful drift.
+# Threshold for tagging a per-bar Close delta as BAR_DATA_DELTA, expressed
+# in TICKS (instrument-agnostic). The runtime threshold price is
+# `tick_size * threshold_ticks` per instrument.
+#
+# Issue #366 root cause: prior versions hardcoded a $0.50 absolute-price
+# threshold (2 ticks of ES at 0.25), which silently became 50 ticks for
+# MCL (tick 0.01) and 5 ticks for RTY (tick 0.10). Different instruments
+# were not comparable. The fix is per-instrument tick normalization.
 DEFAULT_CLOSE_DELTA_TICKS = 2.0
+
+# Last-resort fallback tick size if PG lookup fails AND `--tick-size` is
+# not provided. Matches ES.v.0 for backward-compatibility with pre-#366
+# runs, but a WARNING is emitted to stderr whenever we fall back here so
+# the operator knows the report is not tick-comparable to other instruments.
 DEFAULT_TICK_SIZE = 0.25
 
 # Divergence kinds (ISC #6)
@@ -222,6 +233,45 @@ def _get_db_url() -> str:
     pw = os.environ.get("POSTGRES_PASSWORD", "ralph")
     db = os.environ.get("POSTGRES_DB", "ralph")
     return f"postgresql://{user}:{pw}@{host}:{port}/{db}"
+
+
+def fetch_tick_size_for_instrument(instrument_id: str) -> Optional[float]:
+    """Resolve `instruments.tick_size` for an instrument id.
+
+    Returns None on lookup failure (PG down, instrument absent, NULL value)
+    so the caller can fall back to `--tick-size` override or
+    `DEFAULT_TICK_SIZE` with a warning. Never exits.
+
+    Issue #366: tick-aware drift analysis requires per-instrument tick
+    size. ES tick=0.25 / MCL tick=0.01 / RTY tick=0.10 differ by 25x,
+    so a fixed price threshold is meaningless across the portfolio.
+    """
+    try:
+        from sqlalchemy import create_engine, text
+    except ImportError:
+        return None
+    url = _get_db_url()
+    try:
+        eng = create_engine(url, pool_pre_ping=True)
+        with eng.connect() as conn:
+            row = conn.execute(
+                text("SELECT tick_size FROM instruments WHERE id = :iid"),
+                {"iid": instrument_id},
+            ).fetchone()
+    except Exception as e:
+        print(
+            f"[bar_drift_analyzer] tick_size lookup failed for {instrument_id}: {e}",
+            file=sys.stderr,
+        )
+        return None
+    finally:
+        try:
+            eng.dispose()
+        except Exception:
+            pass
+    if not row or row[0] is None:
+        return None
+    return float(row[0])
 
 
 def fetch_winner_for_strategy(strategy_id: int) -> dict:
@@ -514,12 +564,23 @@ class BarDriftReport:
     live_bars_available: bool
     bt_bars_available: bool
 
-    # Bar-level diff
+    # Bar-level diff — RAW PRICE (preserved for back-compat with prior
+    # dashboards that may consume these columns)
     matched_1m_bars: int
     bar_data_deltas: int
     median_abs_close_delta: float
     max_abs_close_delta: float
     timestamp_misalignment_count: int
+
+    # Bar-level diff — TICK-NORMALIZED (issue #366). These are the
+    # cross-instrument-comparable numbers. Use these for any analysis
+    # that compares ES / MCL / RTY / etc against each other.
+    tick_size: float
+    tick_size_source: str  # "pg" | "cli_override" | "default_fallback"
+    threshold_ticks: float
+    median_abs_close_delta_ticks: float
+    max_abs_close_delta_ticks: float
+    pct_bars_exceeding_threshold: float
 
     # EMA crossover diff (if has_ema_logic)
     has_ema_logic: bool
@@ -575,6 +636,9 @@ def classify_divergences(
         "bar_data_deltas": 0,
         "median_abs_close_delta": 0.0,
         "max_abs_close_delta": 0.0,
+        "median_abs_close_delta_ticks": 0.0,
+        "max_abs_close_delta_ticks": 0.0,
+        "pct_bars_exceeding_threshold": 0.0,
         "timestamp_misalignment_count": 0,
         "live_xover_count": 0,
         "bt_xover_count": 0,
@@ -600,7 +664,13 @@ def classify_divergences(
         threshold = tick_size * close_delta_ticks
         stats["median_abs_close_delta"] = float(np.median(deltas)) if len(deltas) else 0.0
         stats["max_abs_close_delta"] = float(np.max(deltas)) if len(deltas) else 0.0
-        # Emit BAR_DATA_DELTA divergences (cap to first 50 to keep report sane)
+        # Tick-normalized counterparts (issue #366) — these are the
+        # numbers that are comparable across instruments.
+        if tick_size > 0 and len(deltas):
+            deltas_ticks = deltas / tick_size
+            stats["median_abs_close_delta_ticks"] = float(np.median(deltas_ticks))
+            stats["max_abs_close_delta_ticks"] = float(np.max(deltas_ticks))
+        # Emit BAR_DATA_DELTA divergences (cap to first 200 to keep report sane)
         ts_list = common_1m.tolist()
         bd_count = 0
         for i in range(len(ts_list)):
@@ -614,10 +684,19 @@ def classify_divergences(
                             "live_close": float(live_aligned[i]),
                             "bt_close": float(bt_aligned[i]),
                             "delta": float(live_aligned[i] - bt_aligned[i]),
+                            "delta_ticks": (
+                                float((live_aligned[i] - bt_aligned[i]) / tick_size)
+                                if tick_size > 0 else None
+                            ),
                             "threshold_ticks": close_delta_ticks,
+                            "threshold_price": float(threshold),
+                            "tick_size": float(tick_size),
                         },
                     ))
         stats["bar_data_deltas"] = bd_count
+        stats["pct_bars_exceeding_threshold"] = (
+            float(bd_count) / float(len(common_1m)) * 100.0
+        )
 
     # --- EMA crossover diff (only if strategy has EMA logic) ---
     if p.has_ema_logic and p.fast_period and p.slow_period and len(common_1m) > 1:
@@ -717,12 +796,21 @@ def analyze(
     strategy_id: int,
     session_date_mt: date,
     close_delta_ticks: float = DEFAULT_CLOSE_DELTA_TICKS,
-    tick_size: float = DEFAULT_TICK_SIZE,
+    tick_size: Optional[float] = None,
+    tick_size_source_hint: Optional[str] = None,
 ) -> BarDriftReport:
     """Top-level orchestration. Returns a populated BarDriftReport.
 
     Exit code policy is set on the report (0 / 1 / 2); caller maps to
     sys.exit().
+
+    Tick-size resolution chain (issue #366):
+        1. `tick_size` arg (CLI `--tick-size` override) — wins if not None.
+        2. `instruments.tick_size` PG lookup by `winners.instrument_id`.
+        3. `DEFAULT_TICK_SIZE` fallback, with a stderr WARNING.
+    `tick_size_source_hint` is propagated from the CLI layer when the
+    operator explicitly passed `--tick-size` so we report "cli_override"
+    instead of "pg".
     """
     notes: list[str] = []
 
@@ -734,6 +822,30 @@ def analyze(
             f"strategy_type={w['strategy_type']} has no EMA-crossover logic; "
             "only bar-data diff portion of analysis applies"
         )
+
+    # 1b. Resolve tick_size with provenance
+    if tick_size is not None:
+        resolved_tick = float(tick_size)
+        tick_source = tick_size_source_hint or "cli_override"
+    else:
+        pg_tick = fetch_tick_size_for_instrument(w["instrument_id"])
+        if pg_tick is not None and pg_tick > 0:
+            resolved_tick = pg_tick
+            tick_source = "pg"
+        else:
+            resolved_tick = DEFAULT_TICK_SIZE
+            tick_source = "default_fallback"
+            warn_msg = (
+                f"[bar_drift_analyzer] WARNING: tick_size not resolved from "
+                f"PG for instrument_id={w['instrument_id']} and no "
+                f"--tick-size override supplied; falling back to "
+                f"DEFAULT_TICK_SIZE={DEFAULT_TICK_SIZE}. Tick-normalized "
+                f"columns in this report are NOT comparable to other "
+                f"instruments. Re-run with --tick-size <float> or fix the "
+                f"instruments table to silence this warning."
+            )
+            print(warn_msg, file=sys.stderr)
+            notes.append(warn_msg)
 
     # 2. Fetch bars
     df_live = fetch_live_bars(w["instrument_id"], session_date_mt)
@@ -763,6 +875,9 @@ def analyze(
         "bar_data_deltas": 0,
         "median_abs_close_delta": 0.0,
         "max_abs_close_delta": 0.0,
+        "median_abs_close_delta_ticks": 0.0,
+        "max_abs_close_delta_ticks": 0.0,
+        "pct_bars_exceeding_threshold": 0.0,
         "timestamp_misalignment_count": 0,
         "live_xover_count": 0,
         "bt_xover_count": 0,
@@ -776,7 +891,7 @@ def analyze(
     if live_avail and bt_avail:
         divs, stats = classify_divergences(
             df_live, df_bt, df_live_htf, df_bt_htf, p,
-            tick_size=tick_size,
+            tick_size=resolved_tick,
             close_delta_ticks=close_delta_ticks,
         )
 
@@ -808,6 +923,12 @@ def analyze(
         median_abs_close_delta=stats["median_abs_close_delta"],
         max_abs_close_delta=stats["max_abs_close_delta"],
         timestamp_misalignment_count=stats["timestamp_misalignment_count"],
+        tick_size=resolved_tick,
+        tick_size_source=tick_source,
+        threshold_ticks=close_delta_ticks,
+        median_abs_close_delta_ticks=stats["median_abs_close_delta_ticks"],
+        max_abs_close_delta_ticks=stats["max_abs_close_delta_ticks"],
+        pct_bars_exceeding_threshold=stats["pct_bars_exceeding_threshold"],
         has_ema_logic=p.has_ema_logic,
         live_xover_count=stats["live_xover_count"],
         bt_xover_count=stats["bt_xover_count"],
@@ -853,11 +974,28 @@ def render_human(report: BarDriftReport) -> str:
     lines.append("--- Bar-level diff ---")
     lines.append(f"  matched 1m bars       : {report.matched_1m_bars}")
     lines.append(f"  timestamp misalign    : {report.timestamp_misalignment_count}")
-    lines.append(f"  bar_data_deltas       : {report.bar_data_deltas}  "
-                 f"(threshold {DEFAULT_CLOSE_DELTA_TICKS} ticks of "
-                 f"{DEFAULT_TICK_SIZE})")
+    lines.append(
+        f"  tick_size             : {report.tick_size}  "
+        f"(source={report.tick_size_source})"
+    )
+    lines.append(
+        f"  bar_data_deltas       : {report.bar_data_deltas}  "
+        f"(threshold {report.threshold_ticks} ticks = "
+        f"{report.tick_size * report.threshold_ticks:.4f} price)"
+    )
+    lines.append(
+        f"  pct bars > threshold  : {report.pct_bars_exceeding_threshold:.2f}%"
+    )
+    lines.append("  --- raw price ---")
     lines.append(f"  median |close delta|  : {report.median_abs_close_delta:.4f}")
     lines.append(f"  max |close delta|     : {report.max_abs_close_delta:.4f}")
+    lines.append("  --- ticks (cross-instrument-comparable; issue #366) ---")
+    lines.append(
+        f"  median |delta ticks|  : {report.median_abs_close_delta_ticks:.2f}"
+    )
+    lines.append(
+        f"  max |delta ticks|     : {report.max_abs_close_delta_ticks:.2f}"
+    )
     lines.append("")
 
     if report.has_ema_logic:
@@ -1036,16 +1174,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         ),
     )
     parser.add_argument(
-        "--close-delta-ticks",
+        "--threshold-ticks",
+        "--close-delta-ticks",  # backward-compat alias
         type=float,
         default=DEFAULT_CLOSE_DELTA_TICKS,
-        help=f"BAR_DATA_DELTA threshold in ticks. Default {DEFAULT_CLOSE_DELTA_TICKS}.",
+        dest="threshold_ticks",
+        help=(
+            f"BAR_DATA_DELTA threshold in ticks (issue #366). "
+            f"Default {DEFAULT_CLOSE_DELTA_TICKS}. The runtime price "
+            f"threshold is `tick_size * threshold_ticks` per instrument."
+        ),
     )
     parser.add_argument(
         "--tick-size",
         type=float,
-        default=DEFAULT_TICK_SIZE,
-        help=f"Instrument tick size. Default {DEFAULT_TICK_SIZE} (ES.v.0).",
+        default=None,
+        help=(
+            "Instrument tick size override. Default: auto-resolve from "
+            "`instruments.tick_size` PG column (joined via "
+            "winners.instrument_id). Falls back to "
+            f"{DEFAULT_TICK_SIZE} (ES.v.0) with a stderr WARNING if PG "
+            "lookup fails. Explicit override wins."
+        ),
     )
     parser.add_argument(
         "--self-test",
@@ -1069,8 +1219,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         report = analyze(
             strategy_id=args.strategy_id,
             session_date_mt=args.date,
-            close_delta_ticks=args.close_delta_ticks,
+            close_delta_ticks=args.threshold_ticks,
             tick_size=args.tick_size,
+            tick_size_source_hint="cli_override" if args.tick_size is not None else None,
         )
     except SystemExit:
         raise
