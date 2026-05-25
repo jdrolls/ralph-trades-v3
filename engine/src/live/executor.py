@@ -1015,6 +1015,22 @@ class StrategyExecutor:
             )
             return None
 
+        # Issue #343: log input-window shape whenever a signal fires so we can
+        # empirically confirm the bb_squeeze input-window bug (500 1m bars →
+        # ~80-100 5m bars heavily contaminated with overnight ETH, producing
+        # phantom Strategy 89 fires). Behavior-neutral diagnostic — precursor to
+        # the structural fix (Wave 2B: widen bar_limit + MAX_BARS_PER_INSTRUMENT).
+        if not signals.empty and (signals.iloc[-1].get("entry_long", False) or signals.iloc[-1].get("entry_short", False)):
+            log.info(
+                "signal_eval_window: strategy_id=%d strategy_type=%s instrument=%s "
+                "base_tf=%s input_bars=%d resampled_bars=%d "
+                "oldest_bar=%s newest_bar=%s",
+                strategy.id, strategy.strategy_type_id, strategy.instrument_id,
+                base_tf, len(df), len(data) if isinstance(data, pd.DataFrame) else len(data.get(base_tf, df)),
+                df.index[0] if not df.empty else "n/a",
+                df.index[-1] if not df.empty else "n/a",
+            )
+
         # V4.1.7: Check recent bars for a signal (not just the last bar).
         # On startup or after bar-boundary delays, a signal from 1-2 bars ago
         # would be lost if we only check iloc[-1]. Lookback scales with timeframe.
