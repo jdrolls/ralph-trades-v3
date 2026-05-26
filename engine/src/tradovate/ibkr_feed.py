@@ -97,6 +97,7 @@ INSTRUMENT_MAP: dict[str, tuple[str, str]] = {
     "GC.v.0": ("GC", "COMEX"),
     "SI.v.0": ("SI", "COMEX"),
     "PL.v.0": ("PL", "NYMEX"),
+    "HG.v.0": ("HG", "COMEX"),
     # Bonds / Rates
     "ZN.v.0": ("ZN", "CBOT"),
     "ZB.v.0": ("ZB", "CBOT"),

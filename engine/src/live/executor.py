@@ -234,8 +234,12 @@ class StrategyExecutor:
         # V4.1.4: Independent watchdog — tracks main loop liveness.
         # If main loop hasn't completed an iteration in WATCHDOG_STALL_SECONDS,
         # the watchdog kills the process so systemd restarts it.
+        # 2026-05-26: raised 300→1200 — cold-start serial bar-load for 11
+        # instruments takes ~880s, longer than the prior limit, causing a
+        # restart loop where the executor killed itself every 5 min before
+        # bars finished loading. 1200s gives headroom past full warm-up.
         self._last_loop_iteration: float = _time_mod.monotonic()
-        WATCHDOG_STALL_SECONDS = 300  # 5 minutes
+        WATCHDOG_STALL_SECONDS = 1200  # 20 minutes
         self._watchdog_stall_limit = WATCHDOG_STALL_SECONDS
 
         # V4.1.35 (issue #203): Track whether SIGTERM came from the watchdog
