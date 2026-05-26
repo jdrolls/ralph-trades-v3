@@ -35,6 +35,26 @@ send_tg() {
 
 send_tg "🪑 forward-test-bench-refresh STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 
+# ---------------------------------------------------------------------------
+# Pre-step: reconcile sim_accounts against CrossTrade (issue #376)
+#
+# INSERTs missing SimRalph-* sims into sim_accounts so the bench picker
+# always sees the full sim pool. Idempotent (ON CONFLICT DO NOTHING).
+# Reserved names like SimRalph-test are skipped. Default --limit guards
+# against runaway batch inserts.
+#
+# Same gotcha #81 EXIT_CODE-capture pattern as the main step. Reconcile is
+# treated as best-effort — a non-zero exit emits a warning Telegram but does
+# NOT abort the bench refresh; the picker still works with the existing pool.
+# ---------------------------------------------------------------------------
+RECONCILE_EXIT=0
+"${BUN_BIN}" "${PROJECT_ROOT}/scripts/reconcile_sim_accounts.ts" \
+    || RECONCILE_EXIT=$?
+
+if [ "${RECONCILE_EXIT}" -ne 0 ]; then
+    send_tg "⚠️ reconcile_sim_accounts pre-step FAILED (exit=${RECONCILE_EXIT}) — bench refresh continuing with existing pool"
+fi
+
 # Gotcha #81: under `set -e`, `cmd; EXIT_CODE=$?` aborts the script before
 # capture. Use the `|| EXIT_CODE=$?` fallback pattern so a non-zero exit is
 # captured into EXIT_CODE rather than terminating the script silently.
