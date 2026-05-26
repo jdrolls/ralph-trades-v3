@@ -56,7 +56,21 @@ interface CliOptions {
   emitTelegram: boolean;
   firstRun: boolean;
   help: boolean;
+  // Issue #374 — diversified picker controls
+  targetBenchSize: number | null;
+  diversificationStrict: boolean;
 }
+
+// Issue #374 — diversification floors (also used by tests).
+// Caps are expressed as a fraction of the per-firm bench target. The picker
+// converts the fraction to an integer cap via Math.ceil(cap * targetBenchSize),
+// with a floor of 1 to guarantee at least one slot is always available even on
+// very small benches.
+export const DIVERSITY_INSTRUMENT_CAP_FRACTION = 0.20;   // any single instrument ≤ 20% of bench
+export const DIVERSITY_STRATEGY_TYPE_CAP_FRACTION = 0.25; // any single strategy_type ≤ 25% of bench
+export const DIVERSITY_MIN_UNIQUE_INSTRUMENTS = 5;        // strict-mode floor (acceptance criterion)
+export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (acceptance criterion)
+export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
 
 interface ConfigRow {
   firm: string;
@@ -106,6 +120,9 @@ interface Candidate {
   backtest_training_end_date: string; // ISO date
   expected_weekly_trades: number | null;
   instrument_id: string;
+  // Issue #374 — needed for strategy-type diversity cap. Read from
+  // winners.strategy_type_id in fetchTopCandidates.
+  strategy_type_id: string;
   // Derived bookkeeping
   score: number;
 }
@@ -240,10 +257,25 @@ Options:
   --force                      Permit per-firm bench size > 4 (ISC-37 override; logs loudly)
   --re-enroll <winner_id>      Re-enroll a previously-retired winner manually (ISC-50)
   --max-bench-per-firm <N>     Override config (rare; logs warning)
+  --target-bench-size <N>      Issue #374 — per-firm bench target override (alias for --max-bench-per-firm,
+                               kept for spec-compliance; either flag works)
+  --diversification-strict     Issue #374 — abort enrollment if diversity floors (>=5 instruments,
+                               >=4 strategy types, no winner duplicated) cannot be satisfied. Default
+                               is best-effort: enroll the most diverse subset that passes per-instrument
+                               20% / per-strategy-type 25% caps; never duplicate a winner.
   --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
   --help                       Print this usage and exit
 
 NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
+
+ISSUE #374 PICKER NOTES:
+  The enrollment picker walks the top-${DIVERSITY_CANDIDATE_POOL_SIZE} winners globally by score and applies these
+  invariants before INSERT:
+    * No winner is ever duplicated across bench seats within a firm (hard rule).
+    * Single-instrument cap = ceil(${DIVERSITY_INSTRUMENT_CAP_FRACTION} * target_bench_size), floor 1.
+    * Single-strategy-type cap = ceil(${DIVERSITY_STRATEGY_TYPE_CAP_FRACTION} * target_bench_size), floor 1.
+  Use --dry-run to preview the proposed bench delta (planned ENROLLs + cap-rejected candidates) before
+  committing. Use --diversification-strict to fail the run if floors cannot be met (CI / cron alerting).
 `;
 
 function parseCli(argv: string[]): CliOptions {
@@ -260,6 +292,8 @@ function parseCli(argv: string[]): CliOptions {
     emitTelegram: false,
     firstRun: false,
     help: false,
+    targetBenchSize: null,
+    diversificationStrict: false,
   };
 
   const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'full', 'status'];
@@ -337,6 +371,25 @@ function parseCli(argv: string[]): CliOptions {
         i += 1;
         break;
       }
+      case '--target-bench-size': {
+        // Issue #374 — alias for --max-bench-per-firm. Spec-compliant flag name; we
+        // route to the same field so downstream call-sites only check one source.
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 1) {
+          process.stderr.write(`Error: --target-bench-size requires a positive integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.targetBenchSize = n;
+        // Mirror into maxBenchPerFirm so the existing override + warning path is shared.
+        opts.maxBenchPerFirm = n;
+        i += 1;
+        break;
+      }
+      case '--diversification-strict':
+        opts.diversificationStrict = true;
+        i += 1;
+        break;
       case '--emit-telegram':
         opts.emitTelegram = true;
         i += 1;
@@ -1232,10 +1285,69 @@ async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
   // Phantom-4 hot-fix comment block at the function site; we pass 'eval' as the
   // canonical default here purely for the (currently void) parameter.
   const candidates = await fetchTopCandidates(sql, cfg.firm, 'eval');
+
+  // Issue #374 — diversified picker. Pull the firm's current bench composition,
+  // then walk score-ranked candidates filtering by per-instrument + per-strategy-type
+  // caps and the "no winner duplicated" hard rule. Without this filter the picker
+  // would repeatedly enroll the same top winner across every open seat (2026-05-26
+  // 6 × Cosmic Hawk-51bb PL ORB regression).
+  const diversitySnap = await loadCurrentBenchDiversity(sql, cfg.firm);
+  const pickResult = pickDiversifiedCandidates(candidates, diversitySnap, overallOpen, targetTotal);
+
+  // Dry-run preview: emit the planned bench delta so the operator can verify.
+  if (opts.dryRun) {
+    emitDrySql(opts, 'DIVERSIFY plan', {
+      firm: cfg.firm,
+      target_bench_size: targetTotal,
+      currently_active: totalActive,
+      slots_to_fill: overallOpen,
+      instrument_cap: pickResult.instrumentCap,
+      strategy_type_cap: pickResult.strategyTypeCap,
+      candidate_pool_size: candidates.length,
+      keeping: diversitySnap.benchRows.map((r) => ({
+        winner_id: r.winner_id,
+        instrument_id: r.instrument_id,
+        strategy_type_id: r.strategy_type_id,
+      })),
+      planned_enroll: pickResult.picked.map((c) => ({
+        winner_id: c.winner_id,
+        instrument_id: c.instrument_id,
+        strategy_type_id: c.strategy_type_id,
+        score: c.score,
+      })),
+      rejected_by_diversity: pickResult.rejected.slice(0, 25), // cap at 25 to keep output bounded
+      projected_unique_winners: pickResult.projectedUniqueWinners,
+      projected_unique_instruments: pickResult.projectedUniqueInstruments,
+      projected_unique_strategy_types: pickResult.projectedUniqueStrategyTypes,
+    });
+  }
+
+  // Strict mode: refuse to commit unless we hit the diversity floors.
+  // Acceptance criterion (issue #374): >=5 unique instruments, >=4 unique strategy
+  // types, no winner duplicated. We check the *projected* (post-enroll) composition.
+  if (opts.diversificationStrict) {
+    if (
+      pickResult.projectedUniqueInstruments < DIVERSITY_MIN_UNIQUE_INSTRUMENTS ||
+      pickResult.projectedUniqueStrategyTypes < DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES
+    ) {
+      const msg =
+        `refresh_bench: --diversification-strict FAILED for firm=${cfg.firm} — ` +
+        `projected unique instruments=${pickResult.projectedUniqueInstruments} ` +
+        `(floor=${DIVERSITY_MIN_UNIQUE_INSTRUMENTS}), ` +
+        `unique strategy types=${pickResult.projectedUniqueStrategyTypes} ` +
+        `(floor=${DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES}). ` +
+        `Refusing to enroll. Pool=${candidates.length}, picked=${pickResult.picked.length}, ` +
+        `rejected=${pickResult.rejected.length}.\n`;
+      process.stderr.write(msg);
+      summary.errors.push(`diversification_strict_failed:firm=${cfg.firm}`);
+      return;
+    }
+  }
+
   let remainingEval = evalOpen;
   let remainingPa = paOpen;
   let totalFilled = 0;
-  for (const cand of candidates) {
+  for (const cand of pickResult.picked) {
     if (totalFilled >= overallOpen) break;
     const phase = assignPhaseForCandidate(remainingEval, remainingPa);
     if (phase === null) break; // both slot counters exhausted
@@ -1398,10 +1510,11 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
   //
   // 3. `validated_at` and `phase1_score`/`phase2_score` are also unpopulated. The snapshot columns
   //    use `runs.backtest_end` (via JOIN) and `apex_potential_score` as the carry-forward score.
-  void firm; void phase; // firm + phase filter is an F5 follow-up; today, top-20 globally
+  void firm; void phase; // firm + phase filter is an F5 follow-up; pool size widened for issue #374 diversity picker.
   const rows = await sql<{
     winner_id: string;
     instrument_id: string;
+    strategy_type_id: string;
     backtest_expectancy_per_trade: string | number | null;
     backtest_pa_score_at_enrollment: string | number | null;
     backtest_eval_score_at_enrollment: string | number | null;
@@ -1412,6 +1525,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
     SELECT
       w.id                                                        AS winner_id,
       w.instrument_id                                             AS instrument_id,
+      w.strategy_type_id                                          AS strategy_type_id,
       CASE WHEN w.trials_at_discovery > 0
            THEN w.net_profit::numeric / w.trials_at_discovery
            ELSE NULL END                                          AS backtest_expectancy_per_trade,
@@ -1428,7 +1542,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
       AND w.apex_potential_score IS NOT NULL
       AND r.backtest_end IS NOT NULL
     ORDER BY w.apex_potential_score DESC NULLS LAST
-    LIMIT 20
+    LIMIT ${DIVERSITY_CANDIDATE_POOL_SIZE}
   `;
   return rows.map((r): Candidate => ({
     winner_id: r.winner_id,
@@ -1440,8 +1554,150 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
     backtest_training_end_date: r.backtest_training_end_date === null ? '' : r.backtest_training_end_date.toISOString().slice(0, 10),
     expected_weekly_trades: r.expected_weekly_trades === null ? null : Number(r.expected_weekly_trades),
     instrument_id: r.instrument_id,
+    strategy_type_id: r.strategy_type_id,
     score: r.score === null ? 0 : Number(r.score),
   }));
+}
+
+// ============================================================================
+// ISSUE #374 — DIVERSIFIED PICKER
+//
+// Walks score-ranked candidates and enforces:
+//   * One winner per firm-bench (no duplicates across seats).
+//   * Per-instrument count <= ceil(0.20 * target), floor 1.
+//   * Per-strategy-type count <= ceil(0.25 * target), floor 1.
+// Counts are seeded with the firm's *current* active bench composition so a
+// partial fill respects what's already enrolled.
+//
+// Pre-existing winners (and the diversity counts they contribute) come from
+// the caller (loadCurrentBenchDiversity). The picker returns up to `slotsToFill`
+// candidates ordered by score, plus a structured rejection log for dry-run
+// reporting + strict-mode failure diagnostics.
+// ============================================================================
+
+interface DiversitySnapshot {
+  // Winners (winner_id) currently in firm's testing/graduated bench.
+  enrolledWinnerIds: Set<string>;
+  // Counts per instrument / strategy_type across firm's active bench.
+  instrumentCount: Map<string, number>;
+  strategyTypeCount: Map<string, number>;
+  // Active bench rows (used for instrument + strategy_type breakdown reporting).
+  benchRows: Array<{ winner_id: string; instrument_id: string; strategy_type_id: string }>;
+}
+
+interface DiversityRejection {
+  winner_id: string;
+  instrument_id: string;
+  strategy_type_id: string;
+  score: number;
+  reason: 'duplicate_winner' | 'instrument_cap' | 'strategy_type_cap';
+}
+
+interface DiversityPickResult {
+  picked: Candidate[];
+  rejected: DiversityRejection[];
+  instrumentCap: number;
+  strategyTypeCap: number;
+  targetBenchSize: number;
+  // Final composition after applying the picks ON TOP of the existing bench.
+  projectedUniqueWinners: number;
+  projectedUniqueInstruments: number;
+  projectedUniqueStrategyTypes: number;
+}
+
+async function loadCurrentBenchDiversity(sql: Sql, firm: string): Promise<DiversitySnapshot> {
+  const rows = await sql<{ winner_id: string; instrument_id: string | null; strategy_type_id: string | null }[]>`
+    SELECT b.winner_id,
+           w.instrument_id     AS instrument_id,
+           w.strategy_type_id  AS strategy_type_id
+      FROM forward_test_bench b
+      JOIN winners w ON w.id = b.winner_id
+     WHERE b.firm = ${firm}
+       AND b.status IN ('testing','graduated')
+  `;
+  const snap: DiversitySnapshot = {
+    enrolledWinnerIds: new Set<string>(),
+    instrumentCount: new Map<string, number>(),
+    strategyTypeCount: new Map<string, number>(),
+    benchRows: [],
+  };
+  for (const r of rows) {
+    snap.enrolledWinnerIds.add(r.winner_id);
+    const inst = r.instrument_id ?? '__unknown__';
+    const st = r.strategy_type_id ?? '__unknown__';
+    snap.instrumentCount.set(inst, (snap.instrumentCount.get(inst) ?? 0) + 1);
+    snap.strategyTypeCount.set(st, (snap.strategyTypeCount.get(st) ?? 0) + 1);
+    snap.benchRows.push({ winner_id: r.winner_id, instrument_id: inst, strategy_type_id: st });
+  }
+  return snap;
+}
+
+export function pickDiversifiedCandidates(
+  candidates: Candidate[],
+  snap: DiversitySnapshot,
+  slotsToFill: number,
+  targetBenchSize: number
+): DiversityPickResult {
+  const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * targetBenchSize));
+  const strategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * targetBenchSize));
+
+  // Mutable working copies seeded with existing bench counts.
+  const enrolledIds = new Set(snap.enrolledWinnerIds);
+  const instCount = new Map(snap.instrumentCount);
+  const stCount = new Map(snap.strategyTypeCount);
+
+  const picked: Candidate[] = [];
+  const rejected: DiversityRejection[] = [];
+
+  for (const c of candidates) {
+    if (picked.length >= slotsToFill) break;
+    if (enrolledIds.has(c.winner_id)) {
+      rejected.push({
+        winner_id: c.winner_id,
+        instrument_id: c.instrument_id,
+        strategy_type_id: c.strategy_type_id,
+        score: c.score,
+        reason: 'duplicate_winner',
+      });
+      continue;
+    }
+    if ((instCount.get(c.instrument_id) ?? 0) >= instrumentCap) {
+      rejected.push({
+        winner_id: c.winner_id,
+        instrument_id: c.instrument_id,
+        strategy_type_id: c.strategy_type_id,
+        score: c.score,
+        reason: 'instrument_cap',
+      });
+      continue;
+    }
+    if ((stCount.get(c.strategy_type_id) ?? 0) >= strategyTypeCap) {
+      rejected.push({
+        winner_id: c.winner_id,
+        instrument_id: c.instrument_id,
+        strategy_type_id: c.strategy_type_id,
+        score: c.score,
+        reason: 'strategy_type_cap',
+      });
+      continue;
+    }
+    // Accept.
+    picked.push(c);
+    enrolledIds.add(c.winner_id);
+    instCount.set(c.instrument_id, (instCount.get(c.instrument_id) ?? 0) + 1);
+    stCount.set(c.strategy_type_id, (stCount.get(c.strategy_type_id) ?? 0) + 1);
+  }
+
+  return {
+    picked,
+    rejected,
+    instrumentCap,
+    strategyTypeCap,
+    targetBenchSize,
+    projectedUniqueWinners: enrolledIds.size,
+    projectedUniqueInstruments: instCount.size,
+    projectedUniqueStrategyTypes: stCount.size,
+  };
 }
 
 /**
@@ -1537,7 +1793,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
@@ -2082,9 +2338,13 @@ async function main(): Promise<number> {
   return exitCode;
 }
 
-// Bun entrypoint.
-main().then((code) => process.exit(code)).catch((e) => {
-  process.stderr.write(`refresh_bench: unhandled rejection: ${(e as Error).message}\n`);
-  releaseLock();
-  process.exit(1);
-});
+// Bun entrypoint. Gated on `import.meta.main` so test files can `import` the
+// module without triggering CLI execution (issue #374 — pure unit tests for
+// pickDiversifiedCandidates).
+if (import.meta.main) {
+  main().then((code) => process.exit(code)).catch((e) => {
+    process.stderr.write(`refresh_bench: unhandled rejection: ${(e as Error).message}\n`);
+    releaseLock();
+    process.exit(1);
+  });
+}

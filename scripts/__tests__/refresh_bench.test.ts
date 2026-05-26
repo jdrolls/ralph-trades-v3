@@ -88,6 +88,230 @@ describe('Scenario 1: CLI parser', () => {
     const r = runBun(['status']);
     expect(r.code).toBe(0);
   });
+
+  // Issue #374 — new picker flags
+  test('--target-bench-size requires a positive integer', () => {
+    const r = runBun(['enroll', '--target-bench-size', '0']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('--target-bench-size');
+  });
+
+  test('--target-bench-size rejects non-numeric', () => {
+    const r = runBun(['enroll', '--target-bench-size', 'abc']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('--target-bench-size');
+  });
+
+  test('--target-bench-size + --diversification-strict appear in USAGE', () => {
+    const r = runBun(['--help']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('--target-bench-size');
+    expect(r.stdout).toContain('--diversification-strict');
+  });
+
+  test('--diversification-strict parses without value', () => {
+    // No DB writes — just confirm parser accepts the flag and command flows on.
+    // With the empty fixture, enroll is a no-op for any firm; the flag itself
+    // should not trip the parser.
+    const r = runBun(['enroll', '--diversification-strict', '--firm', 'apex']);
+    // Code 0 expected even though no enrollment happens (no configured firms).
+    // Allow code 0 OR exit-on-no-config; assert no parser error in stderr.
+    expect(r.stderr).not.toContain('unknown flag');
+    expect(r.stderr).not.toContain('--diversification-strict');
+  });
+});
+
+describe('Scenario 8: diversified picker (issue #374)', () => {
+  // pickDiversifiedCandidates is `export`ed so we can unit-test the picker
+  // logic without spinning up a DB.
+  test('pickDiversifiedCandidates exists and is exported', async () => {
+    const mod = await import('../refresh_bench.ts');
+    expect(typeof mod.pickDiversifiedCandidates).toBe('function');
+    expect(mod.DIVERSITY_INSTRUMENT_CAP_FRACTION).toBe(0.20);
+    expect(mod.DIVERSITY_STRATEGY_TYPE_CAP_FRACTION).toBe(0.25);
+    expect(mod.DIVERSITY_MIN_UNIQUE_INSTRUMENTS).toBe(5);
+    expect(mod.DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES).toBe(4);
+  });
+
+  test('picker never duplicates a winner across seats', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // Five copies of the same winner_id — picker must pick exactly one.
+    const cands = Array.from({ length: 5 }, (_, i) => ({
+      winner_id: 'WIN_SAME',
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: `INST${i}.v.0`,
+      strategy_type_id: `st${i}`,
+      score: 100 - i,
+    }));
+    const snap = {
+      enrolledWinnerIds: new Set<string>(),
+      instrumentCount: new Map<string, number>(),
+      strategyTypeCount: new Map<string, number>(),
+      benchRows: [],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 5, 25);
+    expect(result.picked.length).toBe(1);
+    expect(result.rejected.length).toBe(4);
+    expect(result.rejected.every((r) => r.reason === 'duplicate_winner')).toBe(true);
+  });
+
+  test('picker respects instrument cap', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // 10 unique winners all on the SAME instrument. Target bench size 25 →
+    // instrument cap = ceil(0.20 * 25) = 5. Picker should pick exactly 5.
+    const cands = Array.from({ length: 10 }, (_, i) => ({
+      winner_id: `WIN_${i}`,
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: 'PL.v.0',
+      strategy_type_id: `st${i % 4}`,
+      score: 100 - i,
+    }));
+    const snap = {
+      enrolledWinnerIds: new Set<string>(),
+      instrumentCount: new Map<string, number>(),
+      strategyTypeCount: new Map<string, number>(),
+      benchRows: [],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 25, 25);
+    expect(result.instrumentCap).toBe(5);
+    expect(result.picked.length).toBe(5);
+    expect(result.rejected.every((r) => r.reason === 'instrument_cap')).toBe(true);
+  });
+
+  test('picker respects strategy_type cap', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // 10 unique winners all on the SAME strategy_type. Target 20 → st cap =
+    // ceil(0.25 * 20) = 5. Picker should pick exactly 5.
+    const cands = Array.from({ length: 10 }, (_, i) => ({
+      winner_id: `WIN_${i}`,
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: `I${i}.v.0`,
+      strategy_type_id: 'orb',
+      score: 100 - i,
+    }));
+    const snap = {
+      enrolledWinnerIds: new Set<string>(),
+      instrumentCount: new Map<string, number>(),
+      strategyTypeCount: new Map<string, number>(),
+      benchRows: [],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 20, 20);
+    expect(result.strategyTypeCap).toBe(5);
+    expect(result.picked.length).toBe(5);
+    expect(result.rejected.every((r) => r.reason === 'strategy_type_cap')).toBe(true);
+  });
+
+  test('picker meets acceptance floor: 26 winners diverse → >=5 instruments, >=4 strategy types, no dup', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // Construct a mixed pool of 30 winners across 8 instruments × 6 strategy types.
+    // Target 26 (matches the session 2026-05-26 manual diversification deploy).
+    const instruments = ['PL.v.0', 'NQ.v.0', 'ES.v.0', 'RTY.v.0', 'YM.v.0', 'CL.v.0', 'GC.v.0', 'ZN.v.0'];
+    const strategyTypes = ['orb', 'breakout', 'mean_revert', 'trend', 'momentum', 'pullback'];
+    const cands = Array.from({ length: 30 }, (_, i) => ({
+      winner_id: `WIN_${i}`,
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: instruments[i % instruments.length],
+      strategy_type_id: strategyTypes[i % strategyTypes.length],
+      score: 100 - i,
+    }));
+    const snap = {
+      enrolledWinnerIds: new Set<string>(),
+      instrumentCount: new Map<string, number>(),
+      strategyTypeCount: new Map<string, number>(),
+      benchRows: [],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 26, 26);
+    // Acceptance criteria:
+    //   * No winner duplicated
+    const uniqueWinners = new Set(result.picked.map((c) => c.winner_id));
+    expect(uniqueWinners.size).toBe(result.picked.length);
+    //   * At least 5 unique instruments
+    const uniqueInst = new Set(result.picked.map((c) => c.instrument_id));
+    expect(uniqueInst.size).toBeGreaterThanOrEqual(5);
+    //   * At least 4 unique strategy types
+    const uniqueSt = new Set(result.picked.map((c) => c.strategy_type_id));
+    expect(uniqueSt.size).toBeGreaterThanOrEqual(4);
+  });
+
+  test('picker treats pre-enrolled winners as duplicates', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // One candidate ALREADY in the bench. Picker should reject it.
+    const cands = [{
+      winner_id: 'WIN_EXISTING',
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: 'PL.v.0',
+      strategy_type_id: 'orb',
+      score: 100,
+    }];
+    const snap = {
+      enrolledWinnerIds: new Set<string>(['WIN_EXISTING']),
+      instrumentCount: new Map<string, number>([['PL.v.0', 1]]),
+      strategyTypeCount: new Map<string, number>([['orb', 1]]),
+      benchRows: [{ winner_id: 'WIN_EXISTING', instrument_id: 'PL.v.0', strategy_type_id: 'orb' }],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 5, 25);
+    expect(result.picked.length).toBe(0);
+    expect(result.rejected.length).toBe(1);
+    expect(result.rejected[0].reason).toBe('duplicate_winner');
+  });
+
+  test('picker pre-existing bench instrument counts are honored', async () => {
+    const mod = await import('../refresh_bench.ts');
+    // Target 25 → instrument cap = 5. Bench already has 5 PL.v.0 rows.
+    // New candidate on PL.v.0 must be rejected by instrument_cap.
+    const cands = [{
+      winner_id: 'WIN_NEW',
+      firm: 'apex',
+      phase: 'eval' as const,
+      backtest_expectancy_per_trade: 5,
+      backtest_pa_score_at_enrollment: 0.9,
+      backtest_eval_score_at_enrollment: 0.9,
+      backtest_training_end_date: '2026-04-01',
+      expected_weekly_trades: 10,
+      instrument_id: 'PL.v.0',
+      strategy_type_id: 'breakout',
+      score: 100,
+    }];
+    const snap = {
+      enrolledWinnerIds: new Set<string>(['W1', 'W2', 'W3', 'W4', 'W5']),
+      instrumentCount: new Map<string, number>([['PL.v.0', 5]]),
+      strategyTypeCount: new Map<string, number>([['orb', 5]]),
+      benchRows: [],
+    };
+    const result = mod.pickDiversifiedCandidates(cands, snap, 5, 25);
+    expect(result.picked.length).toBe(0);
+    expect(result.rejected[0].reason).toBe('instrument_cap');
+  });
 });
 
 describe('Scenario 2: single-instance lock (PID-liveness)', () => {
