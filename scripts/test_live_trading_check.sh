@@ -55,6 +55,7 @@ done
 # Route by substring match. First match wins.
 ROUTE=""
 case "\$SQL" in
+    *"GROUP BY sim_account_id"*) ROUTE="orphan_prop_check" ;;
     *"prop_farm_accounts"*"live_strategies"*) ROUTE="active_followers" ;;
     *"is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)"*) ROUTE="null_session" ;;
     *"is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time"*) ROUTE="stale_signal" ;;
@@ -498,6 +499,42 @@ runs_1h=50
 runs_24h=300" \
     2 \
     "GATE_10.*NT backtests dir.*does not exist.*Syncthing replication broken" \
+    "" \
+    "1"
+
+# ---- Test 13: Gate 11 FAILs when an active prop account has zero enabled strategies (issue #377) ----
+# Stub psql returns one orphan row when the GROUP BY sim_account_id query fires.
+# Format: pipe-delimited account_name|status|sim_leader|sim_account_id.
+run_test \
+    "Gate 11 FAILs when active prop account has zero enabled strategies" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300
+orphan_prop_check=APEX2573690000054|eval|SimCT-Apex-1|abc-uuid-1" \
+    2 \
+    "GATE_11.*APEX2573690000054.*eval.*SimCT-Apex-1.*Recovery.*FindStrategy" \
+    "" \
+    "1"
+
+# ---- Test 14: Gate 11 passes when every active prop account has at least one enabled strategy ----
+# orphan_prop_check fixture absent → stub default returns "0" (empty) → no orphans.
+# Expected exit=2 because legacy harness gap on Gates 7+8 (same convention as
+# Tests 10/11/12 above). We assert Gate 11 OK stdout line.
+run_test \
+    "Gate 11 passes when every active prop account has at least one enabled strategy" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "Gate 11 OK: 0 active prop accounts" \
     "" \
     "1"
 

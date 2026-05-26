@@ -818,6 +818,68 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 10 ==========
 
+    # ========== Gate 11: Orphan Prop Sim Leader Detection (issue #377) ==========
+    # PROBLEM: On Sunday 2026-05-25 → Monday 2026-05-26, all 6 active prop
+    # accounts (5 evals + 1 funded PA across Apex, Bulenox, Tradeify, Goat) had
+    # their sim leaders' strategies disabled. The Monday-midnight bench refresh
+    # only repopulated SimRalph-* (forward-test sims), not the SimCT-* prop sim
+    # leaders. The dashboard showed "no copytraded accounts" — the operator
+    # only noticed by visual inspection. No gate fired. No Telegram alert.
+    #
+    # GATE: any prop_farm_accounts row with status in
+    # (eval, eval_passed, pa_pending, pa_active, funded) MUST have at least one
+    # is_enabled=true live_strategies row on its sim_account_id. Otherwise the
+    # account is paying rent (or burning eval time) with zero deployed
+    # strategies — guaranteed silent day.
+    #
+    # Distinct from Gate 6 (follower NOT signed in on CT) and Gate 8
+    # (strategy enabled but never signals). Gate 11 catches the structural
+    # zero-deployment case: the strategy row literally does not exist or is
+    # disabled. Mass strategy-disable + missed redeploy is the canary.
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gates 7, 8, 9):
+    # a monitoring gate that returns "all clear" on DB outage is the silent-
+    # failure class we are trying to surface.
+    GATE11_PSQL_RC=0
+    # The GROUP BY sim_account_id substring is intentional — it lets the test
+    # stub harness route this query independently of Gate 6's query.
+    GATE11_ORPHANS_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT pa.account_name, pa.status, sa.name AS sim_leader, pa.sim_account_id
+         FROM prop_farm_accounts pa
+         JOIN sim_accounts sa ON sa.id = pa.sim_account_id
+         LEFT JOIN (
+           SELECT sim_account_id, COUNT(*) AS enabled_count
+           FROM live_strategies
+           WHERE is_enabled = true
+           GROUP BY sim_account_id
+         ) ls ON ls.sim_account_id = pa.sim_account_id
+         WHERE pa.status IN ('eval','eval_passed','pa_pending','pa_active','funded')
+           AND COALESCE(ls.enabled_count, 0) = 0
+         ORDER BY pa.account_name" 2>&1) || GATE11_PSQL_RC=$?
+
+    if (( GATE11_PSQL_RC != 0 )); then
+        log_critical "GATE_11" \
+            "psql query for orphan prop sim leaders failed (rc=$GATE11_PSQL_RC). Cannot verify prop-account deployment state — refusing to pass."
+    else
+        # Pipe-delimited rows: account_name|status|sim_leader|sim_account_id.
+        # Require at least one pipe delimiter to count as a real orphan row —
+        # filters out bare "0" sentinel responses from test stubs and any
+        # incidental whitespace lines.
+        GATE11_ORPHANS=$(echo "$GATE11_ORPHANS_RAW" | grep -v '^$' | grep '|' || true)
+        if [[ -z "$GATE11_ORPHANS" ]]; then
+            echo "Gate 11 OK: 0 active prop accounts with zero enabled strategies on their sim leader"
+        else
+            GATE11_COUNT=$(echo "$GATE11_ORPHANS" | wc -l | tr -d ' ')
+            # Format: "APEX2573690000054 (eval) on SimCT-Apex-1; BX-M103090050562 (pa_active) on SimCT-Bulenox-2; ..."
+            GATE11_DETAIL=$(echo "$GATE11_ORPHANS" | awk -F'|' '{
+                printf "%s (%s) on %s; ", $1, $2, $3
+            }' | sed 's/; $//')
+            log_critical "GATE_11" \
+                "${GATE11_COUNT} active prop accounts have zero enabled strategies on their sim leader: ${GATE11_DETAIL}. Recovery: invoke /FindStrategy or manually deploy via deploy_prop_winners.sql template."
+        fi
+    fi
+    # ========== End Gate 11 ==========
+
 fi  # end pre-market gates
 
 
