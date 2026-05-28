@@ -229,6 +229,117 @@ def test_render_signal_parity_bench_excluded():
 
 
 # ────────────────────────────────────────────────────────────────────────
+# Issue #384: execution cross-check suppresses the emission-counter artifact
+# ────────────────────────────────────────────────────────────────────────
+
+
+def test_render_signal_parity_suppresses_when_executed_near_backtest():
+    """Issue #384 — false-positive Category I HARD alert.
+
+    Real production signature: the `signals_emitted_today` counter reads 0
+    (broken telemetry) but the strategy EXECUTED near its backtest count.
+    This is sid 189 from the 2026-05-27 recurrence: emit=0, exec=7, BT=8.
+    The fill is ground truth — the strategy demonstrably emitted and acted on
+    its signals. The audit must NOT raise a Category I HARD alert; the only
+    thing reading zero is the counter, not the trading path.
+    """
+    mod = load_post_market_audit_module()
+
+    records = [
+        {
+            "strategy_id": 189,
+            "is_bench": False,
+            "signals_emitted_today": 0,      # broken counter
+            "signals_executed_today": 7,     # actual broker fills (ground truth)
+            "backtest_signals_today": 8,     # within timing-drift band of 7
+            "matched": 7,
+            "emitted_but_not_executed": 0,   # max(0 - 7, 0) clamps to 0
+            "expected_but_not_emitted": 8,   # max(8 - 0, 0) — the broken read
+            "suppression_gates_fired": {},
+            "top_gate": None,
+            "data_fresh": True,
+            "data_freshness": "fresh",
+            "data_fresh_reason": "ok",
+            "explainable": False,
+        }
+    ]
+    lines, findings = mod.render_signal_parity(records)
+    assert not any(
+        f["subkind"] == "expected_but_not_emitted" for f in findings
+    ), "executed-near-backtest strategy must NOT raise Category I (counter artifact)"
+    # And the suppression must be observable in the operator-facing output.
+    assert any("#384 suppressed Category I" in ln for ln in lines)
+
+
+def test_render_signal_parity_still_alerts_when_not_executed():
+    """Issue #384 anti-criterion — the cross-check must NOT mask a REAL
+    non-emission. BT signals exist, emitter read 0, AND the strategy executed
+    nothing. This is the genuine V4.1.24 silent-suppression signature the
+    HARD alert was built for, so the finding MUST still fire.
+    """
+    mod = load_post_market_audit_module()
+
+    records = [
+        {
+            "strategy_id": 190,
+            "is_bench": False,
+            "signals_emitted_today": 0,
+            "signals_executed_today": 0,     # nothing reached the broker
+            "backtest_signals_today": 4,
+            "matched": 0,
+            "emitted_but_not_executed": 0,
+            "expected_but_not_emitted": 4,
+            "suppression_gates_fired": {},
+            "top_gate": None,
+            "data_fresh": True,
+            "data_freshness": "fresh",
+            "data_fresh_reason": "ok",
+            "explainable": False,
+        }
+    ]
+    _lines, findings = mod.render_signal_parity(records)
+    expected = [
+        f for f in findings if f["subkind"] == "expected_but_not_emitted"
+    ]
+    assert len(expected) == 1, "real non-emission (0 fills) must still raise Category I"
+    assert expected[0]["strategy_id"] == 190
+    assert expected[0]["count"] == 4
+
+
+def test_render_signal_parity_still_alerts_when_execution_far_below_backtest():
+    """Partial-execution boundary: BT=8 but only 1 fill reached the broker
+    (sid 227 from the tracker had exec=1 vs BT=3 — within band — but a wider
+    miss must still page). abs(8 - 1) = 7 > tolerance, so the strategy did
+    NOT execute its signals and the alert MUST fire.
+    """
+    mod = load_post_market_audit_module()
+
+    records = [
+        {
+            "strategy_id": 191,
+            "is_bench": False,
+            "signals_emitted_today": 0,
+            "signals_executed_today": 1,     # far below backtest
+            "backtest_signals_today": 8,
+            "matched": 1,
+            "emitted_but_not_executed": 0,
+            "expected_but_not_emitted": 8,
+            "suppression_gates_fired": {},
+            "top_gate": None,
+            "data_fresh": True,
+            "data_freshness": "fresh",
+            "data_fresh_reason": "ok",
+            "explainable": False,
+        }
+    ]
+    _lines, findings = mod.render_signal_parity(records)
+    assert any(
+        f["subkind"] == "expected_but_not_emitted" and f["strategy_id"] == 191
+        for f in findings
+    ), "execution far below backtest must still raise Category I"
+
+
+# ────────────────────────────────────────────────────────────────────────
 # HIGH 5: parse_executor_logs marker recognition
 # ────────────────────────────────────────────────────────────────────────
 
