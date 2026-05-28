@@ -59,7 +59,19 @@ interface CliOptions {
   // Issue #374 — diversified picker controls
   targetBenchSize: number | null;
   diversificationStrict: boolean;
+  // Issue #375 — explicit gate for any wholesale live_strategies disable.
+  wipeBench: boolean;
 }
+
+// Issue #375 — defensive blast-radius cap. Any single refresh_bench run may
+// disable at most this many `live_strategies` rows UNLESS `--wipe-bench` is
+// explicitly passed. Exceeding it without the flag aborts BEFORE executing the
+// UPDATE — refresh_bench must never be the source of a silent mass-disable like
+// the 2026-05-25 13:34 UTC event (48 rows in one tx, ~24h zero coverage; #375).
+// The >10-row Telegram CANARY ALERT is a SEPARATE, downstream control delivered
+// by issue #383's timer (scripts/canary_live_strategies_mass_change.sh) — this
+// constant is the SOURCE-SIDE refusal, not the detector.
+export const MASS_DISABLE_THRESHOLD = 10;
 
 // Issue #374 — diversification floors (also used by tests).
 // Caps are expressed as a fraction of the per-firm bench target. The picker
@@ -232,6 +244,22 @@ class LockAcquisitionError extends Error {
   }
 }
 
+/**
+ * Issue #375 — thrown when a disable path would touch more than
+ * MASS_DISABLE_THRESHOLD `live_strategies` rows in a single run without the
+ * operator passing `--wipe-bench`. The UPDATE is NOT executed when this throws.
+ */
+class MassDisableGuardError extends Error {
+  constructor(public readonly requestedCount: number, public readonly threshold: number) {
+    super(
+      `refresh_bench: refusing to disable ${requestedCount} live_strategies rows in one run ` +
+      `(threshold ${threshold}). This exceeds the safe blast radius. If this is intentional, ` +
+      `re-run with --wipe-bench. (See issue #375 — the 2026-05-25 mass-disable this guard prevents.)`
+    );
+    this.name = 'MassDisableGuardError';
+  }
+}
+
 // ============================================================================
 // USAGE / CLI PARSER
 // ============================================================================
@@ -264,6 +292,13 @@ Options:
                                is best-effort: enroll the most diverse subset that passes per-instrument
                                20% / per-strategy-type 25% caps; never duplicate a winner.
   --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
+  --wipe-bench                 Issue #375 — REQUIRED to disable more than ${MASS_DISABLE_THRESHOLD} live_strategies
+                               rows in one run. Without it, any disable path may only disable rows it is
+                               actively replacing, scoped by role='bench' AND specific sim_account_id values
+                               (never a blanket disable), capped at ${MASS_DISABLE_THRESHOLD} rows. With it, the
+                               operator has explicitly accepted a full-bench-wipe blast radius. DANGEROUS —
+                               the 2026-05-25 13:34 UTC mass-disable (48 rows, ~24h zero coverage) is exactly
+                               what this flag exists to make impossible by accident.
   --help                       Print this usage and exit
 
 NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
@@ -294,6 +329,7 @@ function parseCli(argv: string[]): CliOptions {
     help: false,
     targetBenchSize: null,
     diversificationStrict: false,
+    wipeBench: false,
   };
 
   const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'full', 'status'];
@@ -388,6 +424,16 @@ function parseCli(argv: string[]): CliOptions {
       }
       case '--diversification-strict':
         opts.diversificationStrict = true;
+        i += 1;
+        break;
+      case '--wipe-bench':
+        // Issue #375 — explicit, intentional opt-in for a wholesale bench
+        // live_strategies disable. WITHOUT this flag, any disable path may only
+        // touch rows it is actively replacing (role='bench' AND specific
+        // sim_account_id values) and may disable at most MASS_DISABLE_THRESHOLD
+        // rows per run. WITH this flag, the operator has explicitly accepted the
+        // blast radius of a full bench wipe.
+        opts.wipeBench = true;
         i += 1;
         break;
       case '--emit-telegram':
@@ -604,6 +650,132 @@ async function makeClient(): Promise<Sql> {
 // SAFETY GUARDS — REAL, not stubbed. Predicate SQL bodies may be TODO but the
 // call-site contracts and Telegram-alert side-effects ARE implemented here.
 // ============================================================================
+
+/**
+ * assertDisableCountWithinThreshold — Issue #375 SOURCE-SIDE blast-radius guard.
+ *
+ * PURE + DB-agnostic so it can be unit-tested without a postgres fixture. Call
+ * this with the EXACT count of `live_strategies` rows a disable path is about to
+ * flip to is_enabled=false, BEFORE executing the UPDATE. Throws
+ * MassDisableGuardError (and the caller must NOT run the UPDATE) when:
+ *
+ *   count > MASS_DISABLE_THRESHOLD  AND  opts.wipeBench === false
+ *
+ * Rationale: on 2026-05-25 13:34 UTC, 48 live_strategies rows were disabled in a
+ * single UPDATE with no scoping and no operator intent, killing ~24h of trading
+ * coverage (#375). refresh_bench is NOT the proven source (it has no
+ * wholesale-disable path today — every live_strategies write is INSERT ... ON
+ * CONFLICT ... SET is_enabled=true), but this guard makes it STRUCTURALLY
+ * impossible for the script to ever become that source. Disabling >10 rows now
+ * requires the explicit, documented `--wipe-bench` opt-in.
+ *
+ * This is the refusal control. The DETECTION control (Telegram canary on any
+ * >10-row is_enabled flip from ANY writer, including manual psql) is delivered
+ * separately by issue #383's timer and is intentionally NOT reimplemented here.
+ */
+export function assertDisableCountWithinThreshold(
+  count: number,
+  opts: Pick<CliOptions, 'wipeBench'>,
+  threshold: number = MASS_DISABLE_THRESHOLD,
+): void {
+  if (count > threshold && !opts.wipeBench) {
+    throw new MassDisableGuardError(count, threshold);
+  }
+}
+
+/**
+ * disableBenchLiveStrategies — Issue #375 — the ONLY sanctioned path for
+ * disabling bench `live_strategies` rows inside refresh_bench.
+ *
+ * There is intentionally NO raw `UPDATE live_strategies SET is_enabled = false`
+ * anywhere else in this file. If a future feature (e.g. a rotate/retire step
+ * that should also stand down the companion bench live_strategy) needs to
+ * disable rows, it MUST route through here so it inherits BOTH guards:
+ *
+ *   1. SCOPING: only ever `role = 'bench' AND sim_account_id IN (...)` — never a
+ *      blanket disable. An empty simAccountIds list is a no-op.
+ *   2. BLAST-RADIUS: counts the rows that WOULD be disabled and calls
+ *      assertDisableCountWithinThreshold first; aborts (no UPDATE) when the
+ *      count exceeds MASS_DISABLE_THRESHOLD without `--wipe-bench`.
+ *
+ * Honors gotcha #83: refuses to disable any bench row that has an OPEN
+ * live_position (would orphan the position) — those rows are excluded from the
+ * disable set and reported back to the caller.
+ *
+ * Returns the count actually disabled. Respects --dry-run (counts + logs, writes
+ * nothing).
+ */
+async function disableBenchLiveStrategies(
+  sql: Sql,
+  simAccountIds: number[],
+  opts: CliOptions,
+): Promise<{ disabled: number; skippedOpenPosition: number[] }> {
+  // Empty scope → no-op (defends against an accidental "disable everything"
+  // collapsing to an unscoped UPDATE).
+  if (simAccountIds.length === 0) {
+    return { disabled: 0, skippedOpenPosition: [] };
+  }
+
+  // Candidate set: enabled bench rows on the named seats, EXCLUDING any with an
+  // open position (gotcha #83). We compute the exact set first so the count we
+  // guard on equals the count we would mutate.
+  const candidates = await sql<{ id: number; sim_account_id: number }[]>`
+    SELECT ls.id, ls.sim_account_id
+    FROM live_strategies ls
+    WHERE ls.role = 'bench'
+      AND ls.is_enabled = true
+      AND ls.sim_account_id IN ${sql(simAccountIds)}
+      AND NOT EXISTS (
+            SELECT 1 FROM live_positions lp
+             WHERE lp.live_strategy_id = ls.id
+               AND lp.closed_at IS NULL
+          )
+  `;
+
+  // Report seats we are deliberately leaving enabled because of an open position.
+  const requested = new Set(simAccountIds);
+  const safeSeats = new Set(candidates.map((c) => c.sim_account_id));
+  const withOpenPosition = await sql<{ sim_account_id: number }[]>`
+    SELECT DISTINCT ls.sim_account_id
+    FROM live_strategies ls
+    JOIN live_positions lp ON lp.live_strategy_id = ls.id
+    WHERE ls.role = 'bench'
+      AND ls.is_enabled = true
+      AND ls.sim_account_id IN ${sql(simAccountIds)}
+      AND lp.closed_at IS NULL
+  `;
+  const skippedOpenPosition = withOpenPosition
+    .map((r) => r.sim_account_id)
+    .filter((id) => requested.has(id) && !safeSeats.has(id));
+
+  const ids = candidates.map((c) => c.id);
+
+  // SOURCE-SIDE blast-radius guard — throws BEFORE any UPDATE runs.
+  assertDisableCountWithinThreshold(ids.length, opts);
+
+  if (ids.length === 0) {
+    return { disabled: 0, skippedOpenPosition };
+  }
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'DISABLE bench live_strategies (scoped role=bench + sim_account_id IN)', {
+      live_strategy_ids: ids,
+      sim_account_ids: simAccountIds,
+      skipped_open_position: skippedOpenPosition,
+      wipe_bench: opts.wipeBench,
+    });
+    return { disabled: ids.length, skippedOpenPosition };
+  }
+
+  await sql`
+    UPDATE live_strategies
+       SET is_enabled = false,
+           updated_at = now()
+     WHERE id IN ${sql(ids)}
+       AND role = 'bench'
+  `;
+  return { disabled: ids.length, skippedOpenPosition };
+}
 
 /**
  * assertNotLiveOnRealAccount — Cato hardening #5.
@@ -1793,7 +1965,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
