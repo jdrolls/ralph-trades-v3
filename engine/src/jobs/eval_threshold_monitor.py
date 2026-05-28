@@ -54,7 +54,7 @@ from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader
 from src.database.connection import get_db
-from src.live._alert_dedup import should_fire as _alert_should_fire
+from src.live._alert_dedup import should_fire_sync as _alert_should_fire_sync
 
 log = logging.getLogger(__name__)
 
@@ -235,10 +235,19 @@ def should_send_null_target_warning(account_id: int, no_telegram: bool) -> bool:
     """Issue #340 / M1: gate NULL-target Telegram warnings to ≤1/day/account.
 
     The job runs ~96×/RTH-day. Without dedup, every NULL `profit_target_amount`
-    row (Tradeify/MFFU/Goat/Blusky/Tradeday/BlueGuardian intentionally leave
-    it NULL) produces 96 redundant Telegrams per day. We piggyback on the
-    existing `alert_dedup` infrastructure (#224 / `_alert_should_fire`) with
-    a 24h window keyed by the prop_farm_accounts.id.
+    row produces 96 redundant Telegrams per day. We piggyback on the existing
+    `alert_dedup` infrastructure (#224) with a 24h window keyed by the
+    prop_farm_accounts.id. NULL is NOT the intended steady state — every firm
+    in firm-rules.ts FIRM_PROFIT_TARGET (#356) has a real target that the API
+    INSERT path auto-populates; a NULL row means the account was created
+    out-of-band (e.g. direct SQL) and the operator should set the target.
+
+    Uses the SYNC dedup helper (`should_fire_sync`): this function is called
+    once per NULL-target account inside a synchronous loop, and the async
+    `should_fire` wrapped in `asyncio.run()` per call reused asyncpg pool
+    connections across closed event loops ("attached to a different loop"),
+    failing the dedup OPEN for every account after the first and spamming
+    every run. See `_alert_dedup.should_fire_sync` for the full root cause.
 
     Returns False on:
       - `--no-telegram` (caller already opted out — save the DB round-trip)
@@ -253,12 +262,10 @@ def should_send_null_target_warning(account_id: int, no_telegram: bool) -> bool:
     if no_telegram:
         return False
     try:
-        return asyncio.run(
-            _alert_should_fire(
-                "eval_monitor_null_target",
-                f"pfa:{account_id}",
-                window_minutes=24 * 60,
-            )
+        return _alert_should_fire_sync(
+            "eval_monitor_null_target",
+            f"pfa:{account_id}",
+            window_minutes=24 * 60,
         )
     except Exception as exc:  # noqa: BLE001 — fail-OPEN per alert_dedup contract
         log.warning(

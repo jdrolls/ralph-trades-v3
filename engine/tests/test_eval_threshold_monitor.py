@@ -12,7 +12,10 @@ Covers all four sub-fixes:
   M1 — NULL-target Telegram warning is dedup'd via `should_send_null_target_warning`
        (alert_dedup window=1440 minutes). First call returns True
        (Telegram fires), second call within window returns False (suppressed).
-       Fail-OPEN: `_alert_should_fire` raising returns True (Telegram fires).
+       Fail-OPEN: `_alert_should_fire_sync` raising returns True (Telegram fires).
+       The dedup call is the SYNC helper (`should_fire_sync`) — wrapping the
+       async `should_fire` in `asyncio.run()` per account reused asyncpg pool
+       connections across closed event loops and failed the dedup OPEN.
 
   M3 — `send_telegram` does NOT include `parse_mode` in the POST payload.
        A literal '<' character in the message body survives the path
@@ -56,7 +59,8 @@ for sub in ("auth", "client", "trading"):
             mod.CrossTradeTrader = MagicMock
         sys.modules[name] = mod
 
-# `_alert_dedup` is the real module — we patch its `should_fire` inline per-test.
+# `_alert_dedup` is the real module — we patch its `should_fire_sync` (exposed
+# on the monitor as `_alert_should_fire_sync`) inline per-test.
 
 from src.jobs import eval_threshold_monitor as etm  # noqa: E402
 
@@ -187,19 +191,19 @@ def test_h1_no_trigger_raise_completes_normally():
 
 def test_m1_dedup_first_call_returns_true():
     """First fire — alert_dedup says should_fire=True → helper returns True."""
-    async def _fire(alert_type, subject_id, window_minutes):
+    def _fire(alert_type, subject_id, window_minutes):
         return True
 
-    with patch.object(etm, "_alert_should_fire", _fire):
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
         assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is True
 
 
 def test_m1_dedup_second_call_within_window_returns_false():
     """Suppressed — alert_dedup says should_fire=False → helper returns False."""
-    async def _fire(alert_type, subject_id, window_minutes):
+    def _fire(alert_type, subject_id, window_minutes):
         return False
 
-    with patch.object(etm, "_alert_should_fire", _fire):
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
         assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is False
 
 
@@ -207,13 +211,13 @@ def test_m1_dedup_window_is_24h():
     """Validate the helper passes window_minutes=1440 (24h) not the default 60."""
     captured = {}
 
-    async def _fire(alert_type, subject_id, window_minutes):
+    def _fire(alert_type, subject_id, window_minutes):
         captured["alert_type"] = alert_type
         captured["subject_id"] = subject_id
         captured["window_minutes"] = window_minutes
         return True
 
-    with patch.object(etm, "_alert_should_fire", _fire):
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
         etm.should_send_null_target_warning(account_id=99, no_telegram=False)
     assert captured["window_minutes"] == 24 * 60
     assert captured["alert_type"] == "eval_monitor_null_target"
@@ -224,22 +228,54 @@ def test_m1_dedup_no_telegram_short_circuits():
     """--no-telegram → never even consult alert_dedup."""
     called = {"hit": False}
 
-    async def _fire(alert_type, subject_id, window_minutes):
+    def _fire(alert_type, subject_id, window_minutes):
         called["hit"] = True
         return True
 
-    with patch.object(etm, "_alert_should_fire", _fire):
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
         assert etm.should_send_null_target_warning(account_id=99, no_telegram=True) is False
     assert called["hit"] is False, "no_telegram must short-circuit before alert_dedup"
 
 
 def test_m1_dedup_fail_open_on_alert_dedup_exception():
     """If alert_dedup raises, fail OPEN (return True) — better duplicate than miss."""
-    async def _fire(alert_type, subject_id, window_minutes):
+    def _fire(alert_type, subject_id, window_minutes):
         raise RuntimeError("simulated alert_dedup outage")
 
-    with patch.object(etm, "_alert_should_fire", _fire):
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
         assert etm.should_send_null_target_warning(account_id=99, no_telegram=False) is True
+
+
+def test_m1_dedup_uses_sync_helper_not_asyncio_run():
+    """Regression (2026-05-28 NULL-target spam): the dedup helper MUST be the
+    SYNC `should_fire_sync`, never the async `should_fire` wrapped in
+    `asyncio.run()`. Wrapping async-per-account reused asyncpg pool
+    connections across closed event loops ("got Future attached to a
+    different loop"), failing the dedup OPEN for every account after the
+    first → re-alert every 5 min, never persisting a dedup row.
+    """
+    import inspect
+    from src.live import _alert_dedup
+
+    # The monitor's dedup alias is the sync helper, by identity.
+    assert etm._alert_should_fire_sync is _alert_dedup.should_fire_sync
+    # And it is genuinely synchronous — not a coroutine function.
+    assert not inspect.iscoroutinefunction(etm._alert_should_fire_sync), (
+        "dedup helper must be sync; an async helper wrapped in asyncio.run() "
+        "per account is the bug this test guards against"
+    )
+    # The handler must call it directly (no asyncio.run in the warning path):
+    # two sequential calls for two different accounts both return cleanly.
+    calls = []
+
+    def _fire(alert_type, subject_id, window_minutes):
+        calls.append(subject_id)
+        return True
+
+    with patch.object(etm, "_alert_should_fire_sync", _fire):
+        assert etm.should_send_null_target_warning(account_id=26, no_telegram=False) is True
+        assert etm.should_send_null_target_warning(account_id=27, no_telegram=False) is True
+    assert calls == ["pfa:26", "pfa:27"]
 
 
 # ---------------------------------------------------------------------------

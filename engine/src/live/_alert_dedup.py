@@ -157,6 +157,77 @@ async def should_fire(
         return True
 
 
+def should_fire_sync(
+    alert_type: str,
+    subject_id: str,
+    window_minutes: int = 60,
+) -> bool:
+    """Synchronous twin of :func:`should_fire`, for callers without a loop.
+
+    Identical single-CTE upsert + CASE window-reset, run through the sync
+    engine (`get_db`). Use this from synchronous code that processes more
+    than one subject per process — e.g. `eval_threshold_monitor` iterating
+    multiple NULL-target accounts in one run.
+
+    WHY THIS EXISTS (issue: eval_threshold NULL-target spam, 2026-05-28):
+    the async `should_fire` must NOT be wrapped in `asyncio.run()` more than
+    once per process. The module-level async engine (connection.py
+    `async_engine`) pools asyncpg connections bound to the event loop they
+    were created on. `asyncio.run()` opens and CLOSES a fresh loop per call,
+    so the second call reuses a pooled connection bound to the now-closed
+    loop and raises "got Future <…> attached to a different loop". That
+    exception failed the dedup OPEN on every run, so the 2nd+ NULL-target
+    account re-alerted every 5 min and never persisted a dedup row. The sync
+    engine has no event-loop affinity, so repeated calls in a loop are safe.
+
+    Fail-OPEN on transport/DB errors — identical posture to `should_fire`.
+    """
+    try:
+        from sqlalchemy import text
+        from src.database.connection import get_db
+    except Exception as e:  # pragma: no cover — defensive
+        log.warning("alert_dedup_import_failed: %s", str(e))
+        return True
+
+    sql = text("""
+        INSERT INTO alert_dedup (alert_type, subject_id, first_fired, last_fired)
+        VALUES (:alert_type, :subject_id, NOW(), NOW())
+        ON CONFLICT (alert_type, subject_id) DO UPDATE
+          SET last_fired = NOW(),
+              first_fired = CASE
+                  WHEN NOW() - alert_dedup.first_fired
+                       >= make_interval(mins => :window_minutes)
+                  THEN NOW()
+                  ELSE alert_dedup.first_fired
+              END
+        RETURNING (xmax = 0 OR first_fired = last_fired) AS should_fire
+    """)
+
+    try:
+        with get_db() as db:
+            row = db.execute(
+                sql,
+                {
+                    "alert_type": alert_type,
+                    "subject_id": subject_id,
+                    "window_minutes": window_minutes,
+                },
+            ).first()
+            if row is None:
+                log.warning(
+                    "alert_dedup_no_returning_row: alert_type=%s subject_id=%s",
+                    alert_type, subject_id,
+                )
+                return True
+            return bool(row[0])
+    except (sqlalchemy_exc.SQLAlchemyError, OSError, ConnectionError) as e:
+        log.warning(
+            "alert_dedup_should_fire_error: alert_type=%s subject_id=%s error=%s",
+            alert_type, subject_id, str(e),
+        )
+        return True
+
+
 async def acknowledge(alert_type: str, subject_id: str) -> None:
     """Clear the dedup row so the next `should_fire(...)` fires again.
 
