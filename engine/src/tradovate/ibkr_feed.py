@@ -65,6 +65,13 @@ LIVE_BARS_WRITER_ENABLED = os.environ.get("LIVE_BARS_WRITER_ENABLED", "1") != "0
 # `timeframe` column in live_bars is reserved for forward-compat.
 _LIVE_BARS_TIMEFRAME = "1m"
 
+# Issue #370: session-close snapshot writer version tag. Distinct from the
+# intraday writer version so the diff/audit script can tell apart a row that
+# was last touched by the original-print intraday path vs. the end-of-session
+# snapshot (which reflects accumulated IBKR revisions / refills — i.e. exactly
+# what the executor's signal evaluation saw via md_feed.get_bars()).
+LIVE_BARS_SNAPSHOT_VERSION = "v5.2.4-live-bars-session-snapshot"
+
 
 def _in_ibkr_maintenance_window() -> bool:
     """True if the current time falls inside the IBKR Gateway nightly
@@ -628,53 +635,13 @@ class IBKRFeed:
 
         try:
             with get_db() as db:
-                rows_attempted = 0
-                rows_written = 0
-                for rec in records:
-                    ts = rec["timestamp"]
-                    # _bar_to_dict produces UTC-naive datetime. Attach UTC
-                    # explicitly so Postgres TIMESTAMPTZ stores the correct
-                    # instant — feeding a naive value gets coerced via
-                    # the session's TimeZone setting and silently drifts
-                    # by the dora-host offset.
-                    if isinstance(ts, datetime) and ts.tzinfo is None:
-                        ts = ts.replace(tzinfo=timezone.utc)
-                    elif isinstance(ts, pd.Timestamp):
-                        ts = ts.to_pydatetime()
-                        if ts.tzinfo is None:
-                            ts = ts.replace(tzinfo=timezone.utc)
-
-                    result = db.execute(
-                        text(
-                            """
-                            INSERT INTO live_bars (
-                                instrument_id, timeframe, bar_start_utc,
-                                open, high, low, close, volume,
-                                executor_version
-                            ) VALUES (
-                                :instrument_id, :timeframe, :bar_start_utc,
-                                :open, :high, :low, :close, :volume,
-                                :executor_version
-                            )
-                            ON CONFLICT (instrument_id, timeframe, bar_start_utc)
-                                DO NOTHING
-                            """
-                        ),
-                        {
-                            "instrument_id": instrument_id,
-                            "timeframe": _LIVE_BARS_TIMEFRAME,
-                            "bar_start_utc": ts,
-                            "open": float(rec["open"]),
-                            "high": float(rec["high"]),
-                            "low": float(rec["low"]),
-                            "close": float(rec["close"]),
-                            "volume": int(rec["volume"]),
-                            "executor_version": LIVE_BARS_WRITER_VERSION,
-                        },
-                    )
-                    rows_attempted += 1
-                    if result.rowcount and result.rowcount > 0:
-                        rows_written += 1
+                rows_attempted, rows_written = self._write_live_bars_rows(
+                    db,
+                    instrument_id,
+                    records,
+                    executor_version=LIVE_BARS_WRITER_VERSION,
+                    upsert=False,
+                )
 
                 # Quiet log on the steady-state single-bar path; informative on
                 # historical batches and on any duplicate-drop deltas.
@@ -689,6 +656,195 @@ class IBKRFeed:
         except Exception as e:
             log.error(
                 "live_bars_write_failed: instrument=%s source=%s count=%d err=%s",
+                instrument_id, source, len(records), str(e),
+            )
+
+    @staticmethod
+    def _normalize_bar_start_utc(ts):
+        """Normalize a bar timestamp to a tz-aware UTC datetime for Postgres.
+
+        `_bar_to_dict` produces UTC-naive datetimes. Attach UTC explicitly so
+        Postgres TIMESTAMPTZ stores the correct instant — feeding a naive value
+        gets coerced via the session's TimeZone setting and silently drifts by
+        the dora-host offset.
+        """
+        if isinstance(ts, datetime) and ts.tzinfo is None:
+            return ts.replace(tzinfo=timezone.utc)
+        if isinstance(ts, pd.Timestamp):
+            ts = ts.to_pydatetime()
+            if ts.tzinfo is None:
+                return ts.replace(tzinfo=timezone.utc)
+        return ts
+
+    def _write_live_bars_rows(
+        self,
+        db,
+        instrument_id: str,
+        records: list[dict],
+        executor_version: str,
+        upsert: bool,
+    ) -> tuple[int, int]:
+        """Write bar records to `live_bars`, reusing ONE column set + conflict key.
+
+        Both the intraday original-print path (``upsert=False`` → ``DO NOTHING``)
+        and the issue #370 session-close snapshot path (``upsert=True`` →
+        ``DO UPDATE``) funnel through here so they can NEVER diverge on the
+        column list or the conflict-target columns.
+
+        Returns ``(rows_attempted, rows_affected)``.
+        """
+        from sqlalchemy import text
+
+        # Identical column list + conflict target for both paths. The ONLY
+        # difference is the conflict ACTION: the intraday writer must stay
+        # DO NOTHING (preserve the original IBKR print); the snapshot writer
+        # overwrites the same minute with what signal-eval actually saw.
+        if upsert:
+            conflict_clause = (
+                "ON CONFLICT (instrument_id, timeframe, bar_start_utc) "
+                "DO UPDATE SET "
+                "    open = EXCLUDED.open, "
+                "    high = EXCLUDED.high, "
+                "    low = EXCLUDED.low, "
+                "    close = EXCLUDED.close, "
+                "    volume = EXCLUDED.volume, "
+                "    captured_at = now(), "
+                "    executor_version = EXCLUDED.executor_version"
+            )
+        else:
+            conflict_clause = (
+                "ON CONFLICT (instrument_id, timeframe, bar_start_utc) "
+                "DO NOTHING"
+            )
+
+        stmt = text(
+            """
+            INSERT INTO live_bars (
+                instrument_id, timeframe, bar_start_utc,
+                open, high, low, close, volume,
+                executor_version
+            ) VALUES (
+                :instrument_id, :timeframe, :bar_start_utc,
+                :open, :high, :low, :close, :volume,
+                :executor_version
+            )
+            """
+            + conflict_clause
+        )
+
+        rows_attempted = 0
+        rows_affected = 0
+        for rec in records:
+            ts = self._normalize_bar_start_utc(rec["timestamp"])
+            result = db.execute(
+                stmt,
+                {
+                    "instrument_id": instrument_id,
+                    "timeframe": _LIVE_BARS_TIMEFRAME,
+                    "bar_start_utc": ts,
+                    "open": float(rec["open"]),
+                    "high": float(rec["high"]),
+                    "low": float(rec["low"]),
+                    "close": float(rec["close"]),
+                    "volume": int(rec["volume"]),
+                    "executor_version": executor_version,
+                },
+            )
+            rows_attempted += 1
+            if result.rowcount and result.rowcount > 0:
+                rows_affected += 1
+
+        return rows_attempted, rows_affected
+
+    @staticmethod
+    def _now_utc_naive() -> datetime:
+        """Current wall-clock UTC as a tz-naive datetime.
+
+        Isolated as a seam so the session-close snapshot's in-progress-bar
+        exclusion can be unit-tested deterministically without patching the
+        module-level ``datetime`` (which would break ``isinstance(_, datetime)``
+        checks elsewhere in the write path).
+        """
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+
+    def snapshot_md_feed_to_live_bars(
+        self,
+        instrument_id: str,
+        source: str = "session-close",
+    ) -> None:
+        """Issue #370 (Option A): snapshot the in-memory bar buffer to `live_bars`.
+
+        Called from the executor's session-close path (right after the
+        ``daily_bars`` parquet write) so the persisted ``live_bars`` rows for
+        each minute reflect **what signal evaluation actually saw** — i.e. the
+        SAME ``self._bars`` ring buffer that ``get_bars()`` (and therefore the
+        parquet) reads, including accumulated IBKR revisions, late-trade
+        adjustments, and reconnect-triggered historical refills.
+
+        Mechanism
+        ---------
+        Reuses the EXACT column set + conflict-target columns of the intraday
+        ``_record_live_bars`` writer, but with ``ON CONFLICT DO UPDATE`` so the
+        snapshot overwrites the original intraday print for the same minute.
+        The analyzer's false-positive drift cluster (issue #366/#370) vanishes
+        by construction: the audit's "live bar" source now equals the
+        ring-buffer source it is being diffed against.
+
+        Bar selection mirrors ``get_bars()`` default semantics: the in-progress
+        (incomplete) trailing bar is excluded, so the snapshot only ever
+        persists COMPLETED bars — the same surface signal-eval consumes.
+
+        Audit-only / trading-safe guarantees
+        ------------------------------------
+        * Does NOT touch ``self._bars`` (read-only over the buffer).
+        * Does NOT alter the intraday ``_on_bar_update`` write (still DO NOTHING).
+        * Does NOT participate in any trade decision or signal evaluation.
+        * Wrapped in try/except so a snapshot failure can NEVER crash the
+          executor or affect trading — identical failure posture to the
+          parquet export it sits next to.
+        """
+        if not LIVE_BARS_WRITER_ENABLED:
+            return
+
+        buf = self._bars.get(instrument_id, [])
+        if not buf:
+            return
+
+        # Mirror get_bars() default: drop the trailing in-progress 1m bar so the
+        # snapshot reflects only completed bars (== what signal-eval saw).
+        records = list(buf)
+        last_ts = records[-1]["timestamp"]
+        if isinstance(last_ts, pd.Timestamp):
+            last_ts = last_ts.to_pydatetime()
+        now_utc = self._now_utc_naive()
+        if (now_utc - last_ts).total_seconds() < 60:
+            records = records[:-1]
+        if not records:
+            return
+
+        try:
+            from src.database.connection import get_db
+        except Exception as e:  # pragma: no cover — dev-only path
+            log.error("live_bars_snapshot_import_failed: err=%s", str(e))
+            return
+
+        try:
+            with get_db() as db:
+                rows_attempted, rows_affected = self._write_live_bars_rows(
+                    db,
+                    instrument_id,
+                    records,
+                    executor_version=LIVE_BARS_SNAPSHOT_VERSION,
+                    upsert=True,
+                )
+            log.info(
+                "live_bars_snapshot_written: instrument=%s source=%s "
+                "attempted=%d upserted=%d",
+                instrument_id, source, rows_attempted, rows_affected,
+            )
+        except Exception as e:
+            log.error(
+                "live_bars_snapshot_failed: instrument=%s source=%s count=%d err=%s",
                 instrument_id, source, len(records), str(e),
             )
 
