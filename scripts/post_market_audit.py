@@ -1376,6 +1376,24 @@ EXPLAINABLE_GATES = frozenset({
     "startup_no_daily_loss_limit",
 })
 
+# Issue #384 — execution cross-check tolerance for the `expected_but_not_emitted`
+# HARD alert. A strategy that EXECUTED approximately its backtest count is NOT a
+# real non-emission; the `signals_emitted_today` counter is a broken telemetry
+# read (the emission marker is not logged on the path that yields an executed
+# fill). The fill IS the ground truth — the strategy demonstrably emitted and
+# acted on its signals. We suppress the Category I HARD alert in that case
+# rather than page the operator over a counter artifact.
+#
+# The band mirrors the per-strategy execution classifier's timing-drift
+# tolerance (`abs(bt_count - live_count) <= 2` → B_DATA_SOURCE "timing drift",
+# and the flat-gate / A_MATCH bands above it). If executions are within this
+# many trades of the backtest count, the live engine clearly ran the strategy
+# and the only thing reading zero is the emission counter. Only raise Category I
+# when the strategy ALSO failed to execute — i.e. BT signals exist but neither
+# the emission counter NOR the broker fills account for them.
+EXPECTED_NOT_EMITTED_EXEC_DRIFT_TOLERANCE = 2
+
+
 
 def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
     """Return (status, reason). status ∈ {'fresh', 'stale', 'unknown'}.
@@ -1654,20 +1672,47 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             and isinstance(r["backtest_signals_today"], int)
             and r["data_fresh"]
         ):
-            findings.append({
-                "kind": "I_SUPPRESSION_DIVERGENCE",
-                "strategy_id": r["strategy_id"],
-                "subkind": "expected_but_not_emitted",
-                "count": r["expected_but_not_emitted"],
-                "top_gate": None,
-                "gates": {},
-                "detail": (
-                    f"Backtest produced {r['backtest_signals_today']} signal(s) "
-                    f"but live engine emitted only {r['signals_emitted_today']}. "
-                    f"Bars are fresh ({r['data_fresh_reason']}) — possible "
-                    f"market-data feed gap, bar-export issue, or strategy-eval drift."
-                ),
-            })
+            # Issue #384 — execution cross-check. The emission counter
+            # (`signals_emitted_today`) is unreliable: the executor does not
+            # always log the `signal_emit:` marker on the same path that yields
+            # an executed fill, so it can read 0 even while the strategy
+            # demonstrably traded near its backtest count. The broker fill is
+            # ground truth. Before raising a HARD alert for "live engine never
+            # emitted these signals", confirm the strategy ALSO failed to
+            # execute them. If executions are within the timing-drift band of
+            # the backtest count, this is a counter artifact, not a real
+            # non-emission — suppress the false-positive Category I alert.
+            bt_count = r["backtest_signals_today"]
+            executed = r["signals_executed_today"]
+            executed_near_backtest = (
+                executed >= 1
+                and abs(bt_count - executed)
+                <= EXPECTED_NOT_EMITTED_EXEC_DRIFT_TOLERANCE
+            )
+            if executed_near_backtest:
+                lines.append(
+                    f"  ℹ #384 suppressed Category I (expected_but_not_emitted) "
+                    f"for strategy_id={r['strategy_id']}: emitted counter read "
+                    f"{r['signals_emitted_today']} but {executed} fill(s) reached "
+                    f"the broker vs backtest={bt_count} (within timing drift). "
+                    f"Emission counter artifact, not a non-emission."
+                )
+            else:
+                findings.append({
+                    "kind": "I_SUPPRESSION_DIVERGENCE",
+                    "strategy_id": r["strategy_id"],
+                    "subkind": "expected_but_not_emitted",
+                    "count": r["expected_but_not_emitted"],
+                    "top_gate": None,
+                    "gates": {},
+                    "detail": (
+                        f"Backtest produced {r['backtest_signals_today']} signal(s) "
+                        f"but live engine emitted only {r['signals_emitted_today']} "
+                        f"and executed only {executed}. "
+                        f"Bars are fresh ({r['data_fresh_reason']}) — possible "
+                        f"market-data feed gap, bar-export issue, or strategy-eval drift."
+                    ),
+                })
 
     if findings:
         lines.append("")
