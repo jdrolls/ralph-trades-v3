@@ -20,7 +20,7 @@ Architecture:
   - score_winner_for_firm() is the top-level entry point for batch scoring
 """
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Optional
 
@@ -29,6 +29,7 @@ import pandas as pd
 
 from src.core.apex import (
     ApexAccountConfig,
+    APEX_V4_ACCOUNTS,
     run_eval_sim_batch,
     run_pa_sim_batch,
     calculate_market_edge,
@@ -550,6 +551,20 @@ ALL_FIRM_CONFIGS = {
 }
 
 
+# Apex is the native discovery target — deliberately NOT a member of
+# ALL_FIRM_CONFIGS (the alternate-firm scoring set). Adding it there would make
+# the nightly firm-score sweep re-score winners against Apex as if it were a
+# comparison firm, duplicating the native ApexPhaseSimulator scoring. But the
+# live real-balance drawdown gate (#387) resolves configs through
+# get_firm_config(), so Apex needs a FirmConfig view too. Derive it from the
+# canonical APEX_V4_ACCOUNTS so the trailing-drawdown values can never drift
+# from the native Apex source of truth (engine/src/core/apex.py).
+APEX_ACCOUNTS = {
+    size: FirmConfig(firm_name="apex", **asdict(cfg))
+    for size, cfg in APEX_V4_ACCOUNTS.items()
+}
+
+
 # ==============================================================================
 # Pre-market rules — used by PreMarketCheck skill to catch firm-specific
 # rejections before market open. Apex is NOT in the firm-scoring system
@@ -671,12 +686,18 @@ def days_until_contract_expiry(base_symbol: str, mmyy: str, ref_date=None) -> in
 def get_firm_config(firm: str, account_size: int) -> FirmConfig:
     """Get firm config by name and account size.
 
+    Apex resolves from APEX_ACCOUNTS (derived from the native APEX_V4_ACCOUNTS);
+    every other firm resolves from ALL_FIRM_CONFIGS. Apex is kept out of
+    ALL_FIRM_CONFIGS so the alternate-firm scoring sweep does not treat the
+    native discovery target as a comparison firm.
+
     Raises KeyError if firm or account_size not found.
     """
     firm_lower = firm.lower()
-    if firm_lower not in ALL_FIRM_CONFIGS:
-        raise KeyError(f"Unknown firm: {firm!r}. Available: {list(ALL_FIRM_CONFIGS.keys())}")
-    accounts = ALL_FIRM_CONFIGS[firm_lower]
+    accounts = APEX_ACCOUNTS if firm_lower == "apex" else ALL_FIRM_CONFIGS.get(firm_lower)
+    if accounts is None:
+        available = list(ALL_FIRM_CONFIGS.keys()) + ["apex"]
+        raise KeyError(f"Unknown firm: {firm!r}. Available: {available}")
     if account_size not in accounts:
         raise KeyError(
             f"No {firm} config for account_size={account_size}. "
