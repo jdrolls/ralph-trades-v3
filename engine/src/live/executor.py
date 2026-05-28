@@ -185,6 +185,21 @@ class LiveStrategy:
     # constraint (migration v4-1-44) is the canonical guarantee.
     entry_timing_mode: str = "signal_close"
 
+    # #387 (real-balance drawdown gate): live balance + firm context for the
+    # most-at-risk non-terminal prop_farm_accounts row linked to this sim
+    # master. All None when there is no real-money follower (e.g. SimRalph
+    # bench seats) — in which case the risk gate is a no-op (fail-open).
+    real_balance: Optional[float] = None
+    real_hwm: Optional[float] = None
+    real_account_size: Optional[float] = None
+    real_firm: Optional[str] = None
+    real_drawdown_type: Optional[str] = None
+
+    # #388 (historical_pnl carry-forward): cumulative P&L carried across
+    # strategy-switch / data-refresh resets of live_strategies.total_pnl.
+    # Defaults to 0.0 so the max_drawdown breaker is unchanged when absent.
+    historical_pnl: float = 0.0
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -364,7 +379,21 @@ class StrategyExecutor:
                            -- V4.1.33 (issue #186): distinct firm names across followers.
                            -- Used by the Bulenox news-lockout gate to suppress live orders
                            -- during firm-side news-lockout windows.
-                           COALESCE(followers.follower_firms, ARRAY[]::text[]) AS follower_firms
+                           COALESCE(followers.follower_firms, ARRAY[]::text[]) AS follower_firms,
+                           -- #387: real-balance fields for the most-at-risk non-terminal
+                           -- prop-firm account linked to this sim master. Picks the row
+                           -- with the LARGEST drawdown drawn down from its high-water mark
+                           -- (= smallest distance-to-floor). NULL when there is no
+                           -- non-terminal prop_farm row (e.g. SimRalph bench seats), in
+                           -- which case the new risk gate is a no-op (fail-open).
+                           real_bal.current_balance AS real_balance,
+                           real_bal.high_water_mark AS real_hwm,
+                           real_bal.account_size AS real_account_size,
+                           real_bal.firm AS real_firm,
+                           real_bal.drawdown_type AS real_drawdown_type,
+                           -- #388: carried cumulative P&L so a strategy-switch / data-refresh
+                           -- reset of live_strategies.total_pnl does not erase drawdown.
+                           COALESCE(ls.historical_pnl, 0) AS historical_pnl
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -387,6 +416,26 @@ class StrategyExecutor:
                               'pa_active', 'funded', 'payout_received'
                           )
                     ) followers ON TRUE
+                    LEFT JOIN LATERAL (
+                        -- #387: the single most-at-risk non-terminal prop-firm
+                        -- account for this sim master. Order by the realized
+                        -- drawdown from high-water mark (hwm - balance) DESC so
+                        -- the account closest to its trailing floor wins. NULLs
+                        -- in balance/hwm sort last so a fully-populated row is
+                        -- always preferred when one exists.
+                        SELECT pfa.current_balance, pfa.high_water_mark,
+                               pfa.account_size, pfa.firm, pfa.drawdown_type
+                        FROM prop_farm_accounts pfa
+                        WHERE pfa.sim_account_id = sa.id
+                          AND pfa.status IN (
+                              'eval', 'eval_passed', 'pa_pending',
+                              'pa_active', 'funded', 'payout_received'
+                          )
+                          AND pfa.current_balance IS NOT NULL
+                          AND pfa.high_water_mark IS NOT NULL
+                        ORDER BY (pfa.high_water_mark - pfa.current_balance) DESC
+                        LIMIT 1
+                    ) real_bal ON TRUE
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
                 """)
             ).fetchall()
@@ -489,6 +538,23 @@ class StrategyExecutor:
                 # possible during a partial-migration rollout — fail SAFE to the
                 # legacy behavior, never to next_bar_open).
                 entry_timing_mode=(row.entry_timing_mode or "signal_close"),
+                # #387: real-balance fields for the most-at-risk prop-firm
+                # account. None when no non-terminal prop_farm row exists.
+                real_balance=(
+                    float(row.real_balance) if row.real_balance is not None else None
+                ),
+                real_hwm=(
+                    float(row.real_hwm) if row.real_hwm is not None else None
+                ),
+                real_account_size=(
+                    float(row.real_account_size)
+                    if row.real_account_size is not None
+                    else None
+                ),
+                real_firm=row.real_firm,
+                real_drawdown_type=row.real_drawdown_type,
+                # #388: carried cumulative P&L (defaults to 0).
+                historical_pnl=float(row.historical_pnl or 0),
             )
 
             if strat.follower_accounts:
@@ -5646,6 +5712,22 @@ class StrategyExecutor:
                         _dbg_risk_reasons[strategy.id] = "orphan_quarantined"
                         continue
 
+                    # #387: worst-case single-trade loss = sl_ticks x tick_value
+                    # x contract_size. tick_value (dollar value per tick) is
+                    # reconstructed as tick_size x point_value. Best-effort: any
+                    # failure leaves it None and the gate falls back to
+                    # daily_loss_limit (the gate itself is fail-open).
+                    _contract_worst_case_loss = None
+                    try:
+                        _sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
+                        if _sl_ticks > 0:
+                            _tick_value = strategy.tick_size * strategy.point_value
+                            _contract_worst_case_loss = (
+                                _sl_ticks * _tick_value * strategy.contract_size
+                            )
+                    except Exception:  # noqa: BLE001 — best-effort sizing only
+                        _contract_worst_case_loss = None
+
                     # Check risk
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
@@ -5655,6 +5737,15 @@ class StrategyExecutor:
                         max_positions=strategy.max_positions,
                         daily_loss_limit=strategy.daily_loss_limit,
                         max_drawdown=strategy.max_drawdown,
+                        # #388: carry-forward cumulative P&L into the breaker.
+                        historical_pnl=strategy.historical_pnl,
+                        # #387: real-balance drawdown gate inputs (None → no-op).
+                        current_balance=strategy.real_balance,
+                        high_water_mark=strategy.real_hwm,
+                        account_size=strategy.real_account_size,
+                        firm=strategy.real_firm,
+                        drawdown_type=strategy.real_drawdown_type,
+                        contract_worst_case_loss=_contract_worst_case_loss,
                     )
 
                     if not can_trade:

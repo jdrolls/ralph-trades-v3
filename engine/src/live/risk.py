@@ -50,6 +50,15 @@ class RiskManager:
         max_positions: Optional[int],
         daily_loss_limit: Optional[float],
         max_drawdown: float,
+        *,
+        historical_pnl: float = 0.0,
+        current_balance: Optional[float] = None,
+        high_water_mark: Optional[float] = None,
+        account_size: Optional[float] = None,
+        firm: Optional[str] = None,
+        drawdown_type: Optional[str] = None,
+        contract_worst_case_loss: Optional[float] = None,
+        real_balance_safety_buffer: float = 2.0,
     ) -> tuple[bool, str]:
         """Check if a strategy is allowed to trade.
 
@@ -59,6 +68,21 @@ class RiskManager:
         Note: max_positions and daily_loss_limit are optional. When None,
         those checks are skipped to allow faithful backtest execution.
         Only max_drawdown (emergency shutoff) is always enforced.
+
+        #387 (real-balance drawdown gate): when the linked prop-firm account's
+        live balance data is supplied (current_balance / high_water_mark / firm),
+        a NEW ADDITIVE gate blocks new entries when the account is closer to its
+        firm trailing-drawdown floor than `real_balance_safety_buffer` ×
+        worst-case-single-trade loss. This gate is FAIL-OPEN: any error in its
+        computation logs a warning and falls through to the existing gates — a
+        bug here must never halt all trading. When real-balance data is absent
+        (None), behavior is byte-identical to the prior implementation.
+
+        #388 (historical_pnl carry-forward): `historical_pnl` (default 0.0) is
+        added to `total_pnl` for the max_drawdown breaker so that a strategy's
+        cumulative P&L survives strategy-switch / data-refresh resets of
+        live_strategies.total_pnl. With the default of 0.0, behavior is
+        unchanged.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
@@ -83,12 +107,80 @@ class RiskManager:
         if max_positions is not None and abs(current_position) >= max_positions:
             return False, "max_positions"
 
-        # Catastrophic drawdown - emergency disable
-        if total_pnl <= -max_drawdown:
+        # #387: Real-balance drawdown gate (ADDITIVE, FAIL-OPEN).
+        # Blocks NEW entries when the linked prop-firm account's live balance is
+        # closer to its firm trailing-drawdown floor than a safety buffer ×
+        # worst-case single-trade loss. This is an extra protection layer in
+        # FRONT of the existing max_drawdown breaker; it never weakens an
+        # existing gate and never blocks when real-balance data is absent.
+        #
+        # FAIL-OPEN contract: ANY exception (or missing/unsizable data) here
+        # logs a warning and falls through to the existing gates below. A bug
+        # in this block must NEVER halt all trading.
+        try:
+            if (
+                current_balance is not None
+                and high_water_mark is not None
+                and firm is not None
+                and account_size is not None
+            ):
+                from src.core.firm_configs import get_firm_config
+
+                cfg = get_firm_config(str(firm), int(account_size))
+                # Trailing / EOD drawdown trails the high-water mark.
+                floor = float(high_water_mark) - float(cfg.trailing_drawdown)
+                distance = float(current_balance) - floor
+
+                # Size the buffer off the worst-case single-trade loss. When the
+                # caller did not supply it, fall back to the strategy's
+                # daily_loss_limit (if positive). If neither is available we
+                # cannot size the buffer → skip the gate (fail-open).
+                if contract_worst_case_loss is not None and contract_worst_case_loss > 0:
+                    worst_case = float(contract_worst_case_loss)
+                elif daily_loss_limit is not None and daily_loss_limit > 0:
+                    worst_case = float(daily_loss_limit)
+                else:
+                    worst_case = 0.0
+
+                if worst_case > 0:
+                    required = real_balance_safety_buffer * worst_case
+                    if distance < required:
+                        log.error(
+                            "real_account_near_drawdown_floor: strategy_id=%d firm=%s "
+                            "current_balance=%.2f floor=%.2f distance=%.2f "
+                            "buffer=%.2fx worst_case=%.2f required=%.2f",
+                            strategy_id,
+                            firm,
+                            float(current_balance),
+                            floor,
+                            distance,
+                            real_balance_safety_buffer,
+                            worst_case,
+                            required,
+                        )
+                        return False, "real_account_near_drawdown_floor"
+        except Exception as exc:  # noqa: BLE001 — fail-open by design
+            log.warning(
+                "real_balance_gate_error: strategy_id=%d firm=%s — "
+                "falling through to existing gates (NOT blocking): %s",
+                strategy_id,
+                firm,
+                exc,
+            )
+
+        # Catastrophic drawdown - emergency disable.
+        # #388: include carried historical_pnl so a strategy-switch / data-refresh
+        # reset of live_strategies.total_pnl does not erase cumulative drawdown.
+        # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
+        effective_total = total_pnl + historical_pnl
+        if effective_total <= -max_drawdown:
             log.error(
-                "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s max_drawdown=%s",
+                "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "
+                "historical_pnl=%s effective_total=%s max_drawdown=%s",
                 strategy_id,
                 total_pnl,
+                historical_pnl,
+                effective_total,
                 -max_drawdown,
             )
             self.disable_strategy(strategy_id)
