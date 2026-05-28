@@ -1446,7 +1446,7 @@ class ApexAccountConfig:
     profit_target: float
     trailing_drawdown: float
     drawdown_type: str  # 'intraday' or 'eod'
-    daily_loss_limit: float  # EOD only (0 for intraday)
+    daily_loss_limit: float  # Apex has NO daily loss limit — always 0 (trailing DD only). Non-zero falsely blows live accounts (update_prop_farm_balances DLL floor).
     eval_max_contracts: int
     pa_max_contracts: int
     pa_scaling_start_contracts: int
@@ -1459,28 +1459,28 @@ class ApexAccountConfig:
 APEX_V4_ACCOUNTS = {
     25000: ApexAccountConfig(
         account_size=25000, profit_target=1500, trailing_drawdown=1000,
-        drawdown_type='intraday', daily_loss_limit=500,
+        drawdown_type='intraday', daily_loss_limit=0,
         eval_max_contracts=4, pa_max_contracts=2, pa_scaling_start_contracts=1,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=100,
     ),
     50000: ApexAccountConfig(
         account_size=50000, profit_target=3000, trailing_drawdown=2000,
-        drawdown_type='intraday', daily_loss_limit=1000,
+        drawdown_type='intraday', daily_loss_limit=0,
         eval_max_contracts=6, pa_max_contracts=4, pa_scaling_start_contracts=2,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=150,
     ),
     100000: ApexAccountConfig(
         account_size=100000, profit_target=6000, trailing_drawdown=3000,
-        drawdown_type='intraday', daily_loss_limit=1500,
+        drawdown_type='intraday', daily_loss_limit=0,
         eval_max_contracts=8, pa_max_contracts=6, pa_scaling_start_contracts=3,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=250,
     ),
     150000: ApexAccountConfig(
         account_size=150000, profit_target=9000, trailing_drawdown=4000,
-        drawdown_type='intraday', daily_loss_limit=2000,
+        drawdown_type='intraday', daily_loss_limit=0,
         eval_max_contracts=12, pa_max_contracts=9, pa_scaling_start_contracts=5,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=350,
