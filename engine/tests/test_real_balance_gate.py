@@ -84,6 +84,66 @@ class TestRealBalanceDrawdownGate:
         assert ok is True, f"expected ALLOW, got reason={reason!r}"
         assert reason == ""
 
+    def test_apex_near_floor_blocks(self):
+        """Apex 50K (trailing_drawdown=2000): balance=48249.06, hwm=50000 →
+        floor=48000, distance=249.06 < 2 x 720 = 1440 → BLOCK. Regression for
+        the 'Unknown firm: apex' fail-open that left Apex accounts unprotected."""
+        ok, reason = _rm().can_trade(
+            strategy_id=10,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48249.06,
+            high_water_mark=50000.0,
+            account_size=50000.0,
+            firm="apex",
+            drawdown_type="intraday",
+            contract_worst_case_loss=720.0,
+            real_balance_safety_buffer=2.0,
+        )
+        assert ok is False, f"expected BLOCK, got reason={reason!r}"
+        assert reason == "real_account_near_drawdown_floor"
+
+    def test_apex_safe_distance_allows(self):
+        """Apex 50K: balance=49900, hwm=50000 → floor=48000, distance=1900 >
+        1440 → ALLOW (gate resolves Apex, does not fail-open)."""
+        ok, reason = _rm().can_trade(
+            strategy_id=11,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=49900.0,
+            high_water_mark=50000.0,
+            account_size=50000.0,
+            firm="apex",
+            drawdown_type="intraday",
+            contract_worst_case_loss=720.0,
+            real_balance_safety_buffer=2.0,
+        )
+        assert ok is True, f"expected ALLOW, got reason={reason!r}"
+        assert reason == ""
+
+
+class TestApexFirmConfigResolution:
+    """get_firm_config resolves Apex without raising, sourced from APEX_V4_ACCOUNTS."""
+
+    def test_apex_resolves_and_matches_native_source(self):
+        from src.core.apex import APEX_V4_ACCOUNTS
+        from src.core.firm_configs import get_firm_config
+
+        for size, native in APEX_V4_ACCOUNTS.items():
+            cfg = get_firm_config("apex", size)
+            assert cfg.firm_name == "apex"
+            assert cfg.trailing_drawdown == native.trailing_drawdown
+        # Case-insensitive, matches the executor's lowercased firm string.
+        assert get_firm_config("APEX", 50000).trailing_drawdown == 2000
+
     def test_c_no_real_balance_allows(self):
         """(c) current_balance=None → no new behavior; falls to existing gates,
         which pass for this benign input → ALLOW."""
