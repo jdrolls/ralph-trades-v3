@@ -660,13 +660,32 @@ function FirmScoresCard({
   loading: boolean;
   winner: Winner;
 }) {
-  const FIRMS = ['apex', 'tradeify', 'bulenox', 'mffu', 'lucid'] as const;
+  // Fixed display order for the comparison table. Apex is always the baseline row
+  // (sourced from the winner itself); every other firm is rendered when the API
+  // returns a winner_firm_scores row OR as "Not scored" when it does not. Any firm
+  // the API returns that isn't in this list is appended after the known firms so a
+  // newly-added firm is never silently dropped (issue #386).
+  const FIRM_ORDER = [
+    'apex',
+    'goat',
+    'tradeify',
+    'bulenox',
+    'mffu',
+    'lucid',
+    'blusky',
+    'tradeday',
+    'blueguardian',
+  ] as const;
   const FIRM_LABELS: Record<string, string> = {
     apex: 'Apex',
+    goat: 'Goat',
     tradeify: 'Tradeify',
     bulenox: 'Bulenox',
     mffu: 'MFFU',
     lucid: 'Lucid',
+    blusky: 'BluSky',
+    tradeday: 'Trade Day',
+    blueguardian: 'Blue Guardian',
   };
 
   // Build lookup by firm
@@ -674,6 +693,17 @@ function FirmScoresCard({
   for (const s of firmScores) {
     scoresByFirm[s.firm] = s;
   }
+
+  // Render every firm in the fixed order, plus any firm the API returned that the
+  // fixed order doesn't know about (forward-compatible: a new firm shows up instead
+  // of being hidden). Apex is excluded here because it has its own baseline row above.
+  const knownFirms = FIRM_ORDER.filter((f) => f !== 'apex');
+  const extraFirms = firmScores
+    .map((s) => s.firm)
+    .filter((firm) => !FIRM_ORDER.includes(firm as (typeof FIRM_ORDER)[number]));
+  const comparisonFirms: string[] = [...knownFirms, ...new Set(extraFirms)];
+  const firmLabel = (firm: string): string =>
+    FIRM_LABELS[firm] ?? firm.charAt(0).toUpperCase() + firm.slice(1);
 
   // Apex baseline from the winner itself
   const apexEvalPassRate = winner.phase1_score != null ? winner.phase1_score / 100 : null;
@@ -728,13 +758,13 @@ function FirmScoresCard({
                 <td className="py-2.5 pl-3 text-center text-green-400">Yes</td>
               </tr>
 
-              {/* Other firms */}
-              {FIRMS.filter((f) => f !== 'apex').map((firm) => {
+              {/* Other firms — full firm set, derived from fixed order + API response */}
+              {comparisonFirms.map((firm) => {
                 const s = scoresByFirm[firm];
                 if (!s) {
                   return (
                     <tr key={firm} className="border-b border-ralph-border/30">
-                      <td className="py-2.5 pr-4 font-medium text-ralph-text">{FIRM_LABELS[firm]}</td>
+                      <td className="py-2.5 pr-4 font-medium text-ralph-text">{firmLabel(firm)}</td>
                       <td colSpan={4} className="py-2.5 px-3 text-center text-ralph-muted/50">Not scored</td>
                       <td className="py-2.5 pl-3 text-center text-ralph-muted/50">-</td>
                     </tr>
@@ -742,7 +772,7 @@ function FirmScoresCard({
                 }
                 return (
                   <tr key={firm} className="border-b border-ralph-border/30">
-                    <td className="py-2.5 pr-4 font-medium text-ralph-text">{FIRM_LABELS[firm]}</td>
+                    <td className="py-2.5 pr-4 font-medium text-ralph-text">{firmLabel(firm)}</td>
                     <td className={`py-2.5 px-3 text-right font-mono ${scoreColor(s.eval_pass_rate, apexEvalPassRate)}`}>
                       {s.eval_pass_rate != null ? `${(Number(s.eval_pass_rate) * 100).toFixed(0)}%` : '-'}
                     </td>
