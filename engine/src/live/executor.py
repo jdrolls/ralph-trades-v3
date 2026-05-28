@@ -6157,6 +6157,22 @@ class StrategyExecutor:
                     "daily_bar_exported: instrument=%s bars=%d first=%s last=%s",
                     instrument_id, len(bars), bars.index[0], bars.index[-1],
                 )
+
+                # Issue #370 (Option A): snapshot the SAME in-memory bar buffer
+                # we just wrote to parquet into PG `live_bars` (ON CONFLICT DO
+                # UPDATE). This aligns the audit's "live bar" source with what
+                # signal-eval actually saw (md_feed.get_bars() == the parquet
+                # source), zeroing the bar_drift_analyzer false-positive cluster
+                # (issue #366/#370). AUDIT-ONLY: does not touch trading; the
+                # snapshot writer is itself try/except-guarded so it can never
+                # crash this export or the executor.
+                try:
+                    self.md_feed.snapshot_md_feed_to_live_bars(instrument_id)
+                except Exception as snap_err:
+                    log.warning(
+                        "live_bars_snapshot_call_failed: instrument=%s error=%s",
+                        instrument_id, str(snap_err),
+                    )
             except Exception as e:
                 log.warning("daily_bar_export_failed: instrument=%s error=%s", instrument_id, str(e))
 
