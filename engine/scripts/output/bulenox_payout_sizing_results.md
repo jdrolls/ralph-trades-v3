@@ -24,8 +24,8 @@
 
 ## Interpretation (verified run, 2026-05-28)
 
-- **Deployed config `constant 2` ranks LAST**: 97.8% blow rate, P(>=2 payouts) = 1.1%. The live account is running the worst cell for payout reliability.
-- **`constant 0.2` is the winner for the stated goal** (max ≥2 payouts, fast): P(>=2)=83.3%, P(>=1)=98.9%, ~2.92 payouts avg, blow rate 35.6%.
-- **`constant 0.1` is the safest** (blow 14.4%) but slower/smaller (P(>=2)=67.8%, first payout 36d, $3.75k).
-- **lock-and-coast is inferior to small constant size**: it runs full size BEFORE the first payout, so the blow risk is front-loaded where coasting can't help (e.g. `2->*` cells inherit ~91%+ blow from base size 2).
-- Method caveats: linear size scaling (ignores slippage nonlinearity); backtest (no live-friction haircut); `$1,000` min-payout gate is a published value not in FirmConfig; 2nd-payout cadence requires a trade entering on a Wednesday (slight undercount).
+- **Live deployment = `constant 1`** (verified: `live_strategies.contract_size=1`, all live fills `quantity=1` = 1 full SI contract). That cell ranks #7: **90.0% blow rate, P(>=2 payouts)=51.1%**, ~1.76 payouts, $10,146 extracted. NOT the size-2 row (size 2 is a hypothetical larger size in the sweep, never deployed).
+- **`constant 0.2` is the winner for the stated goal** (max ≥2 payouts, fast): P(>=2)=83.3%, P(>=1)=98.9%, ~2.92 payouts avg, blow rate 35.6%. Note: SI point_value=5000 vs SIL (micro) point_value=1000 → **0.2 ≈ trading 1 micro Silver (SIL) instead of 1 full SI**.
+- **Dropping from live `constant 1` → `0.2`**: P(>=2) 51.1% → 83.3%, blow 90.0% → 35.6%. **`constant 0.1`** is safest (blow 14.4%) but slower/smaller (P(>=2)=67.8%, first payout 36d, $3.75k).
+- **lock-and-coast is inferior to small constant size**: it runs full size BEFORE the first payout, so the blow risk is front-loaded where coasting can't help.
+- Method caveats: linear size scaling (ignores slippage nonlinearity); backtest (no live-friction haircut); `$1,000` min-payout gate is a published value not in FirmConfig; 2nd-payout cadence requires a trade entering on a Wednesday (slight undercount); fractional→physical mapping for SI (0.2≈1 micro SIL) is inferred from point-value ratio.
