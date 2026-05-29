@@ -304,22 +304,26 @@ def fetch_orders(days: int) -> tuple[list[OrderRow], dict[str, int]]:
     eng = create_engine(_get_db_url(), pool_pre_ping=True)
     rows: list[OrderRow] = []
     deploy_counts: dict[str, int] = {}
-    with eng.connect() as conn:
-        deploy_rows = conn.execute(text(
-            """
-            SELECT winner_id::text AS winner_id, COUNT(*) AS n
-            FROM live_strategies
-            WHERE role = 'bench' AND is_enabled = true
-            GROUP BY winner_id
-            HAVING COUNT(*) > 1
-            """
-        )).fetchall()
-        deploy_counts = {r.winner_id: int(r.n) for r in deploy_rows}
+    # try/finally dispose mirrors the sibling convention in
+    # bar_drift_analyzer.py — never leak the connection pool, even on the
+    # early-return path when no duplicate winners exist.
+    try:
+        with eng.connect() as conn:
+            deploy_rows = conn.execute(text(
+                """
+                SELECT winner_id::text AS winner_id, COUNT(*) AS n
+                FROM live_strategies
+                WHERE role = 'bench' AND is_enabled = true
+                GROUP BY winner_id
+                HAVING COUNT(*) > 1
+                """
+            )).fetchall()
+            deploy_counts = {r.winner_id: int(r.n) for r in deploy_rows}
 
-        if not deploy_counts:
-            return [], {}
+            if not deploy_counts:
+                return [], {}
 
-        result = conn.execute(text(
+            result = conn.execute(text(
             """
             SELECT
               ls.winner_id::text   AS winner_id,
@@ -350,6 +354,8 @@ def fetch_orders(days: int) -> tuple[list[OrderRow], dict[str, int]]:
             ORDER BY ls.winner_id, lo.action, lo.created_at
             """
         ), {"days": days}).fetchall()
+    finally:
+        eng.dispose()
 
     for r in result:
         rows.append(OrderRow(
@@ -381,6 +387,33 @@ def run_measure_existing(args: argparse.Namespace) -> dict[str, Any]:
         "duplicate_winners": len(deploy_counts),
         "multi_account_signal_groups": sum(1 for g in groups if g.n_accounts >= 2),
     }
+
+    # Make an empty / degenerate result LOUD and distinguishable from a healthy
+    # "no divergence" run — a silently-broken query, a wrong DB target, or a
+    # mistuned window must never read as "all good". (issue #407 review F1)
+    warnings: list[str] = []
+    if summary["meta"]["duplicate_winners"] == 0:
+        warnings.append(
+            "NO duplicate-winner bench deployments found — either none exist OR the "
+            "query/DB target is wrong. Verify: SELECT winner_id, COUNT(*) FROM "
+            "live_strategies WHERE role='bench' AND is_enabled=true GROUP BY winner_id "
+            "HAVING COUNT(*)>1;"
+        )
+    elif summary["meta"]["total_orders"] == 0:
+        warnings.append(
+            f"{summary['meta']['duplicate_winners']} duplicate winners exist but ZERO "
+            f"orders in the last {args.days}d — either no signals fired in the window OR "
+            "the live_orders join returned nothing unexpectedly."
+        )
+    elif summary["meta"]["multi_account_signal_groups"] == 0:
+        warnings.append(
+            f"{summary['meta']['total_orders']} orders found but ZERO multi-account signal "
+            f"groups at window={args.window_seconds}s — check the grouping window or the "
+            "deployment topology."
+        )
+    for w in warnings:
+        print(f"[concurrency_harness] WARNING: {w}", file=sys.stderr)
+    summary["warnings"] = warnings
     return summary
 
 

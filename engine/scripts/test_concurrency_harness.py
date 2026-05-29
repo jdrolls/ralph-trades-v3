@@ -227,3 +227,53 @@ def test_run_bench_dispatch_shape():
 def test_parse_k_values():
     assert ch._parse_k_values("2,4,8") == [2, 4, 8]
     assert ch._parse_k_values("3") == [3]
+
+
+# --------------------------------------------------------------------------- F1: loud-on-empty
+
+
+def test_measure_existing_warns_on_empty_db(monkeypatch, capsys):
+    # No duplicate winners → must emit a loud, distinguishable warning, not a
+    # silent "no divergence" (issue #407 review F1).
+    monkeypatch.setattr(ch, "fetch_orders", lambda days: ([], {}))
+
+    class _Args:
+        days = 7
+        window_seconds = 120.0
+
+    summary = ch.run_measure_existing(_Args())
+    assert summary["warnings"], "empty DB result must produce a warning"
+    assert "duplicate-winner" in summary["warnings"][0]
+    assert "WARNING" in capsys.readouterr().err
+
+
+def test_measure_existing_warns_on_orders_but_no_groups(monkeypatch, capsys):
+    # Duplicate winners exist and orders exist, but none cluster into a
+    # multi-account group → distinct warning, distinct from the empty-DB case.
+    one_order = [_order(3, 0.0, fill_price=90.0)]
+    monkeypatch.setattr(ch, "fetch_orders", lambda days: (one_order, {"w1": 4}))
+
+    class _Args:
+        days = 7
+        window_seconds = 120.0
+
+    summary = ch.run_measure_existing(_Args())
+    assert summary["warnings"]
+    assert "multi-account signal groups" in summary["warnings"][0]
+    assert "WARNING" in capsys.readouterr().err
+
+
+def test_measure_existing_no_warning_on_healthy(monkeypatch, capsys):
+    healthy = [
+        _order(3, 0.0, fill_price=88.98),
+        _order(9, 3.0, fill_price=88.92),
+    ]
+    monkeypatch.setattr(ch, "fetch_orders", lambda days: (healthy, {"w1": 2}))
+
+    class _Args:
+        days = 7
+        window_seconds = 120.0
+
+    summary = ch.run_measure_existing(_Args())
+    assert summary["warnings"] == []
+    assert "WARNING" not in capsys.readouterr().err
