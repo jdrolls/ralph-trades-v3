@@ -1,7 +1,7 @@
 # PRD — Firm-by-firm Funded (PA) Scoring + Discovery Overhaul
 
 **Epic:** [#405](https://github.com/jdrolls/ralph-trades-v3/issues/405) · **Config sub-bug:** [#404](https://github.com/jdrolls/ralph-trades-v3/issues/404)
-**Status:** SCOPING — analysis complete; **implementation deferred to a separate session.**
+**Status:** SCOPING — analysis complete, **4 design decisions RESOLVED (§9)**; implementation deferred to a separate session.
 **Date:** 2026-05-28
 **Inputs:** parallel analyses by Architect, Red Team, First Principles (`MEMORY/WORK/20260528-pa-scoring-overhaul/analysis/`)
 
@@ -14,7 +14,7 @@ The three analyses converge on a result that **shrinks the project and de-risks 
 1. **The root cause is the deploy/select path, not the scoring math.** A per-firm scoring scaffold already exists (`FirmConfig`, `run_pa_sim_firm`, `score_winner_for_firm`, `winner_firm_scores` table). The selectors (`refresh_bench.ts`, FindStrategy/RecommendPA) **ignore it** and rank by `apex_potential_score` (eval-leaning, Apex-cadence). Fixing the picker to filter `winner_mode='pa'` and rank by the per-firm table fixes "eval winners in funded seats" at **near-zero blast radius**. Ship this first.
 2. **No learning-engine reset is required** — if discovery stays firm-agnostic and firm-specialization lives in a **rescoring layer** (existing winners are re-scored by replaying `runs.raw_results->trades`). Per-firm discovery would force a bandit reset (~weeks of warm-up) — **avoid it.**
 3. **The full new objective is "precision theater" until two CRITICAL defects are fixed:** (A1) the P(payout) numbers are one resampled backtest path, not a real distribution; (A2) linear size-scaling systematically over-recommends contract size. These gate Phase 2.
-4. **The objective itself needs reframing:** the terminal value is **risk- and time-adjusted dollars irreversibly extracted, net of fees** — payout-count and speed are the dominant *components*, not the goal. Rank by P(≥2)/speed as the headline, **$ extracted as tiebreaker, blow-rate as a hard GATE** (not a weight).
+4. **The objective is risk-adjusted, time-discounted expected dollars extracted (operator-decided 2026-05-28).** The gold standard is **maximum total trader-$ extracted from an account before it blows, on a risk-adjusted basis** — NOT payout-count (1×$10k and 10×$1k are equivalent at equal risk-adjusted total). Speed enters as a **time-discount** (strategies decay across regimes), not a separate key. Payout-count, survival, and speed are all *components* of this one metric — which dissolves the payout-count-gaming risk (Red Team A3) by construction.
 
 **Recommended path:** Phase 0 (deploy-path fix + #404) → Phase 1 (firm-faithful rescoring layer, read-only) → Phase 2 (discovery integration, shadow-validated ≥60 days, no bandit reset). Each phase is independently valuable and reversible.
 
@@ -35,15 +35,26 @@ Terminal value = **`Σ trader_extracted`, irreversible, net of account fees** �
 
 ```
 funded_score(strategy, firm, size_policy) =
-  rank:      P(≥2 payouts within horizon)         # repeatable, realized extraction
-  then:     -mean_days_to_first_payout             # speed = capital recycling + de-risk
-  then:      E[trader_$ extracted | fees deducted] # dollar magnitude, net of cost
-  hard gate: blow_rate ≤ threshold                 # survival is a GATE, not a weighted term
+  maximize   E[ Σ_t  discount(t) · trader_extracted(t) ]  −  account_fee
+             ──────────────────────────────────────────────
+                        risk_penalty(extraction_paths)
+
+  where:  expectation is over a REAL return distribution (block-bootstrap / regime-
+            stratified — A1), so a blown account contributes $0 from the blow forward
+            (survival is EMBEDDED, not a side-gate);
+          discount(t) rewards earlier extraction (strategy/regime decay + capital
+            recycling = how SPEED enters — not a separate rank key);
+          risk_penalty downside-weights dispersion across paths (downside-deviation or
+            CVaR-style lower-quantile), so a high-variance "lottery" strategy does not
+            outrank a steadier one at equal mean;
+          payout-count, survival, and speed are CONSEQUENCES of this metric, never keys.
 ```
+
+**Operator decision (2026-05-28):** risk-adjusted total $ extracted is the gold standard — *"I don't care if I get 1 payout of $10k or 10 of $1k; whatever brings the maximum dollars from an account before it's blown."* Speed has real value (a strategy that works this month may not next) and enters via `discount(t)`. Payout-count is a useful diagnostic, **not** the rank key.
 
 - **Extraction is discrete and quantized** (consistency, qualifying days, cadence, caps, splits) — not a smooth function of equity. This is what current backtest-stream scoring most ignores.
 - **Fees belong in the score.** A 30%-survival strategy is net-negative once the account fee is counted.
-- **Jonathan's "number of payouts" is a strong proxy, not the terminal goal** — it diverges where first-payout caps are low (e.g. BluSky $400) or where coasting at tiny size farms payout-count while stranding extractable balance. Keep payout-count + speed as the headline, $ as the dollar-denominated tiebreaker.
+- **Design params to fix in Phase 1:** the discount rate (calibrate to observed strategy half-life / regime length), the risk measure (downside-deviation vs CVaR quantile), and the bootstrap segmentation (the A1 fix that makes the expectation real rather than one-path).
 
 ## 3. Root cause (the smoking gun)
 
@@ -52,7 +63,7 @@ funded_score(strategy, firm, size_policy) =
 ## 4. Architecture reframes (decisive)
 
 1. **A winner is `(strategy, instrument, params)` — NOT `(…, size)`.** Size is a **per-(account, firm, state) runtime policy**, resolved at deploy time against the firm-faithful payout model. Baking size into the winner forces re-discovery per firm and wastes bandit samples. *"Score strategies; size live."*
-2. **Eval and funded are one lifecycle**, not separable objectives (shared account + trailing-DD floor; eval drawdown narrows the funded cushion). Minimum fix: deploy funded seats by firm-faithful `score_for_pa`. Correct fix: a single lifecycle EV objective `P(pass eval) × E[funded extraction | post-eval state]`.
+2. **Eval and funded are one lifecycle** (shared account + trailing-DD floor; eval drawdown narrows the funded cushion). **Operator chose the CORRECT fix, not the minimum** (2026-05-28): the END STATE is a single lifecycle EV objective `E[lifecycle $] = P(pass eval) × E[funded extraction | post-eval balance/DD state]`, optimized end-to-end. The firm-faithful funded score (Phase 0/1) is the stepping stone; Phase 2 discovery optimizes the whole lifecycle, which means eval and funded modes are jointly optimized rather than scored by two independent workers. This raises Phase 2 scope (see §6) — accepted.
 3. **Keep discovery firm-AGNOSTIC; put firm-specialization in a rescoring/ranking layer.** This is what avoids a bandit/optimizer reset. Existing winners re-score offline by replaying stored trades.
 4. **Promote the experiment's faithful simulator** (`calculate_trader_extracted`, `gross_withdrawable_amount`, locked-floor `max_threshold`) as the canonical funded sim; keep the fast numba kernel for the high-volume eval pass.
 
@@ -67,7 +78,8 @@ Until A1 + A2 are solved, the new score is **not trustworthy as a discovery obje
 
 - **Phase 0 — deploy-path fix (ship now, near-zero risk).** Add `winner_mode='pa'` filter; switch `refresh_bench.ts:1716` + RecommendPA to rank by `winner_firm_scores`. Flag `RALPH_FUNDED_RANKING=firm_table|legacy` (rollback = flip flag). Fixes the eval-winners-in-funded-seats bug. Bundle the #404 config fix + a per-firm `firm_configs.py` completeness audit (add `min_payout`, `split_first_limit`; fix `lock_drawdown_after`).
 - **Phase 1 — firm-faithful rescoring layer (read-only).** Generalize the Bulenox experiment to all firms; backfill `funded_score` + `best_size_policy` into `winner_firm_scores` via `firm_score_worker.py`. **Includes the A1 + A2 fixes** (real distribution + nonlinear size). No live impact until Phase 0 points at it.
-- **Phase 2 — discovery integration (gated, last).** Wire the funded objective into discovery only after Phase 0/1 validate. Keep discovery firm-agnostic (reframe #3) → **no bandit reset.** Shadow-score `optimization_mode='pa'` against **realized live payout receipts for ≥60 days**; cut over only when the new objective beats the old on realized (not simulated) payouts. Keep size a runtime decision; do not bake static optimal size into discovery.
+- **Phase 2 — discovery integration (gated, last; targets the LIFECYCLE objective per decision 2).** Wire the **lifecycle EV** objective (`P(pass eval) × E[funded extraction | post-eval state]`, risk-adjusted/time-discounted per §2) into discovery only after Phase 0/1 validate — this jointly optimizes eval+funded rather than the two independent `optimization_mode` workers today. Keep discovery firm-agnostic; firm-specialization stays in the rescoring layer → **no bandit reset** (decision 4). Shadow-score against **realized live payout receipts for ≥60 days**; cut over only when the new objective beats the old on realized (not simulated) $ extracted. Keep size a **runtime** decision; do not bake static optimal size into discovery.
+  - **Bandit-reset revisit (decision 4 caveat):** once the lifecycle objective is proven, evaluate whether a deliberate bandit reset improves discovery. Operator's prior: likely marginal — strategies winning under the old objective probably also win on the rescored layer — and avoiding the ~weeks of warm-up is worth more. Revisit with data, do not reset preemptively.
 
 ## 7. Four-surface impact
 
@@ -84,7 +96,7 @@ Until A1 + A2 are solved, the new score is **not trustworthy as a discovery obje
 |---|---|---|---|
 | A1 | P(payout) is one resampled path, not a distribution | CRITICAL | Block-bootstrap/regime-stratified; CIs; ≥K segments (Phase 1 gate) |
 | A2 | Linear size scaling over-recommends size | CRITICAL | Per-instrument tick table; empirical slippage curve; fill-depth cap (Phase 1 gate) |
-| A3 | Payout-count ranking breeds tiny-edge "metronomes" over earners | HIGH | $-extracted/blow-risk as primary; payout-count as a **gate**; P(≥2) as tiebreaker |
+| A3 | Payout-count ranking breeds tiny-edge "metronomes" over earners | ~~HIGH~~ **RESOLVED** | Decision 1: risk-adjusted $ extracted is the primary objective; payout-count is NOT a rank key → metronome incentive eliminated by construction |
 | A4 | Firm-rule drift → confidently-wrong faithful model | HIGH | `FirmConfig` single source; version+date-stamp rules; drift alarm vs live payout receipts |
 | A5 | From-scratch sweep ≠ live mid-stream optimal size | HIGH | Size as runtime decision; score strategies, size live |
 | A6 | Low-freq strategies, consistency-reset, news lockouts, regime | MED | News/session modeling; low-freq carve-out; ≥2-regime stress |
@@ -92,12 +104,17 @@ Until A1 + A2 are solved, the new score is **not trustworthy as a discovery obje
 
 **Red Team steelman:** `survival × avg_total_extracted` is robust and hard to game; the eval-winners-in-funded-seats *deploy bug* is the real problem, not the formula. Fixing the deploy path may recover most of the value at near-zero risk — which is why it's Phase 0.
 
-## 9. Open decisions for Jonathan (resolve before Phase 2)
+## 9. Decisions — RESOLVED (operator, 2026-05-28)
 
-1. **Objective headline:** payout-count-first (your stated priority) vs risk-adjusted-$-first with payout-count as a gate (Red Team A3 + First Principles). Recommendation: the latter, with payout-count + speed as headline and $ as tiebreaker.
-2. **Lifecycle vs split:** minimum fix (firm-faithful funded score, separate from eval) vs correct fix (single eval→funded lifecycle EV). Recommendation: minimum fix now, lifecycle later.
-3. **Multiple strategies per account?** Currently 1/account by ops policy, not firm rule — a portfolio smooths daily P&L and *helps* the consistency rule. Worth a separate experiment.
-4. **Confirm: no bandit reset** (rescoring-layer architecture). Recommendation: yes, no reset.
+1. **Objective = risk-adjusted, time-discounted expected $ extracted (§2).** *"Payout count is high, but risk-adjusted $$ is the most important. I don't care if I get 1 payout with 10k or 10 payouts of 1k each — whatever is most likely to bring the maximum dollar amount from a given account before it's blown. There's some advantage to speed (a strategy that works this month may not next month), but total $$ extracted on a risk-adjusted basis is the gold standard."* → $ extracted is primary; speed is the time-discount; payout-count is a diagnostic, not a key.
+2. **Correct fix, not minimum.** Phase 2 targets the single eval→funded **lifecycle EV** objective (§4 reframe #2, §6). The firm-faithful funded score is the stepping stone, not the end state.
+3. **One strategy per account — multi-strategy is OUT OF SCOPE.** *"Gets too complex — not all backtested together, they may share down days and have extreme drawdown or other issues."* No portfolio-in-account; the consistency-smoothing upside is not worth the correlated-drawdown risk on un-jointly-tested strategies.
+4. **No bandit reset — keep the rescoring-layer architecture.** *"If we have a rescoring layer we don't need the bandit reset... a reset may help discovery in the future, although the winning strategies found are likely also winners on the re-scored layer. Not having to rebuild the bandits is helpful, so let's stick with that."* → No reset; **revisit with data** once the lifecycle objective is proven (see §6 bandit-reset revisit), do not reset preemptively.
+
+### Out of scope (consequences of the above)
+- Multiple strategies per funded account (decision 3).
+- Preemptive bandit/optimizer-state reset (decision 4).
+- Baking contract size into the winner tuple — size is a runtime per-account policy (§4 reframe #1).
 
 ## 10. References
 - Analyses: `MEMORY/WORK/20260528-pa-scoring-overhaul/analysis/{architect,redteam,firstprinciples}.md`
