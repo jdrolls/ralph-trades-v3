@@ -706,6 +706,31 @@ def get_firm_config(firm: str, account_size: int) -> FirmConfig:
     return accounts[account_size]
 
 
+def get_profit_target(firm: str, account_size: int) -> Optional[float]:
+    """Canonical per-(firm, account_size) profit target, or None if unknown.
+
+    Single source of truth for `prop_farm_accounts.profit_target_amount`. The
+    TS mirror (api/src/lib/firm-rules.ts FIRM_PROFIT_TARGET, #356) exists only
+    because the API layer can't import Python; this is the authoritative value.
+
+    Resolves Apex through APEX_ACCOUNTS (derived from native APEX_V4_ACCOUNTS)
+    and every other firm through ALL_FIRM_CONFIGS, reusing get_firm_config() so
+    the target can never drift from the FirmConfig.profit_target it scores
+    against. Returns None (rather than raising) for unknown firm/size so callers
+    that want to skip gracefully can — get_firm_config() still raises KeyError
+    for callers that need the strict contract.
+
+    Issue #401: eval_threshold_monitor and the NULL-backfill script derive the
+    target from here when a row was deployed via the direct-SQL path (which
+    skips the API auto-populate), closing the trading-safety gap where a NULL
+    target made an eval account un-passable.
+    """
+    try:
+        return float(get_firm_config(firm, account_size).profit_target)
+    except (KeyError, AttributeError):
+        return None
+
+
 # ==============================================================================
 # Firm-specific eval simulation wrapper
 # ==============================================================================
