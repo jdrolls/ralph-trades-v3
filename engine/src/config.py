@@ -231,6 +231,12 @@ class Settings(BaseSettings):
     ralph_live_tick_interval_ms: int = Field(default=1000)
     ralph_live_max_global_positions: int = Field(default=10)
     ralph_live_global_daily_loss_limit: float = Field(default=5000)
+    # #407: dispatch same-tick signals concurrently via asyncio.gather instead
+    # of serially. Identical strategies firing one bar-close signal otherwise
+    # fill seconds apart at a moving price (median 12.3s spread at N=6, max
+    # 67-tick fill divergence). Set False to fall back to the legacy serial
+    # dispatch path (preserved verbatim) if a regression is suspected.
+    ralph_live_concurrent_dispatch: bool = Field(default=True)
 
     # V4.1.28 (issue #102): Auto-flatten copy-trade follower when sim is flat
     # but follower still holds a position (= no protective order). Default OFF

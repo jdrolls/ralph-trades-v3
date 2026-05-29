@@ -210,11 +210,18 @@ class StrategyExecutor:
         global_max_positions: int = 10,
         global_daily_loss_limit: float = 5000.0,
         broker: str = "crosstrade",
+        concurrent_dispatch: bool = True,
     ):
         self.tick_interval = tick_interval_ms / 1000.0
         self.running = False
         self.strategies: list[LiveStrategy] = []
         self.broker = broker  # "crosstrade" or "tradovate"
+        # #407: when True, same-tick signals dispatch concurrently (asyncio.gather)
+        # instead of serially. The per-strategy risk/session/cooldown gating still
+        # runs serially against tick-start state (unchanged) — only the broker
+        # dispatch (execute_signal) is batched, so behavior is identical except
+        # that the N webhook round-trips overlap instead of laying end-to-end.
+        self.concurrent_dispatch = concurrent_dispatch
 
         # Broker clients — initialize based on selected broker
         if self.broker == "crosstrade":
@@ -1226,6 +1233,53 @@ class StrategyExecutor:
                     return {"action": "Sell", "reason": reason, "_bar_time": bar_time}
 
         return None
+
+    async def _dispatch_collected(
+        self, to_dispatch: "list[tuple[LiveStrategy, dict]]"
+    ) -> None:
+        """#407: Dispatch a tick's worth of (strategy, signal) pairs.
+
+        Concurrent mode (self.concurrent_dispatch=True, default): fire every
+        pair's execute_signal at once via asyncio.gather so the N broker
+        round-trips overlap instead of running end-to-end. The CrossTrade
+        webhook call (`await _execute_crosstrade` → httpx.AsyncClient) is true
+        async I/O, so the awaits genuinely yield and the round-trips overlap;
+        the cheap synchronous DB writes inside each dispatch (get_db() opens a
+        fresh session per call) naturally serialize on the single-threaded loop
+        without contention.
+
+        Serial mode (flag False): the legacy path — await each dispatch in
+        order. Preserved verbatim as a kill-switch fallback.
+
+        In BOTH modes a single strategy's dispatch failure is logged and
+        contained — it must never abort the other dispatches or the tick.
+        return_exceptions=True is what guarantees that for the gather path.
+        """
+        if not to_dispatch:
+            return
+        if self.concurrent_dispatch:
+            results = await asyncio.gather(
+                *[self.execute_signal(s, sig) for s, sig in to_dispatch],
+                return_exceptions=True,
+            )
+            for (s, _sig), result in zip(to_dispatch, results):
+                if isinstance(result, Exception):
+                    log.error(
+                        "concurrent_dispatch_error: strategy_id=%d error=%s",
+                        s.id, str(result), exc_info=result,
+                    )
+            log.info(
+                "concurrent_dispatch_tick: dispatched=%d", len(to_dispatch),
+            )
+        else:
+            for s, sig in to_dispatch:
+                try:
+                    await self.execute_signal(s, sig)
+                except Exception as e:  # noqa: BLE001 — contain per-strategy
+                    log.error(
+                        "serial_dispatch_error: strategy_id=%d error=%s",
+                        s.id, str(e), exc_info=e,
+                    )
 
     async def execute_signal(self, strategy: LiveStrategy, signal: dict) -> None:
         """Execute a trading signal via the selected broker.
@@ -4128,8 +4182,16 @@ class StrategyExecutor:
             return
         instrument = pending.get("instrument", strategy.instrument_id)
         base_symbol = instrument.replace(".v.0", "")
+        # #409: instrument fill-detection lag. `filled_at` is stamped at the
+        # moment THIS poll detects the fill (NOW()), so the gap between the
+        # order's placed_at and detection is poll-detection lag, NOT broker
+        # execution time. Logging it makes the ~3.5s round-trip decomposable in
+        # production: how much is "Ralph didn't look yet" vs real execution.
+        _fp_start = _time_mod.monotonic()
+        _fp_tick = 0
         for delay in (1.0, 2.0, 2.0):  # V4.1.18: T+1, T+3, T+5 (was T+1, T+2.5, T+4)
             await asyncio.sleep(delay)
+            _fp_tick += 1
             if pending not in self._pending_orders:
                 return  # resolved by regular poll or earlier fast-poll tick
             try:
@@ -4151,9 +4213,18 @@ class StrategyExecutor:
                 self._pending_orders.remove(pending)
             except ValueError:
                 return
+            # #409: detection lag = poll tick that caught it + seconds since the
+            # order was placed. This is the cuttable component of the round-trip.
+            _detect_elapsed = _time_mod.monotonic() - _fp_start
+            try:
+                _lag_from_placed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
+            except Exception:  # noqa: BLE001 — never let instrumentation break dispatch
+                _lag_from_placed = -1.0
             log.info(
-                "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f",
+                "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
+                "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f",
                 strategy.id, instrument, fill_price,
+                _detect_elapsed, _fp_tick, _lag_from_placed,
             )
             try:
                 self._update_order_fill(
@@ -5647,6 +5718,12 @@ class StrategyExecutor:
                         "process_pending_next_bar_entries_error: error=%s", str(_e),
                     )
 
+                # #407: collect (strategy, signal) pairs that pass all gates this
+                # tick, then dispatch them together after the loop. Gating below
+                # stays serial and unchanged (shared risk state, tick-start
+                # global snapshot); only the broker dispatch is batched.
+                to_dispatch: list[tuple[LiveStrategy, dict]] = []
+
                 for strategy in self.strategies:
                     # Check session
                     if strategy.session and not strategy.session.can_enter():
@@ -5809,11 +5886,17 @@ class StrategyExecutor:
                     _dbg_signal_checked += 1
                     if trade_signal:
                         _dbg_signal_found += 1
-                        await self.execute_signal(strategy, trade_signal)
+                        # #407: defer dispatch — collect now, fire together below.
+                        to_dispatch.append((strategy, trade_signal))
                     elif strategy.current_position != 0:
                         _dbg_has_position += 1
                     else:
                         _dbg_signal_none += 1
+
+                # #407: dispatch this tick's signals — concurrently (gather) when
+                # self.concurrent_dispatch, else serially. All gating already ran
+                # above; this is the only place the broker is hit for entries.
+                await self._dispatch_collected(to_dispatch)
 
                 # V4.1.5: Log pipeline stats every 5 minutes for diagnosis
                 if not hasattr(self, '_last_pipeline_log'):
@@ -6434,12 +6517,15 @@ async def start_executor():
     max_positions = getattr(settings, "ralph_live_max_global_positions", 10)
     daily_limit = getattr(settings, "ralph_live_global_daily_loss_limit", 5000)
     broker = getattr(settings, "ralph_live_broker", "crosstrade")
+    concurrent_dispatch = getattr(settings, "ralph_live_concurrent_dispatch", True)
 
     executor = StrategyExecutor(
         tick_interval_ms=tick_interval,
         global_max_positions=max_positions,
         global_daily_loss_limit=daily_limit,
         broker=broker,
+        concurrent_dispatch=concurrent_dispatch,
     )
+    log.info("executor_dispatch_mode: concurrent=%s", concurrent_dispatch)
 
     await executor.run()
