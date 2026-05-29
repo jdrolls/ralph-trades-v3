@@ -156,7 +156,13 @@ BULENOX_ACCOUNTS = {
         consistency_threshold=0.40,       # Apex field — used by PA sim
         eval_consistency_threshold=0.0,   # No eval consistency rule
         pa_consistency_threshold=0.40,    # Stricter than Apex 50%
-        lock_drawdown_after=0,            # No drawdown locking
+        # 2026-05-29 (#404): was 0 ("never lock"), which trails the floor forever and
+        # inflates PA blow rates. Live account BX-M103090050562 UI shows Auto Liquidate
+        # = $50,100 (= start + $100, FIXED) and Safety Threshold Reserve = $52,600
+        # (= start + trailing_dd + $100, the balance at which the floor locks). So the
+        # $2,500 trailing DD LOCKS at start+$100 once balance reaches start+2500+100.
+        # lock_drawdown_after is a $-above-start threshold: floor locks at start + 100.
+        lock_drawdown_after=100,          # Lock floor at start + $100 ($50,100)
         payout_qualifying_days=10,
         payout_min_day_profit=100,
         activation_fee=148,
@@ -180,7 +186,10 @@ BULENOX_ACCOUNTS = {
         consistency_threshold=0.40,
         eval_consistency_threshold=0.0,
         pa_consistency_threshold=0.40,
-        lock_drawdown_after=0,
+        # 2026-05-29 (#404): same Bulenox trailing-DD-lock rule as the 50K — floor locks
+        # at start + $100 once balance reaches start + trailing_dd + $100. Was 0 (trails
+        # forever), inflating PA blow rates. 100K locked floor = $100,100.
+        lock_drawdown_after=100,          # Lock floor at start + $100 ($100,100)
         payout_qualifying_days=10,
         payout_min_day_profit=200,
         activation_fee=248,
