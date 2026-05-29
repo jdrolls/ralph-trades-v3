@@ -130,6 +130,7 @@ def _make_strategy(
     session_end=None,
     trading_days=None,
     orphan_quarantined_at=None,
+    entry_timing_mode="signal_close",
 ):
     """Build a minimal LiveStrategy-like object for fingerprint tests."""
     session = get_session_config(
@@ -145,6 +146,11 @@ def _make_strategy(
     strat.max_positions = max_positions
     strat.session = session
     strat.orphan_quarantined_at = orphan_quarantined_at
+    # V4.1.44 (issue #313): the executor fingerprint includes entry_timing_mode
+    # via getattr(s, "entry_timing_mode", "signal_close"). On a bare MagicMock
+    # that getattr auto-creates a child mock, which never compares equal to the
+    # DB-side string. Set a concrete value so the in-memory fingerprint matches.
+    strat.entry_timing_mode = entry_timing_mode
     return strat
 
 
@@ -160,6 +166,10 @@ def _make_db_row(**kwargs):
         session_end=None,
         trading_days=None,
         orphan_quarantined_at=None,
+        # V4.1.44 (issue #313): _maybe_reload_strategies selects ls.entry_timing_mode
+        # and reads row.entry_timing_mode. Without this key the SimpleNamespace row
+        # raises AttributeError in the dispatch path.
+        entry_timing_mode="signal_close",
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -176,6 +186,9 @@ def _db_fp(row) -> tuple:
         row.session_end or _time(16, 0),
         row.trading_days or "Mon,Tue,Wed,Thu,Fri",
         row.orphan_quarantined_at is not None,
+        # V4.1.44 (issue #313): mirror the executor's trailing fingerprint element
+        # so both sides compare with the same arity and ordering.
+        row.entry_timing_mode or "signal_close",
     )
 
 
