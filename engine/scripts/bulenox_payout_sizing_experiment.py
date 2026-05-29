@@ -279,8 +279,11 @@ def simulate_policy_from_start(
 
     current_balance = rules.account_size
     max_balance = current_balance
-    # Bulenox 50K lock_drawdown_after=0 means no cap; the drawdown threshold always trails HWM.
-    max_threshold = float("inf")
+    # CORRECTED 2026-05-28: real Bulenox 50K LOCKS the trailing DD at start + $100 ($50,100) once
+    # balance reaches start + trailing_dd + $100 ($52,600) — verified against the live account's
+    # "Auto Liquidate Threshold Value: $50,100". firm_configs.py lock_drawdown_after=0 is a BUG
+    # (should be 100); the floor does NOT trail forever. Filed as a separate issue.
+    max_threshold = rules.account_size + 100.0
     threshold = min(max_balance - rules.trailing_drawdown, max_threshold)
 
     current_size = policy.base_size
@@ -495,12 +498,116 @@ def write_outputs(
     return markdown_path, json_path
 
 
+@dataclass(frozen=True)
+class CurrentState:
+    """Seed an in-progress funded account for a forward-to-first-payout simulation."""
+
+    balance: float
+    high_water_mark: float
+    seed_day_profits: tuple[float, ...]  # realized past trading-day profits at LIVE size (fixed)
+    seed_trading_days: int
+
+
+# Jonathan's live BX-M103090050562 state as of 2026-05-28 (verified from snapshots + Bulenox UI).
+LIVE_CURRENT_STATE = CurrentState(
+    balance=57762.14,
+    high_water_mark=57762.14,
+    seed_day_profits=(-350.90, 2045.38, 6067.66),
+    seed_trading_days=3,
+)
+
+
+def simulate_to_first_payout(
+    trades: list[dict[str, Any]],
+    start_index: int,
+    size: float,
+    rules: PayoutRules,
+    state: CurrentState,
+    window_days: int = 90,
+) -> tuple[bool, int | None, bool]:
+    """Simulate forward from an in-progress account at constant `size` until the FIRST payout
+    unlocks, the account blows the locked floor, or the window ends. Past (seed) days are fixed
+    at the live size; only future trades scale. Returns (reached_payout, days_to_payout, blown)."""
+    normalized = normalize_trades(trades)
+    start_time = parse_trade_datetime(normalized[start_index]["EntryTime"], "start EntryTime")
+    start_day = start_time.date()
+    cutoff_time = start_time + timedelta(days=window_days)
+
+    current_balance = state.balance
+    max_balance = state.high_water_mark
+    max_threshold = rules.account_size + 100.0  # Bulenox locked floor ($50,100)
+    threshold = min(max_balance - rules.trailing_drawdown, max_threshold)
+
+    cycle_day_profits: dict[Any, float] = {f"seed-{i}": v for i, v in enumerate(state.seed_day_profits)}
+    future_days: set[date] = set()
+
+    for trade in normalized[start_index:]:
+        entry_time = parse_trade_datetime(trade["EntryTime"], "EntryTime")
+        if entry_time >= cutoff_time:
+            break
+        trade_day = entry_time.date()
+        future_days.add(trade_day)
+        pnl, mae = scale_trade_values(trade, size)
+        if current_balance - mae < threshold:
+            return False, None, True
+        current_balance += pnl
+        cycle_day_profits[trade_day] = cycle_day_profits.get(trade_day, 0.0) + pnl
+        if current_balance < threshold:
+            return False, None, True
+        if current_balance > max_balance:
+            max_balance = current_balance
+            new_threshold = min(max_balance - rules.trailing_drawdown, max_threshold)
+            if new_threshold > threshold:
+                threshold = new_threshold
+        total_profit = current_balance - rules.account_size
+        trading_days = state.seed_trading_days + len(future_days)
+        if (
+            trading_days >= rules.payout_qualifying_days
+            and total_profit >= rules.min_payout
+            and is_consistency_safe(cycle_day_profits, rules.consistency_threshold)
+            and current_balance - rules.account_size - rules.safety_net_buffer > 0
+        ):
+            return True, (trade_day - start_day).days, False
+    return False, None, False
+
+
+def run_current_state_sweep(
+    trades: list[dict[str, Any]],
+    rules: PayoutRules,
+    state: CurrentState,
+    requested_start_dates: int,
+) -> list[dict[str, Any]]:
+    """Run the forward-to-first-payout sim across sizes and many forward windows."""
+    normalized = normalize_trades(trades)
+    start_indices = choose_start_indices(normalized, requested_start_dates)
+    rows: list[dict[str, Any]] = []
+    for size in (0.1, 0.2, 0.5, 1.0, 2.0):
+        outcomes = [
+            simulate_to_first_payout(normalized, idx, size, rules, state)
+            for idx in start_indices
+        ]
+        total = len(outcomes)
+        reached = [o for o in outcomes if o[0]]
+        rows.append(
+            {
+                "size": size,
+                "starts": total,
+                "p_reach_first_payout": len(reached) / total,
+                "mean_days_to_unlock": mean_optional([o[1] for o in reached]) if reached else None,
+                "blow_rate": sum(1 for o in outcomes if o[2]) / total,
+            }
+        )
+    return rows
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Build the command-line parser for the experiment harness."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--winner-id", default=DEFAULT_WINNER_ID, help="Winner ID recorded as provenance metadata.")
     parser.add_argument("--run-id", default=DEFAULT_RUN_ID, help="runs.id row containing raw_results->trades.")
     parser.add_argument("--start-dates", type=int, default=90, help="Number of distinct start dates to sample.")
+    parser.add_argument("--mode", choices=("sweep", "current-state"), default="sweep",
+                        help="sweep = from-scratch size/policy sweep; current-state = forward-to-first-payout from the live account.")
     return parser
 
 
@@ -511,6 +618,20 @@ def main(argv: list[str] | None = None) -> int:
     rules = load_bulenox_50k_rules()
     trades = fetch_trades_for_run(args.run_id)
     normalized = normalize_trades(trades)
+
+    if args.mode == "current-state":
+        cs_rows = run_current_state_sweep(normalized, rules, LIVE_CURRENT_STATE, args.start_dates)
+        print(f"# Current-State Forward-to-First-Payout — BX-M103090050562")
+        print(f"# Seed: balance ${LIVE_CURRENT_STATE.balance:,.2f}, floor $50,100 (locked), "
+              f"{LIVE_CURRENT_STATE.seed_trading_days}/{rules.payout_qualifying_days} days, "
+              f"anchor day ${max(LIVE_CURRENT_STATE.seed_day_profits):,.2f}, need total >= "
+              f"${max(LIVE_CURRENT_STATE.seed_day_profits)/rules.consistency_threshold:,.0f}")
+        print(f"{'size':>6} | {'P(reach 1st payout)':>20} | {'mean days to unlock':>20} | {'blow rate':>10}")
+        for row in cs_rows:
+            days = "NA" if row["mean_days_to_unlock"] is None else f"{row['mean_days_to_unlock']:.1f}"
+            print(f"{row['size']:>6g} | {row['p_reach_first_payout']*100:>19.1f}% | {days:>20} | {row['blow_rate']*100:>9.1f}%")
+        return 0
+
     starts_used = len(choose_start_indices(normalized, args.start_dates))
     rows = run_sweep(normalized, rules, args.start_dates)
     metadata = {
