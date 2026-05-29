@@ -33,7 +33,8 @@ send_tg() {
         >/dev/null || true
 }
 
-send_tg "🪑 forward-test-bench-refresh STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+# STARTING ping removed 2026-05-29 to cut daily Telegram noise; only a FAILED
+# (non-zero exit) line and the bench digest reach Telegram now.
 
 # ---------------------------------------------------------------------------
 # Pre-step: reconcile sim_accounts against CrossTrade (issue #376)
