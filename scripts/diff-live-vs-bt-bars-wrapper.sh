@@ -80,11 +80,12 @@ if [ -z "${PY_BIN}" ] || [ ! -x "${PY_BIN}" ]; then
     exit 2
 fi
 
-send_tg "🔍 diff-live-vs-bt-bars STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
-
 # The diff script itself emits a focused Telegram message ONLY when drift
-# is detected (via --telegram). The wrapper layer handles STARTING and
-# FAILED only — the success path is silent at the wrapper layer.
+# is detected (via --telegram). The wrapper layer is silent on start and on
+# success — only a non-zero exit emits a FAILED Telegram line.
+# NOTE: the per-run STARTING ping was removed 2026-05-29 to cut daily Telegram
+# noise. This trades away gotcha #81's "timer never fired at all" detection;
+# add a separate liveness check if that safety is needed back.
 "${PY_BIN}" "${PROJECT_ROOT}/scripts/diff_live_vs_bt_bars.py" --telegram \
     || EXIT_CODE=$?
 

@@ -103,7 +103,8 @@ send_tg() {
     esac
 }
 
-send_tg "🔍 copy-trade-silent-check STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
+# STARTING ping removed 2026-05-29 to cut daily Telegram noise; only a real
+# silent-divergence finding or a FAILED exit reaches Telegram now.
 
 # gotcha #81: under `set -e`, `cmd; EXIT_CODE=$?` aborts the script before
 # capture. Use the `|| EXIT_CODE=$?` fallback pattern so a non-zero exit is
