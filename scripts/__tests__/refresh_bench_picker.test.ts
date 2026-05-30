@@ -213,3 +213,96 @@ describe('Diversified picker — slot accounting', () => {
     expect(result.rejected.length).toBe(0);
   });
 });
+
+describe('Diversified picker — issue #406 cross-firm dedup', () => {
+  // The bug: the picker ran once per firm against the same global top-N pool with a
+  // per-firm-only enrolled set, so the global #1 winner was independently enrolled by
+  // every firm → N byte-identical clones. The fix threads ONE cross-firm Set through
+  // every per-firm call; the picker mutates it in place so later firms see earlier picks.
+
+  test('same winner top-ranked for 6 firms → exactly 1 deployment, firms = 6 attribution', () => {
+    // Simulate the live regression directly: Alpha Monk-1ebd qualified for all 6 firms.
+    const firms = ['apex', 'bulenox', 'goat', 'lucid', 'mffu', 'tradeify'];
+    const crossFirm = new Set<string>();
+    let totalPicked = 0;
+    const firmsServed: string[] = [];
+    for (const firm of firms) {
+      // Each firm draws the SAME global top candidate (winner cloned across the pool).
+      const cands = [makeCandidate({ winner_id: 'alpha_monk_1ebd', instrument_id: 'CL.v.0', strategy_type_id: 'donchian', score: 95 })];
+      const result = pickDiversifiedCandidates(cands, emptySnap(), 1, 6, crossFirm);
+      if (result.picked.length === 1) {
+        totalPicked += 1;
+        firmsServed.push(firm);
+      }
+    }
+    // Exactly ONE firm enrolls the winner; the other 5 reject it cross-firm.
+    expect(totalPicked).toBe(1);
+    // The winner is attributed to the FIRST firm that picked it (acceptance: 1 row, K firms qualified).
+    expect(firmsServed).toEqual(['apex']);
+    expect(crossFirm.size).toBe(1);
+    expect(crossFirm.has('alpha_monk_1ebd')).toBe(true);
+  });
+
+  test('cross-firm rejection is labelled cross_firm_duplicate_winner (distinct from per-firm duplicate_winner)', () => {
+    const crossFirm = new Set<string>(['WIN_GLOBAL']);
+    const cands = [makeCandidate({ winner_id: 'WIN_GLOBAL', instrument_id: 'NQ.v.0', strategy_type_id: 'orb' })];
+    const result = pickDiversifiedCandidates(cands, emptySnap(), 5, 25, crossFirm);
+    expect(result.picked.length).toBe(0);
+    expect(result.rejected.length).toBe(1);
+    expect(result.rejected[0].reason).toBe('cross_firm_duplicate_winner');
+  });
+
+  test('5 unique global winners, 6 firms each see all 5 → 5 unique deployments total, no clones', () => {
+    // The board should fill with UNIQUE winners across firms. Five distinct winners
+    // available globally; six firms each able to pick. Expect 5 total picks (each winner
+    // once), NOT 30 (5 winners × 6 firms cloned).
+    const winners = ['W1', 'W2', 'W3', 'W4', 'W5'];
+    const firms = ['apex', 'bulenox', 'goat', 'lucid', 'mffu', 'tradeify'];
+    const crossFirm = new Set<string>();
+    const allPicked: string[] = [];
+    for (const _firm of firms) {
+      const cands = winners.map((w, i) =>
+        makeCandidate({ winner_id: w, instrument_id: `I${i}.v.0`, strategy_type_id: `st${i}`, score: 100 - i })
+      );
+      const result = pickDiversifiedCandidates(cands, emptySnap(), 5, 25, crossFirm);
+      for (const c of result.picked) allPicked.push(c.winner_id);
+    }
+    expect(allPicked.length).toBe(5);
+    expect(new Set(allPicked).size).toBe(5); // all unique — no cross-firm clones
+  });
+
+  test('diversity caps still hold under cross-firm dedup (single firm, same-instrument flood)', () => {
+    // Regression guard: adding the cross-firm path must not weaken the per-firm caps.
+    const crossFirm = new Set<string>();
+    const cands = Array.from({ length: 10 }, (_, i) =>
+      makeCandidate({ winner_id: `WIN_${i}`, instrument_id: 'PL.v.0', strategy_type_id: `st${i % 4}`, score: 100 - i })
+    );
+    const result = pickDiversifiedCandidates(cands, emptySnap(), 25, 25, crossFirm);
+    expect(result.instrumentCap).toBe(5);
+    expect(result.picked.length).toBe(5); // instrument cap binds, not weakened by cross-firm path
+    expect(result.rejected.every((r) => r.reason === 'instrument_cap')).toBe(true);
+  });
+
+  test('omitting the cross-firm arg preserves issue-#374 per-firm behavior (back-compat)', () => {
+    const cands = Array.from({ length: 5 }, (_, i) =>
+      makeCandidate({ winner_id: 'WIN_SAME', instrument_id: `I${i}.v.0`, strategy_type_id: `st${i}`, score: 100 - i })
+    );
+    const result = pickDiversifiedCandidates(cands, emptySnap(), 5, 25); // no cross-firm arg
+    expect(result.picked.length).toBe(1);
+    expect(result.rejected.every((r) => r.reason === 'duplicate_winner')).toBe(true);
+  });
+
+  test('winner already enrolled on another firm (seeded set) is never re-deployed, leaving room for the next unique winner', () => {
+    // Live scenario: refresh_bench --firm bulenox runs while Golden Eagle is already on apex.
+    const crossFirm = new Set<string>(['golden_eagle_0b12']); // already on apex
+    const cands = [
+      makeCandidate({ winner_id: 'golden_eagle_0b12', instrument_id: 'ES.v.0', strategy_type_id: 'trend', score: 99 }),
+      makeCandidate({ winner_id: 'fresh_winner', instrument_id: 'NQ.v.0', strategy_type_id: 'orb', score: 80 }),
+    ];
+    const result = pickDiversifiedCandidates(cands, emptySnap(), 1, 25, crossFirm);
+    // The slot goes to the fresh unique winner, not a Golden Eagle clone.
+    expect(result.picked.length).toBe(1);
+    expect(result.picked[0].winner_id).toBe('fresh_winner');
+    expect(result.rejected[0].reason).toBe('cross_firm_duplicate_winner');
+  });
+});
