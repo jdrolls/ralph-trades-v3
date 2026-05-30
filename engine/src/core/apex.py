@@ -1446,7 +1446,15 @@ class ApexAccountConfig:
     profit_target: float
     trailing_drawdown: float
     drawdown_type: str  # 'intraday' or 'eod'
-    daily_loss_limit: float  # EOD only (0 for intraday)
+    # Apex has NO daily loss limit on ANY account size — the only kill
+    # condition is the trailing/intraday drawdown floor. This MUST be 0 for
+    # every Apex config. A non-zero value here is the #397/#398 false-blow
+    # bug: scripts/update_prop_farm_balances.py reads this field and treats
+    # `account_size - daily_loss_limit` as a STATIC balance floor, which
+    # pulled APEX2573690000055 offline for ~17h while it was ~$1K above its
+    # real trailing floor. Enforced by engine/tests/test_config_contract.py
+    # (any intraday/trailing account must carry daily_loss_limit == 0).
+    daily_loss_limit: float  # 0 for Apex / any intraday/trailing account
     eval_max_contracts: int
     pa_max_contracts: int
     pa_scaling_start_contracts: int
@@ -1459,28 +1467,28 @@ class ApexAccountConfig:
 APEX_V4_ACCOUNTS = {
     25000: ApexAccountConfig(
         account_size=25000, profit_target=1500, trailing_drawdown=1000,
-        drawdown_type='intraday', daily_loss_limit=500,
+        drawdown_type='intraday', daily_loss_limit=0,  # #398: Apex has no DLL
         eval_max_contracts=4, pa_max_contracts=2, pa_scaling_start_contracts=1,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=100,
     ),
     50000: ApexAccountConfig(
         account_size=50000, profit_target=3000, trailing_drawdown=2000,
-        drawdown_type='intraday', daily_loss_limit=1000,
+        drawdown_type='intraday', daily_loss_limit=0,  # #398: Apex has no DLL
         eval_max_contracts=6, pa_max_contracts=4, pa_scaling_start_contracts=2,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=150,
     ),
     100000: ApexAccountConfig(
         account_size=100000, profit_target=6000, trailing_drawdown=3000,
-        drawdown_type='intraday', daily_loss_limit=1500,
+        drawdown_type='intraday', daily_loss_limit=0,  # #398: Apex has no DLL
         eval_max_contracts=8, pa_max_contracts=6, pa_scaling_start_contracts=3,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=250,
     ),
     150000: ApexAccountConfig(
         account_size=150000, profit_target=9000, trailing_drawdown=4000,
-        drawdown_type='intraday', daily_loss_limit=2000,
+        drawdown_type='intraday', daily_loss_limit=0,  # #398: Apex has no DLL
         eval_max_contracts=12, pa_max_contracts=9, pa_scaling_start_contracts=5,
         safety_net_buffer=100, consistency_threshold=0.50,
         payout_qualifying_days=5, payout_min_day_profit=350,

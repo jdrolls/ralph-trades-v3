@@ -163,41 +163,81 @@ def test_snapshot_is_fresh_naive_datetime_treated_as_utc(upfb):
 
 
 # ---------------------------------------------------------------------------
-# detect_breach — exercises real firm_configs values
+# detect_breach — #398: trailing-aware, lock-capped, NO static DLL floor.
+# Exercises real firm_configs / apex values.
 # ---------------------------------------------------------------------------
 
-def test_detect_breach_apex_50k_above_all_floors(upfb):
-    # Apex 50K: trailing_drawdown=2000 → trailing floor=48000;
-    # daily_loss_limit=1000 → DLL floor=49000. 49500 is above both.
+def test_detect_breach_apex_50k_above_floor_no_hwm(upfb):
+    # Apex 50K: trailing_drawdown=2000, lock_drawdown_after=0 (never lock).
+    # No HWM → floor = account_size - trailing = 48000. 49500 is above it.
     breached, reason = upfb.detect_breach("apex", 50000, Decimal("49500"))
     assert breached is False
     assert reason is None
 
 
+def test_detect_breach_apex_50k_no_dll_floor_at_49000(upfb):
+    # REGRESSION for #397/#398: Apex has NO daily loss limit. The OLD code
+    # blew at the bogus DLL floor of $49,000 (50000 - 1000). $48,500 sits
+    # below the old DLL floor but ABOVE the real trailing floor ($48,000) →
+    # must NOT breach now. This is the exact false-blow that pulled
+    # APEX2573690000055 offline for ~17h.
+    breached, reason = upfb.detect_breach("apex", 50000, Decimal("48500"))
+    assert breached is False, (
+        "Apex must NOT auto-blow above its trailing floor; a DLL floor here "
+        "is the #397/#398 false-blow bug."
+    )
+    assert reason is None
+
+
 def test_detect_breach_apex_50k_below_trailing_floor(upfb):
-    # 47000 < trailing floor 48000 (and also < DLL floor 49000) — breach.
+    # 47000 < trailing floor 48000 — genuine breach. Reason carries the math.
     breached, reason = upfb.detect_breach("apex", 50000, Decimal("47000"))
     assert breached is True
-    # Either floor message acceptable; both floors are crossed.
-    assert "floor" in reason
+    assert "trailing-DD floor" in reason
+    assert "HWM" in reason
 
 
-def test_detect_breach_apex_50k_below_dll_floor_only(upfb):
-    # 48500 sits between trailing floor (48000) and DLL floor (49000) —
-    # breach via DLL only. Confirms the DLL branch is reachable when the
-    # trailing-floor check would have passed.
-    breached, reason = upfb.detect_breach("apex", 50000, Decimal("48500"))
+def test_detect_breach_trailing_floor_rises_with_hwm(upfb):
+    # Apex 50K, never-lock: with HWM $52,000 the trailing floor rises to
+    # 52000 - 2000 = $50,000. A $49,500 balance now BREACHES even though it
+    # is above the at-start floor ($48,000). Confirms HWM-trailing.
+    breached, reason = upfb.detect_breach(
+        "apex", 50000, Decimal("49500"), high_water_mark=Decimal("52000")
+    )
     assert breached is True
-    assert "DLL floor" in reason
+    assert "$50,000.00" in reason  # floor
 
 
-def test_detect_breach_blusky_50k_below_dll_floor(upfb):
-    # BluSky 50K daily_loss_limit=1000, trailing_drawdown=2000.
-    # Balance 49100 is above trailing floor (48000) but below DLL floor (49000).
-    breached, reason = upfb.detect_breach("blusky", 50000, Decimal("48900"))
-    assert breached is True
-    # Either floor can fire first; reason text mentions a floor.
-    assert "floor" in reason
+def test_detect_breach_bulenox_floor_locks_at_50100(upfb):
+    # Bulenox 50K: trailing_drawdown=2500, lock_drawdown_after=100.
+    # Even with a very high HWM the floor LOCKS at account_size+100 = $50,100
+    # (it does NOT trail to HWM-2500). So $50,200 survives, $50,000 breaches.
+    breached_above, _ = upfb.detect_breach(
+        "bulenox", 50000, Decimal("50200"), high_water_mark=Decimal("60000")
+    )
+    assert breached_above is False, "above locked floor $50,100 → survive"
+
+    breached_below, reason = upfb.detect_breach(
+        "bulenox", 50000, Decimal("50000"), high_water_mark=Decimal("60000")
+    )
+    assert breached_below is True, "below locked floor $50,100 → breach"
+    assert "$50,100.00" in reason
+
+
+def test_detect_breach_missing_hwm_uses_loosest_floor(upfb):
+    # Missing HWM must never tighten the floor: Apex 50K floor falls back to
+    # account_size - trailing = $48,000, the loosest possible value.
+    breached, _ = upfb.detect_breach("apex", 50000, Decimal("48100"), high_water_mark=None)
+    assert breached is False
+    breached2, _ = upfb.detect_breach("apex", 50000, Decimal("47900"), high_water_mark=None)
+    assert breached2 is True
+
+
+def test_detect_breach_epsilon_guards_floor_equality(upfb):
+    # Balance exactly at the floor must NOT breach (epsilon guard) — avoids a
+    # rounding-noise irreversible disable.
+    breached, _ = upfb.detect_breach("apex", 50000, Decimal("48000.00"))
+    assert breached is False
 
 
 def test_detect_breach_unknown_firm_no_breach(upfb):
