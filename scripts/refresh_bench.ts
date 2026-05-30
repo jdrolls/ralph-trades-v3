@@ -1381,10 +1381,33 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ ben
 
 async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   const cfgs = await loadConfig(sql, opts.firm);
+  // Issue #406 — cross-firm dedup accumulator. Seed ONCE from every firm's active
+  // bench rows so a winner already enrolled anywhere is not re-cloned for another
+  // firm, then thread the SAME Set through each per-firm enrollment. The picker
+  // mutates it in place as it accepts candidates, carrying state across iterations.
+  // When --firm scopes the run to a single firm we still seed from ALL firms so a
+  // single-firm refresh won't re-enroll a winner already live on another firm's bench.
+  const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
-    await enrollFirm(sql, opts, summary, cfg);
+    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds);
   }
+}
+
+/**
+ * Issue #406 — build the cross-firm enrolled-winner set from ALL firms' active
+ * bench rows (NOT scoped to any single firm). This is the global uniqueness ledger
+ * the per-firm picker was previously blind to.
+ */
+async function loadCrossFirmEnrolledWinnerIds(sql: Sql): Promise<Set<string>> {
+  const rows = await sql<{ winner_id: string }[]>`
+    SELECT DISTINCT winner_id
+      FROM forward_test_bench
+     WHERE status IN ('testing','graduated')
+  `;
+  const set = new Set<string>();
+  for (const r of rows) set.add(r.winner_id);
+  return set;
 }
 
 /**
@@ -1416,7 +1439,13 @@ function assignPhaseForCandidate(remainingEval: number, remainingPa: number): Ph
   return null;
 }
 
-async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
+async function enrollFirm(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  cfg: ConfigRow,
+  crossFirmEnrolledWinnerIds?: Set<string>
+): Promise<void> {
   const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
   if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
     process.stderr.write(`refresh_bench: WARNING --max-bench-per-firm ${opts.maxBenchPerFirm} exceeds config ${cfg.target_bench_size} for ${cfg.firm}; pass --force to permit.\n`);
@@ -1464,7 +1493,16 @@ async function enrollFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
   // would repeatedly enroll the same top winner across every open seat (2026-05-26
   // 6 × Cosmic Hawk-51bb PL ORB regression).
   const diversitySnap = await loadCurrentBenchDiversity(sql, cfg.firm);
-  const pickResult = pickDiversifiedCandidates(candidates, diversitySnap, overallOpen, targetTotal);
+  // Issue #406 — pass the cross-firm accumulator so a winner already enrolled (or
+  // already picked for an earlier firm in this run) is rejected as
+  // cross_firm_duplicate_winner instead of cloned. The picker mutates the set in place.
+  const pickResult = pickDiversifiedCandidates(
+    candidates,
+    diversitySnap,
+    overallOpen,
+    targetTotal,
+    crossFirmEnrolledWinnerIds
+  );
 
   // Dry-run preview: emit the planned bench delta so the operator can verify.
   if (opts.dryRun) {
@@ -1619,6 +1657,7 @@ async function tryEnrollOne(
         backtest_eval_score_at_enrollment,
         backtest_training_end_date,
         expected_weekly_trades,
+        firms,
         enrolled_at
       ) VALUES (
         ${cand.winner_id},
@@ -1630,6 +1669,7 @@ async function tryEnrollOne(
         ${cand.backtest_eval_score_at_enrollment},
         ${cand.backtest_training_end_date},
         ${cand.expected_weekly_trades},
+        ${[firm]},
         now()
       )
       RETURNING id
@@ -1762,7 +1802,10 @@ interface DiversityRejection {
   instrument_id: string;
   strategy_type_id: string;
   score: number;
-  reason: 'duplicate_winner' | 'instrument_cap' | 'strategy_type_cap';
+  // 'duplicate_winner'            → already enrolled on THIS firm's bench (per-firm dedup, issue #374).
+  // 'cross_firm_duplicate_winner' → already enrolled on ANOTHER firm's bench, or already picked for an
+  //                                 earlier firm in this same refresh run (cross-firm dedup, issue #406).
+  reason: 'duplicate_winner' | 'cross_firm_duplicate_winner' | 'instrument_cap' | 'strategy_type_cap';
 }
 
 interface DiversityPickResult {
@@ -1804,11 +1847,29 @@ async function loadCurrentBenchDiversity(sql: Sql, firm: string): Promise<Divers
   return snap;
 }
 
+/**
+ * Issue #406 — cross-firm dedup.
+ *
+ * `crossFirmEnrolledWinnerIds` is an OPTIONAL set of winner_ids already enrolled
+ * on (or already picked for) ANY firm's bench during this refresh run. When the
+ * picker is driven from the per-firm `for (const cfg of cfgs)` loop, the caller
+ * seeds this set once (from ALL firms' active bench rows) and threads the SAME
+ * Set into every per-firm `pickDiversifiedCandidates` call. The picker mutates it
+ * in place as it accepts candidates, so a global top-scorer that qualified for an
+ * earlier firm is rejected as `cross_firm_duplicate_winner` for every later firm —
+ * producing a bench of UNIQUE winners across firms instead of N byte-identical
+ * clones (root cause: the per-firm `enrolledWinnerIds` snapshot had zero cross-firm
+ * awareness, so the global #1 winner was independently enrolled by all 6 firms).
+ *
+ * When the parameter is omitted the picker behaves exactly as the issue-#374
+ * per-firm picker did (back-compat for the pure unit-test call sites).
+ */
 export function pickDiversifiedCandidates(
   candidates: Candidate[],
   snap: DiversitySnapshot,
   slotsToFill: number,
-  targetBenchSize: number
+  targetBenchSize: number,
+  crossFirmEnrolledWinnerIds?: Set<string>
 ): DiversityPickResult {
   const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * targetBenchSize));
   const strategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * targetBenchSize));
@@ -1817,6 +1878,9 @@ export function pickDiversifiedCandidates(
   const enrolledIds = new Set(snap.enrolledWinnerIds);
   const instCount = new Map(snap.instrumentCount);
   const stCount = new Map(snap.strategyTypeCount);
+  // Cross-firm accumulator: caller-owned and mutated in place so picks persist
+  // across per-firm iterations. Absent → cross-firm dedup is a no-op.
+  const crossFirm = crossFirmEnrolledWinnerIds ?? null;
 
   const picked: Candidate[] = [];
   const rejected: DiversityRejection[] = [];
@@ -1830,6 +1894,16 @@ export function pickDiversifiedCandidates(
         strategy_type_id: c.strategy_type_id,
         score: c.score,
         reason: 'duplicate_winner',
+      });
+      continue;
+    }
+    if (crossFirm !== null && crossFirm.has(c.winner_id)) {
+      rejected.push({
+        winner_id: c.winner_id,
+        instrument_id: c.instrument_id,
+        strategy_type_id: c.strategy_type_id,
+        score: c.score,
+        reason: 'cross_firm_duplicate_winner',
       });
       continue;
     }
@@ -1856,6 +1930,8 @@ export function pickDiversifiedCandidates(
     // Accept.
     picked.push(c);
     enrolledIds.add(c.winner_id);
+    // Register cross-firm so subsequent firms in this run cannot re-pick this winner.
+    if (crossFirm !== null) crossFirm.add(c.winner_id);
     instCount.set(c.instrument_id, (instCount.get(c.instrument_id) ?? 0) + 1);
     stCount.set(c.strategy_type_id, (stCount.get(c.strategy_type_id) ?? 0) + 1);
   }
