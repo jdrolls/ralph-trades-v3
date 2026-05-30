@@ -32,7 +32,18 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 # Maximum bars to keep in memory per instrument (matches md_websocket.py)
-MAX_BARS_PER_INSTRUMENT = 2000
+#
+# Issue #343: raised 2000 -> 5000 so the widened signal-evaluation window
+# (executor._signal_window_bar_limit) is not silently truncated. A 5m strategy
+# now requests 5000 1m bars; the old 2000 cap collapsed that to ~400 5m bars
+# AND, more importantly, the prior 500-bar request only yielded ~100 5m bars,
+# which is too few for ATR(50)/BB warmup to match the backtester's full-history
+# indicator state — producing the recurring phantom bb_squeeze fires.
+# Reproduction proved: lifting the cap alone is NOT sufficient (the request size
+# is the binding constraint), and the request-formula change is NOT sufficient
+# alone (it would be capped here). Both changes ship together. 5000 1m bars is
+# ~3.5 trading days and trivially cheap in memory (~5 float columns × 5000).
+MAX_BARS_PER_INSTRUMENT = 5000
 
 # IB Gateway connection defaults
 DEFAULT_HOST = "127.0.0.1"

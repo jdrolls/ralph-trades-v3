@@ -61,6 +61,46 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     return ts  # Already tz-naive, assume UTC
 
 
+# Issue #343: signal-evaluation input-window sizing.
+#
+# The live executor only holds 1m bars and resamples them up to the strategy's
+# base_timeframe on every signal evaluation. The backtester, by contrast,
+# computes indicators over the entire multi-month history, so by the time it
+# reaches any given calendar bar the rolling indicators (BB std, ATR(50), the
+# squeeze bandwidth threshold) are fully warmed on a long, statistically-stable
+# base. The live path recomputes those same indicators from scratch over a tiny
+# trailing window, so the SAME calendar bar can carry a different indicator
+# value live than in backtest — producing phantom / stale signals.
+#
+# The old formula `max(500, 100 * tf_mult)` requested only ~500 1m bars for a
+# 5m strategy, which resample+dropna collapses to ~100 5m bars. ATR(50) eats 50
+# of those just to warm up, leaving the squeeze/BB indicators evaluated on a
+# window far shorter than the backtester's. Reproduction on Strategy 89's exact
+# production params (ES bb_squeeze 5m) showed a phantom `entry_long` on
+# 2026-05-28 12:35 that the full-history backtest did NOT emit; widening the
+# request to this formula drove the divergence to zero across a 400-bar sample.
+#
+# The multiplier of ~1000 1m bars per base_tf-minute (4× the old 100 to absorb
+# the ~3.7× overnight-ETH inflation of a 24h futures day vs ~390 RTH minutes,
+# plus a comfortable warmup buffer) ensures the resampled window carries enough
+# warmed base_tf bars to match backtester indicator state. The companion change
+# raises IBKRFeed.MAX_BARS_PER_INSTRUMENT so this wider request is not silently
+# truncated by the ring-buffer cap — validation proved raising the cap alone is
+# NOT sufficient (the request size is the binding constraint).
+def _signal_window_bar_limit(base_tf: str) -> int:
+    """Return the number of trailing 1m bars to request for signal evaluation.
+
+    Sized so that, after resampling 1m -> base_tf and dropping incomplete edge
+    bars, the strategy sees a window long enough for its rolling indicators to
+    warm to backtester-equivalent values. See the module-level note for #343.
+    """
+    tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+    tf_mult = tf_minutes.get(base_tf, 1)
+    # 1000 1m bars per base_tf-minute => 5m -> 5000, 15m -> 15000 (capped by
+    # MAX_BARS_PER_INSTRUMENT). Floor of 500 keeps 1m strategies unchanged.
+    return max(500, 1000 * tf_mult)
+
+
 # V4.1.40 (issue #239): Forward-test alert suppression.
 #
 # Strategies running on SimRalph-* sim masters are warm-up / forward-testing
@@ -1052,7 +1092,7 @@ class StrategyExecutor:
         base_tf = strategy.parameters.get("base_timeframe", "1m")
         tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
         tf_mult = tf_minutes.get(base_tf, 1)
-        bar_limit = max(500, 100 * tf_mult)  # e.g., 15m -> 1500 1m bars -> ~100 15m bars
+        bar_limit = _signal_window_bar_limit(base_tf)
 
         # V4.1.3: Ensure enough bars for HTF EMA warmup on MTF strategies
         if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
@@ -5082,7 +5122,7 @@ class StrategyExecutor:
             base_tf = strategy.parameters.get("base_timeframe", "1m")
             tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
             tf_mult = tf_minutes.get(base_tf, 1)
-            bar_limit = max(500, 100 * tf_mult)
+            bar_limit = _signal_window_bar_limit(base_tf)
 
             if hasattr(module, "required_timeframes") and len(module.required_timeframes) > 1:
                 htf_minutes = max(
