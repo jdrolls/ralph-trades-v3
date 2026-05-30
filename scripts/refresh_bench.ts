@@ -1657,6 +1657,7 @@ async function tryEnrollOne(
         backtest_eval_score_at_enrollment,
         backtest_training_end_date,
         expected_weekly_trades,
+        firms,
         enrolled_at
       ) VALUES (
         ${cand.winner_id},
@@ -1668,6 +1669,7 @@ async function tryEnrollOne(
         ${cand.backtest_eval_score_at_enrollment},
         ${cand.backtest_training_end_date},
         ${cand.expected_weekly_trades},
+        ${[firm]},
         now()
       )
       RETURNING id
