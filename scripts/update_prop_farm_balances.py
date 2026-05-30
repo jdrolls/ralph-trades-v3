@@ -74,6 +74,7 @@ ACCOUNTS_QUERY = text("""
         pfa.firm,
         pfa.account_size,
         pfa.current_balance,
+        pfa.high_water_mark,
         pfa.sim_account_id,
         pfa.status,
         pfa.pa_activation_date,
@@ -204,22 +205,73 @@ def _get_account_config(firm: str, account_size: int):
         return None
 
 
-def get_firm_drawdown_floor(firm: str, account_size: int) -> Optional[Decimal]:
-    """Return the trailing-drawdown floor (account_size - trailing_drawdown)
-    for the given firm/size, or None if unknown."""
+def get_firm_drawdown_floor(
+    firm: str,
+    account_size: int,
+    high_water_mark: Optional[Decimal] = None,
+) -> Optional[Decimal]:
+    """Return the TRAILING-drawdown floor for the given firm/size, or None if
+    unknown.
+
+    #398 hardening — this is now trailing-aware and lock-capped, matching the
+    #387 real-balance gate (engine/src/live/risk.py) and the #404 Bulenox
+    floor-lock semantics. Previously it returned the STATIC initial floor
+    `account_size - trailing_drawdown`, which disagreed with the executor's
+    risk gate on what "blown" means.
+
+    Floor model (per trade tick, on the EOD balance the script sees):
+
+        raw_floor = high_water_mark - trailing_drawdown
+
+    For firms that LOCK their floor (`lock_drawdown_after > 0`, e.g. Bulenox
+    locks at start+$100; TradeDay/BlueGuardian freeze at start with `== 1`),
+    the floor never rises above `account_size + lock_drawdown_after`:
+
+        cap   = account_size + lock_drawdown_after
+        floor = min(raw_floor, cap)
+
+    For never-lock firms (`lock_drawdown_after == 0`, e.g. Goat, Apex) the
+    floor trails the high-water mark uncapped.
+
+    When `high_water_mark` is missing (None) we fall back to `account_size`
+    (the floor at account start) — the LOWEST possible trailing floor, so a
+    missing HWM can never tighten the floor and false-blow.
+
+    NOTE: this floor is always <= the executor's #387 floor (which omits the
+    lock cap), so the auto-blow detector can never fire BEFORE the executor's
+    own risk gate would have blocked entries — the safer ordering.
+    """
     cfg = _get_account_config(firm, account_size)
     if cfg is None:
         return None
-    return Decimal(str(cfg.account_size)) - Decimal(str(cfg.trailing_drawdown))
+
+    acct = Decimal(str(cfg.account_size))
+    trailing = Decimal(str(cfg.trailing_drawdown))
+
+    # HWM defaults to account_size (start) when unknown — never higher, so the
+    # floor can only ever be looser than reality, never tighter.
+    hwm = to_decimal(high_water_mark) if high_water_mark is not None else acct
+    if hwm < acct:
+        hwm = acct  # HWM is a high-water mark; clamp paranoia.
+
+    raw_floor = hwm - trailing
+
+    lock_after = Decimal(str(getattr(cfg, "lock_drawdown_after", 0) or 0))
+    if lock_after > 0:
+        cap = acct + lock_after
+        return min(raw_floor, cap)
+    return raw_floor
 
 
-def get_firm_dll_floor(firm: str, account_size: int) -> Optional[Decimal]:
-    """Return the daily-loss-limit floor (account_size - daily_loss_limit)
-    for the given firm/size, or None if firm has no DLL or is unknown."""
-    cfg = _get_account_config(firm, account_size)
-    if cfg is None or not cfg.daily_loss_limit:
-        return None
-    return Decimal(str(cfg.account_size)) - Decimal(str(cfg.daily_loss_limit))
+# NOTE (#398): the former `get_firm_dll_floor()` /
+# `account_size - daily_loss_limit` breach path has been REMOVED from
+# auto-blow. A "daily loss limit" is a per-SESSION loss cap, not an absolute
+# account-balance floor; treating it as a static floor is what false-blew
+# APEX2573690000055 for ~17h (Apex's DLL was wrongly non-zero, but even a
+# CORRECT DLL cannot be evaluated as an absolute floor from a single balance
+# snapshot). Auto-blow now keys on the trailing-DD floor exclusively — the
+# real hard kill condition for every firm we run. The DLL field remains on
+# EOD firm configs as metadata/scoring input.
 
 
 def apply_safety_guards(row: dict, new_balance: Decimal) -> tuple[bool, Optional[str]]:
@@ -240,19 +292,40 @@ def apply_safety_guards(row: dict, new_balance: Decimal) -> tuple[bool, Optional
     return True, None
 
 
-def detect_breach(firm: str, account_size: int, new_balance: Decimal) -> tuple[bool, Optional[str]]:
+# Auto-blow only fires when the balance is below the trailing floor by more
+# than this epsilon. Guards against float/rounding noise tipping a balance
+# exactly at the floor into an irreversible disable.
+BREACH_EPSILON = Decimal("0.01")
+
+
+def detect_breach(
+    firm: str,
+    account_size: int,
+    new_balance: Decimal,
+    high_water_mark: Optional[Decimal] = None,
+) -> tuple[bool, Optional[str]]:
     """Return (breached, reason).
 
-    Breach = balance < trailing-DD floor OR balance < DLL floor.
-    Either is sufficient to mark the account blown (issue #200).
-    """
-    dd_floor = get_firm_drawdown_floor(firm, account_size)
-    if dd_floor is not None and new_balance < dd_floor:
-        return True, f"balance ${new_balance:,.2f} < trailing-DD floor ${dd_floor:,.2f}"
+    #398 hardening: breach = balance < the TRAILING-DD floor (high-water-mark
+    based, lock-capped), consistent with the #387 executor risk gate. The old
+    `account_size - daily_loss_limit` static "DLL floor" path is GONE — it was
+    the false-blow mechanism (see get_firm_drawdown_floor docstring).
 
-    dll_floor = get_firm_dll_floor(firm, account_size)
-    if dll_floor is not None and new_balance < dll_floor:
-        return True, f"balance ${new_balance:,.2f} < DLL floor ${dll_floor:,.2f}"
+    The reason string carries the full breach math (HWM, floor, distance) so a
+    future false-blow is diagnosable from the log/alert in seconds, not hours.
+    """
+    dd_floor = get_firm_drawdown_floor(firm, account_size, high_water_mark)
+    if dd_floor is None:
+        # Unknown firm/size — never auto-blow on math we can't ground.
+        return False, None
+
+    if new_balance < dd_floor - BREACH_EPSILON:
+        hwm = to_decimal(high_water_mark) if high_water_mark is not None else Decimal(str(account_size))
+        distance = new_balance - dd_floor
+        return True, (
+            f"balance ${new_balance:,.2f} < trailing-DD floor ${dd_floor:,.2f} "
+            f"(HWM ${hwm:,.2f}, distance ${distance:,.2f})"
+        )
 
     return False, None
 
@@ -481,7 +554,16 @@ def main() -> int:
 
                     new_balance = to_decimal(row["snap_cash_value"])
 
-                    breached, breach_reason = detect_breach(firm, int(row["account_size"]), new_balance)
+                    # #398: trailing-aware breach — pass the stored high-water
+                    # mark so the floor trails the account's peak (lock-capped),
+                    # matching the #387 executor risk gate. On a falling balance
+                    # (the breach case) the stored HWM is the correct peak since
+                    # the UPDATE only raises it via GREATEST.
+                    hwm = row.get("high_water_mark")
+                    breached, breach_reason = detect_breach(
+                        firm, int(row["account_size"]), new_balance,
+                        high_water_mark=to_decimal(hwm) if hwm is not None else None,
+                    )
                     if breached:
                         outcome, _disabled = handle_breach(session, row, new_balance, breach_reason, args)
                         if outcome == "refused_open":
