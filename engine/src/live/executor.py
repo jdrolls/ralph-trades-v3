@@ -3993,6 +3993,67 @@ class StrategyExecutor:
                     {"id": order_db_id, "price": fill_price, "qty": quantity},
                 )
 
+    def _lookup_broker_fill_time(
+        self, account: str, base_symbol: str, action: str, placed_at,
+    ) -> str:
+        """Issue #409 (Tier 1): return the BROKER's real fill timestamp for this
+        entry, as an ISO string, or "" if no matching execution is found.
+
+        CrossTrade fill detection is poll-based, so `_update_order_fill` otherwise
+        stamps `filled_at = NOW()` at the moment the poll *notices* the fill —
+        inflating the measured `created_at → filled_at` round-trip by the poll
+        lag (~3s), not broker execution time. NinjaTrader pushes the real fill to
+        `nt_executions` (`nt_time`) in ~ms via the ralph-nt-webhook channel. When a
+        matching entry execution exists we stamp its broker time; otherwise the
+        caller falls back to NOW() (current behavior), so this can only improve
+        fidelity, never block a fill.
+
+        Match = account + base instrument + entry side within a window around
+        placed_at. `nt_time` is the BROKER clock and routinely precedes placed_at
+        (the order is dispatched before the fill stamp propagates back), so the
+        lower bound is backed off 120s. `max_positions=1` means at most one matching
+        entry fill exists in the window, so this cannot grab a foreign order's fill.
+        Reusing the exact match shape of `_try_nt_execution_recovery`.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return ""
+        entry_side = "Long" if action == "Buy" else "Short"
+        try:
+            start_t = placed_at - timedelta(seconds=120)
+            end_t = placed_at + timedelta(seconds=120)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT nt_time
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "start_t": start_t,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.nt_time is not None:
+                return row.nt_time.isoformat()
+        except Exception as e:  # noqa: BLE001 — fill-time lookup must never break fill handling
+            log.debug(
+                "broker_fill_time_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return ""
+
     def _update_order_status(self, order_db_id: int, status: str) -> None:
         """Update a live_order status (e.g., Failed, Cancelled)."""
         from sqlalchemy import text
@@ -4289,8 +4350,13 @@ class StrategyExecutor:
                 _detect_elapsed, _fp_tick, _lag_from_placed,
             )
             try:
+                _bft = self._lookup_broker_fill_time(
+                    strategy.broker_account_name, base_symbol,
+                    pending.get("action", ""), pending["placed_at"],
+                )
                 self._update_order_fill(
                     pending["order_db_id"], fill_price=fill_price, quantity=pending["quantity"],
+                    fill_timestamp=_bft,
                 )
                 self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
                 self._create_position(strategy, pending, fill_price)
@@ -4792,11 +4858,18 @@ class StrategyExecutor:
                     "ct_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f",
                     strategy.id, instrument, fill_price,
                 )
-                # Update order status
+                # Update order status — #409: stamp the real broker fill time
+                # (nt_executions.nt_time) instead of NOW() when a matching
+                # execution exists, so filled_at reflects execution, not poll lag.
+                _bft = self._lookup_broker_fill_time(
+                    strategy.broker_account_name, base_symbol,
+                    pending.get("action", ""), pending["placed_at"],
+                )
                 self._update_order_fill(
                     pending["order_db_id"],
                     fill_price=fill_price,
                     quantity=pending["quantity"],
+                    fill_timestamp=_bft,
                 )
                 self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
                 self._create_position(strategy, pending, fill_price)
@@ -4843,10 +4916,15 @@ class StrategyExecutor:
                             "ct_late_fill_detected: strategy_id=%d instrument=%s fill_price=%.4f elapsed=%.1fs",
                             strategy.id, instrument, late_pos.avg_price, elapsed,
                         )
+                        _bft = self._lookup_broker_fill_time(
+                            strategy.broker_account_name, base_symbol,
+                            pending.get("action", ""), pending["placed_at"],
+                        )
                         self._update_order_fill(
                             pending["order_db_id"],
                             fill_price=late_pos.avg_price,
                             quantity=pending["quantity"],
+                            fill_timestamp=_bft,
                         )
                         self._record_fill(
                             pending["order_db_id"], late_pos.avg_price, pending["quantity"],
