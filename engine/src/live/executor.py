@@ -80,6 +80,28 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
 # the literal "SimRalph" prefix; any deviation belongs in the alert path.
 _FWD_TEST_PREFIX = "simralph"
 
+# Issue #352: lower-bound grace for the NT-execution recovery entry search.
+#
+# Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
+# `nt_executions` for the entry fill belonging to a pending order that hit the
+# 60s discard threshold. The naive bound `nt_time >= placed_at` is WRONG:
+# `placed_at` is `datetime.utcnow()` captured AFTER the order is dispatched,
+# while `nt_executions.nt_time` is the BROKER's fill clock — which is routinely
+# a fraction of a second to (observed) up to ~50s EARLIER than placed_at.
+# Measured over 30 days of Discarded-with-matching-NT-fill orders, the skew
+# `nt_time - created_at` ranged -50.3s .. +0.14s (avg -0.7s). With the tight
+# lower bound, the recovery query excluded the very fill it was looking for,
+# returned False, and the order was discarded despite a real, reconciler-
+# matched NT fill — the dominant residual cause behind same-winner forward-test
+# fill divergence (issue #352, persisting after PR #368/#372).
+#
+# 90s comfortably covers the worst observed -50.3s skew with margin. A 7-day
+# collision probe confirmed every Discarded order matched EXACTLY ONE candidate
+# entry fill in [created_at - 90s, created_at + 120s] on the same
+# account+instrument+side (max_positions=1 prevents overlapping same-side
+# entries), so widening the lower bound cannot pull in a foreign order's fill.
+NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
+
 
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
@@ -4386,6 +4408,13 @@ class StrategyExecutor:
             return False
 
         try:
+            # Issue #352: the broker fill clock (nt_time) frequently precedes
+            # placed_at — back off the lower bound by the measured worst-case
+            # skew so the entry fill is not excluded. See
+            # NT_RECOVERY_ENTRY_LOOKBACK_SECONDS for the data behind 90s.
+            search_start = placed_at - timedelta(
+                seconds=NT_RECOVERY_ENTRY_LOOKBACK_SECONDS
+            )
             search_end = placed_at + timedelta(seconds=120)
             with get_db() as db:
                 entry_row = db.execute(
@@ -4404,7 +4433,7 @@ class StrategyExecutor:
                         "account": account,
                         "instr_like": base_symbol + "%",
                         "side": entry_side,
-                        "start_t": placed_at,
+                        "start_t": search_start,
                         "end_t": search_end,
                     },
                 ).fetchone()
@@ -4557,10 +4586,21 @@ class StrategyExecutor:
             return False
 
         try:
-            # Same 120s entry-search window as `_try_nt_execution_recovery` —
-            # covers the full CT discard threshold (60s) plus latency between
-            # NT fill timestamp and Ralph's discard tick. Wider than 60s on
-            # purpose: nt_time is broker-clock not Ralph-clock.
+            # Issue #352: the entry fill's broker clock (nt_time) routinely
+            # precedes placed_at (placed_at is captured AFTER dispatch; nt_time
+            # is the broker fill stamp). Measured skew over 30d of
+            # Discarded-with-NT-fill orders: -50.3s .. +0.14s. The prior bound
+            # `nt_time >= placed_at` excluded the fill outright, causing the
+            # order to be discarded despite a real, reconciler-matched NT fill
+            # — the residual fill-divergence cause this PR closes. Back the
+            # lower bound off by NT_RECOVERY_ENTRY_LOOKBACK_SECONDS (90s). Upper
+            # bound stays placed_at+120s; nt_time is broker-clock not
+            # Ralph-clock. A 7-day collision probe confirmed exactly one
+            # candidate fill per order in this window (max_positions=1), so the
+            # wider window cannot match a foreign order's fill.
+            search_start = placed_at - timedelta(
+                seconds=NT_RECOVERY_ENTRY_LOOKBACK_SECONDS
+            )
             search_end = placed_at + timedelta(seconds=120)
             with get_db() as db:
                 entry_row = db.execute(
@@ -4579,7 +4619,7 @@ class StrategyExecutor:
                         "account": account,
                         "instr_like": base_symbol + "%",
                         "side": entry_side,
-                        "start_t": placed_at,
+                        "start_t": search_start,
                         "end_t": search_end,
                     },
                 ).fetchone()
