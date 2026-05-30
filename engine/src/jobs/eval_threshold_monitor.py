@@ -50,6 +50,7 @@ import requests
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.core.firm_configs import get_profit_target
 from src.crosstrade.auth import CrossTradeAuth
 from src.crosstrade.client import CrossTradeAPIError, CrossTradeClient
 from src.crosstrade.trading import CrossTradeTrader
@@ -132,6 +133,19 @@ DISABLE_STRATEGY_QUERY = text(
        SET is_enabled = false,
            updated_at = NOW()
      WHERE id = :strategy_id
+    """
+)
+
+# Issue #401: self-heal a NULL profit_target_amount when the (firm, account_size)
+# resolves to a canonical target in firm_configs.py. Scoped to the single row by
+# id AND profit_target_amount IS NULL so we never clobber an operator override.
+BACKFILL_PROFIT_TARGET_QUERY = text(
+    """
+    UPDATE prop_farm_accounts
+       SET profit_target_amount = :target_amount,
+           updated_at = NOW()
+     WHERE id = :account_id
+       AND profit_target_amount IS NULL
     """
 )
 
@@ -547,6 +561,7 @@ def run(args: argparse.Namespace) -> int:
         "checked": 0,
         "skipped_stale": 0,
         "skipped_no_target": 0,
+        "backfilled_target": 0,
         "below_target": 0,
         "passed": 0,
         "passed_no_strategies": 0,
@@ -582,25 +597,60 @@ def run(args: argparse.Namespace) -> int:
                 try:
                     target_amount = row.get("profit_target_amount")
                     if target_amount is None:
-                        counters["skipped_no_target"] += 1
-                        log.warning(
-                            "[SKIP-NULL-TARGET] #%s %s (%s)",
-                            account_id,
-                            account_name,
-                            firm,
-                        )
-                        # Issue #340 / M1: dedup to ≤1/day/account so a
-                        # legitimately-NULL row on Tradeify/MFFU/Goat/Blusky/
-                        # Tradeday/BlueGuardian doesn't spam ~96 messages
-                        # per RTH-day. `alert_dedup` already exists for
-                        # exactly this pattern (#224).
-                        if should_send_null_target_warning(account_id, args.no_telegram):
-                            msg = (
-                                f"⚠️ eval_threshold_monitor: {account_name} ({firm}) has "
-                                f"profit_target_amount=NULL — set it via UPDATE prop_farm_accounts."
+                        # Issue #401: accounts deployed via the direct-SQL path
+                        # (FindStrategy / manual atomic 3-row INSERT) skip the
+                        # API auto-populate, so profit_target_amount lands NULL.
+                        # Before skipping, try to derive the canonical target
+                        # from firm_configs.py (single source of truth). If it
+                        # resolves, self-heal the row in place and proceed with
+                        # the eval-pass check — a NULL target must NOT make an
+                        # eval account un-passable (real trading-safety gap).
+                        derived = get_profit_target(firm, int(row["account_size"]))
+                        if derived is not None:
+                            counters["backfilled_target"] += 1
+                            log.warning(
+                                "[BACKFILL-NULL-TARGET] #%s %s (%s) size=%s → %s "
+                                "(deployed via direct-SQL, #401)",
+                                account_id,
+                                account_name,
+                                firm,
+                                row["account_size"],
+                                derived,
                             )
-                            send_telegram(msg, args.no_telegram)
-                        continue
+                            if not args.dry_run:
+                                session.execute(
+                                    BACKFILL_PROFIT_TARGET_QUERY,
+                                    {
+                                        "account_id": account_id,
+                                        "target_amount": derived,
+                                    },
+                                )
+                                session.commit()
+                            target_amount = derived
+                            # fall through to the threshold check below
+                        else:
+                            counters["skipped_no_target"] += 1
+                            log.warning(
+                                "[SKIP-NULL-TARGET] #%s %s (%s) size=%s — no canonical "
+                                "target in firm_configs.py",
+                                account_id,
+                                account_name,
+                                firm,
+                                row["account_size"],
+                            )
+                            # Issue #340 / M1: dedup to ≤1/day/account so a
+                            # genuinely-unknown (firm, size) doesn't spam ~96
+                            # messages per RTH-day. `alert_dedup` already exists
+                            # for exactly this pattern (#224).
+                            if should_send_null_target_warning(account_id, args.no_telegram):
+                                msg = (
+                                    f"⚠️ eval_threshold_monitor: {account_name} ({firm}, "
+                                    f"size={row['account_size']}) has profit_target_amount=NULL "
+                                    f"and no canonical target in firm_configs.py — set it via "
+                                    f"UPDATE prop_farm_accounts."
+                                )
+                                send_telegram(msg, args.no_telegram)
+                            continue
 
                     snap_observed = row["snap_observed_at"]
                     fresh, age_s = snapshot_is_fresh(snap_observed, now_utc)
