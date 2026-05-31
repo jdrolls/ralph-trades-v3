@@ -9,6 +9,30 @@ import { sql } from '../db';
 
 const router = new Hono();
 
+// Epic #405 Phase 0 — funded (PA) ranking source.
+//
+// When the funded-seat picker (FindStrategy / RecommendPA reads this endpoint as
+// its source of truth) selects winners for FUNDED seats it must rank PA-MODE
+// winners (`winner_mode='pa'`, MODE-1 "Survival/Income") by the firm-faithful
+// `winner_firm_scores` table — NOT cross-deploy eval-sprint winners
+// (`winner_mode='eval'`, MODE-0 "Target Reach/Sprint") into funded seats.
+//
+// The non-apex branch of /api/categories/firm already ranks by winner_firm_scores
+// (wfs.pa_score), but historically applied NO winner_mode filter, so eval-mode
+// winners leaked into the funded leaderboard (verified 2026-05-31: bulenox phase=pa
+// surfaced 1,957 eval-mode winners alongside 4,270 pa-mode, and the top categories
+// were ranked by eval-mode winners). This flag gates the fix:
+//   firm_table (default) → filter funded (phase='pa') ranking to winner_mode='pa'
+//   legacy               → prior behavior (no winner_mode filter) for rollback
+//
+// Apex is intentionally excluded: winner_firm_scores has zero apex rows by design
+// (Apex is the native discovery target, scored by apex_potential_score), so the
+// apex branch is unaffected by this flag.
+const FUNDED_RANKING_MODE =
+  (process.env.RALPH_FUNDED_RANKING ?? 'firm_table') === 'legacy'
+    ? 'legacy'
+    : 'firm_table';
+
 router.get('/api/leaderboard', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
@@ -568,6 +592,14 @@ router.get('/api/categories/firm/:firm', async (c) => {
   const passRateCol = phase === 'pa' ? sql`wfs.pa_survival_rate` : sql`wfs.eval_pass_rate`;
   const daysCol = sql`wfs.eval_avg_days`;
 
+  // Epic #405 Phase 0 — funded seats rank pa-mode winners only (see FUNDED_RANKING_MODE).
+  // Activates ONLY for the funded (PA) phase under the default firm_table mode; the
+  // eval phase and the legacy rollback mode are unchanged (empty fragment).
+  const winnerModeFilter =
+    phase === 'pa' && FUNDED_RANKING_MODE === 'firm_table'
+      ? sql`AND w.winner_mode = 'pa'`
+      : sql``;
+
   const sortExprMap: Record<string, ReturnType<typeof sql>> = {
     'score': sql`MAX(${scoreCol})`,
     'pass_rate': sql`AVG(${passRateCol})`,
@@ -598,6 +630,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
       WHERE wfs.firm = ${firm}
         AND wfs.account_size = 50000
         AND w.status IN ('discovered', 'validated')
+        ${winnerModeFilter}
       GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
       HAVING MAX(${scoreCol}) > 0
       ORDER BY ${sortExpr} ${sortOrder} NULLS LAST
@@ -613,6 +646,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
         WHERE wfs.firm = ${firm}
           AND wfs.account_size = 50000
           AND w.status IN ('discovered', 'validated')
+          ${winnerModeFilter}
         GROUP BY w.strategy_type_id, w.instrument_id, r.base_timeframe
         HAVING MAX(${scoreCol}) > 0
       ) sub
