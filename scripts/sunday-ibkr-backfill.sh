@@ -100,6 +100,15 @@ Finished: ${END_TS}
 Log: ${LOG_FILE}"
 else
     echo "$END_TS Backfill FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    # Issue #427: ALSO emit the failure + last log lines to stderr so the systemd
+    # journal (journalctl --user -u ralph-sunday-ibkr-backfill) shows WHY directly,
+    # instead of recording only a bare `status=1/FAILURE` with the cause buried in
+    # the shared, interleaved $LOG_FILE.
+    {
+        echo "ralph-sunday-ibkr-backfill FAILED exit=$EXIT_CODE at $END_TS (started $START_TS)"
+        echo "--- last 20 lines of $LOG_FILE ---"
+        tail -n 20 "$LOG_FILE" 2>/dev/null || echo "(unable to read log)"
+    } >&2
     # Include last 20 lines of the log so the operator can see WHY without SSHing.
     # Escape HTML-special characters because the log routinely contains things like
     # `<Future ...>`, `<Contract ...>`, and `<stdin>` from Python tracebacks — Telegram
