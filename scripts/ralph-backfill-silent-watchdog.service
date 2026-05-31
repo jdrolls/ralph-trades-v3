@@ -4,11 +4,17 @@ After=network.target
 
 [Service]
 Type=oneshot
-# PR #229 review HIGH #3: pin user explicitly. Without `User=`, system-mode
-# installs run as root and the script's $HOME-based state file lands at
-# /root/.ralph-state, creating dual state files vs the user-mode install
-# at /home/administrator/.ralph-state. Pinning prevents that divergence.
-User=administrator
+# NOTE (issue #427): NO `User=` directive. This unit is installed in the
+# `--user` systemd manager (~/.config/systemd/user/), where `User=` is illegal:
+# a user manager cannot change uid/gid and fails the supplementary-groups
+# syscall, producing `status=216/GROUP` ("Failed to determine supplementary
+# groups: Operation not permitted") on every fire. The earlier `User=administrator`
+# (added under PR #229 for a hypothetical *system*-mode install) silently broke
+# the watchdog daily from May 2026 — the thing meant to catch a silent backfill
+# failure was itself silently failing. The sibling daily/sunday units correctly
+# omit `User=`; matching them. State-file divergence (the original concern) is
+# moot under `--user`: $HOME is already /home/administrator, so the state file
+# lands at /home/administrator/.ralph-state regardless.
 WorkingDirectory=/home/administrator/live/ralph-trades-v3
 EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/backfill_silent_watchdog.sh
