@@ -186,7 +186,19 @@ interface RefreshSummary {
   enrollments: EnrollmentResult[];
   rotations: RotationResult[];
   graduations: GraduationDelta[];
+  /**
+   * SYSTEMIC failures only — drive a non-zero (FAILED) exit code. Examples: the
+   * whole pipeline aborted, a mass-disable blast-radius guard tripped, or a
+   * real-account-link guard fired. A non-empty `errors[]` MUST fail the cron.
+   */
   errors: string[];
+  /**
+   * NON-FATAL, per-row / per-firm skips — one bad bench row or firm logged and
+   * skipped so the rest of the refresh still runs. A non-empty `rowErrors[]`
+   * MUST NOT fail the cron (issue: 2026-05-31 exit 5 where one overflowing row
+   * aborted the entire run). Surfaced to stderr + Telegram digest for visibility.
+   */
+  rowErrors: string[];
   bypassCount: number;
 }
 
@@ -197,6 +209,7 @@ interface DigestPayload {
   rotations: RotationResult[];
   bypassCount: number;
   windowStart: string;
+  rowErrors: string[];
 }
 
 // Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
@@ -591,11 +604,26 @@ function clampSurvivalFactor(v: number): number {
 }
 
 /**
- * PRD §8.4 — forward_score is identity. Overshoots above 1.5 are real signal, do NOT clamp.
- * This function exists so the call site reads symmetrically with clampSurvivalFactor.
+ * The `forward_score_pa` / `forward_score_eval` columns are `NUMERIC(6,3)` on dora,
+ * so the largest value either column can physically store is ±999.999. A forward
+ * score that exceeds this range throws `numeric field overflow` on the UPDATE,
+ * which (pre-fix) aborted the entire bench-refresh cron from a single bad row
+ * (2026-05-31 exit 5, bench_row id=95). The score is `expectancy_ratio *
+ * survival_factor`, and `expectancy_ratio = sim_expectancy / backtest_expectancy`;
+ * a tiny `backtest_expectancy_per_trade` denominator (row 95 = 0.7377) against a
+ * large sim P&L can inflate the ratio past 1000.
+ */
+const FORWARD_SCORE_DB_BOUND = 999.999; // matches NUMERIC(6,3) on forward_test_bench
+
+/**
+ * PRD §8.4 — forward_score is identity in spirit (overshoots above 1.5 are real
+ * signal, so we do NOT clamp at 1.5). But we MUST clamp to the column's physical
+ * NUMERIC(6,3) range so the UPDATE never overflows. Inf/NaN coalesce to 0.
  */
 function clampForwardScore(v: number): number {
   if (!Number.isFinite(v)) return 0;
+  if (v > FORWARD_SCORE_DB_BOUND) return FORWARD_SCORE_DB_BOUND;
+  if (v < -FORWARD_SCORE_DB_BOUND) return -FORWARD_SCORE_DB_BOUND;
   return v;
 }
 
@@ -644,6 +672,29 @@ async function makeClient(): Promise<Sql> {
   }
 
   return postgres(cs, { max: 5, idle_timeout: 10, connect_timeout: 10 });
+}
+
+/**
+ * pushRowError — record a NON-FATAL per-row / per-firm skip into `summary.rowErrors`,
+ * UNLESS the underlying error is a safety-guard trip (mass-disable blast-radius or
+ * real-account link). Those MUST remain SYSTEMIC/fatal even when they happen to be
+ * caught inside a per-firm loop — they are intentional refusals, not transient row
+ * noise, and the whole run should fail loud rather than silently proceed.
+ *
+ * Issue 2026-05-31: one bench row that overflowed its NUMERIC(6,3) column threw
+ * `numeric field overflow`, landed in `summary.errors`, and the `errors.length > 0
+ * → exit 5` rule aborted the entire daily refresh. This split makes row-level noise
+ * non-fatal while keeping the #375 / real-account guards fatal.
+ */
+function pushRowError(summary: RefreshSummary, context: string, e: unknown): void {
+  const err = e as Error;
+  if (err instanceof MassDisableGuardError || err instanceof RealAccountLinkError) {
+    // Safety-guard refusal — keep it fatal (drives non-zero exit / FAILED Telegram).
+    summary.errors.push(`${context}: ${err.message}`);
+    return;
+  }
+  // Per-row / per-firm transient failure — log + skip, do NOT fail the cron.
+  summary.rowErrors.push(`${context}: ${err.message}`);
 }
 
 // ============================================================================
@@ -922,8 +973,14 @@ async function emitTelegramAlert(html: string): Promise<void> {
 }
 
 async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
-  // PRD §7.3 step 7: silent on zero activity.
-  if (payload.graduations.length + payload.retirements.length + payload.enrollments.length + payload.rotations.length === 0) {
+  // PRD §7.3 step 7: silent on zero activity AND zero row-skips. We DO surface a
+  // digest when there are non-fatal row skips (e.g. an overflowing/transient row)
+  // even with no graduations/etc. — silence on skipped rows would hide a real
+  // problem (the 2026-05-31 overflow would have gone unseen post-fix otherwise).
+  const activity =
+    payload.graduations.length + payload.retirements.length +
+    payload.enrollments.length + payload.rotations.length;
+  if (activity === 0 && payload.rowErrors.length === 0) {
     return;
   }
   const lines: string[] = [];
@@ -934,6 +991,15 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   lines.push(`Enrollments: ${payload.enrollments.length}`);
   lines.push(`Rotations: ${payload.rotations.length}`);
   lines.push(`Bypasses (last 7d): ${payload.bypassCount}`);
+  if (payload.rowErrors.length > 0) {
+    lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
+    for (const re of payload.rowErrors.slice(0, 5)) {
+      lines.push(`  • ${re}`);
+    }
+    if (payload.rowErrors.length > 5) {
+      lines.push(`  • …and ${payload.rowErrors.length - 5} more`);
+    }
+  }
   await postTelegram(lines.join('\n'));
 }
 
@@ -957,6 +1023,7 @@ function appendLearning(summary: RefreshSummary): void {
         rotations: summary.rotations.length,
         graduations: summary.graduations.length,
         errors: summary.errors.length,
+        rowErrors: summary.rowErrors.length,
         bypass: summary.bypassCount,
       },
       retirements: summary.retirements,
@@ -964,6 +1031,7 @@ function appendLearning(summary: RefreshSummary): void {
       enrollments: summary.enrollments,
       rotations: summary.rotations,
       errors: summary.errors,
+      rowErrors: summary.rowErrors,
     };
     appendFileSync(path, JSON.stringify(record) + '\n');
   } catch (e) {
@@ -1027,7 +1095,8 @@ async function runUpdate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
       // read for score stability — and the LEARN step expects deltas, not jitter.
       const flat = await assertFlatMaster(sql, row.sim_account_id);
       if (flat.deferred) {
-        summary.errors.push(`update deferred bench_row=${row.id}: ${flat.reason}`);
+        // Benign skip (master not flat) — non-fatal, must not fail the cron.
+        summary.rowErrors.push(`update deferred bench_row=${row.id}: ${flat.reason}`);
         continue;
       }
 
@@ -1079,7 +1148,9 @@ async function runUpdate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
         WHERE id = ${row.id}
       `;
     } catch (e) {
-      summary.errors.push(`update bench_row=${row.id}: ${(e as Error).message}`);
+      // One bad row must NOT abort the whole refresh (e.g. a residual overflow or
+      // transient DB error). Log + skip; guard trips still route to fatal `errors`.
+      pushRowError(summary, `update bench_row=${row.id}`, e);
     }
   }
 }
@@ -1257,7 +1328,7 @@ async function retirePredicate(
       summary.retirements.push({ bench_row_id: r.bench_row_id, reason, was_graduated: r.was_graduated });
     }
   } catch (e) {
-    summary.errors.push(`retire(${reason}): ${(e as Error).message}`);
+    pushRowError(summary, `retire(${reason})`, e);
   }
 }
 
@@ -2176,7 +2247,7 @@ async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
     try {
       await rotateFirm(sql, opts, summary, cfg);
     } catch (e) {
-      summary.errors.push(`rotate(${cfg.firm}): ${(e as Error).message}`);
+      pushRowError(summary, `rotate(${cfg.firm})`, e);
     }
   }
 }
@@ -2295,7 +2366,7 @@ async function graduatePhase(
       summary.graduations.push({ bench_row_id: r.bench_row_id, phase });
     }
   } catch (e) {
-    summary.errors.push(`graduate(${phase}): ${(e as Error).message}`);
+    pushRowError(summary, `graduate(${phase})`, e);
   }
 }
 
@@ -2456,6 +2527,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       rotations: summary.rotations,
       bypassCount: summary.bypassCount,
       windowStart: summary.startedAt,
+      rowErrors: summary.rowErrors,
     });
   }
 
@@ -2482,6 +2554,13 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
   s.finishedAt = new Date().toISOString();
   if (!opts.dryRun) appendLearning(s);
   if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
+  for (const rowErr of s.rowErrors) {
+    process.stderr.write(`refresh_bench: row-skip (non-fatal): ${rowErr}\n`);
+  }
+  for (const errMsg of s.errors) {
+    process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
+  }
+  // Exit code driven by SYSTEMIC errors only; per-row skips are non-fatal.
   return s.errors.length > 0 ? 5 : 0;
 }
 
@@ -2498,6 +2577,7 @@ function freshSummary(opts: CliOptions): RefreshSummary {
     rotations: [],
     graduations: [],
     errors: [],
+    rowErrors: [],
     bypassCount: 0,
   };
 }
@@ -2558,13 +2638,17 @@ async function main(): Promise<number> {
     } else if (opts.command === 'full') {
       const s = await runFull(sql, opts);
       if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
+      // Non-fatal per-row/per-firm skips: surface for visibility but do NOT fail
+      // the cron. One overflowing bench row aborting the whole daily refresh was
+      // the 2026-05-31 exit-5 regression this split fixes.
+      for (const rowErr of s.rowErrors) {
+        process.stderr.write(`refresh_bench: row-skip (non-fatal): ${rowErr}\n`);
+      }
       if (s.errors.length > 0) {
-        // Always emit errors to stderr — without this, --emit-telegram cron path
-        // (no --json) loses every error from s.errors[] except via the silent
-        // exit code 5 that the wrapper turns into a generic FAILED Telegram with
-        // no context. Found 2026-05-16: dora cron exit 5 / cron silent because
-        // postgres auth failure inside runFull was caught into s.errors[] but
-        // never printed. Cron's wrapper FAILED Telegram now carries real context.
+        // SYSTEMIC failures only — emit to stderr so the cron wrapper's FAILED
+        // Telegram carries real context (not a contextless exit 5). Found
+        // 2026-05-16: postgres auth failure inside runFull was caught into
+        // s.errors[] but never printed.
         for (const errMsg of s.errors) {
           process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
         }

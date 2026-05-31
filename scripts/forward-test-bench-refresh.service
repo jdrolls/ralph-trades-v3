@@ -11,6 +11,10 @@ WorkingDirectory=/home/administrator/live/ralph-trades-v3
 # the leading `-` prefix would have made systemd ignore the missing env file
 # and let the wrapper start without TELEGRAM_BOT_TOKEN, producing silent runs.
 EnvironmentFile=/home/administrator/live/ralph-trades-v3/.env
+# Second env file (#399 pattern, PR #435): the wrapper's reconcile_sim_accounts.ts
+# pre-step needs CROSSTRADE_SECRET_KEY, which lives in engine/.env (NOT root .env).
+# No leading `-` — if engine/.env is missing we want to fail loud, same as root .env.
+EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
 # Wrapper script applies gotcha #81 pattern (EXIT_CODE=0; cmd || EXIT_CODE=$?)
 # so a non-zero exit from refresh_bench.ts produces a FAILED Telegram alert
 # (ISC-51 of design ISA — silent cron failure is the worst mode).
