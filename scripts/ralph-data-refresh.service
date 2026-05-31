@@ -5,9 +5,20 @@ After=network.target postgresql.service
 [Service]
 Type=oneshot
 WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# issue #399: EnvironmentFile was MISSING here while every sibling job-service
+# (ralph-eval-threshold-monitor, ralph-firm-score, ralph-fill-parity-check, …)
+# carries it. Without it TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID are unset and the
+# job's silent-failure alerts (issues #371/#399) degrade to telegram_skipped —
+# which is exactly how the 0-bars condition went unnoticed 2026-05-22 → 05-28.
+# PYTHONPATH stays explicit since it isn't in .env. EnvironmentFile uses no
+# leading `-`, so the unit fails loudly if .env is missing rather than running
+# half-configured.
 Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.data_refresh --backfill-days 1
 TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=default.target

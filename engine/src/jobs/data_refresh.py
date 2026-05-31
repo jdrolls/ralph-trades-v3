@@ -13,11 +13,26 @@ Silent-failure prevention (issue #371):
   no_bars_returned for every symbol previously still incremented success.
 - If a cycle returns 0 bars across ALL symbols, a Telegram alert is posted
   with HTTP status-code branching (see feedback_curl_silent_telegram_failure.md).
+
+Loud-failure pipeline (issue #399 — gotcha #81 class):
+- A STARTING Telegram line fires at the top of every run so future silence is
+  itself diagnostic: the unit either reports STARTING then OK/FAILED, or it
+  never ran at all — and those two states are now distinguishable.
+- main() returns a NON-ZERO exit code when the cycle is degenerate (no bars
+  written across the whole set, or every instrument failed). The systemd unit
+  is Type=oneshot, so a zero exit was previously logged as status=0/SUCCESS
+  even when the job wrote no data for days — the timer's "last result" stayed
+  green while winner_firm_scores rotted (April-stale). A non-zero exit makes
+  the unit FAILED and surfaces in `systemctl --user status`.
+- The service unit MUST carry EnvironmentFile=.../engine/.env (issue #399) or
+  TELEGRAM_* is unset and every alert here degrades to telegram_skipped — which
+  is exactly how the #371 zero-bars alert was silent on dora 2026-05-29/30.
 """
 
 import asyncio
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timedelta
 
@@ -137,6 +152,14 @@ async def run_daily_refresh(
         len(instrument_ids), backfill_days, start_date.isoformat(),
     )
 
+    # STARTING line (issue #399, gotcha #81): emit BEFORE the work so that an
+    # absence of any STARTING/OK/FAILED message for a given day is itself
+    # diagnostic — it means the unit never ran, not that it ran and stayed quiet.
+    send_telegram_alert(
+        f"⏳ data_refresh STARTING: {len(instrument_ids)} instruments, "
+        f"backfill_days={backfill_days}"
+    )
+
     for symbol in instrument_ids:
         bars_before = _bars_in_cache(fetcher, symbol)
         try:
@@ -185,6 +208,15 @@ async def run_daily_refresh(
 
     duration_s = round(time.monotonic() - cycle_start, 2)
 
+    # A cycle is "degenerate" (issue #371 + #399) when it had work to do but
+    # produced no usable data: either not a single bar was written across the
+    # whole instrument set, or every single instrument errored out. Either way
+    # anything consuming the parquet cache will eat stale data, so the run must
+    # NOT be reported as a success.
+    degenerate = bool(instrument_ids) and (
+        total_written == 0 or len(failed) == len(instrument_ids)
+    )
+
     summary = {
         "total": len(instrument_ids),
         "success": len(succeeded),
@@ -194,6 +226,7 @@ async def run_daily_refresh(
         "failed_instruments": failed,
         "total_bars_written": total_written,
         "duration_s": duration_s,
+        "degenerate": degenerate,
         "results": results,
         "timestamp": datetime.utcnow().isoformat(),
     }
@@ -205,20 +238,27 @@ async def run_daily_refresh(
         summary["failed"], summary["total_bars_written"], duration_s,
     )
 
-    # Silent-failure alarm (issue #371): if NOT A SINGLE BAR was written
-    # across the entire instrument set, the refresh cycle is degenerate
-    # regardless of how many "success" buckets the old logic would have
-    # incremented. Anything consuming the parquet cache will eat stale data.
-    if instrument_ids and total_written == 0:
+    if degenerate:
+        # Silent-failure alarm (issue #371 + #399): the refresh cycle is
+        # degenerate. Emit a LOUD FAILED line. The non-zero exit lives in
+        # main() so systemd (Type=oneshot) marks the unit FAILED, not green.
         msg = (
-            f"🚨 data_refresh: cycle returned 0 bars across all "
-            f"{len(instrument_ids)} symbols.\n"
+            f"🚨 data_refresh FAILED: 0 usable bars across "
+            f"{len(instrument_ids)} symbols "
+            f"(no_bars={len(no_bars)}, failed={len(failed)}).\n"
             f"   duration: {duration_s}s\n"
             f"   action: investigate Tradovate API connectivity or "
-            f"symbol-mapping (issue #371)"
+            f"symbol-mapping (issues #371, #399)"
         )
         log.error("data_refresh_zero_bars_alert: %s", msg.replace("\n", " | "))
         send_telegram_alert(msg)
+    else:
+        # OK line (issue #399): completes the STARTING/OK/FAILED lifecycle so a
+        # healthy run is positively attested, not merely inferred from silence.
+        send_telegram_alert(
+            f"✅ data_refresh OK: {len(succeeded)}/{len(instrument_ids)} "
+            f"instruments, {total_written} bars written, {duration_s}s"
+        )
 
     return summary
 
@@ -232,8 +272,17 @@ async def run_backfill(days: int = 365, instruments: list[str] | None = None) ->
     return await run_daily_refresh(backfill_days=days, instruments=instruments)
 
 
-def main():
-    """CLI entry point for the data refresh job."""
+def main() -> int:
+    """CLI entry point for the data refresh job.
+
+    Returns a process exit code (issue #399):
+      0 — at least one bar was written and the cycle was not degenerate.
+      1 — degenerate cycle (0 usable bars, or every instrument errored), OR an
+          uncaught exception aborted the run. Because the systemd unit is
+          Type=oneshot, this non-zero code is what flips the unit to FAILED and
+          makes the failure visible in `systemctl --user status` instead of a
+          silent green "last result".
+    """
     import argparse
 
     parser = argparse.ArgumentParser(description="Ralph V4 Data Refresh")
@@ -251,12 +300,20 @@ def main():
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
-    result = asyncio.run(
-        run_daily_refresh(
-            backfill_days=args.backfill_days,
-            instruments=args.instruments,
+    try:
+        result = asyncio.run(
+            run_daily_refresh(
+                backfill_days=args.backfill_days,
+                instruments=args.instruments,
+            )
         )
-    )
+    except Exception as exc:
+        # A fatal exception (Tradovate auth down, DB unreachable, etc.) must be
+        # LOUD, not a swallowed traceback that systemd might still treat oddly.
+        log.exception("data_refresh_fatal: %s", exc)
+        send_telegram_alert(f"🚨 data_refresh FAILED (fatal): {exc}")
+        return 1
+
     print(
         f"Refresh complete: {result['success']}/{result['total']} instruments "
         f"({result['total_bars_written']} bars written; "
@@ -267,6 +324,8 @@ def main():
     if result["failed_instruments"]:
         print(f"Failed: {result['failed_instruments']}")
 
+    return 1 if result.get("degenerate") else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
