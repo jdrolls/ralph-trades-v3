@@ -6,23 +6,26 @@ Compares today's live trades against what the backtester would have produced
 for the same time window and parameters. Detects execution divergence early.
 
 Checks:
-1. Signal alignment — signal array length matches 1m data length
-2. R:R sanity — TP/SL ratio above breakeven threshold
-3. Trade frequency — live trade count vs expected from backtest signal density
-4. Win rate — live win rate vs backtest win rate for same period
-5. HTF bar adequacy — enough bars for HTF EMA warmup
+1. Signal alignment - signal array length matches 1m data length
+2. R:R sanity - TP/SL ratio above breakeven threshold
+3. Trade frequency - live trade count vs expected from backtest signal density
+4. Win rate - live win rate vs backtest win rate for same period
+5. HTF bar adequacy - enough bars for HTF EMA warmup
 
 Sends results via Telegram. Designed to run as a daily cron job.
 
 Usage:
   cd ~/live/ralph-trades-v3/engine
   python ../scripts/daily_live_vs_backtest.py [--days 1] [--no-telegram]
+       [--eval-window-days 120] [--soft-budget-secs 1500]
 """
 
 import sys
 import os
 import argparse
 import json
+import time
+import traceback
 import requests
 from datetime import datetime, timedelta, timezone
 
@@ -33,7 +36,7 @@ import numpy as np
 from sqlalchemy import text
 
 from src.database.connection import get_db
-from src.data.loader import DataLoader
+from src.data.loader import DataLoader, resample_to_timeframe
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
 from src.core.apex import ApexPhaseSimulator
@@ -43,6 +46,44 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+
+# Issue #425: bound the eval data window. The fidelity check only compares
+# *recent* live trades against what the backtester would have produced over the
+# same window plus enough warmup for HTF EMA. Loading + resampling the full
+# ~1244-day / ~867k-bar 1m history for every enabled strategy is what pushed the
+# unit past systemd's 1800s start-timeout (SIGTERM, no report ever produced).
+#
+# 120 days of 1m bars is ample for: signal-density comparison, signal alignment,
+# and HTF EMA warmup at the largest timeframe we trade (60m EMA period x 3
+# buffer ~ a few thousand 1m bars). Override via --eval-window-days; 0 disables.
+DEFAULT_EVAL_WINDOW_DAYS = 120
+
+# Soft internal time budget. systemd's TimeoutStartSec is the hard ceiling that
+# SIGTERMs us; this soft budget lets us stop *gracefully* before that, emit a
+# partial report, and fire a Telegram warning rather than dying silently
+# (gotcha #81 - silence must never be the failure mode). Override via
+# --soft-budget-secs; keep comfortably below TimeoutStartSec in the unit.
+DEFAULT_SOFT_BUDGET_SECS = 1500
+
+
+def _bound_df_window(df: pd.DataFrame, window_days: int) -> pd.DataFrame:
+    """Tail-slice a 1m DataFrame to the most recent `window_days` of data.
+
+    Bounding the 1m frame *before* resampling is the single biggest runtime win:
+    every downstream resample_to_timeframe()/generate_signals() call then
+    operates on a few thousand bars instead of ~867k. `window_days <= 0` means
+    "no bound" (full history) for callers that explicitly want it.
+    """
+    if df is None or df.empty or window_days <= 0:
+        return df
+    cutoff = df.index[-1] - pd.Timedelta(days=window_days)
+    bounded = df.loc[df.index >= cutoff]
+    # Guard against a degenerate slice (e.g. a single trailing bar): if the
+    # bound somehow leaves almost nothing, fall back to full history rather than
+    # produce a meaningless comparison.
+    if len(bounded) < 2:
+        return df
+    return bounded
 
 
 def send_telegram(message: str):
@@ -87,7 +128,8 @@ def _normalize_dt_index(index) -> pd.DatetimeIndex:
     return dt_index
 
 
-def _load_strategy_data(strategy, params: dict, symbol: str):
+def _load_strategy_data(strategy, params: dict, symbol: str,
+                        window_days: int = DEFAULT_EVAL_WINDOW_DAYS):
     """Load data using the same adapter shape as live audit/backtest comparisons.
 
     Mapping contract: strategies may generate signals on 1m, MTF dict data, or a
@@ -95,6 +137,9 @@ def _load_strategy_data(strategy, params: dict, symbol: str):
     actual entry timestamp, after timezone normalization, exists on the 1m
     timeline. Expected 5m/15m compression is not a bug; only unmappable entry
     timestamps are.
+
+    Issue #425: bound the 1m frame to the recent `window_days` *before*
+    resampling so HTF/MTF resamples operate on a small window, not full history.
     """
     loader = DataLoader()
     base_tf = params.get("base_timeframe", "1m")
@@ -103,18 +148,24 @@ def _load_strategy_data(strategy, params: dict, symbol: str):
     if is_mtf or base_tf != "1m":
         source_tfs = strategy.required_timeframes if is_mtf else [base_tf]
         requested_tfs = list(dict.fromkeys(source_tfs + ["1m"]))
-        data = loader.get_multi_timeframe_data(symbol, requested_tfs)
-        df_1m = data.get("1m", pd.DataFrame())
+        # Load 1m once, bound it, then resample the bounded slice to each TF.
+        df_1m = _bound_df_window(loader.get_data(symbol), window_days)
+        if df_1m.empty:
+            data = {tf: pd.DataFrame() for tf in requested_tfs}
+        else:
+            data = {tf: (df_1m if tf == "1m" else resample_to_timeframe(df_1m, tf))
+                    for tf in requested_tfs}
         if not is_mtf and base_tf != "1m":
             data = data.get(base_tf, pd.DataFrame())
     else:
-        df_1m = loader.get_data(symbol)
+        df_1m = _bound_df_window(loader.get_data(symbol), window_days)
         data = df_1m
 
     return data, df_1m
 
 
-def check_signal_alignment(strategy_id: str, params: dict, instrument_id: str = None) -> dict:
+def check_signal_alignment(strategy_id: str, params: dict, instrument_id: str = None,
+                           window_days: int = DEFAULT_EVAL_WINDOW_DAYS) -> dict:
     """Check that generated entry signal timestamps map back to the 1m timeline."""
     strategy = get_strategy(strategy_id)
     symbol = (instrument_id or params.get("instrument_id") or "").split(".")[0]
@@ -138,7 +189,7 @@ def check_signal_alignment(strategy_id: str, params: dict, instrument_id: str = 
         return result
 
     try:
-        data, df_1m = _load_strategy_data(strategy, params_copy, symbol)
+        data, df_1m = _load_strategy_data(strategy, params_copy, symbol, window_days=window_days)
         result["data_len"] = len(df_1m)
 
         if df_1m.empty:
@@ -236,7 +287,8 @@ def check_htf_bar_adequacy(strategy_id: str, params: dict) -> dict:
     return result
 
 
-def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback_end: datetime) -> dict:
+def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback_end: datetime,
+                      window_days: int = DEFAULT_EVAL_WINDOW_DAYS) -> dict:
     """Evaluate a single live strategy against backtest expectations."""
     sid = strategy_row["id"]
     strategy_type = strategy_row["strategy_type"]
@@ -253,7 +305,8 @@ def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback
     }
 
     # 1. Signal alignment check
-    alignment = check_signal_alignment(strategy_row["strategy_type_id"], params, instrument_id)
+    alignment = check_signal_alignment(strategy_row["strategy_type_id"], params, instrument_id,
+                                       window_days=window_days)
     if not alignment["aligned"]:
         if alignment.get("issue_type") == "misalignment":
             report["issues"].append(f"SIGNAL MISALIGNMENT: {alignment['issue']}")
@@ -351,10 +404,15 @@ def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback
 
         if is_mtf or base_tf != "1m":
             tfs = list(set((strategy.required_timeframes if is_mtf else [base_tf]) + ["1m"]))
-            data = loader.get_multi_timeframe_data(symbol, tfs)
-            df_1m = data.get("1m", pd.DataFrame())
+            # Issue #425: bound 1m before resampling (see _bound_df_window).
+            df_1m = _bound_df_window(loader.get_data(symbol), window_days)
+            if df_1m.empty:
+                data = {tf: pd.DataFrame() for tf in tfs}
+            else:
+                data = {tf: (df_1m if tf == "1m" else resample_to_timeframe(df_1m, tf))
+                        for tf in tfs}
         else:
-            df_1m = loader.get_data(symbol)
+            df_1m = _bound_df_window(loader.get_data(symbol), window_days)
             data = df_1m
 
         if not df_1m.empty:
@@ -380,19 +438,25 @@ def evaluate_strategy(db, strategy_row: dict, lookback_start: datetime, lookback
     return report
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Daily live vs backtest evaluation")
-    parser.add_argument("--days", type=int, default=1, help="Days to look back (default: 1)")
-    parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram notification")
-    args = parser.parse_args()
+def run_eval(args) -> dict:
+    """Run the full evaluation and return a status dict.
 
+    Returns: {"evaluated", "total", "partial", "reports", "lookback_start",
+              "budget_overrun"}. Raises only on genuinely unexpected errors,
+    which main() catches and turns into a FAILED Telegram alert.
+    """
     now = datetime.now()
     lookback_end = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     lookback_start = lookback_end - timedelta(days=args.days)
 
     print(f"Daily Live vs Backtest Evaluation")
     print(f"Period: {lookback_start.strftime('%Y-%m-%d')} to {lookback_end.strftime('%Y-%m-%d')}")
+    print(f"Eval window: {args.eval_window_days}d | soft budget: {args.soft_budget_secs}s")
     print(f"{'='*70}")
+
+    start_clock = time.monotonic()
+    all_reports = []
+    budget_overrun = False
 
     with get_db() as db:
         # Load enabled strategies
@@ -420,56 +484,133 @@ def main():
                 "total_pnl": float(row[7] or 0),
             })
 
-        if not strategies:
+        total = len(strategies)
+        if total == 0:
             print("No enabled strategies found")
-            return
+            return {"evaluated": 0, "total": 0, "partial": False, "reports": [],
+                    "lookback_start": lookback_start, "budget_overrun": False}
 
-        all_reports = []
         for strat in strategies:
+            # Soft time budget (gotcha #81): stop gracefully BEFORE systemd's hard
+            # SIGTERM so we still emit a partial report + a Telegram warning.
+            elapsed = time.monotonic() - start_clock
+            if args.soft_budget_secs > 0 and elapsed > args.soft_budget_secs:
+                budget_overrun = True
+                print(f"\n[SOFT BUDGET EXCEEDED at {elapsed:.0f}s after "
+                      f"{len(all_reports)}/{total} strategies - emitting partial report]")
+                break
+
             print(f"\n--- #{strat['id']} {strat['strategy_type']} {strat['instrument_id']} ---")
-            report = evaluate_strategy(db, strat, lookback_start, lookback_end)
+            report = evaluate_strategy(db, strat, lookback_start, lookback_end,
+                                       window_days=args.eval_window_days)
             all_reports.append(report)
 
             for item in report["issues"]:
-                print(f"  \u274c ISSUE: {item}")
+                print(f"  ❌ ISSUE: {item}")
             for item in report["warnings"]:
-                print(f"  \u26a0\ufe0f  WARN: {item}")
+                print(f"  ⚠️  WARN: {item}")
             for item in report["ok"]:
-                print(f"  \u2705 {item}")
+                print(f"  ✅ {item}")
 
-    # Build Telegram message
+    partial = budget_overrun or (len(all_reports) < total)
+    return {
+        "evaluated": len(all_reports),
+        "total": total,
+        "partial": partial,
+        "reports": all_reports,
+        "lookback_start": lookback_start,
+        "budget_overrun": budget_overrun,
+    }
+
+
+def build_report_message(status: dict) -> str:
+    """Render the per-strategy fidelity report into a Telegram HTML message."""
+    all_reports = status["reports"]
+    lookback_start = status["lookback_start"]
+
     has_issues = any(r["issues"] for r in all_reports)
     has_warnings = any(r["warnings"] for r in all_reports)
 
-    if has_issues:
-        header = "\u26d4 Ralph Live — Execution Issues Detected"
+    if status["partial"]:
+        header = "⚠️ Ralph Live-Eval - PARTIAL (time budget)"
+    elif has_issues:
+        header = "⛔ Ralph Live - Execution Issues Detected"
     elif has_warnings:
-        header = "\u26a0\ufe0f Ralph Live — Warnings"
+        header = "⚠️ Ralph Live - Warnings"
     else:
-        header = "\u2705 Ralph Live — All Strategies OK"
+        header = "✅ Ralph Live - All Strategies OK"
 
-    lines = [f"<b>{header}</b>", f"Period: {lookback_start.strftime('%Y-%m-%d')}", ""]
+    lines = [f"<b>{header}</b>", f"Period: {lookback_start.strftime('%Y-%m-%d')}"]
+    if status["partial"]:
+        lines.append(f"Evaluated {status['evaluated']}/{status['total']} strategies "
+                     f"before soft budget - RE-RUN / RAISE BUDGET")
+    lines.append("")
 
     for r in all_reports:
         lines.append(f"<b>{r['name']}</b>")
         for item in r["issues"]:
-            lines.append(f"  \u274c {item}")
+            lines.append(f"  ❌ {item}")
         for item in r["warnings"]:
-            lines.append(f"  \u26a0\ufe0f {item}")
+            lines.append(f"  ⚠️ {item}")
         if not r["issues"] and not r["warnings"]:
             # Just show trade summary
             trade_lines = [x for x in r["ok"] if "Traded" in x or "No trades" in x]
             for item in trade_lines:
-                lines.append(f"  \u2705 {item}")
+                lines.append(f"  ✅ {item}")
         lines.append("")
 
-    message = "\n".join(lines)
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Daily live vs backtest evaluation")
+    parser.add_argument("--days", type=int, default=1, help="Days to look back (default: 1)")
+    parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram notification")
+    parser.add_argument("--eval-window-days", type=int, default=DEFAULT_EVAL_WINDOW_DAYS,
+                        help=f"Bound loaded data to the most recent N days "
+                             f"(default: {DEFAULT_EVAL_WINDOW_DAYS}; 0 = full history)")
+    parser.add_argument("--soft-budget-secs", type=int, default=DEFAULT_SOFT_BUDGET_SECS,
+                        help=f"Soft time budget; emit a partial report + Telegram warning "
+                             f"if exceeded (default: {DEFAULT_SOFT_BUDGET_SECS}; 0 = no budget)")
+    args = parser.parse_args()
+
+    send_alert = not args.no_telegram
+
+    # Gotcha #81: announce STARTING so a future hang/SIGTERM is diagnosable by the
+    # ABSENCE of an OK/FAILED follow-up rather than total silence.
+    if send_alert:
+        send_telegram("⏳ <b>Ralph Live-Eval</b> - STARTING "
+                      f"(--days {args.days}, window {args.eval_window_days}d)")
+
+    try:
+        status = run_eval(args)
+    except Exception as e:
+        # Any unexpected failure must be LOUD, not silent.
+        print(f"\n[FATAL] live-eval crashed: {e}")
+        traceback.print_exc()
+        if send_alert:
+            send_telegram("⛔ <b>Ralph Live-Eval</b> - FAILED\n"
+                          f"Crashed before producing a report:\n<code>{str(e)[:300]}</code>")
+        sys.exit(1)
+
+    message = build_report_message(status)
     print(f"\n{'='*70}")
     print(message)
 
-    if not args.no_telegram:
+    if send_alert:
         send_telegram(message)
+        # Explicit OK/FAILED tail line so the run's terminal state is unambiguous.
+        if status["partial"]:
+            send_telegram("⚠️ <b>Ralph Live-Eval</b> - FAILED (partial, soft budget hit)\n"
+                          f"Only {status['evaluated']}/{status['total']} strategies evaluated.")
+        else:
+            send_telegram(f"✅ <b>Ralph Live-Eval</b> - OK "
+                          f"({status['evaluated']}/{status['total']} strategies)")
         print("\n[Telegram notification sent]")
+
+    # Exit non-zero on a partial run so systemd/cron records the degradation.
+    if status["partial"]:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
