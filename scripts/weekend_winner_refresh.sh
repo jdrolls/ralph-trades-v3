@@ -182,25 +182,51 @@ log ""
 log "─── Step 3: Bulk Winner Refresh ───────────────────────────────────────"
 
 WORKERS=${WEEKEND_REFRESH_WORKERS:-14}
-log "Starting bulk refresh with $WORKERS parallel workers"
+
+# V4.1.16 (issue #426): the internal `timeout` is the ONLY ceiling (systemd
+# TimeoutStartSec=0). Empirically the full ~9.4k-winner rescore committed 7,040
+# winners in the 10h budget (~11.7/min across 14 workers) before exit 124 —
+# ~13.5h is needed for the whole set under v6.0.0 Databento full-history.
+# Default to 14h with headroom; override via env without editing the unit.
+# Workers commit per-winner, so a partial run is NOT lost: the next weekly run's
+# `--stale-days` filter skips winners scored since, so coverage compounds.
+REFRESH_TIMEOUT=${WEEKEND_REFRESH_TIMEOUT:-50400}   # 14h (was 36000 = 10h)
+log "Starting bulk refresh with $WORKERS parallel workers (timeout ${REFRESH_TIMEOUT}s)"
 
 REFRESH_START=$(date +%s)
 REFRESH_LOG="$ENGINE_DIR/weekend_refresh_output.log"
 
-if timeout 36000 python3 "$SCRIPT_DIR/bulk_refresh_winners.py" \
+# gotcha #81 family: capture the REAL exit code of `timeout` explicitly via
+# PIPESTATUS[0]. The prior `if <pipeline>; else REFRESH_EXIT=$?` form happened to
+# report 124 correctly ONLY because `set -o pipefail` is active and $? was read
+# with no intervening command — both fragile preconditions. PIPESTATUS[0] is
+# unambiguous regardless of pipefail or future refactors, and lets us branch
+# success / timeout(124) / other-failure with a step-named alert for each.
+timeout "$REFRESH_TIMEOUT" python3 "$SCRIPT_DIR/bulk_refresh_winners.py" \
     --all \
     --workers "$WORKERS" \
     --trigger weekly \
-    2>&1 | tee "$REFRESH_LOG" | tail -300 >> "$WORK_LOG"; then
-    REFRESH_END=$(date +%s)
-    REFRESH_MIN=$(( (REFRESH_END - REFRESH_START) / 60 ))
+    2>&1 | tee "$REFRESH_LOG" | tail -300 >> "$WORK_LOG"
+REFRESH_EXIT=${PIPESTATUS[0]}
+
+REFRESH_END=$(date +%s)
+REFRESH_MIN=$(( (REFRESH_END - REFRESH_START) / 60 ))
+
+if [[ "$REFRESH_EXIT" -eq 0 ]]; then
     log "Bulk refresh completed in ${REFRESH_MIN} minutes"
+elif [[ "$REFRESH_EXIT" -eq 124 ]]; then
+    log "ERROR: Step 3 Bulk Winner Refresh TIMED OUT after ${REFRESH_MIN} min (exit 124)"
+    send_telegram "❌ <b>Weekend Refresh: Step 3 (Bulk Winner Refresh) TIMED OUT</b>
+Exit 124 after ${REFRESH_MIN} min (budget ${REFRESH_TIMEOUT}s).
+Partial scores were committed per-winner; next weekly run resumes the rest.
+Raise <code>WEEKEND_REFRESH_TIMEOUT</code> if this recurs. Engine restart via EXIT trap."
+    exit 124
 else
-    REFRESH_EXIT=$?
-    log "ERROR: Bulk refresh failed or timed out (exit $REFRESH_EXIT)"
-    send_telegram "⚠ <b>Weekend Refresh: Bulk refresh FAILED</b> (exit $REFRESH_EXIT)
-Engine will still be restarted by EXIT trap."
-    exit 1
+    log "ERROR: Step 3 Bulk Winner Refresh FAILED after ${REFRESH_MIN} min (exit $REFRESH_EXIT)"
+    send_telegram "❌ <b>Weekend Refresh: Step 3 (Bulk Winner Refresh) FAILED</b>
+Exit ${REFRESH_EXIT} after ${REFRESH_MIN} min.
+Engine restart via EXIT trap."
+    exit "$REFRESH_EXIT"
 fi
 
 # ═══════════════════════════════════════════════════════════════════════════
