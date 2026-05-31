@@ -63,7 +63,18 @@ for _s in (sys.stdout, sys.stderr):
 # IB Gateway connection
 IB_HOST = "127.0.0.1"
 IB_PORT = 4001
-IB_CLIENT_ID = 50  # Unique client ID for backfill (avoid conflict with executor=10)
+IB_CLIENT_ID = 50  # Base client ID for backfill (avoid conflict with executor=10)
+
+# Issue #427: candidate client IDs tried in order on a "clientId already in use"
+# collision (IBKR Error 326). The base id (50) can wedge when a prior backfill
+# crashed mid-session or IBKR's daily gateway restart left the slot registered
+# "in use" — the exact failure class the live executor (clientId 10) already
+# auto-recovers from in ibkr_feed.py (incident 2026-04-10). Before #427 the
+# backfill retried the SAME wedged id forever and burned the full 30-min
+# wait_for_gateway cap, then exited 1 with the error buried in a shared log
+# (May 22 + May 29 daily failures). Rotating across a small reserved band lets
+# the job reclaim a fresh slot instead of trapping itself.
+IB_CLIENT_ID_CANDIDATES = [IB_CLIENT_ID, 51, 52, 53, 54]
 
 # IBKR rate limit: max 60 historical data requests per 10 minutes
 # We add a small delay between requests to stay safe
@@ -185,6 +196,56 @@ def get_base_symbol(instrument_id: str) -> str:
     return instrument_id.split(".")[0].upper()
 
 
+def _is_client_id_collision(exc: Exception) -> bool:
+    """True if an exception looks like IBKR Error 326 (clientId already in use).
+
+    ib_async surfaces this as a generic connect failure (often a TimeoutError
+    after the peer closes the socket), so we match on the human-readable text
+    rather than an exception type. Conservative: any "client id"/"326" mention
+    is treated as a collision worth rotating away from. Issue #427.
+    """
+    text = str(exc).lower()
+    return "326" in text or "client id is already in use" in text or "already in use" in text
+
+
+async def connect_ib(ib: IB, *, timeout: int) -> int | None:
+    """Connect `ib` to the gateway, rotating clientId on collision (issue #427).
+
+    Tries each id in IB_CLIENT_ID_CANDIDATES in order. On a clientId-collision
+    failure (Error 326), disconnects cleanly — so we never leave a half-open
+    socket that wedges the NEXT attempt — and moves to the next candidate. On a
+    non-collision failure (gateway genuinely down / not yet up), bails after the
+    first candidate so the caller's outer wait/retry loop owns the backoff.
+
+    Returns the clientId that connected, or None if all candidates failed.
+    """
+    last_exc: Exception | None = None
+    for client_id in IB_CLIENT_ID_CANDIDATES:
+        try:
+            await ib.connectAsync(IB_HOST, IB_PORT, clientId=client_id, timeout=timeout)
+            log.info(f"IB Gateway connected with clientId {client_id} (server v{ib.client.serverVersion()})")
+            return client_id
+        except Exception as e:  # noqa: BLE001 - ib_async raises bare Exception subtypes
+            last_exc = e
+            # ALWAYS disconnect on failure: a partial connect (TCP up, login
+            # done, then Error 326) leaves a half-open socket that re-wedges the
+            # clientId for the next attempt. This is the core #427 leak fix.
+            try:
+                ib.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            if _is_client_id_collision(e):
+                log.warning(f"clientId {client_id} already in use — rotating to next candidate")
+                continue
+            # Not a collision: the gateway is down/unreachable. Rotating won't
+            # help; let the caller's wait loop handle backoff + retry.
+            log.debug(f"connect attempt with clientId {client_id} failed (non-collision): {e}")
+            break
+    if last_exc is not None:
+        log.debug(f"connect_ib exhausted candidates; last error: {last_exc}")
+    return None
+
+
 async def wait_for_gateway(max_wait_minutes: int | None = None) -> bool:
     """Wait for IB Gateway to become available.
 
@@ -194,6 +255,12 @@ async def wait_for_gateway(max_wait_minutes: int | None = None) -> bool:
     in the systemd EnvironmentFile gives the Gateway login flow more slack without
     requiring a code change. The explicit `max_wait_minutes` argument still wins if
     a caller passes one, so unit tests are unaffected.
+
+    Issue #427: each probe uses a FRESH IB() and connect_ib(), which disconnects
+    cleanly on every failure path and rotates clientId on an Error-326 collision.
+    The old code reused one IB() and retried the same wedged clientId for the
+    full cap, which is exactly how the May 22/29 daily runs burned 30 min then
+    exited 1 with the error buried in the shared log.
     """
     if max_wait_minutes is None:
         try:
@@ -203,16 +270,15 @@ async def wait_for_gateway(max_wait_minutes: int | None = None) -> bool:
             max_wait_minutes = 30
     log.info(f"Waiting for IB Gateway on {IB_HOST}:{IB_PORT} (max {max_wait_minutes} min)...")
     start = time.time()
-    ib = IB()
 
     while (time.time() - start) < max_wait_minutes * 60:
-        try:
-            await ib.connectAsync(IB_HOST, IB_PORT, clientId=IB_CLIENT_ID, timeout=5)
-            log.info(f"IB Gateway connected! Server version: {ib.client.serverVersion()}")
+        ib = IB()
+        client_id = await connect_ib(ib, timeout=5)
+        if client_id is not None:
             ib.disconnect()
+            log.info(f"IB Gateway available (probed with clientId {client_id}).")
             return True
-        except Exception:
-            pass
+        # connect_ib already disconnected on every failure path.
         await asyncio.sleep(30)
 
     log.error(f"IB Gateway not available after {max_wait_minutes} minutes")
@@ -459,15 +525,21 @@ async def run_backfill(
         if not available:
             return {"success": False, "error": "IB Gateway not available"}
 
-    # Connect to IB Gateway
+    # Connect to IB Gateway. Issue #427: use connect_ib() so the data session
+    # rotates clientId on a wedged-slot collision exactly like the wait probe —
+    # otherwise the probe could succeed on a rotated id while this connect still
+    # tried the wedged base id and failed.
     ib = IB()
-    try:
-        await ib.connectAsync(IB_HOST, IB_PORT, clientId=IB_CLIENT_ID, timeout=10)
-    except Exception as e:
-        log.error(f"Cannot connect to IB Gateway: {e}")
-        return {"success": False, "error": str(e)}
+    client_id = await connect_ib(ib, timeout=10)
+    if client_id is None:
+        msg = (
+            "Cannot connect to IB Gateway: all clientId candidates "
+            f"{IB_CLIENT_ID_CANDIDATES} failed (gateway down or all slots wedged)"
+        )
+        log.error(msg)
+        return {"success": False, "error": msg}
 
-    log.info(f"Connected to IB Gateway (server v{ib.client.serverVersion()})")
+    log.info(f"Connected to IB Gateway with clientId {client_id} (server v{ib.client.serverVersion()})")
 
     # Determine which instruments to backfill
     if instruments:
