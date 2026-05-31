@@ -87,7 +87,28 @@ class TradovateDataFetcher:
 
         bars = data.get("bars", [])
         if not bars:
-            log.warning("no_bars_returned: symbol=%s", contract_symbol)
+            # Surface the upstream getchart error instead of swallowing it
+            # (issue #371). /md/getchart returns HTTP 200 with NO `bars` key and
+            # an `errorCode`/`mode` body when the account lacks a market-data
+            # entitlement for REST historical pulls — e.g.
+            # {"errorCode": "OperationNotSupported", "mode": "None"} when the
+            # Tradovate login carries only a TRIAL TradingView plugin and no
+            # market-data subscription. Logging just "no_bars_returned" hid this
+            # root cause for weeks; emit the actual error so the next operator
+            # sees OperationNotSupported / mode=None directly.
+            error_code = data.get("errorCode")
+            mode = data.get("mode")
+            if error_code or mode:
+                log.warning(
+                    "no_bars_returned: symbol=%s errorCode=%s mode=%s "
+                    "(getchart returned an error body, not bars — likely a "
+                    "market-data entitlement issue; see issue #371)",
+                    contract_symbol,
+                    error_code,
+                    mode,
+                )
+            else:
+                log.warning("no_bars_returned: symbol=%s", contract_symbol)
             return pd.DataFrame()
 
         df = self._parse_bars(bars)
