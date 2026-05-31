@@ -17,9 +17,19 @@ Environment=POSTGRES_DB=ralph
 Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
 EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/daily_live_vs_backtest.py --days 1
-# 120s was too tight — script iterates ~80 live strategies (~10-15s each)
-# and was SIGTERM'd mid-run after the auth fix landed (issue #183).
-TimeoutStartSec=1800
+# Timeout history:
+#   120s  — too tight; SIGTERM'd mid-run after the auth fix (issue #183).
+#   1800s — still SIGTERM'd after the v6.0.0 Databento history-depth increase
+#           pushed full-history load+resample x N strategies past 30 min,
+#           so no fidelity report was ever produced (issue #425).
+# Fix (issue #425): the script now bounds the eval data window
+# (--eval-window-days, default 120) and enforces an internal soft time budget
+# (--soft-budget-secs, default 1500) that emits a partial report + Telegram
+# warning and exits BEFORE this hard ceiling. TimeoutStartSec is raised to
+# 5400s purely as a safety margin above that soft budget — under normal
+# operation the bounded window finishes in a few minutes and the script exits
+# on its own well before either limit.
+TimeoutStartSec=5400
 StandardOutput=journal
 StandardError=journal
 
