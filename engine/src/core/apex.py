@@ -1495,8 +1495,12 @@ APEX_V4_ACCOUNTS = {
     ),
 }
 
-# Suspended instruments (Apex 4.0 — metals banned)
-APEX_V4_SUSPENDED = {"GC", "MGC", "SI", "SIL", "HG", "PL", "PA"}
+# Suspended instruments (Apex 4.0).
+# 2026-06-01: Apex re-enabled GOLD and SILVER (mini + micro) per the 2026-05 Bonus Vault
+# announcement ("METALS ARE BACK: Gold and Silver are available... Mini and Micro!").
+# So GC/MGC (gold) and SI/SIL (silver) are un-suspended. Copper (HG), platinum (PL), and
+# palladium (PA) are NOT named in the announcement and remain suspended until confirmed.
+APEX_V4_SUSPENDED = {"HG", "PL", "PA"}
 
 
 @njit(cache=True)
