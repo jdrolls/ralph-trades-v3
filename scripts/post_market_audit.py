@@ -600,25 +600,24 @@ def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bo
 def parse_executor_logs(ssh_date_str, target_date=None):
     """Parse today's executor logs for gate/dedup/rejection events.
 
-    This runs on the VPS where the script is executed, so the log file is local.
+    This runs on the VPS where the script is executed, so the journal is local.
     Also extracts per-strategy IDs for emergency_disabled and daily_loss_limit events.
 
     Issue #322 MEDIUM 1 — UTC log-grep drift:
-      Pre-fix, this function ran `grep ssh_date_str log_file`, matching
+      Pre-fix, this function matched only `ssh_date_str`, matching
       lines whose UTC timestamp substring contained the audit date. Signals
       emitted between 21:00-23:59 MT on `target_date` are UTC-stamped with
       the NEXT calendar day and were silently missed.
 
-      Post-fix, when `target_date` is provided we compute the MT-bounded
-      UTC range and grep BOTH candidate UTC dates (current + next), then
-      Python-filter each line precisely against the UTC range. Backwards-
-      compatible: callers passing only `ssh_date_str` fall back to the
-      legacy single-date grep.
+      Post-fix, the log source is the systemd journal (`journalctl -u
+      ralph-live -o cat`, since ralph-live logs to journal not a file as of
+      2026-04-18 — issue #447). When `target_date` is provided we bound the
+      journalctl window to the MT-business-day UTC range via `@epoch` args,
+      then Python-filter each line precisely against the UTC range.
+      Backwards-compatible: callers passing only `ssh_date_str` fall back to
+      a `--since today` journalctl window.
     """
     import subprocess
-    log_file = os.path.expanduser("~/live/ralph-trades-v3/engine/live-executor.log")
-    if not os.path.exists(log_file):
-        return {}
 
     patterns = {
         "risk_block_breakdown": [],
@@ -654,6 +653,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # downstream gate refused them).
         "signal_emit_by_strategy": defaultdict(int),
         "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
+        "_log_source_empty": False,
     }
 
     # Issue #322 MEDIUM 1 — compute MT-bounded UTC range so signals emitted
@@ -662,42 +662,103 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     if target_date is not None:
         utc_start, utc_end = _mt_business_day_utc_range(target_date)
 
-    try:
-        if utc_start is not None and utc_end is not None:
-            # Grep BOTH candidate UTC dates that the MT business day can
-            # straddle, then Python-filter each line precisely against the
-            # UTC range. egrep's `|` alternation keeps the I/O bound the same
-            # as the legacy single-date grep but admits the second date.
-            utc_start_date_str = utc_start.strftime("%Y-%m-%d")
-            utc_end_date_str = utc_end.strftime("%Y-%m-%d")
-            if utc_start_date_str == utc_end_date_str:
-                grep_pattern = utc_start_date_str
+    candidate_lines = []
+    if utc_start is not None and utc_end is not None:
+        start_epoch = int(utc_start.timestamp())
+        end_epoch = int(utc_end.timestamp())
+        try:
+            result = subprocess.run(
+                [
+                    "journalctl",
+                    "-u",
+                    "ralph-live",
+                    "-o",
+                    "cat",
+                    "--since",
+                    f"@{start_epoch}",
+                    "--until",
+                    f"@{end_epoch}",
+                    "--no-pager",
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode == 0:
+                candidate_lines = [
+                    line for line in result.stdout.splitlines()
+                    if _line_within_mt_day(line, utc_start, utc_end)
+                ]
             else:
-                grep_pattern = f"{utc_start_date_str}|{utc_end_date_str}"
-            result = subprocess.run(
-                ["grep", "-E", grep_pattern, log_file],
-                capture_output=True, text=True, timeout=30,
-            )
-            candidate_lines = [
-                line for line in result.stdout.splitlines()
-                if _line_within_mt_day(line, utc_start, utc_end)
-            ]
-        else:
-            # Legacy substring-grep path — kept for callers that haven't been
-            # updated to pass `target_date`. Logs an UTC-drift warning so the
-            # operator sees that the fix is not engaged.
-            result = subprocess.run(
-                ["grep", ssh_date_str, log_file],
-                capture_output=True, text=True, timeout=30,
-            )
-            candidate_lines = result.stdout.splitlines()
+                # Distinguish "journalctl is broken/misconfigured" from a
+                # genuinely quiet day — both otherwise surface as the same
+                # empty freshness-guard marker (issue #447).
+                print(
+                    f"parse_executor_logs: journalctl exited {result.returncode}: "
+                    f"{result.stderr.strip()[:500]} — treating log source as EMPTY "
+                    f"(issue #447)",
+                    file=sys.stderr,
+                )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # OSError covers FileNotFoundError (binary missing) +
+            # PermissionError (journal ACL) + spawn-time errors, so a broken
+            # journalctl routes to the guarded-empty path instead of crashing
+            # the whole audit (issue #447).
             print(
-                "parse_executor_logs: target_date=None — falling back to legacy "
-                "UTC-substring grep. Signals 21:00-23:59 MT may be silently "
-                "missed (issue #322 MEDIUM 1).",
+                f"parse_executor_logs: journalctl spawn failed ({exc}) — "
+                "treating log source as EMPTY (issue #447)",
                 file=sys.stderr,
             )
+            candidate_lines = []
+    else:
+        # Legacy today path — kept for callers that haven't been updated to
+        # pass `target_date`. Logs an UTC-drift warning so the operator sees
+        # that the fix is not engaged.
+        try:
+            result = subprocess.run(
+                [
+                    "journalctl",
+                    "-u",
+                    "ralph-live",
+                    "-o",
+                    "cat",
+                    "--since",
+                    "today",
+                    "--no-pager",
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode == 0:
+                candidate_lines = result.stdout.splitlines()
+            else:
+                print(
+                    f"parse_executor_logs: journalctl exited {result.returncode}: "
+                    f"{result.stderr.strip()[:500]} — treating log source as EMPTY "
+                    f"(issue #447)",
+                    file=sys.stderr,
+                )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(
+                f"parse_executor_logs: journalctl spawn failed ({exc}) — "
+                "treating log source as EMPTY (issue #447)",
+                file=sys.stderr,
+            )
+            candidate_lines = []
+        print(
+            "parse_executor_logs: target_date=None — falling back to legacy "
+            "journalctl `--since today` window. Signals 21:00-23:59 MT may be "
+            "silently missed (issue #322 MEDIUM 1).",
+            file=sys.stderr,
+        )
 
+    if not candidate_lines:
+        print(
+            "parse_executor_logs: journalctl returned 0 lines for the audit window — log-derived telemetry will be empty (issue #447 freshness guard)",
+            file=sys.stderr,
+        )
+        patterns["_log_source_empty"] = True
+    else:
+        patterns["_log_source_empty"] = False
+
+    try:
         for line in candidate_lines:
             if "risk_block_breakdown" in line:
                 patterns["risk_block_breakdown"].append(line)
@@ -2490,6 +2551,9 @@ def main() -> int:
     else:
         csv_skipped = True
         print("AUDIT_CSV_SKIPPED=true")
+
+    if log_info.get("_log_source_empty"):
+        print("AUDIT_LOG_SOURCE_EMPTY=true")
 
     # Per-strategy P&L table
     print(f"\nPER-STRATEGY SUMMARY")
