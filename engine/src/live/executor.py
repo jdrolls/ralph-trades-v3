@@ -5135,9 +5135,21 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 ibkr_close = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
 
-                exit_price, source = self._compute_bracket_exit_price(
-                    strategy, ibkr_close,
+                # Phantom-exit fix (2026-06-02): prefer the broker's REAL exit
+                # fill price (nt_executions) over the bracket/bar-close computation.
+                # Bracketless strategies (e.g. donchian) fall back to ibkr_close
+                # inside _compute_bracket_exit_price; on high-point instruments
+                # (GC: a 27pt intrabar gap x $100 = $2,680 phantom) that tripped
+                # the global daily loss limit. Falls back when no fill exists yet.
+                real_exit = self._lookup_broker_exit_fill_price(
+                    strategy.broker_account_name, base_symbol, strategy.current_position,
                 )
+                if real_exit > 0:
+                    exit_price, source = real_exit, "nt_fill"
+                else:
+                    exit_price, source = self._compute_bracket_exit_price(
+                        strategy, ibkr_close,
+                    )
 
                 log.info(
                     "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.4f source=%s ibkr_close=%.4f",
@@ -5150,6 +5162,57 @@ class StrategyExecutor:
 
         # Update prices for all open positions
         await self._update_position_prices()
+
+    def _lookup_broker_exit_fill_price(
+        self, account: str, base_symbol: str, position_qty: int,
+    ) -> float:
+        """Return the broker's REAL exit fill price from nt_executions for a
+        just-closed position, or 0.0 if none found. Mirrors the #409
+        _lookup_broker_fill_time match shape (account + base instrument + side
+        within a recent window). The CLOSING fill's market-position side is the
+        opposite of the held position: a long (qty>0) closes with a Short-side
+        fill, a short (qty<0) closes with a Long-side fill. Most-recent match
+        wins. Additive + fallback-safe: never raises into the close path.
+        """
+        from datetime import datetime, timedelta, timezone
+        from sqlalchemy import text
+
+        if not account or position_qty == 0:
+            return 0.0
+        exit_side = "Short" if position_qty > 0 else "Long"
+        try:
+            now = datetime.now(timezone.utc)
+            start_t = now - timedelta(seconds=180)
+            end_t = now + timedelta(seconds=30)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time DESC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": exit_side,
+                        "start_t": start_t,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.price is not None:
+                return float(row.price)
+        except Exception as e:  # noqa: BLE001 - must never break close handling
+            log.debug(
+                "broker_exit_fill_price_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return 0.0
 
     def _compute_bracket_exit_price(
         self, strategy: LiveStrategy, ibkr_close: float,
