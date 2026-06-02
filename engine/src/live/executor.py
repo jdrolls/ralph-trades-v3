@@ -401,6 +401,19 @@ class StrategyExecutor:
         # the proper fix. Empty dict between ticks.
         self._bar_export_short_pending: dict[str, tuple[object, int]] = {}
 
+        # issue #448: dark-instrument watchdog state (heartbeat-hosted,
+        # detection-only). get_stale_instruments only checks instruments in the
+        # feed's own _history_complete set, so an instrument that drops out of
+        # the feed entirely (or keeps receiving duplicate bars) goes dark
+        # silently — exactly what happened to MNQ on 2026-06-01, taking 3 live
+        # prop strategies offline with no alert. This watchdog iterates the
+        # ENABLED LIVE strategies instead and flags an instrument whose newest
+        # bar timestamp has stopped advancing during its session window.
+        #   _dark_watch: instrument_id -> (last_seen_newest_bar_ts, monotonic_at_that_ts)
+        self._dark_watch: dict[str, tuple[object, float]] = {}
+        self._dark_watch_active: set[str] = set()  # instruments currently alerted-dark (ack-on-clear)
+        self._dark_watch_last_check: float = 0.0   # monotonic of last watchdog pass (5-min throttle)
+
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
 
@@ -2662,6 +2675,120 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
+
+    async def _check_dark_instruments(self) -> None:
+        """issue #448: heartbeat-hosted dark-instrument watchdog. DETECTION-ONLY.
+
+        For each ENABLED LIVE (non-bench) strategy's instrument, checks whether
+        the newest bar timestamp from md_feed is ADVANCING. If an instrument's
+        newest bar has not advanced for >DARK_THRESHOLD during the strategy's
+        session window (and outside CME maintenance), Telegram-alerts. This is
+        the duplicate-bar / dropped-subscription dark mode that
+        get_stale_instruments (which only iterates the feed's own
+        _history_complete set) silently misses — see MNQ 2026-06-01.
+
+        Passive: never disables a strategy, never touches a position, never
+        resubscribes. The caller wraps this in try/except; it also guards its
+        own md_feed reads so a single bad instrument cannot abort the pass.
+        """
+        now_et = datetime.now(ET)
+        # Skip CME daily maintenance (17:00–18:00 ET) — bars legitimately halt.
+        if now_et.hour == 17:
+            return
+
+        now_mono = _time_mod.monotonic()
+        DARK_THRESHOLD = 600.0  # 10 min with no NEW bar during session = dark
+
+        # instrument_id -> [affected live-strategy display names], only for
+        # enabled non-bench strategies whose trading session is currently active.
+        # Uses SessionConfig.is_active() (the canonical accessor — handles the
+        # overnight wrap and trading-days; GOTCHA #48: LiveStrategy has no
+        # session_start/session_end attrs, the window lives in s.session).
+        watch: dict[str, list[str]] = {}
+        for s in self.strategies:
+            acct = (s.broker_account_name or "").strip().lower()
+            if acct.startswith(_FWD_TEST_PREFIX):
+                continue  # bench / forward-test seat — never alerts (mirrors _should_alert_for_strategy)
+            if not (s.session and s.session.is_active(now_et)):
+                continue  # outside this strategy's session — bars may legitimately lag
+            instr = s.live_instrument_id or s.instrument_id
+            watch.setdefault(instr, []).append(s.winner_name or str(s.id))
+
+        for instr, names in watch.items():
+            try:
+                bars = self.md_feed.get_bars(instr, limit=1)
+            except Exception:
+                bars = None
+            newest = None
+            if bars is not None and not bars.empty:
+                newest = bars.index[-1]
+
+            prev = self._dark_watch.get(instr)
+            advancing = newest is not None and (
+                prev is None or prev[0] is None or newest > prev[0]
+            )
+            if advancing:
+                self._dark_watch[instr] = (newest, now_mono)
+                if instr in self._dark_watch_active:
+                    self._dark_watch_active.discard(instr)
+                    try:
+                        from src.live._alert_dedup import acknowledge
+                        await acknowledge("instrument_dark", instr)
+                    except Exception:
+                        pass
+                continue
+
+            # newest is frozen (or no bars at all) — start/continue the dark clock.
+            if prev is None:
+                self._dark_watch[instr] = (newest, now_mono)
+                continue
+            stall = now_mono - prev[1]
+            if stall >= DARK_THRESHOLD:
+                self._dark_watch_active.add(instr)
+                minutes = int(stall / 60)
+                log.warning(
+                    "instrument_dark_detected: instrument=%s minutes=%d strategies=%s",
+                    instr, minutes, ",".join(names),
+                )
+                await self._notify_instrument_dark(instr, minutes, names)
+
+    async def _notify_instrument_dark(
+        self, instrument: str, minutes_dark: int, strategy_names: list,
+    ) -> None:
+        """issue #448: Telegram alert when a LIVE strategy's instrument has
+        produced no new bar for >threshold during its session. Detection-only.
+        Deduped via _alert_dedup (60-min window keyed on the instrument root) so
+        a persistently-dark instrument re-pages at most hourly; acknowledged on
+        recovery in _check_dark_instruments so a fresh episode is not suppressed.
+        """
+        from src.live._alert_dedup import should_fire
+        root = instrument.split(".")[0]
+        # Dedup subject is the FULL instrument id (consistent with _dark_watch /
+        # _dark_watch_active keys) so a shared root (mini+micro, .v.0/.v.1 rolls)
+        # cannot cross-suppress — code review #448 finding 2.
+        if not await should_fire("instrument_dark", instrument, window_minutes=60):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        names = ", ".join(strategy_names[:6]) or "n/a"
+        msg = (
+            "⚠️ <b>Ralph Instrument Dark</b>\n\n"
+            f"<b>{root}</b> — no new bar for {minutes_dark}m during session\n"
+            f"Live strategies affected: {names}\n"
+            f"Feed may be delivering duplicate bars or dropped the subscription.\n"
+            f"These strategies are NOT trading their backtest edge. Check IBKR lines."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_instrument_dark_failed: %s", str(e))
 
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
         """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
@@ -6625,6 +6752,19 @@ class StrategyExecutor:
                             self._ibkr_alert_sent = False
                 except Exception as e:
                     log.error("ibkr_stuck_check_error: %s", str(e))
+
+                # issue #448: dark-instrument watchdog — DETECTION-ONLY. Throttled
+                # to ~5 min and fully guarded so a watchdog bug can never disrupt
+                # the heartbeat, the resubscribe path, or the trading loop. Catches
+                # the duplicate-bar / dropped-subscription dark mode that
+                # get_stale_instruments (keyed on the feed's own tracked set) misses.
+                try:
+                    _dw_mono = _time_mod.monotonic()
+                    if _dw_mono - self._dark_watch_last_check >= 300:
+                        self._dark_watch_last_check = _dw_mono
+                        await self._check_dark_instruments()
+                except Exception as e:
+                    log.error("dark_watchdog_error: %s", str(e))
 
                 # Watchdog: detect main loop stall
                 if stall_seconds > self._watchdog_stall_limit:
