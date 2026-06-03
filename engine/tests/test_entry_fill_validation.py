@@ -14,7 +14,7 @@ Run in isolation (``pytest tests/test_entry_fill_validation.py``) — these test
 do not stub ``sys.modules`` and resolve real imports under the engine venv.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -201,6 +201,96 @@ async def test_handle_suspect_fill_alerts_once_at_threshold():
     pending = {}
     for _ in range(_FILL_REJECT_ALERT_THRESHOLD + 2):
         await ex._handle_suspect_fill(pending, strategy, "GC.v.0")
-    # Fires exactly once, on the tick that reaches the threshold.
+    # Fires once at the threshold; +2 more rejects do not re-fire until the
+    # %12 cadence — so still exactly one alert across THRESHOLD+2 rejects.
     ex._notify_fill_reject_alert.assert_awaited_once()
     assert pending["fill_reject_count"] == _FILL_REJECT_ALERT_THRESHOLD + 2
+
+
+async def test_handle_suspect_fill_real_position_alerts_immediately():
+    # A confirmed-real unmanaged position is urgent → alert on the FIRST reject
+    # (count==1), not at the transient threshold of 3.
+    ex = _executor()
+    ex._notify_fill_reject_alert = AsyncMock()
+    strategy = _strategy()
+    pending = {}
+    await ex._handle_suspect_fill(pending, strategy, "GC.v.0", position_confirmed_real=True)
+    ex._notify_fill_reject_alert.assert_awaited_once()
+    # position_confirmed_real propagates to the notifier.
+    _, kwargs = ex._notify_fill_reject_alert.await_args
+    assert kwargs.get("position_confirmed_real") is True
+    assert pending["fill_reject_count"] == 1
+
+
+async def test_notify_fill_reject_alert_suppressed_on_forward_test_records_audit():
+    # Forward-test (SimRalph-*) rows suppress the Telegram emit but still write
+    # the audit row — mirrors _notify_rejection_alert (finding [82]).
+    ex = _executor()
+    ex._record_rejection_event = MagicMock()
+    strategy = _strategy()
+    strategy.broker_account_name = "SimRalph-16"  # forward-test prefix
+    await ex._notify_fill_reject_alert(strategy, "GC.v.0", 3)
+    ex._record_rejection_event.assert_called_once()
+    _, kwargs = ex._record_rejection_event.call_args
+    assert kwargs.get("action_taken") == "alert_skipped_forward_test"
+    assert kwargs.get("event_type") == "suspect_fill"
+
+
+# ── regular-poll + late-fill booking-site integration (the 2 untested sites) ──
+
+def _check_fills_executor(positions_side_effect):
+    ex = _executor()
+    ex.md_feed = _mark_feed(4460.0)
+    ct = MagicMock()
+    ct.get_positions = AsyncMock(side_effect=positions_side_effect)
+    ex.ct_trader = ct
+    ex._create_position = MagicMock()
+    ex._record_fill = MagicMock()
+    ex._update_order_fill = MagicMock()
+    ex._lookup_broker_fill_time = MagicMock(return_value="")
+    ex._notify_fill_reject_alert = AsyncMock()
+    ex.strategies = []  # exit-detection loop is a no-op
+    return ex
+
+
+def _check_strategy():
+    s = _strategy()
+    s.session = None  # session gate skipped
+    return s
+
+
+async def test_regular_poll_rejects_suspect_fill_leaves_pending():
+    # Regular _check_fills_crosstrade entry site (~5114): suspect CT avg_price
+    # → not booked, order stays pending.
+    strategy = _check_strategy()
+    pending = _pending(strategy)
+    # get_positions returns a matching position with a suspect price.
+    ex = _check_fills_executor([[SimpleNamespace(instrument="GC", avg_price=4427.40)]])
+    ex._pending_orders = [pending]
+
+    await ex._check_fills_crosstrade()
+
+    ex._create_position.assert_not_called()
+    assert pending in ex._pending_orders
+
+
+async def test_late_fill_rejects_suspect_real_position_leaves_pending_and_alerts():
+    # Late-fill site (~5176): >60s elapsed, no position on first poll, then a
+    # REAL position appears at a suspect price on recheck → not booked, stays
+    # pending, and the confirmed-real alert fires.
+    strategy = _check_strategy()
+    pending = _pending(strategy)
+    pending["placed_at"] = datetime.utcnow() - timedelta(seconds=61)  # elapsed > 60
+    # 1st get_positions: none (no entry yet) → 2nd (recheck): real suspect position.
+    ex = _check_fills_executor(
+        [[], [SimpleNamespace(instrument="GC", avg_price=4427.40)]]
+    )
+    ex._pending_orders = [pending]
+
+    await ex._check_fills_crosstrade()
+
+    ex._create_position.assert_not_called()
+    assert pending in ex._pending_orders
+    ex._notify_fill_reject_alert.assert_awaited_once()
+    _, kwargs = ex._notify_fill_reject_alert.await_args
+    assert kwargs.get("position_confirmed_real") is True

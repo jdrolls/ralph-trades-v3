@@ -4451,10 +4451,13 @@ class StrategyExecutor:
         try:
             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
         except Exception as e:  # noqa: BLE001 — never let validation break dispatch
+            # exc_info so a code bug (AttributeError/TypeError from a future
+            # refactor) is distinguishable from a real feed gap — both fail open,
+            # but only one should be chased. Mirrors the #155 fast-poll handler.
             log.warning(
                 "entry_fill_validate_no_mark: strategy_id=%d instrument=%s error=%s "
                 "— booking unvalidated (#453)",
-                strategy.id, instrument, str(e),
+                strategy.id, instrument, str(e), exc_info=True,
             )
             return True
         if bars is None or bars.empty:
@@ -4488,15 +4491,46 @@ class StrategyExecutor:
         return True
 
     async def _handle_suspect_fill(
-        self, pending: dict, strategy: "LiveStrategy", instrument: str
+        self, pending: dict, strategy: "LiveStrategy", instrument: str,
+        position_confirmed_real: bool = False,
     ) -> None:
         """Issue #453: track repeated suspect-fill rejections for one pending
-        order and fire a Telegram alert once the count crosses the threshold,
-        so a persistently-bad CT avg_price is operator-visible instead of
-        silently re-polling forever. The order is left pending (never booked)."""
+        order and alert. The order is left pending (never booked, never
+        invented).
+
+        ``position_confirmed_real=True`` is passed ONLY from the late-fill site,
+        where CrossTrade has confirmed a REAL open position (>60s elapsed) at a
+        suspect price. That state is urgent: the position exists at the broker
+        but Ralph is NOT exit-managing it (the exit loop skips strategies with a
+        pending order), so the broker-side bracket is the only protection. We
+        therefore alert IMMEDIATELY (count==1) and re-alert on a cadence with a
+        CRITICAL message telling the operator to reconcile/flatten manually. The
+        deeper auto-flatten-vs-book-at-mark decision is tracked as a follow-up.
+
+        For the transient fast-poll / regular-entry sites CrossTrade has only
+        just opened the position, so a bad read is expected to self-heal on the
+        next poll: alert at the threshold, then re-alert on a cadence so a
+        persistently-stuck price is never silenced after a single ping
+        (re-alert fixes the prior `==`-once-then-silent behavior)."""
         count = pending.get("fill_reject_count", 0) + 1
         pending["fill_reject_count"] = count
-        if count == _FILL_REJECT_ALERT_THRESHOLD:
+
+        if position_confirmed_real:
+            if count == 1 or count % 12 == 0:
+                log.error(
+                    "entry_fill_real_position_unmanaged: strategy_id=%d instrument=%s "
+                    "rejections=%d — CT confirms a REAL position at a suspect price, NOT "
+                    "exit-managed by Ralph, reconcile/flatten manually (#453)",
+                    strategy.id, instrument, count,
+                )
+                await self._notify_fill_reject_alert(
+                    strategy, instrument, count, position_confirmed_real=True,
+                )
+            return
+
+        if count == _FILL_REJECT_ALERT_THRESHOLD or (
+            count > _FILL_REJECT_ALERT_THRESHOLD and count % 12 == 0
+        ):
             log.error(
                 "entry_fill_price_repeatedly_rejected: strategy_id=%d instrument=%s "
                 "rejections=%d — CT avg_price still suspect, order left pending (#453)",
@@ -4505,14 +4539,28 @@ class StrategyExecutor:
             await self._notify_fill_reject_alert(strategy, instrument, count)
 
     async def _notify_fill_reject_alert(
-        self, strategy: "LiveStrategy", instrument: str, count: int
+        self, strategy: "LiveStrategy", instrument: str, count: int,
+        position_confirmed_real: bool = False,
     ) -> None:
-        """Issue #453: Telegram alert when an entry fill price is repeatedly
-        rejected as suspect (CT avg_price far from the IBKR mark)."""
+        """Issue #453: Telegram alert + audit row when an entry fill price is
+        rejected as suspect (CT avg_price far from the IBKR mark). Mirrors
+        _notify_rejection_alert, including the _record_rejection_event audit
+        trail on every path (emit, forward-test-suppressed, no-telegram)."""
+        event_type = (
+            "suspect_fill_real_unmanaged" if position_confirmed_real else "suspect_fill"
+        )
         if not _should_alert_for_strategy(strategy):
             log.debug(
                 "telegram_suppressed_forward_test: alert=fill_reject strategy_id=%d account=%s",
                 strategy.id, strategy.broker_account_name,
+            )
+            self._record_rejection_event(
+                event_type=event_type,
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                instrument=instrument,
+                reason=f"fill_reject_count={count}",
+                action_taken="alert_skipped_forward_test",
             )
             return
         from src.config import get_settings
@@ -4520,16 +4568,34 @@ class StrategyExecutor:
         token = settings.telegram_bot_token
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
+            self._record_rejection_event(
+                event_type=event_type,
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                instrument=instrument,
+                reason=f"fill_reject_count={count}",
+                action_taken="alert_skipped_no_telegram",
+            )
             return
         strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
-        msg = (
-            "⚠️ <b>Ralph Suspect Fill Price</b>\n\n"
-            f"Strategy: {strategy_name} (id={strategy.id})\n"
-            f"Instrument: {instrument}\n"
-            f"Rejected polls: {count}\n"
-            "CrossTrade avg_price is far from the IBKR mark — order left "
-            "pending, not booked (#453)"
-        )
+        if position_confirmed_real:
+            msg = (
+                "🚨 <b>Ralph REAL Position Unmanaged</b>\n\n"
+                f"Strategy: {strategy_name} (id={strategy.id})\n"
+                f"Instrument: {instrument}\n"
+                f"Rejected polls: {count}\n"
+                "CrossTrade confirms a REAL open position at a suspect price. Ralph is "
+                "NOT exit-managing it — reconcile or flatten manually (#453)"
+            )
+        else:
+            msg = (
+                "⚠️ <b>Ralph Suspect Fill Price</b>\n\n"
+                f"Strategy: {strategy_name} (id={strategy.id})\n"
+                f"Instrument: {instrument}\n"
+                f"Rejected polls: {count}\n"
+                "CrossTrade avg_price is far from the IBKR mark — order left "
+                "pending, not booked (#453)"
+            )
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         try:
             import httpx
@@ -4537,6 +4603,13 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_fill_reject_alert_failed: %s", str(e))
+        self._record_rejection_event(
+            event_type=event_type,
+            strategy_id=strategy.id,
+            sim_account=strategy.broker_account_name,
+            instrument=instrument,
+            reason=f"fill_reject_count={count}",
+        )
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
         """V4.1.15: Aggressive post-send polling for CrossTrade fill detection.
@@ -5176,7 +5249,14 @@ class StrategyExecutor:
                         if not self._validate_entry_fill_price(
                             strategy, late_pos.avg_price, instrument
                         ):
-                            await self._handle_suspect_fill(pending, strategy, instrument)
+                            # CT confirms a REAL position (>60s elapsed) at a
+                            # suspect price → urgent: alert immediately, leave
+                            # pending (do NOT book a phantom price). See #453
+                            # follow-up for auto-flatten/book-at-mark decision.
+                            await self._handle_suspect_fill(
+                                pending, strategy, instrument,
+                                position_confirmed_real=True,
+                            )
                             continue
                         # Genuine late fill — record at the real CT price, not IBKR.
                         log.info(
