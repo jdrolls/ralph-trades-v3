@@ -386,6 +386,73 @@ def check_dedup_log_for_strategy(strategy_id, log_info):
     return strategy_id in log_info.get("dedup_skip_strategy_ids", set())
 
 
+def detect_direction_flips(bt_entries, live_trades, timing_tolerance_secs):
+    """Genuine direction flips, paired by bar-time rather than list index (#460).
+
+    The bug this replaces: the `abs(bt_count - live_count) <= 2` branch in
+    classify_divergence compared bt_dirs[i] vs live_dirs[i] by list position.
+    One legitimately-skipped BT signal shifts every later live entry by one
+    index, so subsequent same-bar matches get compared against the wrong BT
+    entry and read as a direction flip — over-filing false
+    F_BUG_DIRECTION_MISMATCH (12 false positives on the 2026-06-04 audit).
+
+    Approach:
+      1. Run _map_bt_to_live (mutual-nearest, action-GUARDED) to remove all
+         correctly-paired same-direction signals. Benign single skips (live
+         omits a same-direction BT re-entry, PL-229) and pure data-source
+         drift (CL-209, GC-205) leave the missed BT entry UNMAPPED with no
+         time-coincident unmapped live trade — they produce zero flips.
+      2. A REAL flip leaves both the live trade and the time-coincident BT
+         entry unmapped (the action guard prevents pairing opposite actions).
+         Pair the leftovers by nearest-time, IGNORING action; an
+         opposite-action pair within tolerance is a true flip.
+
+    Returns a list of flip records: each a dict with the unmapped BT signal's
+    tz-naive timestamp + action and the live trade's timestamp + action. The
+    BT timestamp is what the session-open exemption tests (#460) — the SIGNAL
+    that diverged, not live_trades[0].
+    """
+    entries = bt_entries or []
+    _, _, unmapped_bt, unmapped_live = _map_bt_to_live(
+        entries, live_trades, timing_tolerance_secs
+    )
+
+    flips = []
+    used_bt = set()
+    # Stable order so the same input yields the same flip set / count.
+    for j in sorted(unmapped_live):
+        lt = live_trades[j]
+        lt_ts = _ts_naive(lt["opened_at"])
+        lt_action = lt.get("action")
+        best_i, best_dt = None, None
+        for i in unmapped_bt:
+            if i in used_bt:
+                continue
+            # Only an OPPOSITE-action BT signal at the same bar is a flip. A
+            # same-action unmapped BT is a benign missed/extra signal and must
+            # NOT compete for nearest — otherwise, at an exact-distance tie, a
+            # same-action entry could shadow a real opposite-action flip and
+            # silently downgrade it to B_DATA_SOURCE (a false negative on a
+            # money-path audit). Filter to opposite-action candidates up front.
+            if entries[i].get("action") == lt_action:
+                continue
+            bt_ts = _ts_naive(entries[i]["time"])
+            dt = abs((bt_ts - lt_ts).total_seconds())
+            if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
+                best_i, best_dt = i, dt
+        if best_i is not None:
+            used_bt.add(best_i)
+            flips.append(
+                {
+                    "bt_time": _ts_naive(entries[best_i]["time"]),
+                    "bt_action": entries[best_i].get("action"),
+                    "live_time": lt_ts,
+                    "live_action": lt.get("action"),
+                }
+            )
+    return flips
+
+
 def _strategy_id_of(strategy):
     """Extract the strategy ID from the strategy row (SQLAlchemy Row or tuple)."""
     if hasattr(strategy, "id"):
@@ -438,19 +505,38 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     if bt_count == 0 and live_count > 0:
         return "F_BUG_PHANTOM_TRADES", f"{live_count} live trades with 0 BT signals"
 
-    # Check B/F: signal count close but direction mismatch
+    # Check B/F: signal count close — pair by BAR-TIME, not list index (#460).
+    #
+    # The old code compared bt_dirs[i] vs live_dirs[i] positionally. One
+    # legitimately-skipped BT signal (an in-position re-entry live doesn't
+    # take, or an IBKR-vs-parquet data-source miss) shifts every later live
+    # entry by one index, so same-bar matches get compared against the wrong
+    # BT entry and read as a direction flip. detect_direction_flips pairs by
+    # mutual-nearest bar-time and only counts an OPPOSITE-action coincident
+    # pair as a real flip; benign skips/drift produce zero flips.
     if abs(bt_count - live_count) <= 2:
-        # Check direction alignment
-        mismatches = sum(1 for i in range(min(bt_count, live_count)) if bt_dirs[i] != live_dirs[i])
-        if mismatches > 0:
-            # Check if first trade is at session open (data-source divergence)
-            if live_trades and bt_entries:
-                live_first = pd.Timestamp(live_trades[0]["opened_at"])
-                session_open = live_first.replace(hour=13, minute=30, second=0, microsecond=0)
-                if abs((live_first - session_open).total_seconds()) < 1800:  # 30 min of open
-                    return "B_DATA_SOURCE", f"Direction mismatch near session open ({mismatches} mismatches)"
-            return "F_BUG_DIRECTION_MISMATCH", f"{mismatches} direction mismatches mid-session"
-        return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing drift)"
+        flips = detect_direction_flips(bt_entries, live_trades, timing_tolerance_secs)
+        if flips:
+            # Session-open exemption (#460): a flipped SESSION-OPEN signal is
+            # data-source divergence, not an executor bug. Test each flip's
+            # UNMAPPED BT-signal timestamp — NOT live_trades[0], which can land
+            # later in the session precisely when the open signal was the one
+            # that diverged (GC-205 shape).
+            mid_session_flips = [
+                f
+                for f in flips
+                if abs(
+                    (
+                        f["bt_time"]
+                        - f["bt_time"].replace(hour=13, minute=30, second=0, microsecond=0)
+                    ).total_seconds()
+                )
+                >= 1800  # outside 30 min of 13:30 UTC session open
+            ]
+            if not mid_session_flips:
+                return "B_DATA_SOURCE", f"Direction mismatch near session open ({len(flips)} flip(s))"
+            return "F_BUG_DIRECTION_MISMATCH", f"{len(mid_session_flips)} direction mismatch(es) mid-session"
+        return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing/skip drift)"
 
     # Live > BT significantly — distinguish data-source drift from executor bug (#308).
     #
