@@ -4328,6 +4328,52 @@ class StrategyExecutor:
             return (float(ct_price), "ct_suspect")
         return (float(ct_price), "ct")
 
+    async def _notify_suspect_fill_booked(
+        self, strategy: "LiveStrategy", instrument: str, price: float,
+    ) -> None:
+        """Issue #461: a SUSPECT entry price (no NinjaTrader corroboration, deviates
+        from the .v.0 mark) was BOOKED under book-at-fill. The resolver already wrote
+        the ``entry_fill_suspect_no_broker`` audit row; this restores the loud operator
+        Telegram alert that the old leave-pending path provided — so a possibly-corrupt
+        CrossTrade fill (the 2026-06-03 incident class) is still surfaced for manual
+        reconciliation even though we now book + exit-manage it instead of dropping it.
+
+        Mirrors ``_notify_rejection_alert``: forward-test rows are suppressed (Telegram
+        only — the audit row is already persisted by the resolver); the emit is
+        best-effort and never raises into the booking path. Fires once per suspect
+        booking (the order resolves out of _pending_orders after booking, so there is
+        no poll-repeat to rate-limit)."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=suspect_fill_booked strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        msg = (
+            "⚠️ <b>Ralph Suspect Fill BOOKED</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Instrument: {instrument}\n"
+            f"Booked price: {price:.4f}\n"
+            "CrossTrade avg_price deviated from the mark with NO NinjaTrader "
+            "corroboration. Booked + exit-managed (book-at-fill, #461) — verify the "
+            "entry vs NinjaTrader and reconcile if the fill is wrong."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:  # noqa: BLE001 — alert emit must never break the booking path
+            log.warning("telegram_suspect_fill_booked_alert_failed: %s", str(e))
+
     def _update_order_status(self, order_db_id: int, status: str) -> None:
         """Update a live_order status (e.g., Failed, Cancelled)."""
         from sqlalchemy import text
@@ -4672,6 +4718,10 @@ class StrategyExecutor:
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                 self._consecutive_failures[strategy.id] = 0
+                # #461: book-at-fill booked a suspect (uncorroborated) price — page the
+                # operator so a possibly-bad CT fill is reconciled (audit row already written).
+                if fill_source == "ct_suspect":
+                    await self._notify_suspect_fill_booked(strategy, instrument, book_price)
             except Exception as e:
                 # V4.1.30 (issue #155): exc_info=True so the next failure of any kind
                 # in the bracket-fill record path (int() casts, SQL bind errors, etc.)
@@ -5193,6 +5243,9 @@ class StrategyExecutor:
 
                 # Reset failure counter
                 self._consecutive_failures[strategy.id] = 0
+                # #461: page the operator when book-at-fill booked a suspect price.
+                if fill_source == "ct_suspect":
+                    await self._notify_suspect_fill_booked(strategy, instrument, book_price)
                 resolved.append(pending)
 
             else:
@@ -5258,6 +5311,11 @@ class StrategyExecutor:
                         # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                         await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                         self._consecutive_failures[strategy.id] = 0
+                        # #461/#459: a confirmed-REAL late position booked at a suspect
+                        # price is the most urgent case — page the operator (audit row
+                        # already written by the resolver).
+                        if fill_source == "ct_suspect":
+                            await self._notify_suspect_fill_booked(strategy, instrument, book_price)
                         resolved.append(pending)
                     else:
                         # V4.1.18: Before discarding, check nt_executions for a

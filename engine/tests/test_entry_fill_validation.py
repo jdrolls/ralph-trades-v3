@@ -159,6 +159,7 @@ def _fast_poll_executor(avg_price, mark=4460.0, broker_price=0.0):
     ex._update_order_fill = MagicMock()
     ex._lookup_broker_fill_time = MagicMock(return_value="")
     ex._try_save_bracket_order_ids = AsyncMock()
+    ex._notify_suspect_fill_booked = AsyncMock()
     ex._consecutive_failures = {}
     return ex
 
@@ -176,6 +177,8 @@ async def test_fast_poll_books_suspect_ct_price_as_ct_suspect():
     ex._record_fill.assert_called_once_with(1, 4427.40, -1)
     assert pending not in ex._pending_orders
     ex._record_rejection_event.assert_called_once()
+    # #461: a booked suspect fill pages the operator.
+    ex._notify_suspect_fill_booked.assert_awaited_once()
 
 
 @patch("asyncio.sleep", new=AsyncMock())
@@ -190,6 +193,8 @@ async def test_fast_poll_books_broker_price_when_nt_entry_fill_present():
     ex._create_position.assert_called_once_with(strategy, pending, 4430.0)
     ex._record_fill.assert_called_once_with(1, 4430.0, -1)
     assert pending not in ex._pending_orders
+    # Booking the REAL broker price is not suspect — no operator page.
+    ex._notify_suspect_fill_booked.assert_not_awaited()
 
 
 def _check_fills_executor(positions_side_effect, mark=4460.0, broker_price=0.0):
@@ -206,6 +211,7 @@ def _check_fills_executor(positions_side_effect, mark=4460.0, broker_price=0.0):
     ex._try_nt_execution_recovery = MagicMock(return_value=False)
     ex._try_nt_entry_only_recovery = MagicMock(return_value=False)
     ex._mark_order_discarded = MagicMock()
+    ex._notify_suspect_fill_booked = AsyncMock()
     # _check_fills_crosstrade unconditionally ends with _update_position_prices(),
     # which opens a real DB connection. Mock it so the booking-site assertions
     # stay hermetic (mirrors the fast-poll tests, which never reach it).
@@ -226,6 +232,7 @@ async def test_regular_poll_books_suspect_ct_price_and_resolves_pending():
     ex._create_position.assert_called_once_with(strategy, pending, 4427.40)
     assert pending not in ex._pending_orders
     ex._record_rejection_event.assert_called_once()
+    ex._notify_suspect_fill_booked.assert_awaited_once()
 
 
 async def test_late_fill_books_suspect_real_position_instead_of_leaving_pending():
@@ -243,3 +250,5 @@ async def test_late_fill_books_suspect_real_position_instead_of_leaving_pending(
     assert pending not in ex._pending_orders
     ex._mark_order_discarded.assert_not_called()
     ex._record_rejection_event.assert_called_once()
+    # #459: the most-urgent suspect case (confirmed-real late position) pages loudly.
+    ex._notify_suspect_fill_booked.assert_awaited_once()
