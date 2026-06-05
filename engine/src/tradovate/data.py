@@ -87,7 +87,25 @@ class TradovateDataFetcher:
 
         bars = data.get("bars", [])
         if not bars:
-            log.warning("no_bars_returned: symbol=%s", contract_symbol)
+            # Surface the swallowed getchart error fields (issue #371). Tradovate
+            # returns HTTP 200 with an empty `bars` array plus
+            # {"errorCode": "OperationNotSupported", "mode": "None"} when the
+            # authenticated user has no market-data entitlement permitting REST
+            # historical chart pulls. Logging only the generic `no_bars_returned`
+            # hid that root cause for weeks. Log the diagnostic fields when present.
+            error_code = data.get("errorCode")
+            mode = data.get("mode")
+            if error_code or mode:
+                log.warning(
+                    "no_bars_returned: symbol=%s errorCode=%s mode=%s "
+                    "(empty bars with an error payload usually means no REST "
+                    "market-data entitlement — see issue #371)",
+                    contract_symbol,
+                    error_code,
+                    mode,
+                )
+            else:
+                log.warning("no_bars_returned: symbol=%s", contract_symbol)
             return pd.DataFrame()
 
         df = self._parse_bars(bars)

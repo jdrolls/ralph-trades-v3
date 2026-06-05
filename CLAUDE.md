@@ -194,7 +194,7 @@ ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
 ```
 
 **V4.0 Scheduled Jobs:**
-- `ralph-data-refresh.timer` — 23:00 UTC daily (Tradovate data fetch)
+- ~~`ralph-data-refresh.timer`~~ — **RETIRED (issue #371)** — Tradovate REST fetch had no market-data entitlement (0 bars nightly). Bars come from IBKR via `ralph-daily-ibkr-backfill.timer`.
 - `ralph-winner-reeval.timer` — 23:30 UTC daily (winner degradation check)
 - `ralph-live-eval.timer` — 00:30 UTC daily (live vs backtest strategy evaluation)
 - `ralph-schema-snapshot-refresh.timer` — 04:00 UTC Sunday (drift detector for `scripts/__tests__/fixtures/dora_schema_snapshot.txt`; alerts Telegram on drift, issue #263)

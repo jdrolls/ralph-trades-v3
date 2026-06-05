@@ -63,25 +63,38 @@ and will not heal a multi-day hole.
 
 ---
 
-## Deprecated Writer: Tradovate Demo
+## Retired Writer: Tradovate Demo
 
 `engine/src/jobs/data_refresh.py` is the V4.0 Tradovate Demo daily refresh.
 It writes a **different file path** (`<sym>_1m.parquet`, NOT
 `<SYM>_stitched.parquet`) and a different schema. Its Tradovate Demo session
 has been returning 0 bars on every symbol since approximately
-mid-2026-04 — silent no-op.
+mid-2026-04 — the authenticated login is a free TRIAL TradingView plugin with
+**no REST market-data entitlement**, so `/md/getchart` returns HTTP 200 with an
+empty `bars` array plus `{"errorCode": "OperationNotSupported", "mode": "None"}`
+(diagnosed in issue #371). **Nothing consumes `<sym>_1m.parquet`** — the live
+scoring/backtest pipeline reads `<SYM>_stitched.parquet` (IBKR/NinjaTrader).
 
-**Status: DEPRECATED. Do not add new callers.**
+**Status: RETIRED (issue #371, Option A). Do not add new callers.**
 
-The `ralph-data-refresh.timer` cron trigger was disabled by issue #349. The
-Tradovate code path remains in the repo because manual invocations and tests
-may still touch `data_refresh.py`. If you find yourself reaching for it,
-prefer `scripts/ibkr_backfill.py` instead.
+The `ralph-data-refresh.timer` was **disabled and removed** by issue #371 on
+2026-06-05. Earlier notes claiming issue #349 already disabled it were
+inaccurate — the timer was still `enabled`/`active` on dora and firing a
+degenerate (0-bar) cycle nightly, emitting a `🚨 data_refresh FAILED` Telegram
+alert each run. Retirement removes that recurring false alarm. The unit files
+(`scripts/ralph-data-refresh.service`, `scripts/ralph-data-refresh.timer`) are
+deleted from the repo; the operator action on dora is
+`systemctl --user disable --now ralph-data-refresh.timer` plus removing the
+installed unit files.
 
-The deprecation is one-way for now — there is no plan to re-enable the
-Tradovate Demo path. If IBKR ever goes long-term down, the recovery is to
-restore the timer manually and accept the no-op risk while a real fix is
-deployed; do not assume the timer "just works" because the unit file exists.
+The Tradovate `data_refresh.py` code path remains in the repo (manual
+invocations and tests may still touch it; the #371 error-field logging
+improvement landed there), but the scheduled job is gone. Reviving the
+Tradovate path would require a **paid Tradovate market-data subscription** that
+grants REST `getchart` and a trading account attached to the login — a manual
+billing action, not a code change. If IBKR ever goes long-term down, prefer
+`scripts/ibkr_backfill.py` for recovery; do not assume restoring this timer
+"just works."
 
 ---
 
