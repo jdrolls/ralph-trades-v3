@@ -56,6 +56,14 @@ done
 ROUTE=""
 case "\$SQL" in
     *"GROUP BY sim_account_id"*) ROUTE="orphan_prop_check" ;;
+    # issue #446: GATE_8 (silent strategies) + GATE_9 (max_drawdown cliff) both
+    # SELECT ls.role and both contain "is_enabled = TRUE" — so their distinctive
+    # column aliases MUST be matched BEFORE the generic enabled_count route.
+    *"days_since_create"*) ROUTE="silent_strategies" ;;
+    *"AS headroom"*) ROUTE="gate9_cliff" ;;
+    # Gate 7 (issue #223) active-instrument list — distinct from inactive_syms
+    # (active = false). Lets a test stage a clean parquet cache so Gate 7 passes.
+    *"active = true"*) ROUTE="active_instruments" ;;
     *"prop_farm_accounts"*"live_strategies"*) ROUTE="active_followers" ;;
     *"is_enabled = TRUE AND (session_start IS NULL OR session_end IS NULL)"*) ROUTE="null_session" ;;
     *"is_enabled = TRUE AND (last_signal_time IS NULL OR last_signal_time"*) ROUTE="stale_signal" ;;
@@ -70,6 +78,9 @@ esac
 RESP_FILE="\$FIXTURE_DIR/\$ROUTE"
 if [[ -n "\$ROUTE" && -f "\$RESP_FILE" ]]; then
     cat "\$RESP_FILE"
+elif [[ "\$ROUTE" == "silent_strategies" || "\$ROUTE" == "gate9_cliff" ]]; then
+    :    # zero rows — these gates expect an EMPTY result set, not the "0"
+         # sentinel (a literal "0" would be parsed as a bogus 1-field row).
 else
     echo "0"
 fi
@@ -78,13 +89,26 @@ EOF
     chmod +x "$stub_dir/psql"
 
     # Generic no-op stubs that always return success.
-    for cmd in docker ss sudo systemctl pgrep stat; do
+    for cmd in docker ss sudo systemctl pgrep; do
         cat > "$stub_dir/$cmd" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
         chmod +x "$stub_dir/$cmd"
     done
+
+    # stat stub — Gate 7 (issue #223) reads parquet mtime via `stat -c %Y`
+    # (GNU) / `stat -f %m` (BSD). A bare exit-0 stub returns empty → mtime
+    # parses as epoch 0 → every staged parquet reads ~20000 days stale. Echo
+    # the current epoch so a freshly staged cache file reads as fresh. (Only the
+    # stage_parquet_cache tests reach this call; all other tests trip Gate 7's
+    # dir-missing branch first and never stat anything.)
+    cat > "$stub_dir/stat" <<'EOF'
+#!/usr/bin/env bash
+date +%s
+exit 0
+EOF
+    chmod +x "$stub_dir/stat"
 
     # curl stub — content-aware. Default to no-op exit 0 (preserves existing
     # tests). When called with a CT API URL, route by URL substring and emit a
@@ -160,6 +184,12 @@ run_test() {
     #   "prev"    → create dir + drop a Grid CSV dated for prev business day
     #   "stale"   → create dir + drop a Grid CSV dated for 5 business days ago
     local stage_nt_csv="${7:-}"
+    # stage_parquet_cache (issue #223 / Gate 7): "1" → create a fresh parquet
+    # cache ($ENGINE_DIR/data/nt_exports/cache/ES_stitched.parquet) AND seed the
+    # active_instruments fixture so Gate 7's "WHERE active = true" query returns
+    # ES. Lets a pre_market test reach a genuinely clean exit 0 where the only
+    # gate that can fire is the one under test (issue #446 role-tier tests).
+    local stage_parquet_cache="${8:-0}"
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
@@ -228,6 +258,17 @@ EOF
             fi
         fi
         # stage_nt_csv == "empty": dir exists but no CSV files for any date.
+    fi
+
+    # Optionally stage a fresh parquet cache so Gate 7 (issue #223) passes.
+    # Creates $ENGINE_DIR/data/nt_exports/cache + a fresh ES_stitched.parquet
+    # and seeds the active_instruments fixture (Gate 7 reads "WHERE active =
+    # true" → ES). A just-created file has mtime=now → not stale → Gate 7 OK.
+    if [[ "$stage_parquet_cache" == "1" ]]; then
+        local cache_dir="$tmp_dir/engine/data/nt_exports/cache"
+        mkdir -p "$cache_dir"
+        : > "$cache_dir/ES_stitched.parquet"
+        printf '%s\n' "ES" > "$fixture_dir/active_instruments"
     fi
 
     # Override paths via env. Run the COPIED script so its dirname resolves to
@@ -536,6 +577,89 @@ runs_24h=300" \
     2 \
     "Gate 11 OK: 0 active prop accounts" \
     "" \
+    "1"
+
+# ====================================================================
+# issue #446 — GATE_8 / GATE_9 role-tiering (bench → WARNING, live → CRITICAL)
+# These tests stage a CLEAN pre_market environment (daily-bar export + NT Grid
+# CSV + fresh parquet cache) so the ONLY gate that can fire is the one under
+# test. That makes the role-tier behavior literally provable:
+#   bench-only failure → exit 0 (soft WARN, does NOT block) — ISC-6
+#   live  failure      → exit 2 (CRITICAL, sole blocker)    — ISC-7
+# (Earlier tests accept exit=2 because they don't stage Gates 7/10; these do.)
+# ====================================================================
+
+# ---- Test 15: GATE_8 bench silent-strategy → WARNING, no block (exit 0) ----
+run_test \
+    "Gate 8 bench silent-strategy downgrades to WARNING, does NOT block (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=206|SimRalph-17|CL.v.0|orb|NEVER|10|bench" \
+    0 \
+    "Gate 8 WARN: 1 enabled bench .*forward-test.* strategies silent-since-deployment" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Test 16: GATE_8 live silent-strategy → CRITICAL, blocks (exit 2) ----
+# Clean env → GATE_8 is the SOLE critical, so exit 2 is attributable to it.
+run_test \
+    "Gate 8 live silent-strategy stays CRITICAL and blocks (exit 2) (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|NEVER|8|live" \
+    2 \
+    "GATE_8.*silent-since-deployment regression.*role=live" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Test 17: GATE_9 bench at-cliff → WARNING, no block (exit 0) ----
+run_test \
+    "Gate 9 bench at-cliff downgrades to WARNING, does NOT block (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+gate9_cliff=206|SimRalph-17|CL.v.0|orb|-2110|2000|-110|CRITICAL|bench" \
+    0 \
+    "Gate 9 WARN: 1 enabled bench .*forward-test.* strategies at/past max_drawdown cliff" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Test 18: GATE_9 live at-cliff → CRITICAL, blocks (exit 2) ----
+run_test \
+    "Gate 9 live at-cliff stays CRITICAL and blocks (exit 2) (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+gate9_cliff=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|-2050|2000|-50|CRITICAL|live" \
+    2 \
+    "GATE_9.*max_drawdown cliff.*role=live" \
+    "" \
+    "1" \
+    "prev" \
     "1"
 
 # ---- Summary ----
