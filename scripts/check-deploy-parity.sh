@@ -210,9 +210,16 @@ ORIGIN_MAIN_SHA="$(git -C "$REPO_LOCAL" rev-parse origin/main 2>/dev/null || tru
 # --- Mac primary working-tree state ---
 MAC_HEAD_SHA="$(git -C "$REPO_LOCAL" rev-parse HEAD 2>/dev/null || true)"
 [[ -z "$MAC_HEAD_SHA" ]] && MAC_HEAD_SHA="head_unresolved"
-# Tracked-dirty only (exclude untracked `??`). `|| true` neutralizes BOTH the
-# grep-no-match exit 1 and `set -e`.
-MAC_TRACKED_DIRTY="$(git -C "$REPO_LOCAL" status --porcelain 2>/dev/null | grep -v '^??' || true)"
+# Tracked-dirty only (exclude untracked `??`). Capture `git status` exit
+# SEPARATELY so a status failure flags drift LOUDLY instead of reading clean —
+# the `|| true` on a piped one-liner would otherwise swallow a `git status`
+# error into an empty (= "clean") result (silent-failure-hunter, Mac axis).
+if ! MAC_STATUS_RAW="$(git -C "$REPO_LOCAL" status --porcelain 2>/dev/null)"; then
+  MAC_TRACKED_DIRTY="git_status_failed"
+else
+  # grep-no-match exit 1 is the expected clean case → `|| true`.
+  MAC_TRACKED_DIRTY="$(printf '%s\n' "$MAC_STATUS_RAW" | grep -v '^??' || true)"
+fi
 
 if [[ "$MAC_HEAD_SHA" == "$ORIGIN_MAIN_SHA" ]] \
      && [[ "$ORIGIN_MAIN_SHA" != "origin_main_unresolved" ]] \
@@ -233,9 +240,24 @@ else
 fi
 
 # --- dora working-tree state (over ssh; dora cannot fetch) ---
-DORA_HEAD_SHA="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "git -C $REPO_DORA rev-parse HEAD 2>/dev/null" 2>/dev/null || true)"
-[[ -z "$DORA_HEAD_SHA" ]] && DORA_HEAD_SHA="ssh_failed"
-DORA_TRACKED_DIRTY="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "git -C $REPO_DORA status --porcelain 2>/dev/null | grep -v '^??'" 2>/dev/null || true)"
+# SINGLE ssh round-trip returning BOTH axes, framed by @@SEP@@/@@END@@ markers.
+# A split two-call design let a failure of the SECOND (dirty) call read as
+# "clean" while the first (HEAD) call still passed — a silent-pass on the dirty
+# axis (silent-failure-hunter). With one call, ANY ssh/connection failure means
+# the @@END@@ marker is absent → BOTH axes flag as ssh_failed (loud). The
+# remote `grep -v '^??'` runs in dora's shell; its no-match exit 1 is harmless
+# because the trailing `echo '@@END@@'` still fires (no `set -e` on that line).
+DORA_GIT="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "git -C $REPO_DORA rev-parse HEAD 2>/dev/null; echo '@@SEP@@'; git -C $REPO_DORA status --porcelain 2>/dev/null | grep -v '^??'; echo '@@END@@'" 2>/dev/null || true)"
+if [[ "$DORA_GIT" != *"@@END@@"* ]]; then
+  # No end-marker ⇒ ssh never completed the remote script ⇒ flag both axes loud.
+  DORA_HEAD_SHA="ssh_failed"
+  DORA_TRACKED_DIRTY="ssh_failed"
+else
+  DORA_HEAD_SHA="$(printf '%s' "$DORA_GIT" | sed -n '1p' | tr -d '[:space:]')"
+  [[ -z "$DORA_HEAD_SHA" ]] && DORA_HEAD_SHA="head_unresolved"
+  # Lines strictly between the markers, minus blanks = real tracked-dirty rows.
+  DORA_TRACKED_DIRTY="$(printf '%s' "$DORA_GIT" | sed -n '/@@SEP@@/,/@@END@@/p' | sed '/@@SEP@@/d;/@@END@@/d;/^[[:space:]]*$/d')"
+fi
 
 if [[ "$DORA_HEAD_SHA" == "$ORIGIN_MAIN_SHA" ]] \
      && [[ "$ORIGIN_MAIN_SHA" != "origin_main_unresolved" ]] \
