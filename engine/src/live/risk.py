@@ -114,9 +114,13 @@ class RiskManager:
         real account drawdown (`current_balance - high_water_mark`) instead of
         phantom-prone in-memory `total_pnl + historical_pnl`. real_dd does NOT
         add historical_pnl because the real balance already reflects account
-        history. If `real_balance_stale=True`, the breaker uses the STRICTER of
+        history. `real_balance_stale`: True → the breaker uses the STRICTER of
         real_dd and effective_total as a safety fallback (with a distinct
-        warning) so a broken balance-update path cannot leave the breaker blind.
+        warning) so a broken balance-update path cannot leave the breaker blind;
+        False → trust real_dd (fresh); None → trust real_dd, but the executor
+        only passes None for bench rows (where this input is unused) — for a real
+        account it always passes a definite bool and degrades unknown freshness
+        to True (stale) rather than silently trusting it.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
@@ -208,6 +212,14 @@ class RiskManager:
         # reset of live_strategies.total_pnl does not erase cumulative drawdown.
         # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
         effective_total = total_pnl + historical_pnl
+        # #476: for a real (funded) account, trust the real drawdown when FRESH and
+        # only fall back to the phantom-prone effective_total when the balance is
+        # STALE. We deliberately do NOT keep effective_total as an always-on OR-gate
+        # alongside real_dd: that is exactly the phantom this fix removes (243 was
+        # disabled on a −3540 in-memory total_pnl while real_dd was −957). Intraday
+        # drawdown that the daily-cadence balance feed has not yet caught is covered
+        # by the per-strategy daily_loss_limit gate above, which the executor feeds
+        # real-time `daily_pnl + unrealized_pnl`.
         use_real = (
             not self._backtest_faithful
             and current_balance is not None

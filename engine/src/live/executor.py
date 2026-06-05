@@ -14,7 +14,7 @@ import os
 import signal
 import time as _time_mod
 from dataclasses import dataclass, field
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -152,11 +152,39 @@ NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
 
 
 # #476: a real prop-firm balance older than this is treated as STALE for the
-# max_drawdown breaker — the balance-update timer fires Mon–Fri 20:05 UTC, so the
-# longest normal gap is Fri→Mon (~72h); a holiday-Monday pushes that to ~96h. 4.5
-# days leaves margin so a normal weekend is never falsely "stale", while a genuinely
-# broken update path (multi-day) is flagged and falls back to the stricter breaker.
+# max_drawdown breaker — the balance-update timer fires Mon–Fri 13:30 + 20:05 UTC, so
+# the longest normal gap is Fri 20:05 → Mon 13:30 (~65h); a holiday-Monday pushes that
+# toward ~96h. 4.5 days leaves margin so a normal weekend is never falsely "stale",
+# while a genuinely broken update path (multi-day) is flagged and falls back to the
+# stricter breaker.
 REAL_BALANCE_STALENESS_SECONDS = 4.5 * 24 * 3600  # 388800
+
+
+def _compute_real_balance_stale(
+    updated_at: Optional[datetime],
+    now: datetime,
+    threshold_seconds: float = REAL_BALANCE_STALENESS_SECONDS,
+) -> bool:
+    """#476: decide whether a real prop-firm balance is STALE for the max_drawdown breaker.
+
+    Pure function (no I/O) so it is unit-testable. Returns True when the balance
+    is stale OR when its freshness cannot be proven — on a money-path circuit
+    breaker, un-checkable freshness must fail toward the *stricter* breaker, never
+    toward optimistic trust:
+
+    - ``updated_at is None`` (real balance present but never timestamped) → True.
+    - tz-aware ``updated_at`` (DB column is naive UTC, but be defensive) is
+      normalized to naive UTC before the comparison so the subtraction cannot raise.
+    - otherwise True iff ``now - updated_at`` exceeds ``threshold_seconds``.
+
+    ``now`` must be naive UTC (callers pass ``datetime.utcnow()``).
+    """
+    if updated_at is None:
+        return True
+    ts = updated_at
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    return (now - ts).total_seconds() > threshold_seconds
 
 
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
@@ -272,6 +300,9 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    # #476: when prop_farm_accounts.balance_updated_at was last stamped. Naive UTC
+    # (mirrors the DB TIMESTAMP column). Drives the max_drawdown breaker's staleness
+    # guard via _compute_real_balance_stale(); None → treated as STALE (fail-safe).
     real_balance_updated_at: Optional[datetime] = None
 
     # #388 (historical_pnl carry-forward): cumulative P&L carried across
@@ -6578,15 +6609,24 @@ class StrategyExecutor:
                         _contract_worst_case_loss = None
 
                     # Check risk
+                    # #476: compute real-balance staleness for the max_drawdown breaker.
+                    # Only meaningful for a real (funded) account; bench rows leave it
+                    # None (unused, since use_real is False in risk.can_trade). On a
+                    # money-path breaker we NEVER silently trust un-checkable freshness:
+                    # a compute failure degrades to STALE (stricter fallback) and logs
+                    # loudly, rather than the old silent None→fresh-trust behavior.
                     _real_balance_stale = None
-                    if strategy.real_balance is not None and strategy.real_balance_updated_at is not None:
+                    if strategy.real_balance is not None:
                         try:
-                            _ts = strategy.real_balance_updated_at
-                            # DB column is naive TIMESTAMP (UTC). Compare against naive UTC now.
-                            _age = (datetime.utcnow() - _ts).total_seconds()
-                            _real_balance_stale = _age > REAL_BALANCE_STALENESS_SECONDS
-                        except Exception:  # noqa: BLE001 — staleness is best-effort; None → treated as fresh-trust by risk.py
-                            _real_balance_stale = None
+                            _real_balance_stale = _compute_real_balance_stale(
+                                strategy.real_balance_updated_at, datetime.utcnow()
+                            )
+                        except Exception as _stale_exc:  # noqa: BLE001 — fail SAFE (stale), never silent
+                            log.error(
+                                "real_balance_staleness_compute_failed: strategy_id=%d ts=%r err=%s — treating as STALE",
+                                strategy.id, strategy.real_balance_updated_at, _stale_exc,
+                            )
+                            _real_balance_stale = True
 
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
