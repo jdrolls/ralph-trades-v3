@@ -76,26 +76,41 @@ export default function LiveOverview() {
         </div>
       </div>
 
-      {/* Stats Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <StatCard label="Active Strategies" value={status.active_strategies} />
-        <StatCard label="Open Positions" value={status.open_positions} />
-        <StatCard
-          label="Daily P&L"
-          value={`${status.daily_pnl >= 0 ? '+' : ''}$${status.daily_pnl.toFixed(2)}`}
-          color={status.daily_pnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
-        />
-        <StatCard
-          label="Total P&L"
-          value={`${status.total_pnl >= 0 ? '+' : ''}$${status.total_pnl.toFixed(2)}`}
-          color={status.total_pnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
-        />
-      </div>
-
-      {/* Active Strategies — split by category */}
+      {/* Stats Cards + tables — split by category. Copy-trade stats sit on top
+          (they matter most: real prop-firm PA accounts), forward-testing stats
+          repeat below for the warm-up bench. Each group's stats are aggregated
+          from its own rows rather than the global LiveStatus totals. */}
       {(() => {
         const copyTrade = status.strategies.filter((s) => s.account?.startsWith('SimCT-'));
         const forward = status.strategies.filter((s) => !s.account?.startsWith('SimCT-'));
+
+        // Aggregate the four headline metrics over an arbitrary strategy group.
+        const aggregate = (rows: typeof status.strategies) => ({
+          activeStrategies: rows.length,
+          openPositions: rows.filter((s) => s.current_position !== 0).length,
+          dailyPnl: rows.reduce((sum, s) => sum + (s.daily_pnl || 0), 0),
+          totalPnl: rows.reduce((sum, s) => sum + (s.total_pnl || 0), 0),
+        });
+
+        const StatsGrid = ({ rows }: { rows: typeof status.strategies }) => {
+          const a = aggregate(rows);
+          return (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
+              <StatCard label="Active Strategies" value={a.activeStrategies} />
+              <StatCard label="Open Positions" value={a.openPositions} />
+              <StatCard
+                label="Daily P&L"
+                value={`${a.dailyPnl >= 0 ? '+' : ''}$${a.dailyPnl.toFixed(2)}`}
+                color={a.dailyPnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
+              />
+              <StatCard
+                label="Total P&L"
+                value={`${a.totalPnl >= 0 ? '+' : ''}$${a.totalPnl.toFixed(2)}`}
+                color={a.totalPnl >= 0 ? 'text-ralph-success' : 'text-red-400'}
+              />
+            </div>
+          );
+        };
 
         const renderPosition = (cp: number) => {
           if (cp === 0) return <span className="text-ralph-muted">Flat</span>;
@@ -333,6 +348,9 @@ export default function LiveOverview() {
 
         return (
           <>
+            {/* Copy-trade group stats (top — these are the real PA accounts) */}
+            <StatsGrid rows={copyTrade} />
+
             <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between">
                 <h2 className="text-lg font-semibold text-ralph-text">Copy Trade ({copyTrade.length})</h2>
@@ -344,6 +362,9 @@ export default function LiveOverview() {
                 renderTable(copyTrade, true)
               )}
             </div>
+
+            {/* Forward-testing group stats (below copy-trade — the warm-up bench) */}
+            <StatsGrid rows={forward} />
 
             <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
               <div className="px-4 py-3 border-b border-ralph-border flex items-center justify-between">

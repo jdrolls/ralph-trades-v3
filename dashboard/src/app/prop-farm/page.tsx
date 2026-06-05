@@ -11,6 +11,10 @@ type SortOrder = 'asc' | 'desc';
 const FIRMS = ['apex', 'tradeify', 'mffu', 'bulenox', 'lucid', 'blusky', 'goat', 'tradeday', 'blueguardian'] as const;
 const STATUSES = ['eval', 'eval_passed', 'pa_pending', 'pa_active', 'funded', 'blown', 'payout_received', 'closed'] as const;
 
+// Statuses excluded by the synthetic 'active' filter — an account is "active"
+// when it is neither closed nor blown (i.e. a live eval or PA we still care about).
+const INACTIVE_STATUSES = new Set<string>(['blown', 'closed']);
+
 const FIRM_COLORS: Record<string, string> = {
   apex: 'bg-blue-500/20 text-blue-400 border-blue-500/30',
   tradeify: 'bg-purple-500/20 text-purple-400 border-purple-500/30',
@@ -150,7 +154,10 @@ export default function PropFarmPage() {
   const [decisions, setDecisions] = useState<PropFarmDecision[]>([]);
   const [loading, setLoading] = useState(true);
   const [filterFirm, setFilterFirm] = useState<string>('');
-  const [filterStatus, setFilterStatus] = useState<string>('');
+  // Default to 'active' — the synthetic filter showing every account that is
+  // NOT closed or blown (current evals + PAs). This is the most relevant view
+  // most of the time, so it is the page default.
+  const [filterStatus, setFilterStatus] = useState<string>('active');
   const [sortField, setSortField] = useState<SortField>('eval_start_date');
   const [sortOrder, setSortOrder] = useState<SortOrder>('desc');
   const [showPayoutModal, setShowPayoutModal] = useState(false);
@@ -160,7 +167,9 @@ export default function PropFarmPage() {
     try {
       const [summaryData, accountsData, payoutsData, decisionsData] = await Promise.all([
         api.propFarmSummary(),
-        api.propFarmAccounts({ status: filterStatus || undefined, firm: filterFirm || undefined }),
+        // 'active' is a client-side composite (not-closed, not-blown), so it is
+        // never sent to the API as a status — we fetch all and filter locally.
+        api.propFarmAccounts({ status: (filterStatus && filterStatus !== 'active') ? filterStatus : undefined, firm: filterFirm || undefined }),
         api.propFarmPayouts(),
         api.propFarmDecisions(),
       ]);
@@ -235,7 +244,14 @@ export default function PropFarmPage() {
     }
   };
 
-  const sortedAccounts = [...accounts].sort((a, b) => {
+  // Apply the synthetic 'active' filter client-side (the API was queried
+  // without a status when 'active' is selected). All other statuses are
+  // already server-filtered, so this is a pass-through for them.
+  const visibleAccounts = filterStatus === 'active'
+    ? accounts.filter((a) => !INACTIVE_STATUSES.has(a.status))
+    : accounts;
+
+  const sortedAccounts = [...visibleAccounts].sort((a, b) => {
     const mult = sortOrder === 'asc' ? 1 : -1;
     const aVal = getFieldValue(a, sortField);
     const bVal = getFieldValue(b, sortField);
@@ -333,12 +349,13 @@ export default function PropFarmPage() {
             onChange={(e) => { setFilterStatus(e.target.value); setLoading(true); }}
             className="bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-sm text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
           >
+            <option value="active">Active (Evals + PAs)</option>
             <option value="">All Statuses</option>
             {STATUSES.map(s => <option key={s} value={s}>{formatStatus(s)}</option>)}
           </select>
         </div>
         <div className="text-ralph-muted text-sm ml-auto">
-          {accounts.length} account{accounts.length !== 1 ? 's' : ''}
+          {visibleAccounts.length} account{visibleAccounts.length !== 1 ? 's' : ''}
         </div>
       </div>
 
