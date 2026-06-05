@@ -596,7 +596,8 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                 w.instrument_id,
                 w.strategy_type_id,
                 COALESCE((EXTRACT(EPOCH FROM (NOW() - ls.last_signal_time))::int / 86400)::text, 'NEVER') AS days_silent,
-                (EXTRACT(EPOCH FROM (NOW() - ls.created_at))::int / 86400) AS days_since_create
+                (EXTRACT(EPOCH FROM (NOW() - ls.created_at))::int / 86400) AS days_since_create,
+                ls.role
          FROM live_strategies ls
          JOIN sim_accounts sa ON sa.id = ls.sim_account_id
          JOIN winners w ON w.id = ls.winner_id
@@ -613,14 +614,36 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     else
         SILENT_STRATEGIES=$(echo "$SILENT_STRATEGIES_RAW" | grep -v '^$' || true)
         if [[ -n "$SILENT_STRATEGIES" ]]; then
-            SILENT_COUNT=$(echo "$SILENT_STRATEGIES" | wc -l | tr -d ' ')
-            # Format: "id=79 sim=SimRalph-1 NQ.v.0/bb_squeeze silent=15d; id=93 ..."
-            SILENT_DETAIL=$(echo "$SILENT_STRATEGIES" | awk -F'|' '{
-                days = ($5 == "NEVER") ? "NEVER" : $5"d"
-                printf "id=%s sim=%s %s/%s silent=%s; ", $1, $2, $3, $4, days
-            }' | sed 's/; $//')
-            log_critical "GATE_8" \
-                "${SILENT_COUNT} enabled live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
+            # Role-tier (issue #446): role='bench' forward-test sims churn by
+            # design (no real money) — silence on a low-frequency bench setup is
+            # not a regression worth a hard block. Downgrade bench to a soft
+            # WARNING so it does not drown a genuine CRITICAL on a real eval or
+            # the funded PA. Fail-safe: ONLY an explicit 'bench' role downgrades;
+            # 'live', 'test', and any unknown role route to CRITICAL — a
+            # money-path gate must err loud (column 7 = ls.role).
+            SILENT_LIVE=$(echo "$SILENT_STRATEGIES" | awk -F'|' '$7 != "bench"')
+            SILENT_BENCH=$(echo "$SILENT_STRATEGIES" | awk -F'|' '$7 == "bench"')
+
+            if [[ -n "$SILENT_LIVE" ]]; then
+                SILENT_LIVE_COUNT=$(echo "$SILENT_LIVE" | wc -l | tr -d ' ')
+                # Format: "id=235 sim=SimCT-Bulenox-1 MCL.v.0/bb_fade role=live silent=15d; ..."
+                SILENT_LIVE_DETAIL=$(echo "$SILENT_LIVE" | awk -F'|' '{
+                    days = ($5 == "NEVER") ? "NEVER" : $5"d"
+                    printf "id=%s sim=%s %s/%s role=%s silent=%s; ", $1, $2, $3, $4, $7, days
+                }' | sed 's/; $//')
+                log_critical "GATE_8" \
+                    "${SILENT_LIVE_COUNT} enabled live/non-bench live_strategies have last_signal_time NULL or >5 days old (created >3 days ago) — silent-since-deployment regression: ${SILENT_LIVE_DETAIL}. Recovery: check executor logs for ensure_subscriptions_gap_detected; restart ralph-live; if persistent, disable the rows or replace with a known-firing winner."
+            fi
+
+            if [[ -n "$SILENT_BENCH" ]]; then
+                SILENT_BENCH_COUNT=$(echo "$SILENT_BENCH" | wc -l | tr -d ' ')
+                SILENT_BENCH_DETAIL=$(echo "$SILENT_BENCH" | awk -F'|' '{
+                    days = ($5 == "NEVER") ? "NEVER" : $5"d"
+                    printf "id=%s sim=%s %s/%s silent=%s; ", $1, $2, $3, $4, days
+                }' | sed 's/; $//')
+                ALERTS="${ALERTS}Gate 8 WARN: ${SILENT_BENCH_COUNT} enabled bench (forward-test) strategies silent-since-deployment (no real money, churn-by-design): ${SILENT_BENCH_DETAIL}\n"
+                ALL_OK=false
+            fi
         else
             echo "Gate 8 OK: 0 silent-since-deployment strategies"
         fi
@@ -675,7 +698,8 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                   WHEN ls.total_pnl <= -ls.max_drawdown THEN 'CRITICAL'
                   WHEN ls.total_pnl <= -0.75 * ls.max_drawdown THEN 'WARNING'
                   ELSE 'ok'
-                END AS tier
+                END AS tier,
+                ls.role
          FROM live_strategies ls
          JOIN sim_accounts sa ON sa.id = ls.sim_account_id
          JOIN winners w ON w.id = ls.winner_id
@@ -691,21 +715,40 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
         if [[ -z "$GATE9_ROWS" ]]; then
             echo "Gate 9 OK: 0 enabled strategies within 25% of max_drawdown cliff"
         else
-            # Split CRITICAL vs WARNING rows so we can decide tier-by-tier.
-            GATE9_CRITICAL_ROWS=$(echo "$GATE9_ROWS" | awk -F'|' '$8 == "CRITICAL"')
-            GATE9_WARNING_ROWS=$(echo "$GATE9_ROWS" | awk -F'|' '$8 == "WARNING"')
-            GATE9_CRITICAL_COUNT=0
+            # Split by cliff-tier (col 8) AND role (col 9) — issue #446. A
+            # cliff-tier (CRITICAL) row on a role='bench' forward-test sim is
+            # churn-by-design (the sim blows, the system auto-disables it, no
+            # real money) — downgrade it to a soft WARNING. Only non-bench cliff
+            # rows (role='live'/'test'/unknown) stay a hard CRITICAL that blocks
+            # session-open. Fail-safe: only an explicit 'bench' role downgrades;
+            # a money-path gate must err loud. The WARNING tier (within 25% of
+            # cliff) stays soft regardless of role — its existing behavior.
+            GATE9_CRITICAL_LIVE_ROWS=$(echo "$GATE9_ROWS"  | awk -F'|' '$8 == "CRITICAL" && $9 != "bench"')
+            GATE9_CRITICAL_BENCH_ROWS=$(echo "$GATE9_ROWS" | awk -F'|' '$8 == "CRITICAL" && $9 == "bench"')
+            GATE9_WARNING_ROWS=$(echo "$GATE9_ROWS"        | awk -F'|' '$8 == "WARNING"')
+            GATE9_CRITICAL_LIVE_COUNT=0
+            GATE9_CRITICAL_BENCH_COUNT=0
             GATE9_WARNING_COUNT=0
-            [[ -n "$GATE9_CRITICAL_ROWS" ]] && GATE9_CRITICAL_COUNT=$(echo "$GATE9_CRITICAL_ROWS" | wc -l | tr -d ' ')
-            [[ -n "$GATE9_WARNING_ROWS"  ]] && GATE9_WARNING_COUNT=$(echo "$GATE9_WARNING_ROWS"  | wc -l | tr -d ' ')
+            [[ -n "$GATE9_CRITICAL_LIVE_ROWS"  ]] && GATE9_CRITICAL_LIVE_COUNT=$(echo "$GATE9_CRITICAL_LIVE_ROWS"  | wc -l | tr -d ' ')
+            [[ -n "$GATE9_CRITICAL_BENCH_ROWS" ]] && GATE9_CRITICAL_BENCH_COUNT=$(echo "$GATE9_CRITICAL_BENCH_ROWS" | wc -l | tr -d ' ')
+            [[ -n "$GATE9_WARNING_ROWS"        ]] && GATE9_WARNING_COUNT=$(echo "$GATE9_WARNING_ROWS"        | wc -l | tr -d ' ')
 
-            if (( GATE9_CRITICAL_COUNT > 0 )); then
-                # Format: "id=79 sim=SimRalph-1 NQ.v.0/bb_squeeze pnl=-2045 dd=2000 headroom=-45; ..."
-                GATE9_CRITICAL_DETAIL=$(echo "$GATE9_CRITICAL_ROWS" | awk -F'|' '{
-                    printf "id=%s sim=%s %s/%s pnl=%s dd=%s headroom=%s; ", $1, $2, $3, $4, $5, $6, $7
+            if (( GATE9_CRITICAL_LIVE_COUNT > 0 )); then
+                # Format: "id=235 sim=SimCT-Bulenox-1 MCL.v.0/bb_fade role=live pnl=-2045 dd=2000 headroom=-45; ..."
+                GATE9_CRITICAL_LIVE_DETAIL=$(echo "$GATE9_CRITICAL_LIVE_ROWS" | awk -F'|' '{
+                    printf "id=%s sim=%s %s/%s role=%s pnl=%s dd=%s headroom=%s; ", $1, $2, $3, $4, $9, $5, $6, $7
                 }' | sed 's/; $//')
                 log_critical "GATE_9" \
-                    "${GATE9_CRITICAL_COUNT} enabled live_strategies are at or past max_drawdown cliff (will be auto-disabled at next position-reconciliation): ${GATE9_CRITICAL_DETAIL}. Recovery: disable manually in dashboard, replace with a known-firing winner, or accept-as-lost and proceed with reduced capacity."
+                    "${GATE9_CRITICAL_LIVE_COUNT} enabled live/non-bench live_strategies are at or past max_drawdown cliff (will be auto-disabled at next position-reconciliation): ${GATE9_CRITICAL_LIVE_DETAIL}. Recovery: disable manually in dashboard, replace with a known-firing winner, or accept-as-lost and proceed with reduced capacity."
+            fi
+
+            if (( GATE9_CRITICAL_BENCH_COUNT > 0 )); then
+                # Bench cliff = forward-test sim blowing as designed → soft WARN.
+                GATE9_CRITICAL_BENCH_DETAIL=$(echo "$GATE9_CRITICAL_BENCH_ROWS" | awk -F'|' '{
+                    printf "id=%s sim=%s %s/%s pnl=%s dd=%s headroom=%s; ", $1, $2, $3, $4, $5, $6, $7
+                }' | sed 's/; $//')
+                ALERTS="${ALERTS}Gate 9 WARN: ${GATE9_CRITICAL_BENCH_COUNT} enabled bench (forward-test) strategies at/past max_drawdown cliff (blowing as designed, auto-disabled): ${GATE9_CRITICAL_BENCH_DETAIL}\n"
+                ALL_OK=false
             fi
 
             if (( GATE9_WARNING_COUNT > 0 )); then
@@ -717,7 +760,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                 ALL_OK=false
             fi
 
-            if (( GATE9_CRITICAL_COUNT == 0 && GATE9_WARNING_COUNT == 0 )); then
+            if (( GATE9_CRITICAL_LIVE_COUNT == 0 && GATE9_CRITICAL_BENCH_COUNT == 0 && GATE9_WARNING_COUNT == 0 )); then
                 # Defensive — shouldn't reach here since the WHERE clause filters
                 # by the -0.75 threshold, but guard against psql output drift.
                 echo "Gate 9 OK: rows returned but no tier matched (output drift?) — investigate"
