@@ -36,6 +36,16 @@
 # Mac is source-of-truth. If you change this list, also update
 # RalphUpgrade Phase 1a (~/.claude/skills/RalphUpgrade/Workflows/Audit.md)
 # and re-run the parity check to confirm the file exists on both sides.
+#
+# Working-tree drift detector (issue #464): in ADDITION to the content-hash
+# checks, this script asserts GIT STATE on both hosts — the Mac primary and
+# dora must each be 0 tracked-dirty AND have HEAD == origin/main. The hash
+# checks compare CONTENT; they are blind to the git-bypass class where the
+# SAME uncommitted edit is Syncthing-mirrored to both hosts (hashes match, yet
+# the code is in NO commit). That is exactly how backtest-faithful mode ran
+# untracked on dora for days (#463). dora CANNOT fetch from GitHub (HTTPS auth
+# lives on Mac only), so this script fetches origin/main on the Mac side and
+# compares BOTH hosts' HEAD against that single freshly-fetched SHA.
 # =============================================================================
 
 set -euo pipefail   # matches `forward-test-bench-refresh-wrapper.sh` convention.
@@ -174,8 +184,79 @@ else
   EXIT_CODE=1
 fi
 
-# Total checks = canonical files + meta-drift check (1 extra row).
-TOTAL_CHECKS=$(( ${#CANONICAL_FILES[@]} + 1 ))
+# ── Working-tree drift detector (issue #464) ───────────────────────────────
+# The hash + count checks above compare CONTENT Mac↔dora. They do NOT catch the
+# git-BYPASS class: production code that was never committed — working-tree edits
+# Syncthing-mirrored to dora without a commit (exactly how backtest-faithful mode
+# ran untracked for days, #463; and how the primary silently drifted 27 commits
+# behind with ~39 uncommitted files, #443). This section asserts GIT STATE:
+#   - Mac primary: 0 tracked-dirty AND HEAD == origin/main.
+#   - dora:        0 tracked-dirty AND HEAD == origin/main.
+# Mac's freshly-fetched origin/main is the shared source of truth; dora CANNOT
+# fetch (HTTPS auth lives on Mac only), so we NEVER fetch on dora here — we
+# compare dora's HEAD against the Mac-fetched origin/main SHA. Untracked files
+# (`??`) are warning-only on both sides (worktree churn, reports, scratch) —
+# matches the /FixIssue Step 0.6 cleanliness-gate posture.
+
+# Mac is the only host that can reach GitHub; refresh origin/main here so both
+# the Mac-HEAD and dora-HEAD comparisons use a current source of truth. `|| true`
+# keeps a transient fetch outage from aborting under `set -e` — the
+# origin_main_unresolved sentinel below then trips drift LOUDLY rather than
+# silently passing.
+git -C "$REPO_LOCAL" fetch origin main -q 2>/dev/null || true
+ORIGIN_MAIN_SHA="$(git -C "$REPO_LOCAL" rev-parse origin/main 2>/dev/null || true)"
+[[ -z "$ORIGIN_MAIN_SHA" ]] && ORIGIN_MAIN_SHA="origin_main_unresolved"
+
+# --- Mac primary working-tree state ---
+MAC_HEAD_SHA="$(git -C "$REPO_LOCAL" rev-parse HEAD 2>/dev/null || true)"
+[[ -z "$MAC_HEAD_SHA" ]] && MAC_HEAD_SHA="head_unresolved"
+# Tracked-dirty only (exclude untracked `??`). `|| true` neutralizes BOTH the
+# grep-no-match exit 1 and `set -e`.
+MAC_TRACKED_DIRTY="$(git -C "$REPO_LOCAL" status --porcelain 2>/dev/null | grep -v '^??' || true)"
+
+if [[ "$MAC_HEAD_SHA" == "$ORIGIN_MAIN_SHA" ]] \
+     && [[ "$ORIGIN_MAIN_SHA" != "origin_main_unresolved" ]] \
+     && [[ "$MAC_HEAD_SHA" != "head_unresolved" ]] \
+     && [[ -z "$MAC_TRACKED_DIRTY" ]]; then
+  echo "OK:      Mac primary clean @ origin/main (working-tree drift check)"
+  OK_COUNT=$((OK_COUNT + 1))
+else
+  echo "GIT_DRIFT: Mac primary (dirty or off origin/main)"
+  echo "  HEAD:        ${MAC_HEAD_SHA:0:12}"
+  echo "  origin/main: ${ORIGIN_MAIN_SHA:0:12}"
+  if [[ -n "$MAC_TRACKED_DIRTY" ]]; then
+    echo "  tracked-dirty (first 10):"
+    printf '%s\n' "$MAC_TRACKED_DIRTY" | head -10 | sed 's/^/    /'
+  fi
+  MISMATCH_LIST+=("Mac primary git-drift (HEAD=${MAC_HEAD_SHA:0:12} origin/main=${ORIGIN_MAIN_SHA:0:12} tracked_dirty=$([[ -n "$MAC_TRACKED_DIRTY" ]] && echo yes || echo no))")
+  EXIT_CODE=1
+fi
+
+# --- dora working-tree state (over ssh; dora cannot fetch) ---
+DORA_HEAD_SHA="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "git -C $REPO_DORA rev-parse HEAD 2>/dev/null" 2>/dev/null || true)"
+[[ -z "$DORA_HEAD_SHA" ]] && DORA_HEAD_SHA="ssh_failed"
+DORA_TRACKED_DIRTY="$(ssh "${SSH_OPTS[@]}" "$DORA_HOST" "git -C $REPO_DORA status --porcelain 2>/dev/null | grep -v '^??'" 2>/dev/null || true)"
+
+if [[ "$DORA_HEAD_SHA" == "$ORIGIN_MAIN_SHA" ]] \
+     && [[ "$ORIGIN_MAIN_SHA" != "origin_main_unresolved" ]] \
+     && [[ "$DORA_HEAD_SHA" != "ssh_failed" ]] \
+     && [[ -z "$DORA_TRACKED_DIRTY" ]]; then
+  echo "OK:      dora clean @ origin/main (working-tree drift check)"
+  OK_COUNT=$((OK_COUNT + 1))
+else
+  echo "GIT_DRIFT: dora carries uncommitted/divergent production code"
+  echo "  HEAD:        ${DORA_HEAD_SHA:0:12}"
+  echo "  origin/main: ${ORIGIN_MAIN_SHA:0:12}"
+  if [[ -n "$DORA_TRACKED_DIRTY" ]] && [[ "$DORA_TRACKED_DIRTY" != "ssh_failed" ]]; then
+    echo "  tracked-dirty (first 10):"
+    printf '%s\n' "$DORA_TRACKED_DIRTY" | head -10 | sed 's/^/    /'
+  fi
+  MISMATCH_LIST+=("dora git-drift (HEAD=${DORA_HEAD_SHA:0:12} origin/main=${ORIGIN_MAIN_SHA:0:12} tracked_dirty=$([[ -n "$DORA_TRACKED_DIRTY" ]] && echo yes || echo no))")
+  EXIT_CODE=1
+fi
+
+# Total checks = canonical files + meta-drift (1) + Mac/dora git-drift (2).
+TOTAL_CHECKS=$(( ${#CANONICAL_FILES[@]} + 1 + 2 ))
 
 echo "---"
 if [[ $EXIT_CODE -eq 0 ]]; then
