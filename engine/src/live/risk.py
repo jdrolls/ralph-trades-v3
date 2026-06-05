@@ -40,6 +40,30 @@ class RiskManager:
         self._global_daily_pnl: float = 0.0
         self._global_position_count: int = 0
         self._last_limit_log: dict[int, float] = {}  # strategy_id -> last log time
+        # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
+        # the backtest does not model and that therefore cause live↔backtest
+        # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
+        # cross-fleet global_position_limit, (3) the cross-fleet
+        # global_daily_loss_limit. The per-strategy gates that DO mirror the
+        # backtest (max_positions, daily_loss_limit, max_drawdown trailing kill)
+        # remain enforced so live still blows accounts exactly as backtested.
+        # Default OFF → byte-identical to prior behavior until explicitly enabled.
+        # Read through pydantic Settings (config.py has env_file=".env") — the
+        # codebase's canonical config path. os.environ is NOT populated from
+        # .env here (no load_dotenv / systemd EnvironmentFile), so reading
+        # settings is the only reliable source. Lazy import mirrors executor.py's
+        # get_settings() usage and avoids any module import-order coupling.
+        from src.config import get_settings
+
+        self._backtest_faithful: bool = bool(
+            getattr(get_settings(), "ralph_live_backtest_faithful", False)
+        )
+        if self._backtest_faithful:
+            log.warning(
+                "risk_backtest_faithful_mode=ON — skipping live-only gates "
+                "(real_account_near_drawdown_floor, global_position_limit, "
+                "global_daily_loss_limit). Per-strategy gates still enforced."
+            )
 
     def can_trade(
         self,
@@ -119,7 +143,8 @@ class RiskManager:
         # in this block must NEVER halt all trading.
         try:
             if (
-                current_balance is not None
+                not self._backtest_faithful  # LIVE-ONLY gate — skipped in faithful mode
+                and current_balance is not None
                 and high_water_mark is not None
                 and firm is not None
                 and account_size is not None
@@ -186,12 +211,20 @@ class RiskManager:
             self.disable_strategy(strategy_id)
             return False, "max_drawdown_circuit_breaker"
 
-        # Global position limit
-        if self._global_position_count >= self.global_limits.max_global_positions:
+        # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
+        # not model; skipped in backtest-faithful mode).
+        if (
+            not self._backtest_faithful
+            and self._global_position_count >= self.global_limits.max_global_positions
+        ):
             return False, "global_position_limit"
 
-        # Global daily loss limit
-        if self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit:
+        # Global daily loss limit (LIVE-ONLY — cross-fleet P&L sum the backtest
+        # does not model; skipped in backtest-faithful mode).
+        if (
+            not self._backtest_faithful
+            and self._global_daily_pnl <= -self.global_limits.global_daily_loss_limit
+        ):
             log.error(
                 "global_daily_loss_limit_hit: global_pnl=%s limit=%s",
                 self._global_daily_pnl,
