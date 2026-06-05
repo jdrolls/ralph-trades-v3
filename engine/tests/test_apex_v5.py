@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 from datetime import datetime, timedelta
 
+from src.core import apex  # module handle for monkeypatch.setattr (#455 integration test)
 from src.core.apex import (
     ApexAccountConfig,
     APEX_V4_ACCOUNTS,
@@ -410,3 +411,59 @@ class TestEvaluateStrategyV5:
         assert "sharpe" in result["market_edge"]
         assert "sortino" in result["market_edge"]
         assert "profit_factor" in result["market_edge"]
+
+
+class TestApexEodDllIntegration:
+    """#455: prove the resolved EOD daily-loss limit actually reaches the eval
+    sim THROUGH evaluate_strategy_v5 — not just the resolver in isolation.
+
+    The resolver unit tests (test_config_contract.py) and the sim-kernel DLL test
+    (test_eod_dll_pauses_session) pin the two ENDS of the chain. These tests pin
+    the JOIN: if a refactor dropped `daily_loss_limit` from the config copy, or
+    reverted the wiring to the pre-fix `config.daily_loss_limit` no-op, the
+    resolver/kernel tests would all still pass green while the $1,000 EOD stop
+    silently never reaches scoring. These tests fail in exactly that case.
+    """
+
+    def _capture_eval_sim_args(self, monkeypatch, account_size, drawdown_type):
+        """Drive evaluate_strategy_v5 to the eval sim and capture the dd_type +
+        daily_loss_limit it actually passes into run_eval_sim_batch."""
+        captured = {}
+
+        def fake_eval_batch(profits, dates, mae, start_indices, start_balance,
+                            target_profit, trailing_dist, dd_type, daily_loss_limit):
+            captured["dd_type"] = dd_type
+            captured["daily_loss_limit"] = daily_loss_limit
+            n = len(start_indices)
+            # successes=0 → pass_rate 0 → passes_eval False → PA sim skipped.
+            return np.zeros(n), np.zeros(n), np.zeros(n)
+
+        # Force viability so evaluate_strategy_v5 does not early-exit before the
+        # eval sim (sharpe>=0.5 and profit_factor>=1.0 are the gate).
+        monkeypatch.setattr(apex, "calculate_market_edge", lambda df: {
+            "sharpe": 2.0, "sortino": 2.0, "max_drawdown_pct": 0.1,
+            "profit_factor": 2.0, "trades_per_day": 1.0,
+        })
+        monkeypatch.setattr(apex, "run_eval_sim_batch", fake_eval_batch)
+
+        trades = make_trades([100.0] * 60)
+        evaluate_strategy_v5(
+            trades, "NQ.v.0", account_size=account_size, drawdown_type=drawdown_type
+        )
+        return captured
+
+    def test_eod_50k_resolves_1000_into_eval_sim(self, monkeypatch):
+        """50K EOD-Trail: the $1,000 daily stop is built into identification —
+        run_eval_sim_batch receives dd_type=1 (EOD) and daily_loss_limit=1000."""
+        cap = self._capture_eval_sim_args(monkeypatch, 50000, "eod")
+        assert cap, "eval sim was never reached — viability gate not cleared"
+        assert cap["dd_type"] == 1
+        assert cap["daily_loss_limit"] == 1000.0
+
+    def test_intraday_50k_resolves_zero_into_eval_sim(self, monkeypatch):
+        """50K Intraday-Trail: no daily stop — run_eval_sim_batch receives
+        dd_type=0 and daily_loss_limit=0 (the false-blow contract path)."""
+        cap = self._capture_eval_sim_args(monkeypatch, 50000, "intraday")
+        assert cap
+        assert cap["dd_type"] == 0
+        assert cap["daily_loss_limit"] == 0.0

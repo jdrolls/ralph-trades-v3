@@ -1499,6 +1499,65 @@ APEX_V4_ACCOUNTS = {
 APEX_V4_SUSPENDED = {"GC", "MGC", "SI", "SIL", "HG", "PL", "PA"}
 
 
+# ---------------------------------------------------------------------------
+# Apex EOD-Trail daily-loss limit (#455)
+# ---------------------------------------------------------------------------
+# Apex's drawdown PRODUCT — not the account size — determines whether a daily
+# loss limit applies (operator-confirmed from apextraderfunding.com, 2026-06-02):
+#   - Intraday Trail -> NO daily loss limit; the only kill is the trailing-DD floor.
+#   - EOD Trail      -> a real, fixed daily-loss limit (50K = $1,000).
+#
+# `APEX_V4_ACCOUNTS` above is the INTRADAY source of truth and MUST stay
+# daily_loss_limit == 0 (enforced by engine/tests/test_config_contract.py — the
+# #397/#398 false-blow guard). The EOD daily-loss limit is a SEPARATE, size-keyed
+# per-session stop that the EOD scoring path layers on top. It is NOT an absolute
+# account floor and is never consumed by scripts/update_prop_farm_balances.py as a
+# blow trigger (#398 removed that path — auto-blow keys on the trailing-DD floor
+# exclusively), so carrying a non-zero EOD DLL here cannot re-introduce the
+# #397/#398 false-blow.
+#
+# Only the 50K value is operator-confirmed (all live Apex accounts are 50K). Other
+# sizes are intentionally left unmapped: the resolver falls back to 0 (no modeled
+# stop — conservative for scoring) and logs a warning, rather than inventing an
+# unverified money value. Add a size here ONLY with a confirmed Apex EOD-Trail figure.
+APEX_EOD_DAILY_LOSS_LIMIT = {
+    50000: 1000.0,
+}
+
+
+def apex_daily_loss_limit(account_size: int, drawdown_type: str) -> float:
+    """Resolve the Apex daily-loss limit for an account size + trail type (#455).
+
+    Single source of truth for the Apex EOD-Trail DLL. The intraday product has
+    no DLL (returns 0.0); the EOD-Trail product has a real, size-keyed DLL that
+    the EOD scoring path enforces as a per-session stop.
+
+    Returns 0.0 for any size not present in APEX_EOD_DAILY_LOSS_LIMIT (with a
+    warning) so an unconfirmed size degrades to the prior no-DLL behaviour rather
+    than scoring against an invented number.
+    """
+    if drawdown_type != "eod":
+        return 0.0
+    dll = APEX_EOD_DAILY_LOSS_LIMIT.get(account_size)
+    if dll is None:
+        # error-level (alertable), NOT warning: an unmapped EOD size scores with
+        # NO modeled daily stop, so a strategy could be identified/deployed that
+        # would not survive the real EOD-Trail DLL — a money-path footgun. Raising
+        # is useless here: the production caller (main.py:903) wraps this in
+        # `except Exception: return 0.0`, which would swallow it silently. A loud
+        # log is the surfacing mechanism. (Today this never fires: production
+        # passes ralph_apex_account_size=50000, which IS mapped.)
+        log.error(
+            "apex_eod_dll_unmapped",
+            account_size=account_size,
+            detail="no confirmed EOD-Trail daily-loss limit; scoring with no "
+                   "modeled daily stop. Add the confirmed Apex figure to "
+                   "APEX_EOD_DAILY_LOSS_LIMIT before scoring this size in EOD mode.",
+        )
+        return 0.0
+    return float(dll)
+
+
 @njit(cache=True)
 def run_eval_sim_batch(
     profits,
@@ -2130,13 +2189,17 @@ def evaluate_strategy_v5(
 
     # Get account config (override drawdown_type if specified)
     config = APEX_V4_ACCOUNTS.get(account_size, APEX_V4_ACCOUNTS[100000])
-    # Create a copy with the requested drawdown type
+    # Create a copy with the requested drawdown type. The daily-loss limit is
+    # resolved from the trail type (#455): EOD-Trail layers the real per-session
+    # stop ($1,000 for 50K) on top of the trailing floor, while Intraday-Trail
+    # carries none. The intraday APEX_V4_ACCOUNTS source stays DLL=0 (the
+    # #397/#398 false-blow contract); apex_daily_loss_limit() owns the EOD value.
     config = ApexAccountConfig(
         account_size=config.account_size,
         profit_target=config.profit_target,
         trailing_drawdown=config.trailing_drawdown,
         drawdown_type=drawdown_type,
-        daily_loss_limit=config.daily_loss_limit,
+        daily_loss_limit=apex_daily_loss_limit(config.account_size, drawdown_type),
         eval_max_contracts=config.eval_max_contracts,
         pa_max_contracts=config.pa_max_contracts,
         pa_scaling_start_contracts=config.pa_scaling_start_contracts,

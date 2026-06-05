@@ -109,3 +109,56 @@ def test_intraday_trailing_accounts_have_zero_dll_across_all_firms():
         "a non-zero DLL on an intraday-trailing account is the #398 "
         f"false-blow footgun. Offenders (firm, size, dll): {offenders}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 3. Apex EOD-Trail daily-loss limit contract (#455)
+# ---------------------------------------------------------------------------
+# The EOD-Trail product DOES carry a real per-session daily-loss limit, keyed on
+# account size. It lives in APEX_EOD_DAILY_LOSS_LIMIT and is resolved through
+# apex_daily_loss_limit() — a value SEPARATE from the intraday APEX_V4_ACCOUNTS
+# source (which stays DLL=0, guarded above). These tests lock the new invariant
+# AND re-assert the intraday source did not absorb a non-zero DLL via #455.
+
+from src.core.apex import APEX_EOD_DAILY_LOSS_LIMIT, apex_daily_loss_limit
+
+
+def test_apex_eod_50k_daily_loss_limit_is_1000():
+    """50K EOD-Trail carries the operator-confirmed $1,000 daily stop (#455)."""
+    assert apex_daily_loss_limit(50000, "eod") == 1000.0
+
+
+def test_apex_intraday_trail_has_no_daily_loss_limit():
+    """Intraday-Trail has NO daily loss limit regardless of size — the resolver
+    must return 0 so identification never models a phantom stop and the
+    #397/#398 false-blow footgun stays disarmed."""
+    for size in (25000, 50000, 100000, 150000):
+        assert apex_daily_loss_limit(size, "intraday") == 0.0
+
+
+def test_apex_eod_unmapped_size_falls_back_to_zero_without_raising():
+    """An EOD size with no operator-confirmed figure degrades to 0 (no modeled
+    stop) rather than raising or inventing a number — keeps the discovery engine
+    running and refuses to score against an unverified money value (#455)."""
+    assert apex_daily_loss_limit(999999, "eod") == 0.0
+
+
+def test_apex_eod_source_holds_only_positive_confirmed_values():
+    """Every entry in APEX_EOD_DAILY_LOSS_LIMIT is a real positive DLL — a 0 here
+    is meaningless (intraday already returns 0) and would signal a data error."""
+    offenders = {s: v for s, v in APEX_EOD_DAILY_LOSS_LIMIT.items() if v <= 0}
+    assert not offenders, f"non-positive EOD DLL entries: {offenders}"
+
+
+def test_intraday_apex_source_unchanged_by_455():
+    """Regression guard: the #455 EOD work must NOT leak a non-zero DLL into the
+    intraday APEX_V4_ACCOUNTS source (that would re-arm the #397/#398 false-blow).
+    Belt-and-suspenders alongside test_all_apex_sizes_have_zero_daily_loss_limit."""
+    for size, cfg in APEX_V4_ACCOUNTS.items():
+        assert cfg.drawdown_type == "intraday", (
+            f"APEX_V4_ACCOUNTS[{size}] must stay the intraday source"
+        )
+        assert cfg.daily_loss_limit == 0, (
+            f"APEX_V4_ACCOUNTS[{size}] intraday DLL must stay 0; #455 EOD value "
+            "belongs in APEX_EOD_DAILY_LOSS_LIMIT, not here"
+        )
