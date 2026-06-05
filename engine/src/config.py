@@ -231,6 +231,13 @@ class Settings(BaseSettings):
     ralph_live_tick_interval_ms: int = Field(default=1000)
     ralph_live_max_global_positions: int = Field(default=10)
     ralph_live_global_daily_loss_limit: float = Field(default=5000)
+    # #453 follow-up — backtest-faithful mode: when true, the live RiskManager
+    # SKIPS the three LIVE-ONLY gates the backtest does not model
+    # (real_account_near_drawdown_floor, global_position_limit,
+    # global_daily_loss_limit) so live execution matches the backtest
+    # signal-for-signal. Per-strategy gates that DO mirror the backtest
+    # (max_positions, daily_loss_limit, max_drawdown trailing kill) stay enforced.
+    ralph_live_backtest_faithful: bool = Field(default=False)
     # #407: dispatch same-tick signals concurrently via asyncio.gather instead
     # of serially. Identical strategies firing one bar-close signal otherwise
     # fill seconds apart at a moving price (median 12.3s spread at N=6, max
