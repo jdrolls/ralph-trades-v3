@@ -14,7 +14,7 @@ import os
 import signal
 import time as _time_mod
 from dataclasses import dataclass, field
-from datetime import datetime, date, time
+from datetime import datetime, date, time, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -151,6 +151,42 @@ _DARK_RECOVERY_ESCALATE_AFTER = 3
 NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
 
 
+# #476: a real prop-firm balance older than this is treated as STALE for the
+# max_drawdown breaker — the balance-update timer fires Mon–Fri 13:30 + 20:05 UTC, so
+# the longest normal gap is Fri 20:05 → Mon 13:30 (~65h); a holiday-Monday pushes that
+# toward ~96h. 4.5 days leaves margin so a normal weekend is never falsely "stale",
+# while a genuinely broken update path (multi-day) is flagged and falls back to the
+# stricter breaker.
+REAL_BALANCE_STALENESS_SECONDS = 4.5 * 24 * 3600  # 388800
+
+
+def _compute_real_balance_stale(
+    updated_at: Optional[datetime],
+    now: datetime,
+    threshold_seconds: float = REAL_BALANCE_STALENESS_SECONDS,
+) -> bool:
+    """#476: decide whether a real prop-firm balance is STALE for the max_drawdown breaker.
+
+    Pure function (no I/O) so it is unit-testable. Returns True when the balance
+    is stale OR when its freshness cannot be proven — on a money-path circuit
+    breaker, un-checkable freshness must fail toward the *stricter* breaker, never
+    toward optimistic trust:
+
+    - ``updated_at is None`` (real balance present but never timestamped) → True.
+    - tz-aware ``updated_at`` (DB column is naive UTC, but be defensive) is
+      normalized to naive UTC before the comparison so the subtraction cannot raise.
+    - otherwise True iff ``now - updated_at`` exceeds ``threshold_seconds``.
+
+    ``now`` must be naive UTC (callers pass ``datetime.utcnow()``).
+    """
+    if updated_at is None:
+        return True
+    ts = updated_at
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    return (now - ts).total_seconds() > threshold_seconds
+
+
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
 
@@ -264,6 +300,10 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    # #476: when prop_farm_accounts.balance_updated_at was last stamped. Naive UTC
+    # (mirrors the DB TIMESTAMP column). Drives the max_drawdown breaker's staleness
+    # guard via _compute_real_balance_stale(); None → treated as STALE (fail-safe).
+    real_balance_updated_at: Optional[datetime] = None
 
     # #388 (historical_pnl carry-forward): cumulative P&L carried across
     # strategy-switch / data-refresh resets of live_strategies.total_pnl.
@@ -481,6 +521,7 @@ class StrategyExecutor:
                            real_bal.account_size AS real_account_size,
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
+                           real_bal.balance_updated_at AS real_balance_updated_at,
                            -- #388: carried cumulative P&L so a strategy-switch / data-refresh
                            -- reset of live_strategies.total_pnl does not erase drawdown.
                            COALESCE(ls.historical_pnl, 0) AS historical_pnl
@@ -514,7 +555,8 @@ class StrategyExecutor:
                         -- in balance/hwm sort last so a fully-populated row is
                         -- always preferred when one exists.
                         SELECT pfa.current_balance, pfa.high_water_mark,
-                               pfa.account_size, pfa.firm, pfa.drawdown_type
+                               pfa.account_size, pfa.firm, pfa.drawdown_type,
+                               pfa.balance_updated_at
                         FROM prop_farm_accounts pfa
                         WHERE pfa.sim_account_id = sa.id
                           AND pfa.status IN (
@@ -643,6 +685,7 @@ class StrategyExecutor:
                 ),
                 real_firm=row.real_firm,
                 real_drawdown_type=row.real_drawdown_type,
+                real_balance_updated_at=row.real_balance_updated_at,
                 # #388: carried cumulative P&L (defaults to 0).
                 historical_pnl=float(row.historical_pnl or 0),
             )
@@ -6566,6 +6609,25 @@ class StrategyExecutor:
                         _contract_worst_case_loss = None
 
                     # Check risk
+                    # #476: compute real-balance staleness for the max_drawdown breaker.
+                    # Only meaningful for a real (funded) account; bench rows leave it
+                    # None (unused, since use_real is False in risk.can_trade). On a
+                    # money-path breaker we NEVER silently trust un-checkable freshness:
+                    # a compute failure degrades to STALE (stricter fallback) and logs
+                    # loudly, rather than the old silent None→fresh-trust behavior.
+                    _real_balance_stale = None
+                    if strategy.real_balance is not None:
+                        try:
+                            _real_balance_stale = _compute_real_balance_stale(
+                                strategy.real_balance_updated_at, datetime.utcnow()
+                            )
+                        except Exception as _stale_exc:  # noqa: BLE001 — fail SAFE (stale), never silent
+                            log.error(
+                                "real_balance_staleness_compute_failed: strategy_id=%d ts=%r err=%s — treating as STALE",
+                                strategy.id, strategy.real_balance_updated_at, _stale_exc,
+                            )
+                            _real_balance_stale = True
+
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
                         current_position=strategy.current_position,
@@ -6582,6 +6644,7 @@ class StrategyExecutor:
                         account_size=strategy.real_account_size,
                         firm=strategy.real_firm,
                         drawdown_type=strategy.real_drawdown_type,
+                        real_balance_stale=_real_balance_stale,
                         contract_worst_case_loss=_contract_worst_case_loss,
                     )
 

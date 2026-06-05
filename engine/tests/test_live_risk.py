@@ -7,6 +7,7 @@ Covers:
 """
 
 import asyncio
+import logging
 import sys
 from datetime import time
 from types import SimpleNamespace
@@ -114,6 +115,239 @@ class TestDailyLossLimitGate:
             max_drawdown=2000.0,
         )
         assert ok is True
+
+
+class TestMaxDrawdownRealAccount:
+    """#476 max_drawdown breaker uses real account drawdown when available."""
+
+    def _rm(self, faithful: bool = False) -> RiskManager:
+        rm = RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def test_funded_fresh_healthy_real_dd_allows(self, caplog):
+        caplog.set_level(logging.ERROR)
+        # Phantom total_pnl (−3540) WOULD breach, but the healthy real_dd (−957)
+        # is the deciding value → allowed. The 243 regression case.
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47601,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is True
+        assert reason == ""
+        # IMP-4: prove the legacy phantom path did NOT fire — neither the plain
+        # disable marker nor the real-dd disable marker should appear.
+        assert "max_drawdown_hit_disabling" not in caplog.text
+
+    def test_funded_fresh_real_dd_at_exact_floor_disables(self):
+        # IMP-1: breaker is `<= -max_drawdown` (inclusive). real_dd exactly -2000
+        # must disable; an off-by-one to `<` would silently pass every other test.
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47611,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47876.0,
+            high_water_mark=49876.0,  # real_dd == -2000.0 exactly
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_funded_fresh_stale_none_behaves_like_false(self, caplog):
+        # IMP-2: real_balance_stale=None with real data present must behave like
+        # False — trust real_dd, no strict fallback, no strict-fallback warning.
+        caplog.set_level(logging.WARNING)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47612,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,  # phantom; must be ignored when None→fresh-trust
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,  # real_dd −957 healthy
+            historical_pnl=0.0,
+            real_balance_stale=None,
+        )
+        assert ok is True
+        assert reason == ""
+        assert "real_balance_stale_using_strict_fallback" not in caplog.text
+
+    def test_stale_real_dd_stricter_no_warning_disables_on_real_dd(self, caplog):
+        # IMP-3: stale, but real_dd (−2500) is stricter than effective_total (−500).
+        # min() picks real_dd; the strict-fallback warning must NOT fire (it only
+        # fires when the phantom is the stricter value), yet the breaker disables.
+        caplog.set_level(logging.WARNING)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47613,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-500.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47376.0,
+            high_water_mark=49876.0,  # real_dd −2500
+            historical_pnl=0.0,
+            real_balance_stale=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert "real_balance_stale_using_strict_fallback" not in caplog.text
+        assert "max_drawdown_hit_disabling_real" in caplog.text
+
+    def test_funded_fresh_breach_real_dd_disables(self):
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47602,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47800.0,
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_bench_no_real_data_uses_total_pnl(self):
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47603,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_faithful_mode_ignores_real_dd(self):
+        ok, reason = self._rm(faithful=True).can_trade(
+            strategy_id=47604,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_stale_balance_strict_fallback_disables(self, caplog):
+        caplog.set_level(logging.WARNING)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47605,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+            real_balance_stale=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        # ISC-5/ISC-6: stale path must emit the distinct strict-fallback warning
+        # (phantom −3540 effective_total is stricter than the healthy −957 real_dd)
+        # AND fire the real-dd disable marker so the operator sees both.
+        assert "real_balance_stale_using_strict_fallback" in caplog.text
+        assert "max_drawdown_hit_disabling_real" in caplog.text
+
+    def test_funded_fresh_breach_emits_distinct_real_marker(self, caplog):
+        # Real-dd breach (−2076) on a FRESH funded account → disabled, and the
+        # distinct real-dd marker (not the legacy phantom marker) is emitted.
+        caplog.set_level(logging.ERROR)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47606,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47800.0,
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert "max_drawdown_hit_disabling_real" in caplog.text
+
+
+class TestComputeRealBalanceStale:
+    """#476 — pure staleness helper feeding the max_drawdown breaker.
+
+    Fails toward STALE (stricter breaker) whenever freshness cannot be proven,
+    never toward optimistic trust.
+    """
+
+    def _fn(self):
+        from src.live.executor import _compute_real_balance_stale  # noqa: E402
+        return _compute_real_balance_stale
+
+    def test_fresh_balance_not_stale(self):
+        from datetime import datetime as _dt, timedelta
+        now = _dt(2026, 6, 5, 13, 30, 0)
+        ts = now - timedelta(days=3)  # within the 4.5d window
+        assert self._fn()(ts, now) is False
+
+    def test_old_balance_is_stale(self):
+        from datetime import datetime as _dt, timedelta
+        now = _dt(2026, 6, 5, 13, 30, 0)
+        ts = now - timedelta(days=5)  # beyond the 4.5d window
+        assert self._fn()(ts, now) is True
+
+    def test_exact_boundary_not_stale(self):
+        # threshold is `> threshold_seconds` (strict), so exactly 4.5d → NOT stale.
+        from datetime import datetime as _dt, timedelta
+        now = _dt(2026, 6, 5, 13, 30, 0)
+        ts = now - timedelta(seconds=4.5 * 24 * 3600)
+        assert self._fn()(ts, now) is False
+
+    def test_none_timestamp_is_stale_failsafe(self):
+        # Real balance present but never timestamped → cannot prove fresh → STALE.
+        from datetime import datetime as _dt
+        now = _dt(2026, 6, 5, 13, 30, 0)
+        assert self._fn()(None, now) is True
+
+    def test_tz_aware_timestamp_normalized_not_raises(self):
+        # DB column is naive UTC, but a tz-aware value must not raise the
+        # subtraction TypeError — it is normalized to naive UTC first.
+        from datetime import datetime as _dt, timedelta, timezone as _tz
+        now = _dt(2026, 6, 5, 13, 30, 0)  # naive UTC
+        ts = (now - timedelta(days=1)).replace(tzinfo=_tz.utc)  # aware, 1d old
+        assert self._fn()(ts, now) is False  # 1d < 4.5d, and no exception
 
 
 # ---------------------------------------------------------------------------
