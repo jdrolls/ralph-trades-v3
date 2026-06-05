@@ -2677,19 +2677,23 @@ class StrategyExecutor:
             log.warning("telegram_ibkr_recovered_failed: %s", str(e))
 
     async def _check_dark_instruments(self) -> None:
-        """issue #448: heartbeat-hosted dark-instrument watchdog. DETECTION-ONLY.
+        """issue #448: heartbeat-hosted dark-instrument watchdog. DETECTION + RECOVERY.
 
         For each ENABLED LIVE (non-bench) strategy's instrument, checks whether
         the newest bar timestamp from md_feed is ADVANCING. If an instrument's
         newest bar has not advanced for >DARK_THRESHOLD during the strategy's
-        session window (and outside CME maintenance), Telegram-alerts. This is
-        the duplicate-bar / dropped-subscription dark mode that
-        get_stale_instruments (which only iterates the feed's own
-        _history_complete set) silently misses — see MNQ 2026-06-01.
+        session window (and outside CME maintenance): Telegram-alerts (Layer 1
+        detection) AND fires a cooldown-gated resubscribe (Layer 2 recovery, via
+        _recover_dark_instrument). This is the duplicate-bar / dropped-
+        subscription dark mode that get_stale_instruments (which only iterates
+        the feed's own _history_complete set, keyed on tick-receipt / bar-
+        presence rather than bar advancement) silently misses — see MNQ
+        2026-06-01.
 
-        Passive: never disables a strategy, never touches a position, never
-        resubscribes. The caller wraps this in try/except; it also guards its
-        own md_feed reads so a single bad instrument cannot abort the pass.
+        Recovery is feed-level only: never disables a strategy, never touches a
+        position. The caller wraps this in try/except; it also guards its own
+        md_feed reads (and the recovery helper guards itself) so a single bad
+        instrument cannot abort the pass.
         """
         now_et = datetime.now(ET)
         # Skip CME daily maintenance (17:00–18:00 ET) — bars legitimately halt.
@@ -2751,6 +2755,83 @@ class StrategyExecutor:
                     instr, minutes, ",".join(names),
                 )
                 await self._notify_instrument_dark(instr, minutes, names)
+                # issue #448 Layer 2: RECOVERY. The advancing-bar signal that
+                # detected the dark instrument also drives a cooldown-gated,
+                # fully-guarded resubscribe. This is the ONLY recovery path keyed
+                # on bar ADVANCEMENT — get_stale_instruments (tick-receipt / bar-
+                # presence) missed MNQ 2026-06-01 because a duplicate-bar dribble
+                # kept its freshness markers alive. Feed-level op only: never
+                # disables a strategy, never touches a position.
+                await self._recover_dark_instrument(instr)
+
+    async def _recover_dark_instrument(self, instrument_id: str) -> None:
+        """issue #448 Layer 2: cooldown-gated resubscribe for a dark instrument.
+
+        Called from _check_dark_instruments when an enabled LIVE strategy's
+        instrument has stopped advancing bars during its session. Promotes the
+        dark watchdog from detection-only to detection + RECOVERY.
+
+        Safety contract:
+          - Kill-switch: ralph_dark_instrument_recovery_enabled (default True).
+            When False, detection/alerting still fire; this method is a no-op.
+          - Cooldown: reuses the SHARED _watchdog_resubscribe_last_at ledger +
+            ralph_watchdog_resubscribe_cooldown_seconds so the dark-path and the
+            get_stale_instruments stale-path never double-resubscribe the same
+            instrument within one cooldown window (no IB Gateway thrash). The
+            ledger is written BEFORE the await so a slow resubscribe cannot
+            re-enter and stack a second attempt.
+          - Fully guarded: every exception is swallowed + logged; recovery can
+            never abort the dark pass, the heartbeat, or the trading loop.
+          - Feed-level only: md_feed.resubscribe_instrument cancels + re-requests
+            the bar subscription. It never disables a strategy or touches a
+            position (existing bars are kept as fallback until fresh ones arrive).
+        """
+        try:
+            from src.config import get_settings
+            settings = get_settings()
+            if not getattr(settings, "ralph_dark_instrument_recovery_enabled", True):
+                return
+            cooldown = int(getattr(
+                settings, "ralph_watchdog_resubscribe_cooldown_seconds", 300,
+            ))
+        except Exception as e:
+            log.error("instrument_dark_recovery_settings_error: %s", str(e))
+            return
+
+        # Shared cooldown ledger — same dict the get_stale_instruments watchdog
+        # path uses (lazily created there too via hasattr).
+        if not hasattr(self, "_watchdog_resubscribe_last_at"):
+            self._watchdog_resubscribe_last_at: dict[str, float] = {}
+        now_mono = _time_mod.monotonic()
+        last = self._watchdog_resubscribe_last_at.get(instrument_id, 0.0)
+        if last and (now_mono - last) < cooldown:
+            log.debug(
+                "instrument_dark_recovery_cooldown: instrument=%s remaining=%.0fs",
+                instrument_id, cooldown - (now_mono - last),
+            )
+            return
+
+        # Write the ledger BEFORE the await so a slow/looping resubscribe cannot
+        # re-enter and stack a second attempt within the cooldown window (mirrors
+        # the get_stale_instruments watchdog path).
+        self._watchdog_resubscribe_last_at[instrument_id] = now_mono
+        try:
+            ok = await self.md_feed.resubscribe_instrument(instrument_id)
+            if ok:
+                log.warning(
+                    "instrument_dark_resubscribed: instrument=%s — Layer 2 recovery fired",
+                    instrument_id,
+                )
+            else:
+                log.error(
+                    "instrument_dark_resubscribe_failed: instrument=%s — retry after cooldown",
+                    instrument_id,
+                )
+        except Exception as e:
+            log.error(
+                "instrument_dark_recovery_error: instrument=%s error=%s",
+                instrument_id, str(e),
+            )
 
     async def _notify_instrument_dark(
         self, instrument: str, minutes_dark: int, strategy_names: list,
@@ -7072,11 +7153,13 @@ class StrategyExecutor:
                 except Exception as e:
                     log.error("ibkr_stuck_check_error: %s", str(e))
 
-                # issue #448: dark-instrument watchdog — DETECTION-ONLY. Throttled
-                # to ~5 min and fully guarded so a watchdog bug can never disrupt
-                # the heartbeat, the resubscribe path, or the trading loop. Catches
-                # the duplicate-bar / dropped-subscription dark mode that
-                # get_stale_instruments (keyed on the feed's own tracked set) misses.
+                # issue #448: dark-instrument watchdog — DETECTION + RECOVERY.
+                # Throttled to ~5 min and fully guarded so a watchdog bug can
+                # never disrupt the heartbeat, the resubscribe path, or the
+                # trading loop. Catches the duplicate-bar / dropped-subscription
+                # dark mode that get_stale_instruments (keyed on the feed's own
+                # tracked set) misses, and (Layer 2) drives a cooldown-gated
+                # resubscribe to recover it — not just alert.
                 try:
                     _dw_mono = _time_mod.monotonic()
                     if _dw_mono - self._dark_watch_last_check >= 300:

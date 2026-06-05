@@ -53,8 +53,15 @@ def _executor(strategies, bars):
     ex._dark_watch = {}
     ex._dark_watch_active = set()
     ex._dark_watch_last_check = 0.0
-    ex.md_feed = SimpleNamespace(get_bars=MagicMock(return_value=bars))
+    ex.md_feed = SimpleNamespace(
+        get_bars=MagicMock(return_value=bars),
+        resubscribe_instrument=AsyncMock(return_value=True),
+    )
     ex._notify_instrument_dark = AsyncMock()
+    # issue #448 Layer 2: stub the recovery helper by default so the detection
+    # tests stay isolated from src.config/get_settings; the recovery-specific
+    # tests below exercise the real _recover_dark_instrument directly.
+    ex._recover_dark_instrument = AsyncMock()
     return ex
 
 
@@ -108,3 +115,98 @@ async def test_cme_maintenance_hour_skips(monkeypatch):
     ex._dark_watch["MNQ.v.0"] = (pd.Timestamp("2026-06-01 12:00"), 0.0)  # already frozen
     await ex._check_dark_instruments()
     ex._notify_instrument_dark.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# issue #448 Layer 2: RECOVERY — advancing-bar resubscribe.
+# Locks the contracts that, if broken, re-arm the MNQ-2026-06-01 outage on the
+# recovery side: a detected-dark instrument must be RESUBSCRIBED (not just
+# alerted), cooldown-gated against IB-Gateway thrash, kill-switchable, and
+# exception-safe so recovery can never crash the watchdog.
+# ---------------------------------------------------------------------------
+
+def _settings(enabled=True, cooldown=300):
+    return SimpleNamespace(
+        ralph_dark_instrument_recovery_enabled=enabled,
+        ralph_watchdog_resubscribe_cooldown_seconds=cooldown,
+    )
+
+
+def _recover_executor(monkeypatch, *, enabled=True, cooldown=300,
+                      resub_return=True, resub_side_effect=None):
+    """Executor wired to exercise the REAL _recover_dark_instrument."""
+    monkeypatch.setattr("src.config.get_settings", lambda: _settings(enabled, cooldown))
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex.md_feed = SimpleNamespace(
+        resubscribe_instrument=AsyncMock(
+            return_value=resub_return, side_effect=resub_side_effect,
+        ),
+    )
+    return ex
+
+
+async def test_dark_invokes_recovery(monkeypatch):
+    # ISC-1: a detected-dark instrument routes through _recover_dark_instrument.
+    monkeypatch.setattr(ex_mod, "datetime", _FixedDatetime)
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: clock["t"])
+    ex = _executor([_live_strategy()], _df("2026-06-01 12:00"))
+
+    await ex._check_dark_instruments()                 # seed
+    clock["t"] = 1000.0 + 601.0                          # > 600s, same frozen bar
+    await ex._check_dark_instruments()                 # dark -> alert + recovery
+
+    ex._notify_instrument_dark.assert_awaited_once()
+    ex._recover_dark_instrument.assert_awaited_once_with("MNQ.v.0")
+
+
+async def test_recover_resubscribes_when_enabled(monkeypatch):
+    # ISC-1: recovery resubscribes the dark instrument and records the ledger.
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: 5000.0)
+    ex = _recover_executor(monkeypatch)
+    await ex._recover_dark_instrument("MNQ.v.0")
+    ex.md_feed.resubscribe_instrument.assert_awaited_once_with("MNQ.v.0")
+    assert ex._watchdog_resubscribe_last_at["MNQ.v.0"] == 5000.0
+
+
+async def test_recover_cooldown_gated(monkeypatch):
+    # ISC-2: within the cooldown window, no second resubscribe; after it, yes.
+    clock = {"t": 5000.0}
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: clock["t"])
+    ex = _recover_executor(monkeypatch, cooldown=300)
+
+    await ex._recover_dark_instrument("MNQ.v.0")          # fires
+    clock["t"] = 5000.0 + 100.0                            # 100s later — inside cooldown
+    await ex._recover_dark_instrument("MNQ.v.0")          # suppressed
+    assert ex.md_feed.resubscribe_instrument.await_count == 1
+
+    clock["t"] = 5000.0 + 400.0                            # 400s later — past cooldown
+    await ex._recover_dark_instrument("MNQ.v.0")          # fires again
+    assert ex.md_feed.resubscribe_instrument.await_count == 2
+
+
+async def test_recover_shares_stale_path_ledger(monkeypatch):
+    # ISC-2: the dark-path honors a cooldown already set by the stale-path
+    # (shared _watchdog_resubscribe_last_at) — no double-resubscribe.
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: 5200.0)
+    ex = _recover_executor(monkeypatch, cooldown=300)
+    ex._watchdog_resubscribe_last_at = {"MNQ.v.0": 5000.0}  # stale-path fired 200s ago
+    await ex._recover_dark_instrument("MNQ.v.0")
+    ex.md_feed.resubscribe_instrument.assert_not_awaited()
+
+
+async def test_recover_kill_switch_disables(monkeypatch):
+    # ISC-5: kill-switch off -> recovery is a no-op (detection still ran upstream).
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: 5000.0)
+    ex = _recover_executor(monkeypatch, enabled=False)
+    await ex._recover_dark_instrument("MNQ.v.0")
+    ex.md_feed.resubscribe_instrument.assert_not_awaited()
+
+
+async def test_recover_swallows_resubscribe_exception(monkeypatch):
+    # ISC-3: a resubscribe exception is swallowed — recovery never crashes the
+    # watchdog. Ledger is still written (so the failure honors the cooldown).
+    monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: 5000.0)
+    ex = _recover_executor(monkeypatch, resub_side_effect=RuntimeError("ib down"))
+    await ex._recover_dark_instrument("MNQ.v.0")           # must NOT raise
+    assert ex._watchdog_resubscribe_last_at["MNQ.v.0"] == 5000.0
