@@ -475,3 +475,188 @@ def test_legacy_call_without_log_info_still_catches_clustered_extras():
         1,
     )
     assert cat == "F_BUG_EXTRA_TRADES"
+
+
+# ════════════════════════════════════════════════════════════════════════
+# #460 — bar-time direction pairing (not positional list-index compare)
+# ════════════════════════════════════════════════════════════════════════
+#
+# The `abs(bt_count - live_count) <= 2` branch used to compare bt_dirs[i] vs
+# live_dirs[i] by list position. One legitimately-skipped BT signal shifts
+# every later live entry by one index, so same-bar matches get compared
+# against the wrong BT entry and read as a direction flip — 12 false
+# F_BUG_DIRECTION_MISMATCH on the 2026-06-04 audit. The fix pairs by
+# mutual-nearest bar-time and only counts an OPPOSITE-action coincident pair
+# as a real flip. The anti-criterion: a genuine flip must STILL be F_BUG.
+
+
+def test_index_shift_cascade_not_direction_mismatch():
+    """ISC-3 — live skips ONE mid-session BT signal; the index shift must not
+    cascade into a false F_BUG_DIRECTION_MISMATCH.
+
+    BT [Buy@14:45, Sell@15:00, Buy@15:15, Sell@15:30]; live skips the 14:45
+    Buy (in-position re-entry / data-source miss). Positional compare reads
+    live[0]=Sell vs bt[0]=Buy, live[1]=Buy vs bt[1]=Sell, live[2]=Sell vs
+    bt[2]=Buy → 3 false mismatches. Bar-time pairing maps all three live
+    trades to their same-action BT entries, leaving only the 14:45 Buy
+    unmapped (a benign missed signal) → B_DATA_SOURCE, zero flips.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 4, 14, 45), "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 15, 0),  "action": "Sell"},
+        {"time": _utc(2026, 6, 4, 15, 15), "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 15, 30), "action": "Sell"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 15, 0,  8),  "action": "Sell", "pnl": 10.0, "duration_secs": 200},
+        {"opened_at": _utc(2026, 6, 4, 15, 15, 5),  "action": "Buy",  "pnl": 20.0, "duration_secs": 200},
+        {"opened_at": _utc(2026, 6, 4, 15, 30, 6),  "action": "Sell", "pnl": 30.0, "duration_secs": 200},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(229), bt_entries, live_trades, [], 1,
+        {"dedup_skip_strategy_ids": set()},
+    )
+    assert cat != "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
+    assert cat == "B_DATA_SOURCE", f"got {cat}: {explanation}"
+
+
+def test_pl229_skip_middle_reentry_not_direction_mismatch():
+    """ISC-1 — PL orb sid=229 (2026-06-04). BT [Sell@13:45, Sell@14:00,
+    Buy@16:00]; live took the 13:45 Sell and 16:00 Buy but skipped the 14:00
+    Sell (already short — backtest fill-model re-entry live does not take).
+    Positional: live[1]=Buy vs bt[1]=Sell → false flip. Bar-time pairing
+    leaves the 14:00 Sell as a benign unmapped BT signal → B_DATA_SOURCE.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 4, 13, 45), "action": "Sell"},
+        {"time": _utc(2026, 6, 4, 14, 0),  "action": "Sell"},
+        {"time": _utc(2026, 6, 4, 16, 0),  "action": "Buy"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 13, 45, 8), "action": "Sell", "pnl": 40.0, "duration_secs": 8000},
+        {"opened_at": _utc(2026, 6, 4, 16, 0,  6), "action": "Buy",  "pnl": 25.0, "duration_secs": 500},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(229), bt_entries, live_trades, [], 1,
+        {"dedup_skip_strategy_ids": set()},
+    )
+    assert cat == "B_DATA_SOURCE", f"got {cat}: {explanation}"
+
+
+def test_gc205_missed_session_open_not_direction_mismatch():
+    """ISC-5 + ISC-4 — GC donchian sid=205 (2026-06-04). BT [Buy@13:30,
+    Sell@14:30, Sell@14:45]; live missed the 13:30 session-open Buy (IBKR
+    line starvation, #448) and emitted only the two 14:30/14:45 Sells. The
+    session-open exemption must key off the MISSED BT signal's 13:30
+    timestamp — NOT live_trades[0]=14:30, which the old code tested and which
+    is well past the 30-min open window → would have wrongly stayed F_BUG.
+    Bar-time pairing maps both live Sells, leaving the 13:30 Buy unmapped
+    with no coincident live flip → B_DATA_SOURCE.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 4, 13, 30), "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 14, 30), "action": "Sell"},
+        {"time": _utc(2026, 6, 4, 14, 45), "action": "Sell"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 14, 30, 8), "action": "Sell", "pnl": 15.0, "duration_secs": 400},
+        {"opened_at": _utc(2026, 6, 4, 14, 45, 5), "action": "Sell", "pnl": 20.0, "duration_secs": 400},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(205), bt_entries, live_trades, [], 1,
+        {"dedup_skip_strategy_ids": set()},
+    )
+    assert cat == "B_DATA_SOURCE", f"got {cat}: {explanation}"
+
+
+def test_genuine_opposite_action_flip_remains_f_bug_mid_session():
+    """ISC-2 (anti-criterion) — a REAL mid-session direction flip must STILL
+    be F_BUG_DIRECTION_MISMATCH. BT [Buy@15:00] vs live [Sell@15:00:10]: a
+    time-coincident opposite-action pair. The fix must not mask this.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 4, 15, 0), "action": "Buy"}]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 15, 0, 10), "action": "Sell", "pnl": -50.0, "duration_secs": 300},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(700), bt_entries, live_trades, [], 1,
+        {"dedup_skip_strategy_ids": set()},
+    )
+    assert cat == "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
+    assert "mid-session" in explanation
+
+
+def test_genuine_flip_near_session_open_is_data_source():
+    """ISC-4 — a real opposite-action flip whose BT signal sits inside the
+    30-min session-open window is data-source divergence, not an executor
+    bug. BT [Sell@13:35] vs live [Buy@13:35:30] → flip detected, but the BT
+    signal is 5 min past the 13:30 open → exempted to B_DATA_SOURCE.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 4, 13, 35), "action": "Sell"}]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 13, 35, 30), "action": "Buy", "pnl": 5.0, "duration_secs": 300},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(701), bt_entries, live_trades, [], 1,
+        {"dedup_skip_strategy_ids": set()},
+    )
+    assert cat == "B_DATA_SOURCE", f"got {cat}: {explanation}"
+    assert "session open" in explanation
+
+
+def test_detect_direction_flips_helper_returns_unmapped_bt_timestamp():
+    """detect_direction_flips reports the UNMAPPED BT signal's timestamp so the
+    session-open exemption can key off the diverged signal (#460)."""
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 4, 15, 0), "action": "Buy"}]
+    live_trades = [{"opened_at": _utc(2026, 6, 4, 15, 0, 10), "action": "Sell"}]
+    flips = audit.detect_direction_flips(bt_entries, live_trades, 180)
+    assert len(flips) == 1
+    assert flips[0]["bt_action"] == "Buy"
+    assert flips[0]["live_action"] == "Sell"
+    assert flips[0]["bt_time"] == _utc(2026, 6, 4, 15, 0).replace(tzinfo=None)
+
+
+def test_detect_direction_flips_ignores_benign_skip():
+    """A same-direction skip (no opposite-action coincidence) yields zero flips."""
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 4, 14, 45), "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 15, 0),  "action": "Sell"},
+    ]
+    live_trades = [{"opened_at": _utc(2026, 6, 4, 15, 0, 8), "action": "Sell"}]
+    flips = audit.detect_direction_flips(bt_entries, live_trades, 180)
+    assert flips == []
+
+
+def test_detect_direction_flips_same_action_does_not_shadow_real_flip():
+    """Tie-break safety — a same-action unmapped BT at the SAME distance as an
+    opposite-action unmapped BT must NOT shadow the real flip (false-negative
+    guard, Forge audit on #460/#466).
+
+    BT [Buy@15:00, Buy@15:02, Sell@15:02] vs live [Buy@15:00, Buy@15:01].
+    _map_bt_to_live maps Buy@15:00↔live[0]; live[1] (Buy@15:01) is left
+    unmapped with BOTH Buy@15:02 (same action, dt=60) and Sell@15:02
+    (opposite, dt=60) unmapped and equidistant. An action-BLIND nearest pick
+    could land on the Buy@15:02 and silently drop the flip. The
+    opposite-action filter selects the Sell@15:02 → 1 genuine flip.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 4, 15, 0),  "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 15, 2),  "action": "Buy"},
+        {"time": _utc(2026, 6, 4, 15, 2),  "action": "Sell"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 4, 15, 0, 0), "action": "Buy"},
+        {"opened_at": _utc(2026, 6, 4, 15, 1, 0), "action": "Buy"},
+    ]
+    flips = audit.detect_direction_flips(bt_entries, live_trades, 180)
+    assert len(flips) == 1, f"expected the opposite-action flip, got {flips}"
+    assert flips[0]["bt_action"] == "Sell"
+    assert flips[0]["live_action"] == "Buy"
