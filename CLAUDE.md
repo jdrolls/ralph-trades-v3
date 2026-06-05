@@ -14,6 +14,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Deploy parity (Mac → dora) is monitored — assume it works, but check the alarm.** A continuous-cadence Mac launchctl job (`scripts/check-deploy-parity-cron.sh`, every 30 min) hashes a canonical file set on both sides and posts to Telegram on STARTING / OK / FAILED. If a recent merge isn't taking effect in production, look for a `🚨 [parity-check] FAILED` Telegram message before re-tracing the code; the deploy plane is the more common culprit than the merge being wrong. Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
 
+**The primary `~/live/ralph-trades-v3` checkout is a pinned hub, not a workbench.** It is a Syncthing-mirrored deploy surface — keep it clean on `origin/main`, do ALL work in worktrees off `origin/main`, and deploy git-only (merge to `main` → `git pull` on dora). Never edit the primary working tree and let Syncthing carry uncommitted code to prod — that's how `backtest-faithful` ran untracked for days. The parity cron now drift-alerts when the Mac primary is dirty/behind or dora carries uncommitted code. Full rule: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md#the-primary-checkout-is-a-pinned-hub--never-branch-edit-or-deploy-from-it). Issue [#464](https://github.com/jdrolls/ralph-trades-v3/issues/464).
+
 ## Build & Run Commands
 
 ### Engine (Python 3.11+)

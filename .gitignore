@@ -90,9 +90,16 @@ htmlcov/
 *.bak
 *.bak.*
 *.bak2
+# Secrets backups + timestamped/runaway .bak copies (issue #464 — never let
+# `git add -A` stage a leaked secrets backup or scratch wrapper backup).
+.env.bak*
+*.bak-*
 
 # Syncthing/Resilio sync-conflict copies
 *.sync-conflict-*
+
+# Worktree churn — agent worktrees live under .claude/worktrees/ (issue #464).
+.claude/worktrees/
 
 # OS
 Thumbs.db
