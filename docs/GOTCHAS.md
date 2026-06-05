@@ -158,6 +158,8 @@
 
 **57. ssh-launched dora builds via `nohup` + captured PID, never `Bash run_in_background`** — Harness auto-backgrounds Bash >15.1KB stdout. Local bash exits, SSH closes, but bun child keeps running on dora. Starting a 2nd build → `.next/` race. **Always:** `nohup ./node_modules/.bin/next build --no-lint > /tmp/build.log 2>&1 & echo "PID: $!"`. Wait via `Monitor` `until ! ssh dora "kill -0 $PID 2>/dev/null"; do sleep 30; done`.
 
+**58. `dashboard/tsconfig.json` had no `target` → spreading a `Set`/`Map` silently breaks `next build`** — With no `target`, `tsc`/`next build` defaulted low and `[...new Set(x)]` / `[...map.keys()]` failed with TS2802 ("--downlevelIteration or --target es2015+"). `next.config.js` only sets `eslint.ignoreDuringBuilds` — **TypeScript errors are NOT ignored**, so this HARD-fails the production build, leaving prod on a stale `.next`. Surfaced 2026-06-04: origin/main was build-broken on `explorer/[id]/page.tsx:704` (`[...new Set(extraFirms)]`). **Fixed two ways:** added `"target": "es2017"` to `dashboard/tsconfig.json` (the durable fix — raw Set/Map spreads now compile), and the explorer line was patched to `Array.from(...)`. Rule still holds for safety: prefer `Array.from(new Set(x))` over a bare spread, and run `bunx next build --no-lint` before any dashboard deploy.
+
 ## API
 
 **58. Router Split (PR #78)** — Endpoints in `api/src/routes/{engine,winners,leaderboard,live,prop-farm,learning,health,risk,scaling,home}.ts`. `index.ts` is 60-line bootstrap. Bearer-auth at `api/src/middleware/auth.ts`, attached per-router (mutating routers carry it). When adding an endpoint: pick the router file, attach `authMiddleware` if mutation. Don't put endpoints in `index.ts`.
