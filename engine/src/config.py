@@ -262,6 +262,15 @@ class Settings(BaseSettings):
     ralph_pre_export_stale_threshold_seconds: int = Field(default=180)
     ralph_watchdog_resubscribe_cooldown_seconds: int = Field(default=300)
 
+    # issue #448 Layer 2: kill-switch for the dark-instrument RECOVERY path
+    # (advancing-bar resubscribe). When False, _check_dark_instruments still
+    # DETECTS + Telegram-alerts dark instruments but never resubscribes — lets
+    # the operator fall back to detection-only without a redeploy if recovery
+    # ever misbehaves. Default True (recovery on). Recovery is additionally
+    # cooldown-gated by ralph_watchdog_resubscribe_cooldown_seconds (shared
+    # ledger) so the dark-path and stale-path can never double-resubscribe.
+    ralph_dark_instrument_recovery_enabled: bool = Field(default=True)
+
     # V4.1.37 (issue #221): Post-quarantine auto-recovery for failed session
     # flattens. After 3x closeposition retries fail and the strategy is
     # quarantined, spawn a background task that attempts a second-path
