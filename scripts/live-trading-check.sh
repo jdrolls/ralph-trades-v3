@@ -1158,9 +1158,9 @@ fi
 #   - ralph-sunday-ibkr-backfill.timer (issue #181) — weekly 365-day re-baseline
 #   - ralph-live-eval.timer            (V4.0 daily live-vs-backtest comparison)
 #   - ralph-winner-reeval.timer        (V4.0 nightly winner-degradation check)
-# Intentionally NOT in this list: ralph-data-refresh.timer — deprecated by
-# #349; if it's still enabled after the #349 migration completes that's an
-# operator concern, not a critical-gate.
+# Intentionally NOT in this list: ralph-data-refresh.timer — RETIRED by #371
+# (disabled + unit files removed on 2026-06-05). The Tradovate REST path had no
+# market-data entitlement and wrote 0 bars nightly; bars come from IBKR backfill.
 TIMER_HEALTH_DETAIL=""
 TIMER_HEALTH_BAD=0
 CRITICAL_TIMERS=(

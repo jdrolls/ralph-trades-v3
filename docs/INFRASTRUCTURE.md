@@ -77,7 +77,7 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 | `ralph-engine.service` | **user** | `~/.config/systemd/user/ralph-engine.service` | N/A | 16 |
 | `ralph-api.service` | user | `~/.config/systemd/user/ralph-api.service` | 4000 | - |
 | `ralph-dashboard.service` | user | `~/.config/systemd/user/ralph-dashboard.service` | 3000 | - |
-| `ralph-data-refresh.timer` | user | `~/.config/systemd/user/ralph-data-refresh.timer` | N/A | - |
+| ~~`ralph-data-refresh.timer`~~ | user | **RETIRED (issue #371)** — disabled/removed; Tradovate had no MD entitlement | N/A | - |
 | `ralph-winner-reeval.timer` | user | `~/.config/systemd/user/ralph-winner-reeval.timer` | N/A | - |
 
 **All services use `systemctl --user` (no sudo required).**
@@ -104,8 +104,7 @@ journalctl --user -u ralph-dashboard -f
 
 #### V4.0 Timers
 ```bash
-# Data refresh (runs daily at 23:00 UTC)
-systemctl --user status ralph-data-refresh.timer
+# ralph-data-refresh.timer is RETIRED (issue #371) — disabled/removed on dora.
 
 # Winner re-evaluation (runs daily at 23:30 UTC)
 systemctl --user status ralph-winner-reeval.timer

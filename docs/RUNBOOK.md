@@ -1242,35 +1242,28 @@ V4.0 adds Tradovate integration, live trading, performance monitoring, and daily
 
 | Service | Schedule | Purpose |
 |---------|----------|---------|
-| `ralph-data-refresh.timer` | 23:00 UTC (6 PM ET) | Fetch daily bars from Tradovate |
+| ~~`ralph-data-refresh.timer`~~ | ~~23:00 UTC~~ | **RETIRED (issue #371)** — Tradovate REST fetch had no market-data entitlement; wrote 0 bars nightly. Bars now come from IBKR via `ralph-daily-ibkr-backfill.timer`. |
 | `ralph-winner-reeval.timer` | 23:30 UTC (6:30 PM ET) | Re-evaluate winners for degradation |
+
+> **`ralph-data-refresh.timer` is RETIRED (issue #371, Option A, 2026-06-05).** The
+> Tradovate `getchart` REST call returned `OperationNotSupported` / `mode: None`
+> on a free TRIAL login with no market-data entitlement — 0 usable bars every
+> run, firing a `🚨 data_refresh FAILED` Telegram alert nightly. Nothing consumed
+> the `<sym>_1m.parquet` it (didn't) write; the real bar source is IBKR/NT
+> stitched parquet. Unit files were removed from the repo and the timer disabled
+> on dora (`systemctl --user disable --now ralph-data-refresh.timer`). Do NOT
+> restore it without a paid Tradovate market-data subscription. For bar recovery
+> use `python3 scripts/ibkr_backfill.py --days 90` (see PARQUET_CACHE.md).
 
 ```bash
 # Check timers are active and when they last ran
 systemctl --user list-timers --all
 
-# Check last data refresh result
-journalctl --user -u ralph-data-refresh.service --since '24 hours ago' --no-pager | tail -10
-
-# Manual data refresh (via systemd — preferred)
-systemctl --user start ralph-data-refresh.service
-journalctl --user -u ralph-data-refresh.service -f  # watch logs
-
-# Manual data refresh (direct — for debugging)
-cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
-python -m src.jobs.data_refresh --backfill-days 1
-
 # Manual winner re-evaluation
 systemctl --user start ralph-winner-reeval.service
-
-# Full backfill (365 days — run once for new instruments)
-cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
-python -m src.jobs.data_refresh --backfill-days 365
 ```
 
 **Note:** No bars will be returned on weekends (Sat/Sun). Futures markets run Sunday 6PM ET through Friday 5PM ET.
-
-**CRITICAL (V4.0.1 fix):** Service files must reference `/home/administrator/` NOT `/home/ralph/`. If timers fail with exit code 203/EXEC, check the paths in `~/.config/systemd/user/ralph-data-refresh.service`.
 
 ### Tradovate API Auth
 

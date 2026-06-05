@@ -7,9 +7,10 @@
 # Scheduled via systemd: ralph-daily-ibkr-backfill.timer (Mon..Fri 22:30 UTC).
 #
 # WHY THIS EXISTS — issue #349:
-#   - ralph-data-refresh.timer (Tradovate Demo path) runs daily but writes
-#     <sym>_1m.parquet (NOT *_stitched.parquet) and has been returning
-#     no_bars_returned on every symbol for weeks — silent no-op deprecated path.
+#   - ralph-data-refresh.timer (Tradovate Demo path) ran daily but wrote
+#     <sym>_1m.parquet (NOT *_stitched.parquet) and returned no_bars_returned
+#     on every symbol — silent no-op. RETIRED by #371 (2026-06-05); this IBKR
+#     wrapper is now the sole daily bar refresh.
 #   - ralph-sunday-ibkr-backfill.timer (IBKR path) runs ONCE per week. When
 #     it succeeds, cache is fresh Monday; by Friday it's 5d old. When it
 #     fails, cache goes 7+ days stale before any human notices.
