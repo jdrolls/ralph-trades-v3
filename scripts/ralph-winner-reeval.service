@@ -1,6 +1,6 @@
 [Unit]
 Description=Ralph V4 Daily Winner Re-Evaluation
-After=network.target postgresql.service ralph-data-refresh.service
+After=network.target postgresql.service
 
 [Service]
 Type=oneshot
