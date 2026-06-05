@@ -662,6 +662,66 @@ gate9_cliff=235|SimCT-Bulenox-1|MCL.v.0|bb_fade|-2050|2000|-50|CRITICAL|live" \
     "prev" \
     "1"
 
+# ---- Test 19: GATE_8 role='test' stays CRITICAL (fail-safe — only 'bench' downgrades) ----
+# 'test' is the documented third role value (dora: bench/live/test). It is NOT
+# bench, so it MUST route loud. Guards against a refactor from `!= "bench"` to
+# `== "live"` silently dropping the safety guarantee.
+run_test \
+    "Gate 8 role=test silent-strategy stays CRITICAL (fail-safe) (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=998|SimRalph-99|NQ.v.0|bb_squeeze|NEVER|10|test" \
+    2 \
+    "GATE_8.*silent-since-deployment regression.*role=test" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Test 20: GATE_8 EMPTY/unknown role stays CRITICAL (fail-safe — malformed → loud) ----
+# An empty 7th field (NULL/malformed role) must land in the LOUD bucket, never
+# the soft bench bucket. This is the silent-downgrade hazard the `!= "bench"`
+# test (vs `== "live"`) is designed to be safe against.
+run_test \
+    "Gate 8 empty/unknown role silent-strategy stays CRITICAL (fail-safe) (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+silent_strategies=997|SimRalph-98|ES.v.0|orb|NEVER|10|" \
+    2 \
+    "GATE_8.*silent-since-deployment regression" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
+# ---- Test 21: GATE_9 role='test' at-cliff stays CRITICAL (fail-safe) ----
+run_test \
+    "Gate 9 role=test at-cliff stays CRITICAL (fail-safe) (#446)" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=10
+runs_1h=50
+runs_24h=300
+gate9_cliff=996|SimRalph-97|NQ.v.0|bb_squeeze|-2100|2000|-100|CRITICAL|test" \
+    2 \
+    "GATE_9.*max_drawdown cliff.*role=test" \
+    "" \
+    "1" \
+    "prev" \
+    "1"
+
 # ---- Summary ----
 echo
 echo "== Results: $PASS_COUNT passed, $FAIL_COUNT failed =="
