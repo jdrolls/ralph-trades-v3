@@ -701,7 +701,7 @@ function FirmScoresCard({
   const extraFirms = firmScores
     .map((s) => s.firm)
     .filter((firm) => !FIRM_ORDER.includes(firm as (typeof FIRM_ORDER)[number]));
-  const comparisonFirms: string[] = [...knownFirms, ...new Set(extraFirms)];
+  const comparisonFirms: string[] = [...knownFirms, ...Array.from(new Set(extraFirms))];
   const firmLabel = (firm: string): string =>
     FIRM_LABELS[firm] ?? firm.charAt(0).toUpperCase() + firm.slice(1);
 
