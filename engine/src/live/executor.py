@@ -120,13 +120,6 @@ def _signal_window_bar_limit(base_tf: str) -> int:
 # the literal "SimRalph" prefix; any deviation belongs in the alert path.
 _FWD_TEST_PREFIX = "simralph"
 
-# Issue #453: number of consecutive suspect-fill rejections on one pending
-# order before we fire a Telegram alert. A genuine transient bad CrossTrade
-# avg_price self-heals within a poll or two; persistent rejection means the
-# CT read is stuck wrong and an operator must look — the order is left
-# pending (never booked, never invented), so this is the visibility valve.
-_FILL_REJECT_ALERT_THRESHOLD = 3
-
 # Issue #352: lower-bound grace for the NT-execution recovery entry search.
 #
 # Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
@@ -4188,6 +4181,153 @@ class StrategyExecutor:
             )
         return ""
 
+    def _lookup_broker_entry_fill_price(
+        self, account: str, base_symbol: str, action: str, placed_at,
+    ) -> float:
+        """Issue #461: return the BROKER's REAL traded-contract entry fill price
+        (``nt_executions.price``) for this entry, or 0.0 if none/error.
+
+        The entry-side sibling of #454's ``_lookup_broker_exit_fill_price``. The
+        live executor marks gold against the ``.v.0`` continuous (~4505) while the
+        real NinjaTrader-traded contract fills ~24pts lower (~4480); CrossTrade's
+        REST ``/positions`` avg_price and the IBKR ``.v.0`` mark are in different
+        reference frames. NinjaTrader pushes the real traded-contract fill to
+        ``nt_executions`` (``price``) in ~ms. When a matching entry execution
+        exists we prefer its real fill price; otherwise the caller falls back to
+        the CT price (current behavior), so this can only improve fidelity, never
+        block a fill.
+
+        Match shape is identical to ``_lookup_broker_fill_time``: account + base
+        instrument + entry side within ``placed_at`` +/- 120s, earliest row first.
+        ``max_positions=1`` means at most one matching entry fill exists in the
+        window, so this cannot grab a foreign order's fill. Fail-safe: any error
+        returns 0.0 and is logged at debug, never raised.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return 0.0
+        entry_side = "Long" if action == "Buy" else "Short"
+        try:
+            start_t = placed_at - timedelta(seconds=120)
+            end_t = placed_at + timedelta(seconds=120)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "start_t": start_t,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.price is not None:
+                return float(row.price)
+        except Exception as e:  # noqa: BLE001 — entry-fill-price lookup must never break fill handling
+            log.debug(
+                "broker_entry_fill_price_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return 0.0
+
+    def _resolve_entry_fill_price(
+        self, strategy: "LiveStrategy", ct_price: float, instrument: str,
+        account: str, action: str, placed_at,
+    ) -> tuple[float, str]:
+        """Issue #461 (fix #1+#3): resolve the entry price to BOOK, preferring the
+        real traded-contract fill over the CrossTrade ``avg_price`` / ``.v.0`` mark.
+
+        Returns ``(price_to_book, source)`` with ``source`` one of
+        ``"broker"`` | ``"ct"`` | ``"ct_suspect"``. This method NEVER returns a
+        signal to leave the order pending — a detected CT fill is a REAL broker
+        position and MUST be booked + exit-managed by Ralph (#461 fix #3
+        invariant; supersedes #453's leave-pending-on-price-quality semantics).
+        Under ``RALPH_LIVE_BACKTEST_FAITHFUL`` this is automatically observe-only
+        because no path here can block a fill.
+
+        Resolution order:
+          1. If NinjaTrader has the real traded-contract entry fill
+             (``_lookup_broker_entry_fill_price`` > 0) -> BOOK that price. Log an
+             observe-only divergence line + audit row if it materially diverges
+             from the CT price (gold's ~24pt frame offset).
+          2. Otherwise -> BOOK the CT price. If the CT price deviates from the
+             ``.v.0`` mark beyond the band, tag it ``"ct_suspect"`` and emit an
+             observe-only audit row (the old reject-and-leave-pending path is
+             gone — we book and watch).
+        """
+        base_symbol = instrument.replace(".v.0", "").replace(" ", "").split(" ")[0]
+        broker = self._lookup_broker_entry_fill_price(account, base_symbol, action, placed_at)
+
+        # Band: 2 * sl_ticks * tick_size, else 0.5% of the reference price.
+        sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
+
+        if broker > 0:
+            band = 2.0 * sl_ticks * strategy.tick_size if sl_ticks > 0 else 0.005 * broker
+            if abs(broker - float(ct_price)) > band:
+                log.info(
+                    "entry_fill_ct_vs_broker_divergence: strategy_id=%d instrument=%s "
+                    "ct=%.4f broker=%.4f band=%.4f — booking real traded-contract fill (#461)",
+                    strategy.id, instrument, float(ct_price), broker, band,
+                )
+                self._record_rejection_event(
+                    event_type="entry_fill_ct_broker_divergence",
+                    strategy_id=strategy.id,
+                    sim_account=account,
+                    instrument=instrument,
+                    reason=f"ct={ct_price:.4f} broker={broker:.4f} band={band:.4f}",
+                    action_taken="booked_broker_price",
+                )
+            return (broker, "broker")
+
+        # No broker corroboration yet — fall back to the CT price, but flag a
+        # suspect deviation from the .v.0 mark for observability (observe-only;
+        # we BOOK regardless).
+        try:
+            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+        except Exception as e:  # noqa: BLE001 — never let marking break dispatch
+            log.warning(
+                "entry_fill_resolve_no_mark: strategy_id=%d instrument=%s error=%s "
+                "— booking CT price unvalidated (#461)",
+                strategy.id, instrument, str(e), exc_info=True,
+            )
+            return (float(ct_price), "ct")
+        if bars is None or bars.empty:
+            return (float(ct_price), "ct")
+        mark = float(bars.iloc[-1]["Close"])
+        if mark <= 0:
+            return (float(ct_price), "ct")
+        band = 2.0 * sl_ticks * strategy.tick_size if sl_ticks > 0 else 0.005 * mark
+        deviation = abs(float(ct_price) - mark)
+        if deviation > band:
+            log.warning(
+                "entry_fill_suspect_no_broker_corroboration: strategy_id=%d instrument=%s "
+                "ct=%.4f mark=%.4f deviation=%.4f band=%.4f — booking CT price "
+                "(observe-and-proceed, #461)",
+                strategy.id, instrument, float(ct_price), mark, deviation, band,
+            )
+            self._record_rejection_event(
+                event_type="entry_fill_suspect_no_broker",
+                strategy_id=strategy.id,
+                sim_account=account,
+                instrument=instrument,
+                reason=f"ct={ct_price:.4f} mark={mark:.4f} deviation={deviation:.4f} band={band:.4f}",
+                action_taken="booked_ct_price_observe_only",
+            )
+            return (float(ct_price), "ct_suspect")
+        return (float(ct_price), "ct")
+
     def _update_order_status(self, order_db_id: int, status: str) -> None:
         """Update a live_order status (e.g., Failed, Cancelled)."""
         from sqlalchemy import text
@@ -4257,18 +4397,34 @@ class StrategyExecutor:
         if order_info["action"] == "Sell":
             quantity = -quantity
 
+        # #461: snapshot the .v.0 mark at entry so unrealized P&L can be computed
+        # in a single (.v.0) reference frame later — the entry price booked above
+        # may be the real traded-contract fill (a different frame than the .v.0
+        # current price used by _update_position_prices). Best-effort; NULL falls
+        # back to the legacy mixed-frame P&L.
+        entry_v0_mark = None
+        try:
+            _b = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            if _b is not None and not _b.empty:
+                _m = float(_b.iloc[-1]["Close"])
+                if _m > 0:
+                    entry_v0_mark = _m
+        except Exception:  # noqa: BLE001 — marking is best-effort; NULL is a valid fallback
+            entry_v0_mark = None
+
         with get_db() as db:
             db.execute(
                 text("""
                     INSERT INTO live_positions
-                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, opened_at)
-                    VALUES (:sid, :sym, :qty, :price, NOW())
+                    (live_strategy_id, contract_symbol, quantity, avg_entry_price, entry_v0_mark, opened_at)
+                    VALUES (:sid, :sym, :qty, :price, :ev0, NOW())
                 """),
                 {
                     "sid": strategy.id,
                     "sym": strategy.contract_symbol or strategy.instrument_id,
                     "qty": quantity,
                     "price": fill_price,
+                    "ev0": entry_v0_mark,
                 },
             )
 
@@ -4377,7 +4533,7 @@ class StrategyExecutor:
             open_positions = db.execute(
                 text("""
                     SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.avg_entry_price,
-                           lp.contract_symbol
+                           lp.contract_symbol, lp.entry_v0_mark
                     FROM live_positions lp
                     WHERE lp.closed_at IS NULL
                 """)
@@ -4404,12 +4560,24 @@ class StrategyExecutor:
                 continue
 
             current_price = float(bars.iloc[-1]["Close"])
-            entry_price = float(pos.avg_entry_price)
             quantity = pos.quantity  # Signed: positive=long, negative=short
 
-            # P&L: (current - entry) * quantity * point_value
-            # quantity is signed, so this works for both long and short
-            unrealized_pnl = (current_price - entry_price) * quantity * strategy.point_value
+            entry_v0 = getattr(pos, "entry_v0_mark", None)
+            if entry_v0 is not None and float(entry_v0) > 0:
+                # #461: basis-correct P&L. The current price is the .v.0 mark; the
+                # booked entry may be the real traded-contract fill (a different
+                # frame). Marking BOTH legs in the .v.0 frame makes the constant
+                # contract-vs-continuous basis cancel, so a gold position no longer
+                # shows a phantom ~25pt loss the instant it opens.
+                unrealized_pnl = (
+                    (current_price - float(entry_v0)) * quantity * strategy.point_value
+                )
+            else:
+                # Fallback (pre-migration rows / feed gap at entry) — byte-identical
+                # to the prior mixed-frame behavior.
+                unrealized_pnl = (
+                    (current_price - float(pos.avg_entry_price)) * quantity * strategy.point_value
+                )
 
             with get_db() as db:
                 db.execute(
@@ -4421,195 +4589,6 @@ class StrategyExecutor:
                     {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
                 )
             strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
-
-    def _validate_entry_fill_price(
-        self, strategy: "LiveStrategy", fill_price: float, instrument: str
-    ) -> bool:
-        """Issue #453: sanity-check a CrossTrade-reported entry fill price
-        against the live IBKR mark before booking it.
-
-        The fast-poll / regular-poll fill detection reads ``pos.avg_price``
-        from CrossTrade's REST ``/positions``. On 2026-06-03 that read returned
-        GC ``4427.40`` — ~34 points off the real ~4460 market — with no
-        corroborating NinjaTrader execution, turning a ~$630 trade into a
-        $3,440 phantom loss on a funded Apex account and tripping the
-        per-strategy daily-loss limit.
-
-        A genuine fill cannot already be multiple stop-distances away from the
-        current market the instant it is detected. We reject any fill whose
-        deviation from the live IBKR mark exceeds ``2 * sl_ticks`` (the
-        operator-chosen, strategy-relative band). Strategies with no stop scale
-        (``sl_ticks <= 0``) fall back to a 0.5%-of-mark band.
-
-        Returns True if the price is acceptable — OR if it cannot be validated
-        because no IBKR mark is available (fail-OPEN: the real incident had a
-        healthy feed, so the band still fires when it matters; fail-closed
-        would block ALL entries during a feed gap). Returns False to REJECT:
-        the caller MUST NOT book the price and MUST leave the order pending for
-        re-poll.
-        """
-        try:
-            bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-        except Exception as e:  # noqa: BLE001 — never let validation break dispatch
-            # exc_info so a code bug (AttributeError/TypeError from a future
-            # refactor) is distinguishable from a real feed gap — both fail open,
-            # but only one should be chased. Mirrors the #155 fast-poll handler.
-            log.warning(
-                "entry_fill_validate_no_mark: strategy_id=%d instrument=%s error=%s "
-                "— booking unvalidated (#453)",
-                strategy.id, instrument, str(e), exc_info=True,
-            )
-            return True
-        if bars is None or bars.empty:
-            log.warning(
-                "entry_fill_validate_no_mark: strategy_id=%d instrument=%s "
-                "— no IBKR bar, booking unvalidated (#453)",
-                strategy.id, instrument,
-            )
-            return True
-
-        mark = float(bars.iloc[-1]["Close"])
-        if mark <= 0:
-            return True
-
-        sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
-        if sl_ticks > 0:
-            band = 2.0 * sl_ticks * strategy.tick_size
-        else:
-            # Bracketless / no stop scale — fall back to a 0.5%-of-mark band.
-            band = 0.005 * mark
-
-        deviation = abs(float(fill_price) - mark)
-        if deviation > band:
-            log.warning(
-                "entry_fill_price_rejected: strategy_id=%d instrument=%s fill=%.4f "
-                "mark=%.4f deviation=%.4f band=%.4f sl_ticks=%d — suspect CT avg_price, "
-                "leaving pending for re-poll (#453)",
-                strategy.id, instrument, float(fill_price), mark, deviation, band, sl_ticks,
-            )
-            return False
-        return True
-
-    async def _handle_suspect_fill(
-        self, pending: dict, strategy: "LiveStrategy", instrument: str,
-        position_confirmed_real: bool = False,
-    ) -> None:
-        """Issue #453: track repeated suspect-fill rejections for one pending
-        order and alert. The order is left pending (never booked, never
-        invented).
-
-        ``position_confirmed_real=True`` is passed ONLY from the late-fill site,
-        where CrossTrade has confirmed a REAL open position (>60s elapsed) at a
-        suspect price. That state is urgent: the position exists at the broker
-        but Ralph is NOT exit-managing it (the exit loop skips strategies with a
-        pending order), so the broker-side bracket is the only protection. We
-        therefore alert IMMEDIATELY (count==1) and re-alert on a cadence with a
-        CRITICAL message telling the operator to reconcile/flatten manually. The
-        deeper auto-flatten-vs-book-at-mark decision is tracked as a follow-up.
-
-        For the transient fast-poll / regular-entry sites CrossTrade has only
-        just opened the position, so a bad read is expected to self-heal on the
-        next poll: alert at the threshold, then re-alert on a cadence so a
-        persistently-stuck price is never silenced after a single ping
-        (re-alert fixes the prior `==`-once-then-silent behavior)."""
-        count = pending.get("fill_reject_count", 0) + 1
-        pending["fill_reject_count"] = count
-
-        if position_confirmed_real:
-            if count == 1 or count % 12 == 0:
-                log.error(
-                    "entry_fill_real_position_unmanaged: strategy_id=%d instrument=%s "
-                    "rejections=%d — CT confirms a REAL position at a suspect price, NOT "
-                    "exit-managed by Ralph, reconcile/flatten manually (#453)",
-                    strategy.id, instrument, count,
-                )
-                await self._notify_fill_reject_alert(
-                    strategy, instrument, count, position_confirmed_real=True,
-                )
-            return
-
-        if count == _FILL_REJECT_ALERT_THRESHOLD or (
-            count > _FILL_REJECT_ALERT_THRESHOLD and count % 12 == 0
-        ):
-            log.error(
-                "entry_fill_price_repeatedly_rejected: strategy_id=%d instrument=%s "
-                "rejections=%d — CT avg_price still suspect, order left pending (#453)",
-                strategy.id, instrument, count,
-            )
-            await self._notify_fill_reject_alert(strategy, instrument, count)
-
-    async def _notify_fill_reject_alert(
-        self, strategy: "LiveStrategy", instrument: str, count: int,
-        position_confirmed_real: bool = False,
-    ) -> None:
-        """Issue #453: Telegram alert + audit row when an entry fill price is
-        rejected as suspect (CT avg_price far from the IBKR mark). Mirrors
-        _notify_rejection_alert, including the _record_rejection_event audit
-        trail on every path (emit, forward-test-suppressed, no-telegram)."""
-        event_type = (
-            "suspect_fill_real_unmanaged" if position_confirmed_real else "suspect_fill"
-        )
-        if not _should_alert_for_strategy(strategy):
-            log.debug(
-                "telegram_suppressed_forward_test: alert=fill_reject strategy_id=%d account=%s",
-                strategy.id, strategy.broker_account_name,
-            )
-            self._record_rejection_event(
-                event_type=event_type,
-                strategy_id=strategy.id,
-                sim_account=strategy.broker_account_name,
-                instrument=instrument,
-                reason=f"fill_reject_count={count}",
-                action_taken="alert_skipped_forward_test",
-            )
-            return
-        from src.config import get_settings
-        settings = get_settings()
-        token = settings.telegram_bot_token
-        chat_id = settings.telegram_chat_id
-        if not token or not chat_id:
-            self._record_rejection_event(
-                event_type=event_type,
-                strategy_id=strategy.id,
-                sim_account=strategy.broker_account_name,
-                instrument=instrument,
-                reason=f"fill_reject_count={count}",
-                action_taken="alert_skipped_no_telegram",
-            )
-            return
-        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
-        if position_confirmed_real:
-            msg = (
-                "🚨 <b>Ralph REAL Position Unmanaged</b>\n\n"
-                f"Strategy: {strategy_name} (id={strategy.id})\n"
-                f"Instrument: {instrument}\n"
-                f"Rejected polls: {count}\n"
-                "CrossTrade confirms a REAL open position at a suspect price. Ralph is "
-                "NOT exit-managing it — reconcile or flatten manually (#453)"
-            )
-        else:
-            msg = (
-                "⚠️ <b>Ralph Suspect Fill Price</b>\n\n"
-                f"Strategy: {strategy_name} (id={strategy.id})\n"
-                f"Instrument: {instrument}\n"
-                f"Rejected polls: {count}\n"
-                "CrossTrade avg_price is far from the IBKR mark — order left "
-                "pending, not booked (#453)"
-            )
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        try:
-            import httpx
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
-        except Exception as e:
-            log.warning("telegram_fill_reject_alert_failed: %s", str(e))
-        self._record_rejection_event(
-            event_type=event_type,
-            strategy_id=strategy.id,
-            sim_account=strategy.broker_account_name,
-            instrument=instrument,
-            reason=f"fill_reject_count={count}",
-        )
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
         """V4.1.15: Aggressive post-send polling for CrossTrade fill detection.
@@ -4654,11 +4633,13 @@ class StrategyExecutor:
                         break
             if fill_price <= 0:
                 continue
-            # #453: reject a suspect CT avg_price (far from the live IBKR mark)
-            # BEFORE claiming/booking — leave the order pending for re-poll.
-            if not self._validate_entry_fill_price(strategy, fill_price, instrument):
-                await self._handle_suspect_fill(pending, strategy, instrument)
-                continue
+            # #461: resolve the price to BOOK — prefer the real traded-contract
+            # fill over CT avg_price / .v.0 mark. Never leaves the order pending
+            # (a detected CT fill is a REAL position and must be exit-managed).
+            book_price, fill_source = self._resolve_entry_fill_price(
+                strategy, fill_price, instrument, strategy.broker_account_name,
+                pending.get("action", ""), pending["placed_at"],
+            )
             # Claim the pending before DB writes so regular poll skips it
             try:
                 self._pending_orders.remove(pending)
@@ -4673,9 +4654,9 @@ class StrategyExecutor:
                 _lag_from_placed = -1.0
             log.info(
                 "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
-                "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f",
-                strategy.id, instrument, fill_price,
-                _detect_elapsed, _fp_tick, _lag_from_placed,
+                "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f source=%s",
+                strategy.id, instrument, book_price,
+                _detect_elapsed, _fp_tick, _lag_from_placed, fill_source,
             )
             try:
                 _bft = self._lookup_broker_fill_time(
@@ -4683,11 +4664,11 @@ class StrategyExecutor:
                     pending.get("action", ""), pending["placed_at"],
                 )
                 self._update_order_fill(
-                    pending["order_db_id"], fill_price=fill_price, quantity=pending["quantity"],
+                    pending["order_db_id"], fill_price=book_price, quantity=pending["quantity"],
                     fill_timestamp=_bft,
                 )
-                self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
-                self._create_position(strategy, pending, fill_price)
+                self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
+                self._create_position(strategy, pending, book_price)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                 self._consecutive_failures[strategy.id] = 0
@@ -5182,14 +5163,15 @@ class StrategyExecutor:
                     break
 
             if has_position and fill_price > 0:
-                # #453: reject a suspect CT avg_price before booking — leave
-                # pending so the next poll re-reads CT (self-heals on correction).
-                if not self._validate_entry_fill_price(strategy, fill_price, instrument):
-                    await self._handle_suspect_fill(pending, strategy, instrument)
-                    continue
+                # #461: resolve the price to BOOK (prefer real traded-contract
+                # fill); never leaves the order pending.
+                book_price, fill_source = self._resolve_entry_fill_price(
+                    strategy, fill_price, instrument, strategy.broker_account_name,
+                    pending.get("action", ""), pending["placed_at"],
+                )
                 log.info(
-                    "ct_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f",
-                    strategy.id, instrument, fill_price,
+                    "ct_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f source=%s",
+                    strategy.id, instrument, book_price, fill_source,
                 )
                 # Update order status — #409: stamp the real broker fill time
                 # (nt_executions.nt_time) instead of NOW() when a matching
@@ -5200,12 +5182,12 @@ class StrategyExecutor:
                 )
                 self._update_order_fill(
                     pending["order_db_id"],
-                    fill_price=fill_price,
+                    fill_price=book_price,
                     quantity=pending["quantity"],
                     fill_timestamp=_bft,
                 )
-                self._record_fill(pending["order_db_id"], fill_price, pending["quantity"])
-                self._create_position(strategy, pending, fill_price)
+                self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
+                self._create_position(strategy, pending, book_price)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                 await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
 
@@ -5244,24 +5226,20 @@ class StrategyExecutor:
                             late_pos = pos
                             break
                     if late_pos is not None and late_pos.avg_price > 0:
-                        # #453: reject a suspect CT avg_price before booking —
-                        # leave pending so a later poll re-reads CT.
-                        if not self._validate_entry_fill_price(
-                            strategy, late_pos.avg_price, instrument
-                        ):
-                            # CT confirms a REAL position (>60s elapsed) at a
-                            # suspect price → urgent: alert immediately, leave
-                            # pending (do NOT book a phantom price). See #453
-                            # follow-up for auto-flatten/book-at-mark decision.
-                            await self._handle_suspect_fill(
-                                pending, strategy, instrument,
-                                position_confirmed_real=True,
-                            )
-                            continue
-                        # Genuine late fill — record at the real CT price, not IBKR.
+                        # #459: CT confirms a REAL open position (>60s elapsed).
+                        # It MUST be booked + exit-managed by Ralph — the old
+                        # leave-pending path silently dropped real broker fills.
+                        # Resolve the price (prefer real traded-contract fill);
+                        # never leave pending.
+                        book_price, fill_source = self._resolve_entry_fill_price(
+                            strategy, late_pos.avg_price, instrument,
+                            strategy.broker_account_name,
+                            pending.get("action", ""), pending["placed_at"],
+                        )
                         log.info(
-                            "ct_late_fill_detected: strategy_id=%d instrument=%s fill_price=%.4f elapsed=%.1fs",
-                            strategy.id, instrument, late_pos.avg_price, elapsed,
+                            "ct_late_fill_booked: strategy_id=%d instrument=%s fill_price=%.4f "
+                            "elapsed=%.1fs source=%s",
+                            strategy.id, instrument, book_price, elapsed, fill_source,
                         )
                         _bft = self._lookup_broker_fill_time(
                             strategy.broker_account_name, base_symbol,
@@ -5269,14 +5247,14 @@ class StrategyExecutor:
                         )
                         self._update_order_fill(
                             pending["order_db_id"],
-                            fill_price=late_pos.avg_price,
+                            fill_price=book_price,
                             quantity=pending["quantity"],
                             fill_timestamp=_bft,
                         )
                         self._record_fill(
-                            pending["order_db_id"], late_pos.avg_price, pending["quantity"],
+                            pending["order_db_id"], book_price, pending["quantity"],
                         )
-                        self._create_position(strategy, pending, late_pos.avg_price)
+                        self._create_position(strategy, pending, book_price)
                         # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
                         await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
                         self._consecutive_failures[strategy.id] = 0
