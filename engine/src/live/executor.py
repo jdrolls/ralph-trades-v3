@@ -120,6 +120,14 @@ def _signal_window_bar_limit(base_tf: str) -> int:
 # the literal "SimRalph" prefix; any deviation belongs in the alert path.
 _FWD_TEST_PREFIX = "simralph"
 
+# issue #448 Layer 2: escalate a dark-instrument recovery (resubscribe) failure
+# only after this many CONSECUTIVE failures, so a persistent feed problem pages
+# the operator distinctly from the hourly "instrument dark" detection alert
+# without crying wolf on a single transient resubscribe miss. With the default
+# resubscribe cooldown (300s) and the ~5-min dark-check cadence, 3 failures
+# ≈ 15+ min of failed self-heal.
+_DARK_RECOVERY_ESCALATE_AFTER = 3
+
 # Issue #352: lower-bound grace for the NT-execution recovery entry search.
 #
 # Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
@@ -2733,6 +2741,10 @@ class StrategyExecutor:
             )
             if advancing:
                 self._dark_watch[instr] = (newest, now_mono)
+                # Bars are flowing again — clear any recovery-failure streak so a
+                # future dark episode starts the escalation counter fresh.
+                if hasattr(self, "_dark_recovery_failures"):
+                    self._dark_recovery_failures.pop(instr, None)
                 if instr in self._dark_watch_active:
                     self._dark_watch_active.discard(instr)
                     try:
@@ -2815,23 +2827,86 @@ class StrategyExecutor:
         # re-enter and stack a second attempt within the cooldown window (mirrors
         # the get_stale_instruments watchdog path).
         self._watchdog_resubscribe_last_at[instrument_id] = now_mono
+        if not hasattr(self, "_dark_recovery_failures"):
+            self._dark_recovery_failures: dict[str, int] = {}
+
+        ok = False
         try:
-            ok = await self.md_feed.resubscribe_instrument(instrument_id)
-            if ok:
-                log.warning(
-                    "instrument_dark_resubscribed: instrument=%s — Layer 2 recovery fired",
-                    instrument_id,
-                )
-            else:
-                log.error(
-                    "instrument_dark_resubscribe_failed: instrument=%s — retry after cooldown",
-                    instrument_id,
-                )
+            # Bound the per-instrument resubscribe — IB Gateway can hang on a
+            # half-open socket, and this await runs inside the heartbeat
+            # coroutine. An UNBOUNDED await here would stall the heartbeat and
+            # let the watchdog SIGTERM the whole executor (silent-failure-hunter
+            # PR #474 HIGH). 15s mirrors the pre-export resubscribe sibling.
+            ok = await asyncio.wait_for(
+                self.md_feed.resubscribe_instrument(instrument_id),
+                timeout=15,
+            )
+        except asyncio.TimeoutError:
+            log.error(
+                "instrument_dark_resubscribe_timeout: instrument=%s timeout=15s",
+                instrument_id,
+            )
         except Exception as e:
             log.error(
                 "instrument_dark_recovery_error: instrument=%s error=%s",
                 instrument_id, str(e),
             )
+
+        if ok:
+            self._dark_recovery_failures.pop(instrument_id, None)
+            log.warning(
+                "instrument_dark_resubscribed: instrument=%s — Layer 2 recovery fired",
+                instrument_id,
+            )
+            return
+
+        # Recovery did NOT succeed (False / timeout / exception). The hourly
+        # detection alert already says "dark"; escalate separately once the
+        # auto-heal has demonstrably failed N consecutive times so a persistent
+        # failure doesn't sit silent behind a log.error for an hour
+        # (silent-failure-hunter PR #474 HIGH). Counter clears on a successful
+        # resubscribe (above) or when the instrument starts advancing again
+        # (_check_dark_instruments advancing branch).
+        fails = self._dark_recovery_failures.get(instrument_id, 0) + 1
+        self._dark_recovery_failures[instrument_id] = fails
+        log.error(
+            "instrument_dark_resubscribe_failed: instrument=%s consecutive=%d — retry after cooldown",
+            instrument_id, fails,
+        )
+        if fails >= _DARK_RECOVERY_ESCALATE_AFTER:
+            await self._notify_dark_recovery_failing(instrument_id, fails)
+
+    async def _notify_dark_recovery_failing(self, instrument: str, consecutive: int) -> None:
+        """issue #448 Layer 2: escalation Telegram when auto-recovery (resubscribe)
+        for a dark instrument has failed ``consecutive`` times in a row. Distinct
+        from the detection alert (which says the instrument is dark): this says the
+        self-heal is NOT recovering the feed and a human should intervene. Deduped
+        60-min, keyed on the full instrument id (consistent with the detection
+        alert) so mini/micro siblings cannot cross-suppress.
+        """
+        from src.live._alert_dedup import should_fire
+        if not await should_fire("instrument_dark_recovery_failing", instrument, window_minutes=60):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        root = instrument.split(".")[0]
+        msg = (
+            "🛠️ <b>Ralph Dark-Instrument Recovery FAILING</b>\n\n"
+            f"<b>{root}</b> — auto-resubscribe failed {consecutive}× in a row\n"
+            f"The dark-instrument self-heal is not recovering the feed.\n"
+            f"Manual intervention likely needed — check IBKR Gateway / line limit."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_dark_recovery_failing_failed: %s", str(e))
 
     async def _notify_instrument_dark(
         self, instrument: str, minutes_dark: int, strategy_names: list,
