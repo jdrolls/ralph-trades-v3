@@ -81,6 +81,7 @@ class RiskManager:
         account_size: Optional[float] = None,
         firm: Optional[str] = None,
         drawdown_type: Optional[str] = None,
+        real_balance_stale: Optional[bool] = None,
         contract_worst_case_loss: Optional[float] = None,
         real_balance_safety_buffer: float = 2.0,
     ) -> tuple[bool, str]:
@@ -107,6 +108,15 @@ class RiskManager:
         cumulative P&L survives strategy-switch / data-refresh resets of
         live_strategies.total_pnl. With the default of 0.0, behavior is
         unchanged.
+
+        #476 (real-account max_drawdown breaker): when live real-balance data
+        is supplied and faithful mode is off, the max_drawdown breaker uses the
+        real account drawdown (`current_balance - high_water_mark`) instead of
+        phantom-prone in-memory `total_pnl + historical_pnl`. real_dd does NOT
+        add historical_pnl because the real balance already reflects account
+        history. If `real_balance_stale=True`, the breaker uses the STRICTER of
+        real_dd and effective_total as a safety fallback (with a distinct
+        warning) so a broken balance-update path cannot leave the breaker blind.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
@@ -198,7 +208,31 @@ class RiskManager:
         # reset of live_strategies.total_pnl does not erase cumulative drawdown.
         # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
         effective_total = total_pnl + historical_pnl
-        if effective_total <= -max_drawdown:
+        use_real = (
+            not self._backtest_faithful
+            and current_balance is not None
+            and high_water_mark is not None
+        )
+        if use_real:
+            real_dd = float(current_balance) - float(high_water_mark)
+            if real_balance_stale is True:
+                breaker_value = min(real_dd, effective_total)
+                if effective_total < real_dd:
+                    log.warning(
+                        "real_balance_stale_using_strict_fallback: strategy_id=%d real_dd=%.2f effective_total=%.2f balance_updated_stale=True",
+                        strategy_id, real_dd, effective_total,
+                    )
+            else:
+                breaker_value = real_dd
+
+            if breaker_value <= -max_drawdown:
+                log.error(
+                    "max_drawdown_hit_disabling_real: strategy_id=%d real_dd=%.2f current_balance=%.2f high_water_mark=%.2f stale=%s breaker_value=%.2f max_drawdown=%s",
+                    strategy_id, real_dd, float(current_balance), float(high_water_mark), bool(real_balance_stale), breaker_value, -max_drawdown,
+                )
+                self.disable_strategy(strategy_id)
+                return False, "max_drawdown_circuit_breaker"
+        elif effective_total <= -max_drawdown:
             log.error(
                 "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "
                 "historical_pnl=%s effective_total=%s max_drawdown=%s",

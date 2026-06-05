@@ -7,6 +7,7 @@ Covers:
 """
 
 import asyncio
+import logging
 import sys
 from datetime import time
 from types import SimpleNamespace
@@ -114,6 +115,123 @@ class TestDailyLossLimitGate:
             max_drawdown=2000.0,
         )
         assert ok is True
+
+
+class TestMaxDrawdownRealAccount:
+    """#476 max_drawdown breaker uses real account drawdown when available."""
+
+    def _rm(self, faithful: bool = False) -> RiskManager:
+        rm = RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def test_funded_fresh_healthy_real_dd_allows(self):
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47601,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is True
+        assert reason == ""
+
+    def test_funded_fresh_breach_real_dd_disables(self):
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47602,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47800.0,
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_bench_no_real_data_uses_total_pnl(self):
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47603,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_faithful_mode_ignores_real_dd(self):
+        ok, reason = self._rm(faithful=True).can_trade(
+            strategy_id=47604,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+    def test_stale_balance_strict_fallback_disables(self, caplog):
+        caplog.set_level(logging.WARNING)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47605,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+            real_balance_stale=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        # ISC-5/ISC-6: stale path must emit the distinct strict-fallback warning
+        # (phantom −3540 effective_total is stricter than the healthy −957 real_dd)
+        # AND fire the real-dd disable marker so the operator sees both.
+        assert "real_balance_stale_using_strict_fallback" in caplog.text
+        assert "max_drawdown_hit_disabling_real" in caplog.text
+
+    def test_funded_fresh_healthy_does_not_disable_then_distinct_log(self, caplog):
+        caplog.set_level(logging.ERROR)
+        ok, reason = self._rm(faithful=False).can_trade(
+            strategy_id=47606,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47800.0,
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert "max_drawdown_hit_disabling_real" in caplog.text
 
 
 # ---------------------------------------------------------------------------

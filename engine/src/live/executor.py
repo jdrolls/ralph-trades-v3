@@ -151,6 +151,14 @@ _DARK_RECOVERY_ESCALATE_AFTER = 3
 NT_RECOVERY_ENTRY_LOOKBACK_SECONDS = 90
 
 
+# #476: a real prop-firm balance older than this is treated as STALE for the
+# max_drawdown breaker — the balance-update timer fires Mon–Fri 20:05 UTC, so the
+# longest normal gap is Fri→Mon (~72h); a holiday-Monday pushes that to ~96h. 4.5
+# days leaves margin so a normal weekend is never falsely "stale", while a genuinely
+# broken update path (multi-day) is flagged and falls back to the stricter breaker.
+REAL_BALANCE_STALENESS_SECONDS = 4.5 * 24 * 3600  # 388800
+
+
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
 
@@ -264,6 +272,7 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    real_balance_updated_at: Optional[datetime] = None
 
     # #388 (historical_pnl carry-forward): cumulative P&L carried across
     # strategy-switch / data-refresh resets of live_strategies.total_pnl.
@@ -481,6 +490,7 @@ class StrategyExecutor:
                            real_bal.account_size AS real_account_size,
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
+                           real_bal.balance_updated_at AS real_balance_updated_at,
                            -- #388: carried cumulative P&L so a strategy-switch / data-refresh
                            -- reset of live_strategies.total_pnl does not erase drawdown.
                            COALESCE(ls.historical_pnl, 0) AS historical_pnl
@@ -514,7 +524,8 @@ class StrategyExecutor:
                         -- in balance/hwm sort last so a fully-populated row is
                         -- always preferred when one exists.
                         SELECT pfa.current_balance, pfa.high_water_mark,
-                               pfa.account_size, pfa.firm, pfa.drawdown_type
+                               pfa.account_size, pfa.firm, pfa.drawdown_type,
+                               pfa.balance_updated_at
                         FROM prop_farm_accounts pfa
                         WHERE pfa.sim_account_id = sa.id
                           AND pfa.status IN (
@@ -643,6 +654,7 @@ class StrategyExecutor:
                 ),
                 real_firm=row.real_firm,
                 real_drawdown_type=row.real_drawdown_type,
+                real_balance_updated_at=row.real_balance_updated_at,
                 # #388: carried cumulative P&L (defaults to 0).
                 historical_pnl=float(row.historical_pnl or 0),
             )
@@ -6566,6 +6578,16 @@ class StrategyExecutor:
                         _contract_worst_case_loss = None
 
                     # Check risk
+                    _real_balance_stale = None
+                    if strategy.real_balance is not None and strategy.real_balance_updated_at is not None:
+                        try:
+                            _ts = strategy.real_balance_updated_at
+                            # DB column is naive TIMESTAMP (UTC). Compare against naive UTC now.
+                            _age = (datetime.utcnow() - _ts).total_seconds()
+                            _real_balance_stale = _age > REAL_BALANCE_STALENESS_SECONDS
+                        except Exception:  # noqa: BLE001 — staleness is best-effort; None → treated as fresh-trust by risk.py
+                            _real_balance_stale = None
+
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
                         current_position=strategy.current_position,
@@ -6582,6 +6604,7 @@ class StrategyExecutor:
                         account_size=strategy.real_account_size,
                         firm=strategy.real_firm,
                         drawdown_type=strategy.real_drawdown_type,
+                        real_balance_stale=_real_balance_stale,
                         contract_worst_case_loss=_contract_worst_case_loss,
                     )
 
