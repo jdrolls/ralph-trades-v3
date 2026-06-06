@@ -2506,12 +2506,20 @@ async function runPromote(sql: Sql, opts: CliOptions, summary: RefreshSummary): 
   try {
     await promoteVerifiedBenchRows(sql, opts, summary);
   } catch (e) {
-    pushRowError(summary, 'promote step', e);
+    // #488 (silent-failure-hunter F2): per-row promote failures are already caught
+    // inside promoteVerifiedBenchRows and routed to rowErrors. A throw that ESCAPES
+    // to here is SYSTEMIC (config load / eligibility query failed / promote_live_strategy
+    // missing / schema drift) on the money-path promotion step — fail the cron LOUD
+    // (summary.errors → non-zero exit + FAILED Telegram), never swallow as a row skip.
+    summary.errors.push(`promote step (systemic): ${(e as Error).message}`);
   }
 
   try {
     await runAutoBump(sql, opts, summary);
   } catch (e) {
+    // Auto-bump operates on BENCH (sim) seats only — a systemic hiccup here is surfaced
+    // (Telegram digest + learning) but must NOT fail the whole nightly cron the way a
+    // money-path promote failure does.
     pushRowError(summary, 'auto_bump step', e);
   }
 }
@@ -2760,6 +2768,11 @@ async function applyAutoBumpEvictions(
   benchRowIds: number[],
 ): Promise<void> {
   const occupantsByBenchRow = new Map(occupants.map((occupant) => [occupant.benchRowId, occupant]));
+  // Collect sim_account_ids of rows we successfully retire, then disable them in ONE
+  // guarded call (code-reviewer F1): a per-row disable with a single-element array can
+  // never trip MASS_DISABLE_THRESHOLD, so the >threshold blast-radius guard would be a
+  // no-op. Batching makes the guard apply to the whole eviction set.
+  const retiredSimAccountIds: number[] = [];
   for (const benchRowId of benchRowIds) {
     try {
       const occupant = occupantsByBenchRow.get(benchRowId);
@@ -2788,12 +2801,23 @@ async function applyAutoBumpEvictions(
         continue;
       }
       summary.retirements.push({ bench_row_id: benchRowId, reason: 'rotated_out', was_graduated: false });
-      const disabled = await disableBenchLiveStrategies(sql, [occupant.simAccountId], opts);
+      retiredSimAccountIds.push(occupant.simAccountId);
+    } catch (e) {
+      pushRowError(summary, `auto_bump evict bench_row=${benchRowId}`, e);
+    }
+  }
+
+  // Single guarded, blast-radius-capped disable for the whole batch (gotcha #83
+  // open-position guard + MASS_DISABLE_THRESHOLD both enforced inside).
+  if (retiredSimAccountIds.length > 0) {
+    try {
+      const disabled = await disableBenchLiveStrategies(sql, retiredSimAccountIds, opts);
       for (const simAccountId of disabled.skippedOpenPosition) {
         summary.rowErrors.push(`auto_bump disable skipped sim_account_id=${simAccountId}: open bench position`);
       }
     } catch (e) {
-      pushRowError(summary, `auto_bump evict bench_row=${benchRowId}`, e);
+      // A MassDisableGuardError here is fatal (pushRowError routes it to summary.errors).
+      pushRowError(summary, 'auto_bump batch disable', e);
     }
   }
 }
