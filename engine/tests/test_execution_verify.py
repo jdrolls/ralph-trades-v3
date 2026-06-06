@@ -268,5 +268,101 @@ def test_pnl_gap_not_fabricated():
     assert acc["pnl_gap"] is None
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# _load_seats cohort + real-schema contract (issue #501)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# #501: the default _load_seats query referenced COALESCE(sa.account_type, 'sim'),
+# but sim_accounts has no account_type column on the prod (dora) schema — every
+# default run crashed. The unit suite passed anyway because _FakeDB never validates
+# columns ("verified-by-coincidence"). These tests replicate the real consumer's
+# column contract against the dora schema snapshot so a fabricated/renamed column or
+# a dangling alias FAILS here instead of in production.
+
+_SCHEMA_SNAPSHOT = os.path.join(
+    _HERE, "..", "..", "scripts", "__tests__", "fixtures", "dora_schema_snapshot.txt"
+)
+
+
+def _load_default_seats_sql():
+    """Capture the default (all-seats) SQL string _load_seats emits."""
+    import re
+
+    class _Args0:
+        strategy_id = None
+        limit = None
+
+    db = _FakeDB(rowcount=0)
+    xv._load_seats(db, _Args0())
+    assert len(db.calls) == 1, "default path must issue exactly one query"
+    return re.sub(r"\s+", " ", db.calls[0][0]).strip()
+
+
+def _schema_pairs():
+    """(table, column) set from the authoritative dora schema snapshot."""
+    pairs = set()
+    with open(_SCHEMA_SNAPSHOT) as fh:
+        for line in fh:
+            parts = line.rstrip("\n").split("|")
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                pairs.add((parts[0], parts[1]))
+    return pairs
+
+
+def test_load_seats_no_fabricated_account_type_column():
+    # ISC-1: the fabricated column is gone and the JOIN that existed only for it
+    # is dropped — no sim_accounts reference survives in the default cohort query.
+    sql = _load_default_seats_sql().lower()
+    assert "account_type" not in sql, f"sim_accounts.account_type must not return: {sql}"
+    assert "sim_accounts" not in sql, f"sim_accounts JOIN existed only for the dead filter: {sql}"
+
+
+def test_load_seats_scopes_to_bench_role():
+    # ISC-2: cohort = promotion candidates (role='bench'), pending/verifying only.
+    sql = _load_default_seats_sql().lower()
+    assert "ls.role = 'bench'" in sql, f"cohort must be role='bench' (mirrors promote gate): {sql}"
+    assert "ls.execution_status in ('pending','verifying')" in sql, sql
+
+
+def test_load_seats_columns_exist_in_real_schema():
+    # ISC-3 (verifier fidelity): every alias.column the query references must map to a
+    # real (table, column) in the dora schema snapshot — no dangling alias, no
+    # fabricated column. This is the check that would have caught #501 at test time.
+    import re
+
+    sql = _load_default_seats_sql()
+    # Derive alias -> table from FROM/JOIN clauses, e.g. "FROM live_strategies ls".
+    alias_map = {}
+    for table, alias in re.findall(r"(?:FROM|JOIN)\s+(\w+)\s+(\w+)", sql, re.IGNORECASE):
+        if alias.upper() not in ("ON", "WHERE"):
+            alias_map[alias] = table
+
+    schema = _schema_pairs()
+    refs = set(re.findall(r"\b([a-zA-Z_]\w*)\.([a-zA-Z_]\w*)", sql))
+    assert refs, "expected alias.column references in the query"
+    for alias, column in refs:
+        assert alias in alias_map, f"dangling alias '{alias}' not joined in query: {sql}"
+        table = alias_map[alias]
+        assert (table, column) in schema, (
+            f"{table}.{column} (alias {alias}) is not a real column on the dora schema "
+            f"snapshot — fabricated/renamed column would crash prod"
+        )
+
+
+def test_load_seats_strategy_id_path_unchanged():
+    # ISC-4: an explicit --strategy-id verifies that one seat directly; it must not
+    # gain the bench-role cohort filter or any sim_accounts reference.
+    class _ArgsSid:
+        strategy_id = 42
+        limit = None
+
+    db = _FakeDB(rowcount=0)
+    xv._load_seats(db, _ArgsSid())
+    sql = " ".join(db.calls[0][0].split()).lower()
+    assert "ls.id = :sid" in sql, sql
+    assert db.calls[0][1] == {"sid": 42}
+    assert "role" not in sql and "sim_accounts" not in sql, sql
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -689,16 +689,24 @@ def _load_seats(db, args):
 
     limit_clause = " LIMIT :limit" if args.limit is not None else ""
     params = {"limit": args.limit} if args.limit is not None else {}
+    # Cohort = promotion candidates only: live_strategies.role = 'bench'. This mirrors
+    # the promotion gate (refresh_bench.ts promoteVerifiedBenchRows promotes ONLY
+    # role='bench' rows) so P2 verifies exactly the seats P3 can promote — verify what
+    # gets promoted, nothing else. Excludes role='live' (grandfathered production seats,
+    # also redundantly skipped via execution_status) and role='test'. The prior
+    # COALESCE(sa.account_type, ...) clause referenced a sim_accounts column that does
+    # not exist on the prod schema (the real discriminator is the role column) and
+    # crashed every default run; the sim_accounts JOIN existed only for that filter and
+    # is dropped. See issue #501.
     return db.execute(
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
             "w.strategy_type_id, w.instrument_id, w.parameters "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
-            "JOIN sim_accounts sa ON ls.sim_account_id = sa.id "
             "WHERE ls.execution_status IN ('pending','verifying') "
             "AND ls.execution_status != 'grandfathered' "
-            "AND COALESCE(sa.account_type, 'sim') IN ('sim','bench') "
+            "AND ls.role = 'bench' "
             "ORDER BY ls.id" + limit_clause
         ),
         params,
@@ -765,6 +773,12 @@ def main(argv=None):
 
     print("SUMMARY")
     print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers}")
+    # A zero-seat run is a silent no-op without this WARN: the cohort is now tightly
+    # scoped to role='bench' pending/verifying seats, so an empty result (no candidates,
+    # or a mis-scoped/mis-cased cohort) would otherwise complete "healthy" with no
+    # signal in the #497 cron funnel. Surface it distinctly so the funnel shows it.
+    if total == 0:
+        print("WARN: execution_verify loaded 0 seats — no role='bench' pending/verifying candidates (no-op run; verify cohort if unexpected)")
     if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
         print(f"ALARM: systemic execution verification error-defer fraction {error_defers / total:.3f} exceeds {ERROR_DEFER_ALARM_FRACTION:.3f}")
 
