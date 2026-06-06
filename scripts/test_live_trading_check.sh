@@ -61,6 +61,8 @@ case "\$SQL" in
     # column aliases MUST be matched BEFORE the generic enabled_count route.
     *"days_since_create"*) ROUTE="silent_strategies" ;;
     *"AS headroom"*) ROUTE="gate9_cliff" ;;
+    # issue #488: Gate 12 unverified real-seat canary — distinctive NOT IN list.
+    *"NOT IN ('execution_verified','grandfathered')"*) ROUTE="unverified_real_seat" ;;
     # Gate 7 (issue #223) active-instrument list — distinct from inactive_syms
     # (active = false). Lets a test stage a clean parquet cache so Gate 7 passes.
     *"active = true"*) ROUTE="active_instruments" ;;
@@ -576,6 +578,42 @@ runs_1h=50
 runs_24h=300" \
     2 \
     "Gate 11 OK: 0 active prop accounts" \
+    "" \
+    "1"
+
+# ---- Test 14b: Gate 12 FAILs when an enabled role='live' seat is not verified/grandfathered (issue #488) ----
+# Stub psql returns one unverified real seat when the NOT IN (...) query fires.
+# Format: pipe-delimited id|sim_leader|execution_status.
+run_test \
+    "Gate 12 FAILs when an enabled role=live seat is not verified/grandfathered" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300
+unverified_real_seat=243|SimCT-Apex-3|pending" \
+    2 \
+    "GATE_12.*ls.id=243 on SimCT-Apex-3 .execution_status=pending.*execution_verify" \
+    "" \
+    "1"
+
+# ---- Test 14c: Gate 12 passes when no enabled role='live' seat is unverified ----
+# unverified_real_seat fixture absent → stub default returns "0" (empty) → no rows.
+# Expected exit=2 because of the legacy harness gap on Gates 7+8 (same convention
+# as Tests 13/14); we assert the Gate 12 OK stdout line specifically.
+run_test \
+    "Gate 12 passes when every enabled role=live seat is verified/grandfathered" \
+"enabled_count=12
+null_session=0
+stale_signal=0
+open_positions=0
+prior_orders=15
+runs_1h=50
+runs_24h=300" \
+    2 \
+    "Gate 12 OK: 0 enabled role='live' seats" \
     "" \
     "1"
 

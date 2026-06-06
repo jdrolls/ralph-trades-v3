@@ -923,6 +923,56 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 11 ==========
 
+    # ========== Gate 12: Unverified Real-Seat Canary (issue #488) ==========
+    # FT-pipeline P5 cutover (PRD §8.3, red-team risk S2). Once the executor
+    # enforces the real-seat predicate — a role='live' seat may trade only when
+    # execution_status IN ('execution_verified','grandfathered') — any enabled
+    # role='live' row whose execution_status is something else (pending /
+    # verifying / exec_failed / quarantined / NULL) is a strategy the executor
+    # SILENTLY REFUSES to trade. That is a structural silent-day the operator
+    # must hear about immediately.
+    #
+    # Sibling of Gate 11: Gate 11 = "active prop account has NO enabled row";
+    # Gate 12 = "row present + enabled but un-tradeable post-cutover". Together
+    # they close S2 (an execution_status the executor reads but ops can't see).
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gates 7-9, 11): a
+    # monitoring gate that returns "all clear" on a DB outage is the exact
+    # silent-failure class we are surfacing. The distinctive
+    # NOT IN ('execution_verified','grandfathered') substring lets the stub
+    # harness route this query independently.
+    GATE12_PSQL_RC=0
+    GATE12_UNVERIFIED_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id, COALESCE(sa.name,'?') AS sim_leader, ls.execution_status
+         FROM live_strategies ls
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         WHERE ls.role = 'live'
+           AND ls.is_enabled = true
+           AND (ls.execution_status IS NULL
+                OR ls.execution_status NOT IN ('execution_verified','grandfathered'))
+         ORDER BY ls.id" 2>&1) || GATE12_PSQL_RC=$?
+
+    if (( GATE12_PSQL_RC != 0 )); then
+        log_critical "GATE_12" \
+            "psql query for unverified real seats failed (rc=$GATE12_PSQL_RC). Cannot verify real-seat execution-verification state — refusing to pass."
+    else
+        # Pipe-delimited rows: id|sim_leader|execution_status. Require a pipe to
+        # count a real row (filters the bare "0" sentinel from test stubs).
+        GATE12_UNVERIFIED=$(echo "$GATE12_UNVERIFIED_RAW" | grep -v '^$' | grep '|' || true)
+        if [[ -z "$GATE12_UNVERIFIED" ]]; then
+            echo "Gate 12 OK: 0 enabled role='live' seats with a non-verified/non-grandfathered execution_status"
+        else
+            GATE12_COUNT=$(echo "$GATE12_UNVERIFIED" | wc -l | tr -d ' ')
+            # Format: "ls.id=243 on SimCT-Apex-3 (execution_status=pending); ..."
+            GATE12_DETAIL=$(echo "$GATE12_UNVERIFIED" | awk -F'|' '{
+                printf "ls.id=%s on %s (execution_status=%s); ", $1, $2, $3
+            }' | sed 's/; $//')
+            log_critical "GATE_12" \
+                "${GATE12_COUNT} enabled role='live' seats are NOT execution-verified/grandfathered: ${GATE12_DETAIL}. Post-cutover the executor refuses to trade these. Recovery: run scripts/execution_verify.py until each reaches execution_verified, or investigate why a live seat regressed out of grandfathered."
+        fi
+    fi
+    # ========== End Gate 12 ==========
+
 fi  # end pre-market gates
 
 

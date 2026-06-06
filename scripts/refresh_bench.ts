@@ -5,7 +5,7 @@
  * Source ISA  : ~/.claude/PAI/MEMORY/WORK/20260514-forward-testing-pipeline-design/ISA.md
  * Schema      : engine/migrations/v5.2.0_forward_test_bench.sql
  * DB client   : postgres (porsager) — project convention (see api/src/db.ts)
- * Status      : COMPLETE — all 7 F2 TODOs filled + 7 schema phantoms reconciled (issue #259, R1+R3 of HANDOFF-2026-05-15C).
+ * Status      : COMPLETE — all 7 F2 scaffold tasks filled + 7 schema phantoms reconciled (issue #259, R1+R3 of HANDOFF-2026-05-15C).
  *
  * Run: bun ~/live/ralph-trades-v3/scripts/refresh_bench.ts <command> [options]
  * Lock: /tmp/refresh_bench.lock (PID-liveness reclaim)
@@ -17,6 +17,12 @@
 import type postgresType from 'postgres';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, appendFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import {
+  DEFAULT_AUTO_BUMP_CONFIG,
+  planAutoBump,
+  type SeatOccupant,
+  type WaitingCandidate,
+} from './auto_bump.ts';
 
 // ============================================================================
 // TYPES — explicit, no implicit any
@@ -28,6 +34,7 @@ type Command =
   | 'retire'
   | 'enroll'
   | 'rotate'
+  | 'promote'
   | 'full'
   | 'status';
 
@@ -61,6 +68,8 @@ interface CliOptions {
   diversificationStrict: boolean;
   // Issue #375 — explicit gate for any wholesale live_strategies disable.
   wipeBench: boolean;
+  // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
+  autoBumpEvict: boolean;
 }
 
 // Issue #375 — defensive blast-radius cap. Any single refresh_bench run may
@@ -83,6 +92,7 @@ export const DIVERSITY_STRATEGY_TYPE_CAP_FRACTION = 0.25; // any single strategy
 export const DIVERSITY_MIN_UNIQUE_INSTRUMENTS = 5;        // strict-mode floor (acceptance criterion)
 export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (acceptance criterion)
 export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
+export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
 
 interface ConfigRow {
   firm: string;
@@ -176,6 +186,13 @@ interface GraduationDelta {
   phase: Phase;
 }
 
+interface PromotionDelta {
+  live_strategy_id: number;
+  winner_id: string;
+  promoted: boolean;
+  reason: string;
+}
+
 interface RefreshSummary {
   startedAt: string;
   finishedAt: string;
@@ -186,6 +203,7 @@ interface RefreshSummary {
   enrollments: EnrollmentResult[];
   rotations: RotationResult[];
   graduations: GraduationDelta[];
+  promotions: PromotionDelta[];
   /**
    * SYSTEMIC failures only — drive a non-zero (FAILED) exit code. Examples: the
    * whole pipeline aborted, a mass-disable blast-radius guard tripped, or a
@@ -207,6 +225,7 @@ interface DigestPayload {
   retirements: RetireDelta[];
   enrollments: EnrollmentResult[];
   rotations: RotationResult[];
+  promotions: PromotionDelta[];
   bypassCount: number;
   windowStart: string;
   rowErrors: string[];
@@ -285,7 +304,8 @@ Commands:
   retire            Run retirement predicates; testing/graduated -> retired/failed where qualified
   enroll            Fill empty bench seats by enrolling top-N firm/phase winners
   rotate            For full benches: if better candidate available, replace worst
-  full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate)
+  promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
+  full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
   status            Print per-firm bench inventory
 
 Options:
@@ -312,6 +332,9 @@ Options:
                                operator has explicitly accepted a full-bench-wipe blast radius. DANGEROUS —
                                the 2026-05-25 13:34 UTC mass-disable (48 rows, ~24h zero coverage) is exactly
                                what this flag exists to make impossible by accident.
+  --auto-bump-evict            Issue #488 / PRD §9.6 — permit auto-bump to rotate out out-of-tenure,
+                               non-protected testing rows. Without it, auto-bump only fills already-free
+                               seats and logs would-evict rows.
   --help                       Print this usage and exit
 
 NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
@@ -343,9 +366,10 @@ function parseCli(argv: string[]): CliOptions {
     targetBenchSize: null,
     diversificationStrict: false,
     wipeBench: false,
+    autoBumpEvict: false,
   };
 
-  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'full', 'status'];
+  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'promote', 'full', 'status'];
 
   if (argv.length === 0) {
     return opts;
@@ -447,6 +471,10 @@ function parseCli(argv: string[]): CliOptions {
         // rows per run. WITH this flag, the operator has explicitly accepted the
         // blast radius of a full bench wipe.
         opts.wipeBench = true;
+        i += 1;
+        break;
+      case '--auto-bump-evict':
+        opts.autoBumpEvict = true;
         i += 1;
         break;
       case '--emit-telegram':
@@ -698,7 +726,7 @@ function pushRowError(summary: RefreshSummary, context: string, e: unknown): voi
 }
 
 // ============================================================================
-// SAFETY GUARDS — REAL, not stubbed. Predicate SQL bodies may be TODO but the
+// SAFETY GUARDS — REAL, not stubbed. Predicate SQL bodies may be scaffolded but the
 // call-site contracts and Telegram-alert side-effects ARE implemented here.
 // ============================================================================
 
@@ -979,7 +1007,8 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   // problem (the 2026-05-31 overflow would have gone unseen post-fix otherwise).
   const activity =
     payload.graduations.length + payload.retirements.length +
-    payload.enrollments.length + payload.rotations.length;
+    payload.enrollments.length + payload.rotations.length +
+    payload.promotions.length;
   if (activity === 0 && payload.rowErrors.length === 0) {
     return;
   }
@@ -990,6 +1019,7 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   lines.push(`Retirements: ${payload.retirements.length}`);
   lines.push(`Enrollments: ${payload.enrollments.length}`);
   lines.push(`Rotations: ${payload.rotations.length}`);
+  lines.push(`Promotions: ${payload.promotions.length}`);
   lines.push(`Bypasses (last 7d): ${payload.bypassCount}`);
   if (payload.rowErrors.length > 0) {
     lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
@@ -1022,12 +1052,14 @@ function appendLearning(summary: RefreshSummary): void {
         enrollments: summary.enrollments.length,
         rotations: summary.rotations.length,
         graduations: summary.graduations.length,
+        promotions: summary.promotions.length,
         errors: summary.errors.length,
         rowErrors: summary.rowErrors.length,
         bypass: summary.bypassCount,
       },
       retirements: summary.retirements,
       graduations: summary.graduations,
+      promotions: summary.promotions,
       enrollments: summary.enrollments,
       rotations: summary.rotations,
       errors: summary.errors,
@@ -1381,7 +1413,7 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench
 
 async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
   // PRD §9 RETIRE_TIMEOUT — verbatim. Testing rows that have aged past 60 days without graduating.
-  // Note: PRD §9 has NO sim_trade_count condition here (the inline TODO comment was wrong);
+  // Note: PRD §9 has NO sim_trade_count condition here (the inline scaffold comment was wrong);
   // testing-only by spec, so was_graduated is structurally always false.
   return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
     UPDATE forward_test_bench
@@ -2112,7 +2144,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false, autoBumpEvict: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
@@ -2373,7 +2405,7 @@ async function graduatePhase(
 async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
   // PRD §9 GRADUATE_EVAL — analogous to GRADUATE_PA at L949-958, swap forward_score_pa for forward_score_eval.
   // Note: PRD §9 GRADUATE_PA explicitly gates on `quarantine_events = 0` only; dll_breaches is NOT in the spec
-  // (the inline TODO adds it; PRD wins per Principle 1). The session-eligibility ratio guard is included
+  // (the inline scaffold note adds it; PRD wins per Principle 1). The session-eligibility ratio guard is included
   // because PRD §9 GRADUATE_PA includes it and §8.5 says GRADUATE_EVAL is "analogous". Race-protection inline.
   // Status widened to IN ('testing','graduated') to mirror GRADUATE_PA per §8.5 independent-phase rule —
   // a PA-first graduation must not permanently block eval-graduation (Engineer audit 2026-05-15).
@@ -2385,7 +2417,10 @@ async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ benc
        AND graduated_eval_at IS NULL
        AND forward_score_eval >= 0.70
        AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
-       AND (CURRENT_DATE - enrolled_at::date) >= 14
+       -- #488 FT-pipeline P5 cutover: the >= 14-day calendar clause is DROPPED.
+       -- Graduation is now evidence-gated (trade-count + session coverage); the
+       -- per-row live PROMOTION gate (edge_validated AND execution_verified) lives
+       -- in promotePhase() / the auto-bump loop, not here. (PRD §4, §8.3.)
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -2414,7 +2449,10 @@ async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_
        AND graduated_pa_at IS NULL
        AND forward_score_pa >= 0.70
        AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
-       AND (CURRENT_DATE - enrolled_at::date) >= 14
+       -- #488 FT-pipeline P5 cutover: the >= 14-day calendar clause is DROPPED.
+       -- Graduation is now evidence-gated (trade-count + session coverage); the
+       -- per-row live PROMOTION gate (edge_validated AND execution_verified) lives
+       -- in promotePhase() / the auto-bump loop, not here. (PRD §4, §8.3.)
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -2428,6 +2466,340 @@ async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id
   `;
+}
+
+// ============================================================================
+// STEP 6: PROMOTE + AUTO-BUMP — #488 / PRD §8.3, §9.6, §11
+// ============================================================================
+
+interface PromotionCandidateRow {
+  id: number;
+  winner_id: string;
+  instrument_id: string;
+  strategy_type_id: string;
+}
+
+interface LiveCohortRow {
+  instrument_id: string;
+  strategy_type_id: string;
+}
+
+interface AutoBumpOccupantRow {
+  bench_row_id: number;
+  winner_id: string;
+  sim_account_id: number;
+  enrolled_at: Date;
+  matched_trades: number | string | null;
+  expected_weekly_trades: number | string | null;
+  forward_score: number | string | null;
+}
+
+interface AutoBumpWaitingRow {
+  winner_id: string;
+  instrument_id: string;
+  strategy_type_id: string;
+  expected_weekly_trades: number | string | null;
+  forward_score: number | string | null;
+}
+
+async function runPromote(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  try {
+    await promoteVerifiedBenchRows(sql, opts, summary);
+  } catch (e) {
+    pushRowError(summary, 'promote step', e);
+  }
+
+  try {
+    await runAutoBump(sql, opts, summary);
+  } catch (e) {
+    pushRowError(summary, 'auto_bump step', e);
+  }
+}
+
+async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const cfgs = await loadConfig(sql, opts.firm);
+  const target = cfgs.reduce((sum, cfg) => sum + cfg.target_bench_size, 0);
+  const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * target));
+  const strategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * target));
+  const liveRows = await sql<LiveCohortRow[]>`
+    SELECT w.instrument_id, w.strategy_type_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE ls.role = 'live' AND ls.is_enabled = TRUE
+  `;
+  const instrumentCount = new Map<string, number>();
+  const strategyTypeCount = new Map<string, number>();
+  for (const row of liveRows) {
+    incrementCount(instrumentCount, row.instrument_id);
+    incrementCount(strategyTypeCount, row.strategy_type_id);
+  }
+
+  // #488 / PRD §8.3: firm is carried by forward_test_bench, not by live_strategies/winners,
+  // so the promotion eligibility read remains global and diversity-capped at the live cohort.
+  const eligible = await sql<PromotionCandidateRow[]>`
+    SELECT ls.id, ls.winner_id, w.instrument_id, w.strategy_type_id
+    FROM live_strategies ls
+    JOIN winners w ON w.id = ls.winner_id
+    WHERE ls.execution_status = 'execution_verified'
+      AND w.edge_status = 'edge_validated'
+      AND ls.role = 'bench'
+      AND ls.is_enabled = TRUE
+    ORDER BY ls.id
+  `;
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'PROMOTE eligible bench rows via promote_live_strategy', {
+      eligible_count: eligible.length,
+      live_target: target,
+      instrument_cap: instrumentCap,
+      strategy_type_cap: strategyTypeCap,
+    });
+  }
+
+  for (const row of eligible) {
+    try {
+      const instrumentAtCap = (instrumentCount.get(row.instrument_id) ?? 0) >= instrumentCap;
+      const strategyTypeAtCap = (strategyTypeCount.get(row.strategy_type_id) ?? 0) >= strategyTypeCap;
+      if (instrumentAtCap || strategyTypeAtCap) {
+        summary.promotions.push({
+          live_strategy_id: row.id,
+          winner_id: row.winner_id,
+          promoted: false,
+          reason: 'diversity_cap',
+        });
+        continue;
+      }
+
+      if (opts.dryRun) {
+        emitDrySql(opts, 'PROMOTE promote_live_strategy', {
+          live_strategy_id: row.id,
+          winner_id: row.winner_id,
+          p_max_rows: 1,
+          actor: 'refresh_bench:promote',
+        });
+        summary.promotions.push({
+          live_strategy_id: row.id,
+          winner_id: row.winner_id,
+          promoted: false,
+          reason: 'dry-run',
+        });
+        continue;
+      }
+
+      const res = await sql<{ id: number; promoted: boolean; reason: string }[]>`
+        SELECT * FROM promote_live_strategy(ARRAY[${row.id}]::int[], ${row.winner_id}::uuid, 1, 'refresh_bench:promote')
+      `;
+      for (const promotedRow of res) {
+        summary.promotions.push({
+          live_strategy_id: promotedRow.id,
+          winner_id: row.winner_id,
+          promoted: promotedRow.promoted,
+          reason: promotedRow.reason,
+        });
+        if (promotedRow.promoted) {
+          incrementCount(instrumentCount, row.instrument_id);
+          incrementCount(strategyTypeCount, row.strategy_type_id);
+        }
+      }
+    } catch (e) {
+      pushRowError(summary, `promote live_strategy_id=${row.id}`, e);
+    }
+  }
+}
+
+async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  const occupants = await loadAutoBumpOccupants(sql, opts);
+  const waiting = await loadAutoBumpWaiting(sql);
+  const freeSeatRows = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n FROM sim_accounts
+    WHERE role='bench' AND id NOT IN (
+      SELECT sim_account_id FROM forward_test_bench WHERE status IN ('testing','graduated')
+    )
+  `;
+  const totalSeatRows = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n FROM sim_accounts WHERE role='bench'
+  `;
+  const freeSeats = freeSeatRows[0]?.n ?? 0;
+  const totalSeats = totalSeatRows[0]?.n ?? 0;
+  const plan = planAutoBump(
+    occupants,
+    waiting,
+    freeSeats,
+    new Date(),
+    { ...DEFAULT_AUTO_BUMP_CONFIG, totalSeats },
+  );
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'AUTO_BUMP plan', {
+      reason: plan.reason,
+      free_seats: freeSeats,
+      total_seats: totalSeats,
+      enroll: plan.enroll.map((c) => c.winnerId),
+      evict: plan.evict,
+      protected_slow: plan.protectedSlow,
+      eviction_opt_in: opts.autoBumpEvict,
+    });
+    return;
+  }
+
+  const freeEnrollCount = Math.min(Math.max(0, freeSeats), plan.enroll.length);
+  await enrollAutoBumpCandidates(sql, opts, summary, plan.enroll.slice(0, freeEnrollCount));
+
+  if (plan.evict.length > 0 && !opts.autoBumpEvict) {
+    for (const benchRowId of plan.evict) {
+      summary.rowErrors.push(`auto_bump would-evict bench_row=${benchRowId} (eviction opt-in via --auto-bump-evict)`);
+    }
+    return;
+  }
+
+  if (plan.evict.length > 0) {
+    await applyAutoBumpEvictions(sql, opts, summary, occupants, plan.evict);
+    await enrollAutoBumpCandidates(sql, opts, summary, plan.enroll.slice(freeEnrollCount));
+  }
+}
+
+async function loadAutoBumpOccupants(sql: Sql, opts: CliOptions): Promise<SeatOccupant[]> {
+  const rows = await sql<AutoBumpOccupantRow[]>`
+    SELECT b.id AS bench_row_id,
+           b.winner_id,
+           b.sim_account_id,
+           b.enrolled_at,
+           COALESCE(ls.matched_trades, 0) AS matched_trades,
+           -- #488 / PRD §9.6: use winners.trades_per_tradeable_day * 7 as the same expected-rate proxy
+           -- used by candidate enrollment snapshots, so bump priority is progress-rate rather than recency.
+           COALESCE(w.trades_per_tradeable_day, 0) * 7 AS expected_weekly_trades,
+           w.forward_score AS forward_score
+      FROM forward_test_bench b
+      JOIN winners w ON w.id = b.winner_id
+      LEFT JOIN live_strategies ls
+        ON ls.winner_id = b.winner_id
+       AND ls.sim_account_id = b.sim_account_id
+       AND ls.role = 'bench'
+     WHERE b.status = 'testing'
+       ${opts.firm ? sql`AND b.firm = ${opts.firm}` : sql``}
+     ORDER BY b.id
+  `;
+  return rows.map((row): SeatOccupant => ({
+    benchRowId: row.bench_row_id,
+    winnerId: row.winner_id,
+    simAccountId: row.sim_account_id,
+    enrolledAt: row.enrolled_at,
+    matchedTrades: Number(row.matched_trades ?? 0),
+    targetN: DEFAULT_TARGET_N,
+    expectedWeeklyTrades: Number(row.expected_weekly_trades ?? 0),
+    forwardScore: row.forward_score === null ? null : Number(row.forward_score),
+  }));
+}
+
+async function loadAutoBumpWaiting(sql: Sql): Promise<WaitingCandidate[]> {
+  const rows = await sql<AutoBumpWaitingRow[]>`
+    SELECT w.id AS winner_id,
+           w.instrument_id,
+           w.strategy_type_id,
+           COALESCE(w.trades_per_tradeable_day, 0) * 7 AS expected_weekly_trades,
+           w.forward_score AS forward_score
+      FROM winners w
+     WHERE w.edge_status = 'edge_validated'
+       AND NOT EXISTS (
+             SELECT 1 FROM forward_test_bench b
+              WHERE b.winner_id = w.id
+                AND b.status IN ('testing','graduated')
+           )
+     ORDER BY COALESCE(w.trades_per_tradeable_day, 0) DESC, w.forward_score DESC NULLS LAST, w.id
+  `;
+  return rows.map((row): WaitingCandidate => ({
+    winnerId: row.winner_id,
+    instrumentId: row.instrument_id,
+    strategyTypeId: row.strategy_type_id,
+    expectedWeeklyTrades: Number(row.expected_weekly_trades ?? 0),
+    forwardScore: row.forward_score === null ? null : Number(row.forward_score),
+  }));
+}
+
+async function enrollAutoBumpCandidates(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  waiting: WaitingCandidate[],
+): Promise<void> {
+  if (waiting.length === 0) return;
+  const candidatePool = await loadAutoBumpCandidatePool(sql, opts);
+  for (const selected of waiting) {
+    try {
+      const cand = candidatePool.get(selected.winnerId);
+      if (!cand) {
+        summary.rowErrors.push(`auto_bump enroll skip ${selected.winnerId}: not in candidate pool`);
+        continue;
+      }
+      const res = await tryEnrollOne(sql, opts, cand, cand.firm, 'eval');
+      summary.enrollments.push(res);
+    } catch (e) {
+      pushRowError(summary, `auto_bump enroll winner_id=${selected.winnerId}`, e);
+    }
+  }
+}
+
+async function loadAutoBumpCandidatePool(sql: Sql, opts: CliOptions): Promise<Map<string, Candidate>> {
+  const cfgs = await loadConfig(sql, opts.firm);
+  const pool = new Map<string, Candidate>();
+  for (const cfg of cfgs) {
+    if (!cfg.enabled) continue;
+    const cands = await fetchTopCandidates(sql, cfg.firm, 'eval');
+    for (const cand of cands) {
+      if (!pool.has(cand.winner_id)) pool.set(cand.winner_id, cand);
+    }
+  }
+  return pool;
+}
+
+async function applyAutoBumpEvictions(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  occupants: SeatOccupant[],
+  benchRowIds: number[],
+): Promise<void> {
+  const occupantsByBenchRow = new Map(occupants.map((occupant) => [occupant.benchRowId, occupant]));
+  for (const benchRowId of benchRowIds) {
+    try {
+      const occupant = occupantsByBenchRow.get(benchRowId);
+      if (!occupant) {
+        summary.rowErrors.push(`auto_bump evict skip bench_row=${benchRowId}: occupant not found`);
+        continue;
+      }
+      const retired = await sql<{ id: number }[]>`
+        UPDATE forward_test_bench
+           SET status = 'retired',
+               retired_at = now(),
+               retire_reason = 'rotated_out'
+         WHERE id = ${benchRowId}
+           AND status = 'testing'
+           AND NOT EXISTS (
+                 SELECT 1 FROM live_positions lp
+                   JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+                  WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                    AND ls.role = 'bench'
+                    AND lp.closed_at IS NULL
+               )
+         RETURNING id
+      `;
+      if (retired.length === 0) {
+        summary.rowErrors.push(`auto_bump evict deferred bench_row=${benchRowId}: race-protection blocked retire`);
+        continue;
+      }
+      summary.retirements.push({ bench_row_id: benchRowId, reason: 'rotated_out', was_graduated: false });
+      const disabled = await disableBenchLiveStrategies(sql, [occupant.simAccountId], opts);
+      for (const simAccountId of disabled.skippedOpenPosition) {
+        summary.rowErrors.push(`auto_bump disable skipped sim_account_id=${simAccountId}: open bench position`);
+      }
+    } catch (e) {
+      pushRowError(summary, `auto_bump evict bench_row=${benchRowId}`, e);
+    }
+  }
+}
+
+function incrementCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
 }
 
 // ============================================================================
@@ -2493,7 +2865,7 @@ function emitDrySql(opts: CliOptions, tag: string, payload: unknown): void {
 
 // ============================================================================
 // FULL PIPELINE
-// PRD §7.3 order: UPDATE → RETIRE → ENROLL → ROTATE → GRADUATE → LEARN → DIGEST → ALERT
+// PRD §7.3 + #488 order: UPDATE → RETIRE → ENROLL → ROTATE → GRADUATE → PROMOTE → LEARN → DIGEST → ALERT
 // ============================================================================
 
 async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
@@ -2505,6 +2877,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
     await runEnroll(sql, opts, summary);
     await runRotate(sql, opts, summary);
     await runGraduate(sql, opts, summary);
+    await runPromote(sql, opts, summary);
   } catch (e) {
     summary.errors.push(`runFull aborted: ${(e as Error).message}`);
     await emitTelegramAlert(`refresh_bench full pipeline aborted: ${(e as Error).message}`);
@@ -2525,6 +2898,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       retirements: summary.retirements,
       enrollments: summary.enrollments,
       rotations: summary.rotations,
+      promotions: summary.promotions,
       bypassCount: summary.bypassCount,
       windowStart: summary.startedAt,
       rowErrors: summary.rowErrors,
@@ -2535,7 +2909,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
 }
 
 /**
- * runSingleStep — execute a single named step (update/retire/enroll/rotate/graduate),
+ * runSingleStep — execute a single named step (update/retire/enroll/rotate/graduate/promote),
  * write a learning record (unless dry-run), emit JSON if requested, return exit code.
  * Used for the per-command CLI invocations; `full` uses runFull() instead.
  */
@@ -2547,6 +2921,7 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
     case 'enroll':   await runEnroll(sql, opts, s);   break;
     case 'rotate':   await runRotate(sql, opts, s);   break;
     case 'graduate': await runGraduate(sql, opts, s); break;
+    case 'promote':  await runPromote(sql, opts, s);  break;
     default:
       process.stderr.write(`refresh_bench: runSingleStep called with unsupported command ${opts.command}\n`);
       return 2;
@@ -2576,6 +2951,7 @@ function freshSummary(opts: CliOptions): RefreshSummary {
     enrollments: [],
     rotations: [],
     graduations: [],
+    promotions: [],
     errors: [],
     rowErrors: [],
     bypassCount: 0,

@@ -488,6 +488,11 @@ class StrategyExecutor:
             rows = db.execute(
                 text("""
                     SELECT ls.id, ls.winner_id, w.strategy_type_id, w.instrument_id,
+                           -- #488 FT-pipeline P5 cutover: role + execution_status drive the
+                           -- real-seat enable predicate (WHERE clause below) and feed the
+                           -- live-trading-check canary. Selected so the loaded LiveStrategy
+                           -- can be inspected/logged.
+                           ls.role, ls.execution_status,
                            w.parameters, w.name as winner_name, ls.sim_account_id, sa.tradovate_account_id,
                            COALESCE(sa.broker_account_name, sa.name) as broker_account_name,
                            ls.contract_size, ls.max_positions, ls.daily_loss_limit,
@@ -569,6 +574,16 @@ class StrategyExecutor:
                         LIMIT 1
                     ) real_bal ON TRUE
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
+                      -- #488 FT-pipeline P5 cutover: a real (role='live') seat may trade only
+                      -- when it is execution-verified, or explicitly grandfathered (the
+                      -- pre-existing live seats the P0 migration kept legal at cutover — they
+                      -- keep running; no trading outage). Bench/test sims (role <> 'live') are
+                      -- UNAFFECTED so execution-verify keeps scoring them. NULL execution_status
+                      -- on a real seat fails SAFE (excluded). The DB invariant
+                      -- (trg_live_strategies_verification_guard, gated by ft_pipeline_config)
+                      -- is the backstop; this predicate is defense-in-depth at the executor.
+                      AND (ls.role <> 'live'
+                           OR ls.execution_status IN ('execution_verified', 'grandfathered'))
                 """)
             ).fetchall()
 
@@ -824,6 +839,11 @@ class StrategyExecutor:
                     FROM live_strategies ls
                     JOIN sim_accounts sa ON sa.id = ls.sim_account_id
                     WHERE ls.is_enabled = TRUE AND sa.is_active = TRUE
+                      -- #488: MUST mirror load_strategies()'s real-seat predicate exactly,
+                      -- or db_ids and self.strategies diverge and the hot-reload flaps
+                      -- (an unverified real seat would be perpetually "added" then dropped).
+                      AND (ls.role <> 'live'
+                           OR ls.execution_status IN ('execution_verified', 'grandfathered'))
                 """)
             ).fetchall()
 
