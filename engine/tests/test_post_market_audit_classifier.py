@@ -99,7 +99,7 @@ def test_strategy_85_pattern_classified_as_data_source_drift():
         log_info=log_info,
     )
     assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
-    assert "all BT entries mapped to live" in explanation
+    assert "data-feed drift" in explanation
 
 
 def test_data_source_drift_explanation_names_extra_count():
@@ -165,20 +165,26 @@ def test_clustered_extras_remain_classified_as_f_bug_extra_trades():
 
 
 # ────────────────────────────────────────────────────────────────────────
-# Anti-criterion #2 — dedup misfired for THIS strategy → F_BUG_EXTRA_TRADES
+# Corrected #457 — a signal_bar_dedup_skip log is the dedup WORKING, not a
+# misfire, so its mere presence must NOT force F_BUG_EXTRA_TRADES.
 # ────────────────────────────────────────────────────────────────────────
 #
-# Even when extras are distributed across the session, if the executor
-# actually logged a `signal_bar_dedup_skip: strategy_id=N` line for this
-# strategy, the bug signal is loud — classify as F_BUG, not drift.
+# Pre-#457 this routed distributed-extras strategies to F_BUG whenever the
+# executor logged a `signal_bar_dedup_skip: strategy_id=N` line. But that log
+# line proves the dedup CAUGHT and SKIPPED a same-bar re-entry — the dedup
+# functioning correctly. A genuine dedup MISFIRE surfaces as CLUSTERED extras
+# (see test_clustered_extras_remain_classified_as_f_bug_extra_trades), which is
+# checked independently. So a churny-but-faithful strategy that logged a
+# dedup_skip, with extras distributed within its live envelope, is data-source
+# drift (#457, S75 YM ORB — the live-fire false positive that drove this fix).
 
 
-def test_dedup_misfire_for_this_strategy_remains_f_bug():
-    """Anti-criterion #2 — dedup misfired for strategy 85 specifically."""
+def test_dedup_skip_log_alone_does_not_force_f_bug():
+    """#457 — dedup_skip for this strategy is the dedup WORKING, not a misfire."""
     audit = load_post_market_audit_module()
     log_info = {
         "signal_bar_dedup_skip": 3,
-        "dedup_skip_strategy_ids": {85},  # Strategy 85 had a dedup misfire
+        "dedup_skip_strategy_ids": {85},  # Strategy 85 logged a dedup SKIP (working)
     }
     cat, explanation = audit.classify_divergence(
         _strategy_row(85),
@@ -188,8 +194,9 @@ def test_dedup_misfire_for_this_strategy_remains_f_bug():
         1,
         log_info,
     )
-    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
-    assert "dedup misfired this strategy" in explanation
+    # Extras distributed within the live envelope, no clustering, no flips, no
+    # BT signal outside the envelope → drift, despite the dedup_skip log.
+    assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
 
 
 def test_dedup_misfire_for_other_strategy_does_not_block_drift_for_this_one():
@@ -215,16 +222,18 @@ def test_dedup_misfire_for_other_strategy_does_not_block_drift_for_this_one():
 
 
 # ────────────────────────────────────────────────────────────────────────
-# Anti-criterion #3 — unmapped BT entries → F_BUG_EXTRA_TRADES
+# Anti-criterion #3 — unmapped BT OUTSIDE the live envelope → F_BUG (#308/#457)
 # ────────────────────────────────────────────────────────────────────────
 #
-# If even one BT entry has no matching live trade within tolerance, the
-# executor missed a signal AND emitted extras — that's compound badness,
-# not pure drift.
+# A BT entry with no live counterpart is a genuine missed signal ONLY when it
+# falls outside live's active trading window — live wasn't trading then. Here
+# the 19:00 BT Buy lands well after live's last entry (17:30), so live was idle
+# when the signal fired → stays loud. (An unmapped BT WITHIN the envelope is
+# bar-drift, not a miss — see test_churn_unmapped_bt_inside_envelope_is_drift.)
 
 
 def test_unmapped_bt_entries_remain_f_bug():
-    """Anti-criterion #3 — live missed a BT signal AND emitted extras."""
+    """Anti-criterion #3 — live missed a BT signal OUTSIDE its trading envelope."""
     audit = load_post_market_audit_module()
     bt_entries = [
         {"time": _utc(2026, 5, 18, 14, 0),  "action": "Buy"},
@@ -250,6 +259,163 @@ def test_unmapped_bt_entries_remain_f_bug():
     )
     assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
     assert "unmapped BT" in explanation
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #457 — the S75 YM ORB false positive (over-firing tight-SL churner)
+# ────────────────────────────────────────────────────────────────────────
+#
+# 14 live > 10 BT on a tight-SL ORB churner. The 14 live entries are on 14
+# distinct bars spread across the session (NOT same-bar re-entries). The 2
+# unmapped BT entries land in the gaps between live's (more frequent) entries
+# — i.e. WITHIN the live trading envelope — which is data-feed bar-drift, not a
+# missed signal. The strategy logged a dedup_skip (the dedup WORKING). Pre-#457
+# this was loudly mislabeled "dedup misfired"; it must classify as drift.
+#
+# Compact reproduction: 5 BT Sells, 8 live Sells (over-firing), one BT Sell at
+# 14:20 falling in the 14:15→14:30 live gap (unmapped, inside envelope).
+
+_457_BT_ENTRIES = [
+    {"time": _utc(2026, 6, 3, 14, 0),  "action": "Sell"},
+    {"time": _utc(2026, 6, 3, 14, 20), "action": "Sell"},  # lands in a live gap → unmapped
+    {"time": _utc(2026, 6, 3, 14, 30), "action": "Sell"},
+    {"time": _utc(2026, 6, 3, 15, 0),  "action": "Sell"},
+    {"time": _utc(2026, 6, 3, 16, 0),  "action": "Sell"},
+]
+_457_LIVE_TRADES = [
+    {"opened_at": _utc(2026, 6, 3, 14, 0,  10), "action": "Sell", "pnl": -25.0, "duration_secs": 0},
+    {"opened_at": _utc(2026, 6, 3, 14, 15, 0),  "action": "Sell", "pnl": -30.0, "duration_secs": 7},   # EXTRA
+    {"opened_at": _utc(2026, 6, 3, 14, 30, 5),  "action": "Sell", "pnl": -25.0, "duration_secs": 21},
+    {"opened_at": _utc(2026, 6, 3, 14, 45, 0),  "action": "Sell", "pnl": -30.0, "duration_secs": 18},  # EXTRA
+    {"opened_at": _utc(2026, 6, 3, 15, 0,  8),  "action": "Sell", "pnl": -25.0, "duration_secs": 12},
+    {"opened_at": _utc(2026, 6, 3, 15, 15, 0),  "action": "Sell", "pnl": -35.0, "duration_secs": 11},  # EXTRA
+    {"opened_at": _utc(2026, 6, 3, 15, 45, 0),  "action": "Sell", "pnl": -25.0, "duration_secs": 11},  # EXTRA
+    {"opened_at": _utc(2026, 6, 3, 16, 0,  5),  "action": "Sell", "pnl": -35.0, "duration_secs": 10},
+]
+
+
+def test_churn_unmapped_bt_inside_envelope_is_drift():
+    """#457 — over-firing churner with a dedup_skip log → drift, not F_BUG."""
+    audit = load_post_market_audit_module()
+    log_info = {"signal_bar_dedup_skip": 4, "dedup_skip_strategy_ids": {75}}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(75),
+        _457_BT_ENTRIES,
+        _457_LIVE_TRADES,
+        [],
+        1,
+        log_info,
+    )
+    assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
+
+
+def test_same_shape_but_unmapped_bt_outside_envelope_stays_f_bug():
+    """Anti-regression — move the unmapped BT past the live envelope → loud again."""
+    audit = load_post_market_audit_module()
+    bt_outside = [e for e in _457_BT_ENTRIES if e["time"] != _utc(2026, 6, 3, 14, 20)]
+    bt_outside = bt_outside + [{"time": _utc(2026, 6, 3, 17, 0), "action": "Sell"}]  # after last live (16:00)
+    log_info = {"signal_bar_dedup_skip": 4, "dedup_skip_strategy_ids": {75}}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(75),
+        bt_outside,
+        _457_LIVE_TRADES,
+        [],
+        1,
+        log_info,
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "outside live envelope" in explanation
+
+
+def test_count_unmatched_bt_inside_live_envelope_splits_in_vs_out():
+    """Helper unit — inside vs outside split on the #457 fixtures."""
+    audit = load_post_market_audit_module()
+    # 14:20 BT Sell is unmapped and inside the 14:00→16:00 live envelope.
+    inside, outside = audit.count_unmatched_bt_inside_live_envelope(
+        _457_BT_ENTRIES, _457_LIVE_TRADES, 180
+    )
+    assert (inside, outside) == (1, 0), f"got inside={inside} outside={outside}"
+    # No live trades → every unmapped BT is "outside" (no envelope to be in).
+    inside2, outside2 = audit.count_unmatched_bt_inside_live_envelope(
+        _457_BT_ENTRIES, [], 180
+    )
+    assert (inside2, outside2) == (0, len(_457_BT_ENTRIES))
+
+
+def test_count_compound_coincident_unmapped_distinguishes_isolated_from_compound():
+    """Helper unit — isolated unmapped BT (drift) vs coincident-with-extra (compound)."""
+    audit = load_post_market_audit_module()
+    # #457 fixture: the unmapped 14:20 BT is isolated (nearest unmapped live 14:15
+    # is 300s away, > 180s tolerance) → not compound.
+    assert audit.count_compound_coincident_unmapped(_457_BT_ENTRIES, _457_LIVE_TRADES, 180) == 0
+    # H-2 shape: a missed BT signal with an unmapped live extra 120s away → compound.
+    bt = [
+        {"time": _utc(2026, 5, 18, 10, 0), "action": "Buy"},
+        {"time": _utc(2026, 5, 18, 10, 3), "action": "Buy"},
+    ]
+    live = [
+        {"opened_at": _utc(2026, 5, 18, 10, 2, 0), "action": "Buy", "pnl": -5.0, "duration_secs": 30},
+        {"opened_at": _utc(2026, 5, 18, 10, 3, 0), "action": "Buy", "pnl": 50.0, "duration_secs": 100},
+        {"opened_at": _utc(2026, 5, 18, 14, 0, 0), "action": "Buy", "pnl": -5.0, "duration_secs": 30},
+    ]
+    assert audit.count_compound_coincident_unmapped(bt, live, 180) == 1
+
+
+def test_cluster_straddles_bar_boundary_is_detected():
+    """#457 F-1 — a same-bar re-entry burst that STRADDLES a bar boundary must
+    still register as a cluster. The prior floor(ts/bar_seconds) bucketing split
+    14:00:59 + 14:01:01 into two buckets and missed it; single-linkage catches
+    it (2s gap <= 60s bar)."""
+    audit = load_post_market_audit_module()
+    bt = [{"time": _utc(2026, 5, 18, 14, 0), "action": "Buy"}]  # maps the 14:00:05 entry
+    straddle_live = [
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  5),  "action": "Buy"},  # mapped
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  59), "action": "Buy"},  # EXTRA — bucket 14:00
+        {"opened_at": _utc(2026, 5, 18, 14, 1,  1),  "action": "Buy"},  # EXTRA — bucket 14:01 (straddle)
+    ]
+    assert audit.check_extras_clustered_on_single_bar(straddle_live, bt, 180, 60) is True
+
+
+def test_cluster_single_linkage_gap_boundary_is_inclusive():
+    """Boundary — consecutive extras exactly `bar_seconds` apart are one cluster
+    (inclusive `<=`); one second more breaks the chain. Pins the single-linkage
+    threshold against a silent `<=`→`<` tightening."""
+    audit = load_post_market_audit_module()
+    bt = [{"time": _utc(2026, 5, 18, 14, 0), "action": "Buy"}]  # maps the 14:30:00 entry? no — maps nothing here
+    # Two extras exactly 60s apart on a 60s bar → still one burst.
+    on_edge = [
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  5),  "action": "Buy"},  # mapped to bt 14:00
+        {"opened_at": _utc(2026, 5, 18, 14, 30, 0),  "action": "Buy"},  # EXTRA
+        {"opened_at": _utc(2026, 5, 18, 14, 31, 0),  "action": "Buy"},  # EXTRA exactly 60s later
+    ]
+    assert audit.check_extras_clustered_on_single_bar(on_edge, bt, 180, 60) is True
+    # 61s apart → chain breaks → not a cluster.
+    just_over = [
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  5),  "action": "Buy"},  # mapped
+        {"opened_at": _utc(2026, 5, 18, 14, 30, 0),  "action": "Buy"},  # EXTRA
+        {"opened_at": _utc(2026, 5, 18, 14, 31, 1),  "action": "Buy"},  # EXTRA 61s later
+    ]
+    assert audit.check_extras_clustered_on_single_bar(just_over, bt, 180, 60) is False
+
+
+def test_straddle_burst_classifies_as_f_bug_despite_dedup_skip_log():
+    """#457 F-1/F-2 — a real dedup misfire that straddles a bar boundary stays
+    LOUD even though the strategy ALSO logged a dedup_skip. Proves retiring the
+    skip-log gate did not make a boundary-straddling misfire silent."""
+    audit = load_post_market_audit_module()
+    bt = [{"time": _utc(2026, 5, 18, 14, 0), "action": "Buy"}]
+    burst_live = [
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  5),  "action": "Buy", "pnl": 50.0, "duration_secs": 100},  # mapped
+        {"opened_at": _utc(2026, 5, 18, 14, 0,  58), "action": "Buy", "pnl": -5.0, "duration_secs": 5},    # EXTRA
+        {"opened_at": _utc(2026, 5, 18, 14, 1,  1),  "action": "Buy", "pnl": -5.0, "duration_secs": 5},    # EXTRA (straddle)
+        {"opened_at": _utc(2026, 5, 18, 14, 1,  3),  "action": "Buy", "pnl": -5.0, "duration_secs": 5},    # EXTRA
+    ]
+    log_info = {"signal_bar_dedup_skip": 2, "dedup_skip_strategy_ids": {77}}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(77), bt, burst_live, [], 1, log_info,
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "clustered" in explanation
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -409,7 +575,9 @@ def test_mutual_nearest_unmasks_compound_f_bug_from_greedy_mismatch():
         log_info,
     )
     assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
-    assert "unmapped BT" in explanation
+    # Pin the COMPOUND path specifically — "unmapped BT" alone also appears in
+    # the outside-envelope reason, so assert the coincident-extra fragment too.
+    assert "coincident live extra" in explanation
 
 
 def test_direction_mismatch_in_pairing_blocks_drift():

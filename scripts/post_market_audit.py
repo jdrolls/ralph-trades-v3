@@ -351,19 +351,101 @@ def count_unmatched_bt_entries(bt_entries, live_trades, timing_tolerance_secs):
     return len(unmapped_bt)
 
 
+def count_unmatched_bt_inside_live_envelope(bt_entries, live_trades, timing_tolerance_secs):
+    """Split unmapped BT entries by whether they fall inside live's trading envelope (#457).
+
+    The live trading envelope is [first_live_entry - tol, last_live_entry + tol].
+    An unmapped BT entry is interpreted differently depending on where it lands:
+
+      - INSIDE the envelope: live WAS actively trading then; it simply took a
+        slightly different set of bars than the BT parquet (IBKR-feed vs cache
+        bar-drift). On an over-firing tight-SL churner this is expected — live
+        takes so many entries that some BT signals fall in the gaps between
+        them. Benign data-source drift.
+
+      - OUTSIDE the envelope (before the first or after the last live entry):
+        live was NOT trading when the BT signalled — a genuine missed-signal or
+        session-window concern. This must stay loud (preserves #308
+        anti-criterion #3: a 19:00 BT signal when live stopped at 17:30).
+
+    Returns (inside_count, outside_count).
+    """
+    _, _, unmapped_bt, _ = _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs)
+    if not unmapped_bt:
+        return 0, 0
+    if not live_trades:
+        # No live envelope to fall inside — every unmapped BT is "outside".
+        return 0, len(unmapped_bt)
+
+    live_ts = sorted(_ts_naive(lt["opened_at"]) for lt in live_trades)
+    first_live, last_live = live_ts[0], live_ts[-1]
+    tol = pd.Timedelta(seconds=timing_tolerance_secs)
+    lo, hi = first_live - tol, last_live + tol
+
+    entries = bt_entries or []
+    inside = outside = 0
+    for i in unmapped_bt:
+        bt_ts = _ts_naive(entries[i]["time"])
+        if lo <= bt_ts <= hi:
+            inside += 1
+        else:
+            outside += 1
+    return inside, outside
+
+
+def count_compound_coincident_unmapped(bt_entries, live_trades, timing_tolerance_secs):
+    """Unmapped BT entries that have an unmapped LIVE trade within tolerance (#308 H-2).
+
+    A missed BT signal that coincides in time with an unmapped (extra) live
+    trade is COMPOUND badness — the executor missed the real signal AND emitted
+    an extra at nearly the same time. That is an executor bug regardless of
+    action direction (the H-2 same-action case that mutual-nearest mapping is
+    built to surface, plus the opposite-action flip case). An unmapped BT with
+    NO coincident unmapped live is an ISOLATED entry — bar-drift when it lands
+    inside the live envelope (#457).
+
+    Returns the count of unmapped BT entries with >= 1 coincident unmapped live.
+    """
+    _, _, unmapped_bt, unmapped_live = _map_bt_to_live(
+        bt_entries, live_trades, timing_tolerance_secs
+    )
+    if not unmapped_bt or not unmapped_live:
+        return 0
+    entries = bt_entries or []
+    live_ts = {j: _ts_naive(live_trades[j]["opened_at"]) for j in unmapped_live}
+    count = 0
+    for i in unmapped_bt:
+        bt_ts = _ts_naive(entries[i]["time"])
+        for j in unmapped_live:
+            if abs((bt_ts - live_ts[j]).total_seconds()) <= timing_tolerance_secs:
+                count += 1
+                break
+    return count
+
+
 def check_extras_clustered_on_single_bar(
     live_trades, bt_entries, timing_tolerance_secs, bar_seconds
 ):
-    """True iff the 'extras' (unmapped live trades) share a single bar window (#308).
+    """True iff the unmapped live 'extras' form one tight same-bar re-entry burst.
 
     Clustered extras = the classic dedup-failure signature: one signal bar
-    triggered N entries within ~90s of each other (#43 + V4.1.12 history).
-    Distributed extras = different bars fired in live but not in BT, i.e.
-    data-source drift between the live IBKR feed and the BT parquet cache.
+    triggered N entries within ~one bar of each other (#43 + V4.1.12:
+    "re-entering 4x in 90s"). Distributed extras = different bars fired in live
+    but not in BT — data-source drift between the live IBKR feed and the BT
+    parquet cache (#457, an over-firing churner whose extras are minutes apart).
 
-    Returns False when there are 0 or 1 extras (insufficient evidence to
-    label as a cluster) — those are routed through the unmapped_bt /
-    dedup-log gates instead.
+    Single-linkage on the SORTED extra timestamps, NOT fixed-bucket
+    floor-division (#457 silent-failure F-1): the prior `int(ts // bar_seconds)`
+    bucketing split a burst straddling a bar boundary (e.g. 14:00:59 + 14:01:01)
+    into two buckets and silently misclassified a real misfire as drift. Here
+    the extras are a cluster iff EVERY consecutive gap is <= bar_seconds — one
+    contiguous burst no wider than a bar between adjacent entries — which is
+    boundary-agnostic. This is the genuine dedup-misfire detector that justifies
+    retiring the old `signal_bar_dedup_skip`-log gate (that log meant the dedup
+    WORKED, not that it misfired).
+
+    Returns False when there are 0 or 1 extras (insufficient evidence to label
+    as a cluster) — those route through the compound/envelope gates instead.
     """
     _, _, _, unmapped_live = _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs)
     if len(unmapped_live) <= 1:
@@ -371,12 +453,11 @@ def check_extras_clustered_on_single_bar(
     if bar_seconds <= 0:
         return False
 
-    bar_buckets = set()
-    for j in unmapped_live:
-        lt_ts = _ts_naive(live_trades[j]["opened_at"])
-        bar_idx = int(lt_ts.timestamp() // bar_seconds)
-        bar_buckets.add(bar_idx)
-    return len(bar_buckets) == 1
+    ts_sorted = sorted(_ts_naive(live_trades[j]["opened_at"]) for j in unmapped_live)
+    for earlier, later in zip(ts_sorted, ts_sorted[1:]):
+        if (later - earlier).total_seconds() > bar_seconds:
+            return False
+    return True
 
 
 def check_dedup_log_for_strategy(strategy_id, log_info):
@@ -538,26 +619,37 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
             return "F_BUG_DIRECTION_MISMATCH", f"{len(mid_session_flips)} direction mismatch(es) mid-session"
         return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing/skip drift)"
 
-    # Live > BT significantly — distinguish data-source drift from executor bug (#308).
+    # Live > BT significantly — distinguish data-source drift from executor bug
+    # (#308, refined #457).
     #
-    # B_DATA_SOURCE_DRIFT (NOT an executor bug): live IBKR feed produced
-    # crossovers that BT's parquet cache missed. Three conjunctive checks:
-    #   1. Every BT entry maps to a live entry within timing tolerance
-    #      (i.e., live didn't miss any BT signal; live just has extras)
-    #   2. The extras are NOT clustered on a single bar (clustering = dedup
-    #      failure signature; one bar firing N entries within seconds)
-    #   3. This strategy did NOT log a signal_bar_dedup_skip (per-strategy,
-    #      from the executor log via parse_executor_logs)
+    # On an OVER-firing strategy (live > bt + 2), only three signatures are
+    # genuine executor bugs:
+    #   (a) extras CLUSTERED on a single bar → dedup misfire (#43, V4.1.12)
+    #   (b) an unmapped BT signal with a time-COINCIDENT unmapped live extra →
+    #       compound badness: the executor missed the real signal AND emitted an
+    #       extra at nearly the same time (#308 H-2, either action direction)
+    #   (c) an unmapped BT signal OUTSIDE the live trading envelope → live was
+    #       not trading when BT signalled (isolated missed signal /
+    #       session-window bug; preserves #308 anti-criterion #3)
     #
-    # If any of those fail, this remains F_BUG_EXTRA_TRADES — the existing
-    # executor-bug classification. The anti-criterion in #308 is that the
-    # new branch must not mask real dedup failures; the three checks plus
-    # the F_BUG fallback enforce that explicitly.
+    # Everything else is B_DATA_SOURCE_DRIFT — bar-drift between the live IBKR
+    # feed and the BT parquet cache. Two #308 signals were retired here because
+    # they false-flagged churny-but-faithful strategies (#457, S75 YM ORB):
+    #   - An unmapped BT entry that is ISOLATED (no coincident unmapped live)
+    #     and falls INSIDE the live envelope is NOT a missed signal: a tight-SL
+    #     churner takes so many entries that some BT signals land in the gaps
+    #     between live's (more frequent) entries. The old check required
+    #     bt_unmatched == 0 regardless of WHERE/whether an extra coincided; the
+    #     (b)+(c) split keeps only the genuine cases loud.
+    #   - A `signal_bar_dedup_skip` log is the dedup WORKING (it caught a
+    #     same-bar re-entry), NOT a misfire. A real misfire surfaces as
+    #     CLUSTERED extras (a), checked independently. The old code treated the
+    #     skip-log's mere PRESENCE as bug-evidence — the exact inversion that
+    #     mislabeled S75 "dedup misfired" while the dedup was working correctly.
     if live_count > bt_count + 2:
         # Conservative-default rule (hunter H-1): if we can't identify the
-        # strategy ID, the dedup-evidence axis is unreachable. Routing to
-        # B_DATA_SOURCE_DRIFT on missing metadata would silently downgrade
-        # real bugs; route to F_BUG_EXTRA_TRADES (loud) instead.
+        # strategy ID, route to F_BUG_EXTRA_TRADES (loud) rather than silently
+        # downgrade on missing metadata.
         strategy_id = _strategy_id_of(strategy)
         if strategy_id is None:
             return "F_BUG_EXTRA_TRADES", (
@@ -566,30 +658,32 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
             )
 
         bar_seconds = tf_minutes_val * 60
-        bt_unmatched = count_unmatched_bt_entries(
-            bt_entries, live_trades, timing_tolerance_secs
-        )
         extras_clustered = check_extras_clustered_on_single_bar(
             live_trades, bt_entries, timing_tolerance_secs, bar_seconds
         )
-        dedup_misfired_for_strategy = check_dedup_log_for_strategy(
-            strategy_id, log_info
+        compound_coincident = count_compound_coincident_unmapped(
+            bt_entries, live_trades, timing_tolerance_secs
+        )
+        _, bt_unmatched_outside = count_unmatched_bt_inside_live_envelope(
+            bt_entries, live_trades, timing_tolerance_secs
         )
 
-        if bt_unmatched == 0 and not extras_clustered and not dedup_misfired_for_strategy:
+        if not extras_clustered and compound_coincident == 0 and bt_unmatched_outside == 0:
             return "B_DATA_SOURCE_DRIFT", (
-                f"Live={live_count} > BT={bt_count} but all BT entries mapped to live "
-                f"({live_count - bt_count} extras likely from data-feed drift, not executor bug)"
+                f"Live={live_count} > BT={bt_count} — extras isolated and distributed "
+                f"across bars within the live trading envelope "
+                f"({live_count - bt_count} extras likely from data-feed drift on an "
+                "over-firing strategy, not an executor bug)"
             )
 
         reasons = []
-        if bt_unmatched > 0:
-            reasons.append(f"{bt_unmatched} unmapped BT")
+        if bt_unmatched_outside > 0:
+            reasons.append(f"{bt_unmatched_outside} unmapped BT outside live envelope")
+        if compound_coincident > 0:
+            reasons.append(f"{compound_coincident} unmapped BT with coincident live extra")
         if extras_clustered:
             reasons.append("extras clustered on single bar")
-        if dedup_misfired_for_strategy:
-            reasons.append("dedup misfired this strategy")
-        reason_str = "; ".join(reasons) if reasons else "dedup failure?"
+        reason_str = "; ".join(reasons) if reasons else "executor-bug signature"
         return "F_BUG_EXTRA_TRADES", f"Live={live_count} > BT={bt_count} ({reason_str})"
 
     # BT > Live, not grid-like
