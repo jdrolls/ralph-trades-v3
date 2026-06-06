@@ -773,6 +773,12 @@ def main(argv=None):
 
     print("SUMMARY")
     print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers}")
+    # A zero-seat run is a silent no-op without this WARN: the cohort is now tightly
+    # scoped to role='bench' pending/verifying seats, so an empty result (no candidates,
+    # or a mis-scoped/mis-cased cohort) would otherwise complete "healthy" with no
+    # signal in the #497 cron funnel. Surface it distinctly so the funnel shows it.
+    if total == 0:
+        print("WARN: execution_verify loaded 0 seats — no role='bench' pending/verifying candidates (no-op run; verify cohort if unexpected)")
     if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
         print(f"ALARM: systemic execution verification error-defer fraction {error_defers / total:.3f} exceeds {ERROR_DEFER_ALARM_FRACTION:.3f}")
 
