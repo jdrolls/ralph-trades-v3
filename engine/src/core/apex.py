@@ -1495,8 +1495,19 @@ APEX_V4_ACCOUNTS = {
     ),
 }
 
-# Suspended instruments (Apex 4.0 — metals banned)
-APEX_V4_SUSPENDED = {"GC", "MGC", "SI", "SIL", "HG", "PL", "PA"}
+# NOTE (#440): there is intentionally NO `APEX_V4_SUSPENDED` set here.
+# A static "suspended instruments" constant used to live at this line but was
+# vestigial — imported in src/main.py yet never read in any membership test, so
+# it gated nothing while reading like an authoritative metals ban. On 2026-05-31
+# it was mistaken for the gate during a FindStrategy eval and cost ~a day of
+# wrong gold/silver eliminations (gold winners carried fresh apex_pass_rate
+# scores the whole time, proving the set never gated scoring).
+#
+# The CANONICAL Apex instrument-deployability gate is `instruments.active` in
+# the database (plus the executor's `live_strategies.is_enabled AND
+# sim_accounts.is_active`). To suspend an instrument, flip `instruments.active`
+# — do NOT reintroduce a hardcoded suspended set here. See
+# engine/tests/test_config_contract.py::test_no_vestigial_apex_suspended_constant.
 
 
 # ---------------------------------------------------------------------------
