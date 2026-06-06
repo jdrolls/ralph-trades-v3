@@ -1,0 +1,278 @@
+"""
+Tests for the edge-validated engine (scripts/edge_validate.py, issue #486).
+
+POLLUTION IMMUNITY (graduated FixIssue gotcha): sibling test files in this suite mock
+`pandas` / `src.config` in sys.modules at import time (e.g. test_bar_export_alert.py,
+test_live_risk.py). Alphabetical pytest collection can leave those MagicMocks installed
+before our tests run. So:
+  * The PURE-logic tests (decide_edge_verdict, compute_expectancy_ci) import nothing heavy —
+    they're immune by construction.
+  * The DataFrame test (split_oos_insample) uses an autouse fixture that restores REAL
+    pandas/numpy into sys.modules at CALL time (after collection), so the lazy
+    `import pandas as pd` inside the function gets the real module regardless of siblings.
+
+The module under test imports only stdlib at top level (heavy deps are lazy), so loading it
+here never triggers the engine venv.
+"""
+
+import os
+import sys
+import types
+import math
+import importlib.util
+
+import pytest
+
+# ── Load scripts/edge_validate.py by path (stdlib-only at module top → safe) ──
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_MOD_PATH = os.path.join(_HERE, "..", "..", "scripts", "edge_validate.py")
+_spec = importlib.util.spec_from_file_location("edge_validate_under_test", _MOD_PATH)
+ev = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ev)
+
+
+def _restore_real(mod_name):
+    """Drop a non-ModuleType (MagicMock) sys.modules entry and re-import the real module."""
+    existing = sys.modules.get(mod_name)
+    if existing is not None and not isinstance(existing, types.ModuleType):
+        del sys.modules[mod_name]
+    importlib.import_module(mod_name)
+
+
+@pytest.fixture
+def real_pandas():
+    """Ensure REAL pandas/numpy are in sys.modules before a DataFrame test runs."""
+    try:
+        _restore_real("numpy")
+        _restore_real("pandas")
+        import pandas as pd  # noqa
+    except Exception:
+        pytest.skip("pandas/numpy not importable in this environment")
+    return pd
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# compute_expectancy_ci — pure
+# ─────────────────────────────────────────────────────────────────────────────
+def test_ci_empty_is_uncomputable():
+    assert ev.compute_expectancy_ci([]) == (None, None, 0)
+    assert ev.compute_expectancy_ci(None) == (None, None, 0)
+
+
+def test_ci_nan_or_inf_poisons_sample_failsafe():
+    # A single non-finite mark must yield uncomputable → caller DEFERS (never passes).
+    assert ev.compute_expectancy_ci([10.0, 20.0, float("nan"), 30.0]) == (None, None, 0)
+    assert ev.compute_expectancy_ci([10.0, float("inf")]) == (None, None, 0)
+    assert ev.compute_expectancy_ci([1.0, None, 2.0]) == (None, None, 0)
+
+
+def test_ci_strongly_positive_excludes_zero():
+    profits = [50.0] * 40 + [40.0] * 40 + [60.0] * 40  # all positive, tight
+    exp, ci_low, n = ev.compute_expectancy_ci(profits, n_boot=1000)
+    assert n == 120
+    assert exp > 0
+    assert ci_low > 0  # CI excludes zero
+
+
+def test_ci_centered_on_zero_includes_zero():
+    profits = ([100.0] * 30) + ([-100.0] * 30)  # mean 0, wide
+    exp, ci_low, n = ev.compute_expectancy_ci(profits, n_boot=1000)
+    assert abs(exp) < 1e-9
+    assert ci_low <= 0  # CI includes (or sits below) zero
+
+
+def test_ci_deterministic_same_seed():
+    profits = [3.0, -1.0, 5.0, -2.0, 4.0, 1.0, -3.0, 6.0]
+    a = ev.compute_expectancy_ci(profits, n_boot=500, seed=486)
+    b = ev.compute_expectancy_ci(profits, n_boot=500, seed=486)
+    assert a == b
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# decide_edge_verdict — pure (every gate)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_verdict_failsafe_none_metrics_defers():
+    s, r = ev.decide_edge_verdict(None, None, None, 1.0, 20, 0.5)
+    assert s == "discovered"
+    assert "fail-safe" in r
+
+
+def test_verdict_failsafe_non_finite_defers():
+    s, _ = ev.decide_edge_verdict(float("nan"), 1.0, 50, 1.0, 20, 0.5)
+    assert s == "discovered"
+    s2, _ = ev.decide_edge_verdict(1.0, float("inf"), 50, 1.0, 20, 0.5)
+    assert s2 == "discovered"
+
+
+def test_verdict_sub_n_stays_discovered_not_rejected():
+    # ISC-4: fewer than N OOS trades → DEFER, never edge_rejected, never edge_validated.
+    s, r = ev.decide_edge_verdict(5.0, 2.0, 19, 4.0, 20, 0.5)
+    assert s == "discovered"
+    assert "< min 20" in r
+
+
+def test_verdict_ci_includes_zero_rejects():
+    # ISC-3: ≥N trades but CI lower bound ≤ 0 → edge_rejected.
+    s, r = ev.decide_edge_verdict(5.0, -0.01, 50, 4.0, 20, 0.5)
+    assert s == "edge_rejected"
+    assert "CI includes zero" in r
+
+
+def test_verdict_below_discovery_bound_rejects():
+    # ISC-5: CI>0 but OOS expectancy below frac×discovery expectancy → edge_rejected.
+    # discovery=10 → floor=5; oos=4 < 5.
+    s, r = ev.decide_edge_verdict(4.0, 1.0, 50, 10.0, 20, 0.5)
+    assert s == "edge_rejected"
+    assert "discovery" in r
+
+
+def test_verdict_passes_when_all_gates_clear():
+    s, r = ev.decide_edge_verdict(8.0, 2.0, 50, 10.0, 20, 0.5)
+    assert s == "edge_validated"
+    assert "validated" in r
+
+
+def test_verdict_skips_bound_when_discovery_nonpositive():
+    # Degenerate discovery baseline (≤0) → only the CI>0 gate decides; passes.
+    s, _ = ev.decide_edge_verdict(8.0, 2.0, 50, -3.0, 20, 0.5)
+    assert s == "edge_validated"
+    s2, _ = ev.decide_edge_verdict(8.0, 2.0, 50, None, 20, 0.5)
+    assert s2 == "edge_validated"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# split_oos_insample — needs real pandas (autouse-restored)
+# ─────────────────────────────────────────────────────────────────────────────
+def _make_trades(real_pandas, rows):
+    pd = real_pandas
+    return pd.DataFrame(rows)
+
+
+def test_split_oos_purity_only_after_boundary(real_pandas):
+    # ISC-2: every counted OOS trade entered strictly AFTER the boundary.
+    pd = real_pandas
+    boundary = "2026-05-01 00:00:00"
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime([
+            "2026-04-15 10:00", "2026-04-30 23:59",  # in-sample
+            "2026-05-01 00:00",                       # ON boundary → in-sample (not strictly after)
+            "2026-05-02 10:00", "2026-05-10 11:00",   # OOS
+        ]),
+        "Profit": [1.0, 2.0, 3.0, 4.0, 5.0],
+    })
+    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    assert bad is False
+    assert sorted(oos) == [4.0, 5.0]            # only the two strictly-after trades
+    assert sorted(ins) == [1.0, 2.0, 3.0]       # boundary-equal counts in-sample
+
+
+def test_split_nan_oos_profit_flags_bad_mark(real_pandas):
+    # ISC-6: a non-finite OOS mark → bad_oos_mark True → caller DEFERS.
+    pd = real_pandas
+    boundary = "2026-05-01 00:00:00"
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-05-02 10:00", "2026-05-03 10:00"]),
+        "Profit": [4.0, float("nan")],
+    })
+    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    assert bad is True
+
+
+def test_split_empty_df(real_pandas):
+    pd = real_pandas
+    oos, ins, bad = ev.split_oos_insample(pd.DataFrame(), "2026-05-01")
+    assert oos == [] and ins == [] and bad is False
+
+
+def test_split_tz_aware_entry_times(real_pandas):
+    # Boundary is naive (timestamp w/o tz, as stored); EntryTime tz-aware → must still split.
+    pd = real_pandas
+    boundary = "2026-05-01 00:00:00"
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(
+            ["2026-04-20 10:00", "2026-05-05 10:00"]
+        ).tz_localize("UTC"),
+        "Profit": [2.0, 7.0],
+    })
+    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    assert bad is False
+    assert oos == [7.0]
+    assert ins == [2.0]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# End-to-end verdict path with a fake db (no real DB) — proves dry-run vs write,
+# fail-safe DEFER on backtest error, and the scoped single-row UPDATE shape.
+# ─────────────────────────────────────────────────────────────────────────────
+class _FakeResult:
+    def __init__(self, rowcount=1):
+        self.rowcount = rowcount
+
+
+class _FakeDB:
+    def __init__(self, rowcount=1):
+        self.calls = []
+        self._rowcount = rowcount
+
+    def execute(self, stmt, params=None):
+        self.calls.append((str(stmt), params))
+        return _FakeResult(self._rowcount)
+
+
+class _Args:
+    def __init__(self, **kw):
+        self.min_oos_trades = kw.get("min_oos_trades", 20)
+        self.ci_confidence = kw.get("ci_confidence", 0.95)
+        self.ci_bootstrap = kw.get("ci_bootstrap", 500)
+        self.ci_seed = kw.get("ci_seed", 486)
+        self.expectancy_bound_frac = kw.get("expectancy_bound_frac", 0.5)
+        self.dry_run = kw.get("dry_run", False)
+
+
+def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
+    db = _FakeDB()
+    w = {"id": "w1", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": None}
+    r = ev.validate_winner(db, w, _Args(dry_run=True), 0.10)
+    assert r["edge_status"] == "discovered"
+    assert "NULL discovery_data_end" in r["reason"]
+    assert db.calls == []  # dry-run writes nothing
+
+
+def test_validate_winner_defers_on_backtest_error_and_never_passes(monkeypatch):
+    db = _FakeDB()
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"error": "No data for ZZ"})
+    w = {"id": "w2", "strategy_type_id": "orb", "instrument_id": "ZZ.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-01"}
+    r = ev.validate_winner(db, w, _Args(dry_run=False), 0.10)
+    assert r["edge_status"] == "discovered"     # fail-safe: never edge_validated on error
+    assert "defer" in r["reason"]
+    # A write DID happen (records the defer verdict), scoped to the one winner id.
+    assert len(db.calls) == 1
+    _, params = db.calls[0]
+    assert params["wid"] == "w2"
+    assert params["s"] == "discovered"
+    assert params["va"] is None                  # edge_validated_at only set on a pass
+
+
+def test_persist_raises_on_multi_row_update():
+    # Defensive: a PK-scoped UPDATE that reports >1 row touched must raise (mass-write guard).
+    db = _FakeDB(rowcount=7)
+    with pytest.raises(RuntimeError):
+        ev._persist(db, "w3", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+
+
+def test_persist_sets_validated_at_only_on_pass():
+    db = _FakeDB()
+    ev._persist(db, "w4", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+    _, params = db.calls[0]
+    assert params["s"] == "edge_validated"
+    assert params["va"] is not None
+    db2 = _FakeDB()
+    ev._persist(db2, "w5", "edge_rejected", -1.0, -2.0, 50, dry_run=False)
+    _, params2 = db2.calls[0]
+    assert params2["va"] is None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
