@@ -936,7 +936,9 @@ class StrategyExecutor:
 
     async def _maybe_refresh_follower_accounts(self) -> None:
         """Refresh copy-trade follower names in place without reloading strategies."""
-        if self.broker != "crosstrade":
+        # getattr-default so a partially-constructed executor (e.g. a reload-path
+        # unit test) doesn't AttributeError here; production __init__ always sets it.
+        if getattr(self, "broker", None) != "crosstrade":
             return
 
         strategy_ids = [int(s.id) for s in self.strategies]
@@ -964,7 +966,23 @@ class StrategyExecutor:
             changed = True
 
         if changed:
-            await self._validate_follower_accounts_against_broker()
+            # Heartbeat safety: _validate_follower_accounts_against_broker awaits a
+            # CrossTrade GET /accounts HTTP call, and this method runs inside the main
+            # tick loop (via _maybe_reload_strategies). An UNBOUNDED await on a hung CT
+            # socket would stall the loop until the 1200s watchdog SIGTERMs the executor
+            # — the same failure mode the dark-instrument resubscribe path guards against
+            # with asyncio.wait_for. Bound it the same way; a timeout just defers the
+            # re-validation to the next follower change.
+            try:
+                await asyncio.wait_for(
+                    self._validate_follower_accounts_against_broker(),
+                    timeout=15,
+                )
+            except asyncio.TimeoutError:
+                log.warning(
+                    "follower_revalidation_timeout: CrossTrade /accounts did not respond "
+                    "within 15s; deferring revalidation to the next follower change"
+                )
 
     async def _ensure_strategy_subscriptions(self) -> None:
         """V4.1.37 (issue #222): verify every enabled-strategy instrument has

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -141,3 +142,26 @@ async def test_non_crosstrade_broker_skips_db_read_and_revalidation() -> None:
 
     assert ex.strategies[0].follower_accounts == ["APEX2573690000054"]
     ex._validate_follower_accounts_against_broker.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_revalidation_timeout_is_caught_not_propagated() -> None:
+    """Heartbeat safety — a hung CrossTrade /accounts call (the revalidation
+    awaits HTTP I/O) must NOT propagate out of the per-tick refresh path, or it
+    would stall the main loop until the watchdog SIGTERMs the executor. The
+    in-place follower update still lands; the revalidation is simply deferred."""
+    ex = _make_executor(strategies=[_strat(1, ("APEX-257369-54",))])
+
+    ex._read_follower_accounts_from_db = lambda ids: {1: ["APEX2573690000054"]}
+
+    async def hang() -> None:
+        # Stand in for asyncio.wait_for firing on a hung CT socket.
+        raise asyncio.TimeoutError()
+
+    ex._validate_follower_accounts_against_broker = hang
+
+    # Must complete without raising.
+    await ex._maybe_refresh_follower_accounts()
+
+    # The in-place correction (which precedes the revalidation) still applied.
+    assert ex.strategies[0].follower_accounts == ["APEX2573690000054"]
