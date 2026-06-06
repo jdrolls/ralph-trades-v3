@@ -62,7 +62,6 @@ from src.core.apex import (
     score_for_eval,
     score_for_pa,
     APEX_V4_ACCOUNTS,
-    APEX_V4_SUSPENDED,
 )
 from src.data.loader import DataLoader
 from src.backtest.vectorized import VectorizedBacktester

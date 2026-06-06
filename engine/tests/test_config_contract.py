@@ -162,3 +162,33 @@ def test_intraday_apex_source_unchanged_by_455():
             f"APEX_V4_ACCOUNTS[{size}] intraday DLL must stay 0; #455 EOD value "
             "belongs in APEX_EOD_DAILY_LOSS_LIMIT, not here"
         )
+
+
+# ---------------------------------------------------------------------------
+# 4. No vestigial APEX_V4_SUSPENDED constant (#440)
+# ---------------------------------------------------------------------------
+# `APEX_V4_SUSPENDED` was a hardcoded "suspended instruments" set that read like
+# an authoritative metals ban but was imported-and-never-read — it gated nothing.
+# On 2026-05-31 it was mistaken for the deployability gate and cost ~a day of
+# wrong gold/silver eliminations. The CANONICAL Apex instrument-deployability
+# gate is `instruments.active` in the DB (plus the executor's
+# `live_strategies.is_enabled AND sim_accounts.is_active`). This test locks the
+# removal so nobody reintroduces a dead/misleading suspended set.
+
+
+def test_no_vestigial_apex_suspended_constant():
+    """`APEX_V4_SUSPENDED` must not exist on src.core.apex (#440).
+
+    To suspend an Apex instrument, flip `instruments.active` in the DB — the
+    canonical, single-source-of-truth deployability gate. A hardcoded suspended
+    set is a footgun: it reads authoritative but enforces nothing, and drifts
+    out of sync with the real gate.
+    """
+    import src.core.apex as apex_module
+
+    assert not hasattr(apex_module, "APEX_V4_SUSPENDED"), (
+        "APEX_V4_SUSPENDED was removed in #440 as vestigial dead code. The "
+        "canonical Apex deployability gate is instruments.active in the DB. "
+        "Do NOT reintroduce a hardcoded suspended-instrument set — flip "
+        "instruments.active instead."
+    )
