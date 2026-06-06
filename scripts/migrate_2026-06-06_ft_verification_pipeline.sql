@@ -136,8 +136,12 @@ ON CONFLICT (id) DO NOTHING;
 -- Cross-product invariant (Cato C1 / AC #3): a row may be role='live' AND is_enabled
 --   only if execution_status='grandfathered' (explicit pre-existing exemption) OR
 --   (execution_status='execution_verified' AND its winner edge_status='edge_validated').
---   This is the DB backstop — defense-in-depth behind the executor predicate — so a
---   manual psql / canary / guarded-fn write cannot leak an unverified strategy live.
+--   This is the DB-level gate so a manual psql / canary / guarded-fn write cannot leak
+--   an unverified strategy onto a real seat. NOTE: in P0 the executor predicate is
+--   UNCHANGED (executor.py:571,826 read only is_enabled AND sim_accounts.is_active), so
+--   this trigger is currently the SOLE gate, not yet defense-in-depth. P5/S2 adds the
+--   executor-side execution_status='execution_verified' check, at which point the DB
+--   trigger becomes the backstop behind it.
 --
 -- Transition legality (AC #3 "illegal transitions rejected"): execution_status may
 --   only move along defined edges; the headline forbidden edge is pending→execution_verified
@@ -149,8 +153,15 @@ DECLARE
     legal     BOOLEAN;
 BEGIN
     SELECT invariant_enforced INTO enforced FROM ft_pipeline_config WHERE id = TRUE;
-    IF enforced IS NULL THEN
-        enforced := FALSE;   -- fail-safe: no config row → behave as not-enforced (pass-through)
+    IF NOT FOUND THEN
+        -- Money-gate FAIL-CLOSED: a missing ft_pipeline_config row is an abnormal state
+        -- (the migration seeds exactly one row). Err toward ENFORCING rather than silently
+        -- unguarding the fleet — this is outage-free, because under enforcement the existing
+        -- grandfathered + execution_verified live seats still pass; only an *illegal* live
+        -- write (unverified row -> live) is blocked, which is the safe direction. Loud so
+        -- the missing config is diagnosable.
+        RAISE WARNING 'FT-pipeline: ft_pipeline_config row missing — failing CLOSED (enforcing invariant)';
+        enforced := TRUE;
     END IF;
 
     IF NOT enforced THEN
@@ -177,8 +188,13 @@ BEGIN
 
     -- ── Cross-product invariant (INSERT + UPDATE) ──
     IF NEW.role = 'live' AND NEW.is_enabled = TRUE THEN
-        IF NEW.execution_status = 'grandfathered' THEN
-            NULL;  -- explicit pre-existing exemption — allowed
+        IF NEW.execution_status = 'grandfathered' AND TG_OP = 'UPDATE' THEN
+            -- Explicit pre-existing exemption — honored ONLY on UPDATE of an already-
+            -- grandfathered seat. The migration backfill (flag-off) is the SOLE producer
+            -- of the grandfathered state; a fresh INSERT cannot self-grandfather a row
+            -- onto a real seat, and the transition guard above forbids any UPDATE *into*
+            -- grandfathered. So this branch only ever passes the real pre-existing seats.
+            NULL;
         ELSIF NEW.execution_status = 'execution_verified' THEN
             SELECT edge_status INTO w_edge FROM winners WHERE id = NEW.winner_id;
             IF w_edge IS DISTINCT FROM 'edge_validated' THEN
@@ -188,8 +204,8 @@ BEGIN
             END IF;
         ELSE
             RAISE EXCEPTION
-                'FT-pipeline invariant: live+enabled live_strategies.id=% requires execution_status execution_verified or grandfathered (got %)',
-                NEW.id, NEW.execution_status;
+                'FT-pipeline invariant: live+enabled live_strategies.id=% requires execution_status=execution_verified (with an edge_validated winner); grandfathered is honored only on pre-existing seats (UPDATE), not %  (got execution_status=%)',
+                NEW.id, TG_OP, NEW.execution_status;
         END IF;
     END IF;
 
@@ -220,7 +236,7 @@ CREATE TRIGGER trg_live_strategies_verification_guard
 --   * Audited: each UPDATE is captured by the existing #375 AFTER audit trigger.
 --   * Staggered: the per-row loop enables one seat at a time; the p_max_rows cap bounds
 --     the batch so the executor's hot-reload never mass-resubscribes (which hangs it).
--- Lock key 0x4654_0485 ('FT'/#485) — a stable constant so every caller contends the same lock.
+-- Lock key 1163218053 (0x45554C85) — a stable constant so every caller contends the same lock.
 CREATE OR REPLACE FUNCTION promote_live_strategy(
     p_target_ids INTEGER[],
     p_winner_id  UUID    DEFAULT NULL,
@@ -245,7 +261,7 @@ BEGIN
     END IF;
 
     -- Single-writer advisory lock (xact-scoped → auto-released on COMMIT/ROLLBACK).
-    PERFORM pg_advisory_xact_lock(1163218053);   -- 0x45540485
+    PERFORM pg_advisory_xact_lock(1163218053);   -- 1163218053 = 0x45554C85 (keep in lockstep with the test harness)
 
     -- Row-count cap: count the scoped target set BEFORE any write; refuse if oversized.
     SELECT COUNT(*) INTO n_targets
@@ -276,11 +292,24 @@ BEGIN
             reason := format('skipped: winner edge_status=%s (need edge_validated)', COALESCE(w_edge, '<none>'));
             RETURN NEXT;
         ELSE
+            -- Re-assert eligibility INSIDE the UPDATE predicate (atomic, TOCTOU-safe):
+            -- a concurrent winner-demotion or re-verify between the cursor read and here
+            -- must not let a now-ineligible row through. If the row no longer qualifies,
+            -- the UPDATE matches 0 rows and we report it skipped rather than forcing it.
             UPDATE live_strategies
                SET role = 'live', is_enabled = TRUE, updated_at = NOW()
-             WHERE live_strategies.id = rec.ls_id;
-            id := rec.ls_id; promoted := TRUE;
-            reason := COALESCE('promoted by ' || p_actor, 'promoted');
+             WHERE live_strategies.id = rec.ls_id
+               AND live_strategies.execution_status = 'execution_verified'
+               AND EXISTS (SELECT 1 FROM winners w
+                            WHERE w.id = live_strategies.winner_id
+                              AND w.edge_status = 'edge_validated');
+            IF FOUND THEN
+                id := rec.ls_id; promoted := TRUE;
+                reason := COALESCE('promoted by ' || NULLIF(p_actor, ''), 'promoted');
+            ELSE
+                id := rec.ls_id; promoted := FALSE;
+                reason := 'skipped: eligibility changed concurrently (re-check failed at write time)';
+            END IF;
             RETURN NEXT;
         END IF;
     END LOOP;

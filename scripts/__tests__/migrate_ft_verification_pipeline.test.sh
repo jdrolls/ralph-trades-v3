@@ -170,7 +170,7 @@ BEGIN
     UPDATE live_strategies SET role='live', is_enabled=true WHERE id=2; -- W2 still 'discovered'
   EXCEPTION WHEN OTHERS THEN
     caught := true;
-    IF SQLERRM NOT LIKE '%edge_validated%' THEN
+    IF SQLERRM NOT LIKE '%requires its winner edge_validated%' THEN
       RAISE EXCEPTION 'wrong error (expected edge_validated): %', SQLERRM;
     END IF;
   END;
@@ -193,6 +193,61 @@ END $$;
 UPDATE live_strategies SET role='bench', is_enabled=true WHERE id=2; -- revert for later tests
 SQL
 ok "invariant ALLOWS legal live+enabled (execution_verified + winner edge_validated)"
+
+# ── AC3a (INSERT path): a direct INSERT of an unverified live row is rejected under enforcement ──
+# The guard is BEFORE INSERT OR UPDATE; the executor/canary/manual-psql INSERT path is exactly
+# the leak this DB backstop exists to stop. (Forge #1 + pr-test #1.)
+psql_db >/dev/null <<'SQL' || die "AC3a — INSERT-path invariant"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+     VALUES ('22222222-2222-2222-2222-222222222222',150,'live',true,'pending');
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%FT-pipeline invariant%' THEN
+      RAISE EXCEPTION 'wrong error (expected invariant): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'invariant did NOT reject a direct INSERT of a live+pending row'; END IF;
+END $$;
+SQL
+ok "AC3a — invariant rejects a direct INSERT of role=live+is_enabled+pending (INSERT path)"
+
+# ── AC3a: a fresh INSERT cannot SELF-GRANDFATHER onto a real seat (grandfathered is UPDATE-only) ──
+psql_db >/dev/null <<'SQL' || die "AC3a — grandfathered INSERT bypass closed"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+     VALUES ('22222222-2222-2222-2222-222222222222',151,'live',true,'grandfathered');
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%FT-pipeline invariant%' THEN
+      RAISE EXCEPTION 'wrong error (expected invariant): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'invariant did NOT reject a self-grandfathered INSERT (bypass open!)'; END IF;
+END $$;
+SQL
+ok "AC3a — invariant rejects a self-grandfathered INSERT (grandfathered exemption is UPDATE-only)"
+
+# ── AC4 (flag-on half): a pre-existing grandfathered live seat stays legal under enforcement ──
+# This is the "zero unintended disables" half — the executor's routine UPDATEs to the 7
+# grandfathered live rows must keep passing once the flag flips. (pr-test #4.)
+psql_db >/dev/null <<'SQL' || die "AC4 — grandfathered legal under enforcement"
+UPDATE live_strategies SET updated_at=now() WHERE id=1; -- id=1 is grandfathered+live+enabled
+DO $$
+BEGIN
+  IF (SELECT role FROM live_strategies WHERE id=1) <> 'live'
+     OR (SELECT is_enabled FROM live_strategies WHERE id=1) <> true THEN
+    RAISE EXCEPTION 'grandfathered live seat was wrongly disabled under enforcement';
+  END IF;
+END $$;
+SQL
+ok "AC4 — grandfathered live seat passes routine UPDATE under enforcement (no false outage)"
 
 # ── AC3b: illegal transition (pending -> execution_verified, skipping verifying) rejected ──
 psql_db >/dev/null <<'SQL' || die "AC3b — transition skip"
@@ -278,6 +333,36 @@ END $$;
 SQL
 ok "AC5 — promote_live_strategy refuses a >p_max_rows transaction"
 
+# ── AC5: p_winner_id scoping narrows the affected set (a foreign-winner id is filtered out) ──
+psql_db >/dev/null <<'SQL' || die "AC5 — p_winner_id scoping"
+DO $$
+DECLARE w1row int; w2row int; r record; n_rows int := 0; w2_seen boolean := false;
+BEGIN
+  -- both winners are edge_validated by now; build one verified row each
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',501,'bench',false,'verifying') RETURNING id INTO w1row;
+  UPDATE live_strategies SET execution_status='execution_verified' WHERE id=w1row;
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('22222222-2222-2222-2222-222222222222',502,'bench',false,'verifying') RETURNING id INTO w2row;
+  UPDATE live_strategies SET execution_status='execution_verified' WHERE id=w2row;
+  UPDATE winners SET edge_status='edge_validated' WHERE id='22222222-2222-2222-2222-222222222222';
+
+  -- pass BOTH ids but scope to W1: only the W1 row may appear in the result / be promoted
+  FOR r IN SELECT * FROM promote_live_strategy(ARRAY[w1row, w2row],
+                                               '11111111-1111-1111-1111-111111111111', 5, 'scope') LOOP
+    n_rows := n_rows + 1;
+    IF r.id = w2row THEN w2_seen := true; END IF;
+  END LOOP;
+  IF n_rows <> 1 OR w2_seen THEN
+    RAISE EXCEPTION 'p_winner_id scoping failed: rows=% w2_seen=% (expected 1 row, W2 filtered out)', n_rows, w2_seen;
+  END IF;
+  IF (SELECT role FROM live_strategies WHERE id=w2row) = 'live' THEN
+    RAISE EXCEPTION 'foreign-winner row was wrongly promoted despite p_winner_id scope';
+  END IF;
+END $$;
+SQL
+ok "AC5 — promote_live_strategy honors p_winner_id scope (foreign-winner id filtered out)"
+
 # ── AC5: promote PROMOTES an eligible row and SKIPS an ineligible one; write is AUDITED ──
 psql_db >/dev/null <<'SQL' || die "AC5 — eligible/ineligible + audit"
 DO $$
@@ -317,7 +402,7 @@ SQL
 ok "AC5 — promote: eligible->live+enabled, ineligible skipped, write captured by #375 audit"
 
 # ── AC5: promote_live_strategy HOLDS the advisory lock for its transaction (2-session probe) ──
-LOCK_KEY=1163218053
+LOCK_KEY=1163218053  # must match pg_advisory_xact_lock() in promote_live_strategy() (migration)
 # session A: promote an eligible row inside an open tx, then sleep, holding the xact lock
 docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -c \
   "INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
