@@ -1,0 +1,16 @@
+[Unit]
+Description=Ralph FT-pipeline P1 — edge-validate OOS re-score (writes winners.edge_status)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/edge-validate-wrapper.sh
+# 7200s outer cap. The wrapper's own `timeout` (EDGE_VALIDATE_TIMEOUT, default
+# 7200s) yields a clean 124 + named Telegram before this hard SIGKILL. First
+# drain over the 'discovered' backlog is the long case; steady-state is small.
+TimeoutStartSec=7800
+
+[Install]
+WantedBy=default.target

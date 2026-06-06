@@ -1,0 +1,166 @@
+#!/bin/bash
+# edge-validate-wrapper.sh — P1 cron wrapper for scripts/edge_validate.py (issue #497)
+#
+# Wires the Edge-Validated Engine (#486, PRD §8.1) onto a daily timer so winners
+# actually reach `winners.edge_status='edge_validated'`. Until this runs, the P5
+# cutover (#488) is a confirmed no-op: `refresh_bench promote` / auto-bump find
+# nothing eligible (dora 2026-06-06: eligible=0, waiting=0).
+#
+# Scheduled via systemd: ralph-edge-validate.timer (Mon..Fri 23:45 UTC) — after
+# the daily IBKR backfill (22:30 UTC) so the OOS re-score sees fresh bars.
+#
+# DESIGN (PRD §9.1): edge_validate.py is a standalone, fail-SAFE script — a
+# missing/uncomputable/NaT mark, a backtest error, or a NULL discovery boundary
+# DEFERS (winner stays 'discovered'); it never passes on bad data. It is
+# backtest-only and consumes NO sim seat, so it is safe to fan out daily.
+# This wrapper does NOT fold it into refresh_winner_scores.py (the heavy weekend
+# orchestrator) — that consolidation is a deferred PRD §9.1 follow-up; a
+# dedicated timer keeps the gating producer decoupled and independently
+# observable.
+#
+# HARDENING (matches scripts/daily-ibkr-backfill.sh canonical pattern):
+#   - gotcha #81: EXIT_CODE=0 + `|| EXIT_CODE=$?` (NEVER `set -e` + EXIT_CODE=$?,
+#     which aborts before the failure-Telegram block — silent-failure bug class).
+#   - STARTING Telegram sent BEFORE any $LOG_FILE redirect, so an unwritable log
+#     dir still yields one human-visible signal.
+#   - Alarm escalation: edge_validate prints a "🚨 WARNING" systemic-break line
+#     (many winners deferring on ERROR/uncomputable marks) but returns exit 0.
+#     The whole point of running it is to surface that — so this wrapper greps
+#     the run output for the alarm marker and pages on it EVEN when exit==0.
+#   - lockfile (flock) so an overrunning run never overlaps the next timer fire.
+#   - HTML-escaped log tail in the FAILED Telegram (Python tracebacks contain
+#     `<`/`>`/`&` which break parse_mode=HTML and would silently 400).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
+ENV_FILE="$ENGINE_DIR/.env"
+LOG_FILE="$ENGINE_DIR/edge_validate.log"
+LOCK_FILE="/tmp/ralph-edge-validate.lock"
+# Internal timeout (s). systemd TimeoutStartSec is the outer cap; this inner
+# timeout yields a clean 124 we can name in the alert. First drain over the
+# 'discovered' backlog can be long; steady-state is small (only newly-discovered
+# winners — validated/rejected rows are skipped by the default status filter).
+RUN_TIMEOUT="${EDGE_VALIDATE_TIMEOUT:-7200}"
+
+# Prevent concurrent runs. Lock released automatically when fd 9 closes on exit.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
+
+# Load Telegram creds from engine .env so a manual run from any shell still
+# pages (EnvironmentFile in the unit covers the timer path).
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+
+send_telegram() {
+    local msg="$1"
+    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" \
+            -d parse_mode="HTML" \
+            --data-urlencode "text=${msg}" \
+            > /dev/null 2>&1 || true
+    fi
+}
+
+html_escape() {
+    # Order matters: ampersand first.
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# STARTING ping BEFORE any redirect (gotcha #81 doctrine — silence is diagnostic).
+send_telegram "🟡 <b>Edge-Validate (P1): STARTING</b>
+Started: ${START_TS}
+Host: $(hostname)
+Log: ${LOG_FILE}"
+
+echo "$START_TS Starting edge-validate OOS re-score (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
+
+if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
+    MSG="❌ <b>Edge-Validate (P1): ABORTED</b>
+engine venv not found at ${ENGINE_DIR}/.venv — cannot run edge_validate.py.
+Fix the venv and re-run: <code>scripts/edge-validate-wrapper.sh</code>"
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: engine venv missing — aborting" >> "$LOG_FILE"
+    send_telegram "$MSG"
+    exit 1
+fi
+
+cd "$ENGINE_DIR"
+# shellcheck disable=SC1091
+source .venv/bin/activate
+
+# Capture run output to a temp file so we can (a) append to the shared log,
+# (b) grep for the systemic-break alarm, (c) extract the SUMMARY counts for the
+# COMPLETED Telegram. No pipe → no PIPESTATUS fragility; `|| EXIT_CODE=$?` is
+# the gotcha #81 fix.
+RUN_OUT="$(mktemp)"
+trap 'rm -f "$RUN_OUT"' EXIT
+
+EXIT_CODE=0
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+# Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
+# result Telegram fires — losing the COMPLETED/FAILED signal is the exact
+# silent-failure mode this wrapper exists to prevent.
+cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
+
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Minimal §9.6 funnel surface — the SUMMARY counts the scorer prints.
+SUMMARY="$(grep -E 'edge_validated :|edge_rejected  :|discovered/defer:|errors ' "$RUN_OUT" || true)"
+[[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see log)"
+
+# Systemic-break alarm (edge_validate prints "🚨 WARNING ..." but exits 0).
+ALARM="$(grep -F '🚨 WARNING' "$RUN_OUT" || true)"
+
+if [ "$EXIT_CODE" -eq 0 ]; then
+    echo "$END_TS Edge-validate completed (exit 0)" >> "$LOG_FILE"
+    if [[ -n "$ALARM" ]]; then
+        # Producer/consumer signal-emission: surface the alarm even on success.
+        send_telegram "🚨 <b>Edge-Validate (P1): SYSTEMIC-BREAK ALARM</b>
+Run exited 0 but flagged a systemic error-defer rate — suspect a config/loader/data break, NOT benign 'no OOS data yet'.
+<pre>$(html_escape "$ALARM")</pre>
+$(html_escape "$SUMMARY")"
+    else
+        send_telegram "✅ <b>Edge-Validate (P1): COMPLETED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+<b>Funnel:</b>
+<pre>$(html_escape "$SUMMARY")</pre>"
+    fi
+else
+    echo "$END_TS Edge-validate FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    {
+        echo "ralph-edge-validate FAILED exit=$EXIT_CODE at $END_TS (started $START_TS)"
+        echo "--- last 20 lines of run output ---"
+        tail -n 20 "$RUN_OUT" 2>/dev/null || echo "(unable to read run output)"
+    } >&2
+    LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
+    if [ "$EXIT_CODE" -eq 124 ]; then
+        send_telegram "❌ <b>Edge-Validate (P1): TIMED OUT</b>
+Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
+Per-winner re-score is idempotent — the next run resumes the 'discovered' backlog.
+Raise <code>EDGE_VALIDATE_TIMEOUT</code> if this recurs.
+<pre>${LOG_TAIL}</pre>"
+    else
+        send_telegram "❌ <b>Edge-Validate (P1): FAILED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+Exit code: ${EXIT_CODE}
+Log: ${LOG_FILE}
+
+<b>Last 20 log lines:</b>
+<pre>${LOG_TAIL}</pre>"
+    fi
+fi
+
+exit "$EXIT_CODE"
