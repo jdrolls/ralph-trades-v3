@@ -7,9 +7,9 @@ test_live_risk.py). Alphabetical pytest collection can leave those MagicMocks in
 before our tests run. So:
   * The PURE-logic tests (decide_edge_verdict, compute_expectancy_ci) import nothing heavy —
     they're immune by construction.
-  * The DataFrame test (split_oos_insample) uses an autouse fixture that restores REAL
-    pandas/numpy into sys.modules at CALL time (after collection), so the lazy
-    `import pandas as pd` inside the function gets the real module regardless of siblings.
+  * The DataFrame tests (split_oos_insample, validate_winner with a real df) use an autouse
+    fixture that restores REAL pandas/numpy into sys.modules at CALL time (after collection),
+    so the lazy `import pandas as pd` inside the function gets the real module regardless.
 
 The module under test imports only stdlib at top level (heavy deps are lazy), so loading it
 here never triggers the engine venv.
@@ -51,6 +51,21 @@ def real_pandas():
     return pd
 
 
+@pytest.fixture
+def real_numpy():
+    """Ensure REAL numpy is in sys.modules before a test that hits the bootstrap numpy path.
+
+    Without this, a sibling's MagicMock numpy makes the numpy bootstrap return a MagicMock
+    whose float() silently yields 1.0 — a spurious pass/fail. (Graduated pollution gotcha.)
+    """
+    try:
+        _restore_real("numpy")
+        import numpy  # noqa
+    except Exception:
+        pytest.skip("numpy not importable in this environment")
+    return numpy
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # compute_expectancy_ci — pure
 # ─────────────────────────────────────────────────────────────────────────────
@@ -66,7 +81,13 @@ def test_ci_nan_or_inf_poisons_sample_failsafe():
     assert ev.compute_expectancy_ci([1.0, None, 2.0]) == (None, None, 0)
 
 
-def test_ci_strongly_positive_excludes_zero():
+def test_ci_single_trade_returns_none_ci_low():
+    # n==1 → ci_low=None so EVERY caller fail-safes (safe-by-construction, hunter F6).
+    exp, ci_low, n = ev.compute_expectancy_ci([42.0])
+    assert exp == 42.0 and ci_low is None and n == 1
+
+
+def test_ci_strongly_positive_excludes_zero(real_numpy):
     profits = [50.0] * 40 + [40.0] * 40 + [60.0] * 40  # all positive, tight
     exp, ci_low, n = ev.compute_expectancy_ci(profits, n_boot=1000)
     assert n == 120
@@ -74,14 +95,14 @@ def test_ci_strongly_positive_excludes_zero():
     assert ci_low > 0  # CI excludes zero
 
 
-def test_ci_centered_on_zero_includes_zero():
+def test_ci_centered_on_zero_includes_zero(real_numpy):
     profits = ([100.0] * 30) + ([-100.0] * 30)  # mean 0, wide
     exp, ci_low, n = ev.compute_expectancy_ci(profits, n_boot=1000)
     assert abs(exp) < 1e-9
     assert ci_low <= 0  # CI includes (or sits below) zero
 
 
-def test_ci_deterministic_same_seed():
+def test_ci_deterministic_same_seed(real_numpy):
     profits = [3.0, -1.0, 5.0, -2.0, 4.0, 1.0, -3.0, 6.0]
     a = ev.compute_expectancy_ci(profits, n_boot=500, seed=486)
     b = ev.compute_expectancy_ci(profits, n_boot=500, seed=486)
@@ -111,6 +132,13 @@ def test_verdict_sub_n_stays_discovered_not_rejected():
     assert "< min 20" in r
 
 
+def test_verdict_hard_floor_min2_even_when_cli_lower():
+    # code-reviewer / hunter F6: a CLI --min-oos-trades 1 cannot validate on 1 trade.
+    s, r = ev.decide_edge_verdict(5.0, 2.0, 1, 4.0, 1, 0.5)
+    assert s == "discovered"
+    assert "< min 2" in r
+
+
 def test_verdict_ci_includes_zero_rejects():
     # ISC-3: ≥N trades but CI lower bound ≤ 0 → edge_rejected.
     s, r = ev.decide_edge_verdict(5.0, -0.01, 50, 4.0, 20, 0.5)
@@ -120,89 +148,147 @@ def test_verdict_ci_includes_zero_rejects():
 
 def test_verdict_below_discovery_bound_rejects():
     # ISC-5: CI>0 but OOS expectancy below frac×discovery expectancy → edge_rejected.
-    # discovery=10 → floor=5; oos=4 < 5.
-    s, r = ev.decide_edge_verdict(4.0, 1.0, 50, 10.0, 20, 0.5)
+    s, r = ev.decide_edge_verdict(4.0, 1.0, 50, 10.0, 20, 0.5)  # floor=5, oos=4
     assert s == "edge_rejected"
     assert "discovery" in r
 
 
+def test_verdict_rejects_nonpositive_insample_baseline():
+    # Forge C3: lost/break-even money in-sample but OOS CI>0 = overfit signature → REJECT.
+    s, r = ev.decide_edge_verdict(8.0, 2.0, 50, -3.0, 20, 0.5)
+    assert s == "edge_rejected"
+    assert "overfit" in r
+    s0, _ = ev.decide_edge_verdict(8.0, 2.0, 50, 0.0, 20, 0.5)
+    assert s0 == "edge_rejected"
+
+
+def test_verdict_defers_uncomputable_insample_baseline():
+    # Forge C3: no/uncomputable discovery baseline → DEFER (cannot anchor the bound), never pass.
+    s, r = ev.decide_edge_verdict(8.0, 2.0, 50, None, 20, 0.5)
+    assert s == "discovered"
+    assert "uncomputable" in r
+    s2, _ = ev.decide_edge_verdict(8.0, 2.0, 50, float("nan"), 20, 0.5)
+    assert s2 == "discovered"
+
+
 def test_verdict_passes_when_all_gates_clear():
-    s, r = ev.decide_edge_verdict(8.0, 2.0, 50, 10.0, 20, 0.5)
+    s, r = ev.decide_edge_verdict(8.0, 2.0, 50, 10.0, 20, 0.5)  # floor=5, oos=8≥5, ci>0
     assert s == "edge_validated"
     assert "validated" in r
-
-
-def test_verdict_skips_bound_when_discovery_nonpositive():
-    # Degenerate discovery baseline (≤0) → only the CI>0 gate decides; passes.
-    s, _ = ev.decide_edge_verdict(8.0, 2.0, 50, -3.0, 20, 0.5)
-    assert s == "edge_validated"
-    s2, _ = ev.decide_edge_verdict(8.0, 2.0, 50, None, 20, 0.5)
-    assert s2 == "edge_validated"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # split_oos_insample — needs real pandas (autouse-restored)
 # ─────────────────────────────────────────────────────────────────────────────
 def _make_trades(real_pandas, rows):
-    pd = real_pandas
-    return pd.DataFrame(rows)
+    return real_pandas.DataFrame(rows)
 
 
 def test_split_oos_purity_only_after_boundary(real_pandas):
-    # ISC-2: every counted OOS trade entered strictly AFTER the boundary.
+    # ISC-2: every counted OOS trade entered AFTER the boundary day.
     pd = real_pandas
-    boundary = "2026-05-01 00:00:00"
+    boundary = "2026-05-01 00:00:00"  # midnight → whole 05-01 day is in-sample
     df = _make_trades(real_pandas, {
         "EntryTime": pd.to_datetime([
-            "2026-04-15 10:00", "2026-04-30 23:59",  # in-sample
-            "2026-05-01 00:00",                       # ON boundary → in-sample (not strictly after)
-            "2026-05-02 10:00", "2026-05-10 11:00",   # OOS
+            "2026-04-15 10:00", "2026-04-30 23:59", "2026-05-01 00:00",  # in-sample
+            "2026-05-02 10:00", "2026-05-10 11:00",                      # OOS
         ]),
         "Profit": [1.0, 2.0, 3.0, 4.0, 5.0],
     })
     oos, ins, bad = ev.split_oos_insample(df, boundary)
     assert bad is False
-    assert sorted(oos) == [4.0, 5.0]            # only the two strictly-after trades
-    assert sorted(ins) == [1.0, 2.0, 3.0]       # boundary-equal counts in-sample
+    assert sorted(oos) == [4.0, 5.0]
+    assert sorted(ins) == [1.0, 2.0, 3.0]
+
+
+def test_split_midnight_boundary_excludes_same_day_afternoon(real_pandas):
+    # Forge C1: a same-training-day afternoon trade must NOT leak into OOS.
+    pd = real_pandas
+    boundary = "2026-05-01 00:00:00"  # date-derived midnight
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-05-01 14:30", "2026-05-02 09:00"]),
+        "Profit": [9.0, 3.0],
+    })
+    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    assert bad is False
+    assert oos == [3.0]   # only the next-day trade
+    assert ins == [9.0]   # the same-day-afternoon trade stays in-sample
+
+
+def test_split_subday_boundary_is_exact(real_pandas):
+    # A sub-day (non-midnight) boundary splits at the exact timestamp, not the calendar day.
+    pd = real_pandas
+    boundary = "2026-05-01 12:00:00"
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-05-01 11:00", "2026-05-01 13:00"]),
+        "Profit": [2.0, 8.0],
+    })
+    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    assert bad is False
+    assert oos == [8.0]
+    assert ins == [2.0]
 
 
 def test_split_nan_oos_profit_flags_bad_mark(real_pandas):
-    # ISC-6: a non-finite OOS mark → bad_oos_mark True → caller DEFERS.
+    # ISC-6 / hunter F1: a non-finite OOS mark → bad_mark True → caller DEFERS.
     pd = real_pandas
-    boundary = "2026-05-01 00:00:00"
     df = _make_trades(real_pandas, {
         "EntryTime": pd.to_datetime(["2026-05-02 10:00", "2026-05-03 10:00"]),
         "Profit": [4.0, float("nan")],
     })
-    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    _, _, bad = ev.split_oos_insample(df, "2026-05-01 00:00:00")
+    assert bad is True
+
+
+def test_split_nan_insample_profit_flags_bad_mark(real_pandas):
+    # Forge C2 / hunter F3: a non-finite IN-SAMPLE mark must ALSO defer (can't trust baseline).
+    pd = real_pandas
+    df = _make_trades(real_pandas, {
+        "EntryTime": pd.to_datetime(["2026-04-15 10:00", "2026-05-05 10:00"]),
+        "Profit": [float("nan"), 5.0],
+    })
+    _, _, bad = ev.split_oos_insample(df, "2026-05-01 00:00:00")
+    assert bad is True
+
+
+def test_split_nat_entry_flags_bad_mark(real_pandas):
+    # hunter F1: an unparseable EntryTime → NaT → bad_mark True (can't place vs boundary).
+    pd = real_pandas
+    df = _make_trades(real_pandas, {
+        "EntryTime": ["2026-05-02 10:00", "garbage-not-a-date"],
+        "Profit": [4.0, 99.0],
+    })
+    _, _, bad = ev.split_oos_insample(df, "2026-05-01 00:00:00")
     assert bad is True
 
 
 def test_split_empty_df(real_pandas):
-    pd = real_pandas
-    oos, ins, bad = ev.split_oos_insample(pd.DataFrame(), "2026-05-01")
+    oos, ins, bad = ev.split_oos_insample(real_pandas.DataFrame(), "2026-05-01")
     assert oos == [] and ins == [] and bad is False
 
 
+def test_split_missing_columns_defers(real_pandas):
+    # Unexpected df shape (no EntryTime/Profit) → uncomputable → bad_mark True.
+    df = real_pandas.DataFrame({"foo": [1, 2]})
+    oos, ins, bad = ev.split_oos_insample(df, "2026-05-01")
+    assert bad is True
+
+
 def test_split_tz_aware_entry_times(real_pandas):
-    # Boundary is naive (timestamp w/o tz, as stored); EntryTime tz-aware → must still split.
+    # Boundary naive (timestamp w/o tz, as stored); EntryTime tz-aware → must still split.
     pd = real_pandas
-    boundary = "2026-05-01 00:00:00"
     df = _make_trades(real_pandas, {
-        "EntryTime": pd.to_datetime(
-            ["2026-04-20 10:00", "2026-05-05 10:00"]
-        ).tz_localize("UTC"),
+        "EntryTime": pd.to_datetime(["2026-04-20 10:00", "2026-05-05 10:00"]).tz_localize("UTC"),
         "Profit": [2.0, 7.0],
     })
-    oos, ins, bad = ev.split_oos_insample(df, boundary)
+    oos, ins, bad = ev.split_oos_insample(df, "2026-05-01 00:00:00")
     assert bad is False
     assert oos == [7.0]
     assert ins == [2.0]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# End-to-end verdict path with a fake db (no real DB) — proves dry-run vs write,
-# fail-safe DEFER on backtest error, and the scoped single-row UPDATE shape.
+# End-to-end verdict path with a fake db (no real DB)
 # ─────────────────────────────────────────────────────────────────────────────
 class _FakeResult:
     def __init__(self, rowcount=1):
@@ -235,6 +321,7 @@ def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
          "parameters": {}, "discovery_data_end": None}
     r = ev.validate_winner(db, w, _Args(dry_run=True), 0.10)
     assert r["edge_status"] == "discovered"
+    assert r["is_error_defer"] is True
     assert "NULL discovery_data_end" in r["reason"]
     assert db.calls == []  # dry-run writes nothing
 
@@ -246,8 +333,8 @@ def test_validate_winner_defers_on_backtest_error_and_never_passes(monkeypatch):
          "parameters": {}, "discovery_data_end": "2026-05-01"}
     r = ev.validate_winner(db, w, _Args(dry_run=False), 0.10)
     assert r["edge_status"] == "discovered"     # fail-safe: never edge_validated on error
+    assert r["is_error_defer"] is True
     assert "defer" in r["reason"]
-    # A write DID happen (records the defer verdict), scoped to the one winner id.
     assert len(db.calls) == 1
     _, params = db.calls[0]
     assert params["wid"] == "w2"
@@ -255,11 +342,45 @@ def test_validate_winner_defers_on_backtest_error_and_never_passes(monkeypatch):
     assert params["va"] is None                  # edge_validated_at only set on a pass
 
 
+def test_validate_winner_defers_on_bad_mark_never_passes(real_pandas, monkeypatch):
+    # hunter F1/F3 e2e: a trades_df with a non-finite Profit → DEFER, flagged as error-defer.
+    pd = real_pandas
+    df = pd.DataFrame({
+        "EntryTime": pd.to_datetime(["2026-05-02 10:00", "2026-05-03 10:00"]),
+        "Profit": [4.0, float("nan")],
+    })
+    monkeypatch.setattr(ev, "run_full_backtest", lambda *a, **k: {"trades_df": df})
+    db = _FakeDB()
+    w = {"id": "wbad", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-01"}
+    r = ev.validate_winner(db, w, _Args(dry_run=False), 0.10)
+    assert r["edge_status"] == "discovered"
+    assert r["is_error_defer"] is True
+    assert "fail-safe" in r["reason"]
+    _, params = db.calls[0]
+    assert params["s"] == "discovered" and params["va"] is None
+
+
 def test_persist_raises_on_multi_row_update():
-    # Defensive: a PK-scoped UPDATE that reports >1 row touched must raise (mass-write guard).
     db = _FakeDB(rowcount=7)
     with pytest.raises(RuntimeError):
         ev._persist(db, "w3", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+
+
+def test_persist_raises_on_zero_row_update():
+    # Forge H4: a 0-row UPDATE (winner vanished) means the verdict was NOT written → raise.
+    db = _FakeDB(rowcount=0)
+    with pytest.raises(RuntimeError):
+        ev._persist(db, "w3b", "edge_validated", 5.0, 2.0, 50, dry_run=False)
+
+
+def test_persist_warns_on_unknown_rowcount(capsys):
+    # hunter F4: a driver returning None rowcount can't be verified → warn, do not silently trust.
+    db = _FakeDB(rowcount=None)
+    ev._persist(db, "w3c", "edge_rejected", -1.0, -2.0, 50, dry_run=False)
+    out = capsys.readouterr().out
+    assert "unknown rowcount" in out
+    assert len(db.calls) == 1
 
 
 def test_persist_sets_validated_at_only_on_pass():

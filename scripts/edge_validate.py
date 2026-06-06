@@ -12,21 +12,36 @@ trades, scored with a worst-case (conservative) fill.
 Properties (PRD §8.1):
   * Per-WINNER, backtest-only — NO sim seat consumed (fan out freely across all winners).
   * Conservative fill: pessimistic slippage tier (worst-case spread/slippage).
-  * Fail-SAFE: a missing / uncomputable / non-finite mark DEFERS (stays 'discovered') —
-    it never passes on bad-data bars.
+  * Fail-SAFE: a missing / uncomputable / non-finite / NaT mark, a backtest error, a
+    NULL discovery boundary, or a split/CI exception DEFERS (stays 'discovered') — it
+    never passes on bad data.
   * Writes per-winner `winners.edge_status` + OOS metrics through a scoped, single-row
     UPDATE (WHERE id=:wid). There is NO trigger on `winners`; the guarded
     promote_live_strategy() function gates per-SEAT live promotion, not per-winner edge.
 
 Verdict polarity:
-  * edge_validated  — ≥N OOS trades, CI lower bound > 0, within bound of discovery expectancy.
-  * edge_rejected   — ≥N OOS trades but CI includes zero OR below the discovery-expectancy bound.
-  * discovered (DEFER) — sub-N OOS trades, OR any missing/uncomputable mark (re-scores later;
-                          edge_status is non-terminal).
+  * edge_validated  — ≥N OOS trades, CI lower bound > 0, AND OOS expectancy within a bound
+                      of a POSITIVE discovery-time expectancy.
+  * edge_rejected   — ≥N OOS trades, clean marks, but CI includes zero, OR the discovery
+                      baseline was non-positive (overfit signature), OR OOS below the bound.
+  * discovered (DEFER) — sub-N OOS trades, OR any missing/uncomputable/NaT/non-finite mark,
+                          OR an uncomputable discovery baseline (re-scores later; edge_status
+                          is non-terminal).
 
-This engine ships with ZERO live-money behavior change: nothing on a money path reads
-edge_status yet, the P0 cross-product invariant defaults OFF (ft_pipeline_config.invariant_enforced
-= FALSE), and this script is not wired into any cron in this PR.
+KNOWN LIMITATION (PRD §10 risk S8 — tracked as a follow-up, do NOT fix here): the shared
+`VectorizedBacktester` applies adverse slippage to entries / stop exits / session exits but
+fills take-profit exits at the exact target (no slippage). So this "conservative fill" is
+worst-case on the losing side but mildly optimistic on TP exits → OOS expectancy is a slight
+OVER-estimate of the true conservative edge. Making TP fills adverse re-prices the shared
+engine globally (PRD §5.3 / §9.4 mandate ZERO backtester change for this epic), so it is
+deferred to a scoped, flagged follow-up. Using the pessimistic tier (η=0.10) is still strictly
+more conservative than the weekly refresh's standard tier (η=0.05).
+
+CAUSALITY ASSUMPTION: OOS trades are produced by running the strategy over full history and
+splitting by entry time (same data contract as scripts/refresh_winner_scores.py). This is
+correct ONLY if every strategy's signal generation is causal (no centered windows, future-bar
+labels, or full-frame normalization). That property is inherited from the existing strategies
+and the proven template — it is not re-established here.
 
 NOTE — only stdlib is imported at module top. pandas / numpy / sqlalchemy / src.* are
 imported LAZILY inside the functions that need them so the pure decision/CI logic
@@ -61,6 +76,11 @@ DEFAULT_CI_CONFIDENCE = 0.95
 DEFAULT_CI_BOOTSTRAP = 2000
 DEFAULT_EXPECTANCY_BOUND_FRAC = 0.5  # OOS expectancy must be ≥ frac × discovery expectancy
 DEFAULT_CI_SEED = 486                # deterministic bootstrap (reproducible verdicts)
+HARD_MIN_OOS_TRADES = 2              # never validate on fewer than this, regardless of CLI
+
+# A mass run where >this fraction of winners DEFER due to ERROR/uncomputable marks (not
+# benign "no OOS data yet") signals a systemic break (config/loader/data) → loud alarm.
+ERROR_DEFER_ALARM_FRACTION = 0.25
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -78,8 +98,15 @@ def compute_expectancy_ci(
     caller fail-safes. A bootstrap (vs a t-interval) is robust to the heavy-tailed,
     skewed per-trade P&L distributions futures strategies produce.
 
-    Fail-safe inputs: an empty list, or any non-finite (NaN/inf) value, yields
-    (None, None, 0) — a missing/uncomputable mark must DEFER, never pass.
+    Fail-safe inputs: an empty list, or any non-finite (NaN/inf/None) value, yields
+    (None, None, 0) — a missing/uncomputable mark must DEFER, never pass. A single trade
+    yields (mean, None, 1): ci_low=None forces the fail-safe path in ANY caller, so the
+    function is safe-by-construction rather than safe-by-caller-discipline.
+
+    Production scale (~9,600 winners): a seeded numpy path is used when numpy is importable;
+    a deterministic stdlib path is the fallback for minimal/test envs. Both are seeded and
+    correctness-equivalent (a different RNG stream → a different but equally-valid bootstrap
+    estimate); the tests assert determinism + sign, never an exact cross-path value.
     """
     if profits is None:
         return (None, None, 0)
@@ -94,23 +121,38 @@ def compute_expectancy_ci(
 
     mean = sum(vals) / n
     if n == 1:
-        # A single OOS trade cannot bound a CI; report a degenerate point CI. The caller's
-        # min-trade floor (≥20) defers this anyway — this only keeps the function total.
-        return (mean, mean, 1)
+        # A single trade cannot bound a CI → ci_low=None forces the caller to fail-safe.
+        return (mean, None, 1)
 
-    rng = random.Random(seed)
-    boot_means = []
-    for _ in range(n_boot):
-        s = 0.0
-        for _ in range(n):
-            s += vals[rng.randrange(n)]
-        boot_means.append(s / n)
-    boot_means.sort()
+    boot_list = None
+    try:
+        import numpy as np  # type: ignore
+        arr = np.asarray(vals, dtype=np.float64)
+        rng_np = np.random.default_rng(seed)
+        # Chunk the (n_boot, n) index draw to bound memory for very high trade counts.
+        chunk = max(1, min(n_boot, 2_000_000 // max(1, n)))
+        boot_means = np.empty(n_boot, dtype=np.float64)
+        done = 0
+        while done < n_boot:
+            take = min(chunk, n_boot - done)
+            idx = rng_np.integers(0, n, size=(take, n))
+            boot_means[done:done + take] = arr[idx].mean(axis=1)
+            done += take
+        boot_means.sort()
+        boot_list = boot_means
+    except Exception:
+        # Correctness-equivalent stdlib fallback (slower, no numpy). NOT a degraded path —
+        # it computes the same statistic, only with a different seeded stream.
+        rng = random.Random(seed)
+        boot_list = sorted(
+            sum(vals[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_boot)
+        )
+
     alpha = (1.0 - confidence) / 2.0
     lo_idx = int(alpha * n_boot)
     if lo_idx >= n_boot:
         lo_idx = n_boot - 1
-    ci_low = boot_means[lo_idx]
+    ci_low = float(boot_list[lo_idx])
     return (mean, ci_low, n)
 
 
@@ -124,14 +166,17 @@ def decide_edge_verdict(
 ):
     """Pure edge verdict. Returns (edge_status, reason). Never raises.
 
-    Order of gates (each falls through to the next only on success):
+    Gate order (falls through only on success):
       1. fail-safe   — any uncomputable/non-finite OOS metric → DEFER ('discovered').
-      2. sub-N       — fewer than min_oos_trades OOS trades   → DEFER ('discovered').
-      3. CI>0        — CI lower bound must exclude zero        → else 'edge_rejected'.
-      4. within-bound— OOS expectancy ≥ frac × discovery exp   → else 'edge_rejected'
-                       (only applied when the discovery baseline is positive & finite).
-      5. pass        → 'edge_validated'.
+      2. sub-N       — fewer than max(HARD_MIN, min_oos_trades) OOS trades → DEFER.
+      3. CI>0        — CI lower bound must exclude zero → else 'edge_rejected'.
+      4. baseline    — uncomputable discovery expectancy → DEFER; non-positive → 'edge_rejected'
+                       (overfit signature: didn't work in-sample); positive → the bound gate.
+      5. within-bound— OOS expectancy ≥ frac × discovery expectancy → else 'edge_rejected'.
+      6. pass        → 'edge_validated'.
     """
+    effective_min = max(HARD_MIN_OOS_TRADES, int(min_oos_trades))
+
     # 1. Fail-safe: uncomputable mark → DEFER, never pass.
     if oos_expectancy is None or oos_ci_low is None or oos_n is None:
         return ("discovered", "defer: OOS metrics uncomputable (missing/NaN mark) — fail-safe, never pass")
@@ -139,44 +184,49 @@ def decide_edge_verdict(
         return ("discovered", "defer: non-finite OOS metric — fail-safe, never pass")
 
     # 2. Sub-N → DEFER (stay discovered; NOT rejected — more data may arrive).
-    if oos_n < min_oos_trades:
-        return ("discovered", f"defer: {oos_n} OOS trades < min {min_oos_trades}")
+    if oos_n < effective_min:
+        return ("discovered", f"defer: {oos_n} OOS trades < min {effective_min}")
 
     # 3. CI must exclude zero (lower bound strictly positive).
     if oos_ci_low <= 0:
         return ("edge_rejected", f"reject: OOS expectancy CI includes zero (ci_low={oos_ci_low:.4f} <= 0)")
 
-    # 4. Within a bound of discovery-time expectancy (only when the baseline is positive).
-    if (
-        insample_expectancy is not None
-        and math.isfinite(insample_expectancy)
-        and insample_expectancy > 0
-    ):
-        floor = expectancy_bound_frac * insample_expectancy
-        if oos_expectancy < floor:
-            return (
-                "edge_rejected",
-                f"reject: OOS expectancy {oos_expectancy:.4f} < "
-                f"{expectancy_bound_frac:.2f}×discovery {insample_expectancy:.4f} (floor {floor:.4f})",
-            )
+    # 4. Discovery-time baseline. An uncomputable baseline can't anchor the bound → DEFER.
+    #    A non-positive baseline (lost/break-even money in-sample) but positive OOS is the
+    #    signature of overfit-to-OOS / a data artifact, NOT generalization → REJECT.
+    if insample_expectancy is None or not math.isfinite(insample_expectancy):
+        return ("discovered", "defer: discovery-time (in-sample) expectancy uncomputable — fail-safe, never pass")
+    if insample_expectancy <= 0:
+        return ("edge_rejected",
+                f"reject: non-positive discovery-time expectancy ({insample_expectancy:.4f}) — overfit signature")
 
-    # 5. Edge generalizes.
-    return (
-        "edge_validated",
-        f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}",
-    )
+    # 5. Within a bound of the (positive) discovery-time expectancy.
+    floor = expectancy_bound_frac * insample_expectancy
+    if oos_expectancy < floor:
+        return ("edge_rejected",
+                f"reject: OOS expectancy {oos_expectancy:.4f} < "
+                f"{expectancy_bound_frac:.2f}×discovery {insample_expectancy:.4f} (floor {floor:.4f})")
+
+    # 6. Edge generalizes.
+    return ("edge_validated",
+            f"validated: ci_low={oos_ci_low:.4f}>0, n={oos_n}, oos_exp={oos_expectancy:.4f}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Backtest + DB — heavy deps imported lazily here, not at module top.
 # ─────────────────────────────────────────────────────────────────────────────
 def _conservative_slippage_eta() -> float:
-    """The worst-case slippage tier from config; literal fallback keeps this import-free for tests."""
+    """The worst-case slippage tier from config; literal fallback ONLY on ImportError.
+
+    Narrow except (ImportError) by design: a KeyError/TypeError from a changed config
+    schema must surface loudly, not silently fall back to a possibly-stale (and less
+    conservative) literal — that would quietly undermine the worst-case-fill guarantee.
+    """
     try:
         from src.config import SLIPPAGE_TIERS  # type: ignore
-        return float(SLIPPAGE_TIERS.get("pessimistic", CONSERVATIVE_SLIPPAGE_ETA_FALLBACK))
-    except Exception:
+    except ImportError:
         return CONSERVATIVE_SLIPPAGE_ETA_FALLBACK
+    return float(SLIPPAGE_TIERS["pessimistic"])
 
 
 def _get_instrument_config(symbol: str, slippage_eta: float) -> Optional[dict]:
@@ -276,40 +326,64 @@ def _coerce_boundary_for_index(boundary, entry_series):
 def split_oos_insample(trades_df, boundary):
     """Split per-trade Profit by EntryTime at the discovery boundary.
 
-    Returns (oos_profits: list[float], insample_profits: list[float], bad_oos_mark: bool).
-    OOS = EntryTime STRICTLY AFTER boundary (provable no-overlap, ISC-2). bad_oos_mark is
-    True if any OOS trade has a non-finite Profit or a NaT EntryTime → caller DEFERS.
+    Returns (oos_profits: list[float], insample_profits: list[float], bad_mark: bool).
+
+    OOS purity (ISC-2): when the boundary is date-granular (midnight, the shape a
+    DATE::timestamp backfill produces), the ENTIRE training-end calendar day is in-sample and
+    OOS starts the next day — otherwise same-training-day intraday trades leak into OOS and can
+    inflate the verdict to a false edge_validated (Forge C1). A sub-day boundary splits exactly.
+
+    bad_mark is True if ANY trade (either window) has a non-finite Profit OR a NaT EntryTime —
+    such a trade cannot be trusted or placed relative to the boundary, so the whole split is
+    untrustworthy → the caller DEFERS (fail-safe, never pass on bad data).
     """
     import pandas as pd  # type: ignore
 
     if trades_df is None or len(trades_df) == 0:
         return ([], [], False)
     if "EntryTime" not in trades_df.columns or "Profit" not in trades_df.columns:
-        # Unexpected shape → treat as uncomputable (fail-safe).
+        # Unexpected shape → uncomputable (fail-safe DEFER).
         return ([], [], True)
 
-    df = trades_df.copy()
-    entry = pd.to_datetime(df["EntryTime"], errors="coerce")
+    df = trades_df
+    # Normalize EntryTime to naive (via UTC) so a column mixing tz-aware/naive never raises.
+    entry = pd.to_datetime(df["EntryTime"], errors="coerce", utc=True)
+    try:
+        entry = entry.dt.tz_convert(None)
+    except (TypeError, AttributeError):
+        pass
+    profit = pd.to_numeric(df["Profit"], errors="coerce")
+
     bound_ts = _coerce_boundary_for_index(boundary, entry)
-
-    # A NaT entry time means we cannot place the trade relative to the boundary.
     nat_mask = entry.isna()
-    oos_mask = (~nat_mask) & (entry > bound_ts)
-    insample_mask = (~nat_mask) & (entry <= bound_ts)
 
-    oos_profit = pd.to_numeric(df.loc[oos_mask, "Profit"], errors="coerce")
-    insample_profit = pd.to_numeric(df.loc[insample_mask, "Profit"], errors="coerce")
+    if bound_ts == bound_ts.normalize():
+        # Date-granular boundary → whole training-end calendar day is in-sample.
+        oos_mask = (~nat_mask) & (entry.dt.normalize() > bound_ts.normalize())
+        insample_mask = (~nat_mask) & (entry.dt.normalize() <= bound_ts.normalize())
+    else:
+        oos_mask = (~nat_mask) & (entry > bound_ts)
+        insample_mask = (~nat_mask) & (entry <= bound_ts)
 
-    # Missing/uncomputable mark on the OOS side → fail-safe DEFER.
-    bad_oos_mark = bool(oos_mask.any() and (oos_profit.isna().any() or oos_profit.map(lambda x: not math.isfinite(x)).any()))
+    # ANY NaT entry or ANY non-finite Profit (either window) → fail-safe DEFER.
+    bad_mark = bool(
+        nat_mask.any()
+        or profit.isna().any()
+        or profit.map(lambda x: not math.isfinite(x)).any()
+    )
 
-    oos_profits = [float(x) for x in oos_profit.tolist() if x is not None and math.isfinite(x)]
-    insample_profits = [float(x) for x in insample_profit.tolist() if x is not None and math.isfinite(x)]
-    return (oos_profits, insample_profits, bad_oos_mark)
+    oos_profits = [float(x) for x in profit.loc[oos_mask].tolist() if x is not None and math.isfinite(x)]
+    insample_profits = [float(x) for x in profit.loc[insample_mask].tolist() if x is not None and math.isfinite(x)]
+    return (oos_profits, insample_profits, bad_mark)
 
 
 def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
-    """Compute the edge verdict for one winner and (unless dry-run) persist it."""
+    """Compute the edge verdict for one winner and (unless dry-run) persist it.
+
+    Every fail-safe DEFER that stems from an ERROR/uncomputable condition (NULL boundary,
+    backtest error, bad mark, split/CI exception) sets result['is_error_defer']=True so the
+    orchestrator can distinguish a systemic break from a benign 'no OOS data yet' DEFER.
+    """
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
     instrument = winner["instrument_id"]
@@ -320,42 +394,49 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
         "winner_id": wid, "strategy_type": stype, "instrument": instrument,
         "edge_status": None, "reason": None, "oos_expectancy": None,
         "oos_ci_low": None, "oos_trade_count": None, "error": None,
+        "is_error_defer": False,
     }
+
+    def _defer(reason, n=0, error=None, is_error=True):
+        result.update(edge_status="discovered", oos_trade_count=n, reason=reason,
+                      error=error, is_error_defer=is_error)
+        _persist(db, wid, "discovered", None, None, n, args.dry_run)
+        return result
 
     # Fail-safe: no discovery boundary → cannot define OOS → DEFER (never pass).
     if boundary is None:
-        result.update(edge_status="discovered", oos_trade_count=0,
-                      reason="defer: NULL discovery_data_end — cannot define OOS boundary")
-        _persist(db, wid, "discovered", None, None, 0, args.dry_run)
-        return result
+        return _defer("defer: NULL discovery_data_end — cannot define OOS boundary")
 
     bt = run_full_backtest(stype, instrument, params, slippage_eta)
     if "error" in bt:
-        # Backtest/data failure → DEFER (fail-safe). Record nothing as a pass.
-        result.update(edge_status="discovered", oos_trade_count=0,
-                      reason=f"defer: {bt['error']}", error=bt["error"])
-        _persist(db, wid, "discovered", None, None, 0, args.dry_run)
-        return result
+        return _defer(f"defer: {bt['error']}", error=bt["error"])
 
-    oos_profits, insample_profits, bad_oos_mark = split_oos_insample(bt["trades_df"], boundary)
+    try:
+        oos_profits, insample_profits, bad_mark = split_oos_insample(bt["trades_df"], boundary)
+    except Exception as e:
+        return _defer(f"defer: split error: {e}", error=str(e))
 
-    if bad_oos_mark:
-        result.update(edge_status="discovered", oos_trade_count=len(oos_profits),
-                      reason="defer: non-finite / NaT OOS mark — fail-safe, never pass")
-        _persist(db, wid, "discovered", None, None, len(oos_profits), args.dry_run)
-        return result
+    if bad_mark:
+        return _defer("defer: non-finite Profit / NaT EntryTime (in-sample or OOS) — fail-safe, never pass",
+                      n=len(oos_profits))
 
-    oos_exp, oos_ci_low, oos_n = compute_expectancy_ci(
-        oos_profits, confidence=args.ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
-    )
+    try:
+        oos_exp, oos_ci_low, oos_n = compute_expectancy_ci(
+            oos_profits, confidence=args.ci_confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed
+        )
+    except Exception as e:
+        return _defer(f"defer: CI error: {e}", n=len(oos_profits), error=str(e))
+
     insample_exp = (sum(insample_profits) / len(insample_profits)) if insample_profits else None
 
     status, reason = decide_edge_verdict(
         oos_exp, oos_ci_low, oos_n, insample_exp, args.min_oos_trades, args.expectancy_bound_frac
     )
 
+    # A DEFER that came out of the verdict logic (sub-N / empty-OOS / uncomputable baseline)
+    # is a benign data condition, NOT a systemic error.
     result.update(edge_status=status, reason=reason, oos_expectancy=oos_exp,
-                  oos_ci_low=oos_ci_low, oos_trade_count=oos_n)
+                  oos_ci_low=oos_ci_low, oos_trade_count=oos_n, is_error_defer=False)
     _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, args.dry_run)
     return result
 
@@ -363,7 +444,9 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
 def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool):
     """Scoped single-row write of the verdict + OOS metrics. No-op under dry_run.
 
-    edge_validated_at is set ONLY on a pass. Refuses to touch more than the one PK row.
+    edge_validated_at is set ONLY on a pass. A PK-scoped UPDATE must touch exactly one row:
+    rc != 1 raises (the mass-write / vanished-winner guard); an unknown rowcount (None — some
+    drivers) cannot be verified, so it warns loudly rather than silently trusting the write.
     """
     if dry_run or db is None:
         return
@@ -382,10 +465,14 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool):
         "s": status, "va": validated_at, "e": oos_exp,
         "c": oos_ci_low, "n": oos_n, "wid": wid,
     })
-    # Defensive: a PK-scoped UPDATE must touch exactly one row (0 = winner vanished mid-run).
     rc = getattr(res, "rowcount", None)
-    if rc is not None and rc not in (0, 1):
-        raise RuntimeError(f"edge_validate: scoped UPDATE on winner {wid} touched {rc} rows (expected 1)")
+    if rc is None:
+        print(f"⚠ edge_validate: UPDATE on winner {wid} returned unknown rowcount — "
+              f"cannot verify single-row write")
+    elif rc != 1:
+        raise RuntimeError(
+            f"edge_validate: scoped UPDATE on winner {wid} touched {rc} rows (expected exactly 1)"
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -445,7 +532,7 @@ def main():
 
     print("=" * 80)
     print(f"EDGE-VALIDATED ENGINE (#486) — conservative fill eta={slippage_eta}, "
-          f"min_oos_trades={args.min_oos_trades}, ci={args.ci_confidence}, "
+          f"min_oos_trades={max(HARD_MIN_OOS_TRADES, args.min_oos_trades)}, ci={args.ci_confidence}, "
           f"bound_frac={args.expectancy_bound_frac}{'  [DRY-RUN]' if args.dry_run else ''}")
     print("=" * 80)
 
@@ -460,6 +547,7 @@ def main():
         print(f"Processing {len(winners)} winner(s)...\n")
         counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0}
         errors = 0
+        error_defers = 0
 
         for i, w in enumerate(winners, 1):
             wid_short = str(w["id"])[:8]
@@ -471,6 +559,8 @@ def main():
                 continue
 
             counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
+            if r.get("is_error_defer"):
+                error_defers += 1
             exp = r["oos_expectancy"]
             ci = r["oos_ci_low"]
             exp_s = f"{exp:.3f}" if exp is not None else "—"
@@ -486,8 +576,17 @@ def main():
         print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")
         print(f"  edge_validated : {counts.get('edge_validated', 0)}")
         print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
-        print(f"  discovered/defer: {counts.get('discovered', 0)}")
+        print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
         print(f"  errors         : {errors}")
+
+        # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
+        # to a benign "no OOS data yet" run unless we surface the error-defer rate loudly.
+        total = len(winners)
+        if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
+            print(f"\n🚨 WARNING: {error_defers}/{total} ({error_defers / total * 100:.0f}%) winners "
+                  f"DEFERRED due to ERROR/uncomputable marks — exceeds "
+                  f"{ERROR_DEFER_ALARM_FRACTION * 100:.0f}% threshold. Suspect a systemic break "
+                  f"(config/loader/data), NOT benign 'no OOS data yet'. Investigate before trusting this run.")
         print("=" * 80)
 
 
