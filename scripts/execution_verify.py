@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""
+Per-seat execution-fidelity scorer for issue #487.
+
+Properties
+----------
+ZERO live-money behavior change: standalone script, NOT wired into any cron,
+nothing on a money path reads `execution_status`. Fail-safe: any
+uncomputable/missing/NaT/non-finite mark, backtest error, or DB error -> DEFER
+('verifying'/skip), NEVER pass. Ground truth = `nt_executions` (NEVER derived
+live_strategies columns).
+"""
+
+import sys, os, argparse, math
+from datetime import datetime, date, timedelta
+from typing import Optional
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Constants
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# PRD §13 tunable
+DEFAULT_WINDOW_DAYS = 10
+# PRD §13 tunable
+DEFAULT_MIN_MATCHED = 20
+# PRD §13 tunable
+HARD_MIN_MATCHED = 2
+# PRD §13 tunable
+DEFAULT_T1_RATE_THRESHOLD = 0.90
+# PRD §13 tunable
+DEFAULT_MIN_REGIMES = 2
+# PRD §13 tunable
+DEFAULT_MIN_SESSIONS = 3
+# PRD §13 tunable
+DEFAULT_BAND_TICKS = 4
+# PRD §13 tunable
+DEFAULT_TIMING_TOL_SECS = 180
+# PRD §13 tunable
+ERROR_DEFER_ALARM_FRACTION = 0.25
+
+# regime classifier thresholds (PRD §13 tunables)
+REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
+REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
+REGIME_TREND_NET_MOVE_FRAC = 0.005 # |net move|/first_price above this => trend, else chop
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Lazy sibling imports
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _import_edge_validate():
+    import importlib, sys, os
+    sd = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    return importlib.import_module("edge_validate")
+
+
+def _import_post_market_audit():
+    import importlib, sys, os
+    sd = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    return importlib.import_module("post_market_audit")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pure logic
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _is_finite_number(value):
+    try:
+        return value is not None and math.isfinite(float(value))
+    except Exception:
+        return False
+
+
+def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs) -> str:
+    """
+    Classify a matched backtest/live trade pair as T0, T1, T2, or DEFER.
+    """
+    try:
+        bt_entry = bt_trade.get("entry_price")
+        bt_exit = bt_trade.get("exit_price")
+        live_entry = live_trade.get("entry_price")
+        live_exit = live_trade.get("exit_price")
+        bt_time = bt_trade.get("entry_time_s")
+        live_time = live_trade.get("opened_at_s")
+
+        for value in (bt_entry, bt_exit, live_entry, live_exit, bt_time, live_time):
+            if not _is_finite_number(value):
+                return "DEFER"
+
+        if bt_trade.get("action") != live_trade.get("action"):
+            return "T0"
+        if int(live_trade.get("size")) != int(bt_trade.get("size")):
+            return "T0"
+
+        timing_ok = abs(float(live_time) - float(bt_time)) <= float(timing_tol_secs)
+        band = float(band_ticks) * float(tick_size)
+        entry_ok = abs((float(live_entry) - float(basis)) - float(bt_entry)) <= band
+        exit_ok = abs((float(live_exit) - float(basis)) - float(bt_exit)) <= band
+
+        if timing_ok and entry_ok and exit_ok:
+            return "T1"
+        return "T2"
+    except Exception:
+        return "DEFER"
+
+
+def classify_session_regime(session_bars) -> str:
+    """
+    Classify a session as trend, chop, high_vol, or low_vol.
+
+    Future bucket: news. Do not fake it until the event calendar is wired in.
+    """
+    try:
+        if not session_bars or len(session_bars) < 2:
+            return "low_vol"
+
+        closes = []
+        for c in session_bars:
+            if _is_finite_number(c):
+                closes.append(float(c))
+        if len(closes) < 2:
+            return "low_vol"
+
+        rets = []
+        for i in range(1, len(closes)):
+            prev = closes[i - 1]
+            if prev != 0:
+                rets.append((closes[i] - prev) / prev)
+        if not rets:
+            return "low_vol"
+
+        mean = sum(rets) / len(rets)
+        var = sum((r - mean) ** 2 for r in rets) / len(rets)
+        std = math.sqrt(var) if var >= 0 else 0.0
+        net_move_frac = abs(closes[-1] - closes[0]) / closes[0] if closes[0] else 0.0
+
+        if std >= REGIME_HIGH_VOL_RET_STD:
+            return "high_vol"
+        elif std <= REGIME_LOW_VOL_RET_STD:
+            return "low_vol"
+        elif net_move_frac >= REGIME_TREND_NET_MOVE_FRAC:
+            return "trend"
+        else:
+            return "chop"
+    except Exception:
+        return "low_vol"
+
+
+def _median(values):
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        return 0.0
+    mid = len(vals) // 2
+    if len(vals) % 2:
+        return vals[mid]
+    return (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def _pair_parts(pair):
+    if isinstance(pair, dict):
+        return pair.get("bt_trade"), pair.get("live_trade")
+    return pair[0], pair[1]
+
+
+def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected) -> dict:
+    """
+    Accumulate per-session fidelity counts over the whole verification window.
+    """
+    t0 = 0
+    t1 = 0
+    t2 = 0
+    matched = 0
+    regimes_seen = set()
+    sessions_seen = set()
+    pnl_gap = 0.0
+
+    for session in sessions:
+        pairs = session.get("pairs") or []
+        diffs = []
+        for pair in pairs:
+            bt_trade, live_trade = _pair_parts(pair)
+            try:
+                diffs.append(float(live_trade.get("entry_price")) - float(bt_trade.get("entry_price")))
+            except Exception:
+                pass
+        basis = _median(diffs) if diffs else 0.0
+
+        for pair in pairs:
+            bt_trade, live_trade = _pair_parts(pair)
+            tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs)
+            if tier == "DEFER":
+                return {
+                    "t0": t0, "t1": t1, "t2": t2, "matched": matched,
+                    "regimes": len(regimes_seen), "sessions": len(sessions_seen),
+                    "roll_intersected": bool(roll_intersected), "pnl_gap": pnl_gap,
+                    "error_defer": True,
+                }
+            matched += 1
+            if tier == "T0":
+                t0 += 1
+            elif tier == "T1":
+                t1 += 1
+            elif tier == "T2":
+                t2 += 1
+
+            if isinstance(pair, dict) and "bt_profit" in pair and "live_pnl" in pair:
+                try:
+                    pnl_gap += float(pair.get("live_pnl")) - float(pair.get("bt_profit"))
+                except Exception:
+                    pass
+
+        unmatched_bt = int(session.get("unmatched_bt") or 0)
+        unmatched_live = int(session.get("unmatched_live") or 0)
+        t0 += unmatched_bt + unmatched_live
+
+        if pairs:
+            regimes_seen.add(classify_session_regime(session.get("session_bars") or []))
+            session_date = session.get("session_date")
+            if session_date is not None:
+                sessions_seen.add(session_date)
+
+    return {
+        "t0": t0,
+        "t1": t1,
+        "t2": t2,
+        "matched": matched,
+        "regimes": len(regimes_seen),
+        "sessions": len(sessions_seen),
+        "roll_intersected": bool(roll_intersected),
+        "pnl_gap": pnl_gap,
+        "error_defer": False,
+    }
+
+
+def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_intersected, pnl_gap,
+                             min_matched, t1_rate_threshold, min_regimes, min_sessions) -> (str, str):
+    """
+    Convert accumulated fidelity counts into a fail-safe execution_status verdict.
+    """
+    try:
+        if t0 > 0:
+            return ("quarantined", f"quarantine: {t0} T0 fatal divergence(s) — a T0 never rides through")
+
+        needed_matched = max(HARD_MIN_MATCHED, int(min_matched))
+        if matched < needed_matched:
+            return ("verifying", f"defer: matched trades {matched} below minimum {needed_matched}")
+        if regimes < min_regimes:
+            return ("verifying", f"defer: regime buckets {regimes} below minimum {min_regimes}")
+        if sessions < min_sessions:
+            return ("verifying", f"defer: sessions {sessions} below minimum {min_sessions}")
+        if not roll_intersected:
+            return ("verifying", "defer: verification window has not intersected a contract roll")
+
+        t1_rate = t1 / matched
+        if t1_rate < t1_rate_threshold:
+            return ("exec_failed", f"exec_failed: T1 rate {t1_rate:.3f} below threshold {t1_rate_threshold:.3f}")
+
+        # pnl_gap is computed/stored but NOT a gate yet (#472/#473, PRD §10 S9).
+        return ("execution_verified", f"execution_verified: T1 rate {t1_rate:.3f} over {matched} matched trade(s)")
+    except Exception as exc:
+        return ("verifying", f"defer: verdict computation error: {exc}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DB and reconstruction
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _row_get(row, key, default=None):
+    try:
+        return row._mapping.get(key, default)
+    except Exception:
+        pass
+    try:
+        return row.get(key, default)
+    except Exception:
+        pass
+    try:
+        return getattr(row, key)
+    except Exception:
+        return default
+
+
+def _epoch_seconds(ts) -> Optional[float]:
+    try:
+        if ts is None:
+            return None
+        if hasattr(ts, "timestamp"):
+            val = ts.timestamp()
+            return float(val) if math.isfinite(float(val)) else None
+        return float(ts)
+    except Exception:
+        return None
+
+
+def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl_gap, fail_reason, dry_run):
+    if dry_run or db is None:
+        return
+    if current_status == "grandfathered":
+        return
+
+    from sqlalchemy import text
+
+    def _guard(res):
+        rc = getattr(res, "rowcount", None)
+        if rc is None:
+            print(f"⚠ execution_verify: UPDATE on live_strategy {sid} returned unknown rowcount — cannot verify single-row write")
+        elif rc != 1:
+            raise RuntimeError(f"execution_verify: scoped UPDATE on live_strategy {sid} touched {rc} rows (expected exactly 1)")
+
+    if current_status == "pending" and verdict != "pending":
+        res = db.execute(
+            text("UPDATE live_strategies SET execution_status='verifying' WHERE id=:sid"),
+            {"sid": sid},
+        )
+        _guard(res)
+
+    verified_at = datetime.now().replace(tzinfo=None) if verdict == "execution_verified" else None
+    res = db.execute(
+        text(
+            "UPDATE live_strategies SET execution_status=:s, t0_count=:t0, "
+            "t1_count=:t1, t2_count=:t2, matched_trades=:m, "
+            "regime_buckets_covered=:r, pnl_gap=:pg, fail_reason=:fr, "
+            "execution_verified_at=:va WHERE id=:sid"
+        ),
+        {
+            "sid": sid,
+            "s": verdict,
+            "t0": t0,
+            "t1": t1,
+            "t2": t2,
+            "m": matched,
+            "r": regimes,
+            "pg": pnl_gap,
+            "fr": fail_reason,
+            "va": verified_at,
+        },
+    )
+    _guard(res)
+
+
+def _load_live_roundtrips(db, sid, window_start_date):
+    """
+    Load live round trips from nt_executions as ground truth.
+
+    Assumption: position-open = earliest entry-side fill, position-close = latest
+    exit-side fill; quantity-weighted averages are used when multiple same-side
+    fills exist. Missing entry-side or exit-side fill price marks the trade
+    uncomputable so the caller can error-defer.
+    """
+    from sqlalchemy import text
+
+    rows = db.execute(
+        text(
+            "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
+            "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
+            "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
+            "ne.quantity AS fill_quantity "
+            "FROM nt_executions ne "
+            "JOIN live_positions lp ON ne.matched_position_id = lp.id "
+            "WHERE lp.live_strategy_id = :sid AND lp.opened_at >= :start "
+            "ORDER BY lp.id, ne.nt_time"
+        ),
+        {"sid": sid, "start": window_start_date},
+    ).fetchall()
+
+    grouped = {}
+    for row in rows:
+        pid = _row_get(row, "position_id")
+        grouped.setdefault(pid, []).append(row)
+
+    trades = []
+    for pid, fills in grouped.items():
+        first = fills[0]
+        qty = _row_get(first, "position_quantity")
+        try:
+            pos_qty = int(qty)
+        except Exception:
+            pos_qty = 0
+        action = "Buy" if pos_qty > 0 else "Sell"
+        exit_side = "Sell" if action == "Buy" else "Buy"
+        opened_at = _row_get(first, "opened_at")
+        closed_at = _row_get(first, "closed_at")
+
+        def _weighted(side):
+            total_q = 0
+            total_pxq = 0.0
+            for fill in fills:
+                if _row_get(fill, "side") != side:
+                    continue
+                price = _row_get(fill, "price")
+                fill_qty = _row_get(fill, "fill_quantity")
+                if not _is_finite_number(price):
+                    continue
+                try:
+                    fq = abs(int(fill_qty))
+                except Exception:
+                    fq = 1
+                if fq <= 0:
+                    fq = 1
+                total_q += fq
+                total_pxq += float(price) * fq
+            if total_q <= 0:
+                return None
+            return total_pxq / total_q
+
+        entry_price = _weighted(action)
+        exit_price = _weighted(exit_side)
+        uncomputable = entry_price is None or exit_price is None
+        session_date = opened_at.date() if hasattr(opened_at, "date") else None
+        trades.append({
+            "opened_at": opened_at,
+            "closed_at": closed_at,
+            "action": action,
+            "size": abs(pos_qty),
+            "entry_price": entry_price,
+            "exit_price": exit_price,
+            "session_date": session_date,
+            "uncomputable": uncomputable,
+        })
+
+    return trades
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Backtest orchestration
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _defer_result(db, seat, args, reason, is_error_defer=True):
+    sid = _row_get(seat, "id")
+    current_status = _row_get(seat, "execution_status")
+    try:
+        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0, reason, args.dry_run)
+    except Exception as exc:
+        reason = f"{reason}; persist error: {exc}"
+    return {
+        "id": sid,
+        "status": "verifying",
+        "reason": reason,
+        "t0": 0,
+        "t1": 0,
+        "t2": 0,
+        "matched": 0,
+        "regimes": 0,
+        "pnl_gap": 0.0,
+        "is_error_defer": is_error_defer,
+    }
+
+
+def _normalize_time_series(series):
+    import pandas as pd
+    converted = pd.to_datetime(series, errors="coerce", utc=True)
+    try:
+        return converted.dt.tz_convert(None)
+    except (TypeError, AttributeError):
+        return converted
+
+
+def _params_from_seat(seat):
+    params = _row_get(seat, "parameters")
+    if params is None:
+        return {}
+    if isinstance(params, dict):
+        return params
+    try:
+        import json
+        return json.loads(params)
+    except Exception:
+        return {}
+
+
+def verify_seat(db, seat, args, slippage_eta) -> dict:
+    sid = _row_get(seat, "id")
+    current_status = _row_get(seat, "execution_status")
+    strategy_type_id = _row_get(seat, "strategy_type_id")
+    instrument_id = _row_get(seat, "instrument_id")
+    params = _params_from_seat(seat)
+
+    window_start = date.today() - timedelta(days=args.window_days)
+    target_date = date.today()
+
+    try:
+        ev = _import_edge_validate()
+        bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
+        if bt is None or bt.get("error"):
+            return _defer_result(db, seat, args, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}")
+
+        trades_df = bt.get("trades_df")
+        if trades_df is None:
+            return _defer_result(db, seat, args, "defer: backtest returned no trades_df")
+
+        import pandas as pd
+        df = trades_df.copy()
+        df["EntryTime_norm"] = _normalize_time_series(df["EntryTime"])
+        df = df[df["EntryTime_norm"].dt.date >= window_start]
+
+        cfg = ev._get_instrument_config(instrument_id, slippage_eta)
+        if not cfg or not _is_finite_number(cfg.get("tick_size")):
+            return _defer_result(db, seat, args, "defer: missing instrument tick_size")
+        tick_size = float(cfg["tick_size"])
+
+        live = _load_live_roundtrips(db, sid, window_start)
+        if any(t.get("uncomputable") for t in live):
+            return _defer_result(db, seat, args, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
+
+        live_by_day = {}
+        for trade in live:
+            live_by_day.setdefault(trade.get("session_date"), []).append(trade)
+
+        bt_by_day = {}
+        bt_rows_by_day = {}
+        for _, row in df.iterrows():
+            entry_time = row.get("EntryTime_norm")
+            session_date = entry_time.date() if hasattr(entry_time, "date") else None
+            if session_date is None:
+                return _defer_result(db, seat, args, "defer: backtest EntryTime could not be normalized")
+            action = "Buy" if row.get("Direction") == "Long" else "Sell"
+            entry = {
+                "time": entry_time,
+                "action": action,
+            }
+            bt_trade = {
+                "action": action,
+                "size": 1,
+                "entry_price": float(row.get("EntryPrice")) if _is_finite_number(row.get("EntryPrice")) else None,
+                "exit_price": float(row.get("ExitPrice")) if _is_finite_number(row.get("ExitPrice")) else None,
+                "entry_time_s": _epoch_seconds(entry_time),
+                "bt_profit": float(row.get("Profit")) if _is_finite_number(row.get("Profit")) else 0.0,
+            }
+            bt_by_day.setdefault(session_date, []).append(entry)
+            bt_rows_by_day.setdefault(session_date, []).append(bt_trade)
+
+        pma = _import_post_market_audit()
+        session_dates = sorted(set(bt_by_day.keys()) | set(live_by_day.keys()))
+        sessions = []
+        for session_date in session_dates:
+            bt_entries_day = bt_by_day.get(session_date, [])
+            bt_trades_day = bt_rows_by_day.get(session_date, [])
+            live_trades_day = live_by_day.get(session_date, [])
+            mapped_bt, mapped_live, unmapped_bt, unmapped_live = pma._map_bt_to_live(
+                bt_entries_day,
+                live_trades_day,
+                args.timing_tol_secs,
+            )
+
+            pairs = []
+            for bt_idx in sorted(mapped_bt):
+                if bt_idx >= len(bt_trades_day):
+                    continue
+                bt_entry = bt_entries_day[bt_idx]
+                best_live_idx = None
+                best_delta = None
+                for live_idx in mapped_live:
+                    if live_idx >= len(live_trades_day):
+                        continue
+                    live_trade = live_trades_day[live_idx]
+                    if live_trade.get("action") != bt_entry.get("action"):
+                        continue
+                    delta = abs(_epoch_seconds(live_trade.get("opened_at")) - _epoch_seconds(bt_entry.get("time")))
+                    if best_delta is None or delta < best_delta:
+                        best_delta = delta
+                        best_live_idx = live_idx
+                if best_live_idx is None:
+                    continue
+                live_src = live_trades_day[best_live_idx]
+                bt_trade = bt_trades_day[bt_idx]
+                live_trade = {
+                    "action": live_src.get("action"),
+                    "size": live_src.get("size"),
+                    "entry_price": live_src.get("entry_price"),
+                    "exit_price": live_src.get("exit_price"),
+                    "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
+                }
+                pairs.append({
+                    "bt_trade": bt_trade,
+                    "live_trade": live_trade,
+                    "bt_profit": bt_trade.get("bt_profit", 0.0),
+                    "live_pnl": 0.0,
+                })
+
+            # Runtime bars are not loaded here; degenerate low_vol keeps the gate fail-safe
+            # until real matched coverage is available across enough sessions/regimes.
+            sessions.append({
+                "session_date": session_date,
+                "bt_entries": bt_entries_day,
+                "live_trades_full": live_trades_day,
+                "session_bars": [],
+                "pairs": pairs,
+                "unmatched_bt": len(unmapped_bt),
+                "unmatched_live": len(unmapped_live),
+            })
+
+        roll_intersected = bool(pma.detect_contract_roll_days(target_date, [instrument_id]))
+        acc = accumulate_window(sessions, args.band_ticks, tick_size, args.timing_tol_secs, roll_intersected)
+        if acc.get("error_defer"):
+            return _defer_result(db, seat, args, "defer: uncomputable matched trade tier", True)
+
+        status, reason = decide_execution_verdict(
+            acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+            acc["sessions"], acc["roll_intersected"], acc["pnl_gap"],
+            args.min_matched, args.t1_rate, args.min_regimes, args.min_sessions,
+        )
+        _persist(
+            db, sid, current_status, status, acc["t0"], acc["t1"], acc["t2"],
+            acc["matched"], acc["regimes"], acc["pnl_gap"], reason, args.dry_run,
+        )
+        return {
+            "id": sid,
+            "status": status,
+            "reason": reason,
+            "t0": acc["t0"],
+            "t1": acc["t1"],
+            "t2": acc["t2"],
+            "matched": acc["matched"],
+            "regimes": acc["regimes"],
+            "pnl_gap": acc["pnl_gap"],
+            "is_error_defer": False,
+        }
+    except Exception as exc:
+        return _defer_result(db, seat, args, f"defer: DB/orchestration error: {exc}", True)
+
+
+def _load_seats(db, args):
+    from sqlalchemy import text
+
+    if args.strategy_id is not None:
+        return db.execute(
+            text(
+                "SELECT ls.id, ls.execution_status, ls.winner_id, w.strategy_type_id, "
+                "w.instrument_id, w.parameters "
+                "FROM live_strategies ls "
+                "JOIN winners w ON ls.winner_id = w.id "
+                "WHERE ls.id = :sid"
+            ),
+            {"sid": args.strategy_id},
+        ).fetchall()
+
+    limit_clause = " LIMIT :limit" if args.limit is not None else ""
+    params = {"limit": args.limit} if args.limit is not None else {}
+    return db.execute(
+        text(
+            "SELECT ls.id, ls.execution_status, ls.winner_id, w.strategy_type_id, "
+            "w.instrument_id, w.parameters "
+            "FROM live_strategies ls "
+            "JOIN winners w ON ls.winner_id = w.id "
+            "JOIN sim_accounts sa ON ls.sim_account_id = sa.id "
+            "WHERE ls.execution_status IN ('pending','verifying') "
+            "AND ls.execution_status != 'grandfathered' "
+            "AND COALESCE(sa.account_type, 'sim') IN ('sim','bench') "
+            "ORDER BY ls.id" + limit_clause
+        ),
+        params,
+    ).fetchall()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Verify per-seat execution fidelity from nt_executions ground truth.")
+    parser.add_argument("--strategy-id", type=int, default=None)
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
+    parser.add_argument("--min-matched", type=int, default=DEFAULT_MIN_MATCHED)
+    parser.add_argument("--t1-rate", type=float, default=DEFAULT_T1_RATE_THRESHOLD)
+    parser.add_argument("--min-regimes", type=int, default=DEFAULT_MIN_REGIMES)
+    parser.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS)
+    parser.add_argument("--band-ticks", type=int, default=DEFAULT_BAND_TICKS)
+    parser.add_argument("--timing-tol-secs", type=int, default=DEFAULT_TIMING_TOL_SECS)
+    parser.add_argument("--dry-run", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    engine_dir = os.path.join(root, "engine")
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+
+    from src.database.connection import get_db
+
+    ev = _import_edge_validate()
+    slippage_eta = ev._conservative_slippage_eta()
+
+    print("execution_verify: per-seat execution-fidelity scorer")
+    print(f"window_days={args.window_days} min_matched={args.min_matched} dry_run={args.dry_run}")
+
+    results = []
+    with get_db() as db:
+        seats = _load_seats(db, args)
+        total = len(seats)
+        print(f"loaded {total} seat(s)")
+        for seat in seats:
+            result = verify_seat(db, seat, args, slippage_eta)
+            results.append(result)
+            print(
+                f"seat {result['id']}: {result['status']} "
+                f"matched={result['matched']} t0={result['t0']} t1={result['t1']} "
+                f"t2={result['t2']} regimes={result['regimes']} reason={result['reason']}"
+            )
+        if not args.dry_run:
+            db.commit()
+
+    total = len(results)
+    verified = sum(1 for r in results if r["status"] == "execution_verified")
+    failed = sum(1 for r in results if r["status"] == "exec_failed")
+    quarantined = sum(1 for r in results if r["status"] == "quarantined")
+    verifying = sum(1 for r in results if r["status"] == "verifying")
+    error_defers = sum(1 for r in results if r.get("is_error_defer"))
+
+    print("SUMMARY")
+    print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers}")
+    if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
+        print(f"ALARM: systemic execution verification error-defer fraction {error_defers / total:.3f} exceeds {ERROR_DEFER_ALARM_FRACTION:.3f}")
+
+
+if __name__ == "__main__":
+    main()
