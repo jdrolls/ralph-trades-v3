@@ -1,0 +1,22 @@
+[Unit]
+Description=Ralph FT-pipeline P2 execution-verify timer (Mon-Fri, after market close + settle)
+
+[Timer]
+# Mon..Fri 22:45 UTC. Runs ~105 min after the 21:00 UTC futures close so the
+# trading day's fills have landed in nt_executions (the scorer's ground truth).
+# Earlier than the P1 edge-validate timer (23:45 UTC) so both verdicts are fresh
+# for the next day's promotion pass; the two are independent (different tables).
+#
+# SAFETY: the scorer excludes grandfathered seats (SQL + _persist guard), so the
+# 7 grandfathered live seats are never touched by this timer.
+#
+# Persistent=true catches up after a host-off window; per-seat verify is
+# idempotent (only pending/verifying seats reprocessed).
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard is the only
+# concurrency guard needed.
+OnCalendar=Mon..Fri *-*-* 22:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

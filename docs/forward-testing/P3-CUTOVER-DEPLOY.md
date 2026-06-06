@@ -21,7 +21,38 @@ P1 (`edge_validate.py`) and P2 (`execution_verify.py`) scorers are **NOT cron-wi
 - `promote`/auto-bump are **no-ops** (nothing eligible).
 - The 7 current live seats are all `grandfathered`, so they keep trading — but **no new strategy can be promoted to a real seat** until the scorers run.
 
-**Do not expect new promotions until P1/P2 are scheduled.** That cron-wiring is separate follow-up work (PRD §9.1 MODIFY/REUSE on `refresh_winner_scores.py` + PostMarketCheck).
+### ✅ Cron-wiring (issue #497) — dedicated timers
+
+Both scorers are now wired via a dedicated systemd timer + service + wrapper each (decoupled from the heavy weekend orchestrator; folding into `refresh_winner_scores.py` / PostMarketCheck per PRD §9.1 is a deferred consolidation). The wrappers mirror the canonical `daily-ibkr-backfill.sh` hardening (gotcha #81 exit capture, STARTING-before-redirect, lockfile, HTML-escaped FAILED tail) and surface the scorer's systemic-break alarm to Telegram even on exit 0.
+
+| Producer | Wrapper | Units | Schedule |
+|---|---|---|---|
+| P1 `edge_validate.py` (writes `winners.edge_status`) | `scripts/edge-validate-wrapper.sh` | `ralph-edge-validate.{service,timer}` | Mon–Fri 23:45 UTC (after 22:30 daily IBKR backfill → fresh OOS bars) |
+| P2 `execution_verify.py` (writes `live_strategies.execution_status`) | `scripts/execution-verify-wrapper.sh` | `ralph-execution-verify.{service,timer}` | Mon–Fri 22:45 UTC (after 21:00 close + settle → fills in `nt_executions`) |
+
+**Safety:** P2 excludes the 7 grandfathered seats at the SQL load (`_load_seats`: `execution_status IN ('pending','verifying') AND != 'grandfathered'`) **and** at the `_persist` guard — running it never touches a grandfathered live seat. Both scorers are fail-safe (any uncomputable mark / error DEFERS, never passes). Running them does NOT flip the cutover — `invariant_enforced` stays whatever it was; they only produce the verdicts the cutover consumes.
+
+**Install on dora (user systemd, `administrator`):**
+```bash
+ssh dora 'cd ~/live/ralph-trades-v3 && git pull'   # or the git archive | tar -x pattern
+ssh dora '
+  mkdir -p ~/.config/systemd/user
+  for u in ralph-edge-validate ralph-execution-verify; do
+    cp ~/live/ralph-trades-v3/scripts/systemd/$u.service ~/.config/systemd/user/
+    cp ~/live/ralph-trades-v3/scripts/systemd/$u.timer   ~/.config/systemd/user/
+  done
+  systemctl --user daemon-reload
+  systemctl --user enable --now ralph-edge-validate.timer ralph-execution-verify.timer
+  systemctl --user list-timers | grep -E "edge-validate|execution-verify"
+'
+# First-run smoke (manual, safe — fail-safe + grandfathered-excluded):
+ssh dora 'bash ~/live/ralph-trades-v3/scripts/execution-verify-wrapper.sh; echo exit=$?'
+ssh dora 'bash ~/live/ralph-trades-v3/scripts/edge-validate-wrapper.sh; echo exit=$?'
+```
+
+Regression tests (stub-harness, run anywhere with bash): `scripts/test_edge_validate_wrapper.sh`, `scripts/test_execution_verify_wrapper.sh`.
+
+**Daily funnel surface (PRD §9.6):** each wrapper's COMPLETED Telegram already carries the scorer SUMMARY counts (verified/pending/failed). A full *ranked* funnel (action-needed ordering, dashboard view) remains a separate §9.6 follow-up.
 
 ## Cutover steps (deliberate; market closed)
 

@@ -1,0 +1,19 @@
+[Unit]
+Description=Ralph FT-pipeline P1 edge-validate timer (Mon-Fri, after daily IBKR backfill)
+
+[Timer]
+# Mon..Fri 23:45 UTC. Runs ~75 min after the daily IBKR backfill (22:30 UTC,
+# ralph-daily-ibkr-backfill.timer) so the OOS re-score sees fresh _stitched
+# parquet. backtest-only / no sim seat → safe to fan out daily.
+#
+# Persistent=true catches up if the host was off at the scheduled time. The
+# per-winner re-score is idempotent (only 'discovered' winners are reprocessed
+# by default), so a catch-up run is harmless.
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard catches
+# duplicates but a duplicate still wastes the run budget.
+OnCalendar=Mon..Fri *-*-* 23:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

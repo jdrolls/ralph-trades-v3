@@ -1,0 +1,144 @@
+#!/bin/bash
+# execution-verify-wrapper.sh — P2 cron wrapper for scripts/execution_verify.py (issue #497)
+#
+# Wires the per-seat execution-fidelity scorer (#487, PRD §7/§9.2) onto a daily
+# timer so live seats actually reach `live_strategies.execution_status=
+# 'execution_verified'`. Until this runs, the P5 cutover (#488) cannot promote
+# anything (dora 2026-06-06: eligible=0, waiting=0).
+#
+# Scheduled via systemd: ralph-execution-verify.timer (Mon..Fri 22:45 UTC) —
+# after the 21:00 UTC futures close + settle, so the trading day's fills are in
+# `nt_executions` (the ground-truth source the scorer pairs against).
+#
+# SAFETY — the 7 grandfathered live seats are NEVER touched (issue #497 / #488
+# decision: zero trading outage):
+#   * execution_verify._load_seats default query selects only
+#     `execution_status IN ('pending','verifying') AND != 'grandfathered'`.
+#   * execution_verify._persist short-circuits on `current_status='grandfathered'`.
+#   This wrapper runs the scorer with DEFAULT args (no --strategy-id targeting a
+#   grandfathered seat, no override) — so grandfathered seats stay grandfathered.
+#
+# DESIGN (PRD §9.2): execution_verify.py is fail-SAFE — any uncomputable/missing/
+# NaT/non-finite mark, a backtest error, or a DB error DEFERS ('verifying'),
+# NEVER passes. PRD §9.1/§9.2 envision eventually folding this into PostMarketCheck;
+# a dedicated timer is the decoupled, independently-observable wiring chosen here,
+# and folding into the post-market pipeline is a deferred follow-up.
+#
+# HARDENING: identical gotcha #81 + STARTING-before-redirect + alarm-escalation +
+# lockfile + HTML-escaped-tail discipline as scripts/daily-ibkr-backfill.sh.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
+ENV_FILE="$ENGINE_DIR/.env"
+LOG_FILE="$ENGINE_DIR/execution_verify.log"
+LOCK_FILE="/tmp/ralph-execution-verify.lock"
+RUN_TIMEOUT="${EXECUTION_VERIFY_TIMEOUT:-3600}"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    exit 0
+fi
+
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+
+send_telegram() {
+    local msg="$1"
+    if [[ -n "${TELEGRAM_BOT_TOKEN:-}" && -n "${TELEGRAM_CHAT_ID:-}" ]]; then
+        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" \
+            -d parse_mode="HTML" \
+            --data-urlencode "text=${msg}" \
+            > /dev/null 2>&1 || true
+    fi
+}
+
+html_escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+send_telegram "🟡 <b>Execution-Verify (P2): STARTING</b>
+Started: ${START_TS}
+Host: $(hostname)
+Log: ${LOG_FILE}"
+
+echo "$START_TS Starting execution-verify per-seat scorer (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
+
+if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
+    MSG="❌ <b>Execution-Verify (P2): ABORTED</b>
+engine venv not found at ${ENGINE_DIR}/.venv — cannot run execution_verify.py.
+Fix the venv and re-run: <code>scripts/execution-verify-wrapper.sh</code>"
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: engine venv missing — aborting" >> "$LOG_FILE"
+    send_telegram "$MSG"
+    exit 1
+fi
+
+cd "$ENGINE_DIR"
+# shellcheck disable=SC1091
+source .venv/bin/activate
+
+RUN_OUT="$(mktemp)"
+trap 'rm -f "$RUN_OUT"' EXIT
+
+EXIT_CODE=0
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+cat "$RUN_OUT" >> "$LOG_FILE"
+
+END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Minimal §9.6 funnel surface — the scorer's SUMMARY "total=.. verified=.. ..." line.
+SUMMARY="$(grep -E '^total=' "$RUN_OUT" || true)"
+[[ -z "$SUMMARY" ]] && SUMMARY="(no summary line — see log)"
+
+# Systemic-break alarm (execution_verify prints "ALARM: systemic ..." but exits 0).
+ALARM="$(grep -F 'ALARM: systemic execution verification' "$RUN_OUT" || true)"
+
+if [ "$EXIT_CODE" -eq 0 ]; then
+    echo "$END_TS Execution-verify completed (exit 0)" >> "$LOG_FILE"
+    if [[ -n "$ALARM" ]]; then
+        send_telegram "🚨 <b>Execution-Verify (P2): SYSTEMIC-BREAK ALARM</b>
+Run exited 0 but the error-defer fraction exceeded threshold — suspect a config/loader/data break, NOT benign 'no fills yet'.
+<pre>$(html_escape "$ALARM")</pre>
+$(html_escape "$SUMMARY")"
+    else
+        send_telegram "✅ <b>Execution-Verify (P2): COMPLETED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+<b>Funnel:</b> <pre>$(html_escape "$SUMMARY")</pre>"
+    fi
+else
+    echo "$END_TS Execution-verify FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    {
+        echo "ralph-execution-verify FAILED exit=$EXIT_CODE at $END_TS (started $START_TS)"
+        echo "--- last 20 lines of run output ---"
+        tail -n 20 "$RUN_OUT" 2>/dev/null || echo "(unable to read run output)"
+    } >&2
+    LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
+    if [ "$EXIT_CODE" -eq 124 ]; then
+        send_telegram "❌ <b>Execution-Verify (P2): TIMED OUT</b>
+Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
+Per-seat verify is idempotent — the next run resumes pending/verifying seats.
+Raise <code>EXECUTION_VERIFY_TIMEOUT</code> if this recurs.
+<pre>${LOG_TAIL}</pre>"
+    else
+        send_telegram "❌ <b>Execution-Verify (P2): FAILED</b>
+Started: ${START_TS}
+Finished: ${END_TS}
+Exit code: ${EXIT_CODE}
+Log: ${LOG_FILE}
+
+<b>Last 20 log lines:</b>
+<pre>${LOG_TAIL}</pre>"
+    fi
+fi
+
+exit "$EXIT_CODE"
