@@ -894,6 +894,100 @@ class StrategyExecutor:
         # idempotent for already-subscribed ones) and runs at most once per
         # 60s reload tick, so it's safe to invoke unconditionally.
         await self._ensure_strategy_subscriptions()
+        # Issue #445: follower account names affect divergence detection and
+        # firm news-lockout only. Refresh them in place after the regular
+        # reload checks so a DB correction clears stale validation failures
+        # without forcing the heavy strategy reload / IBKR resubscribe path.
+        await self._maybe_refresh_follower_accounts()
+
+    def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
+        """Read current follower account names for loaded live strategies."""
+        from sqlalchemy import text
+
+        if not ids:
+            return {}
+
+        with get_db() as db:
+            rows = db.execute(
+                text("""
+                    SELECT ls.id AS strategy_id,
+                           COALESCE(followers.follower_accounts, ARRAY[]::text[]) AS follower_accounts
+                    FROM live_strategies ls
+                    JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+                    LEFT JOIN LATERAL (
+                        SELECT array_agg(DISTINCT pfa.account_name) AS follower_accounts
+                        FROM prop_farm_accounts pfa
+                        WHERE pfa.sim_account_id = sa.id
+                          AND pfa.account_name IS NOT NULL
+                          AND pfa.status IN (
+                              'eval', 'eval_passed', 'pa_pending',
+                              'pa_active', 'funded', 'payout_received'
+                          )
+                    ) followers ON TRUE
+                    WHERE ls.id = ANY(:ids)
+                """),
+                {"ids": ids},
+            ).fetchall()
+
+        return {
+            int(row.strategy_id): list(row.follower_accounts or [])
+            for row in rows
+        }
+
+    async def _maybe_refresh_follower_accounts(self) -> None:
+        """Refresh copy-trade follower names in place without reloading strategies."""
+        # getattr-default so a partially-constructed executor (e.g. a reload-path
+        # unit test) doesn't AttributeError here; production __init__ always sets it.
+        if getattr(self, "broker", None) != "crosstrade":
+            return
+
+        strategy_ids = [int(s.id) for s in self.strategies]
+        if not strategy_ids:
+            return
+
+        try:
+            follower_accounts_by_id = self._read_follower_accounts_from_db(strategy_ids)
+        except Exception as e:
+            log.warning("follower_refresh_db_error: %s", str(e))
+            return
+
+        changed = False
+        for strat in self.strategies:
+            old_followers = list(getattr(strat, "follower_accounts", []) or [])
+            new_followers = list(follower_accounts_by_id.get(int(strat.id), []))
+            if set(old_followers) == set(new_followers):
+                continue
+
+            log.info(
+                "follower_accounts_refreshed: strategy_id=%d old=%s new=%s",
+                strat.id, old_followers, new_followers,
+            )
+            strat.follower_accounts = new_followers
+            changed = True
+
+        if changed:
+            # Heartbeat safety: _validate_follower_accounts_against_broker awaits a
+            # CrossTrade GET /accounts HTTP call, and this method runs inside the main
+            # tick loop (via _maybe_reload_strategies). An UNBOUNDED await on a hung CT
+            # socket would stall the loop until the 1200s watchdog SIGTERMs the executor
+            # — the same failure mode the dark-instrument resubscribe path guards against
+            # with asyncio.wait_for. Bound it the same way; a timeout just defers the
+            # re-validation to the next follower change.
+            try:
+                await asyncio.wait_for(
+                    self._validate_follower_accounts_against_broker(),
+                    timeout=15,
+                )
+            except asyncio.TimeoutError:
+                log.warning(
+                    "follower_revalidation_timeout: CrossTrade /accounts did not respond "
+                    "within 15s; deferring revalidation to the next follower change"
+                )
+            except Exception as e:  # noqa: BLE001 — must not escape the tick loop
+                # Matches the house style of the file's other wait_for sites: a
+                # non-Timeout escape (malformed CT shape, etc.) is logged with an
+                # attributable marker and contained, never propagated into the loop.
+                log.warning("follower_revalidation_error: %s", str(e))
 
     async def _ensure_strategy_subscriptions(self) -> None:
         """V4.1.37 (issue #222): verify every enabled-strategy instrument has
