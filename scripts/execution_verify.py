@@ -76,6 +76,29 @@ def _is_finite_number(value):
         return False
 
 
+def _expected_contract_qty(contract_size) -> int:
+    """Resolve a seat's `contract_size` to the integer contract quantity the executor trades.
+
+    Mirrors engine/src/live/executor.py: a sub-1.0 contract_size routes to the MINI
+    instrument at `int(round(contract_size * 10))` contracts (executor.py:715); otherwise
+    the quantity is `int(contract_size)` (executor.py:1736). Floored at 1.
+
+    This is the size baseline for the divergence-tier check: the backtest counterfactual is
+    size-agnostic (unit size 1), so a literal `1` would false-quarantine every contract_size>1
+    (or sub-1.0 mini) seat. The strategy's intended contract count is this resolved quantity,
+    so a live round-trip whose size differs from it is the genuine "wrong size" T0.
+    """
+    try:
+        cs = float(contract_size if contract_size is not None else 1.0)
+    except Exception:
+        return 1
+    if not math.isfinite(cs) or cs <= 0:
+        return 1
+    if cs < 1.0:
+        return max(int(round(cs * 10)), 1)
+    return max(int(cs), 1)
+
+
 def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs) -> str:
     """
     Classify a matched backtest/live trade pair as T0, T1, T2, or DEFER.
@@ -167,6 +190,54 @@ def _pair_parts(pair):
     return pair[0], pair[1]
 
 
+def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_bt, mapped_live):
+    """Pair mapped BT entries to mapped live round-trips, consuming each live index ONCE.
+
+    `_map_bt_to_live` returns mutual-nearest sets but not the i→j correspondence; we
+    re-derive nearest-by-time within the mapped sets. Critically, each live index is removed
+    from the available pool once paired (F2) — without this a single live trade pairs to
+    multiple same-direction BT entries and inflates matched/T1/T2, corrupting t1_rate and the
+    min-matched gate. Returns a list of {bt_trade, live_trade} dicts (no fabricated P&L — F3).
+    """
+    pairs = []
+    available_live = set(mapped_live)
+    for bt_idx in sorted(mapped_bt):
+        if bt_idx >= len(bt_trades_day) or bt_idx >= len(bt_entries_day):
+            continue
+        bt_entry = bt_entries_day[bt_idx]
+        ba = _epoch_seconds(bt_entry.get("time"))
+        best_live_idx = None
+        best_delta = None
+        for live_idx in available_live:
+            if live_idx >= len(live_trades_day):
+                continue
+            live_trade = live_trades_day[live_idx]
+            if live_trade.get("action") != bt_entry.get("action"):
+                continue
+            la = _epoch_seconds(live_trade.get("opened_at"))
+            if la is None or ba is None:
+                continue
+            delta = abs(la - ba)
+            if best_delta is None or delta < best_delta:
+                best_delta = delta
+                best_live_idx = live_idx
+        if best_live_idx is None:
+            continue
+        available_live.discard(best_live_idx)
+        live_src = live_trades_day[best_live_idx]
+        pairs.append({
+            "bt_trade": bt_trades_day[bt_idx],
+            "live_trade": {
+                "action": live_src.get("action"),
+                "size": live_src.get("size"),
+                "entry_price": live_src.get("entry_price"),
+                "exit_price": live_src.get("exit_price"),
+                "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
+            },
+        })
+    return pairs
+
+
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected) -> dict:
     """
     Accumulate per-session fidelity counts over the whole verification window.
@@ -177,7 +248,10 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     matched = 0
     regimes_seen = set()
     sessions_seen = set()
-    pnl_gap = 0.0
+    # pnl_gap is intentionally NULL: real round-trip live P&L is biased by the marking
+    # follow-ups #472/#473 (PRD §10 S9), so the gap is NOT load-bearing yet and must not be
+    # persisted as a fabricated number. Weight T0/T1 counts only until those land.
+    pnl_gap = None
 
     for session in sessions:
         pairs = session.get("pairs") or []
@@ -207,12 +281,6 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 t1 += 1
             elif tier == "T2":
                 t2 += 1
-
-            if isinstance(pair, dict) and "bt_profit" in pair and "live_pnl" in pair:
-                try:
-                    pnl_gap += float(pair.get("live_pnl")) - float(pair.get("bt_profit"))
-                except Exception:
-                    pass
 
         unmatched_bt = int(session.get("unmatched_bt") or 0)
         unmatched_live = int(session.get("unmatched_live") or 0)
@@ -396,12 +464,15 @@ def _load_live_roundtrips(db, sid, window_start_date):
                 fill_qty = _row_get(fill, "fill_quantity")
                 if not _is_finite_number(price):
                     continue
+                # A malformed/non-positive fill_quantity poisons the side -> None (uncomputable
+                # -> DEFER). Silently defaulting to 1 (SFH-2) would mis-weight the average and
+                # could nudge a borderline T2 into the T1 band — a false pass on bad data.
                 try:
                     fq = abs(int(fill_qty))
                 except Exception:
-                    fq = 1
+                    return None
                 if fq <= 0:
-                    fq = 1
+                    return None
                 total_q += fq
                 total_pxq += float(price) * fq
             if total_q <= 0:
@@ -430,7 +501,11 @@ def _load_live_roundtrips(db, sid, window_start_date):
 # Backtest orchestration
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def _defer_result(db, seat, args, reason, is_error_defer=True):
+def _defer_result(db, seat, args, reason, is_error_defer=False):
+    # is_error_defer distinguishes a SYSTEMIC break (config/loader/data error — counts toward
+    # the error-defer alarm) from a BENIGN defer (no trades / sparse cohort / incomplete
+    # round-trip — normal and must NOT trip the alarm). Default benign; callers pass True only
+    # for genuine errors (SFH-1: the old default=True false-fired the alarm on sparse cohorts).
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
     try:
@@ -479,6 +554,10 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
     strategy_type_id = _row_get(seat, "strategy_type_id")
     instrument_id = _row_get(seat, "instrument_id")
     params = _params_from_seat(seat)
+    # Resolved contract quantity is the size baseline (F1): the backtest counterfactual is
+    # size-agnostic (unit 1), so comparing live size to a literal 1 false-quarantines every
+    # contract_size != 1 seat. The seat's intended count is _expected_contract_qty.
+    expected_qty = _expected_contract_qty(_row_get(seat, "contract_size"))
 
     window_start = date.today() - timedelta(days=args.window_days)
     target_date = date.today()
@@ -487,7 +566,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         ev = _import_edge_validate()
         bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
         if bt is None or bt.get("error"):
-            return _defer_result(db, seat, args, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}")
+            return _defer_result(db, seat, args, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
 
         trades_df = bt.get("trades_df")
         if trades_df is None:
@@ -500,7 +579,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
 
         cfg = ev._get_instrument_config(instrument_id, slippage_eta)
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
-            return _defer_result(db, seat, args, "defer: missing instrument tick_size")
+            return _defer_result(db, seat, args, "defer: missing instrument tick_size", True)
         tick_size = float(cfg["tick_size"])
 
         live = _load_live_roundtrips(db, sid, window_start)
@@ -517,7 +596,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             entry_time = row.get("EntryTime_norm")
             session_date = entry_time.date() if hasattr(entry_time, "date") else None
             if session_date is None:
-                return _defer_result(db, seat, args, "defer: backtest EntryTime could not be normalized")
+                return _defer_result(db, seat, args, "defer: backtest EntryTime could not be normalized", True)
             action = "Buy" if row.get("Direction") == "Long" else "Sell"
             entry = {
                 "time": entry_time,
@@ -525,11 +604,10 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             }
             bt_trade = {
                 "action": action,
-                "size": 1,
+                "size": expected_qty,
                 "entry_price": float(row.get("EntryPrice")) if _is_finite_number(row.get("EntryPrice")) else None,
                 "exit_price": float(row.get("ExitPrice")) if _is_finite_number(row.get("ExitPrice")) else None,
                 "entry_time_s": _epoch_seconds(entry_time),
-                "bt_profit": float(row.get("Profit")) if _is_finite_number(row.get("Profit")) else 0.0,
             }
             bt_by_day.setdefault(session_date, []).append(entry)
             bt_rows_by_day.setdefault(session_date, []).append(bt_trade)
@@ -547,40 +625,10 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
                 args.timing_tol_secs,
             )
 
-            pairs = []
-            for bt_idx in sorted(mapped_bt):
-                if bt_idx >= len(bt_trades_day):
-                    continue
-                bt_entry = bt_entries_day[bt_idx]
-                best_live_idx = None
-                best_delta = None
-                for live_idx in mapped_live:
-                    if live_idx >= len(live_trades_day):
-                        continue
-                    live_trade = live_trades_day[live_idx]
-                    if live_trade.get("action") != bt_entry.get("action"):
-                        continue
-                    delta = abs(_epoch_seconds(live_trade.get("opened_at")) - _epoch_seconds(bt_entry.get("time")))
-                    if best_delta is None or delta < best_delta:
-                        best_delta = delta
-                        best_live_idx = live_idx
-                if best_live_idx is None:
-                    continue
-                live_src = live_trades_day[best_live_idx]
-                bt_trade = bt_trades_day[bt_idx]
-                live_trade = {
-                    "action": live_src.get("action"),
-                    "size": live_src.get("size"),
-                    "entry_price": live_src.get("entry_price"),
-                    "exit_price": live_src.get("exit_price"),
-                    "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
-                }
-                pairs.append({
-                    "bt_trade": bt_trade,
-                    "live_trade": live_trade,
-                    "bt_profit": bt_trade.get("bt_profit", 0.0),
-                    "live_pnl": 0.0,
-                })
+            # Pair off the mutual-nearest mapping, consuming each live index once (F2).
+            pairs = _build_session_pairs(
+                bt_entries_day, bt_trades_day, live_trades_day, mapped_bt, mapped_live
+            )
 
             # Runtime bars are not loaded here; degenerate low_vol keeps the gate fail-safe
             # until real matched coverage is available across enough sessions/regimes.
@@ -630,8 +678,8 @@ def _load_seats(db, args):
     if args.strategy_id is not None:
         return db.execute(
             text(
-                "SELECT ls.id, ls.execution_status, ls.winner_id, w.strategy_type_id, "
-                "w.instrument_id, w.parameters "
+                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "w.strategy_type_id, w.instrument_id, w.parameters "
                 "FROM live_strategies ls "
                 "JOIN winners w ON ls.winner_id = w.id "
                 "WHERE ls.id = :sid"
@@ -643,8 +691,8 @@ def _load_seats(db, args):
     params = {"limit": args.limit} if args.limit is not None else {}
     return db.execute(
         text(
-            "SELECT ls.id, ls.execution_status, ls.winner_id, w.strategy_type_id, "
-            "w.instrument_id, w.parameters "
+            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+            "w.strategy_type_id, w.instrument_id, w.parameters "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "JOIN sim_accounts sa ON ls.sim_account_id = sa.id "

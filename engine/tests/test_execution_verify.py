@@ -210,5 +210,63 @@ def test_classify_session_regime_pure_cases():
     assert xv.classify_session_regime([100, 100.2, 100.4, 100.7, 101.0]) == "trend"
 
 
+def test_expected_contract_qty_resolution():
+    # >=1.0 -> int(contract_size); <1.0 -> mini resolution int(round(cs*10)); floored at 1.
+    assert xv._expected_contract_qty(1) == 1
+    assert xv._expected_contract_qty(1.0) == 1
+    assert xv._expected_contract_qty(2.0) == 2
+    assert xv._expected_contract_qty(3) == 3
+    assert xv._expected_contract_qty(0.5) == 5      # mini seat: 0.5 -> 5 contracts
+    assert xv._expected_contract_qty(0.2) == 2      # mini seat: 0.2 -> 2 contracts
+    assert xv._expected_contract_qty(None) == 1     # fail-safe default
+    assert xv._expected_contract_qty(0) == 1        # non-positive floored to 1
+    assert xv._expected_contract_qty(-3) == 1       # garbage floored to 1
+
+
+def test_expected_contract_qty_removes_false_size_t0():
+    # F1 regression: a 2x seat trades size 2 live; with the resolved baseline this is T1, NOT
+    # a size-mismatch T0 (the old literal-1 baseline quarantined every contract_size>1 seat).
+    qty = xv._expected_contract_qty(2.0)
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, size_live=qty, size_bt=qty)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180) == "T1"
+
+
+def test_build_session_pairs_no_live_reuse():
+    # F2 regression: two same-direction BT entries but only ONE mapped live trade must yield a
+    # SINGLE pair (the live index is consumed once) — not two (which inflated matched/T1/T2).
+    bt_entries = [{"time": 0.0, "action": "Buy"}, {"time": 100.0, "action": "Buy"}]
+    bt_trades = [
+        {"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0, "entry_time_s": 0.0},
+        {"action": "Buy", "size": 1, "entry_price": 110.0, "exit_price": 111.0, "entry_time_s": 100.0},
+    ]
+    live_trades = [{"opened_at": 5.0, "action": "Buy", "size": 1, "entry_price": 100.2, "exit_price": 101.2}]
+    pairs = xv._build_session_pairs(bt_entries, bt_trades, live_trades, {0, 1}, {0})
+    assert len(pairs) == 1
+
+
+def test_build_session_pairs_clean_one_to_one():
+    bt_entries = [{"time": 0.0, "action": "Buy"}, {"time": 100.0, "action": "Buy"}]
+    bt_trades = [
+        {"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0, "entry_time_s": 0.0},
+        {"action": "Buy", "size": 1, "entry_price": 110.0, "exit_price": 111.0, "entry_time_s": 100.0},
+    ]
+    live_trades = [
+        {"opened_at": 5.0, "action": "Buy", "size": 1, "entry_price": 100.2, "exit_price": 101.2},
+        {"opened_at": 105.0, "action": "Buy", "size": 1, "entry_price": 110.2, "exit_price": 111.2},
+    ]
+    pairs = xv._build_session_pairs(bt_entries, bt_trades, live_trades, {0, 1}, {0, 1})
+    assert len(pairs) == 2
+    # nearest-by-time, each consumed once
+    assert pairs[0]["live_trade"]["entry_price"] == 100.2
+    assert pairs[1]["live_trade"]["entry_price"] == 110.2
+
+
+def test_pnl_gap_not_fabricated():
+    # F3 regression: pnl_gap must be NULL (None), never a fabricated -sum(bt_profit).
+    pairs = [_pair("Buy", "Buy", 100.0 + i, 101.0 + i, 100.0 + i, 101.0 + i) for i in range(5)]
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [100, 101])], 4, 0.25, 180, True)
+    assert acc["pnl_gap"] is None
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
