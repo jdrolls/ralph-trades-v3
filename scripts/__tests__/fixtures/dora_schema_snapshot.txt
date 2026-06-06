@@ -180,6 +180,14 @@ daily_stats|avg_execution_ms|numeric
 daily_stats|date|date
 daily_stats|runs|bigint
 daily_stats|winners|bigint
+eval_manual_overrides|account_id|integer
+eval_manual_overrides|created_at|timestamp with time zone
+eval_manual_overrides|eval_pass_date|date
+eval_manual_overrides|firm_confirmation_url|text
+eval_manual_overrides|id|integer
+eval_manual_overrides|notes|text
+eval_manual_overrides|operator|text
+eval_manual_overrides|peak_balance|numeric
 family_param_ranges|created_at|timestamp without time zone
 family_param_ranges|default_value|double precision
 family_param_ranges|family|character varying
@@ -217,6 +225,7 @@ forward_test_bench|dll_breaches|integer
 forward_test_bench|enrolled_at|timestamp without time zone
 forward_test_bench|expected_weekly_trades|numeric
 forward_test_bench|firm|character varying
+forward_test_bench|firms|ARRAY
 forward_test_bench|forward_score_eval|numeric
 forward_test_bench|forward_score_pa|numeric
 forward_test_bench|graduated_eval_at|timestamp without time zone
@@ -247,6 +256,11 @@ frequency_distribution|avg_phase2_score|double precision
 frequency_distribution|avg_phase3_score|double precision
 frequency_distribution|frequency_category|text
 frequency_distribution|run_count|bigint
+ft_pipeline_config|grandfather_cutover_at|timestamp without time zone
+ft_pipeline_config|id|boolean
+ft_pipeline_config|invariant_enforced|boolean
+ft_pipeline_config|notes|text
+ft_pipeline_config|updated_at|timestamp without time zone
 global_stats|key|character varying
 global_stats|updated_at|timestamp without time zone
 global_stats|value_float|double precision
@@ -292,6 +306,16 @@ instruments|updated_at|timestamp without time zone
 instruments_active_backup|active|boolean
 instruments_active_backup|id|text
 instruments_active_backup|symbol|text
+live_bars|bar_start_utc|timestamp with time zone
+live_bars|captured_at|timestamp with time zone
+live_bars|close|double precision
+live_bars|executor_version|text
+live_bars|high|double precision
+live_bars|instrument_id|text
+live_bars|low|double precision
+live_bars|open|double precision
+live_bars|timeframe|text
+live_bars|volume|bigint
 live_fills|fee|numeric
 live_fills|filled_at|timestamp without time zone
 live_fills|id|integer
@@ -321,6 +345,7 @@ live_positions|avg_entry_price|numeric
 live_positions|closed_at|timestamp without time zone
 live_positions|contract_symbol|character varying
 live_positions|current_price|numeric
+live_positions|entry_v0_mark|double precision
 live_positions|id|integer
 live_positions|live_strategy_id|integer
 live_positions|opened_at|timestamp without time zone
@@ -335,21 +360,44 @@ live_strategies|current_position|integer
 live_strategies|daily_loss_limit|numeric
 live_strategies|daily_pnl|numeric
 live_strategies|entry_timing_mode|text
+live_strategies|execution_status|character varying
+live_strategies|execution_verified_at|timestamp without time zone
+live_strategies|fail_reason|text
+live_strategies|historical_pnl|numeric
 live_strategies|id|integer
 live_strategies|is_enabled|boolean
 live_strategies|last_signal_time|timestamp without time zone
 live_strategies|last_trade_date|date
+live_strategies|matched_trades|integer
 live_strategies|max_drawdown|numeric
 live_strategies|max_positions|integer
 live_strategies|orphan_quarantined_at|timestamp without time zone
+live_strategies|pnl_gap|numeric
+live_strategies|regime_buckets_covered|integer
 live_strategies|role|character varying
 live_strategies|session_end|time without time zone
 live_strategies|session_start|time without time zone
 live_strategies|sim_account_id|integer
+live_strategies|t0_count|integer
+live_strategies|t1_count|integer
+live_strategies|t2_count|integer
 live_strategies|total_pnl|numeric
 live_strategies|trading_days|character varying
 live_strategies|updated_at|timestamp without time zone
 live_strategies|winner_id|uuid
+live_strategies_audit|after_state|jsonb
+live_strategies_audit|application_name|text
+live_strategies_audit|before_state|jsonb
+live_strategies_audit|changed_at|timestamp without time zone
+live_strategies_audit|changed_columns|ARRAY
+live_strategies_audit|client_addr|inet
+live_strategies_audit|id|bigint
+live_strategies_audit|operation|text
+live_strategies_audit|row_id|integer
+live_strategies_audit|session_user_name|text
+live_strategies_audit|sim_account_id|integer
+live_strategies_audit|txid|bigint
+live_strategies_audit|winner_id|uuid
 nt_account_snapshots|account_name|character varying
 nt_account_snapshots|buying_power|numeric
 nt_account_snapshots|cash_value|numeric
@@ -452,6 +500,7 @@ phase3_leaderboard|strategy_type_id|text
 prop_farm_accounts|account_name|character varying
 prop_farm_accounts|account_size|integer
 prop_farm_accounts|activation_cost|numeric
+prop_farm_accounts|apex_trail_type|character varying
 prop_farm_accounts|balance_updated_at|timestamp without time zone
 prop_farm_accounts|blown_date|date
 prop_farm_accounts|created_at|timestamp without time zone
@@ -467,6 +516,7 @@ prop_farm_accounts|id|integer
 prop_farm_accounts|instrument|character varying
 prop_farm_accounts|notes|text
 prop_farm_accounts|pa_activation_date|date
+prop_farm_accounts|profit_target_amount|numeric
 prop_farm_accounts|sim_account_id|integer
 prop_farm_accounts|status|character varying
 prop_farm_accounts|strategy_type|character varying
@@ -577,6 +627,13 @@ runs|tradeable_days_in_backtest|integer
 runs|trades_per_tradeable_day|double precision
 runs|win_rate|real
 runs|worker_id|integer
+session_events|eligibility_window_end|timestamp with time zone
+session_events|eligibility_window_start|timestamp with time zone
+session_events|fired_at|timestamp with time zone
+session_events|id|integer
+session_events|live_strategy_id|integer
+session_events|session_date|date
+session_events|sim_account_id|integer
 sim_accounts|balance|numeric
 sim_accounts|broker_account_name|character varying
 sim_accounts|created_at|timestamp without time zone
@@ -696,13 +753,18 @@ winners|apex_contracts|real
 winners|apex_pass_rate|real
 winners|apex_phase|integer
 winners|apex_potential_score|double precision
+winners|bar_range_realism_score|double precision
 winners|base_timeframe|character varying
 winners|contract_size|real
 winners|created_at|timestamp without time zone
 winners|critical_params|ARRAY
 winners|deflated_sharpe|real
 winners|deployed_at|timestamp without time zone
+winners|discovery_data_end|timestamp without time zone
+winners|discovery_realism_penalty|text
 winners|discovery_source|character varying
+winners|edge_status|character varying
+winners|edge_validated_at|timestamp without time zone
 winners|forward_score|real
 winners|forward_score_at|timestamp without time zone
 winners|fresh_data_end|timestamp without time zone
@@ -721,6 +783,9 @@ winners|net_profit|real
 winners|ninja_script|text
 winners|notified_sheets|boolean
 winners|notified_telegram|boolean
+winners|oos_ci_low|double precision
+winners|oos_expectancy|double precision
+winners|oos_trade_count|integer
 winners|parameters|jsonb
 winners|phase1_score|double precision
 winners|phase2_score|double precision
