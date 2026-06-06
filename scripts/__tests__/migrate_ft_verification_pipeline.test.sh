@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# scripts/__tests__/migrate_ft_verification_pipeline.test.sh
+#
+# Verifies the #485 FT-pipeline schema migration on an EPHEMERAL postgres:16
+# Docker container — ZERO risk to the production `ralph` DB (which the `ralph`
+# role cannot even createdb on). Spins a throwaway container, loads a minimal-but-
+# faithful schema + the #375 audit migration + the #485 migration, then exercises
+# every acceptance criterion. Auto-removes the container on exit.
+#
+# Requirements: a host with `docker` (the dora host qualifies). Run as:
+#   bash scripts/__tests__/migrate_ft_verification_pipeline.test.sh
+# or against a different image/migration path via the MIG / AUDIT_MIG / IMAGE env vars.
+#
+# Maps to issue #485 acceptance criteria:
+#   AC1  migration runs clean on a local fixture (psql exit 0 + its own DO verify)
+#   AC3a invariant rejects role='live' AND is_enabled AND NOT (verified|grandfathered)
+#   AC3b illegal execution_status transitions rejected (e.g. pending->execution_verified)
+#   AC4  grandfather backfill marks pre-existing live rows EXPLICITLY (not silently)
+#   AC4  flag default FALSE => migration is a pass-through (no behavior change / no outage)
+#   AC5  promote_live_strategy refuses unscoped + >cap, holds the advisory lock, audits
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+MIG="${MIG:-$REPO_ROOT/scripts/migrate_2026-06-06_ft_verification_pipeline.sql}"
+AUDIT_MIG="${AUDIT_MIG:-$REPO_ROOT/scripts/migrate_2026-05-26_live_strategies_audit.sql}"
+CONTAINER="${CONTAINER:-ft485_migtest}"
+IMAGE="${IMAGE:-postgres:16}"
+PW="${PW:-ft485test}"
+DB=ft485
+
+PASS=0
+psql_db() { docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 "$@"; }
+ok()   { echo "  ✓ $*"; PASS=$((PASS+1)); }
+die()  { echo "✗ FAIL: $*" >&2; exit 1; }
+cleanup() { docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+command -v docker >/dev/null 2>&1 || die "docker not available on this host"
+[ -f "$MIG" ] || die "migration not found: $MIG"
+[ -f "$AUDIT_MIG" ] || die "audit migration not found: $AUDIT_MIG"
+
+echo "═══ #485 FT-pipeline migration test (ephemeral $IMAGE) ═══"
+
+# ── boot container ──
+cleanup
+docker run --rm -d --name "$CONTAINER" -e POSTGRES_PASSWORD="$PW" "$IMAGE" >/dev/null || die "docker run"
+for _ in $(seq 1 30); do
+  docker exec "$CONTAINER" pg_isready -U postgres >/dev/null 2>&1 && break
+  sleep 1
+done
+docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $DB" >/dev/null || die "createdb"
+
+# ── minimal faithful schema + seed ──
+psql_db >/dev/null <<'SQL' || die "schema/seed"
+CREATE TABLE winners (
+  id uuid PRIMARY KEY,
+  name varchar,
+  created_at timestamp without time zone NOT NULL DEFAULT now(),
+  status text
+);
+CREATE TABLE live_strategies (
+  id serial PRIMARY KEY,
+  winner_id uuid,
+  sim_account_id integer,
+  role varchar,
+  is_enabled boolean NOT NULL DEFAULT false,
+  updated_at timestamp without time zone DEFAULT now()
+);
+CREATE TABLE forward_test_bench (
+  id serial PRIMARY KEY,
+  winner_id uuid,
+  backtest_training_end_date date
+);
+INSERT INTO winners(id,name,created_at) VALUES
+ ('11111111-1111-1111-1111-111111111111','W1','2026-01-01 00:00:00'),
+ ('22222222-2222-2222-2222-222222222222','W2','2026-02-01 00:00:00');
+INSERT INTO forward_test_bench(winner_id,backtest_training_end_date) VALUES
+ ('11111111-1111-1111-1111-111111111111','2026-03-15');
+-- row 1: a CURRENTLY-LIVE seat (grandfather target). row 2: a bench seat.
+INSERT INTO live_strategies(id,winner_id,sim_account_id,role,is_enabled) VALUES
+ (1,'11111111-1111-1111-1111-111111111111',101,'live',true),
+ (2,'22222222-2222-2222-2222-222222222222',102,'bench',true);
+SELECT setval(pg_get_serial_sequence('live_strategies','id'), 100);
+SQL
+ok "minimal schema + seed loaded (2 winners, 2 live_strategies, 1 bench row)"
+
+# ── load the #375 audit migration so promote writes get audited ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$AUDIT_MIG" >/dev/null 2>&1 || die "#375 audit migration"
+ok "#375 audit migration loaded"
+
+# ── AC1: the #485 migration runs clean (its own DO-block verify must pass) ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$MIG" >/dev/null 2>&1 || die "AC1 — #485 migration did not run clean"
+ok "AC1 — #485 migration ran clean on the fixture"
+
+# ── idempotency: the migration must be safe to re-run (ADD COLUMN IF NOT EXISTS etc.) ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$MIG" >/dev/null 2>&1 || die "idempotency — second run of #485 migration failed"
+ok "idempotency — #485 migration re-runs clean (no duplicate columns/constraints/grandfathers)"
+
+# ── AC4: grandfather backfill is EXPLICIT; bench row stays pending; flag default FALSE ──
+psql_db >/dev/null <<'SQL' || die "AC4 — grandfather/flag state"
+DO $$
+BEGIN
+  IF (SELECT execution_status FROM live_strategies WHERE id=1) <> 'grandfathered' THEN
+    RAISE EXCEPTION 'live row 1 not grandfathered';
+  END IF;
+  IF (SELECT execution_status FROM live_strategies WHERE id=2) <> 'pending' THEN
+    RAISE EXCEPTION 'bench row 2 not pending';
+  END IF;
+  IF (SELECT invariant_enforced FROM ft_pipeline_config WHERE id=true) <> false THEN
+    RAISE EXCEPTION 'flag should default false';
+  END IF;
+  IF (SELECT count(*) FROM winners WHERE discovery_data_end IS NULL) <> 0 THEN
+    RAISE EXCEPTION 'discovery_data_end not fully backfilled';
+  END IF;
+  -- W1 backfilled from bench training-end 2026-03-15; W2 from created_at 2026-02-01
+  IF (SELECT discovery_data_end::date FROM winners WHERE id='11111111-1111-1111-1111-111111111111') <> '2026-03-15' THEN
+    RAISE EXCEPTION 'W1 discovery_data_end should be bench training-end 2026-03-15';
+  END IF;
+  IF (SELECT discovery_data_end::date FROM winners WHERE id='22222222-2222-2222-2222-222222222222') <> '2026-02-01' THEN
+    RAISE EXCEPTION 'W2 discovery_data_end should fall back to created_at 2026-02-01';
+  END IF;
+END $$;
+SQL
+ok "AC4 — row1 grandfathered (explicit), row2 pending, flag=false, discovery_data_end backfilled correctly"
+
+# ── AC4: with flag FALSE the guard is a PURE PASS-THROUGH (no behavior change / no outage) ──
+psql_db >/dev/null <<'SQL' || die "AC4 — pass-through"
+-- An illegal cross-product (bench W2 'discovered' -> live+enabled, exec still pending)
+-- MUST be allowed while the flag is off, proving the migration is a no-op on the fleet.
+UPDATE live_strategies SET role='live', is_enabled=true WHERE id=2;
+-- revert
+UPDATE live_strategies SET role='bench' WHERE id=2;
+SQL
+ok "AC4 — flag=false => guard pass-through (illegal write allowed, no enforcement)"
+
+# ── enable enforcement for the remaining assertions ──
+psql_db >/dev/null <<'SQL' || die "enable flag"
+UPDATE ft_pipeline_config SET invariant_enforced=true, updated_at=now() WHERE id=true;
+SQL
+ok "enforcement enabled (invariant_enforced=true)"
+
+# ── AC3a: invariant rejects live+enabled with non-verified/non-grandfathered exec ──
+psql_db >/dev/null <<'SQL' || die "AC3a — invariant (exec not verified)"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    UPDATE live_strategies SET role='live', is_enabled=true WHERE id=2; -- exec=pending
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%FT-pipeline invariant%' THEN
+      RAISE EXCEPTION 'wrong error (expected invariant): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'invariant did NOT reject live+enabled pending row'; END IF;
+END $$;
+SQL
+ok "AC3a — invariant rejects role=live+is_enabled+execution_status=pending"
+
+# ── AC3a: invariant rejects exec=verified but winner NOT edge_validated ──
+psql_db >/dev/null <<'SQL' || die "AC3a — invariant (winner not validated)"
+-- legally move bench row 2 pending->verifying->execution_verified (role still bench: not gated)
+UPDATE live_strategies SET execution_status='verifying' WHERE id=2;
+UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=2;
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    UPDATE live_strategies SET role='live', is_enabled=true WHERE id=2; -- W2 still 'discovered'
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%edge_validated%' THEN
+      RAISE EXCEPTION 'wrong error (expected edge_validated): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'invariant did NOT reject verified row with un-validated winner'; END IF;
+END $$;
+SQL
+ok "AC3a — invariant rejects execution_verified row whose winner is not edge_validated"
+
+# ── invariant ALLOWS the legal cross-product (verified + edge_validated) ──
+psql_db >/dev/null <<'SQL' || die "invariant legal allow"
+UPDATE winners SET edge_status='edge_validated', edge_validated_at=now()
+ WHERE id='22222222-2222-2222-2222-222222222222';
+UPDATE live_strategies SET role='live', is_enabled=true WHERE id=2; -- verified + validated => OK
+DO $$
+BEGIN
+  IF (SELECT role FROM live_strategies WHERE id=2) <> 'live' THEN
+    RAISE EXCEPTION 'legal promotion was not applied';
+  END IF;
+END $$;
+UPDATE live_strategies SET role='bench', is_enabled=true WHERE id=2; -- revert for later tests
+SQL
+ok "invariant ALLOWS legal live+enabled (execution_verified + winner edge_validated)"
+
+# ── AC3b: illegal transition (pending -> execution_verified, skipping verifying) rejected ──
+psql_db >/dev/null <<'SQL' || die "AC3b — transition skip"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',103,'bench',true,'pending') RETURNING id INTO rid;
+  BEGIN
+    UPDATE live_strategies SET execution_status='execution_verified' WHERE id=rid; -- skips 'verifying'
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%transition guard%' THEN
+      RAISE EXCEPTION 'wrong error (expected transition guard): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'transition guard did NOT reject pending->execution_verified'; END IF;
+END $$;
+SQL
+ok "AC3b — transition guard rejects pending -> execution_verified (illegal skip)"
+
+# ── AC3b: legal transitions (pending->verifying->execution_verified->quarantined) allowed ──
+psql_db >/dev/null <<'SQL' || die "AC3b — legal transitions"
+-- reuse the row 103 just inserted (id captured via \gset would be lost; query it)
+DO $$
+DECLARE rid int;
+BEGIN
+  SELECT id INTO rid FROM live_strategies WHERE sim_account_id=103;
+  UPDATE live_strategies SET execution_status='verifying'          WHERE id=rid; -- legal
+  UPDATE live_strategies SET execution_status='execution_verified' WHERE id=rid; -- legal
+  UPDATE live_strategies SET execution_status='quarantined'        WHERE id=rid; -- legal demote
+  IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'quarantined' THEN
+    RAISE EXCEPTION 'legal transition chain failed';
+  END IF;
+END $$;
+SQL
+ok "AC3b — legal chain pending->verifying->execution_verified->quarantined allowed"
+
+# ── AC5: promote_live_strategy refuses an UNSCOPED call ──
+psql_db >/dev/null <<'SQL' || die "AC5 — unscoped refuse"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    PERFORM * FROM promote_live_strategy(NULL::integer[]);
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%no unscoped promotion%' THEN
+      RAISE EXCEPTION 'wrong error (expected unscoped refuse): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'promote did NOT refuse unscoped call'; END IF;
+END $$;
+SQL
+ok "AC5 — promote_live_strategy refuses NULL/unscoped target list"
+
+# ── AC5: promote refuses a >cap (>p_max_rows) transaction ──
+psql_db >/dev/null <<'SQL' || die "AC5 — cap refuse"
+-- create 6 bench rows for W1, then ask to promote all 6 with p_max_rows=5
+DO $$
+DECLARE i int;
+BEGIN
+  FOR i IN 1..6 LOOP
+    INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+      VALUES ('11111111-1111-1111-1111-111111111111', 200+i, 'bench', true, 'pending');
+  END LOOP;
+END $$;
+DO $$
+DECLARE caught boolean := false; ids int[];
+BEGIN
+  SELECT array_agg(id) INTO ids FROM live_strategies WHERE sim_account_id BETWEEN 201 AND 206;
+  IF array_length(ids,1) <> 6 THEN RAISE EXCEPTION 'setup: expected 6 rows, got %', array_length(ids,1); END IF;
+  BEGIN
+    PERFORM * FROM promote_live_strategy(ids, NULL, 5);
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%exceeds cap%' THEN
+      RAISE EXCEPTION 'wrong error (expected cap refuse): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'promote did NOT refuse a >cap transaction'; END IF;
+END $$;
+SQL
+ok "AC5 — promote_live_strategy refuses a >p_max_rows transaction"
+
+# ── AC5: promote PROMOTES an eligible row and SKIPS an ineligible one; write is AUDITED ──
+psql_db >/dev/null <<'SQL' || die "AC5 — eligible/ineligible + audit"
+DO $$
+DECLARE elig int; ineli int; r record; n_true int := 0; n_false int := 0;
+BEGIN
+  -- eligible: a verified row whose winner is edge_validated (W1)
+  UPDATE winners SET edge_status='edge_validated', edge_validated_at=now()
+   WHERE id='11111111-1111-1111-1111-111111111111';
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',301,'bench',false,'pending') RETURNING id INTO elig;
+  UPDATE live_strategies SET execution_status='verifying'          WHERE id=elig;
+  UPDATE live_strategies SET execution_status='execution_verified' WHERE id=elig;
+  -- an ineligible row (pending) for the same winner
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',302,'bench',false,'pending') RETURNING id INTO ineli;
+
+  FOR r IN SELECT * FROM promote_live_strategy(ARRAY[elig, ineli], NULL, 5, 'test') LOOP
+    IF r.promoted THEN n_true := n_true + 1; ELSE n_false := n_false + 1; END IF;
+  END LOOP;
+  IF n_true <> 1 OR n_false <> 1 THEN
+    RAISE EXCEPTION 'expected 1 promoted + 1 skipped, got % promoted / % skipped', n_true, n_false;
+  END IF;
+  IF (SELECT role FROM live_strategies WHERE id=elig) <> 'live'
+     OR (SELECT is_enabled FROM live_strategies WHERE id=elig) <> true THEN
+    RAISE EXCEPTION 'eligible row not actually promoted to live+enabled';
+  END IF;
+  IF (SELECT role FROM live_strategies WHERE id=ineli) = 'live' THEN
+    RAISE EXCEPTION 'ineligible row was wrongly promoted';
+  END IF;
+  -- audited: the promotion UPDATE landed an audit row (role -> live) via the #375 trigger
+  IF (SELECT count(*) FROM live_strategies_audit
+       WHERE row_id=elig AND after_state->>'role'='live') < 1 THEN
+    RAISE EXCEPTION 'promotion was NOT captured by the audit trigger';
+  END IF;
+END $$;
+SQL
+ok "AC5 — promote: eligible->live+enabled, ineligible skipped, write captured by #375 audit"
+
+# ── AC5: promote_live_strategy HOLDS the advisory lock for its transaction (2-session probe) ──
+LOCK_KEY=1163218053
+# session A: promote an eligible row inside an open tx, then sleep, holding the xact lock
+docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -c \
+  "INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+     VALUES ('11111111-1111-1111-1111-111111111111',401,'bench',false,'verifying');
+   UPDATE live_strategies SET execution_status='execution_verified' WHERE sim_account_id=401;" >/dev/null
+( docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -c \
+   "BEGIN; SELECT promote_live_strategy(ARRAY[(SELECT id FROM live_strategies WHERE sim_account_id=401)],NULL,5,'lock'); SELECT pg_sleep(4); COMMIT;" >/dev/null 2>&1 ) &
+SESSA=$!
+sleep 1.5
+HELD=$(docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -tAc \
+  "SELECT pg_try_advisory_xact_lock($LOCK_KEY)")
+[ "$HELD" = "f" ] || die "AC5 — advisory lock NOT held during promote (pg_try returned '$HELD', expected f)"
+wait $SESSA
+# after A commits, the lock is free again
+FREE=$(docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -tAc \
+  "SELECT pg_try_advisory_xact_lock($LOCK_KEY)")
+[ "$FREE" = "t" ] || die "AC5 — advisory lock not released after commit (got '$FREE', expected t)"
+ok "AC5 — promote_live_strategy holds advisory lock $LOCK_KEY for its tx, releases on commit"
+
+echo "═══ ALL $PASS CHECKS PASSED ═══"

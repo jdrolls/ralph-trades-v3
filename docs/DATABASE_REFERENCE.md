@@ -805,3 +805,42 @@ DROP TABLE IF EXISTS instruments_active_backup;
 - `idx_winners_winner_mode` — INDEX(winner_mode)
 
 **Migration:** `scripts/migrate_v5-1.sql`
+
+### FT-Verification-Pipeline P0 Schema (issue #485)
+
+Split-table verification state machine for the Forward-Test → Evidence-Based Verification
+Pipeline (PRD `docs/prd/forward-test-verification-pipeline.md` §7). Edge-robustness is
+**per-winner**; execution-fidelity is **per-seat** — two grains, two tables.
+
+| Table | Column(s) | Purpose |
+|-------|-----------|---------|
+| `winners` | `edge_status` (varchar, CHECK `discovered`/`edge_validated`/`edge_rejected`, default `discovered`) | per-WINNER OOS edge gate (non-terminal) |
+| `winners` | `edge_validated_at`, `oos_trade_count`, `oos_expectancy`, `oos_ci_low` | edge-validation metrics |
+| `winners` | `discovery_data_end` | OOS split boundary (backfilled from `forward_test_bench.backtest_training_end_date` else `created_at`) |
+| `live_strategies` | `execution_status` (varchar, CHECK `pending`/`verifying`/`execution_verified`/`exec_failed`/`quarantined`/`grandfathered`, default `pending`) | per-SEAT exec gate |
+| `live_strategies` | `execution_verified_at`, `t0_count`, `t1_count`, `t2_count`, `matched_trades`, `regime_buckets_covered`, `pnl_gap`, `fail_reason` | execution-verify (T0/T1/T2) metrics |
+| `ft_pipeline_config` | `invariant_enforced` (bool, default FALSE) | single-row feature flag — staged cutover switch |
+
+**There is deliberately NO `'live'` value in either verification vocab** — liveness derives from
+`is_enabled AND sim_accounts.is_active` (one source of truth). Verification tops out at
+`execution_verified`; deployment is a separate axis.
+
+**DB invariant + transition guard** (`trg_live_strategies_verification_guard`, BEFORE INS/UPD):
+gated behind `ft_pipeline_config.invariant_enforced`. When enforced, rejects
+`role='live' AND is_enabled=true` unless `execution_status` is `execution_verified`
+(with the winner `edge_validated`) or the explicit `grandfathered` exemption; also rejects
+illegal `execution_status` transitions (e.g. `pending`→`execution_verified` skip).
+
+**Guarded promotion-write** `promote_live_strategy(ids[], winner_id, max_rows, actor)`:
+the single writer for promotions — mandatory scoping (refuses unscoped), `pg_advisory_xact_lock`
+single-writer, refuses `>max_rows` (cap 10), per-row verify gate, audited via the #375 trigger.
+
+**Deploy posture:** additive + idempotent; flag defaults FALSE so applying the migration is a
+no-op on the running fleet (no outage). Currently-live rows are marked `grandfathered`
+(explicit, queryable — never silent). Cutover (a later, deliberate op):
+`UPDATE ft_pipeline_config SET invariant_enforced=true`. After applying on dora, refresh
+`scripts/__tests__/fixtures/dora_schema_snapshot.txt`.
+
+**Migration:** `scripts/migrate_2026-06-06_ft_verification_pipeline.sql`
+**Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
+**Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 16 checks)
