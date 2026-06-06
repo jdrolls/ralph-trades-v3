@@ -91,7 +91,10 @@ trap 'rm -f "$RUN_OUT"' EXIT
 
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
-cat "$RUN_OUT" >> "$LOG_FILE"
+# Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
+# result Telegram fires — losing the COMPLETED/FAILED signal is the exact
+# silent-failure mode this wrapper exists to prevent.
+cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
 
 END_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 

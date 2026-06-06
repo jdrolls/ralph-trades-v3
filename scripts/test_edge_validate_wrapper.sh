@@ -31,11 +31,16 @@ run_case() {
     local fake_engine="$TEST_TMP/engine"
     local fake_scripts="$TEST_TMP/scripts"
     TRANSCRIPT="$TEST_TMP/transcript.log"
+    LOGFILE="$fake_engine/edge_validate.log"
     mkdir -p "$stub_bin" "$fake_engine/.venv/bin" "$fake_scripts"
 
-    cat > "$fake_engine/.venv/bin/activate" <<'EOF'
+    # novenv mode: omit the activate file (and never create venv python3) so the
+    # wrapper's `! -x python3 && ! -f activate` venv-check aborts.
+    if [[ "$mode" != "novenv" ]]; then
+        cat > "$fake_engine/.venv/bin/activate" <<'EOF'
 :
 EOF
+    fi
     cat > "$fake_engine/.env" <<'EOF'
 TELEGRAM_BOT_TOKEN=stub-token
 TELEGRAM_CHAT_ID=stub-chat
@@ -77,6 +82,15 @@ echo "  errors         : 0"
 exit 0
 EOF
             ;;
+        *)
+            # used by the timeout124/novenv/lockheld modes (python3 may not run)
+            cat > "$stub_bin/python3" <<EOF
+#!/bin/bash
+echo "python3 \$@" >> "$TRANSCRIPT"
+echo "  edge_validated : 0"
+exit 0
+EOF
+            ;;
     esac
     chmod +x "$stub_bin/python3"
 
@@ -92,18 +106,28 @@ EOF
     chmod +x "$stub_bin/hostname"
     # flock is Linux-only (absent on the macOS test host); on dora it exists.
     # Stub it to acquire-OK so the wrapper proceeds past its concurrency guard.
+    local flock_rc=0
+    [[ "$mode" == "lockheld" ]] && flock_rc=1
     cat > "$stub_bin/flock" <<EOF
 #!/bin/bash
-exit 0
+exit $flock_rc
 EOF
     chmod +x "$stub_bin/flock"
     # timeout is Linux-only (macOS has no `timeout`); on dora it exists. Stub it
-    # to drop the duration arg and exec the command so the stub python3 runs.
-    cat > "$stub_bin/timeout" <<EOF
+    # to drop the duration arg and exec the command so the stub python3 runs —
+    # except timeout124 mode, where it exits 124 to simulate a real timeout.
+    if [[ "$mode" == "timeout124" ]]; then
+        cat > "$stub_bin/timeout" <<EOF
+#!/bin/bash
+exit 124
+EOF
+    else
+        cat > "$stub_bin/timeout" <<EOF
 #!/bin/bash
 shift
 exec "\$@"
 EOF
+    fi
     chmod +x "$stub_bin/timeout"
 
     RC=0
@@ -152,6 +176,30 @@ grep -q "edge_validated : 3" "$TRANSCRIPT" \
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "ALARM fired on a clean run (false alarm)" \
     || pass "no false alarm on clean run"
+rm -rf "$TEST_TMP"
+
+echo "── CASE timeout124 ──"
+run_case timeout124
+[ "$RC" -eq 124 ] && pass "propagated exit 124 on timeout" || fail "exit was $RC, expected 124"
+grep -q "TIMED OUT" "$TRANSCRIPT" && pass "TIMED OUT Telegram fired" \
+    || fail "TIMED OUT Telegram missing"
+rm -rf "$TEST_TMP"
+
+echo "── CASE novenv ──"
+run_case novenv
+[ "$RC" -eq 1 ] && pass "exit 1 on missing venv" || fail "exit was $RC, expected 1"
+grep -q "ABORTED" "$TRANSCRIPT" && pass "ABORTED Telegram fired on missing venv" \
+    || fail "ABORTED Telegram missing"
+rm -rf "$TEST_TMP"
+
+echo "── CASE lockheld ──"
+run_case lockheld
+[ "$RC" -eq 0 ] && pass "exit 0 when lock held (clean skip)" || fail "exit was $RC, expected 0"
+grep -q "STARTING" "$TRANSCRIPT" 2>/dev/null \
+    && fail "STARTING fired despite held lock — concurrency guard broken" \
+    || pass "no STARTING when lock held (guard short-circuited)"
+grep -q "SKIPPED" "$LOGFILE" && pass "SKIPPED written to log when lock held" \
+    || fail "SKIPPED not in log on held lock"
 rm -rf "$TEST_TMP"
 
 echo ""
