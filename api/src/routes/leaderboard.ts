@@ -6,8 +6,26 @@
 
 import { Hono } from 'hono';
 import { sql } from '../db';
+import {
+  assessFreshness,
+  type FreshnessAssessment,
+} from '../lib/leaderboard-freshness';
 
 const router = new Hono();
+
+type FreshnessTimestamp = Date | string | null | undefined;
+type FirmCategoryRow = Record<string, unknown> & {
+  fresh_data_end?: FreshnessTimestamp;
+};
+
+function decorateFirmCategoryFreshness<T extends FirmCategoryRow>(
+  categories: T[],
+): Array<Omit<T, keyof FreshnessAssessment> & FreshnessAssessment> {
+  return categories.map((category) => ({
+    ...category,
+    ...assessFreshness(category.fresh_data_end),
+  }));
+}
 
 // Epic #405 Phase 0 — funded (PA) ranking source.
 //
@@ -551,6 +569,7 @@ router.get('/api/categories/firm/:firm', async (c) => {
           (ARRAY_AGG(w.name ORDER BY ${apexScoreCol} DESC NULLS LAST))[1] as best_winner_name,
           (ARRAY_AGG(w.id ORDER BY ${apexScoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
           MAX(w.fresh_score_at) as last_scored,
+          MAX(w.fresh_data_end) as fresh_data_end,
           COUNT(*) as compatible_count
         FROM winners w
         JOIN runs r ON r.id = w.run_id
@@ -575,12 +594,13 @@ router.get('/api/categories/firm/:firm', async (c) => {
       `;
 
       const total = parseInt(countResult[0].count);
+      const decoratedCategories = decorateFirmCategoryFreshness(categories);
 
       return c.json({
-        categories,
+        categories: decoratedCategories,
         firm,
         phase,
-        pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + categories.length < total }
+        pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total }
       });
     } catch (error) {
       console.error('Firm categories error (apex):', error);
@@ -623,6 +643,8 @@ router.get('/api/categories/firm/:firm', async (c) => {
         (ARRAY_AGG(w.name ORDER BY ${scoreCol} DESC NULLS LAST))[1] as best_winner_name,
         (ARRAY_AGG(w.id ORDER BY ${scoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
         MAX(wfs.scored_at) as last_scored,
+        MAX(w.fresh_data_end) as fresh_data_end,
+        MAX(wfs.data_end_timestamp) as firm_score_data_end,
         COUNT(*) FILTER (WHERE wfs.contract_compatible = true) as compatible_count
       FROM winner_firm_scores wfs
       JOIN winners w ON w.id = wfs.winner_id
@@ -653,12 +675,13 @@ router.get('/api/categories/firm/:firm', async (c) => {
     `;
 
     const total = parseInt(countResult[0].count);
+    const decoratedCategories = decorateFirmCategoryFreshness(categories);
 
     return c.json({
-      categories,
+      categories: decoratedCategories,
       firm,
       phase,
-      pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + categories.length < total }
+      pagination: { limit, offset, total, page: Math.floor(offset / limit) + 1, totalPages: Math.ceil(total / limit), hasMore: offset + decoratedCategories.length < total }
     });
   } catch (error) {
     console.error('Firm categories error:', error);
