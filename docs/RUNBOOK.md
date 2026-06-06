@@ -1156,10 +1156,52 @@ ssh dora 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep exe
 
 ### When to Restart
 
-- After enabling/disabling strategies via the dashboard (executor hot-reloads every 60s, but restart is faster)
+- **NOT** for enabling/disabling/changing `live_strategies` rows — the executor hot-reloads them every 60s. See "Deploying / Changing `live_strategies`" below. Restarting to "apply a deploy" is unnecessary and risky near the open (cold-start serial bar-load can stall the watchdog).
 - After deploying code changes to `engine/src/live/`
 - If the executor exits cleanly with 0 enabled strategies
 - If heartbeat `loop_age` exceeds 300s (watchdog should auto-restart, but check)
+
+### Deploying / Changing `live_strategies` (hot-reload — NO restart) (#442)
+
+**Doctrine: to activate or change a `live_strategies` row, INSERT/UPDATE the row with `is_enabled` and let the 60s hot-reload pick it up. Do NOT restart `ralph-live`. Do NOT mass-disable rows on a running executor.**
+
+The executor hot-reloads `live_strategies` every 60s (`engine/src/live/executor.py` — `self._reload_interval = 60.0` at line 481; `_maybe_reload_strategies()` at line 814, fired from the tick loop at line 6496). A `ralph-live` restart is therefore never required to apply a deploy, and is actively risky near the open:
+
+- **Restart-to-deploy is unnecessary AND risky near the open.** Cold-start does a serial bar-load (≈ N_instruments × 80s); the watchdog `WATCHDOG_STALL_SECONDS` must exceed it or the executor SIGTERMs itself mid-load into a silent restart loop (see `feedback_executor_watchdog_vs_barload`, PR #380).
+- **Mass-disabling rows on a running executor is dangerous.** The 60s reload triggers a mass-resubscribe that can hang the executor when required IBKR market-data lines exceed the line limit (~10–11) — bench competes with live for lines and there is no priority (2026-06-01 Sunday-open IBKR incident, see `knowledge_ibkr_gateway_incident`).
+
+**Deploy procedure:**
+
+```sql
+-- Activate / change a strategy: INSERT or UPDATE with is_enabled, then WAIT 60s.
+-- Always scope UPDATEs (never an unfiltered live_strategies UPDATE — see gotcha #93
+-- and feedback_no_unfiltered_live_strategies_updates; an unfiltered flip killed ~24h of
+-- coverage on 2026-05-25).
+UPDATE live_strategies SET is_enabled = true WHERE sim_account_id IN (...);
+```
+
+**Hot-reload verification log sequence** (journalctl, within ~60s of the DB change):
+
+```bash
+ssh dora 'journalctl -u ralph-live --since "2 minutes ago" --no-pager | grep -E "strategy_change_detected|follower_accounts_loaded|contract_resolved|strategies_reloaded"'
+```
+
+Expect, in order:
+1. `strategy_change_detected: added=[...] removed=[...]` (executor.py:837)
+2. `follower_accounts_loaded: strategy_id=... sim=... followers=...` (executor.py:695)
+3. `contract_resolved_crosstrade: strategy_id=... instrument=... nt_symbol=... account=...` (executor.py:751)
+4. `strategies_reloaded: total=N added_instruments=... removed_instruments=...` (executor.py:1135)
+
+Then assert the DB enabled-count matches the heartbeat `strategies=N`:
+
+```bash
+# DB count
+cat /tmp/q.sql | ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph'   # SELECT count(*) FROM live_strategies WHERE is_enabled=true;
+# Heartbeat
+ssh dora 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -1'   # strategies=N must equal the DB count
+```
+
+> **Mass-disable guard (optional, not yet built):** a runtime warn/block on bulk `is_enabled=false` flips against a running executor is tracked as a follow-up — it ties into the #381 audit canary and the unfiltered-UPDATE guardrail. Until it ships, this doctrine + gotcha #93 are the controls.
 
 ### Watchdog & Heartbeat (V4.1.4)
 
