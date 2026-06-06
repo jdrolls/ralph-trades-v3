@@ -983,6 +983,11 @@ class StrategyExecutor:
                     "follower_revalidation_timeout: CrossTrade /accounts did not respond "
                     "within 15s; deferring revalidation to the next follower change"
                 )
+            except Exception as e:  # noqa: BLE001 — must not escape the tick loop
+                # Matches the house style of the file's other wait_for sites: a
+                # non-Timeout escape (malformed CT shape, etc.) is logged with an
+                # attributable marker and contained, never propagated into the loop.
+                log.warning("follower_revalidation_error: %s", str(e))
 
     async def _ensure_strategy_subscriptions(self) -> None:
         """V4.1.37 (issue #222): verify every enabled-strategy instrument has
