@@ -305,3 +305,14 @@ class RiskManager:
     def is_disabled(self, strategy_id: int) -> bool:
         """Check if a strategy has been emergency-disabled."""
         return strategy_id in self._disabled_strategies
+
+    @property
+    def backtest_faithful(self) -> bool:
+        """Public accessor for backtest-faithful mode (computed once at init).
+
+        Exposed so the executor can gate its own LIVE-ONLY entry gates
+        (#511: max_entries_per_day, session-close window, trade cooldown) on
+        the same flag risk.py reads, without a second get_settings() path or
+        touching the private attribute. Default False → byte-identical behavior.
+        """
+        return self._backtest_faithful

@@ -1190,6 +1190,66 @@ class StrategyExecutor:
         "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min",
     }
 
+    def _live_only_entry_block(
+        self,
+        strategy: "LiveStrategy",
+        *,
+        now_utc: datetime,
+        now_et: datetime,
+    ) -> Optional[str]:
+        """#511: the three LIVE-ONLY pre-entry gates the backtester does not model.
+
+        Returns a block-reason tag — one of ``"cooldown"``,
+        ``"max_entries_per_day"``, ``"close_window"`` — or ``None`` to proceed.
+
+        The three gates are the wall-clock trade cooldown (V4.1.12), the per-day
+        entry cap (V4.1.9), and the 30-minutes-to-close no-entry window (V4.1.9).
+        The backtester has no equivalent of any of them — the signal-bar dedup in
+        ``generate_signal`` already enforces the backtester's one-trade-per-signal-
+        bar rule, which is what the cooldown otherwise approximates. When
+        ``RALPH_LIVE_BACKTEST_FAITHFUL`` is ON all three are skipped so live takes
+        the same entries the backtest would; default OFF → every gate fires
+        exactly as before.
+
+        Side-effect-free by design (the caller owns the ``_dbg_*`` counters and
+        the ``continue``) so the gate logic is unit-testable in both modes — see
+        ``tests/test_live_risk.py::TestLiveOnlyEntryGates``. ``now_utc`` / ``now_et``
+        are injected for the same testability reason.
+
+        Explicitly NOT folded behind faithful mode (still always enforced, and
+        therefore not handled here): the failure-pause / gradual-recovery cooldown
+        (broker-rejection backoff — the backtest never sees real rejections), the
+        signal-bar dedup, and every per-strategy / account-survival gate in
+        ``risk.can_trade`` (daily_loss_limit, max_positions, max_drawdown).
+        """
+        if self.risk.backtest_faithful:
+            return None
+
+        # Trade cooldown — 1 bar of the strategy's base timeframe (min 15s, max 900s).
+        if strategy.last_signal_time:
+            _tf_secs = {"1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 900, "60m": 900}
+            _base_tf = strategy.parameters.get("base_timeframe", "1m")
+            _cooldown = _tf_secs.get(_base_tf, 60)
+            elapsed = (now_utc - strategy.last_signal_time).total_seconds()
+            if elapsed < _cooldown:
+                return "cooldown"
+
+        # Max entries per day — prevent churning.
+        if strategy.entries_today >= strategy.max_entries_per_day:
+            return "max_entries_per_day"
+
+        # Close window — no new entries within 30 min of session end. (The separate
+        # session can_enter() window and should_flatten() logic are NOT touched.)
+        if strategy.session and strategy.session.is_active(now_et):
+            _sess_end = strategy.session.end_time or time(16, 0)
+            _mins_to_close = (
+                _sess_end.hour * 60 + _sess_end.minute
+            ) - (now_et.hour * 60 + now_et.minute)
+            if 0 < _mins_to_close <= 30 and strategy.current_position == 0:
+                return "close_window"
+
+        return None
+
     async def generate_signal(self, strategy: LiveStrategy) -> Optional[dict]:
         """Generate a trading signal for a strategy.
 
@@ -6780,37 +6840,27 @@ class StrategyExecutor:
                         _dbg_pause_blocked += 1
                         continue
 
-                    # V4.1.12: Trade cooldown matches base_timeframe bar duration.
-                    # Previously hardcoded at 15s — too short for tight-SL strategies
-                    # that exit in seconds and re-enter on the same signal.
-                    # Now uses 1 bar of the strategy's base timeframe (min 15s, max 900s).
-                    if strategy.last_signal_time:
-                        _tf_secs = {"1m": 60, "2m": 120, "5m": 300, "10m": 600, "15m": 900, "30m": 900, "60m": 900}
-                        _base_tf = strategy.parameters.get("base_timeframe", "1m")
-                        _cooldown = _tf_secs.get(_base_tf, 60)
-                        elapsed = (datetime.utcnow() - strategy.last_signal_time).total_seconds()
-                        if elapsed < _cooldown:
-                            _dbg_cooldown_blocked += 1
-                            continue
-
-                    # V4.1.9: Max entries per day — prevent churning
-                    if strategy.entries_today >= strategy.max_entries_per_day:
+                    # #511: LIVE-ONLY pre-entry gates — trade cooldown, max-entries-per-day,
+                    # and the 30-min-to-close no-entry window. None of the three has a
+                    # backtest equivalent, so they are folded behind backtest-faithful mode
+                    # in the pure helper _live_only_entry_block (default OFF → every gate
+                    # fires exactly as before). The caller owns the _dbg_* counters and the
+                    # `continue` so the gate logic stays side-effect-free and unit-testable.
+                    _live_block = self._live_only_entry_block(
+                        strategy,
+                        now_utc=datetime.utcnow(),
+                        now_et=datetime.now(ZoneInfo("America/New_York")),
+                    )
+                    if _live_block == "cooldown":
+                        _dbg_cooldown_blocked += 1
+                        continue
+                    if _live_block == "max_entries_per_day":
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = "max_entries_per_day"
                         continue
-
-                    # V4.1.9: Close window — no new entries within 30 min of session end.
-                    # Reduces session flatten losses from late entries that never hit TP/SL.
-                    if strategy.session and strategy.session.is_active():
-                        _et = ZoneInfo("America/New_York")
-                        _now_et = datetime.now(_et)
-                        _sess_end = strategy.session.end_time or time(16, 0)
-                        _mins_to_close = (
-                            _sess_end.hour * 60 + _sess_end.minute
-                        ) - (_now_et.hour * 60 + _now_et.minute)
-                        if 0 < _mins_to_close <= 30 and strategy.current_position == 0:
-                            _dbg_session_blocked += 1
-                            continue
+                    if _live_block == "close_window":
+                        _dbg_session_blocked += 1
+                        continue
 
                     # Generate signal.
                     # IMPORTANT: Do NOT name this local variable `signal` — that
