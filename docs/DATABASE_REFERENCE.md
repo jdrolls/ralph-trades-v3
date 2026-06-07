@@ -848,8 +848,16 @@ single-writer, refuses `>max_rows` (cap 10), per-row verify gate, audited via th
   "grandfathered seat toggled false→true re-enters live unverified indefinitely" hole.
 - **Forced-verification path** `begin_grandfather_verification(ids[], max_rows, actor)`: deliberately
   walks named grandfathered seats offline onto `execution_status='verifying'` (same advisory lock + cap
-  as promote; refuses unscoped; refuses any seat with an open `live_positions` row — gotcha #83), so the
-  P2 scorer can take them to `execution_verified`, after which `promote_live_strategy` re-enables them.
+  as promote; refuses unscoped; refuses any seat with an open `live_positions` row — gotcha #83, re-asserted
+  in the per-row UPDATE predicate to close the count→write TOCTOU), so the P2 scorer can take them to
+  `execution_verified`, after which `promote_live_strategy` re-enables them. **One-way offline step:** a
+  walked seat is `role='live', is_enabled=false, verifying`; re-enabling it requires BOTH axes (its winner
+  `edge_validated` AND `execution_verified`), same as any P1 promotion.
+
+> **`execution_verified_at` lifecycle:** the `live_strategies_verified_at_chk` CHECK requires the timestamp
+> be non-NULL *while* `execution_status='execution_verified'`; it is deliberately NOT cleared when the seat
+> later demotes (it reads as "last verified at"). A grandfathered continuation may not change its
+> `winner_id`/`sim_account_id` (the exemption is for *that* seat+strategy only); a swap must re-verify.
 
 **Deploy posture:** additive + idempotent; flag defaults FALSE so applying the migration is a
 no-op on the running fleet (no outage). Currently-live rows are marked `grandfathered`
@@ -860,4 +868,4 @@ no-op on the running fleet (no outage). Currently-live rows are marked `grandfat
 **Migrations:** `scripts/migrate_2026-06-06_ft_verification_pipeline.sql` (#485 P0) +
 `scripts/migrate_2026-06-07_ft_p1_hardening.sql` (#492 P1 hardening)
 **Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
-**Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 36 checks)
+**Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 45 checks)

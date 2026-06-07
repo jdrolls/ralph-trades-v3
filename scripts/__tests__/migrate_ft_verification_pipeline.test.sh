@@ -635,6 +635,188 @@ END $$;
 SQL
 ok "#492-1 — begin_grandfather_verification takes a grandfathered seat offline onto execution_status=verifying"
 
+# mint_gf <sim_account_id> <winner_id> → mints a fresh grandfathered+live+enabled seat with the
+# given sim_account_id (look it up afterwards by that sim_account_id). A grandfathered seat cannot
+# be minted under enforcement (INSERT-grandfathered is rejected, and no UPDATE may transition INTO
+# grandfathered), so we briefly drop the flag — the guard is a pure pass-through while
+# invariant_enforced=false — insert, then restore enforcement.
+mint_gf() {
+  psql_db -q >/dev/null <<MGF
+UPDATE ft_pipeline_config SET invariant_enforced=false WHERE id=true;
+INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+  VALUES ('$2',$1,'live',true,'grandfathered');
+UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;
+MGF
+}
+W1='11111111-1111-1111-1111-111111111111'
+# a deliberately UNVALIDATED winner (edge_status='discovered') for the winner-swap leak test
+psql_db -q >/dev/null <<'SQL'
+INSERT INTO winners(id,name,created_at,edge_status) VALUES ('33333333-3333-3333-3333-333333333333','W3-discovered',now(),'discovered');
+SQL
+
+# ── #492-2: CHECK legal-pass — verified+at and failed+reason COMMIT (CHECK not inverted/too-strict) ──
+psql_db >/dev/null <<'SQL' || die "#492 — CHECK legal-pass"
+DO $$
+DECLARE a int; b int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',620,'bench',false,'pending') RETURNING id INTO a;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=a;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=a; -- must commit
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',621,'bench',false,'pending') RETURNING id INTO b;
+  UPDATE live_strategies SET execution_status='exec_failed', fail_reason='legit reason' WHERE id=b; -- must commit
+  IF (SELECT execution_status FROM live_strategies WHERE id=a) <> 'execution_verified'
+     OR (SELECT execution_status FROM live_strategies WHERE id=b) <> 'exec_failed' THEN
+    RAISE EXCEPTION 'legal-pass: CHECKs wrongly rejected a verified+at / failed+reason row';
+  END IF;
+END $$;
+SQL
+ok "#492-2 — CHECKs allow the legal case (execution_verified+at, exec_failed+reason commit)"
+
+# ── #492-1 (Forge #1 CRITICAL): grandfathered continuation REJECTS a winner_id swap to an unvalidated winner ──
+mint_gf 630 "$W1"
+psql_db >/dev/null <<'SQL' || die "#492 — winner-swap leak"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    -- seat 630 was minted with a VALID winner; swapping it to W3 (discovered) on a continuation
+    -- must NOT be honored by the exemption (the leak Forge proved).
+    UPDATE live_strategies SET winner_id='33333333-3333-3333-3333-333333333333'
+     WHERE sim_account_id=630 AND execution_status='grandfathered';
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%UNCHANGED winner_id%' AND SQLERRM NOT LIKE '%CONTINUATION%' THEN
+      RAISE EXCEPTION 'wrong error (expected winner-pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered continuation accepted a winner_id swap to an unvalidated winner'; END IF;
+  -- the seat must still hold its ORIGINAL valid winner (the swap was rejected, not partially applied)
+  IF (SELECT winner_id FROM live_strategies WHERE sim_account_id=630) <> '11111111-1111-1111-1111-111111111111' THEN
+    RAISE EXCEPTION 'winner_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#492-1 — grandfathered continuation rejects a winner_id swap to an unvalidated winner (Forge #1 leak closed)"
+
+# ── #492-1: walk a LIVE+ENABLED grandfathered seat offline (exercises the true is_enabled true->false transition) ──
+mint_gf 631 "$W1"
+psql_db >/dev/null <<'SQL' || die "#492 — walk live seat offline"
+DO $$
+DECLARE r record; n int := 0; gid int;
+BEGIN
+  SELECT id INTO gid FROM live_strategies WHERE sim_account_id=631;
+  IF (SELECT is_enabled FROM live_strategies WHERE id=gid) <> true THEN RAISE EXCEPTION 'setup: seat not live+enabled'; END IF;
+  FOR r IN SELECT * FROM begin_grandfather_verification(ARRAY[gid], 10, 'walklive') LOOP
+    n := n + 1; IF NOT r.started THEN RAISE EXCEPTION 'walk did not start: %', r.reason; END IF;
+  END LOOP;
+  IF n <> 1 THEN RAISE EXCEPTION 'expected 1 walked row, got %', n; END IF;
+  IF (SELECT execution_status FROM live_strategies WHERE id=gid) <> 'verifying'
+     OR (SELECT is_enabled FROM live_strategies WHERE id=gid) <> false THEN
+    RAISE EXCEPTION 'live+enabled seat not walked offline to verifying';
+  END IF;
+END $$;
+SQL
+ok "#492-1 — begin_grandfather_verification walks a LIVE+ENABLED grandfathered seat offline (true->false transition)"
+
+# ── #492-6: begin_grandfather_verification SKIPS a non-grandfathered seat (no error, started=false) ──
+psql_db >/dev/null <<'SQL' || die "#492 — forced-verify non-grandfathered skip"
+DO $$
+DECLARE r record; bid int; started_seen boolean := true;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',632,'bench',false,'pending') RETURNING id INTO bid;
+  FOR r IN SELECT * FROM begin_grandfather_verification(ARRAY[bid], 10, 'skip') LOOP
+    started_seen := r.started;
+    IF r.reason NOT LIKE '%only grandfathered seats are walked%' THEN
+      RAISE EXCEPTION 'wrong skip reason: %', r.reason;
+    END IF;
+  END LOOP;
+  IF started_seen THEN RAISE EXCEPTION 'non-grandfathered seat was NOT skipped'; END IF;
+  IF (SELECT execution_status FROM live_strategies WHERE id=bid) <> 'pending' THEN
+    RAISE EXCEPTION 'non-grandfathered seat was mutated';
+  END IF;
+END $$;
+SQL
+ok "#492-6 — begin_grandfather_verification skips a non-grandfathered seat (started=false, no mutation)"
+
+# ── #492-6: begin_grandfather_verification refuses a >cap batch ──
+for i in $(seq 1 11); do mint_gf $((640+i)) "$W1"; done
+psql_db >/dev/null <<'SQL' || die "#492 — forced-verify cap"
+DO $$
+DECLARE caught boolean := false; ids int[];
+BEGIN
+  SELECT array_agg(id) INTO ids FROM live_strategies WHERE sim_account_id BETWEEN 641 AND 651 AND execution_status='grandfathered';
+  IF array_length(ids,1) <> 11 THEN RAISE EXCEPTION 'setup: expected 11 grandfathered, got %', array_length(ids,1); END IF;
+  BEGIN
+    PERFORM * FROM begin_grandfather_verification(ids, 10, 'cap');
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%exceeds cap of 10%' THEN RAISE EXCEPTION 'wrong error (expected cap): %', SQLERRM; END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'forced-verify did NOT refuse a >cap batch'; END IF;
+END $$;
+SQL
+ok "#492-6 — begin_grandfather_verification refuses a batch exceeding the hard cap (10)"
+
+# ── #492-1: fresh INSERT of live+enabled+grandfathered under the REWRITTEN guard is rejected ──
+psql_db >/dev/null <<'SQL' || die "#492 — fresh grandfathered INSERT (rewritten guard)"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+     VALUES ('11111111-1111-1111-1111-111111111111',660,'live',true,'grandfathered'); -- no OLD ⇒ not a continuation
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%CONTINUATION%' THEN RAISE EXCEPTION 'wrong error (expected continuation gate): %', SQLERRM; END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'rewritten guard did NOT reject a fresh self-grandfathered INSERT'; END IF;
+END $$;
+SQL
+ok "#492-1 — rewritten guard rejects a fresh live+grandfathered INSERT (continuation requires OLD live+enabled)"
+
+# ── #492-1: ttl_days<=0 is the never-expire escape hatch (even with cutover stamped in the past) ──
+mint_gf 661 "$W1"
+psql_db >/dev/null <<'SQL' || die "#492 — ttl<=0 never-expire"
+UPDATE ft_pipeline_config SET grandfather_cutover_at = now() - interval '500 days', grandfather_ttl_days = 0 WHERE id=true;
+DO $$
+DECLARE gid int;
+BEGIN
+  SELECT id INTO gid FROM live_strategies WHERE sim_account_id=661;
+  UPDATE live_strategies SET updated_at=now() WHERE id=gid; -- ttl=0 ⇒ never-expire ⇒ continuation passes
+  IF (SELECT role FROM live_strategies WHERE id=gid) <> 'live' THEN RAISE EXCEPTION 'ttl=0 never-expire continuation was gated'; END IF;
+END $$;
+UPDATE ft_pipeline_config SET grandfather_cutover_at = NULL, grandfather_ttl_days = 60 WHERE id=true; -- restore
+SQL
+ok "#492-1 — grandfather_ttl_days<=0 never-expires (escape hatch), even past the cutover window"
+
+# ── #492-3 (Forge #3): deleting the config row must NOT revive an expired grandfather exemption ──
+mint_gf 662 "$W1"
+psql_db >/dev/null <<'SQL' || die "#492 — config-missing fail-closed"
+UPDATE ft_pipeline_config SET grandfather_cutover_at = now() - interval '90 days', grandfather_ttl_days = 60 WHERE id=true; -- expired
+DO $$
+DECLARE caught boolean := false; gid int;
+BEGIN
+  SELECT id INTO gid FROM live_strategies WHERE sim_account_id=662;
+  DELETE FROM ft_pipeline_config WHERE id=true;  -- abnormal: config row gone
+  BEGIN
+    UPDATE live_strategies SET updated_at=now() WHERE id=gid; -- expired exemption + missing config ⇒ must reject
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%EXPIRED%' AND SQLERRM NOT LIKE '%CONTINUATION%' THEN
+      RAISE EXCEPTION 'wrong error (expected fail-closed expiry): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'FAIL-OPEN: deleting config revived an expired grandfather exemption'; END IF;
+END $$;
+-- restore the config row for the remaining tests
+INSERT INTO ft_pipeline_config(id,invariant_enforced,grandfather_ttl_days) VALUES (true,true,60)
+  ON CONFLICT (id) DO UPDATE SET invariant_enforced=true, grandfather_cutover_at=NULL, grandfather_ttl_days=60;
+SQL
+ok "#492-3 — a missing config row treats grandfather exemptions as EXPIRED (no fail-open revival)"
+
 # ── #492-5: promote cap boundary — p_max_rows=0 refused ──
 psql_db >/dev/null <<'SQL' || die "#492 — promote p_max_rows=0"
 DO $$
@@ -680,9 +862,10 @@ SQL
 ok "#492-5 — promote hard_cap=10 overrides a requested p_max_rows=50 (11 rows in scope refused)"
 
 # ── #492-4: concurrent-promote serialization (2-session race via advisory lock) ──
-# Two simultaneous promote calls each hold the same advisory xact lock + pg_sleep(2). If they
-# ran in parallel the pair would finish in ~2s; serialized by the lock they finish in ~4s.
-# We assert the wall-clock proves serialization AND that both eligible seats got promoted once.
+# Two simultaneous promote calls each hold the same advisory xact lock + pg_sleep(3). Serialized
+# by the lock the pair finishes in ~6s; if the lock did NOT serialize them they would overlap and
+# finish in ~3s. Threshold >=5s leaves a wide margin against docker-exec jitter while cleanly
+# separating serialized (~6s) from parallel (~3s). Also asserts both eligible seats promoted.
 psql_db >/dev/null <<'SQL' || die "#492 — concurrent setup"
 INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
  VALUES ('11111111-1111-1111-1111-111111111111',801,'bench',false,'verifying');
@@ -693,21 +876,46 @@ UPDATE live_strategies SET execution_status='execution_verified', execution_veri
 SQL
 RACE_START=$(date +%s)
 ( docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -c \
-   "BEGIN; SELECT promote_live_strategy(ARRAY[(SELECT id FROM live_strategies WHERE sim_account_id=801)],NULL,5,'raceA'); SELECT pg_sleep(2); COMMIT;" >/dev/null 2>&1 ) &
+   "BEGIN; SELECT promote_live_strategy(ARRAY[(SELECT id FROM live_strategies WHERE sim_account_id=801)],NULL,5,'raceA'); SELECT pg_sleep(3); COMMIT;" >/dev/null 2>&1 ) &
 P1=$!
 ( docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 -c \
-   "BEGIN; SELECT promote_live_strategy(ARRAY[(SELECT id FROM live_strategies WHERE sim_account_id=802)],NULL,5,'raceB'); SELECT pg_sleep(2); COMMIT;" >/dev/null 2>&1 ) &
+   "BEGIN; SELECT promote_live_strategy(ARRAY[(SELECT id FROM live_strategies WHERE sim_account_id=802)],NULL,5,'raceB'); SELECT pg_sleep(3); COMMIT;" >/dev/null 2>&1 ) &
 P2=$!
 wait $P1; wait $P2
 RACE_ELAPSED=$(( $(date +%s) - RACE_START ))
-[ "$RACE_ELAPSED" -ge 3 ] || die "#492 — concurrent promotes did NOT serialize (elapsed ${RACE_ELAPSED}s; expected >=3s for two lock-serialized 2s txns)"
+[ "$RACE_ELAPSED" -ge 5 ] || die "#492 — concurrent promotes did NOT serialize (elapsed ${RACE_ELAPSED}s; expected >=5s for two lock-serialized 3s txns, ~3s if parallel)"
 PROMOTED=$(docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -d "$DB" -tAc \
   "SELECT count(*) FROM live_strategies WHERE sim_account_id IN (801,802) AND role='live' AND is_enabled=true")
 [ "$PROMOTED" = "2" ] || die "#492 — expected both raced seats promoted exactly once (got role=live count=$PROMOTED)"
-ok "#492-4 — two concurrent promote_live_strategy calls serialize on the advisory lock (${RACE_ELAPSED}s) and both seats promote once"
+ok "#492-4 — two concurrent promote_live_strategy calls serialize on the advisory lock (${RACE_ELAPSED}s, parallel would be ~3s) and both seats promote"
 
 # ── #492-5: post-cutover re-run idempotency — hardening migration re-applies clean with flag ON ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$HARD_MIG" >/dev/null 2>&1 || die "#492 — post-cutover re-run of hardening migration failed"
 ok "#492-5 — hardening migration re-runs clean post-cutover (invariant_enforced=true)"
+
+# ── #492-3: the winner_id FK orphan pre-check RAISEs LOUDLY (never silently skips) — separate DB ──
+# A pre-existing orphan winner_id must BLOCK the migration with a diagnosable message (the
+# migration's headline "probe + RAISE, never NOT VALID" guarantee). Proven on a fresh DB seeded
+# with an orphan before the hardening migration runs.
+ORPHDB=ft492_orphan
+docker exec -e PGPASSWORD="$PW" "$CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $ORPHDB" >/dev/null || die "#492 — createdb orphan"
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$ORPHDB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL' || die "#492 — orphan schema/seed"
+CREATE TABLE winners (id uuid PRIMARY KEY, name varchar, created_at timestamp without time zone NOT NULL DEFAULT now(), status text);
+CREATE TABLE live_strategies (id serial PRIMARY KEY, winner_id uuid, sim_account_id integer, role varchar, is_enabled boolean NOT NULL DEFAULT false, updated_at timestamp without time zone DEFAULT now());
+CREATE TABLE forward_test_bench (id serial PRIMARY KEY, winner_id uuid, backtest_training_end_date date);
+CREATE TABLE live_positions (id serial PRIMARY KEY, live_strategy_id integer, closed_at timestamp without time zone);
+INSERT INTO winners(id,name) VALUES ('11111111-1111-1111-1111-111111111111','W1');
+-- a valid row AND an ORPHAN row (winner_id has no matching winners.id)
+INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled) VALUES
+ ('11111111-1111-1111-1111-111111111111',101,'bench',false),
+ ('99999999-9999-9999-9999-999999999999',102,'bench',false);
+SQL
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$ORPHDB" -v ON_ERROR_STOP=1 < "$AUDIT_MIG" >/dev/null 2>&1 || die "#492 — orphan: audit migration"
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$ORPHDB" -v ON_ERROR_STOP=1 < "$MIG" >/dev/null 2>&1 || die "#492 — orphan: #485 migration"
+ORPH_OUT=$(docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$ORPHDB" -v ON_ERROR_STOP=1 < "$HARD_MIG" 2>&1)
+ORPH_RC=$?
+[ "$ORPH_RC" -ne 0 ] || die "#492 — orphan pre-check did NOT fail the migration (orphan winner_id was silently allowed)"
+echo "$ORPH_OUT" | grep -q "orphan winner_id" || die "#492 — migration failed but NOT with the orphan-winner_id message: $ORPH_OUT"
+ok "#492-3 — winner_id FK orphan pre-check RAISEs loudly and BLOCKS the migration (never silent NOT VALID)"
 
 echo "═══ ALL $PASS CHECKS PASSED ═══"

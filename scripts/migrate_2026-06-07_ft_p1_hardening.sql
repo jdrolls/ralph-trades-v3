@@ -74,12 +74,18 @@ UPDATE live_strategies
 -- ─────────────────────────────────────────────────────────────────────────
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'live_strategies_verified_at_chk') THEN
+    -- conrelid-scoped guards (Forge #5): match on the constraint's OWNING relation, not the
+    -- global conname, so a same-named constraint on another table can't make us skip the add.
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'live_strategies_verified_at_chk'
+                      AND conrelid = 'live_strategies'::regclass) THEN
         ALTER TABLE live_strategies
             ADD CONSTRAINT live_strategies_verified_at_chk
             CHECK (execution_status <> 'execution_verified' OR execution_verified_at IS NOT NULL);
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'live_strategies_fail_reason_chk') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'live_strategies_fail_reason_chk'
+                      AND conrelid = 'live_strategies'::regclass) THEN
         ALTER TABLE live_strategies
             ADD CONSTRAINT live_strategies_fail_reason_chk
             CHECK (execution_status <> 'exec_failed' OR fail_reason IS NOT NULL);
@@ -99,7 +105,9 @@ DECLARE
     n_orphan INT;
     sample   TEXT;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'live_strategies_winner_id_fkey') THEN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'live_strategies_winner_id_fkey'
+                      AND conrelid = 'live_strategies'::regclass) THEN
         SELECT COUNT(*),
                COALESCE(string_agg(DISTINCT ls.id::text, ',' ORDER BY ls.id::text), '')
           INTO n_orphan, sample
@@ -127,6 +135,19 @@ END $$;
 ALTER TABLE ft_pipeline_config
     ADD COLUMN IF NOT EXISTS grandfather_ttl_days INTEGER NOT NULL DEFAULT 60;
 
+-- Bound the TTL (Forge #4): an unbounded value would overflow make_interval(days => N) and
+-- could outage a routine continuation. 0..36500 (≈100 yrs); 0 = never-expire escape hatch.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conname = 'ft_pipeline_config_grandfather_ttl_days_chk'
+                      AND conrelid = 'ft_pipeline_config'::regclass) THEN
+        ALTER TABLE ft_pipeline_config
+            ADD CONSTRAINT ft_pipeline_config_grandfather_ttl_days_chk
+            CHECK (grandfather_ttl_days BETWEEN 0 AND 36500);
+    END IF;
+END $$;
+
 -- ─────────────────────────────────────────────────────────────────────────
 -- 5. Verification guard rewrite — grandfather exemption = CONTINUATION + unexpired.
 -- ─────────────────────────────────────────────────────────────────────────
@@ -146,6 +167,7 @@ DECLARE
     enforced     BOOLEAN;
     cutover_at   TIMESTAMP WITHOUT TIME ZONE;
     ttl_days     INTEGER;
+    cfg_missing  BOOLEAN := FALSE;
     w_edge       VARCHAR;
     legal        BOOLEAN;
     gf_continuation BOOLEAN;
@@ -155,13 +177,16 @@ BEGIN
       INTO enforced, cutover_at, ttl_days
       FROM ft_pipeline_config WHERE id = TRUE;
     IF NOT FOUND THEN
-        -- Money-gate FAIL-CLOSED (unchanged from #485): a missing config row is abnormal;
-        -- err toward ENFORCING, which is outage-free (existing grandfathered + verified
-        -- seats still pass; only an illegal unverified→live write is blocked).
-        RAISE WARNING 'FT-pipeline: ft_pipeline_config row missing — failing CLOSED (enforcing invariant)';
+        -- Money-gate FAIL-CLOSED: a missing config row is abnormal; err toward ENFORCING.
+        -- (Forge #3) We must NOT treat the grandfather exemption as "never-expire" here — that
+        -- would let DELETE-ing the config row REVIVE an already-expired exemption (fail-OPEN for
+        -- expired grandfather continuations). cfg_missing forces grandfather exemptions to be
+        -- treated as EXPIRED below; the verified+edge_validated path is unaffected.
+        RAISE WARNING 'FT-pipeline: ft_pipeline_config row missing — failing CLOSED (enforcing invariant, grandfather exemptions treated EXPIRED)';
         enforced := TRUE;
-        cutover_at := NULL;   -- unknown cutover ⇒ treat exemption as still valid (no surprise expiry)
-        ttl_days := 0;        -- 0 ⇒ never-expire under the fail-closed default
+        cfg_missing := TRUE;
+        cutover_at := NULL;
+        ttl_days := 0;
     END IF;
 
     IF NOT enforced THEN
@@ -190,22 +215,30 @@ BEGIN
     IF NEW.role = 'live' AND NEW.is_enabled = TRUE THEN
         IF NEW.execution_status = 'grandfathered' THEN
             -- CONTINUATION check: only an UPDATE of a seat that was ALREADY live+enabled
-            -- (not a re-enable, not a fresh INSERT) may ride the grandfather exemption.
+            -- (not a re-enable, not a fresh INSERT) may ride the grandfather exemption — AND
+            -- (Forge #1) its identity must be UNCHANGED. Without pinning winner_id, a grandfathered
+            -- continuation could swap to an unvalidated winner (a live seat trading an unverified
+            -- strategy); the verified branch re-checks edge_status but the grandfather branch does
+            -- not, so the seat's winner_id (and sim_account_id) must not move on a continuation.
             gf_continuation := (TG_OP = 'UPDATE'
                                 AND OLD.role = 'live'
                                 AND OLD.is_enabled = TRUE
-                                AND OLD.execution_status = 'grandfathered');
-            -- TTL check: unexpired when cutover not yet stamped, or TTL disabled (<=0),
-            -- or we are still within the cutover_at + ttl window.
-            gf_unexpired := (cutover_at IS NULL
-                             OR ttl_days IS NULL
-                             OR ttl_days <= 0
-                             OR NOW() <= cutover_at + make_interval(days => ttl_days));
+                                AND OLD.execution_status = 'grandfathered'
+                                AND NEW.winner_id      IS NOT DISTINCT FROM OLD.winner_id
+                                AND NEW.sim_account_id IS NOT DISTINCT FROM OLD.sim_account_id);
+            -- TTL check: unexpired when cutover not yet stamped, or TTL disabled (<=0), or still
+            -- within the cutover_at + ttl window — but NEVER when the config row is missing
+            -- (cfg_missing, Forge #3) so a deleted config can't un-expire a lapsed exemption.
+            gf_unexpired := (NOT cfg_missing
+                             AND (cutover_at IS NULL
+                                  OR ttl_days IS NULL
+                                  OR ttl_days <= 0
+                                  OR NOW() <= cutover_at + make_interval(days => ttl_days)));
             IF gf_continuation AND gf_unexpired THEN
                 NULL;   -- honored: routine UPDATE of an unexpired pre-existing live seat
             ELSIF NOT gf_continuation THEN
                 RAISE EXCEPTION
-                    'FT-pipeline invariant: grandfathered exemption is honored only as a CONTINUATION of an already-live+enabled seat (live_strategies.id=%): a re-enable (is_enabled false->true) or fresh INSERT must reach execution_verified (edge_validated winner) first — run begin_grandfather_verification() to walk it onto the real path',
+                    'FT-pipeline invariant: grandfathered exemption is honored only as a CONTINUATION of an already-live+enabled seat with UNCHANGED winner_id/sim_account_id (live_strategies.id=%): a re-enable (is_enabled false->true), a fresh INSERT, or a winner/seat swap must reach execution_verified (edge_validated winner) first — run begin_grandfather_verification() to walk it onto the real path',
                     NEW.id;
             ELSE
                 RAISE EXCEPTION
@@ -312,16 +345,24 @@ BEGIN
         ELSE
             -- Take offline + onto the verifying path (grandfathered→verifying is a legal
             -- transition; is_enabled=false so the cross-product invariant is not engaged).
+            -- (Forge #2) RE-ASSERT the no-open-position guard INSIDE the UPDATE predicate: the
+            -- batch-level check above is TOCTOU (a position can open between count and write, and
+            -- the advisory lock does not serialize the position-open path). In READ COMMITTED the
+            -- predicate re-reads at write time, so a newly-committed open position skips the row
+            -- rather than stranding it disabled.
             UPDATE live_strategies
                SET is_enabled = FALSE, execution_status = 'verifying', updated_at = NOW()
              WHERE live_strategies.id = rec.ls_id
-               AND live_strategies.execution_status = 'grandfathered';
+               AND live_strategies.execution_status = 'grandfathered'
+               AND NOT EXISTS (SELECT 1 FROM live_positions lp
+                                WHERE lp.live_strategy_id = live_strategies.id
+                                  AND lp.closed_at IS NULL);
             IF FOUND THEN
                 id := rec.ls_id; started := TRUE;
                 reason := COALESCE('walked to verifying by ' || NULLIF(p_actor, ''), 'walked to verifying');
             ELSE
                 id := rec.ls_id; started := FALSE;
-                reason := 'skipped: state changed concurrently (no longer grandfathered at write time)';
+                reason := 'skipped: state changed concurrently (no longer grandfathered, or a position opened, at write time)';
             END IF;
             RETURN NEXT;
         END IF;
@@ -342,12 +383,15 @@ DECLARE
     n_fn      INT;
 BEGIN
     SELECT COUNT(*) INTO n_chk FROM pg_constraint
-     WHERE conname IN ('live_strategies_verified_at_chk', 'live_strategies_fail_reason_chk');
+     WHERE conname IN ('live_strategies_verified_at_chk', 'live_strategies_fail_reason_chk')
+       AND conrelid = 'live_strategies'::regclass;
     IF n_chk <> 2 THEN
         RAISE EXCEPTION '#492 hardening FAILED — expected 2 CHECK constraints, found %', n_chk;
     END IF;
 
-    SELECT COUNT(*) INTO n_fk FROM pg_constraint WHERE conname = 'live_strategies_winner_id_fkey';
+    SELECT COUNT(*) INTO n_fk FROM pg_constraint
+     WHERE conname = 'live_strategies_winner_id_fkey'
+       AND conrelid = 'live_strategies'::regclass;
     IF n_fk <> 1 THEN
         RAISE EXCEPTION '#492 hardening FAILED — winner_id FK not installed (found %)', n_fk;
     END IF;
