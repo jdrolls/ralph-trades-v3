@@ -364,5 +364,92 @@ def test_load_seats_strategy_id_path_unchanged():
     assert "role" not in sql and "sim_accounts" not in sql, sql
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# No-ground-truth defer (issue #503)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# #503: a bench seat whose live_positions have no matched nt_executions yields zero
+# live round-trips. The backtest still produces trades; before this fix every one
+# became an unmatched-BT T0 (accumulate_window) -> decide_execution_verdict
+# quarantined on t0>0. That mass-quarantines a fill-matching coverage gap (42 bench
+# seats on dora) as if it were a fatal execution divergence. The contract is: no
+# ground truth -> DEFER ('verifying'), never quarantine. verify_seat now loads ground
+# truth FIRST and short-circuits to a benign defer before the backtest runs.
+
+
+class _EmptyRoundtripDB:
+    """execute() always returns zero rows — models a seat with no matched nt_executions."""
+
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, stmt, params=None):
+        self.calls.append((str(stmt), params or {}))
+        return _FakeResult(rowcount=1, rows=[])
+
+
+def _seat(**overrides):
+    seat = {
+        "id": 5,
+        "execution_status": "verifying",
+        "winner_id": 1,
+        "contract_size": 1,
+        "strategy_type_id": 1,
+        "instrument_id": 1,
+        "parameters": {},
+    }
+    seat.update(overrides)
+    return seat
+
+
+class _ArgsDry(_Args):
+    dry_run = True
+
+
+def test_verify_seat_no_ground_truth_defers_not_quarantine():
+    # The reported cohort: live_positions exist but no matched nt_executions -> the
+    # roundtrip query returns []. verify_seat must DEFER ('verifying') with a benign
+    # (non-error) reason and t0=0 — never quarantine — and must short-circuit BEFORE the
+    # backtest (proven by is_error_defer being False: a reached-but-failed backtest would
+    # set is_error_defer True via the outer except).
+    db = _EmptyRoundtripDB()
+    result = xv.verify_seat(db, _seat(), _ArgsDry(), slippage_eta=None)
+    assert result["status"] == "verifying", result
+    assert result["t0"] == 0
+    assert result["is_error_defer"] is False
+    assert "ground-truth" in result["reason"] or "coverage gap" in result["reason"], result["reason"]
+
+
+def test_verify_seat_no_ground_truth_short_circuits_before_backtest():
+    # Defense against the dead-code / wasted-backtest concern: the only DB call made for a
+    # no-ground-truth seat is the nt_executions roundtrip load (dry_run suppresses the
+    # persist UPDATE). If the backtest had run, far more would have happened.
+    db = _EmptyRoundtripDB()
+    xv.verify_seat(db, _seat(id=9), _ArgsDry(), slippage_eta=None)
+    assert len(db.calls) == 1, f"expected only the roundtrip load, got {len(db.calls)} calls"
+    # Assert on the real params dict, NOT the rendered SQL string: a sibling test
+    # (test_live_risk) mocks sqlalchemy at import time, so under cross-file collection
+    # `text(...)` is a MagicMock and str(stmt) would not contain 'nt_executions'. The
+    # params dict is passed by _load_live_roundtrips and is pollution-immune; the
+    # roundtrip load is the only query in this path keyed by sid+start.
+    assert db.calls[0][1].get("sid") == 9, db.calls[0][1]
+    assert "start" in db.calls[0][1], db.calls[0][1]
+
+
+def test_no_ground_truth_path_distinct_from_real_t0_quarantine():
+    # Sibling guarantee (preserves "a T0 never rides through"): the verdict logic STILL
+    # quarantines a real per-trade T0 when ground truth EXISTS. This is the "fills exist and
+    # diverge" branch the issue contrasts against the no-ground-truth defer — unchanged by
+    # the fix. A wrong-action matched pair (ground truth present) must quarantine.
+    bt, live = _pair("Buy", "Sell", 100.0, 101.0, 100.0, 101.0)
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), [(bt, live)], [100, 101])], 4, 0.25, 180, True)
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+        acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 1, 0.90, 1, 1,
+    )
+    assert acc["matched"] == 1
+    assert status == "quarantined", reason
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
