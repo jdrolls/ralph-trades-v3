@@ -183,10 +183,18 @@ def test_cand_qty_parsing():
     assert lk._cand_qty({"quantity": "bad"}) is None    # unparseable -> None
 
 
-def test_assemble_single_nearest_when_no_quantity():
-    # No quantities anywhere -> pre-#508 fallback: single NEAREST fill only.
+def test_assemble_single_nearest_when_no_quantity_and_single_contract():
+    # No quantities anywhere AND leg_size==1 -> pre-#508 fallback: single NEAREST fill (the
+    # bench 1-contract case). The pure-logic #505 tests (no quantity, 1-lot) take this path.
     elig = [(1.0, 11, None), (3.0, 12, None)]
-    assert lk._assemble_leg_fills(elig, leg_size=2) == [11]
+    assert lk._assemble_leg_fills(elig, leg_size=1) == [11]
+
+
+def test_assemble_no_quantity_multilot_defers():
+    # No quantities AND leg_size>1 -> cannot assemble a multi-lot leg without quantities -> DEFER
+    # (PR #510 review: single-nearest here would link 1 fill for a >1-lot leg = partial leg).
+    elig = [(1.0, 11, None), (3.0, 12, None)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == []
 
 
 def test_assemble_multifill_exact_reconcile():
@@ -207,17 +215,28 @@ def test_assemble_multifill_overshoot_defers():
     assert lk._assemble_leg_fills(elig, leg_size=2) == []
 
 
-def test_assemble_multifill_mixed_qty_exact():
-    # leg_size=3 = 2 + 1 (nearest-first). A would-overshoot fill in between is skipped.
-    elig = [(1.0, 11, 2), (2.0, 12, 9), (3.0, 13, 1)]
-    assert lk._assemble_leg_fills(elig, leg_size=3) == [11, 13]
+def test_assemble_multifill_three_fills_exact_links_all():
+    # leg_size=3 filled as 1+1+1, all in-window, sum==3 -> link ALL three, unambiguously.
+    elig = [(1.0, 11, 1), (2.0, 12, 1), (3.0, 13, 1)]
+    assert lk._assemble_leg_fills(elig, leg_size=3) == [11, 12, 13]
 
 
-def test_assemble_one_missing_quantity_falls_back_to_single_nearest():
-    # If ANY eligible fill lacks a usable quantity, the whole leg falls back to single-nearest
-    # (mixing reconciled and unreconciled quantities would be unsound).
+def test_assemble_extra_quantity_in_window_defers():
+    # A neighbor round-trip's same-side fill sits in-window, so the eligible quantities sum to
+    # MORE than leg_size -> ambiguous which subset is THIS leg -> DEFER (PR #510 review: never
+    # greedily pick a subset, which could link a wrong fill and corrupt the round-trip price).
+    elig = [(1.0, 11, 2), (2.0, 12, 9), (3.0, 13, 1)]   # sum 12 != leg_size 3
+    assert lk._assemble_leg_fills(elig, leg_size=3) == []
+
+
+def test_assemble_mixed_known_and_null_quantity_defers():
+    # Forge CRITICAL (PR #510): a multi-lot leg with mixed known/NULL quantities must DEFER,
+    # NOT fall back to single-nearest (that would link 1 fill for a >1-lot leg = partial leg
+    # -> wrong weighted round-trip price -> corrupt T0/T1/T2 verdict).
     elig = [(1.0, 11, 1), (2.0, 12, None)]
-    assert lk._assemble_leg_fills(elig, leg_size=2) == [11]
+    assert lk._assemble_leg_fills(elig, leg_size=3) == []
+    # leg_size==1 with a mixed set is also ambiguous (a NULL-qty fill could be the leg) -> DEFER.
+    assert lk._assemble_leg_fills([(1.0, 11, 1), (2.0, 12, None)], leg_size=1) == []
 
 
 def test_plan_multifill_links_both_fills():
@@ -453,6 +472,43 @@ def test_verify_linkage_fails_when_fixable_residual():
     cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
     db = _FakeDB([pos], anchors, [cand])
     assert lk.verify_linkage(db, _Args(apply=True)) is False
+
+
+def test_verify_linkage_uses_quantity_parity_with_apply():
+    # PR #510 parity fix: verify_linkage MUST build cand_dicts WITH quantity, exactly like run().
+    # A leg_size=1 position whose only candidate is an over-sized (qty=5) fill is correctly
+    # DEFERRED by run() (sum 5 != 1). If verify dropped quantity it would see qty=None ->
+    # all-None+leg_size==1 -> single-nearest -> count it residual_fixable -> a FALSE nightly
+    # FAILED alarm. With parity, verify also DEFERS -> no residual -> True.
+    pos, anchors = _mk_short_pos_missing_close()        # quantity=-1, leg_size=1
+    cand = _Row(id=700, side="Long", price=100.0, quantity=5, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 0                    # run DEFERS the oversized fill
+    assert lk.verify_linkage(db, _Args(apply=True)) is True   # verify agrees (no false alarm)
+
+
+def test_run_skips_position_with_null_anchor_fields():
+    # Defensive skip (run line ~328): an anchor fill with NULL account/instrument cannot derive
+    # the candidate window -> the position is skipped, not crashed.
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=30, quantity=-1, opened_at=O, closed_at=C)
+    anchor = _Row(id=930, account=None, instrument=None, side="Short", nt_time=O)   # null fields
+    cand = _Row(id=703, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], {30: [anchor]}, [cand])
+    res = lk.run(db, _Args(apply=True))                 # must not raise
+    assert res["applied_links"] == 0
+    assert cand["_matched"] is None
+
+
+def test_verify_linkage_returns_false_on_db_error():
+    # verify_linkage is fail-safe: any exception -> False (so a DB hiccup FAILEDs loudly rather
+    # than silently passing the audit).
+    _require_real_sqlalchemy()
+    class _BoomDB:
+        def execute(self, *a, **k):
+            raise RuntimeError("simulated DB connection drop")
+    assert lk.verify_linkage(_BoomDB(), _Args(apply=True)) is False
 
 
 if __name__ == "__main__":

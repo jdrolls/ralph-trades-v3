@@ -103,30 +103,37 @@ def _assemble_leg_fills(eligible, leg_size):
               unconsumed, within MAX_LEG_DELTA_SECS, and sorted nearest-first.
     leg_size: abs(position.quantity) — the contract count this leg must total.
 
-    Quantity-match: when EVERY eligible fill carries a usable quantity (the production path —
-    nt_executions.quantity is populated), accumulate nearest-first WITHOUT exceeding leg_size
-    and accept ONLY an EXACT match, linking ALL fills of a multi-lot leg filled in >1 execution.
-    A partial (acc < leg_size) or any over-shoot set is REJECTED (return []) -> the leg stays
-    unlinked -> the round-trip stays uncomputable -> DEFER. This never links a wrong-quantity
-    subset that would skew `_weighted` and corrupt the T0/T1/T2 verdict (PR #506 review note 2).
+    The rule is UNAMBIGUOUS by construction — it never greedily guesses a subset (PR #510
+    review: greedy nearest-first could silently pick a wrong subset when a neighbor fill is
+    in-window). Cases, in order:
 
-    Fallback: if any eligible fill lacks a usable quantity, link the single NEAREST fill — the
-    pre-#508 behavior (bench is mostly 1-contract; the pure-logic tests exercise this path)."""
+      1. NO eligible fill carries a usable quantity (the pure-logic / NULL-column case):
+         link the single nearest fill ONLY if leg_size == 1 (one fill IS the leg); a multi-lot
+         leg with no reliable quantities cannot be assembled -> DEFER.
+      2. SOME but not all eligible fills carry a quantity (mixed known/NULL): ambiguous — a
+         single-nearest fallback here would link ONE fill for a multi-lot leg (a partial leg
+         -> wrong weighted price; PR #510 Forge CRITICAL). DEFER.
+      3. EVERY eligible fill carries a quantity (the production path — nt_executions.quantity
+         is populated): the eligible set is already same-side and within MAX_LEG_DELTA_SECS of
+         the leg's expected time, so when their quantities sum EXACTLY to leg_size they ALL
+         compose the leg unambiguously -> link all. Otherwise (sum > leg_size means an extra
+         neighbor-round-trip fill is in-window; sum < leg_size means the leg is incompletely
+         filled) there is no unambiguous assembly -> DEFER.
+
+    DEFER (return []) leaves the round-trip uncomputable and never links a wrong-quantity
+    subset that would skew execution_verify._weighted and corrupt the T0/T1/T2 verdict."""
     if not eligible:
         return []
+    if all(q is None for (_d, _i, q) in eligible):
+        # No reliable quantities. Single-nearest is safe only for a 1-contract leg.
+        return [eligible[0][1]] if leg_size == 1 else []
     if any(q is None for (_d, _i, q) in eligible):
-        return [eligible[0][1]]  # no reliable quantities -> single nearest (pre-#508)
-    chosen = []
-    acc = 0
-    for _delta, cid, q in eligible:
-        if acc + q > leg_size:
-            continue  # this fill would overshoot the leg -> not part of it
-        chosen.append(cid)
-        acc += q
-        if acc == leg_size:
-            return chosen
-    # Could not reconcile the leg's fills to exactly leg_size contracts -> fail-safe: link
-    # nothing (DEFER), never a partial leg.
+        # Mixed known/unknown quantities -> cannot reconcile safely -> DEFER (never partial-link).
+        return []
+    total = sum(q for (_d, _i, q) in eligible)
+    if total == leg_size:
+        return [cid for (_d, cid, _q) in eligible]  # all eligible compose the leg, unambiguously
+    # Extra (neighbor) or incomplete leg -> no unambiguous assembly -> DEFER.
     return []
 
 
@@ -413,7 +420,8 @@ def verify_linkage(db, args) -> bool:
             pos = {"quantity": _row_get(prow, "quantity"), "opened_at": opened_at, "closed_at": closed_at}
             linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
             cand_dicts = [
-                {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time")}
+                {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
+                 "quantity": _row_get(c, "quantity")}
                 for c in candidates
             ]
             if plan_links_for_position(pos, linked_dicts, cand_dicts, consumed):

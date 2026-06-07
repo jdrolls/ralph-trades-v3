@@ -165,5 +165,35 @@ def test_enrich_row_never_raises_on_sparse_row():
     assert "blocker" in rec
 
 
+def test_render_stdout_buckets_and_edge_status():
+    rows = [
+        _seat(3, "exec_failed", instrument="GC", fail_reason="T0 fatal: basis"),
+        _seat(2, "pending", instrument="ES", matched=18, regimes=1),
+        _seat(1, "execution_verified", instrument="MNQ", edge_status="edge_validated"),
+        _seat(4, "execution_verified", instrument="NQ", edge_status="discovered"),  # else branch of ternary
+        _seat(5, "grandfathered", instrument="SI", role="live"),
+    ]
+    out = ff.render_stdout(ff.build_funnel(rows, 20, 1))
+    assert "[failed" in out and "T0: T0 fatal: basis" in out
+    assert "[pending" in out and "need 2 more matched trades" in out
+    assert "verified-idle (edge_validated)" in out          # promotable verified
+    assert "verified-idle (edge=discovered)" in out         # the ternary else branch
+    assert "[grandfathered" in out
+
+
+def test_funnel_json_roundtrips():
+    # The --json branch emits json.dumps(funnel, default=str); the dashboard data-source
+    # contract must round-trip (datetimes/None coerced by default=str).
+    import json
+    rows = [_seat(3, "exec_failed", fail_reason="T0"), _seat(2, "pending", matched=5),
+            _seat(1, "execution_verified", verified_at="2026-06-05T00:00:00")]
+    funnel = ff.build_funnel(rows, 20, 1)
+    parsed = json.loads(json.dumps(funnel, default=str))
+    assert parsed["counts"]["total"] == 3
+    assert parsed["counts"]["failed"] == 1
+    assert {r["bucket"] for r in parsed["rows"]} == {"failed", "pending", "verified"}
+    assert parsed["rows"][0]["bucket"] == "failed"          # ranking preserved through JSON
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
