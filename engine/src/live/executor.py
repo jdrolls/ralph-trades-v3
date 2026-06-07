@@ -310,6 +310,14 @@ class LiveStrategy:
     # Defaults to 0.0 so the max_drawdown breaker is unchanged when absent.
     historical_pnl: float = 0.0
 
+    # #516: profit-target dollar amount for the linked prop_farm_accounts row,
+    # populated ONLY when that row's status='eval'. A non-None value is the
+    # eval-seat sentinel for the real-time eval-take: it both carries the target
+    # AND means "this is an eval seat." None for funded/pa/bench seats means the
+    # eval-take never fires.
+    real_profit_target: Optional[float] = None
+    real_eval_account_id: Optional[int] = None
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -412,6 +420,10 @@ class StrategyExecutor:
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
+        # #516: strategies for which the real-time eval-take has already fired
+        # this process. Blocks re-flatten / double-mark on the next tick before
+        # the 60s hot-reload drops the now-disabled row.
+        self._eval_pass_pending: set[int] = set()
 
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
@@ -527,6 +539,19 @@ class StrategyExecutor:
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
                            real_bal.balance_updated_at AS real_balance_updated_at,
+                           -- #516: profit target and account id surfaced ONLY
+                           -- for status='eval' rows. NULL for every other
+                           -- status so real_profit_target acts as the eval-seat
+                           -- sentinel in the real-time eval-take. If a sim
+                           -- master has both eval and funded rows, the existing
+                           -- #387 single-most-at-risk LATERAL choice still
+                           -- decides which account is represented here.
+                           CASE WHEN real_bal.status = 'eval'
+                                THEN real_bal.profit_target_amount
+                                ELSE NULL END AS real_profit_target,
+                           CASE WHEN real_bal.status = 'eval'
+                                THEN real_bal.id
+                                ELSE NULL END AS real_eval_account_id,
                            -- #388: carried cumulative P&L so a strategy-switch / data-refresh
                            -- reset of live_strategies.total_pnl does not erase drawdown.
                            COALESCE(ls.historical_pnl, 0) AS historical_pnl
@@ -559,9 +584,10 @@ class StrategyExecutor:
                         -- the account closest to its trailing floor wins. NULLs
                         -- in balance/hwm sort last so a fully-populated row is
                         -- always preferred when one exists.
-                        SELECT pfa.current_balance, pfa.high_water_mark,
+                        SELECT pfa.id, pfa.current_balance, pfa.high_water_mark,
                                pfa.account_size, pfa.firm, pfa.drawdown_type,
-                               pfa.balance_updated_at
+                               pfa.balance_updated_at, pfa.profit_target_amount,
+                               pfa.status
                         FROM prop_farm_accounts pfa
                         WHERE pfa.sim_account_id = sa.id
                           AND pfa.status IN (
@@ -703,6 +729,18 @@ class StrategyExecutor:
                 real_balance_updated_at=row.real_balance_updated_at,
                 # #388: carried cumulative P&L (defaults to 0).
                 historical_pnl=float(row.historical_pnl or 0),
+                # #516: eval profit target/account id (None unless the linked
+                # prop_farm_accounts row selected by #387 is status='eval').
+                real_profit_target=(
+                    float(row.real_profit_target)
+                    if row.real_profit_target is not None
+                    else None
+                ),
+                real_eval_account_id=(
+                    int(row.real_eval_account_id)
+                    if row.real_eval_account_id is not None
+                    else None
+                ),
             )
 
             if strat.follower_accounts:
@@ -3488,6 +3526,208 @@ class StrategyExecutor:
                 still_open_after=still_open,
             )
         return False
+
+    def _eval_profit_target_reached(
+        self,
+        strategy: LiveStrategy,
+        *,
+        now: datetime,
+        buffer: float,
+    ) -> bool:
+        """Return True when an eval account's fresh live net-liq reaches target."""
+        if strategy.id in self._eval_pass_pending:
+            return False
+
+        real_profit_target: Optional[float] = strategy.real_profit_target
+        real_balance: Optional[float] = strategy.real_balance
+        unrealized_pnl: Optional[float] = strategy.unrealized_pnl
+        real_account_size: Optional[float] = strategy.real_account_size
+        if (
+            real_profit_target is None
+            or real_balance is None
+            or unrealized_pnl is None
+            or real_account_size is None
+        ):
+            return False
+
+        try:
+            if _compute_real_balance_stale(strategy.real_balance_updated_at, now):
+                return False
+        except Exception as exc:  # noqa: BLE001 - fail safe on money-path freshness
+            log.error(
+                "eval_profit_take_staleness_compute_failed: strategy_id=%d ts=%r err=%s",
+                strategy.id, strategy.real_balance_updated_at, exc,
+            )
+            return False
+
+        net_liq = real_balance + unrealized_pnl
+        target_balance = real_account_size + real_profit_target + buffer
+        return net_liq >= target_balance
+
+    async def _take_eval_profit(
+        self,
+        strategy: LiveStrategy,
+        ct_instrument: str,
+    ) -> None:
+        """Flatten an eval winner, then mark eval_passed only after confirmed flat."""
+        self._eval_pass_pending.add(strategy.id)
+        self.risk.disable_strategy(strategy.id)
+
+        from sqlalchemy import text
+        from sqlalchemy.exc import SQLAlchemyError
+        from src.config import get_settings
+
+        # Mirrors MARK_EVAL_PASSED_QUERY / DISABLE_STRATEGY_QUERY in
+        # src/jobs/eval_threshold_monitor.py. Kept local to avoid importing the
+        # cron module and its job/broker dependencies into executor import.
+        mark_eval_passed_query = text(
+            """
+            UPDATE prop_farm_accounts
+               SET status = 'eval_passed',
+                   eval_pass_date = CURRENT_DATE,
+                   current_balance = :new_balance,
+                   balance_updated_at = NOW(),
+                   high_water_mark = GREATEST(COALESCE(high_water_mark, 0), :new_balance),
+                   updated_at = NOW()
+             WHERE id = :account_id
+               AND status = 'eval'
+            """
+        )
+        disable_strategy_query = text(
+            """
+            UPDATE live_strategies
+               SET is_enabled = false,
+                   updated_at = NOW()
+             WHERE id = :strategy_id
+            """
+        )
+
+        settings = get_settings()
+        real_balance: Optional[float] = strategy.real_balance
+        unrealized_pnl: Optional[float] = strategy.unrealized_pnl
+        real_account_size: Optional[float] = strategy.real_account_size
+        real_profit_target: Optional[float] = strategy.real_profit_target
+        real_eval_account_id: Optional[int] = strategy.real_eval_account_id
+        if (
+            real_balance is None
+            or unrealized_pnl is None
+            or real_account_size is None
+            or real_profit_target is None
+            or real_eval_account_id is None
+        ):
+            log.error(
+                "eval_profit_take_missing_fields: strategy_id=%d account_id=%s "
+                "balance=%s unrealized=%s account_size=%s target=%s",
+                strategy.id, real_eval_account_id, real_balance, unrealized_pnl,
+                real_account_size, real_profit_target,
+            )
+            return
+
+        # Best available post-flatten balance estimate. The next
+        # update_prop_farm_balances run reconciles this to true settled cash.
+        new_balance = real_balance + unrealized_pnl
+        target_balance = (
+            real_account_size + real_profit_target + settings.ralph_eval_pass_buffer
+        )
+
+        log.warning(
+            "eval_profit_take_triggered: strategy_id=%d account_id=%d "
+            "net_liq=%.2f target_balance=%.2f instrument=%s",
+            strategy.id, real_eval_account_id, new_balance, target_balance,
+            ct_instrument,
+        )
+
+        self._flatten_pending.add(strategy.id)
+        try:
+            if self.broker == "crosstrade":
+                flatten_success = await self._flatten_with_verify(strategy, ct_instrument)
+            else:
+                await self.trader.flatten_position(
+                    strategy.tradovate_account_id, strategy.contract_id
+                )
+                flatten_success = True
+
+            if flatten_success:
+                bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+                exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
+                if exit_price > 0:
+                    self._close_position(strategy, exit_price)
+                strategy.current_position = 0
+                strategy._last_entry_bar_time = None
+                self._save_strategy_state(strategy)
+
+                try:
+                    with get_db() as db:
+                        mark_result = db.execute(
+                            mark_eval_passed_query,
+                            {
+                                "account_id": real_eval_account_id,
+                                "new_balance": round(new_balance, 2),
+                            },
+                        )
+                        mark_rowcount = mark_result.rowcount
+                        if mark_rowcount != 1:
+                            log.error(
+                                "eval_profit_take_mark_rowcount_mismatch: "
+                                "strategy_id=%d account_id=%d rowcount=%s "
+                                "net_liq=%.2f",
+                                strategy.id, real_eval_account_id,
+                                mark_rowcount, new_balance,
+                            )
+                            if _should_alert_for_strategy(strategy):
+                                await self._send_telegram(
+                                    "<b>Ralph Eval Take Mark Mismatch</b>\n\n"
+                                    f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                                    f"Account: {strategy.broker_account_name}\n"
+                                    f"Prop account id: {real_eval_account_id}\n"
+                                    f"Rowcount: {mark_rowcount}\n"
+                                    "Flatten is confirmed, but eval_passed was not marked."
+                                )
+                            return
+                        db.execute(
+                            disable_strategy_query, {"strategy_id": strategy.id}
+                        )
+                except SQLAlchemyError as exc:
+                    log.error(
+                        "eval_profit_take_mark_failed: strategy_id=%d "
+                        "account_id=%d net_liq=%.2f error=%s",
+                        strategy.id, real_eval_account_id, new_balance, str(exc),
+                    )
+                    if _should_alert_for_strategy(strategy):
+                        await self._send_telegram(
+                            "<b>Ralph Eval Take DB Failure</b>\n\n"
+                            f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                            f"Account: {strategy.broker_account_name}\n"
+                            f"Prop account id: {real_eval_account_id}\n"
+                            f"Net-liq estimate: ${new_balance:,.2f}\n"
+                            "Flatten is confirmed, but DB mark/disable rolled back."
+                        )
+                    return
+
+                log.warning(
+                    "eval_profit_take_marked_passed: strategy_id=%d "
+                    "account_id=%d net_liq=%.2f target_balance=%.2f",
+                    strategy.id, real_eval_account_id, new_balance, target_balance,
+                )
+                if _should_alert_for_strategy(strategy):
+                    await self._send_telegram(
+                        "<b>Ralph Eval Profit Target Taken</b>\n\n"
+                        f"Strategy: {strategy.winner_name} (id={strategy.id})\n"
+                        f"Account: {strategy.broker_account_name}\n"
+                        f"Prop account id: {real_eval_account_id}\n"
+                        f"Net-liq estimate: ${new_balance:,.2f}\n"
+                        f"Target+buffer: ${target_balance:,.2f}\n"
+                        "Position flattened, strategy disabled, eval marked passed."
+                    )
+            else:
+                log.error(
+                    "eval_profit_take_flatten_failed: strategy_id=%d instrument=%s - ORPHANED POSITION",
+                    strategy.id, ct_instrument,
+                )
+                self._quarantine_orphan(strategy, ct_instrument)
+                await self._notify_flatten_failure(strategy, ct_instrument)
+        finally:
+            self._flatten_pending.discard(strategy.id)
 
     def _hydrate_recovery_tasks_on_startup(self) -> None:
         """V4.1.37 hardening (PR #228 review, CRITICAL #1): re-spawn recovery
@@ -6702,6 +6942,22 @@ class StrategyExecutor:
                 to_dispatch: list[tuple[LiveStrategy, dict]] = []
 
                 for strategy in self.strategies:
+                    # #516: real-time eval profit-target take. Fires BEFORE the
+                    # session/risk gates: when an EVAL account's live net-liq
+                    # crosses target+buffer and the balance is fresh, flatten
+                    # the open position to realize the win, then disable and
+                    # mark eval_passed. The eval_threshold_monitor cron remains
+                    # the settled-cash backstop.
+                    from src.config import get_settings
+                    if strategy.current_position != 0 and self._eval_profit_target_reached(
+                        strategy,
+                        now=datetime.utcnow(),
+                        buffer=get_settings().ralph_eval_pass_buffer,
+                    ):
+                        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                        await self._take_eval_profit(strategy, ct_instrument)
+                        continue
+
                     # Check session
                     if strategy.session and not strategy.session.can_enter():
                         # V4.1.6: Use snapshot to decide flatten, not wall clock
