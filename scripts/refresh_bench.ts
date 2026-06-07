@@ -2732,17 +2732,54 @@ async function enrollAutoBumpCandidates(
 ): Promise<void> {
   if (waiting.length === 0) return;
   const candidatePool = await loadAutoBumpCandidatePool(sql, opts);
+
+  // Issue #498 — apply the SAME per-firm diversity caps that enrollFirm enforces
+  // via pickDiversifiedCandidates. The auto-bump flywheel previously routed straight
+  // to tryEnrollOne with no cap check, so it could re-collapse a firm's bench onto a
+  // single instrument / strategy-type — the exact issue-#374 regression the diversified
+  // picker exists to prevent. We resolve each waiting winner to its Candidate (which
+  // carries the firm), group by firm, then let the picker reject cap-exceeding and
+  // duplicate winners before enrolling. Planner priority order is preserved because the
+  // per-firm list keeps insertion order and the picker walks candidates in that order.
+  const targetByFirm = new Map<string, number>();
+  for (const cfg of await loadConfig(sql, opts.firm)) {
+    targetByFirm.set(cfg.firm, opts.maxBenchPerFirm ?? cfg.target_bench_size);
+  }
+
+  const byFirm = new Map<string, Candidate[]>();
   for (const selected of waiting) {
-    try {
-      const cand = candidatePool.get(selected.winnerId);
-      if (!cand) {
-        summary.rowErrors.push(`auto_bump enroll skip ${selected.winnerId}: not in candidate pool`);
-        continue;
+    const cand = candidatePool.get(selected.winnerId);
+    if (!cand) {
+      summary.rowErrors.push(`auto_bump enroll skip ${selected.winnerId}: not in candidate pool`);
+      continue;
+    }
+    const list = byFirm.get(cand.firm);
+    if (list) list.push(cand);
+    else byFirm.set(cand.firm, [cand]);
+  }
+
+  // Shared across firms so a winner can't be picked for two firms in one batch
+  // (defense-in-depth — loadAutoBumpCandidatePool already maps each winner to a single
+  // firm, so this is a no-op in the common case, but it mirrors enrollFirm's contract).
+  const crossFirm = new Set<string>();
+
+  for (const [firm, firmCands] of byFirm) {
+    const snap = await loadCurrentBenchDiversity(sql, firm);
+    // Fall back to the candidate count if a config row is missing so a config gap never
+    // silently drives the cap toward 0 (which would reject every candidate). Caps still
+    // floor at 1 inside pickDiversifiedCandidates.
+    const targetBenchSize = targetByFirm.get(firm) ?? firmCands.length;
+    const pick = pickDiversifiedCandidates(firmCands, snap, firmCands.length, targetBenchSize, crossFirm);
+    for (const rej of pick.rejected) {
+      summary.rowErrors.push(`auto_bump enroll skip ${rej.winner_id}: diversity_${rej.reason} (firm=${firm})`);
+    }
+    for (const cand of pick.picked) {
+      try {
+        const res = await tryEnrollOne(sql, opts, cand, cand.firm, 'eval');
+        summary.enrollments.push(res);
+      } catch (e) {
+        pushRowError(summary, `auto_bump enroll winner_id=${cand.winner_id}`, e);
       }
-      const res = await tryEnrollOne(sql, opts, cand, cand.firm, 'eval');
-      summary.enrollments.push(res);
-    } catch (e) {
-      pushRowError(summary, `auto_bump enroll winner_id=${selected.winnerId}`, e);
     }
   }
 }
