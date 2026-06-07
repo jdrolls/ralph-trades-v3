@@ -595,6 +595,17 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
     # for genuine errors (SFH-1: the old default=True false-fired the alarm on sparse cohorts).
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
+    # If the primary _persist failed mid-way (e.g. _guard raised after the pending->verifying
+    # UPDATE but before the main UPDATE), the session holds this seat's orphan partial write.
+    # Under per-seat commit the session only ever holds the CURRENT seat's uncommitted work,
+    # so roll back to clear any partial before writing the clean defer state — otherwise main's
+    # per-seat commit would persist the orphan. No-op on the common benign-defer paths (no
+    # prior write). Skipped under dry-run (nothing was written). See Forge MED, issue #512.
+    if db is not None and not getattr(args, "dry_run", False):
+        try:
+            db.rollback()
+        except Exception:
+            pass
     try:
         _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0, reason, args.dry_run)
     except Exception as exc:
@@ -929,7 +940,7 @@ def main(argv=None):
     if engine_dir not in sys.path:
         sys.path.insert(0, engine_dir)
 
-    from src.database.connection import get_db
+    from src.database.connection import SyncSessionLocal
 
     ev = _import_edge_validate()
     slippage_eta = ev._conservative_slippage_eta()
@@ -940,7 +951,15 @@ def main(argv=None):
           f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} dry_run={args.dry_run}")
 
     results = []
-    with get_db() as db:
+    commit_failures = 0
+    # Own the session explicitly instead of get_db(). get_db() commits on normal context
+    # exit (connection.py), which would (a) re-introduce an implicit batch commit on top of
+    # the per-seat commits and (b) raise OUT of the `with` block if connectivity drops at
+    # context exit — reporting the whole run FAILED even though every per-seat verdict is
+    # already durable. This scorer manages its own commit boundaries so a `timeout 3600`
+    # SIGTERM (or crash) mid-loop keeps the verdicts already committed. See issue #512.
+    db = SyncSessionLocal()
+    try:
         seats = _load_seats(db, args)
         total = len(seats)
         print(f"loaded {total} seat(s)")
@@ -955,43 +974,60 @@ def main(argv=None):
                 f"coverage={result.get('coverage', 0.0):.3f} "
                 f"regimes={result['regimes']} reason={result['reason']}"
             )
-            # Commit per-seat so partial progress survives a mid-loop timeout. The cron
-            # wrapper caps the run at `timeout 3600`; a single commit-after-the-loop loses
-            # EVERY verdict written that run if the loop crosses the cap (resume = redo from
-            # scratch). Each verify_seat write goes through _persist's scoped single-row
-            # UPDATE(s), so a per-seat commit is atomic and safe — and a seat that stays
-            # pending/verifying (never committed) is simply re-scored next run. On a commit
-            # failure (e.g. a session left in a failed state by a caught DB error inside
-            # verify_seat), roll back THIS seat and keep going so one bad seat can't abort the
-            # whole batch; the seat keeps its prior status and resumes next run. See issue #512.
+            # Commit per-seat so partial progress survives a mid-loop timeout / crash. Each
+            # verify_seat write goes through _persist's scoped single-row UPDATE(s), so a
+            # per-seat commit is atomic; a seat that never commits simply re-scores next run.
             if not args.dry_run:
                 try:
                     db.commit()
+                    result["committed"] = True
                 except Exception as exc:
+                    # A commit failure means THIS seat's verdict did NOT persist. Roll back so
+                    # the session is usable for the next seat, mark + count it, and escalate
+                    # below — a SWALLOWED commit failure must never let the run report a healthy
+                    # ✅ COMPLETED while persisting nothing on a real-money promotion gate.
                     db.rollback()
+                    commit_failures += 1
+                    result["committed"] = False
                     print(
                         f"⚠ execution_verify: per-seat commit failed for seat {result['id']} "
-                        f"— rolled back, seat keeps prior status and resumes next run: {exc}"
+                        f"— rolled back, verdict NOT persisted, seat resumes next run: {exc}"
                     )
+    finally:
+        db.close()
 
     total = len(results)
-    verified = sum(1 for r in results if r["status"] == "execution_verified")
-    failed = sum(1 for r in results if r["status"] == "exec_failed")
-    quarantined = sum(1 for r in results if r["status"] == "quarantined")
-    verifying = sum(1 for r in results if r["status"] == "verifying")
+    # Count only verdicts that actually COMMITTED. A non-dry-run seat whose commit failed did
+    # not persist, so it must not inflate the verified/funnel counts (Forge CRITICAL). Dry-run
+    # seats carry no 'committed' key and default True — the dry-run SUMMARY is informational.
+    def _committed(r):
+        return r.get("committed", True)
+
+    verified = sum(1 for r in results if r["status"] == "execution_verified" and _committed(r))
+    failed = sum(1 for r in results if r["status"] == "exec_failed" and _committed(r))
+    quarantined = sum(1 for r in results if r["status"] == "quarantined" and _committed(r))
+    verifying = sum(1 for r in results if r["status"] == "verifying" and _committed(r))
     error_defers = sum(1 for r in results if r.get("is_error_defer"))
 
     print("SUMMARY")
-    print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers}")
+    print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers} commit_failures={commit_failures}")
     # A zero-seat run is a silent no-op without this WARN: the cohort is now tightly
-    # scoped to role='bench' pending/verifying seats, so an empty result (no candidates,
-    # or a mis-scoped/mis-cased cohort) would otherwise complete "healthy" with no
-    # signal in the #497 cron funnel. Surface it distinctly so the funnel shows it.
+    # scoped to enabled role='bench' pending/verifying seats, so an empty result (no
+    # candidates, or a mis-scoped/mis-cased cohort) would otherwise complete "healthy"
+    # with no signal in the #497 cron funnel. Surface it distinctly so the funnel shows it.
     if total == 0:
-        print("WARN: execution_verify loaded 0 seats — no role='bench' pending/verifying candidates (no-op run; verify cohort if unexpected)")
+        print("WARN: execution_verify loaded 0 seats — no enabled role='bench' pending/verifying candidates (no-op run; verify cohort if unexpected)")
     if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
         print(f"ALARM: systemic execution verification error-defer fraction {error_defers / total:.3f} exceeds {ERROR_DEFER_ALARM_FRACTION:.3f}")
+    # Any per-seat commit failure is a systemic signal: those verdicts were NOT persisted, so
+    # the run must NOT read as a healthy ✅ COMPLETED. Emit the canonical ALARM token the cron
+    # wrapper greps ('ALARM: systemic execution verification') AND return non-zero so the
+    # wrapper's EXIT_CODE path reports FAILED. See issue #512 + the silent-failure review.
+    if commit_failures:
+        print(f"ALARM: systemic execution verification commit failures: {commit_failures}/{total} seat commit(s) failed — those verdicts were NOT persisted")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

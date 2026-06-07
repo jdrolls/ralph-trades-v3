@@ -916,15 +916,22 @@ def test_verify_seat_partial_regime_bars_proceeds(monkeypatch, real_pandas):
 #
 # #512: main() committed once AFTER the loop, so a `timeout 3600` kill mid-loop (or a
 # crash) rolled back EVERY verdict written that run — "resume" meant redo from scratch.
-# main() now commits per seat; a timeout keeps the verdicts already landed and only the
-# in-flight seat is re-scored next run. These tests drive main() with the heavy deps
-# (get_db / edge_validate / _load_seats / verify_seat) stubbed so we can count commits.
+# main() now owns an explicit SyncSessionLocal() session and commits per seat; a timeout
+# keeps the verdicts already landed and only the in-flight seat is re-scored next run.
+# A swallowed commit failure must NOT report a healthy run while persisting nothing, so a
+# commit failure (a) excludes the seat from the committed counts, (b) prints the canonical
+# ALARM token the cron wrapper greps, and (c) makes main() return non-zero. These tests
+# drive main() with the heavy deps (SyncSessionLocal / edge_validate / _load_seats /
+# verify_seat) stubbed so we can count commits and assert the escalation. The fake session
+# has NO commit-on-close, mirroring the explicit-session production path exactly (so the
+# commit count is production-faithful — no hidden trailing commit).
 
 
 class _CommitCountingDB:
     def __init__(self, fail_on_seat_ids=()):
         self.commits = 0
         self.rollbacks = 0
+        self.closed = False
         self._fail = set(fail_on_seat_ids)
         self.last_seat = None  # set by the verify_seat stub before each commit
 
@@ -936,24 +943,16 @@ class _CommitCountingDB:
     def rollback(self):
         self.rollbacks += 1
 
-
-class _DBCtx:
-    def __init__(self, db):
-        self._db = db
-
-    def __enter__(self):
-        return self._db
-
-    def __exit__(self, *exc):
-        return False
+    def close(self):
+        self.closed = True
 
 
-def _install_main_stubs(monkeypatch, db, seat_ids):
-    # get_db is imported inside main() as `from src.database.connection import get_db`.
-    # Inject a fake module so no real DB connection is opened. monkeypatch.setitem
-    # auto-restores at teardown, so this does NOT pollute sibling tests.
+def _install_main_stubs(monkeypatch, db, seat_ids, status="verifying"):
+    # main() does `from src.database.connection import SyncSessionLocal` then SyncSessionLocal().
+    # Inject a fake module whose factory returns our counting session — no real DB opened.
+    # monkeypatch.setitem auto-restores at teardown, so this does NOT pollute sibling tests.
     fake_conn = types.ModuleType("src.database.connection")
-    fake_conn.get_db = lambda: _DBCtx(db)
+    fake_conn.SyncSessionLocal = lambda: db
     monkeypatch.setitem(sys.modules, "src.database.connection", fake_conn)
 
     class _EV:
@@ -968,7 +967,7 @@ def _install_main_stubs(monkeypatch, db, seat_ids):
         sid = seat["id"]
         fake_db.last_seat = sid  # so _CommitCountingDB.commit() knows which seat
         return {
-            "id": sid, "status": "verifying", "matched": 0, "t0": 0, "t1": 0,
+            "id": sid, "status": status, "matched": 0, "t0": 0, "t1": 0,
             "t2": 0, "regimes": 0, "reason": "stub",
         }
 
@@ -976,33 +975,75 @@ def _install_main_stubs(monkeypatch, db, seat_ids):
 
 
 def test_main_commits_per_seat_not_once(monkeypatch):
-    # ISC-3: one commit per seat, not a single commit after the loop. With N=3 seats and
-    # a clean run, exactly 3 commits land — proving partial progress is persisted as it
-    # is produced (a timeout after seat 2 would keep seats 1 and 2).
+    # ISC-3: one commit per seat, not a single commit after the loop. With N=3 seats and a
+    # clean run, exactly 3 commits land (no hidden +1 trailing/exit commit), the session is
+    # closed, and main() returns 0. A timeout after seat 2 would keep seats 1 and 2.
     db = _CommitCountingDB()
     _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3])
-    xv.main([])
+    rc = xv.main([])
     assert db.commits == 3, f"expected one commit per seat, got {db.commits}"
     assert db.rollbacks == 0
+    assert db.closed is True
+    assert rc == 0
 
 
 def test_main_per_seat_commit_failure_rolls_back_and_continues(monkeypatch):
-    # ISC-3 resilience: a commit failure on one seat (e.g. a session left failed by a
-    # caught DB error) must roll back THAT seat and keep going — one bad seat cannot
-    # abort the whole batch. Seats 1 and 3 commit; seat 2's commit raises -> rollback.
+    # ISC-3 resilience: a commit failure on one seat must roll back THAT seat and keep going
+    # — one bad seat cannot abort the batch — and the run must escalate (return != 0). Seats
+    # 1 and 3 commit; seat 2's commit raises -> rollback.
     db = _CommitCountingDB(fail_on_seat_ids={2})
     _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3])
-    xv.main([])
+    rc = xv.main([])
     assert db.commits == 2, f"good seats must still commit, got {db.commits}"
     assert db.rollbacks == 1, f"the failed seat must roll back once, got {db.rollbacks}"
+    assert rc == 1, "any commit failure must make main() return non-zero so the wrapper reports FAILED"
+
+
+def test_main_last_seat_commit_failure_still_escalates(monkeypatch):
+    # pr-test gap: the LAST seat failing (not a middle seat) must behave identically —
+    # earlier seats persisted, the failed seat rolls back, run escalates.
+    db = _CommitCountingDB(fail_on_seat_ids={3})
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3])
+    rc = xv.main([])
+    assert db.commits == 2 and db.rollbacks == 1
+    assert rc == 1
+
+
+def test_main_commit_failure_excludes_uncommitted_from_verified_and_alarms(monkeypatch, capsys):
+    # Forge CRITICAL: a swallowed commit failure must not let the SUMMARY claim verdicts that
+    # never persisted. With all seats scoring 'execution_verified' but seat 2's commit failing,
+    # the SUMMARY must report verified=2 (NOT 3) + commit_failures=1, print the canonical ALARM
+    # token the wrapper greps, and main() must return non-zero.
+    db = _CommitCountingDB(fail_on_seat_ids={2})
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3], status="execution_verified")
+    rc = xv.main([])
+    out = capsys.readouterr().out
+    assert "verified=2 " in out, f"verified count must exclude the uncommitted seat: {out}"
+    assert "commit_failures=1" in out, out
+    assert "ALARM: systemic execution verification commit failures" in out, "must emit the wrapper-grepped ALARM token"
+    assert rc == 1
+
+
+def test_main_zero_seats_warns_no_alarm(monkeypatch, capsys):
+    # pr-test gap + #513: an empty enabled cohort is the normal "all caught up" state — it must
+    # WARN (visible in the funnel) but NOT alarm or fail, and must not commit anything.
+    db = _CommitCountingDB()
+    _install_main_stubs(monkeypatch, db, seat_ids=[])
+    rc = xv.main([])
+    out = capsys.readouterr().out
+    assert db.commits == 0 and db.rollbacks == 0
+    assert "WARN: execution_verify loaded 0 seats" in out
+    assert "ALARM" not in out
+    assert rc == 0
 
 
 def test_main_dry_run_never_commits(monkeypatch):
-    # ISC-3 anti-regression: --dry-run must not write or commit anything.
+    # ISC-3 anti-regression: --dry-run must not write or commit anything, and returns 0.
     db = _CommitCountingDB()
     _install_main_stubs(monkeypatch, db, seat_ids=[1, 2])
-    xv.main(["--dry-run"])
+    rc = xv.main(["--dry-run"])
     assert db.commits == 0 and db.rollbacks == 0
+    assert rc == 0
 
 
 if __name__ == "__main__":
