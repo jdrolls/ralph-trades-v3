@@ -835,12 +835,29 @@ illegal `execution_status` transitions (e.g. `pending`→`execution_verified` sk
 the single writer for promotions — mandatory scoping (refuses unscoped), `pg_advisory_xact_lock`
 single-writer, refuses `>max_rows` (cap 10), per-row verify gate, audited via the #375 trigger.
 
+**P1 pre-cutover hardening (#492):**
+- **Column CHECKs** (`live_strategies_verified_at_chk`, `live_strategies_fail_reason_chk`): make
+  `execution_verified ⇒ execution_verified_at NOT NULL` and `exec_failed ⇒ fail_reason NOT NULL`
+  true at the column level, independent of the trigger.
+- **`live_strategies.winner_id → winners.id` FK** (`live_strategies_winner_id_fkey`): the split-table
+  join is structurally enforced (added only after probing zero orphans).
+- **Grandfather TTL + re-enable gate**: `ft_pipeline_config.grandfather_ttl_days` (default 60, measured
+  from `grandfather_cutover_at`). The grandfather exemption is honored ONLY as a *continuation* of an
+  already-live+enabled seat AND only while unexpired. A re-enable (`is_enabled` false→true) or an expired
+  exemption must reach `execution_verified` (edge_validated winner) like any other — closing the
+  "grandfathered seat toggled false→true re-enters live unverified indefinitely" hole.
+- **Forced-verification path** `begin_grandfather_verification(ids[], max_rows, actor)`: deliberately
+  walks named grandfathered seats offline onto `execution_status='verifying'` (same advisory lock + cap
+  as promote; refuses unscoped; refuses any seat with an open `live_positions` row — gotcha #83), so the
+  P2 scorer can take them to `execution_verified`, after which `promote_live_strategy` re-enables them.
+
 **Deploy posture:** additive + idempotent; flag defaults FALSE so applying the migration is a
 no-op on the running fleet (no outage). Currently-live rows are marked `grandfathered`
 (explicit, queryable — never silent). Cutover (a later, deliberate op):
 `UPDATE ft_pipeline_config SET invariant_enforced=true`. After applying on dora, refresh
 `scripts/__tests__/fixtures/dora_schema_snapshot.txt`.
 
-**Migration:** `scripts/migrate_2026-06-06_ft_verification_pipeline.sql`
+**Migrations:** `scripts/migrate_2026-06-06_ft_verification_pipeline.sql` (#485 P0) +
+`scripts/migrate_2026-06-07_ft_p1_hardening.sql` (#492 P1 hardening)
 **Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
-**Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 16 checks)
+**Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 36 checks)
