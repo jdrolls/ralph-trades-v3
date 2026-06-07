@@ -375,5 +375,7 @@ describe('applyAutoBumpEvictions — gotcha #83 + MASS_DISABLE_THRESHOLD', () =>
       SELECT COUNT(*)::int AS n FROM live_strategies WHERE id = ANY(${lsIds}::int[]) AND is_enabled = true
     `;
     expect(enabled[0].n).toBe(n);
-  });
+    // Seeds 11 full eviction scenarios (≈55 sequential round-trips) + an 11-row eviction
+    // pass, so it runs past bun's 5s default per-test budget on a remote fixture.
+  }, 30_000);
 });
