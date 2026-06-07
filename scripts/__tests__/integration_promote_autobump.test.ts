@@ -438,4 +438,24 @@ describe('enrollAutoBumpCandidates — issue #498 per-firm diversity caps', () =
     `;
     expect(new Set(benchWinners.map((r) => r.winner_id))).toEqual(new Set([w1, w3]));
   }, 30_000);
+
+  test('strategy-type cap rejects independently of the instrument cap', async () => {
+    // Two winners on DISTINCT instruments (so the instrument cap can't be the rejecter)
+    // but the SAME strategy_type 'orb'. target_bench_size=3 ⇒ strategy_type_cap=ceil(0.25*3)=1.
+    // Proves the strategy-type branch bites on its own — deleting it would enroll both.
+    for (let i = 0; i < 2; i++) await seedSimAccount('st_seat_' + i);
+    const w1 = await seedWinner('st_1', 'edge_validated', TEST_INSTRUMENT, 'orb');
+    const w2 = await seedWinner('st_2', 'edge_validated', TEST_INSTRUMENT2, 'orb');
+    const waiting: WaitingCandidate[] = [
+      waitingFor(w1, TEST_INSTRUMENT, 'orb'),
+      waitingFor(w2, TEST_INSTRUMENT2, 'orb'),
+    ];
+
+    const summary = freshSummary(opts({ firm: TEST_FIRM }));
+    await enrollAutoBumpCandidates(sql, opts({ firm: TEST_FIRM }), summary, waiting, 2);
+
+    const enrolled = summary.enrollments.filter((e) => e.status === 'enrolled').map((e) => e.winner_id);
+    expect(enrolled).toEqual([w1]); // only the first; second hits the strategy-type cap
+    expect(summary.rowErrors.some((e) => e.includes(w2) && e.includes('diversity_strategy_type_cap'))).toBe(true);
+  }, 30_000);
 });
