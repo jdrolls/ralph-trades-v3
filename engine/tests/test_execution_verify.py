@@ -451,5 +451,98 @@ def test_no_ground_truth_path_distinct_from_real_t0_quarantine():
     assert status == "quarantined", reason
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Side-vocabulary normalization (issue #505)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# #505: nt_executions.side is recorded as Long/Short on the prod schema, but the
+# scorer derived a Buy/Sell action from position quantity and filtered fills with a
+# raw `==`. "Long" != "Buy" dropped every fill -> entry & exit both None -> every
+# round-trip uncomputable -> P2 produced zero verdicts. _norm_side collapses both
+# vocabularies onto the buy/sell axis so the open/close legs are actually found.
+
+
+def test_norm_side_collapses_vocabularies():
+    assert xv._norm_side("Long") == "buy"
+    assert xv._norm_side("long") == "buy"
+    assert xv._norm_side("Buy") == "buy"
+    assert xv._norm_side("Short") == "sell"
+    assert xv._norm_side("sell") == "sell"
+    assert xv._norm_side("B") == "buy"
+    assert xv._norm_side("S") == "sell"
+    # unknown / None pass through fail-safe (won't match either leg -> None -> DEFER)
+    assert xv._norm_side(None) == ""
+    assert xv._norm_side("garbage") == "garbage"
+
+
+class _RoundtripDB:
+    """Returns a fixed fill rowset for the _load_live_roundtrips SELECT."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def execute(self, stmt, params=None):
+        return _FakeResult(rows=self._rows)
+
+
+def _fill(position_id, position_quantity, opened_at, closed_at, side, price, qty=1):
+    return {
+        "position_id": position_id,
+        "position_quantity": position_quantity,
+        "opened_at": opened_at,
+        "closed_at": closed_at,
+        "nt_time": opened_at,
+        "side": side,
+        "price": price,
+        "fill_quantity": qty,
+    }
+
+
+def test_load_roundtrips_computable_with_long_short_sides_long_position():
+    # Long position (+1): entry leg recorded "Long" (==buy), exit leg "Short" (==sell).
+    # Before #505 both were dropped (compared to Buy/Sell) -> uncomputable. Now computable.
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [
+        _fill(3158, 1, o, c, "Long", 100.0),
+        _fill(3158, 1, o, c, "Short", 101.0),
+    ]
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["uncomputable"] is False, t
+    assert t["action"] == "Buy"            # action vocab unchanged (consumed by classify_trade_tier)
+    assert t["entry_price"] == 100.0       # open leg = Long
+    assert t["exit_price"] == 101.0        # close leg = Short
+
+
+def test_load_roundtrips_computable_with_long_short_sides_short_position():
+    # Short position (-1): entry leg "Short" (==sell), exit leg "Long" (==buy).
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [
+        _fill(3158, -1, o, c, "Short", 7574.75),
+        _fill(3158, -1, o, c, "Long", 7574.0),
+    ]
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    assert len(trades) == 1
+    t = trades[0]
+    assert t["uncomputable"] is False, t
+    assert t["action"] == "Sell"
+    assert t["entry_price"] == 7574.75     # open leg of a short = Short
+    assert t["exit_price"] == 7574.0       # close leg of a short = Long
+
+
+def test_load_roundtrips_single_leg_still_uncomputable():
+    # Only the close leg linked (the #505 Bug A residue): side-vocab fix alone can't
+    # compute a round-trip -> still uncomputable (correctly DEFERS until the linker runs).
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [_fill(3158, -1, o, c, "Long", 7574.0)]  # only exit leg of a short
+    trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
+    assert len(trades) == 1
+    assert trades[0]["uncomputable"] is True
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

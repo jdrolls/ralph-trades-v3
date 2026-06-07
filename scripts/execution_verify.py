@@ -76,6 +76,25 @@ def _is_finite_number(value):
         return False
 
 
+def _norm_side(side) -> str:
+    """Normalize a fill/action side onto the buy/sell axis (issue #505).
+
+    `nt_executions.side` is recorded as Long/Short (NT vocabulary) on the prod schema,
+    while the scorer derives a Buy/Sell action from the position quantity sign. A long
+    fill IS a buy and a short fill IS a sell, so both vocabularies must collapse to the
+    same axis or the open/close legs never match and every round-trip reads uncomputable.
+    Accepts Buy/Sell directly too, so a future schema change to NT-style Buy/Sell sides
+    keeps working. Unknown values pass through lowercased (still fail-safe: a non
+    buy/sell token simply won't match either leg -> None -> DEFER, never a false pass).
+    """
+    s = str(side).strip().lower() if side is not None else ""
+    if s in ("buy", "long", "b"):
+        return "buy"
+    if s in ("sell", "short", "s"):
+        return "sell"
+    return s
+
+
 def _expected_contract_qty(contract_size) -> int:
     """Resolve a seat's `contract_size` to the integer contract quantity the executor trades.
 
@@ -458,7 +477,13 @@ def _load_live_roundtrips(db, sid, window_start_date):
             total_q = 0
             total_pxq = 0.0
             for fill in fills:
-                if _row_get(fill, "side") != side:
+                # issue #505: nt_executions.side is recorded as Long/Short on this schema
+                # (NT vocabulary), but `side` here is the Buy/Sell action derived from the
+                # position quantity. Compare on the normalized buy/sell axis (Long==Buy,
+                # Short==Sell, and Buy/Sell accepted directly) so the open-leg and close-leg
+                # fills are actually found. Without this every fill was dropped -> entry and
+                # exit prices both None -> every round-trip uncomputable -> no verdict ever.
+                if _norm_side(_row_get(fill, "side")) != _norm_side(side):
                     continue
                 price = _row_get(fill, "price")
                 fill_qty = _row_get(fill, "fill_quantity")
