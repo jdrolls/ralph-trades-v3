@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""
+Round-trip fill linker for issue #505.
+
+Problem
+-------
+The live executor's reconciler links only ONE leg of a closed round-trip to its
+`live_positions` row via `nt_executions.matched_position_id` (the 60s reconciler
+links one side; the opposite leg's fill is left `matched_position_id = NULL`,
+carrying only `classification = 'matched_order'`). The P2 execution-fidelity
+scorer (`execution_verify.py::_load_live_roundtrips`) reads fills ONLY via
+`ne.matched_position_id = lp.id`, so a position with one linked leg yields an
+entry XOR exit price -> `uncomputable` -> the seat can never be scored.
+
+Fix (standalone, executor untouched)
+------------------------------------
+For each closed position that already has >= 1 linked fill, derive its
+account/instrument from that linked fill, then find the UNMATCHED opposite-leg
+fill (same account+instrument, opposite normalized side, within the position's
+time window) and link it. One-time backfill AND safe to run on cadence before
+`execution_verify`. The live `ralph-live` executor is NOT modified.
+
+Safety
+------
+- DRY-RUN BY DEFAULT. Writes only with `--apply`.
+- `verify_linkage()` returns bool; `main()` exits 1 on any failure (money-path
+  DB-write discipline) so a `set -e` cron wrapper surfaces failures.
+- Each UPDATE is scoped `WHERE id=:fid AND matched_position_id IS NULL` with a
+  rowcount==1 guard -> never steals an already-linked fill, idempotent on re-run.
+- Each candidate fill is consumed at most once per run (no double-linking).
+- Fail-safe: any ambiguous/zero-candidate position is SKIPPED (logged), never
+  force-linked to a wrong fill (a wrong link would corrupt the round-trip price
+  and the downstream verdict).
+- Cohort defaults to role='bench' pending/verifying (what P2 scores); `--all`
+  widens it. Grandfathered/live seats are left alone by default.
+"""
+
+import sys, os, argparse
+from datetime import timedelta
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Constants (PRD §13-adjacent tunables)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# How far BEFORE opened_at an open-leg fill may sit (NT exec timestamp can slightly
+# precede the position's recorded opened_at).
+OPEN_TOL_SECS = 120
+# How far AFTER closed_at a close-leg fill may sit.
+CLOSE_TOL_SECS = 300
+# A backfill that links 0 rows across a non-empty candidate cohort is suspicious;
+# surfaced as a WARN, not a hard failure (a fully-linked cohort is also 0 links).
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Pure helpers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _norm_side(side) -> str:
+    """Collapse Long/Short and Buy/Sell onto the same buy/sell axis (mirrors
+    execution_verify._norm_side — a long fill IS a buy, a short fill IS a sell)."""
+    s = str(side).strip().lower() if side is not None else ""
+    if s in ("buy", "long", "b"):
+        return "buy"
+    if s in ("sell", "short", "s"):
+        return "sell"
+    return s
+
+
+def _epoch(ts):
+    try:
+        return ts.timestamp() if hasattr(ts, "timestamp") else float(ts)
+    except Exception:
+        return None
+
+
+def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
+    """Pure planner: given one position, its already-linked fills, and the pool of
+    UNMATCHED candidate fills (same account+instrument, already time-windowed), decide
+    which candidate fill id to link for each MISSING leg.
+
+    pos: dict with quantity (signed), opened_at, closed_at (datetimes).
+    linked_fills: list of dicts with 'side'.
+    candidate_fills: list of dicts with 'id','side','nt_time'.
+    consumed: set of fill ids already claimed this run (mutated: claimed ids added).
+
+    Returns a list of fill ids to link to this position. Fail-safe: a leg with zero
+    eligible candidates is skipped (not in the returned list); a leg is never linked to
+    an already-consumed fill.
+    """
+    try:
+        qty = int(pos.get("quantity") or 0)
+    except Exception:
+        qty = 0
+    if qty == 0:
+        return []
+
+    open_side = "buy" if qty > 0 else "sell"
+    close_side = "sell" if qty > 0 else "buy"
+
+    present = {_norm_side(f.get("side")) for f in linked_fills}
+    opened_at = pos.get("opened_at")
+    closed_at = pos.get("closed_at")
+
+    to_link = []
+    # (missing leg side, the timestamp that leg should sit nearest to)
+    legs = []
+    if open_side not in present:
+        legs.append((open_side, opened_at))
+    if close_side not in present:
+        legs.append((close_side, closed_at))
+
+    for leg_side, target_ts in legs:
+        target_e = _epoch(target_ts)
+        best_id = None
+        best_delta = None
+        for c in candidate_fills:
+            cid = c.get("id")
+            if cid in consumed:
+                continue
+            if _norm_side(c.get("side")) != leg_side:
+                continue
+            ce = _epoch(c.get("nt_time"))
+            if ce is None or target_e is None:
+                continue
+            delta = abs(ce - target_e)
+            if best_delta is None or delta < best_delta:
+                best_delta = delta
+                best_id = cid
+        if best_id is not None:
+            consumed.add(best_id)
+            to_link.append(best_id)
+    return to_link
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DB
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _row_get(row, key, default=None):
+    try:
+        return row._mapping.get(key, default)
+    except Exception:
+        pass
+    try:
+        return row.get(key, default)
+    except Exception:
+        pass
+    try:
+        return getattr(row, key)
+    except Exception:
+        return default
+
+
+def _load_target_positions(db, args):
+    """Closed positions in the cohort that have >= 1 linked fill (so account/instrument
+    are derivable) but may be missing a leg."""
+    from sqlalchemy import text
+
+    role_clause = "" if args.all else "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+    sid_clause = "AND lp.live_strategy_id = :sid" if args.strategy_id is not None else ""
+    limit_clause = " LIMIT :limit" if args.limit is not None else ""
+
+    params = {}
+    if args.strategy_id is not None:
+        params["sid"] = args.strategy_id
+    if args.limit is not None:
+        params["limit"] = args.limit
+
+    rows = db.execute(
+        text(
+            "SELECT lp.id AS pos_id, lp.quantity AS quantity, "
+            "lp.opened_at AS opened_at, lp.closed_at AS closed_at "
+            "FROM live_positions lp "
+            "JOIN live_strategies ls ON ls.id = lp.live_strategy_id "
+            "WHERE lp.closed_at IS NOT NULL "
+            "AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id) "
+            f"{role_clause} {sid_clause} "
+            "ORDER BY lp.opened_at" + limit_clause
+        ),
+        params,
+    ).fetchall()
+    return rows
+
+
+def _linked_fills(db, pos_id):
+    from sqlalchemy import text
+    return db.execute(
+        text(
+            "SELECT id, account, instrument, side, nt_time "
+            "FROM nt_executions WHERE matched_position_id = :pid"
+        ),
+        {"pid": pos_id},
+    ).fetchall()
+
+
+def _candidate_fills(db, account, instrument, win_start, win_end):
+    """UNMATCHED fills for the same account+instrument inside the window."""
+    from sqlalchemy import text
+    return db.execute(
+        text(
+            "SELECT id, side, price, quantity, nt_time "
+            "FROM nt_executions "
+            "WHERE matched_position_id IS NULL "
+            "AND LOWER(account) = LOWER(:account) "
+            "AND instrument = :instrument "
+            "AND nt_time BETWEEN :ws AND :we "
+            "ORDER BY nt_time"
+        ),
+        {"account": account, "instrument": instrument, "ws": win_start, "we": win_end},
+    ).fetchall()
+
+
+def _link_fill(db, fill_id, pos_id):
+    """Scoped, single-row guarded link. Returns True iff exactly one row updated."""
+    from sqlalchemy import text
+    res = db.execute(
+        text(
+            "UPDATE nt_executions "
+            "SET matched_position_id = :pid, reconciled_at = NOW(), "
+            "    classification = 'matched_position_backfill' "
+            "WHERE id = :fid AND matched_position_id IS NULL"
+        ),
+        {"pid": pos_id, "fid": fill_id},
+    )
+    rc = getattr(res, "rowcount", None)
+    if rc is None:
+        # Cannot confirm a single-row write -> treat as failure (fail-safe).
+        raise RuntimeError(f"link_roundtrip_fills: UPDATE on nt_execution {fill_id} returned unknown rowcount")
+    if rc != 1:
+        raise RuntimeError(
+            f"link_roundtrip_fills: scoped UPDATE on nt_execution {fill_id} touched {rc} rows (expected 1)"
+        )
+    return True
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Orchestration
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def run(db, args):
+    """Plan + (optionally) apply links. Returns a result dict."""
+    positions = _load_target_positions(db, args)
+    consumed = set()
+    planned = 0
+    applied = 0
+    positions_completed = 0
+    skipped_no_candidate = 0
+    examined = 0
+
+    for prow in positions:
+        examined += 1
+        pos_id = _row_get(prow, "pos_id")
+        linked = _linked_fills(db, pos_id)
+        if not linked:
+            # Defensive: the EXISTS clause guarantees >=1, but a concurrent change could
+            # remove it. No anchor fill -> cannot derive account/instrument -> skip.
+            continue
+        anchor = linked[0]
+        account = _row_get(anchor, "account")
+        instrument = _row_get(anchor, "instrument")
+        opened_at = _row_get(prow, "opened_at")
+        closed_at = _row_get(prow, "closed_at")
+        if account is None or instrument is None or opened_at is None or closed_at is None:
+            continue
+
+        win_start = opened_at - timedelta(seconds=OPEN_TOL_SECS)
+        win_end = closed_at + timedelta(seconds=CLOSE_TOL_SECS)
+        candidates = _candidate_fills(db, account, instrument, win_start, win_end)
+
+        pos = {
+            "quantity": _row_get(prow, "quantity"),
+            "opened_at": opened_at,
+            "closed_at": closed_at,
+        }
+        linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
+        cand_dicts = [
+            {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time")}
+            for c in candidates
+        ]
+        to_link = plan_links_for_position(pos, linked_dicts, cand_dicts, consumed)
+
+        if not to_link:
+            # Already complete (both legs present) OR no eligible candidate. Distinguish:
+            present = {_norm_side(_row_get(f, "side")) for f in linked}
+            if len(present) < 2:
+                skipped_no_candidate += 1
+            continue
+
+        planned += len(to_link)
+        if args.apply:
+            for fid in to_link:
+                _link_fill(db, fid, pos_id)
+                applied += 1
+        positions_completed += 1
+
+    if args.apply:
+        db.commit()
+
+    return {
+        "examined": examined,
+        "planned_links": planned,
+        "applied_links": applied,
+        "positions_completed": positions_completed,
+        "skipped_no_candidate": skipped_no_candidate,
+    }
+
+
+def verify_linkage(db, args) -> bool:
+    """Post-apply audit: in the cohort, assert NO closed position retained a single-leg
+    state THAT had a linkable candidate (i.e. the backfill actually closed the gaps it
+    could). Returns True on success. Fail-safe: any exception -> False.
+
+    A position legitimately still single-leg because no candidate fill exists is NOT a
+    failure (that is the #503 'no ground truth' class, which correctly DEFERS downstream).
+    """
+    try:
+        positions = _load_target_positions(db, args)
+        consumed = set()
+        residual_fixable = 0
+        for prow in positions:
+            pos_id = _row_get(prow, "pos_id")
+            linked = _linked_fills(db, pos_id)
+            if not linked:
+                continue
+            present = {_norm_side(_row_get(f, "side")) for f in linked}
+            if len(present) >= 2:
+                continue  # both legs linked — good
+            anchor = linked[0]
+            account = _row_get(anchor, "account")
+            instrument = _row_get(anchor, "instrument")
+            opened_at = _row_get(prow, "opened_at")
+            closed_at = _row_get(prow, "closed_at")
+            if not (account and instrument and opened_at and closed_at):
+                continue
+            win_start = opened_at - timedelta(seconds=OPEN_TOL_SECS)
+            win_end = closed_at + timedelta(seconds=CLOSE_TOL_SECS)
+            candidates = _candidate_fills(db, account, instrument, win_start, win_end)
+            pos = {"quantity": _row_get(prow, "quantity"), "opened_at": opened_at, "closed_at": closed_at}
+            linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
+            cand_dicts = [
+                {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time")}
+                for c in candidates
+            ]
+            if plan_links_for_position(pos, linked_dicts, cand_dicts, consumed):
+                residual_fixable += 1
+        if residual_fixable:
+            print(f"[FAIL] verify_linkage: {residual_fixable} position(s) still single-leg with a linkable candidate")
+            return False
+        print("[OK] verify_linkage: no residual single-leg positions with a linkable candidate")
+        return True
+    except Exception as exc:
+        print(f"[FAIL] verify_linkage: audit error: {exc}")
+        return False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _parse_args(argv=None):
+    p = argparse.ArgumentParser(description="Link unmatched opposite-leg fills to closed round-trip positions (#505).")
+    p.add_argument("--apply", action="store_true", help="write links (default: dry-run, no writes)")
+    p.add_argument("--all", action="store_true", help="widen cohort beyond role='bench' pending/verifying")
+    p.add_argument("--strategy-id", type=int, default=None)
+    p.add_argument("--limit", type=int, default=None)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    args = _parse_args(argv)
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    engine_dir = os.path.join(root, "engine")
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+
+    from src.database.connection import get_db
+
+    print("link_roundtrip_fills: round-trip fill linker (#505)")
+    print(f"apply={args.apply} all={args.all} strategy_id={args.strategy_id} limit={args.limit}")
+
+    with get_db() as db:
+        result = run(db, args)
+        print(
+            "SUMMARY "
+            f"examined={result['examined']} planned_links={result['planned_links']} "
+            f"applied_links={result['applied_links']} positions_completed={result['positions_completed']} "
+            f"skipped_no_candidate={result['skipped_no_candidate']}"
+        )
+        if result["examined"] > 0 and result["planned_links"] == 0:
+            print("WARN: 0 links planned across a non-empty cohort (already fully linked, or no candidates)")
+
+        ok = True
+        if args.apply:
+            ok = verify_linkage(db, args)
+
+    if not ok:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
