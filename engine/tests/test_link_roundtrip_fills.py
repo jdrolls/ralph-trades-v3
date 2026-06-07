@@ -7,10 +7,40 @@ construction (no pandas / src.config imports).
 
 import os
 import sys
+import types
+import importlib
 import importlib.util
 from datetime import datetime
 
 import pytest
+
+
+def _require_real_sqlalchemy():
+    """Return the REAL sqlalchemy module, evicting a sibling's MagicMock if suite-collection
+    pollution installed one. `test_bar_export_alert.py` does `sys.modules.setdefault('sqlalchemy',
+    MagicMock())` at import; alphabetical collection orders it before this file, so by the time
+    the orchestration tests run, `from sqlalchemy import text` would otherwise return a mock whose
+    str() is not SQL (the _FakeDB routes by SQL substring). Restoring the real module makes these
+    tests pollution-immune AND authoritative on dora's real venv — not merely skipped (the
+    graduated sibling-pollution gotcha). Skips only when sqlalchemy is genuinely absent."""
+    sa = sys.modules.get("sqlalchemy")
+    if sa is not None and not isinstance(sa, types.ModuleType):
+        for k in [m for m in list(sys.modules) if m == "sqlalchemy" or m.startswith("sqlalchemy.")]:
+            del sys.modules[k]
+        sa = None
+    if sa is None:
+        try:
+            sa = importlib.import_module("sqlalchemy")
+        except Exception:
+            pytest.skip("sqlalchemy not installed")
+    try:
+        if "SELECT 1" not in str(sa.text("SELECT 1")):  # deeper-mock guard
+            for k in [m for m in list(sys.modules) if m == "sqlalchemy" or m.startswith("sqlalchemy.")]:
+                del sys.modules[k]
+            sa = importlib.import_module("sqlalchemy")
+    except Exception:
+        pytest.skip("sqlalchemy.text unusable")
+    return sa
 
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -133,6 +163,296 @@ def test_long_position_legs():
     cands = [_cand(7, "Short", C)]              # missing exit (sell/Short)
     out = lk.plan_links_for_position(_pos(1), linked, cands, consumed)
     assert out == [7]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #508.2 — multi-contract / split-fill leg quantity-match (pure helpers)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def _cq(cid, side, ts, qty):
+    """Candidate carrying a quantity (production shape)."""
+    return {"id": cid, "side": side, "nt_time": ts, "quantity": qty}
+
+
+def test_cand_qty_parsing():
+    assert lk._cand_qty({"quantity": 2}) == 2
+    assert lk._cand_qty({"quantity": -3}) == 3          # abs (short fills carry signed qty)
+    assert lk._cand_qty({"quantity": None}) is None     # NULL -> disables quantity-match
+    assert lk._cand_qty({}) is None                     # absent -> fallback path
+    assert lk._cand_qty({"quantity": 0}) is None        # zero is not a usable leg quantity
+    assert lk._cand_qty({"quantity": "bad"}) is None    # unparseable -> None
+
+
+def test_assemble_single_nearest_when_no_quantity():
+    # No quantities anywhere -> pre-#508 fallback: single NEAREST fill only.
+    elig = [(1.0, 11, None), (3.0, 12, None)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == [11]
+
+
+def test_assemble_multifill_exact_reconcile():
+    # leg_size=2 filled as two 1-lot executions -> link BOTH (nearest-first order preserved).
+    elig = [(1.0, 11, 1), (2.0, 12, 1)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == [11, 12]
+
+
+def test_assemble_multifill_partial_defers():
+    # leg_size=2 but only one 1-lot fill available -> cannot complete -> DEFER (no partial leg).
+    elig = [(1.0, 11, 1)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == []
+
+
+def test_assemble_multifill_overshoot_defers():
+    # leg_size=2 but the only fill is 3 lots -> would overshoot -> DEFER (never over-link).
+    elig = [(1.0, 11, 3)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == []
+
+
+def test_assemble_multifill_mixed_qty_exact():
+    # leg_size=3 = 2 + 1 (nearest-first). A would-overshoot fill in between is skipped.
+    elig = [(1.0, 11, 2), (2.0, 12, 9), (3.0, 13, 1)]
+    assert lk._assemble_leg_fills(elig, leg_size=3) == [11, 13]
+
+
+def test_assemble_one_missing_quantity_falls_back_to_single_nearest():
+    # If ANY eligible fill lacks a usable quantity, the whole leg falls back to single-nearest
+    # (mixing reconciled and unreconciled quantities would be unsound).
+    elig = [(1.0, 11, 1), (2.0, 12, None)]
+    assert lk._assemble_leg_fills(elig, leg_size=2) == [11]
+
+
+def test_plan_multifill_links_both_fills():
+    # Short position, size 2: missing close leg (buy/Long) filled in two 1-lot executions.
+    consumed = set()
+    linked = [{"side": "Short"}]
+    cands = [_cq(201, "Long", datetime(2026, 6, 3, 16, 53, 9), 1),
+             _cq(202, "Long", datetime(2026, 6, 3, 16, 53, 10), 1)]
+    out = lk.plan_links_for_position(_pos(-2), linked, cands, consumed)
+    assert sorted(out) == [201, 202]
+    assert consumed == {201, 202}
+
+
+def test_plan_multifill_partial_defers_and_does_not_consume():
+    # Size 2 but only ONE 1-lot close fill present -> DEFER, and the lone fill is NOT consumed
+    # (a later run, once the second fill lands, can complete the leg).
+    consumed = set()
+    linked = [{"side": "Short"}]
+    cands = [_cq(201, "Long", datetime(2026, 6, 3, 16, 53, 9), 1)]
+    out = lk.plan_links_for_position(_pos(-2), linked, cands, consumed)
+    assert out == []
+    assert 201 not in consumed
+
+
+def test_plan_quantity_present_overshoot_defers():
+    # Size 1 leg, the only candidate is a 2-lot fill -> overshoot -> DEFER (no wrong-qty link).
+    consumed = set()
+    linked = [{"side": "Short"}]
+    cands = [_cq(201, "Long", C, 2)]
+    out = lk.plan_links_for_position(_pos(-1), linked, cands, consumed)
+    assert out == []
+    assert 201 not in consumed
+
+
+def test_plan_single_contract_quantity_path_still_links():
+    # The common bench case: size 1, one 1-lot candidate WITH quantity -> links via the
+    # quantity path (regression guard that adding quantities didn't break 1-contract).
+    consumed = set()
+    linked = [{"side": "Short"}]
+    cands = [_cq(201, "Long", C, 1)]
+    out = lk.plan_links_for_position(_pos(-1), linked, cands, consumed)
+    assert out == [201]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #508.3 — orchestration tests (run / verify_linkage / _link_fill) on a fake DB.
+# Skipped where sqlalchemy is absent (the depless Mac py3.9); authoritative on dora's
+# real engine venv. Pollution-immune: no pandas / src.config import.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class _Row(dict):
+    """Row that satisfies _row_get's row._mapping.get / row.get / getattr probes."""
+    @property
+    def _mapping(self):
+        return self
+
+
+class _Res:
+    def __init__(self, rows=None, rowcount=None):
+        self._rows = rows or []
+        self.rowcount = rowcount
+
+    def fetchall(self):
+        return self._rows
+
+
+class _Args:
+    def __init__(self, apply=False, all=False, strategy_id=None, limit=None):
+        self.apply = apply
+        self.all = all
+        self.strategy_id = strategy_id
+        self.limit = limit
+
+
+class _FakeDB:
+    """Routes the linker's SQL by substring. Candidates carry a mutable `_matched` flag so
+    the WHERE matched_position_id IS NULL guard + idempotency are faithfully modeled."""
+
+    def __init__(self, positions, anchors, candidates):
+        self.positions = positions          # list[_Row(pos_id, quantity, opened_at, closed_at)]
+        self.anchors = anchors              # dict pos_id -> list[_Row(id, account, instrument, side, nt_time)]
+        self.candidates = candidates        # list[_Row(id, side, price, quantity, nt_time, account, instrument)]
+        for c in self.candidates:
+            c.setdefault("_matched", None)
+        self.committed = False
+        self.update_calls = 0
+
+    def _linked_for(self, pos_id):
+        merged = list(self.anchors.get(pos_id, []))
+        merged += [c for c in self.candidates if c.get("_matched") == pos_id]
+        return merged
+
+    def execute(self, stmt, params=None):
+        sql = " ".join(str(stmt).split())
+        p = params or {}
+        if "FROM live_positions lp" in sql:                      # _load_target_positions
+            return _Res(rows=list(self.positions))
+        if "WHERE matched_position_id = :pid" in sql:            # _linked_fills
+            return _Res(rows=self._linked_for(p["pid"]))
+        if "matched_position_id IS NULL" in sql and sql.startswith("SELECT"):  # _candidate_fills
+            ws, we = p["ws"], p["we"]
+            rows = [c for c in self.candidates
+                    if c.get("_matched") is None
+                    and str(c["account"]).lower() == str(p["account"]).lower()
+                    and c["instrument"] == p["instrument"]
+                    and ws <= c["nt_time"] <= we]
+            return _Res(rows=rows)
+        if sql.startswith("UPDATE nt_executions"):               # _link_fill (scoped, guarded)
+            self.update_calls += 1
+            fid, pid = p["fid"], p["pid"]
+            cand = next((c for c in self.candidates if c["id"] == fid), None)
+            if cand is None or cand.get("_matched") is not None:
+                return _Res(rowcount=0)                          # IS NULL guard catches nothing
+            cand["_matched"] = pid
+            return _Res(rowcount=1)
+        raise AssertionError("unexpected SQL in fake DB: " + sql)
+
+    def commit(self):
+        self.committed = True
+
+
+def _mk_short_pos_missing_close(pos_id=10, qty=-1):
+    """Short position with only its open (Short) leg anchored; close (Long) leg unlinked."""
+    pos = _Row(pos_id=pos_id, quantity=qty, opened_at=O, closed_at=C)
+    anchor = _Row(id=900 + pos_id, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)
+    return pos, {pos_id: [anchor]}
+
+
+def test_link_fill_single_row_guard_raises_on_zero():
+    _require_real_sqlalchemy()
+    class _ZeroDB:
+        def execute(self, *a, **k):
+            return _Res(rowcount=0)
+    with pytest.raises(RuntimeError, match="touched 0 rows"):
+        lk._link_fill(_ZeroDB(), fill_id=5, pos_id=10)
+
+
+def test_link_fill_single_row_guard_raises_on_multi():
+    _require_real_sqlalchemy()
+    class _TwoDB:
+        def execute(self, *a, **k):
+            return _Res(rowcount=2)
+    with pytest.raises(RuntimeError, match="touched 2 rows"):
+        lk._link_fill(_TwoDB(), fill_id=5, pos_id=10)
+
+
+def test_link_fill_unknown_rowcount_raises():
+    _require_real_sqlalchemy()
+    class _NoneDB:
+        def execute(self, *a, **k):
+            return _Res(rowcount=None)
+    with pytest.raises(RuntimeError, match="unknown rowcount"):
+        lk._link_fill(_NoneDB(), fill_id=5, pos_id=10)
+
+
+def test_run_dry_run_does_not_commit_or_update():
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=False))
+    assert res["planned_links"] == 1
+    assert res["applied_links"] == 0
+    assert db.committed is False
+    assert cand["_matched"] is None         # nothing written in dry-run
+
+
+def test_run_apply_commits_and_links():
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 1
+    assert res["positions_completed"] == 1
+    assert db.committed is True
+    assert cand["_matched"] == 10
+
+
+def test_run_idempotent_second_apply_no_relink():
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    lk.run(db, _Args(apply=True))
+    calls_after_first = db.update_calls
+    res2 = lk.run(db, _Args(apply=True))    # both legs now present -> nothing to do
+    assert res2["planned_links"] == 0
+    assert db.update_calls == calls_after_first   # no second UPDATE on the already-linked fill
+
+
+def test_run_does_not_steal_already_linked_fill():
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    # The only same-side candidate is already matched to ANOTHER position -> not eligible.
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X",
+                instrument="MNQ", _matched=999)
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 0
+    assert res["skipped_no_candidate"] == 1
+    assert cand["_matched"] == 999          # untouched
+
+
+def test_run_multifill_links_all_legs():
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=20, quantity=-2, opened_at=O, closed_at=C)
+    anchor = _Row(id=920, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)
+    c1 = _Row(id=701, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    c2 = _Row(id=702, side="Long", price=100.5, quantity=1,
+              nt_time=datetime(2026, 6, 3, 16, 53, 9), account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], {20: [anchor]}, [c1, c2])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 2        # both 1-lot fills of the 2-lot leg linked
+    assert res["positions_completed"] == 1
+    assert c1["_matched"] == 20 and c2["_matched"] == 20
+
+
+def test_verify_linkage_passes_when_no_fixable_residual():
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    # After a successful apply, the close fill is matched -> both legs present -> no residual.
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    lk.run(db, _Args(apply=True))
+    assert lk.verify_linkage(db, _Args(apply=True)) is True
+
+
+def test_verify_linkage_fails_when_fixable_residual():
+    _require_real_sqlalchemy()
+    # A single-leg position WITH a linkable candidate that was never applied -> audit FAILS.
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    assert lk.verify_linkage(db, _Args(apply=True)) is False
 
 
 if __name__ == "__main__":

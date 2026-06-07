@@ -82,23 +82,73 @@ def _epoch(ts):
         return None
 
 
+def _cand_qty(c):
+    """Best-effort positive int contract quantity of a candidate fill, or None if it
+    carries no usable quantity (e.g. the pure-logic tests, or a NULL nt_executions.quantity).
+    None disables quantity-matching for that leg -> single-nearest fallback (the #505 path)."""
+    q = c.get("quantity") if isinstance(c, dict) else None
+    if q is None:
+        return None
+    try:
+        qi = abs(int(q))
+    except (TypeError, ValueError):
+        return None
+    return qi if qi > 0 else None
+
+
+def _assemble_leg_fills(eligible, leg_size):
+    """Decide which fill id(s) compose ONE missing leg (#508 multi-contract / split-fill fix).
+
+    eligible: list of (delta_secs, fill_id, qty_or_None), already filtered to same-side,
+              unconsumed, within MAX_LEG_DELTA_SECS, and sorted nearest-first.
+    leg_size: abs(position.quantity) — the contract count this leg must total.
+
+    Quantity-match: when EVERY eligible fill carries a usable quantity (the production path —
+    nt_executions.quantity is populated), accumulate nearest-first WITHOUT exceeding leg_size
+    and accept ONLY an EXACT match, linking ALL fills of a multi-lot leg filled in >1 execution.
+    A partial (acc < leg_size) or any over-shoot set is REJECTED (return []) -> the leg stays
+    unlinked -> the round-trip stays uncomputable -> DEFER. This never links a wrong-quantity
+    subset that would skew `_weighted` and corrupt the T0/T1/T2 verdict (PR #506 review note 2).
+
+    Fallback: if any eligible fill lacks a usable quantity, link the single NEAREST fill — the
+    pre-#508 behavior (bench is mostly 1-contract; the pure-logic tests exercise this path)."""
+    if not eligible:
+        return []
+    if any(q is None for (_d, _i, q) in eligible):
+        return [eligible[0][1]]  # no reliable quantities -> single nearest (pre-#508)
+    chosen = []
+    acc = 0
+    for _delta, cid, q in eligible:
+        if acc + q > leg_size:
+            continue  # this fill would overshoot the leg -> not part of it
+        chosen.append(cid)
+        acc += q
+        if acc == leg_size:
+            return chosen
+    # Could not reconcile the leg's fills to exactly leg_size contracts -> fail-safe: link
+    # nothing (DEFER), never a partial leg.
+    return []
+
+
 def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
     """Pure planner: given one position, its already-linked fills, and the pool of
     UNMATCHED candidate fills (same account+instrument, already time-windowed), decide
-    which candidate fill id to link for each MISSING leg.
+    which candidate fill id(s) to link for each MISSING leg.
 
     pos: dict with quantity (signed), opened_at, closed_at (datetimes).
     linked_fills: list of dicts with 'side'.
-    candidate_fills: list of dicts with 'id','side','nt_time'.
+    candidate_fills: list of dicts with 'id','side','nt_time' (+ optional 'quantity').
     consumed: set of fill ids already claimed this run (mutated: claimed ids added).
 
-    Returns a list of fill ids to link to this position. Fail-safe: a leg is SKIPPED (not
-    in the returned list, leaving the round-trip uncomputable -> DEFER) when it has zero
-    eligible candidates, when its only candidates are already consumed, OR when the nearest
-    candidate is farther than MAX_LEG_DELTA_SECS from the leg's expected time (a likely
-    neighbor-round-trip fill). A leg is never linked to an already-consumed fill and never
-    force-linked to a too-distant fill.
-    """
+    Returns a list of fill ids to link to this position. A missing leg may resolve to MORE
+    than one fill when it was filled across >1 execution and they reconcile to the position's
+    contract size (#508). Fail-safe: a leg is SKIPPED (no ids contributed, leaving the
+    round-trip uncomputable -> DEFER) when it has zero eligible candidates, when its only
+    candidates are already consumed, when the nearest candidate is farther than
+    MAX_LEG_DELTA_SECS from the leg's expected time (a likely neighbor-round-trip fill), OR
+    when its candidate quantities cannot reconcile EXACTLY to the leg size. A leg is never
+    linked to an already-consumed fill, never force-linked to a too-distant fill, and never
+    linked to a wrong-quantity subset. Candidates are consumed only when the leg is accepted."""
     try:
         qty = int(pos.get("quantity") or 0)
     except Exception:
@@ -106,6 +156,7 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
     if qty == 0:
         return []
 
+    leg_size = abs(qty)
     open_side = "buy" if qty > 0 else "sell"
     close_side = "sell" if qty > 0 else "buy"
 
@@ -123,8 +174,13 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
 
     for leg_side, target_ts in legs:
         target_e = _epoch(target_ts)
-        best_id = None
-        best_delta = None
+        if target_e is None:
+            continue
+        # Eligible candidates for THIS leg: same normalized side, unconsumed, and within
+        # MAX_LEG_DELTA_SECS of the leg's expected timestamp. The candidacy window
+        # (_candidate_fills SQL) is generous; this MAX_LEG_DELTA_SECS bound is the tight
+        # ACCEPTANCE threshold that keeps a neighbor round-trip's stray fill out.
+        eligible = []
         for c in candidate_fills:
             cid = c.get("id")
             if cid in consumed:
@@ -132,18 +188,21 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
             if _norm_side(c.get("side")) != leg_side:
                 continue
             ce = _epoch(c.get("nt_time"))
-            if ce is None or target_e is None:
+            if ce is None:
                 continue
             delta = abs(ce - target_e)
-            if best_delta is None or delta < best_delta:
-                best_delta = delta
-                best_id = cid
-        # Accept only if the nearest candidate sits within MAX_LEG_DELTA_SECS of the leg's
-        # expected time; a farther "nearest" is a neighbor's stray fill -> skip (DEFER),
-        # never force-link a wrong fill onto a money-path round-trip.
-        if best_id is not None and best_delta is not None and best_delta <= MAX_LEG_DELTA_SECS:
-            consumed.add(best_id)
-            to_link.append(best_id)
+            if delta <= MAX_LEG_DELTA_SECS:
+                eligible.append((delta, cid, _cand_qty(c)))
+        if not eligible:
+            continue
+        eligible.sort(key=lambda t: t[0])  # nearest first
+
+        chosen = _assemble_leg_fills(eligible, leg_size)
+        # Consume only on acceptance — a DEFERRED leg leaves its candidates free for other
+        # positions (and for the same leg on a later run with more fills present).
+        for cid in chosen:
+            consumed.add(cid)
+            to_link.append(cid)
     return to_link
 
 
@@ -289,7 +348,8 @@ def run(db, args):
         }
         linked_dicts = [{"side": _row_get(f, "side")} for f in linked]
         cand_dicts = [
-            {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time")}
+            {"id": _row_get(c, "id"), "side": _row_get(c, "side"), "nt_time": _row_get(c, "nt_time"),
+             "quantity": _row_get(c, "quantity")}
             for c in candidates
         ]
         to_link = plan_links_for_position(pos, linked_dicts, cand_dicts, consumed)
