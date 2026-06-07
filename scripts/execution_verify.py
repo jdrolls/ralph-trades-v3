@@ -563,6 +563,27 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
     target_date = date.today()
 
     try:
+        # Ground truth FIRST (issue #503). A seat whose live_positions carry no matched
+        # nt_executions yields zero live round-trips, yet the backtest still produces
+        # trades — and treating those as unmatched-BT T0 fatal divergences (accumulate_window
+        # -> decide_execution_verdict t0>0) wrongly QUARANTINES a fill-matching coverage gap.
+        # The scorer's contract (module docstring) is that insufficient ground truth DEFERS
+        # ('verifying'), never fails. Short-circuit before the expensive backtest so:
+        #   (a) a no-ground-truth seat can never mint phantom T0s from unmatched BT trades, and
+        #   (b) a benign sparse-cohort defer never runs a backtest that could trip the
+        #       systemic error-defer alarm (is_error_defer defaults False here).
+        # Seats that DO have matched fills proceed normally and still quarantine on real
+        # per-trade T0 divergences ("a T0 never rides through").
+        live = _load_live_roundtrips(db, sid, window_start)
+        if any(t.get("uncomputable") for t in live):
+            return _defer_result(db, seat, args, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
+        if not live:
+            return _defer_result(
+                db, seat, args,
+                "defer: no matched nt_executions ground-truth fills in window — "
+                "fill-matching coverage gap, not an execution divergence",
+            )
+
         ev = _import_edge_validate()
         bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
         if bt is None or bt.get("error"):
@@ -581,10 +602,6 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
             return _defer_result(db, seat, args, "defer: missing instrument tick_size", True)
         tick_size = float(cfg["tick_size"])
-
-        live = _load_live_roundtrips(db, sid, window_start)
-        if any(t.get("uncomputable") for t in live):
-            return _defer_result(db, seat, args, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
 
         live_by_day = {}
         for trade in live:
