@@ -1,0 +1,16 @@
+[Unit]
+Description=Ralph FT-pipeline — round-trip fill linker (#508; links missing round-trip legs before P2 verify)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/link-roundtrip-wrapper.sh
+# 1800s outer cap; the wrapper's own `timeout` (LINK_ROUNDTRIP_TIMEOUT, default 1800s)
+# yields a clean 124 first. The linker over the small bench cohort is fast; the cap is a
+# hung-DB backstop, not a real budget.
+TimeoutStartSec=2400
+
+[Install]
+WantedBy=default.target

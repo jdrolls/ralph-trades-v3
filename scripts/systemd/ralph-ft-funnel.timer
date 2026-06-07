@@ -1,0 +1,18 @@
+[Unit]
+Description=Ralph FT-pipeline daily funnel timer (each morning, ~07:00 MT)
+
+[Timer]
+# Daily 13:00 UTC (~07:00 MDT / 06:00 MST) — Jonathan's morning. Reads the verdicts the
+# previous evening's P1 edge-validate (23:45 UTC) + P2 execution-verify (22:45 UTC) wrote, so
+# the funnel reflects the latest state. Daily (incl. weekends) per "one Telegram line each
+# morning" — weekend mornings simply show Friday's static state.
+#
+# Persistent=true catches up after a host-off window. The surface is read-only and idempotent
+# (a catch-up run just re-reports current DB state), so a missed run can be safely re-fired.
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard is the only concurrency guard.
+OnCalendar=*-*-* 13:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

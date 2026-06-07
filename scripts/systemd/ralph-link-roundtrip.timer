@@ -1,0 +1,23 @@
+[Unit]
+Description=Ralph FT-pipeline round-trip linker timer (Mon-Fri, 10 min before P2 execution-verify)
+
+[Timer]
+# Mon..Fri 22:35 UTC. Runs ~95 min after the 21:00 UTC futures close so the trading day's
+# fills have landed in nt_executions, and 10 min BEFORE ralph-execution-verify.timer (22:45
+# UTC) so each evening's P2 verify pass sees freshly-completed round-trips (both legs linked).
+# The 10-min gap IS the ordering — these are independent timers (the #497 producer pattern).
+#
+# SAFETY: link_roundtrip_fills.py runs with --apply on its DEFAULT cohort (role='bench'
+# pending/verifying only, no --all) — grandfathered/live seats are never touched. Every link
+# is a scoped, single-row-guarded, idempotent UPDATE.
+#
+# Persistent=true catches up after a host-off window; the linker is idempotent
+# (... WHERE matched_position_id IS NULL), so a catch-up run never double-links.
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard is the only concurrency
+# guard needed.
+OnCalendar=Mon..Fri *-*-* 22:35:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

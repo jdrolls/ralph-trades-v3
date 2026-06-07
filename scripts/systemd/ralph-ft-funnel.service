@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph FT-pipeline P3 — daily funnel surface (#489; posts verified/pending/failed to Telegram)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/ft-funnel-wrapper.sh
+# ft_funnel.py is a read-only DB query over the small live/bench fleet — fast. The cap is a
+# hung-DB backstop, not a real budget (wrapper's own FT_FUNNEL_TIMEOUT, default 600s).
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
