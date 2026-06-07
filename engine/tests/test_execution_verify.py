@@ -22,12 +22,21 @@ _spec.loader.exec_module(xv)
 
 
 def _restore_real(module_name):
-    sys.modules.pop(module_name, None)
+    # Drop the (possibly-mocked) module AND every cached submodule so importlib rebuilds the real
+    # package. Popping only the top name leaves mocked submodules behind, so a real pandas
+    # re-import under sibling pollution (test_bar_export_alert mocks pandas+numpy at import) hits
+    # MagicMock.__version__. Restore is the documented pollution-immune pattern (do not weaken).
+    for name in list(sys.modules):
+        if name == module_name or name.startswith(module_name + "."):
+            sys.modules.pop(name, None)
     return importlib.import_module(module_name)
 
 
 @pytest.fixture
 def real_pandas():
+    # pandas reads numpy.__version__ at import; restore numpy FIRST or the re-import hits the
+    # mocked numpy left by a polluting sibling.
+    _restore_real("numpy")
     return _restore_real("pandas")
 
 
@@ -63,6 +72,8 @@ class _Args:
     min_sessions = xv.DEFAULT_MIN_SESSIONS
     band_ticks = xv.DEFAULT_BAND_TICKS
     timing_tol_secs = xv.DEFAULT_TIMING_TOL_SECS
+    coverage_min = xv.DEFAULT_COVERAGE_MIN
+    unmatched_live_rate_max = xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
     dry_run = False
 
 
@@ -116,8 +127,8 @@ def test_known_good_replay_validates_t0_zero():
 @pytest.mark.parametrize(
     "session",
     [
-        _session(xv.date(2026, 1, 1), [_pair("Buy", "Buy", 100, 101, 100, 101)], [100, 101], unmatched_live=1),
-        _session(xv.date(2026, 1, 1), [_pair("Buy", "Buy", 100, 101, 100, 101)], [100, 101], unmatched_bt=1),
+        # Only MATCHED-pair divergences are fatal T0s (issue #507). Wrong action and wrong
+        # size on an actually-paired trade still quarantine — "a T0 never rides through".
         _session(xv.date(2026, 1, 1), [_pair("Buy", "Sell", 100, 101, 100, 101)], [100, 101]),
         _session(xv.date(2026, 1, 1), [_pair("Buy", "Buy", 100, 101, 100, 101, size_live=2)], [100, 101]),
     ],
@@ -131,6 +142,112 @@ def test_t0_blockers_quarantine(session):
     assert acc["t0"] >= 1
     assert status == "quarantined"
     assert "T0" in reason
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Coverage gap is NOT a fatal divergence (issue #507)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# #507: accumulate_window folded `unmatched_bt + unmatched_live` into t0, so every backtest
+# signal the live bench seat did not execute became a fatal T0 -> decide_execution_verdict
+# quarantined on t0>0. Bench copy-sim seats structurally execute only a fraction of backtest
+# signals (recent enrollment, copy lag, partial sessions), so EVERY seat quarantined -> zero
+# execution_verified -> nothing promotes. The fix: unmatched is a COVERAGE GAP feeding a
+# coverage ratio + a DEFER gate, never t0. Matched-pair divergences still quarantine.
+
+
+def test_unmatched_bt_not_counted_as_t0():
+    # A backtest signal the live seat never executed: unmatched_bt, NOT t0. The single matched
+    # pair is clean (T1). The unmatched count is surfaced separately for coverage.
+    session = _session(xv.date(2026, 1, 1), [_pair("Buy", "Buy", 100, 101, 100, 101)],
+                       [100, 101], unmatched_bt=9)
+    acc = xv.accumulate_window([session], 4, 0.25, 180, True)
+    assert acc["t0"] == 0, acc
+    assert acc["matched"] == 1
+    assert acc["unmatched_bt"] == 9
+    # coverage = matched / (matched + unmatched_bt) = 1 / 10
+    assert abs(acc["coverage"] - 0.1) < 1e-9, acc["coverage"]
+
+
+def test_unmatched_live_not_counted_as_t0_and_excluded_from_coverage_denominator():
+    # An extra live trade with no backtest counterpart (phantom OR timing artifact): it is a
+    # diagnostic, NOT t0, and is NOT in the coverage denominator (not a backtest signal).
+    session = _session(xv.date(2026, 1, 1), [_pair("Buy", "Buy", 100, 101, 100, 101)],
+                       [100, 101], unmatched_live=5)
+    acc = xv.accumulate_window([session], 4, 0.25, 180, True)
+    assert acc["t0"] == 0, acc
+    assert acc["matched"] == 1
+    assert acc["unmatched_live"] == 5
+    # coverage denom excludes unmatched_live -> matched/(matched+unmatched_bt) = 1/1
+    assert abs(acc["coverage"] - 1.0) < 1e-9, acc["coverage"]
+
+
+def test_coverage_gate_defers_low_coverage_seat():
+    # 20 clean matched trades but a huge backtest the live seat barely covered -> below the
+    # coverage floor -> DEFER ('verifying'), never quarantine (the t0=0 path) and never verify.
+    pairs = [_pair("Buy", "Buy", 100.0 + i, 101.0 + i, 100.0 + i, 101.0 + i) for i in range(10)]
+    pairs2 = [_pair("Sell", "Sell", 200.0 + i, 199.0 + i, 200.0 + i, 199.0 + i) for i in range(10)]
+    sessions = [
+        _session(xv.date(2026, 1, 1), pairs, [100, 100.2, 100.4, 100.8, 101.0], unmatched_bt=200),
+        _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6], unmatched_bt=200),
+    ]
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    assert acc["t0"] == 0
+    assert acc["matched"] == 20
+    # coverage = 20 / (20 + 400) ~= 0.048, below a 0.10 floor
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+        acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 20, 0.90, 2, 2,
+        acc["coverage"], 0.10,
+    )
+    assert status == "verifying", reason
+    assert "coverage" in reason
+
+
+def test_partial_coverage_seat_above_floor_verifies():
+    # The acceptance core: a bench seat that executed a STRUCTURAL fraction of its backtest
+    # signals (here ~33%, above a 0.10 floor) but tracked them faithfully (clean T1) VERIFIES.
+    pairs = [_pair("Buy", "Buy", 100.0 + i, 101.0 + i, 100.0 + i, 101.0 + i) for i in range(10)]
+    pairs2 = [_pair("Sell", "Sell", 200.0 + i, 199.0 + i, 200.0 + i, 199.0 + i) for i in range(10)]
+    sessions = [
+        _session(xv.date(2026, 1, 1), pairs, [100, 100.2, 100.4, 100.8, 101.0], unmatched_bt=20),
+        _session(xv.date(2026, 1, 2), pairs2, [100, 100.5, 99.7, 100.8, 99.6], unmatched_bt=20),
+    ]
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True)
+    assert acc["t0"] == 0
+    # coverage = 20 / (20 + 40) ~= 0.333, above a 0.10 floor
+    assert acc["coverage"] > 0.10
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+        acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 20, 0.90, 2, 2,
+        acc["coverage"], 0.10,
+    )
+    assert status == "execution_verified", reason
+
+
+def test_matched_t0_still_quarantines_despite_high_coverage_gap():
+    # "A T0 never rides through" must survive the coverage refactor: a real matched-pair
+    # divergence (wrong action) quarantines EVEN when unmatched_bt is large (which previously
+    # would have been folded in but is now coverage-only).
+    session = _session(xv.date(2026, 1, 1),
+                       [_pair("Buy", "Sell", 100, 101, 100, 101)], [100, 101], unmatched_bt=50)
+    acc = xv.accumulate_window([session], 4, 0.25, 180, True)
+    assert acc["t0"] == 1, acc
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+        acc["sessions"], acc["roll_intersected"], acc["pnl_gap"], 1, 0.90, 1, 1,
+        acc["coverage"], 0.10,
+    )
+    assert status == "quarantined", reason
+    assert "T0" in reason
+
+
+def test_coverage_zero_denominator_safe():
+    # No matched and no unmatched_bt -> denom 0 -> coverage 0.0 (no ZeroDivisionError), and the
+    # min_matched gate DEFERS before the coverage gate is even consulted.
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), [], [100, 101])], 4, 0.25, 180, True)
+    assert acc["coverage"] == 0.0
+    assert acc["matched"] == 0
 
 
 def test_cumulative_not_per_day():
@@ -192,15 +309,87 @@ def test_persist_pending_uses_two_updates_and_no_direct_verify_jump():
 
 
 def test_defer_failsafe():
+    # matched below minimum -> defer
     status, _ = xv.decide_execution_verdict(0, 1, 0, 1, 1, 1, True, 0.0, 20, 0.90, 1, 1)
     assert status == "verifying"
-    status, _ = xv.decide_execution_verdict(0, 20, 0, 20, 2, 2, False, 0.0, 20, 0.90, 2, 2)
+    # sessions below minimum -> defer (roll is no longer a gate; exercise a real remaining gate)
+    status, _ = xv.decide_execution_verdict(0, 20, 0, 20, 2, 1, True, 0.0, 20, 0.90, 2, 3)
     assert status == "verifying"
 
     bt, live = _pair("Buy", "Buy", None, 101.0, 100.0, 101.0)
     assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180) == "DEFER"
     acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), [(bt, live)], [100, 101])], 4, 0.25, 180, True)
     assert acc["error_defer"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Verdict-gate calibration (issue #507): band 4->8, min_regimes 2->1, roll record-only,
+# real regime bars. Tuned from the dora full-cohort dry-run so execution_verified is reachable
+# for genuinely-faithful seats while divergent seats still fail/quarantine.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_default_calibration_constants():
+    # band widened 4->8; regime floor lowered 2->1; fidelity rate + matched/session floors kept.
+    assert xv.DEFAULT_BAND_TICKS == 8
+    assert xv.DEFAULT_MIN_REGIMES == 1
+    assert xv.DEFAULT_T1_RATE_THRESHOLD == 0.90
+    assert xv.DEFAULT_MIN_MATCHED == 20
+    assert xv.DEFAULT_MIN_SESSIONS == 3
+
+
+def test_roll_not_intersected_is_record_only_not_a_gate():
+    # The gate that blocked ALL 11 dora-ready seats (no in-window contract roll). roll=False must
+    # NOT defer when every other gate passes — it is recorded as bonus-confidence only (#507).
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 1, 3, False, None, 20, 0.90, 1, 3, 1.0, 0.10,
+    )
+    assert status == "execution_verified", reason
+
+
+def test_min_regimes_one_allows_single_regime_window():
+    # A quiet window with a single regime (regimes=1) must be verifiable under the lowered floor.
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3, 0.20, 0.10,
+    )
+    assert status == "execution_verified", reason
+    # ...but min_regimes=2 (explicit, future stricter window) would still defer it.
+    status2, _ = xv.decide_execution_verdict(
+        0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 2, 3, 0.20, 0.10,
+    )
+    assert status2 == "verifying"
+
+
+def test_band_widening_4_to_8_reclassifies_borderline_slippage():
+    # The core calibration: a ~6-tick residual (basis-corrected) is T2 at band=4 (false-fail of a
+    # faithful copy-sim seat) but T1 at band=8 (real copy-slippage). tick=0.25 -> 6 ticks = 1.5.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5010.0 + i, 5000.0 + i, 5011.5 + i) for i in range(20)]
+    acc4 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 4, tick, 180, True)
+    acc8 = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    assert acc4["t1"] == 0 and acc4["t2"] == 20    # 6t > 4t band -> all T2 (false-fail)
+    assert acc8["t1"] == 20 and acc8["t2"] == 0    # 6t <= 8t band -> all T1 (faithful)
+
+
+def test_band8_still_fails_genuine_exit_divergence():
+    # The faithful/divergent separation must survive the widening: a ~12-tick exit divergence
+    # (mirrors dora seat 221's 11-37t exits) is STILL T2 at band=8 -> exec_failed, not verified.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5010.0 + i, 5000.0 + i, 5013.0 + i) for i in range(20)]
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    assert acc["t1"] == 0 and acc["t2"] == 20       # 12t > 8t band -> all T2
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], 1, 1, True, None,
+        20, 0.90, 1, 1, acc["coverage"], 0.10,
+    )
+    assert status == "exec_failed", reason
+
+
+def test_load_session_closes_failsafe():
+    # Fail-safe contract: empty wanted -> {} (no load); unknown symbol / no engine -> {} (never raises).
+    assert xv._load_session_closes("ZZZ.v.0", []) == {}
+    out = xv._load_session_closes("ZZZ.v.0", [xv.date(2026, 1, 1)])
+    assert isinstance(out, dict)
 
 
 def test_classify_session_regime_pure_cases():
@@ -542,6 +731,141 @@ def test_load_roundtrips_single_leg_still_uncomputable():
     trades = xv._load_live_roundtrips(_RoundtripDB(rows), 1, xv.date(2026, 6, 1))
     assert len(trades) == 1
     assert trades[0]["uncomputable"] is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# unmatched_live gate + regime-load fail-safe + wiring (issue #507, Forge F1/F2 + verifier gaps)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# F1 (CRITICAL): dropping unmatched_bt from t0 also dropped ALL gating on unmatched_live (extra
+# live trades with no backtest counterpart, never tier-classified -> bypass T0). An overtrading
+# seat could verify. Replaced with a DEFER rate gate (never quarantine: some are timing artifacts;
+# never silently pass). F2 (HIGH): a total regime-bar blackout must DEFER (is_error_defer), not
+# silently pass min_regimes=1 on degenerate low_vol.
+
+
+def test_unmatched_live_rate_gate_defers_overtrading_not_faithful():
+    # faithful seat: unmatched_live 5 / (20+5) = 0.20 < 0.50 -> verifies.
+    s, _ = xv.decide_execution_verdict(
+        0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3, 1.0, 0.10, 5, 0.50)
+    assert s == "execution_verified"
+    # overtrading seat: 60 / (20+60) = 0.75 > 0.50 -> DEFER (not quarantine, not verify).
+    s2, r2 = xv.decide_execution_verdict(
+        0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3, 1.0, 0.10, 60, 0.50)
+    assert s2 == "verifying", r2
+    assert "unmatched_live" in r2
+    # default no-gate (rate_max=1.0) preserves legacy positional callers.
+    s3, _ = xv.decide_execution_verdict(0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3)
+    assert s3 == "execution_verified"
+
+
+def test_min_matched_defers_before_coverage_and_unmatched_live_zero_denom():
+    # matched=0 -> the min_matched gate fires first; coverage (denom 0) and unmatched_live
+    # (denom 0) never raise and never mis-promote.
+    s, r = xv.decide_execution_verdict(
+        0, 0, 0, 0, 0, 0, True, None, 20, 0.90, 1, 3, 0.0, 0.10, 0, 0.50)
+    assert s == "verifying"
+    assert "matched trades" in r
+
+
+def test_load_session_closes_success_path(monkeypatch, real_pandas):
+    # Sev-6 / silent-fallback: the REAL load+tz-normalize+groupby+NaN-drop path, not just the
+    # no-op exits. A fake DataLoader returns a tz-aware frame; closes are grouped per UTC date
+    # and NaN is dropped. This is the path that actually unblocks `regimes`.
+    pd = real_pandas
+    idx = pd.to_datetime(
+        ["2026-06-03 14:30", "2026-06-03 14:31", "2026-06-04 14:30"], utc=True)
+    df = pd.DataFrame({"Close": [5000.0, float("nan"), 5005.0]}, index=idx)
+    fake_mod = types.ModuleType("src.data.loader")
+
+    class _DL:
+        def get_data(self, sym):
+            return df
+
+    fake_mod.DataLoader = _DL
+    monkeypatch.setitem(sys.modules, "src.data.loader", fake_mod)
+    out = xv._load_session_closes("ES.v.0", [xv.date(2026, 6, 3), xv.date(2026, 6, 4)])
+    assert out[xv.date(2026, 6, 3)] == [5000.0]   # NaN dropped, real close kept
+    assert out[xv.date(2026, 6, 4)] == [5005.0]
+
+
+def _faithful_backtest_module(pd):
+    return types.SimpleNamespace(
+        run_full_backtest=lambda *a, **k: {"trades_df": pd.DataFrame({
+            "EntryTime": [pd.Timestamp("2026-06-03 16:51:00", tz="UTC")],
+            "Direction": ["Long"], "EntryPrice": [5000.0], "ExitPrice": [5010.0],
+        })},
+        _get_instrument_config=lambda *a, **k: {"tick_size": 0.25},
+    )
+
+
+def _one_pair_pma():
+    return types.SimpleNamespace(
+        _map_bt_to_live=lambda be, lt, tol: ({0}, {0}, set(), set()),
+        detect_contract_roll_days=lambda *a, **k: [],
+    )
+
+
+def _computable_roundtrip_db():
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    return _RoundtripDB([_fill(1, 1, o, c, "Long", 5000.0), _fill(1, 1, o, c, "Short", 5010.0)])
+
+
+def test_verify_seat_wires_coverage_and_unmatched_live_into_decide(monkeypatch, real_pandas):
+    # Sev-4: prove verify_seat passes coverage/coverage_min AND unmatched_live/rate_max to
+    # decide_execution_verdict in the right positions — a transposed/dropped arg would silently
+    # disable a money-path gate while every other test stays green.
+    pd = real_pandas
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
+    monkeypatch.setattr(xv, "_load_session_closes",
+                        lambda inst, sds: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
+    captured = {}
+    real_decide = xv.decide_execution_verdict
+
+    def spy(*a, **k):
+        captured["a"] = a
+        return real_decide(*a, **k)
+
+    monkeypatch.setattr(xv, "decide_execution_verdict", spy)
+    xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
+    a = captured["a"]
+    assert len(a) == 16, a
+    # idx 12 coverage, 13 coverage_min, 14 unmatched_live, 15 unmatched_live_rate_max
+    assert a[12] == 1.0                                  # matched/(matched+unmatched_bt)=1/1
+    assert a[13] == xv.DEFAULT_COVERAGE_MIN
+    assert a[14] == 0                                    # no unmatched live in this fixture
+    assert a[15] == xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
+
+
+def test_verify_seat_total_regime_blackout_defers_is_error_defer(monkeypatch, real_pandas):
+    # F2: computable roundtrips + a real backtest, but _load_session_closes returns {} (bar
+    # outage / total misalignment). With min_regimes=1, degenerate low_vol would silently PASS
+    # the regime gate; instead the seat must DEFER loudly (is_error_defer) — data integrity, not
+    # a fidelity verdict.
+    pd = real_pandas
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
+    monkeypatch.setattr(xv, "_load_session_closes", lambda inst, sds: {})   # BLACKOUT
+    res = xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
+    assert res["status"] == "verifying", res
+    assert res["is_error_defer"] is True, res
+    assert "regime bars unavailable" in res["reason"], res["reason"]
+
+
+def test_verify_seat_partial_regime_bars_proceeds(monkeypatch, real_pandas):
+    # The blackout guard must NOT over-fire: if the single scored session HAS real bars, the seat
+    # proceeds to a normal verdict (here it defers on min_matched, not on the blackout guard).
+    pd = real_pandas
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
+    monkeypatch.setattr(xv, "_load_session_closes",
+                        lambda inst, sds: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
+    res = xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
+    assert res["is_error_defer"] is False, res
+    assert res["status"] == "verifying"            # matched=1 < min_matched -> benign defer
+    assert "regime bars unavailable" not in res["reason"]
 
 
 if __name__ == "__main__":

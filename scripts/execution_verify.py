@@ -28,16 +28,44 @@ DEFAULT_MIN_MATCHED = 20
 HARD_MIN_MATCHED = 2
 # PRD §13 tunable
 DEFAULT_T1_RATE_THRESHOLD = 0.90
-# PRD §13 tunable
-DEFAULT_MIN_REGIMES = 2
+# PRD §13 tunable — regime-diversity floor. Lowered 2->1 (issue #507): over a quiet ~10-day
+# window the market legitimately stays in ONE regime (dora: all 11 well-covered ES seats classify
+# low_vol across 6 sessions even with real bars loaded), so requiring 2 made execution_verified
+# structurally unreachable. Regime is now RECORDED truthfully (real bars, see verify_seat) as a
+# diagnostic; a future window that spans regimes can raise this back via --min-regimes.
+DEFAULT_MIN_REGIMES = 1
 # PRD §13 tunable
 DEFAULT_MIN_SESSIONS = 3
-# PRD §13 tunable
-DEFAULT_BAND_TICKS = 4
+# PRD §13 tunable — basis-corrected fidelity band. Widened 4->8 (issue #507): on dora the FAITHFUL
+# ES copy-sim seats have residual per-trade deltas (AFTER median-basis correction) of ~1 tick
+# median / ~6 ticks p90, with occasional ~9-tick outliers — real copy-execution slippage (copy
+# lag), not divergence. A 4-tick band false-failed them (t1_rate 0.62-0.70) while an 8-tick band
+# passes the faithful seats (0.87-0.96) AND still fails a genuinely divergent seat whose EXITS
+# run 11-37 ticks off (t1_rate 0.36). t1_rate threshold stays 0.90 — the band defines a faithful
+# fill, the rate defines how many must be faithful.
+DEFAULT_BAND_TICKS = 8
 # PRD §13 tunable
 DEFAULT_TIMING_TOL_SECS = 180
 # PRD §13 tunable
 ERROR_DEFER_ALARM_FRACTION = 0.25
+# PRD §13 tunable (issue #507) — minimum backtest-coverage fraction.
+# coverage = matched / (matched + unmatched_bt): the share of the backtest's signals the live
+# seat actually executed and we could pair. A backtest signal the live seat never traded
+# (unmatched_bt) is a COVERAGE GAP, not an execution divergence — bench copy-sim seats
+# structurally execute only a fraction of backtest signals (recent enrollment, copy lag,
+# partial sessions). Below this floor the matched sample may be unrepresentative, so the seat
+# DEFERS ('verifying'), never quarantines. Set low for the bench's structural partial coverage;
+# tuned from the dora full-cohort dry-run (issue #507).
+DEFAULT_COVERAGE_MIN = 0.10
+# PRD §13 tunable (issue #507) — max unmatched-live rate. unmatched_live = live round-trips with
+# NO mutual-nearest backtest counterpart (extra/phantom live trades the backtest never sanctioned,
+# OR timing-tolerance pairing artifacts). They are never tier-classified, so they bypass the T0
+# divergence check entirely; a seat overtrading far beyond its backtest must NOT silently verify.
+# rate = unmatched_live / (matched + unmatched_live); above this floor the seat DEFERS
+# ('verifying') — we cannot classify unmapped trades, so DEFER (never quarantine: some are
+# timing artifacts, never pass: too much unexplained live activity to trust fidelity). dora
+# faithful seats sit at 0.14-0.24, so 0.50 clears them ~2x while catching gross overtrading.
+DEFAULT_UNMATCHED_LIVE_RATE_MAX = 0.50
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -265,12 +293,35 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     t1 = 0
     t2 = 0
     matched = 0
+    # issue #507: unmatched trades are a COVERAGE GAP, not an execution divergence, and must
+    # NOT feed t0 (which unconditionally quarantines via decide_execution_verdict). unmatched_bt
+    # = a backtest signal the live seat never executed (bench seats take only a fraction of
+    # signals); unmatched_live = a live trade with no mutual-nearest backtest counterpart
+    # (extra/phantom OR a timing-tolerance pairing artifact). t0 now counts ONLY per-trade fatal
+    # divergences on actually-PAIRED trades (wrong action/size) — "a T0 never rides through".
+    unmatched_bt_total = 0
+    unmatched_live_total = 0
     regimes_seen = set()
     sessions_seen = set()
     # pnl_gap is intentionally NULL: real round-trip live P&L is biased by the marking
     # follow-ups #472/#473 (PRD §10 S9), so the gap is NOT load-bearing yet and must not be
     # persisted as a fabricated number. Weight T0/T1 counts only until those land.
     pnl_gap = None
+
+    def _result(error_defer):
+        # coverage = fraction of pairable backtest signals the live seat actually executed.
+        # unmatched_live is NOT in the denominator: it is not part of the backtest signal set,
+        # so it cannot dilute backtest coverage (it is surfaced separately for diagnostics).
+        denom = matched + unmatched_bt_total
+        coverage = (matched / denom) if denom > 0 else 0.0
+        return {
+            "t0": t0, "t1": t1, "t2": t2, "matched": matched,
+            "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
+            "coverage": coverage,
+            "regimes": len(regimes_seen), "sessions": len(sessions_seen),
+            "roll_intersected": bool(roll_intersected), "pnl_gap": pnl_gap,
+            "error_defer": error_defer,
+        }
 
     for session in sessions:
         pairs = session.get("pairs") or []
@@ -287,12 +338,7 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             bt_trade, live_trade = _pair_parts(pair)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs)
             if tier == "DEFER":
-                return {
-                    "t0": t0, "t1": t1, "t2": t2, "matched": matched,
-                    "regimes": len(regimes_seen), "sessions": len(sessions_seen),
-                    "roll_intersected": bool(roll_intersected), "pnl_gap": pnl_gap,
-                    "error_defer": True,
-                }
+                return _result(error_defer=True)
             matched += 1
             if tier == "T0":
                 t0 += 1
@@ -301,9 +347,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             elif tier == "T2":
                 t2 += 1
 
-        unmatched_bt = int(session.get("unmatched_bt") or 0)
-        unmatched_live = int(session.get("unmatched_live") or 0)
-        t0 += unmatched_bt + unmatched_live
+        unmatched_bt_total += int(session.get("unmatched_bt") or 0)
+        unmatched_live_total += int(session.get("unmatched_live") or 0)
 
         if pairs:
             regimes_seen.add(classify_session_regime(session.get("session_bars") or []))
@@ -311,27 +356,31 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             if session_date is not None:
                 sessions_seen.add(session_date)
 
-    return {
-        "t0": t0,
-        "t1": t1,
-        "t2": t2,
-        "matched": matched,
-        "regimes": len(regimes_seen),
-        "sessions": len(sessions_seen),
-        "roll_intersected": bool(roll_intersected),
-        "pnl_gap": pnl_gap,
-        "error_defer": False,
-    }
+    return _result(error_defer=False)
 
 
 def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_intersected, pnl_gap,
-                             min_matched, t1_rate_threshold, min_regimes, min_sessions) -> (str, str):
+                             min_matched, t1_rate_threshold, min_regimes, min_sessions,
+                             coverage=1.0, coverage_min=0.0,
+                             unmatched_live=0, unmatched_live_rate_max=1.0) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
+
+    `coverage` (issue #507) = matched / (matched + unmatched_bt). A seat below `coverage_min`
+    DEFERS ('verifying') — it executed too small a share of the backtest's signals for the
+    matched sample to be representative; a coverage gap is NOT a divergence and must never
+    quarantine. `coverage`/`coverage_min` default to no-gate (1.0 / 0.0) so legacy positional
+    callers are unchanged.
+
+    `roll_intersected` (issue #507) is RECORDED as a bonus-confidence diagnostic but is NO LONGER
+    a hard gate. Contract rolls are quarterly; hard-gating on one in every ~10-day window made a
+    seat verifiable only ~2 weeks per quarter (on dora, no in-window roll -> every seat deferred
+    regardless of fidelity). It stays in the signature for the recorded diagnostic / future use.
     """
     try:
         if t0 > 0:
-            return ("quarantined", f"quarantine: {t0} T0 fatal divergence(s) — a T0 never rides through")
+            return ("quarantined",
+                    f"quarantine: {t0} T0 fatal divergence(s) on matched trades — a T0 never rides through")
 
         needed_matched = max(HARD_MIN_MATCHED, int(min_matched))
         if matched < needed_matched:
@@ -340,8 +389,21 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
             return ("verifying", f"defer: regime buckets {regimes} below minimum {min_regimes}")
         if sessions < min_sessions:
             return ("verifying", f"defer: sessions {sessions} below minimum {min_sessions}")
-        if not roll_intersected:
-            return ("verifying", "defer: verification window has not intersected a contract roll")
+        # roll_intersected: recorded (see result/persist), intentionally NOT a defer gate (#507).
+        if coverage < coverage_min:
+            return ("verifying",
+                    f"defer: backtest coverage {coverage:.3f} below minimum {coverage_min:.3f} "
+                    f"(matched {matched} of pairable signals — coverage gap, not a divergence)")
+        # unmatched_live gate (#507): extra live trades with no backtest counterpart are never
+        # tier-classified, so they bypass the T0 check. A seat overtrading far beyond its backtest
+        # DEFERS (can't classify unmapped trades -> never quarantine, never silently pass).
+        live_denom = matched + int(unmatched_live)
+        unmatched_live_rate = (int(unmatched_live) / live_denom) if live_denom > 0 else 0.0
+        if unmatched_live_rate > unmatched_live_rate_max:
+            return ("verifying",
+                    f"defer: unmatched_live rate {unmatched_live_rate:.3f} above max "
+                    f"{unmatched_live_rate_max:.3f} ({unmatched_live} live trades with no backtest "
+                    f"counterpart — possible overtrading, cannot assess fidelity)")
 
         t1_rate = t1 / matched
         if t1_rate < t1_rate_threshold:
@@ -545,6 +607,9 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
         "t1": 0,
         "t2": 0,
         "matched": 0,
+        "unmatched_bt": 0,
+        "unmatched_live": 0,
+        "coverage": 0.0,
         "regimes": 0,
         "pnl_gap": 0.0,
         "is_error_defer": is_error_defer,
@@ -558,6 +623,53 @@ def _normalize_time_series(series):
         return converted.dt.tz_convert(None)
     except (TypeError, AttributeError):
         return converted
+
+
+def _load_session_closes(instrument_id, session_dates):
+    """Map each wanted session_date -> list of 1m Close prices for regime classification (#507).
+
+    Was previously hardcoded to [] in verify_seat, so classify_session_regime always returned
+    low_vol and regimes was always 1 (execution_verified unreachable). Uses the backtest's own
+    bar source (src.data.loader.DataLoader) so the recorded regime reflects the same market data
+    the counterfactual saw. The index is normalized to naive-UTC dates to match
+    _normalize_time_series (the basis bt session_date is keyed on).
+
+    Fail-safe by contract: any import/load/slice failure returns {} so callers fall back to []
+    (degenerate low_vol) — it never raises and never fabricates bars (NaN closes are dropped).
+    """
+    out = {}
+    wanted = set(session_dates)
+    if not wanted:
+        return out
+    symbol = str(instrument_id).split(".")[0]
+    try:
+        from src.data.loader import DataLoader
+        df = DataLoader().get_data(symbol)
+        if df is None or getattr(df, "empty", True) or "Close" not in df.columns:
+            # Genuine load failure (no frame / no Close) — NOT a benign per-date empty slice.
+            # WARN loudly so a data-integrity issue is visible (verify_seat converts a TOTAL
+            # blackout into an is_error_defer; this surfaces the cause).
+            print(f"WARN: execution_verify regime bars unavailable for {symbol} "
+                  f"(no data or missing Close column) — regime degrades to low_vol")
+            return out
+        idx = df.index
+        try:
+            if getattr(idx, "tz", None) is not None:
+                idx = idx.tz_convert("UTC").tz_localize(None)
+        except (TypeError, AttributeError):
+            pass
+        sub = df.copy()
+        sub["_session_date"] = idx.date
+        sub = sub[sub["_session_date"].isin(wanted)]
+        for session_date, grp in sub.groupby("_session_date"):
+            closes = [float(c) for c in grp["Close"].to_numpy() if c == c]
+            if closes:
+                out[session_date] = closes
+    except Exception as exc:
+        print(f"WARN: execution_verify regime bars load failed for {symbol}: {exc} "
+              f"— regime degrades to low_vol")
+        return {}
+    return out
 
 
 def _params_from_seat(seat):
@@ -656,6 +768,9 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
 
         pma = _import_post_market_audit()
         session_dates = sorted(set(bt_by_day.keys()) | set(live_by_day.keys()))
+        # issue #507: load real 1m closes per session so classify_session_regime is truthful
+        # (was hardcoded [] -> always low_vol -> regimes always 1). Fail-safe: {} on any failure.
+        regime_closes_by_day = _load_session_closes(instrument_id, session_dates)
         sessions = []
         for session_date in session_dates:
             bt_entries_day = bt_by_day.get(session_date, [])
@@ -672,17 +787,31 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
                 bt_entries_day, bt_trades_day, live_trades_day, mapped_bt, mapped_live
             )
 
-            # Runtime bars are not loaded here; degenerate low_vol keeps the gate fail-safe
-            # until real matched coverage is available across enough sessions/regimes.
             sessions.append({
                 "session_date": session_date,
                 "bt_entries": bt_entries_day,
                 "live_trades_full": live_trades_day,
-                "session_bars": [],
+                # Real bars (#507); empty list -> degenerate low_vol (fail-safe, never crashes).
+                "session_bars": regime_closes_by_day.get(session_date, []),
                 "pairs": pairs,
                 "unmatched_bt": len(unmapped_bt),
                 "unmatched_live": len(unmapped_live),
             })
+
+        # issue #507 (F2 fail-safe): with min_regimes lowered to 1, a TOTAL regime-bar blackout
+        # (DataLoader failure / empty frame / missing Close / session-date misalignment) would
+        # otherwise degrade every scored session to low_vol and SILENTLY pass the regime gate.
+        # If sessions with matched pairs exist but NONE has >=2 real closes, that is a data-
+        # integrity failure, not a verdict -> DEFER loudly (is_error_defer). A partial blackout
+        # (>=1 scored session has real bars) proceeds normally.
+        scored_sessions = [s for s in sessions if s.get("pairs")]
+        if scored_sessions and not any(len(s.get("session_bars") or []) >= 2 for s in scored_sessions):
+            return _defer_result(
+                db, seat, args,
+                "defer: regime bars unavailable for all scored sessions — data integrity, "
+                "not a fidelity verdict",
+                True,
+            )
 
         roll_intersected = bool(pma.detect_contract_roll_days(target_date, [instrument_id]))
         acc = accumulate_window(sessions, args.band_ticks, tick_size, args.timing_tol_secs, roll_intersected)
@@ -693,6 +822,8 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
             acc["sessions"], acc["roll_intersected"], acc["pnl_gap"],
             args.min_matched, args.t1_rate, args.min_regimes, args.min_sessions,
+            acc["coverage"], args.coverage_min,
+            acc["unmatched_live"], args.unmatched_live_rate_max,
         )
         _persist(
             db, sid, current_status, status, acc["t0"], acc["t1"], acc["t2"],
@@ -706,6 +837,9 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             "t1": acc["t1"],
             "t2": acc["t2"],
             "matched": acc["matched"],
+            "unmatched_bt": acc["unmatched_bt"],
+            "unmatched_live": acc["unmatched_live"],
+            "coverage": acc["coverage"],
             "regimes": acc["regimes"],
             "pnl_gap": acc["pnl_gap"],
             "is_error_defer": False,
@@ -770,6 +904,12 @@ def _parse_args(argv=None):
     parser.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS)
     parser.add_argument("--band-ticks", type=int, default=DEFAULT_BAND_TICKS)
     parser.add_argument("--timing-tol-secs", type=int, default=DEFAULT_TIMING_TOL_SECS)
+    parser.add_argument("--coverage-min", type=float, default=DEFAULT_COVERAGE_MIN,
+                        help="minimum backtest-coverage fraction matched/(matched+unmatched_bt) "
+                             "below which a seat DEFERS (issue #507)")
+    parser.add_argument("--unmatched-live-rate-max", type=float, default=DEFAULT_UNMATCHED_LIVE_RATE_MAX,
+                        help="max unmatched_live/(matched+unmatched_live) above which a seat DEFERS "
+                             "— guards against overtrading bypassing the T0 check (issue #507)")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
@@ -788,7 +928,9 @@ def main(argv=None):
     slippage_eta = ev._conservative_slippage_eta()
 
     print("execution_verify: per-seat execution-fidelity scorer")
-    print(f"window_days={args.window_days} min_matched={args.min_matched} dry_run={args.dry_run}")
+    print(f"window_days={args.window_days} min_matched={args.min_matched} "
+          f"coverage_min={args.coverage_min} unmatched_live_rate_max={args.unmatched_live_rate_max} "
+          f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} dry_run={args.dry_run}")
 
     results = []
     with get_db() as db:
@@ -801,7 +943,10 @@ def main(argv=None):
             print(
                 f"seat {result['id']}: {result['status']} "
                 f"matched={result['matched']} t0={result['t0']} t1={result['t1']} "
-                f"t2={result['t2']} regimes={result['regimes']} reason={result['reason']}"
+                f"t2={result['t2']} unmatched_bt={result.get('unmatched_bt', 0)} "
+                f"unmatched_live={result.get('unmatched_live', 0)} "
+                f"coverage={result.get('coverage', 0.0):.3f} "
+                f"regimes={result['regimes']} reason={result['reason']}"
             )
         if not args.dry_run:
             db.commit()
