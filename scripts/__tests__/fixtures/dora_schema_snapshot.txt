@@ -257,6 +257,7 @@ frequency_distribution|avg_phase3_score|double precision
 frequency_distribution|frequency_category|text
 frequency_distribution|run_count|bigint
 ft_pipeline_config|grandfather_cutover_at|timestamp without time zone
+ft_pipeline_config|grandfather_ttl_days|integer
 ft_pipeline_config|id|boolean
 ft_pipeline_config|invariant_enforced|boolean
 ft_pipeline_config|notes|text
