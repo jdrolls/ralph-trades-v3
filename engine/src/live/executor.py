@@ -6941,6 +6941,12 @@ class StrategyExecutor:
                 # global snapshot); only the broker dispatch is batched.
                 to_dispatch: list[tuple[LiveStrategy, dict]] = []
 
+                # #516: read the eval-take buffer once per tick (hoisted out of the
+                # per-strategy loop). get_settings() is lru_cached, but reading it once
+                # keeps the hot loop clean.
+                from src.config import get_settings
+                _eval_pass_buffer = get_settings().ralph_eval_pass_buffer
+
                 for strategy in self.strategies:
                     # #516: real-time eval profit-target take. Fires BEFORE the
                     # session/risk gates: when an EVAL account's live net-liq
@@ -6948,11 +6954,10 @@ class StrategyExecutor:
                     # the open position to realize the win, then disable and
                     # mark eval_passed. The eval_threshold_monitor cron remains
                     # the settled-cash backstop.
-                    from src.config import get_settings
                     if strategy.current_position != 0 and self._eval_profit_target_reached(
                         strategy,
                         now=datetime.utcnow(),
-                        buffer=get_settings().ralph_eval_pass_buffer,
+                        buffer=_eval_pass_buffer,
                     ):
                         ct_instrument = strategy.live_instrument_id or strategy.instrument_id
                         await self._take_eval_profit(strategy, ct_instrument)
