@@ -238,6 +238,10 @@ class Settings(BaseSettings):
     # signal-for-signal. Per-strategy gates that DO mirror the backtest
     # (max_positions, daily_loss_limit, max_drawdown trailing kill) stay enforced.
     ralph_live_backtest_faithful: bool = Field(default=False)
+    # #516: dollar buffer added on top of (account_size + profit_target) before
+    # the executor's real-time eval-take fires. Avoids flattening on a marginal
+    # tick that the cron's settled-cash check wouldn't yet confirm.
+    ralph_eval_pass_buffer: float = Field(default=50.0)
     # #407: dispatch same-tick signals concurrently via asyncio.gather instead
     # of serially. Identical strategies firing one bar-close signal otherwise
     # fill seconds apart at a moving price (median 12.3s spread at N=6, max
