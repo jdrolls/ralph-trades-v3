@@ -48,6 +48,14 @@ from datetime import timedelta
 OPEN_TOL_SECS = 120
 # How far AFTER closed_at a close-leg fill may sit.
 CLOSE_TOL_SECS = 300
+# Max time gap between a missing leg's expected timestamp (opened_at / closed_at) and the
+# nearest candidate fill that we will accept as THIS position's leg. A position's own
+# open/close fill is ~simultaneous with opened_at/closed_at (seconds); a fill farther than
+# this is almost certainly a NEIGHBOR round-trip's stray fill that merely fell inside the
+# generous candidacy window. Reject it -> the leg stays unlinked -> the round-trip stays
+# uncomputable -> DEFER, never a wrong-fill link that would corrupt the round-trip price
+# and the T0/T1/T2 verdict (code-review #506: neighbor cross-link in dense sessions).
+MAX_LEG_DELTA_SECS = 120
 # A backfill that links 0 rows across a non-empty candidate cohort is suspicious;
 # surfaced as a WARN, not a hard failure (a fully-linked cohort is also 0 links).
 
@@ -84,9 +92,12 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
     candidate_fills: list of dicts with 'id','side','nt_time'.
     consumed: set of fill ids already claimed this run (mutated: claimed ids added).
 
-    Returns a list of fill ids to link to this position. Fail-safe: a leg with zero
-    eligible candidates is skipped (not in the returned list); a leg is never linked to
-    an already-consumed fill.
+    Returns a list of fill ids to link to this position. Fail-safe: a leg is SKIPPED (not
+    in the returned list, leaving the round-trip uncomputable -> DEFER) when it has zero
+    eligible candidates, when its only candidates are already consumed, OR when the nearest
+    candidate is farther than MAX_LEG_DELTA_SECS from the leg's expected time (a likely
+    neighbor-round-trip fill). A leg is never linked to an already-consumed fill and never
+    force-linked to a too-distant fill.
     """
     try:
         qty = int(pos.get("quantity") or 0)
@@ -127,7 +138,10 @@ def plan_links_for_position(pos, linked_fills, candidate_fills, consumed):
             if best_delta is None or delta < best_delta:
                 best_delta = delta
                 best_id = cid
-        if best_id is not None:
+        # Accept only if the nearest candidate sits within MAX_LEG_DELTA_SECS of the leg's
+        # expected time; a farther "nearest" is a neighbor's stray fill -> skip (DEFER),
+        # never force-link a wrong fill onto a money-path round-trip.
+        if best_id is not None and best_delta is not None and best_delta <= MAX_LEG_DELTA_SECS:
             consumed.add(best_id)
             to_link.append(best_id)
     return to_link

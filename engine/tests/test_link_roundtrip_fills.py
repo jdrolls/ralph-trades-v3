@@ -98,6 +98,28 @@ def test_picks_nearest_in_time_candidate():
     assert out == [2]
 
 
+def test_far_candidate_beyond_max_delta_rejected():
+    # Neighbor cross-link guard (PR #506 review): the only candidate sits >MAX_LEG_DELTA_SECS
+    # from the leg's expected time (a likely neighbor-round-trip fill) -> NOT linked (the
+    # round-trip stays uncomputable -> DEFER, never a wrong-fill link).
+    from datetime import timedelta
+    consumed = set()
+    linked = [{"side": "Short"}]  # missing close leg (buy/Long), expected near C
+    far_ts = C + timedelta(seconds=lk.MAX_LEG_DELTA_SECS + 60)
+    out = lk.plan_links_for_position(_pos(-1), linked, [_cand(99, "Long", far_ts)], consumed)
+    assert out == []
+    assert 99 not in consumed
+
+
+def test_candidate_within_max_delta_accepted():
+    from datetime import timedelta
+    consumed = set()
+    linked = [{"side": "Short"}]
+    near_ts = C + timedelta(seconds=lk.MAX_LEG_DELTA_SECS - 10)
+    out = lk.plan_links_for_position(_pos(-1), linked, [_cand(77, "Long", near_ts)], consumed)
+    assert out == [77]
+
+
 def test_zero_quantity_position_links_nothing():
     consumed = set()
     out = lk.plan_links_for_position(_pos(0), [{"side": "Long"}], [_cand(1, "Short", O)], consumed)
