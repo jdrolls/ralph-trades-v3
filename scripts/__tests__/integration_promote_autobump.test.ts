@@ -36,14 +36,17 @@ import postgres from 'postgres';
 import {
   promoteVerifiedBenchRows,
   applyAutoBumpEvictions,
+  enrollAutoBumpCandidates,
   freshSummary,
   MASS_DISABLE_THRESHOLD,
 } from '../refresh_bench.ts';
-import type { SeatOccupant } from '../auto_bump.ts';
+import type { SeatOccupant, WaitingCandidate } from '../auto_bump.ts';
 
 const TEST_DB_URL = 'postgres://ralph:ralph@127.0.0.1:55432/ralph';
 const TEST_FIRM = 'test-promote-autobump';
 const TEST_INSTRUMENT = 'TST.v.0';
+const TEST_INSTRUMENT2 = 'TST2.v.0';
+const TEST_INSTRUMENT3 = 'TST3.v.0';
 
 if (!TEST_DB_URL.includes('55432')) {
   throw new Error('integration_promote_autobump.test.ts: refusing to run against non-fixture postgres');
@@ -221,16 +224,19 @@ beforeAll(async () => {
     VALUES (${TEST_FIRM}, 3, 2, 1, true)
     ON CONFLICT (firm) DO UPDATE SET target_bench_size = 3, enabled = true
   `;
-  // Dedicated test instrument so the live-cohort instrument count for our seeds is deterministically 0.
-  const instr = await sql<{ active: boolean }[]>`SELECT active FROM instruments WHERE id = ${TEST_INSTRUMENT}`;
-  if (instr.length === 0) {
-    await sql`
-      INSERT INTO instruments (id, symbol, tick_size, tick_value, point_value, fee, slippage_ticks, slippage_pessimistic_ticks, active)
-      VALUES (${TEST_INSTRUMENT}, 'TST', 0.25, 5.0, 20.0, 4.0, 1, 2, true)
-      ON CONFLICT DO NOTHING
-    `;
-  } else if (instr[0].active !== true) {
-    await sql`UPDATE instruments SET active = true WHERE id = ${TEST_INSTRUMENT}`;
+  // Dedicated test instruments so the live-cohort instrument count for our seeds is
+  // deterministically 0 and distinct instruments are available for the diversity-backfill test.
+  for (const instId of [TEST_INSTRUMENT, TEST_INSTRUMENT2, TEST_INSTRUMENT3]) {
+    const instr = await sql<{ active: boolean }[]>`SELECT active FROM instruments WHERE id = ${instId}`;
+    if (instr.length === 0) {
+      await sql`
+        INSERT INTO instruments (id, symbol, tick_size, tick_value, point_value, fee, slippage_ticks, slippage_pessimistic_ticks, active)
+        VALUES (${instId}, ${instId.slice(0, 4)}, 0.25, 5.0, 20.0, 4.0, 1, 2, true)
+        ON CONFLICT DO NOTHING
+      `;
+    } else if (instr[0].active !== true) {
+      await sql`UPDATE instruments SET active = true WHERE id = ${instId}`;
+    }
   }
   await cleanup();
 });
@@ -253,7 +259,10 @@ describe('promoteVerifiedBenchRows — promotion gate via promote_live_strategy'
     const wOk = await seedWinner('prom_ok', 'edge_validated', TEST_INSTRUMENT, 'orb');
     const lsOk = await seedBenchLiveStrategy(wOk, seatOk, 'execution_verified');
     // Ineligible: seat NOT execution_verified (still verifying), even though winner is edge_validated.
-    const wNo = await seedWinner('prom_no', 'edge_validated', TEST_INSTRUMENT, 'donchian');
+    // On a DISTINCT instrument so the eligible-set prefilter — not the diversity cap on the shared
+    // instrument — is what keeps it out; if the execution_verified gate were removed it would
+    // promote (and this test would fail), proving the gate is what blocks it (PR #515 Forge LOW).
+    const wNo = await seedWinner('prom_no', 'edge_validated', TEST_INSTRUMENT2, 'donchian');
     const lsNo = await seedBenchLiveStrategy(wNo, seatNo, 'verifying');
 
     const summary = freshSummary(opts({ firm: TEST_FIRM }));
@@ -270,6 +279,8 @@ describe('promoteVerifiedBenchRows — promotion gate via promote_live_strategy'
     const promoted = summary.promotions.filter((p) => p.promoted);
     expect(promoted.length).toBe(1);
     expect(promoted[0].live_strategy_id).toBe(lsOk);
+    // The ineligible row never entered the eligible set at all — no promotions entry for it.
+    expect(summary.promotions.find((p) => p.live_strategy_id === lsNo)).toBeUndefined();
 
     // The guarded SQL fn is the single writer — calling it directly on the ineligible row
     // must REFUSE (promoted=false), proving promotion can't bypass the gate.
@@ -340,8 +351,10 @@ describe('applyAutoBumpEvictions — gotcha #83 + MASS_DISABLE_THRESHOLD', () =>
     expect(lsById.get(lsClean)).toBe(false);  // disabled after retire
     expect(lsById.get(lsOpen)).toBe(true);     // never retired → never disabled
 
-    // The blocked retire is surfaced (non-fatal) on rowErrors, not silently dropped.
-    expect(summary.rowErrors.some((e) => e.includes(String(brOpen)))).toBe(true);
+    // The blocked retire is surfaced (non-fatal) on rowErrors, not silently dropped. Match the
+    // full reason segment incl. the trailing ": " delimiter so a numeric-substring id (5 vs 51)
+    // can't match spuriously (PR #515 silent-failure-hunter F2).
+    expect(summary.rowErrors.some((e) => e.includes(`bench_row=${brOpen}: race-protection blocked retire`))).toBe(true);
     // The open position is untouched.
     const pos = await sql<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM live_positions WHERE live_strategy_id = ${lsOpen} AND closed_at IS NULL
@@ -377,5 +390,52 @@ describe('applyAutoBumpEvictions — gotcha #83 + MASS_DISABLE_THRESHOLD', () =>
     expect(enabled[0].n).toBe(n);
     // Seeds 11 full eviction scenarios (≈55 sequential round-trips) + an 11-row eviction
     // pass, so it runs past bun's 5s default per-test budget on a remote fixture.
+  }, 30_000);
+});
+
+describe('enrollAutoBumpCandidates — issue #498 per-firm diversity caps', () => {
+  function waitingFor(winnerId: string, instrumentId: string, strategyTypeId: string): WaitingCandidate {
+    return { winnerId, instrumentId, strategyTypeId, expectedWeeklyTrades: 10, forwardScore: 0.5 };
+  }
+
+  test('cap-rejects a same-instrument winner, backfills with a diverse one, never overfills the seat budget', async () => {
+    // 3 free bench seats so seat availability is NOT the limiter — the instrument cap is.
+    // target_bench_size=3 ⇒ instrument_cap = ceil(0.2*3) = 1.
+    for (let i = 0; i < 3; i++) await seedSimAccount('ab_seat_' + i);
+
+    // Priority order w1 > w2 > w3 > w4. w1/w2 share TEST_INSTRUMENT; w3/w4 are distinct.
+    const w1 = await seedWinner('ab_1', 'edge_validated', TEST_INSTRUMENT, 'orb');
+    const w2 = await seedWinner('ab_2', 'edge_validated', TEST_INSTRUMENT, 'orb');
+    const w3 = await seedWinner('ab_3', 'edge_validated', TEST_INSTRUMENT2, 'donchian');
+    const w4 = await seedWinner('ab_4', 'edge_validated', TEST_INSTRUMENT3, 'orb');
+    const waiting: WaitingCandidate[] = [
+      waitingFor(w1, TEST_INSTRUMENT, 'orb'),
+      waitingFor(w2, TEST_INSTRUMENT, 'orb'),
+      waitingFor(w3, TEST_INSTRUMENT2, 'donchian'),
+      waitingFor(w4, TEST_INSTRUMENT3, 'orb'),
+    ];
+
+    // Budget = 2 seats. Expected walk: w1 enroll (TST→cap) → w2 instrument_cap skip →
+    // w3 enroll (distinct instrument backfill) → budget reached, w4 never processed.
+    const summary = freshSummary(opts({ firm: TEST_FIRM }));
+    await enrollAutoBumpCandidates(sql, opts({ firm: TEST_FIRM }), summary, waiting, 2);
+
+    const enrolled = summary.enrollments.filter((e) => e.status === 'enrolled').map((e) => e.winner_id);
+    // Exactly 2 enrolled (budget honored, no overfill), and they are the DIVERSE pair w1 + w3.
+    expect(enrolled.length).toBe(2);
+    expect(new Set(enrolled)).toEqual(new Set([w1, w3]));
+    // w2 was cap-rejected — and this is the proof the #498 guard runs at all (the OLD code
+    // enrolled every passed candidate with no cap check). A pre-slice-to-budget bug would
+    // instead drop w3 (never seen) and under-fill to 1; here w3 backfills past w2's reject.
+    expect(summary.rowErrors.some((e) => e.includes(w2) && e.includes('diversity_instrument_cap'))).toBe(true);
+    // w4 was beyond the budget — never enrolled, never on the bench.
+    expect(enrolled).not.toContain(w4);
+
+    // Confirm the actual bench rows: only w1 + w3 for the test firm.
+    const benchWinners = await sql<{ winner_id: string }[]>`
+      SELECT winner_id::text FROM forward_test_bench
+      WHERE firm = ${TEST_FIRM} AND status IN ('testing','graduated')
+    `;
+    expect(new Set(benchWinners.map((r) => r.winner_id))).toEqual(new Set([w1, w3]));
   }, 30_000);
 });

@@ -2650,8 +2650,13 @@ async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary):
     return;
   }
 
-  const freeEnrollCount = Math.min(Math.max(0, freeSeats), plan.enroll.length);
-  await enrollAutoBumpCandidates(sql, opts, summary, plan.enroll.slice(0, freeEnrollCount));
+  // PR #515 (Forge HIGH): enroll against the FULL priority-ordered waiting list with the
+  // free-seat count as the budget, NOT plan.enroll's pre-truncated free-seat slice — so a
+  // cap-rejected high-priority winner is backfilled by a lower-priority diverse one and the
+  // free seats actually fill (the pre-slice left them empty). enrollAutoBumpCandidates caps
+  // the count at the budget, so it never overfills.
+  const freeEnrollCount = Math.min(Math.max(0, freeSeats), waiting.length);
+  await enrollAutoBumpCandidates(sql, opts, summary, waiting, freeEnrollCount);
 
   if (plan.evict.length > 0 && !opts.autoBumpEvict) {
     for (const benchRowId of plan.evict) {
@@ -2661,8 +2666,14 @@ async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary):
   }
 
   if (plan.evict.length > 0) {
+    const retiredBefore = summary.retirements.length;
     await applyAutoBumpEvictions(sql, opts, summary, occupants, plan.evict);
-    await enrollAutoBumpCandidates(sql, opts, summary, plan.enroll.slice(freeEnrollCount));
+    // Re-walk the full waiting list to fill the seats eviction actually freed. The fresh
+    // per-firm snapshots inside enrollAutoBumpCandidates reflect the call-1 enrollments and
+    // the now-retired rows, so cap room opened by eviction is honored and already-enrolled
+    // winners are skipped by tryEnrollOne's guard (status!='enrolled' → no budget spent).
+    const freed = summary.retirements.length - retiredBefore;
+    await enrollAutoBumpCandidates(sql, opts, summary, waiting, freed);
   }
 }
 
@@ -2724,62 +2735,93 @@ async function loadAutoBumpWaiting(sql: Sql): Promise<WaitingCandidate[]> {
   }));
 }
 
-async function enrollAutoBumpCandidates(
+// Per-firm running diversity state for the auto-bump enroll walk (issue #498). Seeded
+// from a firm's current bench composition, mutated in place as candidates are accepted.
+interface AutoBumpFirmDiversityState {
+  enrolled: Set<string>;
+  instCount: Map<string, number>;
+  stCount: Map<string, number>;
+  instrumentCap: number;
+  strategyTypeCap: number;
+}
+
+export async function enrollAutoBumpCandidates(
   sql: Sql,
   opts: CliOptions,
   summary: RefreshSummary,
   waiting: WaitingCandidate[],
+  maxEnroll: number,
 ): Promise<void> {
-  if (waiting.length === 0) return;
+  if (waiting.length === 0 || maxEnroll <= 0) return;
   const candidatePool = await loadAutoBumpCandidatePool(sql, opts);
 
-  // Issue #498 — apply the SAME per-firm diversity caps that enrollFirm enforces
-  // via pickDiversifiedCandidates. The auto-bump flywheel previously routed straight
-  // to tryEnrollOne with no cap check, so it could re-collapse a firm's bench onto a
-  // single instrument / strategy-type — the exact issue-#374 regression the diversified
-  // picker exists to prevent. We resolve each waiting winner to its Candidate (which
-  // carries the firm), group by firm, then let the picker reject cap-exceeding and
-  // duplicate winners before enrolling. Planner priority order is preserved because the
-  // per-firm list keeps insertion order and the picker walks candidates in that order.
+  // Issue #498 — auto-bump enroll must honor the SAME per-firm diversity caps that
+  // enrollFirm enforces via pickDiversifiedCandidates, or the flywheel can re-collapse a
+  // firm's bench onto one instrument / strategy-type (the issue-#374 regression).
+  //
+  // PR #515 (Forge HIGH): we walk the FULL priority-ordered `waiting` list — NOT a
+  // pre-sliced free-seat prefix — and enroll up to `maxEnroll` (the available-seat
+  // budget). Walking the full list means a cap-rejected high-priority winner is backfilled
+  // by a lower-priority diverse one, so free seats don't stay empty; capping the count at
+  // maxEnroll means we never overfill. Per-firm diversity state is tracked as we go;
+  // global priority is preserved because `waiting` is already priority-ordered and we walk
+  // it exactly once (not grouped per firm, which would bias toward firm-insertion order).
   const targetByFirm = new Map<string, number>();
   for (const cfg of await loadConfig(sql, opts.firm)) {
     targetByFirm.set(cfg.firm, opts.maxBenchPerFirm ?? cfg.target_bench_size);
   }
 
-  const byFirm = new Map<string, Candidate[]>();
+  const firmState = new Map<string, AutoBumpFirmDiversityState>();
+  const stateFor = async (firm: string): Promise<AutoBumpFirmDiversityState> => {
+    const existing = firmState.get(firm);
+    if (existing) return existing;
+    const snap = await loadCurrentBenchDiversity(sql, firm);
+    // Fall back to the live snapshot size if a config row is missing so a config gap never
+    // drives the cap toward 0; the floor-1 below also guarantees a non-zero cap.
+    const target = targetByFirm.get(firm) ?? Math.max(1, snap.benchRows.length);
+    const state: AutoBumpFirmDiversityState = {
+      enrolled: new Set(snap.enrolledWinnerIds),
+      instCount: new Map(snap.instrumentCount),
+      stCount: new Map(snap.strategyTypeCount),
+      instrumentCap: Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * target)),
+      strategyTypeCap: Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * target)),
+    };
+    firmState.set(firm, state);
+    return state;
+  };
+
+  let enrolledCount = 0;
   for (const selected of waiting) {
+    if (enrolledCount >= maxEnroll) break;
     const cand = candidatePool.get(selected.winnerId);
     if (!cand) {
       summary.rowErrors.push(`auto_bump enroll skip ${selected.winnerId}: not in candidate pool`);
       continue;
     }
-    const list = byFirm.get(cand.firm);
-    if (list) list.push(cand);
-    else byFirm.set(cand.firm, [cand]);
-  }
-
-  // Shared across firms so a winner can't be picked for two firms in one batch
-  // (defense-in-depth — loadAutoBumpCandidatePool already maps each winner to a single
-  // firm, so this is a no-op in the common case, but it mirrors enrollFirm's contract).
-  const crossFirm = new Set<string>();
-
-  for (const [firm, firmCands] of byFirm) {
-    const snap = await loadCurrentBenchDiversity(sql, firm);
-    // Fall back to the candidate count if a config row is missing so a config gap never
-    // silently drives the cap toward 0 (which would reject every candidate). Caps still
-    // floor at 1 inside pickDiversifiedCandidates.
-    const targetBenchSize = targetByFirm.get(firm) ?? firmCands.length;
-    const pick = pickDiversifiedCandidates(firmCands, snap, firmCands.length, targetBenchSize, crossFirm);
-    for (const rej of pick.rejected) {
-      summary.rowErrors.push(`auto_bump enroll skip ${rej.winner_id}: diversity_${rej.reason} (firm=${firm})`);
+    const state = await stateFor(cand.firm);
+    if (state.enrolled.has(cand.winner_id)) {
+      summary.rowErrors.push(`auto_bump enroll skip ${cand.winner_id}: diversity_duplicate_winner (firm=${cand.firm})`);
+      continue;
     }
-    for (const cand of pick.picked) {
-      try {
-        const res = await tryEnrollOne(sql, opts, cand, cand.firm, 'eval');
-        summary.enrollments.push(res);
-      } catch (e) {
-        pushRowError(summary, `auto_bump enroll winner_id=${cand.winner_id}`, e);
+    if ((state.instCount.get(cand.instrument_id) ?? 0) >= state.instrumentCap) {
+      summary.rowErrors.push(`auto_bump enroll skip ${cand.winner_id}: diversity_instrument_cap (firm=${cand.firm})`);
+      continue;
+    }
+    if ((state.stCount.get(cand.strategy_type_id) ?? 0) >= state.strategyTypeCap) {
+      summary.rowErrors.push(`auto_bump enroll skip ${cand.winner_id}: diversity_strategy_type_cap (firm=${cand.firm})`);
+      continue;
+    }
+    try {
+      const res = await tryEnrollOne(sql, opts, cand, cand.firm, 'eval');
+      summary.enrollments.push(res);
+      if (res.status === 'enrolled') {
+        enrolledCount += 1;
+        state.enrolled.add(cand.winner_id);
+        state.instCount.set(cand.instrument_id, (state.instCount.get(cand.instrument_id) ?? 0) + 1);
+        state.stCount.set(cand.strategy_type_id, (state.stCount.get(cand.strategy_type_id) ?? 0) + 1);
       }
+    } catch (e) {
+      pushRowError(summary, `auto_bump enroll winner_id=${cand.winner_id}`, e);
     }
   }
 }
