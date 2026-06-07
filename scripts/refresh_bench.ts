@@ -2524,7 +2524,7 @@ async function runPromote(sql: Sql, opts: CliOptions, summary: RefreshSummary): 
   }
 }
 
-async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   const cfgs = await loadConfig(sql, opts.firm);
   const target = cfgs.reduce((sum, cfg) => sum + cfg.target_bench_size, 0);
   const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * target));
@@ -2797,7 +2797,7 @@ async function loadAutoBumpCandidatePool(sql: Sql, opts: CliOptions): Promise<Ma
   return pool;
 }
 
-async function applyAutoBumpEvictions(
+export async function applyAutoBumpEvictions(
   sql: Sql,
   opts: CliOptions,
   summary: RefreshSummary,
@@ -3000,7 +3000,7 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
   return s.errors.length > 0 ? 5 : 0;
 }
 
-function freshSummary(opts: CliOptions): RefreshSummary {
+export function freshSummary(opts: CliOptions): RefreshSummary {
   const now = new Date().toISOString();
   return {
     startedAt: now,
