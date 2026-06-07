@@ -45,6 +45,18 @@ def real_numpy():
     return _restore_real("numpy")
 
 
+@pytest.fixture
+def real_sqlalchemy():
+    # A polluting sibling (test_bar_export_alert.py) does
+    # sys.modules.setdefault("sqlalchemy", MagicMock()) at import. Under suite collection
+    # that leaves `from sqlalchemy import text` returning a MagicMock, so any test that
+    # asserts on the SQL STRING _load_seats / _persist emit would compare against
+    # str(MagicMock) and fail (positive asserts) or pass spuriously (negative asserts).
+    # Restore the real module so these SQL-contract tests are pollution-immune regardless
+    # of collection order. Restoring real (vs. injecting a mock) leaves a correct sys.modules.
+    return _restore_real("sqlalchemy")
+
+
 class _FakeResult:
     def __init__(self, rowcount=1, rows=None):
         self.rowcount = rowcount
@@ -296,7 +308,7 @@ def test_persist_dry_run_noop():
     assert db.calls == []
 
 
-def test_persist_pending_uses_two_updates_and_no_direct_verify_jump():
+def test_persist_pending_uses_two_updates_and_no_direct_verify_jump(real_sqlalchemy):
     db = _FakeDB(rowcount=1)
     xv._persist(db, 123, "pending", "execution_verified", 0, 20, 0, 20, 2, 0.0, "ok", False)
     assert len(db.calls) == 2
@@ -477,6 +489,11 @@ def _load_default_seats_sql():
     """Capture the default (all-seats) SQL string _load_seats emits."""
     import re
 
+    # Pollution immunity: a sibling mocks sqlalchemy in sys.modules, which would make
+    # `from sqlalchemy import text` return a MagicMock and corrupt the captured SQL string
+    # under suite collection. Restore the real module before emitting the query.
+    _restore_real("sqlalchemy")
+
     class _Args0:
         strategy_id = None
         limit = None
@@ -538,7 +555,7 @@ def test_load_seats_columns_exist_in_real_schema():
         )
 
 
-def test_load_seats_strategy_id_path_unchanged():
+def test_load_seats_strategy_id_path_unchanged(real_sqlalchemy):
     # ISC-4: an explicit --strategy-id verifies that one seat directly; it must not
     # gain the bench-role cohort filter or any sim_accounts reference.
     class _ArgsSid:
@@ -551,6 +568,31 @@ def test_load_seats_strategy_id_path_unchanged():
     assert "ls.id = :sid" in sql, sql
     assert db.calls[0][1] == {"sid": 42}
     assert "role" not in sql and "sim_accounts" not in sql, sql
+
+
+def test_load_seats_filters_disabled_bench_seats():
+    # #513: the default cohort must restrict to enabled bench seats. A disabled bench
+    # seat is not a promotion candidate, so scoring it is wasted work that ~3x'd the
+    # runtime on dora (158 pending/verifying bench seats, only ~48 enabled). The filter
+    # mirrors the funnel's enabled cohort (ft_funnel.py: ls.is_enabled = true).
+    sql = _load_default_seats_sql().lower()
+    assert "ls.is_enabled = true" in sql, f"default cohort must scope to enabled seats: {sql}"
+
+
+def test_load_seats_strategy_id_path_has_no_is_enabled_filter(real_sqlalchemy):
+    # #513 anti-regression: a targeted --strategy-id re-score must verify exactly the
+    # named seat regardless of its is_enabled state (an operator re-scoring a disabled
+    # seat on purpose), so the explicit path must NOT inherit the cohort is_enabled gate.
+    # real_sqlalchemy keeps this negative assert honest — without it a MagicMock'd SQL
+    # string would pass the "is_enabled not in sql" check spuriously under collection.
+    class _ArgsSid:
+        strategy_id = 7
+        limit = None
+
+    db = _FakeDB(rowcount=0)
+    xv._load_seats(db, _ArgsSid())
+    sql = " ".join(db.calls[0][0].split()).lower()
+    assert "is_enabled" not in sql, f"--strategy-id path must not gain the is_enabled gate: {sql}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -866,6 +908,101 @@ def test_verify_seat_partial_regime_bars_proceeds(monkeypatch, real_pandas):
     assert res["is_error_defer"] is False, res
     assert res["status"] == "verifying"            # matched=1 < min_matched -> benign defer
     assert "regime bars unavailable" not in res["reason"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Per-seat commit durability (issue #512)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# #512: main() committed once AFTER the loop, so a `timeout 3600` kill mid-loop (or a
+# crash) rolled back EVERY verdict written that run — "resume" meant redo from scratch.
+# main() now commits per seat; a timeout keeps the verdicts already landed and only the
+# in-flight seat is re-scored next run. These tests drive main() with the heavy deps
+# (get_db / edge_validate / _load_seats / verify_seat) stubbed so we can count commits.
+
+
+class _CommitCountingDB:
+    def __init__(self, fail_on_seat_ids=()):
+        self.commits = 0
+        self.rollbacks = 0
+        self._fail = set(fail_on_seat_ids)
+        self.last_seat = None  # set by the verify_seat stub before each commit
+
+    def commit(self):
+        if self.last_seat in self._fail:
+            raise RuntimeError(f"simulated commit failure for seat {self.last_seat}")
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class _DBCtx:
+    def __init__(self, db):
+        self._db = db
+
+    def __enter__(self):
+        return self._db
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _install_main_stubs(monkeypatch, db, seat_ids):
+    # get_db is imported inside main() as `from src.database.connection import get_db`.
+    # Inject a fake module so no real DB connection is opened. monkeypatch.setitem
+    # auto-restores at teardown, so this does NOT pollute sibling tests.
+    fake_conn = types.ModuleType("src.database.connection")
+    fake_conn.get_db = lambda: _DBCtx(db)
+    monkeypatch.setitem(sys.modules, "src.database.connection", fake_conn)
+
+    class _EV:
+        @staticmethod
+        def _conservative_slippage_eta():
+            return 0.0
+
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
+    monkeypatch.setattr(xv, "_load_seats", lambda _db, _args: [{"id": sid} for sid in seat_ids])
+
+    def _fake_verify(fake_db, seat, _args, _eta):
+        sid = seat["id"]
+        fake_db.last_seat = sid  # so _CommitCountingDB.commit() knows which seat
+        return {
+            "id": sid, "status": "verifying", "matched": 0, "t0": 0, "t1": 0,
+            "t2": 0, "regimes": 0, "reason": "stub",
+        }
+
+    monkeypatch.setattr(xv, "verify_seat", _fake_verify)
+
+
+def test_main_commits_per_seat_not_once(monkeypatch):
+    # ISC-3: one commit per seat, not a single commit after the loop. With N=3 seats and
+    # a clean run, exactly 3 commits land — proving partial progress is persisted as it
+    # is produced (a timeout after seat 2 would keep seats 1 and 2).
+    db = _CommitCountingDB()
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3])
+    xv.main([])
+    assert db.commits == 3, f"expected one commit per seat, got {db.commits}"
+    assert db.rollbacks == 0
+
+
+def test_main_per_seat_commit_failure_rolls_back_and_continues(monkeypatch):
+    # ISC-3 resilience: a commit failure on one seat (e.g. a session left failed by a
+    # caught DB error) must roll back THAT seat and keep going — one bad seat cannot
+    # abort the whole batch. Seats 1 and 3 commit; seat 2's commit raises -> rollback.
+    db = _CommitCountingDB(fail_on_seat_ids={2})
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2, 3])
+    xv.main([])
+    assert db.commits == 2, f"good seats must still commit, got {db.commits}"
+    assert db.rollbacks == 1, f"the failed seat must roll back once, got {db.rollbacks}"
+
+
+def test_main_dry_run_never_commits(monkeypatch):
+    # ISC-3 anti-regression: --dry-run must not write or commit anything.
+    db = _CommitCountingDB()
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2])
+    xv.main(["--dry-run"])
+    assert db.commits == 0 and db.rollbacks == 0
 
 
 if __name__ == "__main__":

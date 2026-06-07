@@ -874,6 +874,12 @@ def _load_seats(db, args):
     # not exist on the prod schema (the real discriminator is the role column) and
     # crashed every default run; the sim_accounts JOIN existed only for that filter and
     # is dropped. See issue #501.
+    #
+    # is_enabled = true: a disabled bench seat is not a promotion candidate, so it needs
+    # no execution verdict. The dora cohort is 158 pending/verifying bench seats but only
+    # ~48 are enabled, so scoring the ~110 disabled ones ~3x'd the runtime (49 min vs a
+    # projected ~15) and ate into the wrapper's 3600s cap. This scopes P2 to the same
+    # enabled cohort the funnel (ft_funnel.py) reports. See issue #513.
     return db.execute(
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
@@ -883,6 +889,7 @@ def _load_seats(db, args):
             "WHERE ls.execution_status IN ('pending','verifying') "
             "AND ls.execution_status != 'grandfathered' "
             "AND ls.role = 'bench' "
+            "AND ls.is_enabled = true "
             "ORDER BY ls.id" + limit_clause
         ),
         params,
@@ -948,8 +955,24 @@ def main(argv=None):
                 f"coverage={result.get('coverage', 0.0):.3f} "
                 f"regimes={result['regimes']} reason={result['reason']}"
             )
-        if not args.dry_run:
-            db.commit()
+            # Commit per-seat so partial progress survives a mid-loop timeout. The cron
+            # wrapper caps the run at `timeout 3600`; a single commit-after-the-loop loses
+            # EVERY verdict written that run if the loop crosses the cap (resume = redo from
+            # scratch). Each verify_seat write goes through _persist's scoped single-row
+            # UPDATE(s), so a per-seat commit is atomic and safe — and a seat that stays
+            # pending/verifying (never committed) is simply re-scored next run. On a commit
+            # failure (e.g. a session left in a failed state by a caught DB error inside
+            # verify_seat), roll back THIS seat and keep going so one bad seat can't abort the
+            # whole batch; the seat keeps its prior status and resumes next run. See issue #512.
+            if not args.dry_run:
+                try:
+                    db.commit()
+                except Exception as exc:
+                    db.rollback()
+                    print(
+                        f"⚠ execution_verify: per-seat commit failed for seat {result['id']} "
+                        f"— rolled back, seat keeps prior status and resumes next run: {exc}"
+                    )
 
     total = len(results)
     verified = sum(1 for r in results if r["status"] == "execution_verified")

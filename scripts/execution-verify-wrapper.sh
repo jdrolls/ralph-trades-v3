@@ -129,7 +129,7 @@ else
     if [ "$EXIT_CODE" -eq 124 ]; then
         send_telegram "❌ <b>Execution-Verify (P2): TIMED OUT</b>
 Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
-Per-seat verify is idempotent — the next run resumes pending/verifying seats.
+Per-seat commit (issue #512) persists each verdict as it lands — completed seats are kept; only the in-flight seat is re-scored next run.
 Raise <code>EXECUTION_VERIFY_TIMEOUT</code> if this recurs.
 <pre>${LOG_TAIL}</pre>"
     else
