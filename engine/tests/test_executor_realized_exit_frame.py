@@ -173,8 +173,10 @@ def test_close_position_books_real_frame_realized_pnl_for_gold():
 
     db = MagicMock()
     # The first execute() in _close_position is the SELECT (fetchone -> pos);
-    # the second is the UPDATE (params captured from call_args_list).
+    # the second is the UPDATE (params captured from call_args_list). rowcount=1
+    # = the UPDATE closed the row, so P&L folds into the accumulators (#473 HIGH-1).
     db.execute.return_value.fetchone.return_value = pos
+    db.execute.return_value.rowcount = 1
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
@@ -206,3 +208,84 @@ def test_close_position_no_open_position_is_noop():
     # No position -> early return, no resolve / no write / no state save.
     resolve.assert_not_called()
     save.assert_not_called()
+
+
+def test_close_position_zero_row_update_skips_pnl_accumulation():
+    """#473 HIGH-1: a 0-row UPDATE (row already closed between the split read and
+    write) must NOT fold P&L into the in-memory accumulators — otherwise a
+    double-close double-counts real-money P&L into total_pnl (the phantom-breaker
+    class, #476)."""
+    ex = _executor()
+    strat = _gold_strategy()
+    pos = SimpleNamespace(id=777, quantity=-1, avg_entry_price=4328.2, opened_at=None)
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = pos
+    db.execute.return_value.rowcount = 0  # UPDATE matched nothing — already closed
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4323.3, "broker")), \
+         patch.object(ex, "_save_strategy_state") as save:
+        ex._close_position(strat, 4351.6)
+    assert strat.total_pnl == 0.0   # NOT double-counted
+    assert strat.daily_pnl == 0.0
+    save.assert_not_called()        # state not saved on a no-op close
+
+
+def test_resolve_long_position_books_broker_and_anchors_opened_at():
+    """LONG close (qty=+1) resolves via the broker fill, and the lookup is anchored
+    to the position's opened_at (#473 HIGH-2 per-close anchor)."""
+    ex = _executor()
+    strat = _gold_strategy(sl_ticks=63)
+    opened = object()  # opaque sentinel — only identity is asserted
+    with patch.object(ex, "_lookup_broker_exit_fill_price", return_value=4330.0) as lookup, \
+         patch.object(ex, "_record_rejection_event"):
+        price, source = ex._resolve_exit_fill_price(strat, 4355.0, 1, opened_at=opened)
+    assert (price, source) == (4330.0, "broker")
+    # qty=+1 passed through; opened_at forwarded as the not_before anchor.
+    assert lookup.call_args.args[2] == 1
+    assert lookup.call_args.kwargs["not_before"] is opened
+
+
+def test_resolve_books_broker_even_if_audit_raises():
+    """#473 LOW-1: once broker > 0 the real fill MUST be booked; a raise in the
+    band/audit diagnostics can only drop the log, never downgrade back to the
+    .v.0 passed price (the exact bug #473 fixes)."""
+    ex = _executor()
+    strat = _gold_strategy(sl_ticks=63)
+    with patch.object(ex, "_lookup_broker_exit_fill_price", return_value=4323.3), \
+         patch.object(ex, "_record_rejection_event", side_effect=RuntimeError("audit down")):
+        price, source = ex._resolve_exit_fill_price(strat, 4351.6, -1)
+    assert (price, source) == (4323.3, "broker")  # NOT (4351.6, "passed")
+
+
+# ---------------------------------------------------------------------------
+# _lookup_broker_exit_fill_price — per-close anchor (not_before)
+# ---------------------------------------------------------------------------
+
+def test_lookup_not_before_floors_window_when_recent():
+    """A recent not_before (after now-180s) floors the query lower bound to it,
+    so a prior round-trip's older exit fill is excluded."""
+    from datetime import datetime, timezone
+    ex = _executor()
+    recent = datetime.now(timezone.utc)  # ~now, definitely > now-180s
+    cm, db = _patched_db(SimpleNamespace(price=4323.3))
+    with patch("src.live.executor.get_db", return_value=cm):
+        ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", -1, not_before=recent)
+    params = db.execute.call_args.args[1]
+    assert params["start_t"] is recent  # window floored to opened_at
+
+
+def test_lookup_old_not_before_does_not_widen_window():
+    """A not_before older than now-180s must NOT widen the window past the 180s
+    bound (only ever tightens, never loosens)."""
+    from datetime import datetime, timezone, timedelta
+    ex = _executor()
+    old = datetime.now(timezone.utc) - timedelta(seconds=10_000)
+    cm, db = _patched_db(SimpleNamespace(price=4323.3))
+    with patch("src.live.executor.get_db", return_value=cm):
+        ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", -1, not_before=old)
+    params = db.execute.call_args.args[1]
+    assert params["start_t"] is not old           # not floored to the stale value
+    assert params["start_t"] > old                # stayed at ~now-180s
