@@ -381,6 +381,8 @@ Optional accelerator: the **PreMarketCheck** test-trade rig can densify Layer-A 
 - Slots **inside P2** as a verification-unit refinement and into P4 unchanged: the archetype-inherited verdicts are **shadow-run** against the per-seat soak outcome for `≥30` graduations and must agree at the §12 threshold before the soak is retired. The acceleration is in *how evidence is pooled*, not in *whether divergence is measured* — S1's safety brake is intact.
 - Calibration tunables (extends §13): `M` (min distinct seats per archetype), the reduced Layer-B matched floor, the archetype-key granularity (how finely to bucket bracket band / instrument), and whether `slippage_tier` or a richer entry-mechanic taxonomy defines the entry class.
 
+Status note (2026-06-07): the SHADOW phase shipped as a standalone archetype key + pooled accumulator + inherit-on-match logic + shadow recording path, read by nothing, with `INHERITANCE_ENABLED=False`. Cron wiring, the PreMarketCheck accelerator, and the `≥30`-graduation S1 shadow-run before retiring the soak remain follow-ups. Design notes: regime is pooled as coverage rather than included in the key, and the pooled-sessions floor is omitted in shadow because no persisted per-seat sessions count exists; both remain calibration tunables per §16.6.
+
 ---
 
 *Grounding provenance: research agents over `~/live/ralph-trades-v3` (bench, exec-fidelity, crons, backtester, schema/issues) + first-principles/red-team/systems analysis + a PLAN-end advisor and cross-vendor design review, all 2026-06-06. The cross-vendor design review ran as an Opus substitute pre-build; a VERIFY-time Cato re-runs against this written PRD. §16 (archetype-level execution-fidelity refinement) added 2026-06-07.*

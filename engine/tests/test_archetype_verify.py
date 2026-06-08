@@ -1,0 +1,172 @@
+"""
+Pure tests for scripts/archetype_verify.py.
+
+These tests load the standalone script directly and avoid DB, pandas, numpy, and
+sqlalchemy imports by exercising only pure functions.
+"""
+
+import os
+import re
+import importlib.util
+
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_MOD_PATH = os.path.join(_HERE, "..", "..", "scripts", "archetype_verify.py")
+_spec = importlib.util.spec_from_file_location("archetype_verify_under_test", _MOD_PATH)
+av = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(av)
+
+
+def _contributors(matched_each=10, t1_each=10, t0_each=0, regimes_each=1, count=3):
+    return [
+        {
+            "seat_id": i + 1,
+            "matched": matched_each,
+            "t0": t0_each,
+            "t1": t1_each,
+            "t2": max(matched_each - t1_each - t0_each, 0),
+            "regimes": regimes_each,
+        }
+        for i in range(count)
+    ]
+
+
+def _seat(**overrides):
+    seat = {
+        "execution_status": "verifying",
+        "edge_status": "edge_validated",
+        "matched": 5,
+        "t0": 0,
+        "t1": 5,
+    }
+    seat.update(overrides)
+    return seat
+
+
+class _BadStr:
+    def __str__(self):
+        raise RuntimeError("bad str")
+
+
+def test_instrument_root_branches():
+    assert av.instrument_root("MNQ.v.0") == "MNQ"
+    assert av.instrument_root("") == "UNKNOWN"
+    assert av.instrument_root(_BadStr()) == "UNKNOWN"
+
+
+def test_contract_scale_branches():
+    assert av.contract_scale(0.5) == "micro"
+    assert av.contract_scale(1.0) == "standard"
+    assert av.contract_scale(None) == "standard"
+
+
+def test_entry_mechanic_class_branches():
+    assert av.entry_mechanic_class("anything", "aggressive") == "limit_scalp"
+    assert av.entry_mechanic_class("donchian", "standard") == "stop_breakout"
+    assert av.entry_mechanic_class("bb_squeeze", "standard") == "limit_revert"
+    assert av.entry_mechanic_class("custom_alpha", "standard") == "type:custom_alpha"
+    assert av.entry_mechanic_class(_BadStr(), "standard") == "type:unknown"
+
+
+def test_bracket_band_branches():
+    assert av.bracket_band(None) == "unknown"
+    assert av.bracket_band(8) == "tight"
+    assert av.bracket_band(30) == "mid"
+    assert av.bracket_band(80) == "wide"
+
+
+def test_derive_archetype_key_same_axes_same_key_and_band_changes_key():
+    key1 = av.derive_archetype_key("MNQ.v.0", 0.5, "orb", "standard", 16)
+    key2 = av.derive_archetype_key("MNQ.v.0", 0.5, "orb", "standard", 12)
+    key3 = av.derive_archetype_key("MNQ.v.0", 0.5, "orb", "standard", 30)
+    assert key1 == key2
+    assert key1 != key3
+
+
+def test_pool_archetype_evidence_clears_floor_verified_and_regimes_max_not_sum():
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=7, t1_each=7, regimes_each=1, count=3))
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+    assert pooled["pooled_matched"] == 21
+    assert pooled["distinct_seats"] == 3
+    assert pooled["pooled_regimes"] == 1
+
+
+def test_pool_archetype_evidence_less_than_20_matched_unverified():
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=6, t1_each=6, count=3))
+    assert pooled["status"] == "archetype_unverified"
+    assert "pooled matched" in pooled["reason"]
+
+
+def test_pool_archetype_evidence_only_two_distinct_seats_unverified():
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=10, t1_each=10, count=2))
+    assert pooled["status"] == "archetype_unverified"
+    assert "distinct seats" in pooled["reason"]
+
+
+def test_pool_archetype_evidence_t0_fatal_hides_in_pool_unverified():
+    contributors = _contributors(matched_each=7, t1_each=7, count=3)
+    contributors[1]["t0"] = 1
+    pooled = av.pool_archetype_evidence(contributors)
+    assert pooled["status"] == "archetype_unverified"
+    assert "every contributor t0==0" in pooled["reason"]
+
+
+def test_pool_archetype_evidence_t1_rate_below_threshold_unverified():
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=10, t1_each=8, count=3))
+    assert pooled["status"] == "archetype_unverified"
+    assert "pooled t1_rate" in pooled["reason"]
+
+
+def test_decide_inheritance_full_pass():
+    status, reason = av.decide_inheritance(_seat(), "archetype_verified", False)
+    assert status == "inherit_execution_verified"
+    assert "would inherit" in reason
+
+
+def test_decide_inheritance_own_t0_blocks_first():
+    status, reason = av.decide_inheritance(_seat(t0=1, edge_status="not_validated"), "archetype_verified", True)
+    assert status == "not_inherited"
+    assert reason == "per-seat t0>0 fatal — never waived"
+
+
+def test_decide_inheritance_gold_gated_blocks():
+    status, reason = av.decide_inheritance(_seat(), "archetype_verified", True)
+    assert status == "not_inherited"
+    assert "gold/metal" in reason
+
+
+def test_decide_inheritance_archetype_unverified_blocks():
+    status, reason = av.decide_inheritance(_seat(), "archetype_unverified", False)
+    assert status == "not_inherited"
+    assert reason == "archetype not verified"
+
+
+def test_decide_inheritance_edge_status_blocks():
+    status, reason = av.decide_inheritance(_seat(edge_status="pending"), "archetype_verified", False)
+    assert status == "not_inherited"
+    assert reason == "seat winner not edge_validated"
+
+
+def test_decide_inheritance_execution_status_blocks():
+    status, reason = av.decide_inheritance(_seat(execution_status="execution_verified"), "archetype_verified", False)
+    assert status == "not_inherited"
+    assert "not an inheritance candidate" in reason
+
+
+def test_decide_inheritance_own_matched_below_floor_pending():
+    status, reason = av.decide_inheritance(_seat(matched=4, t1=4), "archetype_verified", False)
+    assert status == "inherit_pending"
+    assert "own matched 4 < 5" in reason
+
+
+def test_decide_inheritance_own_t1_rate_below_floor_pending():
+    status, reason = av.decide_inheritance(_seat(matched=5, t1=4), "archetype_verified", False)
+    assert status == "inherit_pending"
+    assert "own t1_rate 0.800 < 0.9" in reason
+
+
+def test_shadow_safety_master_off_and_no_execution_status_update_pattern():
+    assert av.INHERITANCE_ENABLED is False
+    with open(_MOD_PATH) as f:
+        source = f.read()
+    assert re.search(r"UPDATE\s+live_strategies\s+SET\s+execution_status", source) is None
