@@ -6122,24 +6122,25 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 ibkr_close = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
 
-                # Phantom-exit fix (2026-06-02): prefer the broker's REAL exit
-                # fill price (nt_executions) over the bracket/bar-close computation.
-                # Bracketless strategies (e.g. donchian) fall back to ibkr_close
-                # inside _compute_bracket_exit_price; on high-point instruments
-                # (GC: a 27pt intrabar gap x $100 = $2,680 phantom) that tripped
-                # the global daily loss limit. Falls back when no fill exists yet.
-                real_exit = self._lookup_broker_exit_fill_price(
-                    strategy.broker_account_name, base_symbol, strategy.current_position,
+                # Phantom-exit fix (2026-06-02): prefer the broker's REAL exit fill
+                # over the bracket/bar-close computation. Bracketless strategies
+                # (e.g. donchian) fall back to ibkr_close inside
+                # _compute_bracket_exit_price; on high-point instruments (GC: a 27pt
+                # intrabar gap x $100 = $2,680 phantom) that tripped the global daily
+                # loss limit.
+                #
+                # #473 (MED-1): _close_position is now the SINGLE point that resolves
+                # the real nt_executions exit fill. Do NOT pre-resolve here too — a
+                # second lookup could match a different row if an NT insert lands
+                # between the two reads, booking one price while logging another.
+                # Compute only the frame-consistent .v.0 fallback; _close_position
+                # prefers the real fill over it when one exists.
+                exit_price, source = self._compute_bracket_exit_price(
+                    strategy, ibkr_close,
                 )
-                if real_exit > 0:
-                    exit_price, source = real_exit, "nt_fill"
-                else:
-                    exit_price, source = self._compute_bracket_exit_price(
-                        strategy, ibkr_close,
-                    )
 
                 log.info(
-                    "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d exit_price=%.4f source=%s ibkr_close=%.4f",
+                    "ct_tp_sl_exit_detected: strategy_id=%d prev_pos=%d fallback_exit=%.4f fallback_source=%s ibkr_close=%.4f",
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
                 if exit_price > 0:
@@ -6151,7 +6152,7 @@ class StrategyExecutor:
         await self._update_position_prices()
 
     def _lookup_broker_exit_fill_price(
-        self, account: str, base_symbol: str, position_qty: int,
+        self, account: str, base_symbol: str, position_qty: int, not_before=None,
     ) -> float:
         """Return the broker's REAL exit fill price from nt_executions for a
         just-closed position, or 0.0 if none found. Mirrors the #409
@@ -6160,6 +6161,18 @@ class StrategyExecutor:
         opposite of the held position: a long (qty>0) closes with a Short-side
         fill, a short (qty<0) closes with a Long-side fill. Most-recent match
         wins. Additive + fallback-safe: never raises into the close path.
+
+        #473 (per-close anchor): the ``[now-180s, now+30s]`` window most-recent
+        match is unlinked to a specific position. Once #473 routes EVERY close
+        path through this lookup (via ``_resolve_exit_fill_price`` in
+        ``_close_position``), a fast-flipping seat (e.g. donchian gold opening +
+        closing within 180s) could match the PRIOR round-trip's exit fill when
+        the current fill has not yet landed in ``nt_executions``. ``not_before``
+        (the position's ``opened_at``) lower-bounds ``nt_time`` so a matched fill
+        must have occurred during THIS position's lifetime; if the current fill
+        is not present yet the lookup returns 0.0 (caller keeps the passed price)
+        rather than booking a stale prior-trip fill. ``None`` preserves the
+        original window (back-compat for any caller that does not pass it).
         """
         from datetime import datetime, timedelta, timezone
         from sqlalchemy import text
@@ -6170,6 +6183,18 @@ class StrategyExecutor:
         try:
             now = datetime.now(timezone.utc)
             start_t = now - timedelta(seconds=180)
+            # #473: never look before the position opened — excludes a prior
+            # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
+            # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
+            # UTC (dora postgres stores UTC) so it is comparable to the tz-aware
+            # window. A naive-vs-aware ``>`` would raise TypeError → swallowed by the
+            # except below → silent 0.0 → re-booking the .v.0 phantom, so normalize
+            # FIRST (mirrors the tzinfo guards elsewhere in this file).
+            if not_before is not None:
+                if getattr(not_before, "tzinfo", None) is None:
+                    not_before = not_before.replace(tzinfo=timezone.utc)
+                if not_before > start_t:
+                    start_t = not_before
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
                 row = db.execute(
@@ -6201,6 +6226,80 @@ class StrategyExecutor:
             )
         return 0.0
 
+    def _resolve_exit_fill_price(
+        self, strategy: "LiveStrategy", passed_exit_price: float, position_qty: int,
+        opened_at=None,
+    ) -> tuple[float, str]:
+        """Issue #473: resolve the realized/exit price to BOOK, preferring the real
+        traded-contract exit fill (``nt_executions.price``) over the passed ``.v.0``
+        bar-close / bracket mark.
+
+        Exit-side sibling of #461's ``_resolve_entry_fill_price`` — it closes the
+        realized-leg frame-mix #461 left open (#461 fixed the entry leg and the
+        unrealized mark; the realized exit still booked the ``.v.0`` frame on the
+        non-CT-TP/SL close paths). Mirrors that method's resolution + band logic:
+
+          1. If NinjaTrader has the real traded-contract exit fill
+             (``_lookup_broker_exit_fill_price`` > 0) -> BOOK that price. Log an
+             observe-only divergence line + audit row when it materially diverges
+             from the passed mark (gold's ~25pt frame offset).
+          2. Otherwise -> BOOK the passed price (current behaviour). Non-gold
+             instruments have no frame offset, so the matched real fill ~= the
+             passed bar-close and no divergence is flagged.
+
+        Returns ``(price_to_book, source)`` with ``source`` one of
+        ``"broker"`` | ``"passed"``. Fail-safe: any error keeps the passed price
+        and is logged; this NEVER raises into the close path and can only improve
+        fidelity, never block a close.
+        """
+        try:
+            instrument = strategy.live_instrument_id or strategy.instrument_id
+            base_symbol = instrument.replace(".v.0", "").replace(" ", "").split(" ")[0]
+            broker = self._lookup_broker_exit_fill_price(
+                strategy.broker_account_name, base_symbol, position_qty, not_before=opened_at,
+            )
+        except Exception as e:  # noqa: BLE001 — exit-fill lookup must never break the close path
+            log.warning(
+                "exit_fill_resolve_error: strategy_id=%d error=%s — booking passed price (#473)",
+                strategy.id, str(e), exc_info=True,
+            )
+            return (float(passed_exit_price), "passed")
+
+        # Once we have a real broker fill, ALWAYS book it — the observe-only
+        # divergence log + audit row below must never be able to downgrade the
+        # decision back to the .v.0 passed price (the exact bug #473 fixes). The
+        # band/audit work is wrapped in its own guard so a math/audit error can
+        # only drop the diagnostics, not the booked price.
+        if broker > 0:
+            try:
+                sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
+                band = 2.0 * sl_ticks * strategy.tick_size if sl_ticks > 0 else 0.005 * broker
+                if abs(broker - float(passed_exit_price)) > band:
+                    # WARNING (not INFO): the #473 phantom went unnoticed because
+                    # nothing surfaced the .v.0-vs-real exit gap. Expected on every
+                    # gold close (~25pt basis), so it is logged + audited, not paged.
+                    log.warning(
+                        "exit_fill_passed_vs_broker_divergence: strategy_id=%d instrument=%s "
+                        "passed=%.4f broker=%.4f band=%.4f — booking real traded-contract exit fill (#473)",
+                        strategy.id, instrument, float(passed_exit_price), broker, band,
+                    )
+                    self._record_rejection_event(
+                        event_type="exit_fill_passed_broker_divergence",
+                        strategy_id=strategy.id,
+                        sim_account=strategy.broker_account_name,
+                        instrument=instrument,
+                        reason=f"passed={passed_exit_price:.4f} broker={broker:.4f} band={band:.4f}",
+                        action_taken="booked_broker_exit_price",
+                    )
+            except Exception as e:  # noqa: BLE001 — diagnostics must never drop the real fill
+                log.warning(
+                    "exit_fill_divergence_audit_error: strategy_id=%d error=%s — still booking broker fill (#473)",
+                    strategy.id, str(e), exc_info=True,
+                )
+            return (broker, "broker")
+
+        return (float(passed_exit_price), "passed")
+
     def _compute_bracket_exit_price(
         self, strategy: LiveStrategy, ibkr_close: float,
     ) -> tuple[float, str]:
@@ -6211,18 +6310,32 @@ class StrategyExecutor:
         (which can be 2-15 ticks off), we compute the exact exit price from
         the strategy's TP/SL parameters.
 
-        Returns (exit_price, source) where source is "computed" or "ibkr".
+        Issue #473: the IBKR bar close (``ibkr_close``) is in the ``.v.0``
+        continuous frame, but the bracket TP/SL levels are computed from the
+        real-frame ``avg_entry_price`` (#461). For ``.v.0``-offset instruments
+        (gold: ~25pt basis) mixing the two frames flipped the TP/SL direction
+        heuristic AND blew the 50-tick sanity gate (25pt = 250 GC ticks >> 50),
+        so the function fell through to returning the ``.v.0`` close — the
+        realized phantom this issue is about. Convert ``ibkr_close`` into the
+        real (broker) frame FIRST using the per-position basis
+        ``entry_v0_mark - avg_entry_price`` (#461 snapshotted the ``.v.0`` mark at
+        entry), then every comparison and the returned price live in the real
+        frame. A NULL ``entry_v0_mark`` (non-gold, or a pre-#461 position) yields
+        basis 0 -> unchanged behaviour.
+
+        Returns (exit_price, source) where source is "computed" or "ibkr". The
+        returned price is always in the real (broker) frame.
         """
         from sqlalchemy import text
 
         if ibkr_close <= 0:
             return 0.0, "none"
 
-        # Get the open position's entry price
+        # Get the open position's entry price + the .v.0 mark snapshotted at entry.
         with get_db() as db:
             pos = db.execute(
                 text("""
-                    SELECT avg_entry_price, quantity
+                    SELECT avg_entry_price, quantity, entry_v0_mark
                     FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     ORDER BY opened_at DESC LIMIT 1
@@ -6239,19 +6352,26 @@ class StrategyExecutor:
         sl_ticks = int(strategy.parameters.get("sl_ticks", 0))
         tick_size = strategy.tick_size
 
-        if tp_ticks <= 0 or sl_ticks <= 0 or tick_size <= 0:
-            return ibkr_close, "ibkr"
+        # #473: basis = .v.0 mark at entry - real-frame entry. Convert the .v.0 bar
+        # close into the real frame so it is comparable to the real-frame entry +
+        # bracket levels. NULL entry_v0_mark -> basis 0 (non-gold / pre-#461).
+        entry_v0 = getattr(pos, "entry_v0_mark", None)
+        basis = (float(entry_v0) - entry_price) if entry_v0 is not None else 0.0
+        ibkr_close_real = ibkr_close - basis
 
-        # Determine if TP or SL hit based on IBKR close direction
+        if tp_ticks <= 0 or sl_ticks <= 0 or tick_size <= 0:
+            return ibkr_close_real, "ibkr"
+
+        # Determine if TP or SL hit based on the real-frame close direction.
         is_long = quantity > 0
         if is_long:
             tp_price = entry_price + (tp_ticks * tick_size)
             sl_price = entry_price - (sl_ticks * tick_size)
-            likely_tp = ibkr_close >= entry_price
+            likely_tp = ibkr_close_real >= entry_price
         else:
             tp_price = entry_price - (tp_ticks * tick_size)
             sl_price = entry_price + (sl_ticks * tick_size)
-            likely_tp = ibkr_close <= entry_price
+            likely_tp = ibkr_close_real <= entry_price
 
         computed_exit = tp_price if likely_tp else sl_price
 
@@ -6264,44 +6384,68 @@ class StrategyExecutor:
         # V4.1.14 used 10x which was too loose: 2026-04-17 phantom ($5170, IBKR
         # 80.2 vs actual 83.27 = 307 ticks, caught) but 2026-04-20 phantom ($3570,
         # IBKR 85.52 vs actual 87.31 = 179 ticks) slipped under the 250-tick cap.
+        # #473: compared in the real frame (ibkr_close_real) so the gold basis no
+        # longer registers as a spurious "wild" move.
         max_sane_move_ticks = max(tp_ticks, sl_ticks) * 4
-        entry_to_ibkr_ticks = abs(ibkr_close - entry_price) / tick_size
+        entry_to_ibkr_ticks = abs(ibkr_close_real - entry_price) / tick_size
         if entry_to_ibkr_ticks > max_sane_move_ticks:
             log.warning(
-                "exit_price_ibkr_suspect: strategy_id=%d entry=%.4f ibkr=%.4f ticks_off=%.0f max=%d — using computed",
-                strategy.id, entry_price, ibkr_close, entry_to_ibkr_ticks, max_sane_move_ticks,
+                "exit_price_ibkr_suspect: strategy_id=%d entry=%.4f ibkr_real=%.4f ibkr_raw=%.4f ticks_off=%.0f max=%d — using computed",
+                strategy.id, entry_price, ibkr_close_real, ibkr_close, entry_to_ibkr_ticks, max_sane_move_ticks,
             )
             return computed_exit, "computed_ibkr_rejected"
 
-        # Sanity check: computed exit should be within 50 ticks of IBKR close.
-        # If not, this was likely a session flatten or manual close — use IBKR close.
-        # V4.1.3: Widened from 20 to 50 — bracket fills are exact but IBKR 1m bar
-        # close can drift 25+ ticks from fill price on volatile instruments.
+        # Sanity check: computed exit should be within 50 ticks of the real-frame
+        # close. If not, this was likely a session flatten or manual close — use
+        # the real-frame close. V4.1.3: Widened from 20 to 50 — bracket fills are
+        # exact but IBKR 1m bar close can drift 25+ ticks from fill price on
+        # volatile instruments. #473: delta computed in the real frame.
         max_delta = 50 * tick_size
-        delta = abs(computed_exit - ibkr_close)
+        delta = abs(computed_exit - ibkr_close_real)
         if delta > max_delta:
             log.info(
-                "exit_price_sanity_failed: strategy_id=%d computed=%.4f ibkr=%.4f delta=%.4f max=%.4f — using ibkr",
-                strategy.id, computed_exit, ibkr_close, delta, max_delta,
+                "exit_price_sanity_failed: strategy_id=%d computed=%.4f ibkr_real=%.4f delta=%.4f max=%.4f — using ibkr",
+                strategy.id, computed_exit, ibkr_close_real, delta, max_delta,
             )
-            return ibkr_close, "ibkr"
+            return ibkr_close_real, "ibkr"
 
         delta_ticks = delta / tick_size if tick_size > 0 else 0
         log.info(
-            "exit_price_computed: strategy_id=%d entry=%.4f computed=%.4f ibkr=%.4f delta_ticks=%.1f type=%s",
-            strategy.id, entry_price, computed_exit, ibkr_close, delta_ticks,
+            "exit_price_computed: strategy_id=%d entry=%.4f computed=%.4f ibkr_real=%.4f delta_ticks=%.1f type=%s",
+            strategy.id, entry_price, computed_exit, ibkr_close_real, delta_ticks,
             "tp" if likely_tp else "sl",
         )
         return computed_exit, "computed"
 
     def _close_position(self, strategy: LiveStrategy, exit_price: float) -> None:
-        """Close an open position and calculate realized P&L."""
+        """Close an open position and calculate realized P&L.
+
+        Issue #473: the passed ``exit_price`` is the ``.v.0`` bar-close / bracket
+        mark on almost every close path — only the CT-TP/SL path
+        (``ct_tp_sl_exit_detected``) pre-resolves the real fill before calling here.
+        For ``.v.0``-offset instruments (gold/metals) that mark sits ~25pt from the
+        real traded-contract fill, so booking it against the real-frame
+        ``avg_entry_price`` (#461) produced a mixed-frame phantom realized P&L
+        (seat 243 booked -$2340 on a real +$470 gold round-trip via
+        ``session_close_flattening`` on 2026-06-08). Resolve the real broker exit
+        fill HERE so EVERY close path books a real-frame exit — the realized-leg
+        sibling of #461's entry + unrealized fixes. Fail-safe: keeps the passed
+        price when no real fill is matched (non-gold, Tradovate-only, or no fill
+        in ``nt_executions`` yet), so it can only improve fidelity, never block a
+        close.
+        """
         from sqlalchemy import text
 
+        # Read the open position first — the signed quantity is needed to resolve
+        # the exit-fill side. Done in its own txn so the exit-fill lookup below is
+        # NOT a nested get_db() inside the write transaction. The executor close
+        # path is single-threaded async (no await between here and the write), so
+        # there is no concurrent-close window; the write still re-guards on
+        # ``closed_at IS NULL`` for defence in depth.
         with get_db() as db:
             pos = db.execute(
                 text("""
-                    SELECT id, quantity, avg_entry_price
+                    SELECT id, quantity, avg_entry_price, opened_at
                     FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     ORDER BY opened_at DESC LIMIT 1
@@ -6309,23 +6453,46 @@ class StrategyExecutor:
                 {"sid": strategy.id},
             ).fetchone()
 
-            if not pos:
-                return
+        if not pos:
+            return
 
-            entry_price = float(pos.avg_entry_price)
-            quantity = pos.quantity  # Signed
+        entry_price = float(pos.avg_entry_price)
+        quantity = pos.quantity  # Signed
 
-            realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
+        # #473: prefer the broker's REAL traded-contract exit fill over the passed
+        # .v.0 mark so the realized leg shares the entry's reference frame. Anchor
+        # the lookup to this position's opened_at so a fast-flipping seat cannot
+        # match a prior round-trip's exit fill.
+        exit_price, exit_source = self._resolve_exit_fill_price(
+            strategy, exit_price, quantity, opened_at=getattr(pos, "opened_at", None),
+        )
 
-            db.execute(
+        realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
+
+        with get_db() as db:
+            result = db.execute(
                 text("""
                     UPDATE live_positions
                     SET closed_at = NOW(), realized_pnl = :rpnl,
                         current_price = :eprice, unrealized_pnl = 0
-                    WHERE id = :id
+                    WHERE id = :id AND closed_at IS NULL
                 """),
                 {"id": pos.id, "rpnl": round(realized_pnl, 2), "eprice": exit_price},
             )
+
+            # #473 (HIGH-1): only fold P&L into the in-memory accumulators when the
+            # UPDATE actually closed the row. The read/write split means the row
+            # could (in principle) be closed between the read and this write; a
+            # 0-row UPDATE with an unconditional `+=` would silently double-count
+            # real-money P&L into total_pnl — the same class that drives a phantom
+            # drawdown disable (#476). On 0 rows, WARN and skip the mutation.
+            if getattr(result, "rowcount", 1) != 1:
+                log.warning(
+                    "position_close_noop: strategy_id=%d pos_id=%d already closed "
+                    "(0-row UPDATE) — skipping P&L accumulation to avoid double-count",
+                    strategy.id, pos.id,
+                )
+                return
 
             # Update strategy P&L
             strategy.daily_pnl += realized_pnl
@@ -6333,8 +6500,8 @@ class StrategyExecutor:
             self._save_strategy_state(strategy)
 
             log.info(
-                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f",
-                strategy.id, entry_price, exit_price, realized_pnl,
+                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
+                strategy.id, entry_price, exit_price, realized_pnl, exit_source,
             )
 
     async def _warmup_position_state(self) -> None:
