@@ -4987,6 +4987,43 @@ class StrategyExecutor:
         except Exception as e:  # noqa: BLE001 — alert emit must never break the booking path
             log.warning("telegram_suspect_fill_booked_alert_failed: %s", str(e))
 
+    async def _notify_grandfather_race(
+        self, strategy: "LiveStrategy", instrument: str, price: float,
+    ) -> None:
+        """Issue #521: a live_positions row was booked on a seat that was DISABLED
+        concurrently by begin_grandfather_verification() (#492). The position is real
+        and recorded, but the executor stops monitoring a disabled seat — surface it
+        loudly so the operator (who initiated the forced-verify walk) reconciles.
+
+        Mirrors ``_notify_suspect_fill_booked``: the CRITICAL log in _create_position
+        is the durable record; this Telegram emit is best-effort and never raises into
+        the booking path."""
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        msg = (
+            "🚨 <b>Ralph Grandfather-Verification Race</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Instrument: {instrument}\n"
+            f"Booked price: {price:.4f}\n"
+            "A position opened on a seat that was DISABLED at the same moment "
+            "(begin_grandfather_verification, #521). The fill is recorded but the "
+            "executor is not monitoring this seat. Reconcile: re-enable to manage, "
+            "or flatten."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:  # noqa: BLE001 — alert emit must never break the booking path
+            log.warning("telegram_grandfather_race_alert_failed: %s", str(e))
+
     def _update_order_status(self, order_db_id: int, status: str) -> None:
         """Update a live_order status (e.g., Failed, Cancelled)."""
         from sqlalchemy import text
@@ -5035,11 +5072,78 @@ class StrategyExecutor:
         """Create a live_positions record for an opened position.
 
         Checks for existing open position to avoid duplicates.
+
+        #521 — phantom-insert-race coordination: the dup-check, an ``is_enabled``
+        re-read, and the INSERT all run in ONE transaction that FIRST takes the
+        ``pg_advisory_xact_lock(1163218053)`` — the SAME single-writer key
+        ``begin_grandfather_verification()`` (#492) and ``promote_live_strategy()``
+        hold. Acquiring that lock establishes a happens-before with the walk:
+          * executor wins the lock → it books the position and commits (releasing
+            the lock); the walk then acquires the lock and its gotcha-#83 open-position
+            check — taken on a snapshot AFTER the executor committed — sees the position
+            and REFUSES (no orphan).
+          * the walk wins the lock → it disables an empty seat and commits; the
+            executor then acquires the lock, reads ``is_enabled=false`` on a fresh
+            snapshot, and still BOOKS the real broker fill (a fill must never be
+            silently dropped) but logs CRITICAL + alerts the operator so the rare,
+            operator-initiated race is reconciled (re-enable to manage, or flatten).
+        A ``SELECT ... FOR UPDATE`` row-lock on the live_strategies row is NOT
+        sufficient: the walk's disable predicate re-checks ``NOT EXISTS(open
+        live_positions)`` — a subquery on a DIFFERENT table. Under READ COMMITTED,
+        EvalPlanQual re-evaluates the locked target row but the cross-table subquery
+        still uses the walk's original statement snapshot (taken before the executor
+        committed), so the row-lock alone lets the walk miss the position and disable
+        the seat anyway. The shared advisory lock is what forces the walk's snapshot to
+        post-date the executor's commit. (Same reason the issue recommended the lock.)
         """
         from sqlalchemy import text
 
-        # Avoid duplicate positions
+        # #521: serialize the position-open with begin_grandfather_verification /
+        # promote_live_strategy on the shared single-writer key (xact-scoped — released
+        # at the get_db() commit below). It is a global lock, but _create_position is
+        # post-fill bookkeeping (the order already executed), opens are infrequent, and
+        # the critical section is a couple of DB statements — so the serialization adds
+        # negligible latency and never delays actual order execution.
+        ADVISORY_KEY = 1163218053  # 0x45554C85 — keep in lockstep with the SQL functions
+
+        quantity = order_info["quantity"]
+        if order_info["action"] == "Sell":
+            quantity = -quantity
+
+        # #461: snapshot the .v.0 mark at entry so unrealized P&L can be computed
+        # in a single (.v.0) reference frame later — the entry price booked below
+        # may be the real traded-contract fill (a different frame than the .v.0
+        # current price used by _update_position_prices). Best-effort; NULL falls
+        # back to the legacy mixed-frame P&L. Computed OUTSIDE the locked txn so the
+        # md-feed read never extends the advisory-lock hold.
+        entry_v0_mark = None
+        try:
+            _b = self.md_feed.get_bars(strategy.instrument_id, limit=1)
+            if _b is not None and not _b.empty:
+                _m = float(_b.iloc[-1]["Close"])
+                if _m > 0:
+                    entry_v0_mark = _m
+        except Exception:  # noqa: BLE001 — marking is best-effort; NULL is a valid fallback
+            entry_v0_mark = None
+
+        seat_disabled = False
         with get_db() as db:
+            # #521: take the shared single-writer lock FIRST — established happens-before
+            # vs the grandfather-verification disable. Blocks only against that rare
+            # operator walk / promote; released when this txn commits at get_db() exit.
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(:k)"),
+                {"k": ADVISORY_KEY},
+            )
+            # Fresh snapshot under the lock → sees a disable the walk committed before us.
+            seat = db.execute(
+                text("SELECT is_enabled FROM live_strategies WHERE id = :sid"),
+                {"sid": strategy.id},
+            ).fetchone()
+            # Row gone (deleted) → treat as disabled (book + alert): never silently drop a fill.
+            seat_disabled = (seat is None) or (not seat[0])
+
+            # Avoid duplicate positions (held under the same row-lock).
             existing = db.execute(
                 text("""
                     SELECT id FROM live_positions
@@ -5052,26 +5156,6 @@ class StrategyExecutor:
             if existing:
                 return  # Position already exists
 
-        quantity = order_info["quantity"]
-        if order_info["action"] == "Sell":
-            quantity = -quantity
-
-        # #461: snapshot the .v.0 mark at entry so unrealized P&L can be computed
-        # in a single (.v.0) reference frame later — the entry price booked above
-        # may be the real traded-contract fill (a different frame than the .v.0
-        # current price used by _update_position_prices). Best-effort; NULL falls
-        # back to the legacy mixed-frame P&L.
-        entry_v0_mark = None
-        try:
-            _b = self.md_feed.get_bars(strategy.instrument_id, limit=1)
-            if _b is not None and not _b.empty:
-                _m = float(_b.iloc[-1]["Close"])
-                if _m > 0:
-                    entry_v0_mark = _m
-        except Exception:  # noqa: BLE001 — marking is best-effort; NULL is a valid fallback
-            entry_v0_mark = None
-
-        with get_db() as db:
             db.execute(
                 text("""
                     INSERT INTO live_positions
@@ -5086,6 +5170,31 @@ class StrategyExecutor:
                     "ev0": entry_v0_mark,
                 },
             )
+
+        # #521: the walk won the advisory lock and disabled the seat before we booked the
+        # (real) fill. The position IS recorded above; surface it loudly so the operator
+        # reconciles. Outside the txn so the alert never extends the advisory-lock hold.
+        if seat_disabled:
+            log.critical(
+                "grandfather_verification_race: booked a live_positions row on a DISABLED "
+                "seat (live_strategy_id=%d, account=%s) — a position opened concurrently "
+                "with a seat disable (e.g. begin_grandfather_verification, #521/#492). The "
+                "fill is real and is recorded, but the executor is not monitoring this seat. "
+                "Reconcile: re-enable to manage, or flatten.",
+                strategy.id, strategy.broker_account_name,
+            )
+            try:
+                asyncio.ensure_future(
+                    self._notify_grandfather_race(
+                        strategy,
+                        strategy.contract_symbol or strategy.instrument_id,
+                        fill_price,
+                    )
+                )
+            except RuntimeError:
+                # No running event loop (e.g. a unit-test sync context) — the CRITICAL
+                # log above is the durable record; the Telegram emit is best-effort only.
+                pass
 
     async def _try_save_bracket_order_ids(self, strategy: "LiveStrategy", account_name: str) -> None:
         """V4.1.31: Retry-aware bracket order ID capture (issue #166).
