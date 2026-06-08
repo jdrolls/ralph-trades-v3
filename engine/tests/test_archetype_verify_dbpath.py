@@ -248,6 +248,33 @@ def test_insert_shadow_rows_persists_round_trip(db):
     assert [r[0] for r in gold] == ["GC"]
 
 
+def test_build_shadow_rows_counts_skip_on_row_error(db, monkeypatch):
+    # A row that raises mid-loop must increment `skipped` and be dropped from `rows`
+    # (not silently swallowed) — this is the counter that feeds should_alarm_on_skips
+    # and, above the threshold, the producer's non-zero exit + the wrapper's FAILED page.
+    _build_cohort(db)
+    seats = av._load_seats(db, _args())
+    orig = av.decide_inheritance
+
+    def boom(seat, status, gold):
+        if (seat.get("id") if isinstance(seat, dict) else None) == 10:
+            raise RuntimeError("injected row error")
+        return orig(seat, status, gold)
+
+    monkeypatch.setattr(av, "decide_inheritance", boom)
+    rows, _pooled, skipped = av._build_shadow_rows(seats)
+    assert skipped >= 1
+    assert all(r["live_strategy_id"] != 10 for r in rows), "errored seat must be dropped, not partially recorded"
+
+
+def test_main_inheritance_enabled_is_fail_closed(monkeypatch):
+    # The master switch is load-bearing: if it is ever flipped True before the
+    # inheritance write-back path exists, main() must refuse loudly (return 1) BEFORE
+    # touching the DB — this is the exit code the wrapper's FAILED branch escalates.
+    monkeypatch.setattr(av, "INHERITANCE_ENABLED", True)
+    assert av.main(["--dry-run"]) == 1
+
+
 def test_full_main_path_is_money_safe_noop(db, monkeypatch):
     # Exercise _load_seats -> _build_shadow_rows -> _insert_shadow_rows the way main()
     # chains them, and assert the producer never writes live_strategies.execution_status.
