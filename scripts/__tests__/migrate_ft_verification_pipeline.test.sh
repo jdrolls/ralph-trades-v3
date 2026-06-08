@@ -25,6 +25,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIG="${MIG:-$REPO_ROOT/scripts/migrate_2026-06-06_ft_verification_pipeline.sql}"
 HARD_MIG="${HARD_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_p1_hardening.sql}"   # #492 P1 hardening
 PIN_MIG="${PIN_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_grandfather_winner_pin.sql}"  # #520 identity pin
+EVID_MIG="${EVID_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_verdict_evidence_reset.sql}"  # #530 verdict-evidence reset
 AUDIT_MIG="${AUDIT_MIG:-$REPO_ROOT/scripts/migrate_2026-05-26_live_strategies_audit.sql}"
 CONTAINER="${CONTAINER:-ft485_migtest}"
 IMAGE="${IMAGE:-postgres:16}"
@@ -42,6 +43,7 @@ command -v docker >/dev/null 2>&1 || die "docker not available on this host"
 [ -f "$MIG" ] || die "migration not found: $MIG"
 [ -f "$HARD_MIG" ] || die "#492 hardening migration not found: $HARD_MIG"
 [ -f "$PIN_MIG" ]  || die "#520 identity-pin migration not found: $PIN_MIG"
+[ -f "$EVID_MIG" ] || die "#530 verdict-evidence-reset migration not found: $EVID_MIG"
 [ -f "$AUDIT_MIG" ] || die "audit migration not found: $AUDIT_MIG"
 
 echo "═══ #485 FT-pipeline migration test (ephemeral $IMAGE) ═══"
@@ -125,6 +127,16 @@ ok "#520 — identity-pin migration ran clean on top of #492 (source self-verify
 # ── #520 idempotency: identity-pin migration is safe to re-run ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$PIN_MIG" >/dev/null 2>&1 || die "#520 idempotency — second run of identity-pin migration failed"
 ok "#520 idempotency — identity-pin migration re-runs clean (CREATE OR REPLACE fn + trigger)"
+
+# ── #530: the verdict-evidence-reset migration runs clean on top of #520 (its own DO verify) ──
+# Loaded HERE so the evidence-reset is active for the remaining suite (its self-verify also
+# asserts the #520 identity-pin branches survived the CREATE OR REPLACE — guard-drift check).
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$EVID_MIG" >/dev/null 2>&1 || die "#530 — verdict-evidence-reset migration did not run clean"
+ok "#530 — verdict-evidence-reset migration ran clean on top of #520 (self-verify + guard-drift check passed)"
+
+# ── #530 idempotency: verdict-evidence-reset migration is safe to re-run ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$EVID_MIG" >/dev/null 2>&1 || die "#530 idempotency — second run of verdict-evidence-reset migration failed"
+ok "#530 idempotency — verdict-evidence-reset migration re-runs clean (CREATE OR REPLACE fn + trigger)"
 
 # ── AC4: grandfather backfill is EXPLICIT; bench row stays pending; flag default FALSE ──
 psql_db >/dev/null <<'SQL' || die "AC4 — grandfather/flag state"
@@ -891,6 +903,270 @@ END $$;
 UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;  -- restore enforcement for later tests
 SQL
 ok "#520-7 — flag OFF => identity pin is a pure pass-through (swap allowed), enforcement restored"
+
+# ════════════════════════════════════════════════════════════════════════════
+# #530 — verdict-evidence EPOCH on identity change (the two-write provenance hole).
+# The scorer (execution_verify.py) RECOMPUTES from live_positions over a rolling window and
+# OVERWRITES the stored counts, so zeroing stored columns would be cosmetic. Instead the guard
+# stamps execution_evidence_reset_at on any winner_id/sim_account_id change; the scorer floors
+# its window at GREATEST(window_start, epoch). These tests prove the TRIGGER stamps the epoch
+# correctly (SQL-observable); that the SCORER respects it is proven in
+# engine/tests/test_execution_verify.py (_effective_window_start + the verify_seat threading).
+# Enforcement is ON here (#520-7 restored it); the epoch is flag-INDEPENDENT (#530-5 proves it).
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── #530-1 (core): a winner swap while a seat STAYS verifying STAMPS the evidence epoch, so the
+#    scorer's next recompute floors out the OLD winner's fills (two-write inheritance hole). ──
+psql_db >/dev/null <<'SQL' || die "#530-1 — winner swap during verifying stamps the epoch"
+DO $$
+DECLARE rid int; before_ts timestamp;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5301,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  -- accrue a verdict for W1 (winner unchanged => no stamp yet)
+  UPDATE live_strategies SET t1_count=15, matched_trades=25 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#530-1: epoch was stamped by a NON-identity write (false positive)';
+  END IF;
+  -- W#1 (the manual swap): re-point to W2 while STAYING verifying — #520 RAISEs do NOT fire
+  -- (OLD is verifying, neither grandfathered nor execution_verified) but the epoch MUST advance.
+  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-1: epoch was NOT stamped on the verifying-stage winner swap (inheritance hole open)';
+  END IF;
+END $$;
+SQL
+ok "#530-1 — a winner swap while verifying stamps execution_evidence_reset_at (two-write boundary set)"
+
+# ── #530-2 (blessed re-verify, #520-4 shape): execution_verified->verifying WITH a winner change
+#    is ALLOWED *and* stamps the epoch so the new strategy re-accrues only from post-swap fills. ──
+psql_db >/dev/null <<'SQL' || die "#530-2 — blessed re-verify stamps the epoch"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5302,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
+         t1_count=10, matched_trades=20 WHERE id=rid;
+  -- drop OUT of verified AND change winner in the same write => allowed (re-verify) + epoch stamped
+  UPDATE live_strategies SET execution_status='verifying', winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
+  IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'verifying'
+     OR (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
+    RAISE EXCEPTION '#530-2: blessed re-verify (verified->verifying + winner change) was wrongly gated';
+  END IF;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-2: re-verify did NOT stamp the epoch (would re-accrue the new winner on old fills)';
+  END IF;
+END $$;
+SQL
+ok "#530-2 — blessed re-verify (verified->verifying + winner change) is allowed AND stamps the epoch"
+
+# ── #530-3: a sim_account_id swap while verifying also stamps the epoch (seat-identity move) ──
+psql_db >/dev/null <<'SQL' || die "#530-3 — sim_account_id swap during verifying stamps the epoch"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5303,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET sim_account_id=995303 WHERE id=rid;   -- seat swap, stays verifying
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-3: sim_account_id swap did NOT stamp the epoch';
+  END IF;
+END $$;
+SQL
+ok "#530-3 — a sim_account_id swap while verifying stamps the evidence epoch"
+
+# ── #530-4 (legit scorer preserved): the routine verifying->execution_verified write with the
+#    winner UNCHANGED must NOT stamp the epoch (no false boundary) and must keep the counts. ──
+psql_db >/dev/null <<'SQL' || die "#530-4 — legit scorer path does not stamp the epoch"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5304,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying', t1_count=12, matched_trades=20 WHERE id=rid;
+  -- scorer write: status advances, counts advance, winner UNCHANGED => no epoch, counts preserved
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
+         t1_count=13, matched_trades=22 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#530-4: epoch was stamped by the legit scorer write (false positive)';
+  END IF;
+  IF (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 22
+     OR (SELECT t1_count FROM live_strategies WHERE id=rid) <> 13
+     OR (SELECT execution_verified_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-4: legit scorer write was clobbered';
+  END IF;
+END $$;
+SQL
+ok "#530-4 — legit scorer path (verifying->verified, winner unchanged) does NOT stamp the epoch"
+
+# ── #530-5 (flag-INDEPENDENT): the epoch must advance whether or not enforcement is on — the
+#    scorer runs regardless of the flag. With the flag OFF, an identity swap STILL stamps it. ──
+psql_db >/dev/null <<'SQL' || die "#530-5 — epoch stamp is flag-independent"
+UPDATE ft_pipeline_config SET invariant_enforced=false WHERE id=true;
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5305,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid; -- swap, flag OFF
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-5: epoch was NOT stamped with the flag off (scorer would mis-accrue pre-cutover)';
+  END IF;
+  -- the swap itself still applied (pure pass-through for enforcement): winner changed
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
+    RAISE EXCEPTION '#530-5: flag-off swap was wrongly gated';
+  END IF;
+END $$;
+UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;  -- restore enforcement for later tests
+SQL
+ok "#530-5 — epoch stamp is flag-INDEPENDENT (fires with enforcement off; swap still applies)"
+
+# ── #530-6 (single-write fabrication self-heal armed): swapping winner AND landing
+#    execution_verified in ONE statement is NOT rejected at write time (OLD=verifying escapes the
+#    #520 pins, by the issue's design), but it STAMPS the epoch — so the scorer's next recompute
+#    finds zero post-epoch fills and un-verifies it (the #485 manual-DML self-heal). ──
+psql_db >/dev/null <<'SQL' || die "#530-6 — single-write swap-to-verified stamps the epoch (self-heal armed)"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5306,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying', t1_count=11, matched_trades=19 WHERE id=rid;
+  UPDATE live_strategies
+     SET winner_id='22222222-2222-2222-2222-222222222222',
+         execution_status='execution_verified', execution_verified_at=now()
+   WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-6: single-write swap-to-verified did NOT stamp the epoch (no self-heal boundary)';
+  END IF;
+END $$;
+SQL
+ok "#530-6 — single-write swap-to-execution_verified stamps the epoch (scorer self-heal armed)"
+
+# ════════════════════════════════════════════════════════════════════════════
+# #521 — executor position-open vs begin_grandfather_verification: the shared advisory lock
+# (pg_advisory_xact_lock(1163218053)) the executor (_create_position) now takes serializes the
+# two, so a real fill can't silently land on a seat the walk just disabled. These reproduce the
+# SQL-level interleaving the executor's Python change relies on (begin_grandfather_verification
+# itself is unchanged — the executor is the side that now respects the lock).
+# ════════════════════════════════════════════════════════════════════════════
+
+# ── #521-A (executor wins the advisory lock): the executor txn takes pg_advisory_xact_lock(
+#    1163218053), inserts a position, and holds the txn open. A concurrent
+#    begin_grandfather_verification BLOCKS on that same lock; once the executor commits, the walk
+#    acquires the lock and its gotcha-#83 open-position check — on a snapshot AFTER the commit —
+#    sees the position and REFUSES (no orphan). This is the interleaving a FOR UPDATE row-lock can
+#    NOT cover: the walk's NOT EXISTS subquery on live_positions uses its own statement snapshot
+#    under READ COMMITTED, so only the shared advisory lock forces the walk to see the commit. ──
+mint_gf 5210 "$W1"
+SID521A=$(psql_db -tA -c "SELECT id FROM live_strategies WHERE sim_account_id=5210")
+# session E (executor pattern): take the shared advisory xact lock, insert a position, then take a
+# distinct SESSION advisory lock (999,521) as a readiness barrier, then hold the txn open ~6s.
+( docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQLE
+BEGIN;
+SELECT pg_advisory_xact_lock(1163218053);
+INSERT INTO live_positions(live_strategy_id, closed_at) VALUES ($SID521A, NULL);
+SELECT pg_advisory_lock(999, 521);
+SELECT pg_sleep(6);
+COMMIT;
+SELECT pg_advisory_unlock(999, 521);
+SQLE
+) &
+EPID=$!
+# Deterministic barrier: wait until E holds the readiness lock — taken only AFTER E holds the
+# shared advisory lock + inserted the (uncommitted) position. No timing guess.
+HELD=0
+for _ in $(seq 1 60); do
+  HELD=$(psql_db -tA -c "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=999 AND objid=521 AND granted")
+  [ "$HELD" = "1" ] && break
+  sleep 0.2
+done
+[ "$HELD" = "1" ] || { kill "$EPID" 2>/dev/null; die "#521-A setup: session E never reached the readiness barrier"; }
+# session W (the walk): blocks on the shared advisory lock until E commits, then its open-position
+# check sees the committed position → RAISEs "refused ... OPEN live_positions" (no disable).
+W_ERR=$(psql_db -tA -c "SELECT started FROM begin_grandfather_verification(ARRAY[$SID521A]::int[],10,'race521A')" 2>&1)
+wait $EPID
+echo "$W_ERR" | grep -qiE "OPEN live_positions|gotcha #83|refused" \
+  || die "#521-A — walk did NOT refuse on the concurrently-committed position (got: '$W_ERR')"
+psql_db >/dev/null <<SQLA || die "#521-A — seat disabled despite a concurrent committed open (ORPHAN)"
+DO \$\$
+BEGIN
+  IF (SELECT is_enabled FROM live_strategies WHERE id=$SID521A) <> true
+     OR (SELECT execution_status FROM live_strategies WHERE id=$SID521A) <> 'grandfathered' THEN
+    RAISE EXCEPTION '#521-A: seat $SID521A was walked/disabled despite a concurrent committed open position (ORPHAN)';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM live_positions WHERE live_strategy_id=$SID521A AND closed_at IS NULL) THEN
+    RAISE EXCEPTION '#521-A: the executor position vanished';
+  END IF;
+END \$\$;
+SQLA
+ok "#521-A — executor advisory lock makes the walk REFUSE on the committed position (no orphan)"
+
+# ── #521-B (the walk wins the lock): after the walk disables a seat, the executor's is_enabled
+#    read (taken on a fresh snapshot under the advisory lock) sees is_enabled=false — the signal
+#    _create_position uses to book the real fill + alert the operator instead of silently landing
+#    on a live seat. ──
+mint_gf 5211 "$W1"
+SID521B=$(psql_db -tA -c "SELECT id FROM live_strategies WHERE sim_account_id=5211")
+psql_db >/dev/null -c "SELECT started FROM begin_grandfather_verification(ARRAY[$SID521B]::int[],10,'race521B')" || die "#521-B — walk failed"
+ENABLED_B=$(psql_db -tA -c "SELECT is_enabled FROM live_strategies WHERE id=$SID521B")
+[ "$ENABLED_B" = "f" ] || die "#521-B — executor read did not see is_enabled=false after the walk (got: '$ENABLED_B')"
+ok "#521-B — after the walk disables a seat, the executor's is_enabled read sees false (books+alerts)"
+
+# ── #521-C (NEGATIVE CONTROL — proves the lock choice is load-bearing): the REJECTED design (a
+#    `SELECT ... FOR UPDATE` row-lock WITHOUT the shared advisory lock) ORPHANS. The walk blocks
+#    on the row-lock, but under READ COMMITTED its NOT EXISTS(live_positions) subquery is a
+#    CROSS-TABLE qual that EvalPlanQual evaluates against the walk's ORIGINAL statement snapshot
+#    (EPQ re-checks only the locked target row) — so it MISSES the executor's just-committed
+#    position and DISABLES the seat anyway → disabled seat + open position = orphan. This is the
+#    exact interleaving the advisory lock (#521-A) fixes; if someone "simplifies" the executor
+#    back to a row-lock, THIS test fails (the orphan stops reproducing only with the advisory lock). ──
+mint_gf 5212 "$W1"
+SID521C=$(psql_db -tA -c "SELECT id FROM live_strategies WHERE sim_account_id=5212")
+( docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQLC
+BEGIN;
+SELECT is_enabled FROM live_strategies WHERE id=$SID521C FOR UPDATE;   -- row-lock ONLY (no advisory lock)
+INSERT INTO live_positions(live_strategy_id, closed_at) VALUES ($SID521C, NULL);
+SELECT pg_advisory_lock(999, 522);
+SELECT pg_sleep(6);
+COMMIT;
+SELECT pg_advisory_unlock(999, 522);
+SQLC
+) &
+EPID=$!
+HELD=0
+for _ in $(seq 1 60); do
+  HELD=$(psql_db -tA -c "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=999 AND objid=522 AND granted")
+  [ "$HELD" = "1" ] && break
+  sleep 0.2
+done
+[ "$HELD" = "1" ] || { kill "$EPID" 2>/dev/null; die "#521-C setup: session E never reached the readiness barrier"; }
+W_OUT_C=$(psql_db -tA -c "SELECT started FROM begin_grandfather_verification(ARRAY[$SID521C]::int[],10,'race521C')")
+wait $EPID
+# The orphan MUST reproduce under the row-lock-only design: the walk disabled the seat AND the
+# executor's position is still open. If this stops being an orphan, the row-lock became
+# sufficient (it isn't) or the harness drifted — either way investigate before trusting #521-A.
+psql_db >/dev/null <<SQLCV || die "#521-C — row-lock-only did NOT orphan (negative control broke; #521-A may be passing for the wrong reason)"
+DO \$\$
+BEGIN
+  IF (SELECT is_enabled FROM live_strategies WHERE id=$SID521C) <> false
+     OR (SELECT execution_status FROM live_strategies WHERE id=$SID521C) <> 'verifying' THEN
+    RAISE EXCEPTION '#521-C: expected the row-lock-only design to ORPHAN (seat disabled+verifying), but seat is enabled=% status=%',
+      (SELECT is_enabled FROM live_strategies WHERE id=$SID521C),
+      (SELECT execution_status FROM live_strategies WHERE id=$SID521C);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM live_positions WHERE live_strategy_id=$SID521C AND closed_at IS NULL) THEN
+    RAISE EXCEPTION '#521-C: the executor position vanished';
+  END IF;
+END \$\$;
+SQLCV
+[ "$W_OUT_C" = "t" ] || die "#521-C — expected the walk to disable the seat (started=true) under the row-lock-only design (got: '$W_OUT_C')"
+ok "#521-C — NEGATIVE CONTROL: the FOR-UPDATE-only design ORPHANS (proves the advisory lock in #521-A is load-bearing)"
 
 # ── #492-1: walk a LIVE+ENABLED grandfathered seat offline (exercises the true is_enabled true->false transition) ──
 mint_gf 631 "$W1"
