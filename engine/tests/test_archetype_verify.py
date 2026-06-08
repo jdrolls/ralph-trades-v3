@@ -170,3 +170,33 @@ def test_shadow_safety_master_off_and_no_execution_status_update_pattern():
     with open(_MOD_PATH) as f:
         source = f.read()
     assert re.search(r"UPDATE\s+live_strategies\s+SET\s+execution_status", source) is None
+
+
+def test_should_alarm_on_skips_escalation_logic():
+    # mass-skip -> alarm; below-threshold -> no alarm; zero-loaded -> no alarm; bad input -> alarm.
+    assert av.should_alarm_on_skips(10, 10) is True
+    assert av.should_alarm_on_skips(10, 5) is True       # exactly at 0.5 threshold
+    assert av.should_alarm_on_skips(10, 4) is False      # 0.4 < 0.5
+    assert av.should_alarm_on_skips(0, 0) is False       # empty cohort is a WARN, not an alarm
+    assert av.should_alarm_on_skips("x", 1) is True      # uncomputable -> fail-safe alarm
+
+
+def test_pool_t0_checked_over_all_contributors_not_just_eligible():
+    # A contributor with t0>0 but matched==0 (dropped from `eligible`) must STILL block the
+    # pooled verdict — "no fatal hides in a pooled average" cannot depend on the matched>0 filter.
+    contribs = [
+        {"seat_id": 1, "matched": 10, "t1": 10, "t0": 0, "regimes": 1},
+        {"seat_id": 2, "matched": 10, "t1": 10, "t0": 0, "regimes": 1},
+        {"seat_id": 3, "matched": 10, "t1": 10, "t0": 0, "regimes": 1},
+        {"seat_id": 4, "matched": 0, "t1": 0, "t0": 1, "regimes": 0},  # fatal, zero matched
+    ]
+    pooled = av.pool_archetype_evidence(contribs)
+    assert pooled["every_contributor_t0_zero"] is False
+    assert pooled["status"] == "archetype_unverified"
+
+
+def test_decide_inheritance_none_matched_no_crash():
+    # own matched None -> coerced to 0 -> inherit_pending, never a ZeroDivision crash.
+    status, reason = av.decide_inheritance(_seat(matched=None, t1=None), "archetype_verified", False)
+    assert status == "inherit_pending"
+    assert "own matched 0 < 5" in reason

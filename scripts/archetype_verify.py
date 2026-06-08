@@ -38,7 +38,14 @@ if _execution_verify is not None:
     _expected_contract_qty = _execution_verify._expected_contract_qty
 else:
     # Canonical values live in scripts/execution_verify.py; these fail-safe fallbacks keep
-    # pure module import usable if the sibling script cannot be loaded.
+    # pure module import usable if the sibling script cannot be loaded. Surface the
+    # degradation loudly (SFH MED): a silent threshold-fork would let future drift in the
+    # canonical constants go undetected. stderr so the stdout SUMMARY stays parseable.
+    print(
+        "WARN: archetype_verify could not load scripts/execution_verify.py — using forked "
+        "fallback thresholds; verify they still match the canonical source.",
+        file=sys.stderr,
+    )
     DEFAULT_MIN_MATCHED = 20
     DEFAULT_MIN_REGIMES = 1
     DEFAULT_T1_RATE_THRESHOLD = 0.90
@@ -57,6 +64,9 @@ else:
 
 
 INHERITANCE_ENABLED = False  # master OFF. While False this script never writes execution_status.
+# Fraction of LOADED seats that, if skipped on a row error, escalates the run to a systemic
+# ALARM + non-zero exit (vs a silent healthy SUMMARY). Mirrors execution_verify's #512 contract.
+SKIP_ALARM_FRACTION = 0.5
 MIN_DISTINCT_SEATS_M = 3
 INHERIT_MIN_MATCHED = 5
 INHERIT_T1_RATE = 0.90
@@ -176,7 +186,15 @@ def pool_archetype_evidence(contributors) -> dict:
         pooled_t2 = sum(_safe_int(c.get("t2")) for c in eligible)
         distinct_seats = len(eligible)
         pooled_regimes = max((_safe_int(c.get("regimes")) for c in eligible), default=0)
-        every_contributor_t0_zero = all(_safe_int(c.get("t0")) == 0 for c in eligible) and bool(eligible)
+        # Check t0 over ALL contributors, not just the matched>0 `eligible` set (code-reviewer
+        # hardening): a future producer that records t0>0 with matched==0 must still block the
+        # pooled verdict — "no fatal hides in a pooled average" cannot depend on the eligibility
+        # filter. (Canonical execution_verify increments t0 only alongside matched, so this is
+        # defensive against producer drift, not a current leak.) Still require >=1 eligible seat.
+        any_contributor_t0 = any(
+            _safe_int(c.get("t0") if isinstance(c, dict) else None) > 0 for c in rows
+        )
+        every_contributor_t0_zero = (not any_contributor_t0) and bool(eligible)
         pooled_t1_rate = (pooled_t1 / pooled_matched) if pooled_matched > 0 else 0.0
 
         checks = [
@@ -262,12 +280,27 @@ def _params_from_row(row):
         return {}
 
 
+_slippage_resolve_warned = False
+
+
 def _resolve_slippage_tier(strategy_type_id):
+    global _slippage_resolve_warned
     try:
         from src.strategies import get_strategy
 
         return getattr(get_strategy(strategy_type_id), "slippage_tier", "standard") or "standard"
-    except Exception:
+    except Exception as exc:
+        # Fail-safe to "standard", but surface it ONCE (SFH MED): a broken strategy registry
+        # would silently mislabel every seat's entry_mechanic and collapse the archetype keyspace
+        # this phase exists to calibrate. Warn-once avoids per-seat stderr spam.
+        if not _slippage_resolve_warned:
+            print(
+                f"WARN: archetype_verify could not resolve slippage_tier via get_strategy "
+                f"(falling back to 'standard' for all such seats; entry_mechanic may be "
+                f"mislabeled): {exc}",
+                file=sys.stderr,
+            )
+            _slippage_resolve_warned = True
         return "standard"
 
 
@@ -300,9 +333,27 @@ def _load_seats(db, args):
     ).fetchall()
 
 
+def should_alarm_on_skips(loaded, skipped, threshold=SKIP_ALARM_FRACTION):
+    """Whether a run that skipped `skipped` of `loaded` seats is a systemic failure.
+
+    Pure (testable). A 0-seat run is not an alarm (handled by the WARN path); any run where
+    the skip fraction meets/exceeds `threshold` is — a silent mass-skip must never report a
+    healthy SUMMARY + exit 0 (silent-failure-hunter HIGH; mirrors execution_verify #512).
+    """
+    try:
+        loaded = int(loaded)
+        skipped = int(skipped)
+    except Exception:
+        return True
+    if loaded <= 0:
+        return False
+    return (skipped / loaded) >= threshold
+
+
 def _build_shadow_rows(seats):
     seat_records = []
     groups = defaultdict(list)
+    skipped = 0
     for seat in seats:
         try:
             params = _params_from_row(seat)
@@ -340,6 +391,7 @@ def _build_shadow_rows(seats):
             seat_records.append(seat_record)
             groups[key].append(seat_record)
         except Exception as exc:
+            skipped += 1
             print(f"WARN: archetype_verify skipped seat after row error: {exc}")
 
     pooled_by_key = {key: pool_archetype_evidence(group) for key, group in groups.items()}
@@ -381,8 +433,9 @@ def _build_shadow_rows(seats):
                 }
             )
         except Exception as exc:
+            skipped += 1
             print(f"WARN: archetype_verify skipped seat {seat.get('id')} after decision error: {exc}")
-    return rows, pooled_by_key
+    return rows, pooled_by_key, skipped
 
 
 def _insert_shadow_rows(db, rows):
@@ -418,6 +471,18 @@ def _parse_args(argv=None):
 def main(argv=None) -> int:
     args = _parse_args(argv)
 
+    # Fail-closed active guard (code-reviewer INFO): the inheritance write-back path is a
+    # documented #524 follow-up and does NOT exist yet. If the master switch is ever flipped
+    # True before that path is built (and gated on it), refuse loudly rather than run as a
+    # silent no-op that looks like it's promoting. This makes the flag load-bearing today.
+    if INHERITANCE_ENABLED:
+        print(
+            "ALARM: archetype_verify INHERITANCE_ENABLED is True but the inheritance write-back "
+            "path is not implemented (see #524 follow-up). Refusing to run.",
+            file=sys.stderr,
+        )
+        return 1
+
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     engine_dir = os.path.join(repo_root, "engine")
     if engine_dir not in sys.path:
@@ -431,7 +496,8 @@ def main(argv=None) -> int:
     db = SyncSessionLocal()
     try:
         seats = _load_seats(db, args)
-        rows, pooled_by_key = _build_shadow_rows(seats)
+        loaded_seats = len(seats)
+        rows, pooled_by_key, skipped = _build_shadow_rows(seats)
         if not args.dry_run:
             try:
                 _insert_shadow_rows(db, rows)
@@ -451,14 +517,24 @@ def main(argv=None) -> int:
     gold_gated_count = sum(1 for row in rows if row.get("gold_gated"))
     print(
         "SUMMARY "
-        f"total_seats={total_seats} total_archetypes={total_archetypes} "
+        f"loaded_seats={loaded_seats} recorded_seats={total_seats} skipped_seats={skipped} "
+        f"total_archetypes={total_archetypes} "
         f"archetype_verified_count={archetype_verified_count} "
         f"would_inherit_count={would_inherit_count} "
         f"inherit_pending_count={inherit_pending_count} "
         f"gold_gated_count={gold_gated_count}"
     )
-    if total_seats == 0:
+    if loaded_seats == 0:
         print("WARN: archetype_verify loaded 0 seats from role='bench' cohort (no-op run; verify cohort if unexpected)")
+    # A mass-skip must NOT report a healthy SUMMARY + exit 0 (silent-failure-hunter HIGH).
+    # Emit the systemic ALARM token and return non-zero so a cron wrapper's EXIT_CODE path
+    # reports FAILED. Per-seat skips below the threshold stay informational WARNs above.
+    if should_alarm_on_skips(loaded_seats, skipped):
+        print(
+            f"ALARM: archetype_verify skipped {skipped}/{loaded_seats} seats on row errors "
+            f"(>= {SKIP_ALARM_FRACTION:.0%}) — shadow output is unrepresentative, not a clean run"
+        )
+        return 1
     return 0
 
 
