@@ -388,6 +388,7 @@ live_strategies|current_position|integer
 live_strategies|daily_loss_limit|numeric
 live_strategies|daily_pnl|numeric
 live_strategies|entry_timing_mode|text
+live_strategies|execution_evidence_reset_at|timestamp without time zone
 live_strategies|execution_status|character varying
 live_strategies|execution_verified_at|timestamp without time zone
 live_strategies|fail_reason|text

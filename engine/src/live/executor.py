@@ -4997,7 +4997,13 @@ class StrategyExecutor:
 
         Mirrors ``_notify_suspect_fill_booked``: the CRITICAL log in _create_position
         is the durable record; this Telegram emit is best-effort and never raises into
-        the booking path."""
+        the booking path.
+
+        Deliberately OMITS the ``_should_alert_for_strategy`` forward-test suppression its
+        sibling carries: begin_grandfather_verification only walks role='live' grandfathered
+        seats, so a race here is always on a real live seat (suppression would never fire
+        anyway), and an unmanaged position on a disabled live seat is important enough to
+        surface unconditionally."""
         from src.config import get_settings
         settings = get_settings()
         token = settings.telegram_bot_token
@@ -5191,9 +5197,12 @@ class StrategyExecutor:
                         fill_price,
                     )
                 )
-            except RuntimeError:
-                # No running event loop (e.g. a unit-test sync context) — the CRITICAL
-                # log above is the durable record; the Telegram emit is best-effort only.
+            except Exception:  # noqa: BLE001
+                # All 6 _create_position callers are async, so in prod a running loop exists and
+                # this never fires. The CRITICAL log above is the DURABLE operator record either
+                # way; scheduling the Telegram is best-effort, so ANY failure (no running loop in a
+                # sync unit-test context, a loop-policy edge, etc.) must degrade to log-only and
+                # must NEVER break the booking path.
                 pass
 
     async def _try_save_bracket_order_ids(self, strategy: "LiveStrategy", account_name: str) -> None:

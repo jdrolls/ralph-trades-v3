@@ -8,70 +8,74 @@
 -- Both are RAISEs keyed on the OLD execution_status (grandfathered / execution_verified).
 --
 -- RESIDUAL #530: a winner_id/sim_account_id swap during a `verifying → execution_verified`
--- write escapes BOTH #520 branches — branch (a) needs OLD=grandfathered, branch (b) needs
--- OLD=execution_verified; here OLD=verifying. The transition is legal and the cross-product
--- invariant only re-checks the NEW winner is edge_validated, not that the accruing verdict was
--- EARNED by it. Net: a seat could land execution_verified carrying a verdict accrued for a
--- different strategy.
+-- write escapes BOTH #520 branches (branch (a) needs OLD=grandfathered, branch (b) needs
+-- OLD=execution_verified; here OLD=verifying). Net: a seat could land execution_verified carrying
+-- a verdict accrued for a different strategy.
 --
--- WHY A TRANSITION-KEYED RAISE CANNOT CLOSE THIS (and evidence-reset can):
---   The realistic exploit is TWO writes, because the only verified-tier writer
---   (execution_verify.py _persist) writes status/counts and NEVER identity (grep-verified on
---   PR #529):
---     W#1 (manual psql): UPDATE winner_id=W2 WHERE id=X  — row STAYS verifying, evidence still
---                        present, accrued for the OLD winner W1.
---     W#2 (scorer):      verifying→execution_verified, winner UNCHANGED — inherits W1's evidence.
---   The identity move (W#1) and the →execution_verified transition (W#2) are in SEPARATE writes,
---   so no rule keyed on "an identity change that lands execution_verified" ever fires (W#2 has
---   no identity change; W#1 doesn't land verified). The ONLY moment we can invalidate the stale
---   verdict is the identity-change write itself (W#1). So: on ANY identity change, ZERO the
---   accrued verdict evidence — making an inherited verdict structurally impossible regardless of
---   transition path, and correctly forcing fresh re-accrual on the blessed
---   execution_verified→verifying re-verify walk (#520-4) too. (A single-write manual fabrication
---   that sets winner_id+execution_status='execution_verified'+execution_verified_at in one
---   statement is still rejected — this block NULLs execution_verified_at, tripping the #492
---   `live_strategies_verified_at_chk` CHECK — so that variant aborts loudly as well.)
+-- WHY ZEROING THE STORED COLUMNS IS NOT ENOUGH (the PR #531 Forge cross-vendor catch):
+--   The P2 scorer (scripts/execution_verify.py verify_seat) does NOT accrue from the stored
+--   t0/t1/t2/matched columns — it RECOMPUTES the verdict every run from live_positions over a
+--   ROLLING window (`lp.opened_at >= today - window_days`, default 10 days, keyed only to
+--   live_strategy_id) and OVERWRITES the stored columns (_persist). So zeroing the columns on an
+--   identity change is cosmetic: the next nightly run re-accrues a verdict for the NEW winner
+--   from the OLD winner's fills (the seat's last ≤10 days of live_positions) and overwrites the
+--   zeros. The SAME latent bug affects the blessed #520-4 re-verify (execution_verified→verifying
+--   WITH a winner change): it too would re-accrue the new winner's verdict from the old winner's
+--   fills.
+--
+-- THE FIX — a per-seat evidence EPOCH:
+--   * New column live_strategies.execution_evidence_reset_at (nullable timestamp).
+--   * This trigger sets it to NOW() on ANY winner_id/sim_account_id change (the only moment the
+--     accrued live fills stop belonging to the seat's current strategy).
+--   * The scorer scopes its window to GREATEST(window_start, execution_evidence_reset_at) — so
+--     after a swap (whether the #530 two-write exploit OR the blessed #520-4 re-verify) only
+--     fills AFTER the swap count, making an inherited verdict structurally impossible regardless
+--     of transition path. (execution_verify.py change ships in the same PR.)
+--
+-- FLAG-INDEPENDENT ON PURPOSE: the scorer runs nightly regardless of ft_pipeline_config
+-- .invariant_enforced (the flag only gates whether the EXECUTOR enforces the resulting verdict),
+-- so the epoch must advance on every identity change, flag on or off — otherwise a pre-cutover
+-- manual swap would let the scorer mint a mis-attributed verdict that survives into the cutover.
+-- This block is therefore placed BEFORE the `IF NOT enforced THEN RETURN NEW` gate. It is NOT
+-- enforcement (no RAISE, no fleet-behavior change) — it is data coordination the scorer depends
+-- on, and it fires ONLY on an identity change, which no application code performs on an existing
+-- row (refresh_bench enroll uses INSERT ... ON CONFLICT (winner_id, sim_account_id); the scorer
+-- writes status/counts only; promote_live_strategy() flips role/is_enabled only;
+-- begin_grandfather_verification() keeps identity unchanged). So its real-world blast radius is
+-- exactly the anomalous/manual identity swaps the issue is about. The #520 identity-pin RAISEs
+-- (enforcement) stay AFTER the gate, unchanged.
 --
 -- DO NOT broaden the #520 pin to RAISE on `verifying→` (the issue's explicit warning): #520-4
--- intentionally ALLOWS execution_verified→verifying WITH a winner change (the blessed re-verify
--- cycle). This migration does NOT touch the #520 RAISE branches — it only adds a NEW.* mutation
--- on identity change, leaving every #520/#492 guard term byte-for-byte intact.
+-- intentionally ALLOWS execution_verified→verifying WITH a winner change. This migration does NOT
+-- touch the #520 RAISE branches — it only adds a column + a NEW.* timestamp set on identity
+-- change, leaving every #520/#492 guard term byte-for-byte intact.
 --
 -- WHAT THIS DOES (additive, idempotent, self-verifying):
---   CREATE OR REPLACE the verification guard trigger fn with ONE added block (the rest of the
---   function is byte-for-byte the #520 definition): inside the enforced gate (so flag-off stays a
---   pure pass-through), on an UPDATE that CHANGES winner_id or sim_account_id, reset the per-seat
---   verdict evidence (t0/t1/t2 counts, matched_trades, regime_buckets_covered, pnl_gap,
---   execution_verified_at) so the re-pointed seat must re-accrue from scratch.
+--   1. ADD COLUMN live_strategies.execution_evidence_reset_at (nullable timestamp).
+--   2. CREATE OR REPLACE the verification guard fn = the #520 body + ONE added block that sets
+--      execution_evidence_reset_at = NOW() on a winner_id/sim_account_id change (flag-independent).
 --
--- SAFETY POSTURE (why this is safe to apply to the running fleet):
---   * Gated behind invariant_enforced (default FALSE) exactly like #485/#492/#520 — with the flag
---     off this entire migration changes ZERO behavior on the live fleet (pure pass-through).
---   * Zero legitimate blast radius even with the flag ON: NO code path UPDATEs winner_id /
---     sim_account_id on an existing live_strategies row (refresh_bench enroll/re-enroll uses
---     INSERT ... ON CONFLICT (winner_id, sim_account_id) so a matched row keeps its identity; the
---     scorer writes status/counts only; promote_live_strategy() flips role/is_enabled only;
---     begin_grandfather_verification() keeps identity unchanged). The only writes this block
---     touches are the anomalous/manual identity swaps the issue is about — and the blessed
---     execution_verified→verifying re-verify, for which zeroing the evidence is the correct
---     fresh-start behavior.
---
--- Idempotent — CREATE OR REPLACE FUNCTION + DROP/CREATE TRIGGER are safe to re-run.
--- Self-verifying (final DO block RAISEs if the rule is not installed). Structural-only (no row
--- writes in the migration — behavioural assertions live in the ephemeral-postgres harness,
--- scripts/__tests__/migrate_ft_verification_pipeline.test.sh).
+-- Idempotent — ADD COLUMN IF NOT EXISTS + CREATE OR REPLACE FUNCTION + DROP/CREATE TRIGGER are
+-- safe to re-run. Self-verifying (final DO block RAISEs if the column or the rule is not
+-- installed). Structural-only (no row writes in the migration — behavioural assertions live in
+-- scripts/__tests__/migrate_ft_verification_pipeline.test.sh and engine/tests/test_execution_verify.py).
 --
 -- NOT auto-applied by the PR that lands it. Apply on dora deliberately (after #520), then refresh
--- scripts/__tests__/fixtures/dora_schema_snapshot.txt (column-level fixture is unaffected — this
--- is a pure CREATE OR REPLACE FUNCTION — but re-snapshot per convention):
+-- scripts/__tests__/fixtures/dora_schema_snapshot.txt (this DOES add a column):
 --   cat scripts/migrate_2026-06-07_ft_verdict_evidence_reset.sql \
 --     | ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f -"
 
 BEGIN;
 
 -- ─────────────────────────────────────────────────────────────────────────
--- Verification guard rewrite — adds the #530 verdict-evidence reset to the #520 guard.
--- Everything except the new "Verdict-evidence reset (#530)" block is the #520 definition
+-- 1. Per-seat evidence epoch — the lower bound the scorer's rolling window may not cross.
+-- ─────────────────────────────────────────────────────────────────────────
+ALTER TABLE live_strategies
+    ADD COLUMN IF NOT EXISTS execution_evidence_reset_at TIMESTAMP WITHOUT TIME ZONE;
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- 2. Verification guard rewrite — adds the #530 evidence-epoch set to the #520 guard.
+-- Everything except the new "Verdict-evidence epoch (#530)" block is the #520 definition
 -- (which itself is the #492 definition plus the #520 identity-pin block).
 -- ─────────────────────────────────────────────────────────────────────────
 CREATE OR REPLACE FUNCTION live_strategies_verification_guard_fn() RETURNS TRIGGER AS $$
@@ -85,6 +89,23 @@ DECLARE
     gf_continuation BOOLEAN;
     gf_unexpired    BOOLEAN;
 BEGIN
+    -- ── Verdict-evidence epoch (#530): an accrued verdict is strategy-specific. ──
+    -- The scorer (execution_verify.py) RECOMPUTES each run from live_positions over a rolling
+    -- window and OVERWRITES the stored counts, so zeroing the stored columns here would be
+    -- cosmetic — the next run would re-accrue the NEW winner's verdict from the OLD winner's
+    -- fills (the #530 two-write exploit AND the blessed #520-4 re-verify both hit this). Instead,
+    -- stamp a per-seat epoch on ANY winner_id/sim_account_id change; the scorer floors its window
+    -- at GREATEST(window_start, execution_evidence_reset_at), so only post-swap fills can count.
+    -- Placed BEFORE the `IF NOT enforced` gate ON PURPOSE: the scorer runs regardless of the flag,
+    -- so the epoch must advance whether or not enforcement is on. This is data coordination, not
+    -- enforcement (no RAISE), and fires ONLY on an identity change — which no application code
+    -- performs on an existing row — so it is a no-op on the live fleet today.
+    IF TG_OP = 'UPDATE'
+       AND (NEW.winner_id IS DISTINCT FROM OLD.winner_id
+            OR NEW.sim_account_id IS DISTINCT FROM OLD.sim_account_id) THEN
+        NEW.execution_evidence_reset_at := NOW();
+    END IF;
+
     SELECT invariant_enforced, grandfather_cutover_at, grandfather_ttl_days
       INTO enforced, cutover_at, ttl_days
       FROM ft_pipeline_config WHERE id = TRUE;
@@ -102,7 +123,7 @@ BEGIN
     END IF;
 
     IF NOT enforced THEN
-        RETURN NEW;          -- staged: flag off → pure pass-through
+        RETURN NEW;          -- staged: flag off → pass-through (the epoch set above still applies)
     END IF;
 
     -- ── Identity pin (#520): a verification verdict is strategy-specific. ──
@@ -132,32 +153,6 @@ BEGIN
                 'FT-pipeline identity pin (#520): an execution_verified seat may not change winner_id/sim_account_id while staying execution_verified (live_strategies.id=%): a winner/seat change must first re-enter verifying so the new strategy is re-verified.',
                 NEW.id;
         END IF;
-    END IF;
-
-    -- ── Verdict-evidence reset (#530): an accrued verdict is strategy-specific. ──
-    -- The #520 RAISEs above only fire when the identity-change write itself LANDS or LEAVES a
-    -- verified tier. The residual #530 path is a TWO-write exploit: a manual identity swap while
-    -- the row STAYS verifying (caught by neither #520 branch — OLD is verifying), followed by the
-    -- legitimate scorer's verifying→execution_verified write (which changes no identity), which
-    -- would INHERIT the evidence accrued for the OLD winner. No transition-keyed RAISE can catch
-    -- that (the identity move and the →verified transition are separate writes). So on ANY
-    -- identity change, ZERO the per-seat verdict evidence here — making an inherited verdict
-    -- structurally impossible regardless of transition path, and forcing fresh re-accrual on the
-    -- blessed execution_verified→verifying re-verify walk (#520-4) too. A single-write manual
-    -- fabrication (winner swap + execution_status='execution_verified' + execution_verified_at in
-    -- one statement) is also defeated: NULLing execution_verified_at here trips the #492
-    -- live_strategies_verified_at_chk CHECK, aborting the write loudly. (Inside the enforced gate
-    -- → flag-off remains a pure pass-through.)
-    IF TG_OP = 'UPDATE'
-       AND (NEW.winner_id IS DISTINCT FROM OLD.winner_id
-            OR NEW.sim_account_id IS DISTINCT FROM OLD.sim_account_id) THEN
-        NEW.t0_count               := 0;
-        NEW.t1_count               := 0;
-        NEW.t2_count               := 0;
-        NEW.matched_trades         := 0;
-        NEW.regime_buckets_covered := 0;
-        NEW.pnl_gap                := NULL;
-        NEW.execution_verified_at  := NULL;
     END IF;
 
     -- ── Transition legality (UPDATE only, and only when execution_status changes) ──
@@ -237,32 +232,41 @@ CREATE TRIGGER trg_live_strategies_verification_guard
     FOR EACH ROW EXECUTE FUNCTION live_strategies_verification_guard_fn();
 
 -- ─────────────────────────────────────────────────────────────────────────
--- Verify — self-check the #530 evidence-reset is installed (source-level, no row writes).
+-- 3. Verify — self-check the #530 evidence-epoch is installed (source-level, no row writes).
 -- ─────────────────────────────────────────────────────────────────────────
--- Structural-only, mirroring #520/#492's self-verify: asserts the live function body carries the
--- evidence-reset block AND still carries both #520 identity-pin branches (so the CREATE OR REPLACE
--- did not silently drop a prior guard term — the composite-guard-drift class). We do NOT run a
--- behavioural row probe here — minting a live_strategies row inside the migration is fragile
--- against schema NOT NULLs on prod and could abort the apply. The behavioural assertions (reset
--- fires on identity change / legit scorer path preserved / blessed re-verify zeroed / flag-off
--- pass-through) live in scripts/__tests__/migrate_ft_verification_pipeline.test.sh.
+-- Structural-only, mirroring #520/#492's self-verify: asserts the column exists, the live
+-- function body carries the evidence-epoch set, AND still carries both #520 identity-pin branches
+-- (so the CREATE OR REPLACE did not silently drop a prior guard term — the composite-guard-drift
+-- class). We do NOT run a behavioural row probe here — minting a live_strategies row inside the
+-- migration is fragile against schema NOT NULLs on prod and could abort the apply. The behavioural
+-- assertions (epoch fires on identity change / not on a non-identity write / flag-independent /
+-- scorer floors its window at the epoch) live in the ephemeral-postgres harness and
+-- engine/tests/test_execution_verify.py.
 DO $$
 DECLARE
     src TEXT;
+    n_col INT;
 BEGIN
-    SELECT pg_get_functiondef('live_strategies_verification_guard_fn()'::regprocedure) INTO src;
-    IF src NOT LIKE '%Verdict-evidence reset (#530)%' THEN
-        RAISE EXCEPTION '#530 hardening FAILED — verification guard fn missing the verdict-evidence-reset block';
+    SELECT COUNT(*) INTO n_col FROM information_schema.columns
+     WHERE table_name='live_strategies' AND table_schema='public'
+       AND column_name='execution_evidence_reset_at';
+    IF n_col <> 1 THEN
+        RAISE EXCEPTION '#530 hardening FAILED — live_strategies.execution_evidence_reset_at column missing (found %)', n_col;
     END IF;
-    IF src NOT LIKE '%NEW.matched_trades         := 0%' OR src NOT LIKE '%NEW.execution_verified_at  := NULL%' THEN
-        RAISE EXCEPTION '#530 hardening FAILED — evidence-reset present but missing one of its column resets';
+
+    SELECT pg_get_functiondef('live_strategies_verification_guard_fn()'::regprocedure) INTO src;
+    IF src NOT LIKE '%Verdict-evidence epoch (#530)%' THEN
+        RAISE EXCEPTION '#530 hardening FAILED — verification guard fn missing the verdict-evidence-epoch block';
+    END IF;
+    IF src NOT LIKE '%NEW.execution_evidence_reset_at := NOW()%' THEN
+        RAISE EXCEPTION '#530 hardening FAILED — epoch block present but missing the NOW() stamp';
     END IF;
     -- Guard-drift check: the #520 identity pin (both branches) must still be intact.
     IF src NOT LIKE '%FT-pipeline identity pin (#520)%'
        OR src NOT LIKE '%leaving grandfathered%' OR src NOT LIKE '%staying execution_verified%' THEN
         RAISE EXCEPTION '#530 hardening FAILED — #520 identity-pin branch was dropped by the CREATE OR REPLACE (guard drift)';
     END IF;
-    RAISE NOTICE '#530 hardening OK — verification guard zeroes per-seat verdict evidence on any winner_id/sim_account_id change (#520 pins intact)';
+    RAISE NOTICE '#530 hardening OK — verification guard stamps execution_evidence_reset_at on any winner_id/sim_account_id change (flag-independent; #520 pins intact)';
 END $$;
 
 COMMIT;

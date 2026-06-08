@@ -905,47 +905,43 @@ SQL
 ok "#520-7 — flag OFF => identity pin is a pure pass-through (swap allowed), enforcement restored"
 
 # ════════════════════════════════════════════════════════════════════════════
-# #530 — verdict-evidence reset on identity change (the two-write provenance hole)
-# Enforcement is ON here (#520-7 restored it). The evidence-reset is flag-gated like the
-# #520 pin, so these run under enforcement; the flag-off pass-through is its own case (#530-6).
+# #530 — verdict-evidence EPOCH on identity change (the two-write provenance hole).
+# The scorer (execution_verify.py) RECOMPUTES from live_positions over a rolling window and
+# OVERWRITES the stored counts, so zeroing stored columns would be cosmetic. Instead the guard
+# stamps execution_evidence_reset_at on any winner_id/sim_account_id change; the scorer floors
+# its window at GREATEST(window_start, epoch). These tests prove the TRIGGER stamps the epoch
+# correctly (SQL-observable); that the SCORER respects it is proven in
+# engine/tests/test_execution_verify.py (_effective_window_start + the verify_seat threading).
+# Enforcement is ON here (#520-7 restored it); the epoch is flag-INDEPENDENT (#530-5 proves it).
 # ════════════════════════════════════════════════════════════════════════════
 
-# ── #530-1 (core): the TWO-write exploit — a winner swap while a seat STAYS verifying ZEROES
-#    the accrued evidence, so the later verifying->execution_verified scorer write inherits NONE.
-psql_db >/dev/null <<'SQL' || die "#530-1 — winner swap during verifying zeroes evidence"
+# ── #530-1 (core): a winner swap while a seat STAYS verifying STAMPS the evidence epoch, so the
+#    scorer's next recompute floors out the OLD winner's fills (two-write inheritance hole). ──
+psql_db >/dev/null <<'SQL' || die "#530-1 — winner swap during verifying stamps the epoch"
 DO $$
-DECLARE rid int;
+DECLARE rid int; before_ts timestamp;
 BEGIN
   INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
    VALUES ('11111111-1111-1111-1111-111111111111',5301,'bench',false,'pending') RETURNING id INTO rid;
   UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
-  -- accrue a verdict for W1 (winner unchanged => evidence persists)
-  UPDATE live_strategies SET t0_count=0, t1_count=15, t2_count=2, matched_trades=25,
-         regime_buckets_covered=3, pnl_gap=1.5 WHERE id=rid;
-  -- W#1 (the manual swap): re-point to W2 while STAYING verifying — #520 RAISEs do NOT fire
-  -- (OLD is verifying, neither grandfathered nor execution_verified) but evidence MUST reset.
-  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
-  IF (SELECT t1_count FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT t2_count FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT regime_buckets_covered FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT pnl_gap FROM live_strategies WHERE id=rid) IS NOT NULL
-     OR (SELECT execution_verified_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
-    RAISE EXCEPTION '#530-1: evidence was NOT zeroed on the verifying-stage winner swap (inheritance hole open)';
+  -- accrue a verdict for W1 (winner unchanged => no stamp yet)
+  UPDATE live_strategies SET t1_count=15, matched_trades=25 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#530-1: epoch was stamped by a NON-identity write (false positive)';
   END IF;
-  -- W#2 (the legit scorer): verifying->execution_verified, winner UNCHANGED. It lands verified
-  -- carrying the (now-zero) evidence — nothing inherited from W1.
-  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
-  IF (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 0 THEN
-    RAISE EXCEPTION '#530-1: verified seat inherited W1 evidence after the swap';
+  -- W#1 (the manual swap): re-point to W2 while STAYING verifying — #520 RAISEs do NOT fire
+  -- (OLD is verifying, neither grandfathered nor execution_verified) but the epoch MUST advance.
+  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-1: epoch was NOT stamped on the verifying-stage winner swap (inheritance hole open)';
   END IF;
 END $$;
 SQL
-ok "#530-1 — a winner swap while verifying zeroes the verdict evidence (two-write inheritance hole closed)"
+ok "#530-1 — a winner swap while verifying stamps execution_evidence_reset_at (two-write boundary set)"
 
 # ── #530-2 (blessed re-verify, #520-4 shape): execution_verified->verifying WITH a winner change
-#    is ALLOWED *and* zeroes the evidence so the new strategy re-accrues from scratch.
-psql_db >/dev/null <<'SQL' || die "#530-2 — blessed re-verify zeroes evidence"
+#    is ALLOWED *and* stamps the epoch so the new strategy re-accrues only from post-swap fills. ──
+psql_db >/dev/null <<'SQL' || die "#530-2 — blessed re-verify stamps the epoch"
 DO $$
 DECLARE rid int;
 BEGIN
@@ -953,111 +949,104 @@ BEGIN
    VALUES ('11111111-1111-1111-1111-111111111111',5302,'bench',false,'pending') RETURNING id INTO rid;
   UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
   UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
-         t1_count=10, matched_trades=20, regime_buckets_covered=2 WHERE id=rid;
-  -- drop OUT of verified AND change winner in the same write => allowed (re-verify), evidence reset
+         t1_count=10, matched_trades=20 WHERE id=rid;
+  -- drop OUT of verified AND change winner in the same write => allowed (re-verify) + epoch stamped
   UPDATE live_strategies SET execution_status='verifying', winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
   IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'verifying'
      OR (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
     RAISE EXCEPTION '#530-2: blessed re-verify (verified->verifying + winner change) was wrongly gated';
   END IF;
-  IF (SELECT t1_count FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT regime_buckets_covered FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT execution_verified_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
-    RAISE EXCEPTION '#530-2: re-verify did NOT zero the prior evidence (would re-accrue on stale counts)';
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-2: re-verify did NOT stamp the epoch (would re-accrue the new winner on old fills)';
   END IF;
 END $$;
 SQL
-ok "#530-2 — blessed re-verify (verified->verifying + winner change) is allowed AND zeroes evidence"
+ok "#530-2 — blessed re-verify (verified->verifying + winner change) is allowed AND stamps the epoch"
 
-# ── #530-3: a sim_account_id swap while verifying also zeroes the evidence (seat-identity move) ──
-psql_db >/dev/null <<'SQL' || die "#530-3 — sim_account_id swap during verifying zeroes evidence"
+# ── #530-3: a sim_account_id swap while verifying also stamps the epoch (seat-identity move) ──
+psql_db >/dev/null <<'SQL' || die "#530-3 — sim_account_id swap during verifying stamps the epoch"
 DO $$
 DECLARE rid int;
 BEGIN
   INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
    VALUES ('11111111-1111-1111-1111-111111111111',5303,'bench',false,'pending') RETURNING id INTO rid;
   UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
-  UPDATE live_strategies SET t1_count=9, matched_trades=18 WHERE id=rid;
   UPDATE live_strategies SET sim_account_id=995303 WHERE id=rid;   -- seat swap, stays verifying
-  IF (SELECT t1_count FROM live_strategies WHERE id=rid) <> 0
-     OR (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 0 THEN
-    RAISE EXCEPTION '#530-3: sim_account_id swap did NOT zero the evidence';
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-3: sim_account_id swap did NOT stamp the epoch';
   END IF;
 END $$;
 SQL
-ok "#530-3 — a sim_account_id swap while verifying zeroes the verdict evidence"
+ok "#530-3 — a sim_account_id swap while verifying stamps the evidence epoch"
 
 # ── #530-4 (legit scorer preserved): the routine verifying->execution_verified write with the
-#    winner UNCHANGED must NOT clobber the scorer's accrued counts. ──
-psql_db >/dev/null <<'SQL' || die "#530-4 — legit scorer path preserves evidence"
+#    winner UNCHANGED must NOT stamp the epoch (no false boundary) and must keep the counts. ──
+psql_db >/dev/null <<'SQL' || die "#530-4 — legit scorer path does not stamp the epoch"
 DO $$
 DECLARE rid int;
 BEGIN
   INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
    VALUES ('11111111-1111-1111-1111-111111111111',5304,'bench',false,'pending') RETURNING id INTO rid;
   UPDATE live_strategies SET execution_status='verifying', t1_count=12, matched_trades=20 WHERE id=rid;
-  -- scorer write: status advances, counts advance, winner UNCHANGED => evidence preserved
+  -- scorer write: status advances, counts advance, winner UNCHANGED => no epoch, counts preserved
   UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
          t1_count=13, matched_trades=22 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#530-4: epoch was stamped by the legit scorer write (false positive)';
+  END IF;
   IF (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 22
      OR (SELECT t1_count FROM live_strategies WHERE id=rid) <> 13
      OR (SELECT execution_verified_at FROM live_strategies WHERE id=rid) IS NULL THEN
-    RAISE EXCEPTION '#530-4: legit scorer path was clobbered by the evidence-reset (false positive)';
+    RAISE EXCEPTION '#530-4: legit scorer write was clobbered';
   END IF;
 END $$;
 SQL
-ok "#530-4 — legit scorer path (verifying->verified, winner unchanged) preserves accrued evidence"
+ok "#530-4 — legit scorer path (verifying->verified, winner unchanged) does NOT stamp the epoch"
 
-# ── #530-5 (single-write fabrication): swapping winner AND landing execution_verified in ONE
-#    statement is defeated — the reset NULLs execution_verified_at, tripping the #492 CHECK. ──
-psql_db >/dev/null <<'SQL' || die "#530-5 — single-write fabrication aborts via CHECK"
-DO $$
-DECLARE caught boolean := false; rid int;
-BEGIN
-  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
-   VALUES ('11111111-1111-1111-1111-111111111111',5305,'bench',false,'pending') RETURNING id INTO rid;
-  UPDATE live_strategies SET execution_status='verifying', t1_count=11, matched_trades=19 WHERE id=rid;
-  BEGIN
-    UPDATE live_strategies
-       SET winner_id='22222222-2222-2222-2222-222222222222',
-           execution_status='execution_verified', execution_verified_at=now()
-     WHERE id=rid;
-  EXCEPTION WHEN check_violation THEN
-    caught := true;
-    IF SQLERRM NOT LIKE '%live_strategies_verified_at_chk%' THEN
-      RAISE EXCEPTION 'wrong CHECK tripped (expected verified_at chk): %', SQLERRM;
-    END IF;
-  END;
-  IF NOT caught THEN RAISE EXCEPTION '#530-5: single-write swap-to-verified fabrication was NOT rejected'; END IF;
-  -- not partially applied: identity + status unchanged after the rejection
-  IF (SELECT winner_id FROM live_strategies WHERE id=rid) <> '11111111-1111-1111-1111-111111111111'
-     OR (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'verifying' THEN
-    RAISE EXCEPTION '#530-5: row was mutated despite the rejection';
-  END IF;
-END $$;
-SQL
-ok "#530-5 — single-write winner-swap-to-execution_verified is rejected (evidence-reset NULLs verified_at -> #492 CHECK)"
-
-# ── #530-6 (flag OFF => pass-through): with enforcement off, a verifying-stage winner swap does
-#    NOT reset the evidence (the whole guard is a no-op). ──
-psql_db >/dev/null <<'SQL' || die "#530-6 — flag-off evidence-reset pass-through"
+# ── #530-5 (flag-INDEPENDENT): the epoch must advance whether or not enforcement is on — the
+#    scorer runs regardless of the flag. With the flag OFF, an identity swap STILL stamps it. ──
+psql_db >/dev/null <<'SQL' || die "#530-5 — epoch stamp is flag-independent"
 UPDATE ft_pipeline_config SET invariant_enforced=false WHERE id=true;
 DO $$
 DECLARE rid int;
 BEGIN
   INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
-   VALUES ('11111111-1111-1111-1111-111111111111',5306,'bench',false,'pending') RETURNING id INTO rid;
-  UPDATE live_strategies SET execution_status='verifying', t1_count=8, matched_trades=16 WHERE id=rid;
-  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid; -- swap, flag off
-  IF (SELECT matched_trades FROM live_strategies WHERE id=rid) <> 16
-     OR (SELECT t1_count FROM live_strategies WHERE id=rid) <> 8 THEN
-    RAISE EXCEPTION '#530-6: flag-off pass-through failed (evidence was reset with the flag off)';
+   VALUES ('11111111-1111-1111-1111-111111111111',5305,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid; -- swap, flag OFF
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-5: epoch was NOT stamped with the flag off (scorer would mis-accrue pre-cutover)';
+  END IF;
+  -- the swap itself still applied (pure pass-through for enforcement): winner changed
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
+    RAISE EXCEPTION '#530-5: flag-off swap was wrongly gated';
   END IF;
 END $$;
 UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;  -- restore enforcement for later tests
 SQL
-ok "#530-6 — flag OFF => evidence-reset is a pure pass-through (no reset), enforcement restored"
+ok "#530-5 — epoch stamp is flag-INDEPENDENT (fires with enforcement off; swap still applies)"
+
+# ── #530-6 (single-write fabrication self-heal armed): swapping winner AND landing
+#    execution_verified in ONE statement is NOT rejected at write time (OLD=verifying escapes the
+#    #520 pins, by the issue's design), but it STAMPS the epoch — so the scorer's next recompute
+#    finds zero post-epoch fills and un-verifies it (the #485 manual-DML self-heal). ──
+psql_db >/dev/null <<'SQL' || die "#530-6 — single-write swap-to-verified stamps the epoch (self-heal armed)"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',5306,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying', t1_count=11, matched_trades=19 WHERE id=rid;
+  UPDATE live_strategies
+     SET winner_id='22222222-2222-2222-2222-222222222222',
+         execution_status='execution_verified', execution_verified_at=now()
+   WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#530-6: single-write swap-to-verified did NOT stamp the epoch (no self-heal boundary)';
+  END IF;
+END $$;
+SQL
+ok "#530-6 — single-write swap-to-execution_verified stamps the epoch (scorer self-heal armed)"
 
 # ════════════════════════════════════════════════════════════════════════════
 # #521 — executor position-open vs begin_grandfather_verification: the shared advisory lock
@@ -1128,6 +1117,56 @@ psql_db >/dev/null -c "SELECT started FROM begin_grandfather_verification(ARRAY[
 ENABLED_B=$(psql_db -tA -c "SELECT is_enabled FROM live_strategies WHERE id=$SID521B")
 [ "$ENABLED_B" = "f" ] || die "#521-B — executor read did not see is_enabled=false after the walk (got: '$ENABLED_B')"
 ok "#521-B — after the walk disables a seat, the executor's is_enabled read sees false (books+alerts)"
+
+# ── #521-C (NEGATIVE CONTROL — proves the lock choice is load-bearing): the REJECTED design (a
+#    `SELECT ... FOR UPDATE` row-lock WITHOUT the shared advisory lock) ORPHANS. The walk blocks
+#    on the row-lock, but under READ COMMITTED its NOT EXISTS(live_positions) subquery is a
+#    CROSS-TABLE qual that EvalPlanQual evaluates against the walk's ORIGINAL statement snapshot
+#    (EPQ re-checks only the locked target row) — so it MISSES the executor's just-committed
+#    position and DISABLES the seat anyway → disabled seat + open position = orphan. This is the
+#    exact interleaving the advisory lock (#521-A) fixes; if someone "simplifies" the executor
+#    back to a row-lock, THIS test fails (the orphan stops reproducing only with the advisory lock). ──
+mint_gf 5212 "$W1"
+SID521C=$(psql_db -tA -c "SELECT id FROM live_strategies WHERE sim_account_id=5212")
+( docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<SQLC
+BEGIN;
+SELECT is_enabled FROM live_strategies WHERE id=$SID521C FOR UPDATE;   -- row-lock ONLY (no advisory lock)
+INSERT INTO live_positions(live_strategy_id, closed_at) VALUES ($SID521C, NULL);
+SELECT pg_advisory_lock(999, 522);
+SELECT pg_sleep(6);
+COMMIT;
+SELECT pg_advisory_unlock(999, 522);
+SQLC
+) &
+EPID=$!
+HELD=0
+for _ in $(seq 1 60); do
+  HELD=$(psql_db -tA -c "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=999 AND objid=522 AND granted")
+  [ "$HELD" = "1" ] && break
+  sleep 0.2
+done
+[ "$HELD" = "1" ] || { kill "$EPID" 2>/dev/null; die "#521-C setup: session E never reached the readiness barrier"; }
+W_OUT_C=$(psql_db -tA -c "SELECT started FROM begin_grandfather_verification(ARRAY[$SID521C]::int[],10,'race521C')")
+wait $EPID
+# The orphan MUST reproduce under the row-lock-only design: the walk disabled the seat AND the
+# executor's position is still open. If this stops being an orphan, the row-lock became
+# sufficient (it isn't) or the harness drifted — either way investigate before trusting #521-A.
+psql_db >/dev/null <<SQLCV || die "#521-C — row-lock-only did NOT orphan (negative control broke; #521-A may be passing for the wrong reason)"
+DO \$\$
+BEGIN
+  IF (SELECT is_enabled FROM live_strategies WHERE id=$SID521C) <> false
+     OR (SELECT execution_status FROM live_strategies WHERE id=$SID521C) <> 'verifying' THEN
+    RAISE EXCEPTION '#521-C: expected the row-lock-only design to ORPHAN (seat disabled+verifying), but seat is enabled=% status=%',
+      (SELECT is_enabled FROM live_strategies WHERE id=$SID521C),
+      (SELECT execution_status FROM live_strategies WHERE id=$SID521C);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM live_positions WHERE live_strategy_id=$SID521C AND closed_at IS NULL) THEN
+    RAISE EXCEPTION '#521-C: the executor position vanished';
+  END IF;
+END \$\$;
+SQLCV
+[ "$W_OUT_C" = "t" ] || die "#521-C — expected the walk to disable the seat (started=true) under the row-lock-only design (got: '$W_OUT_C')"
+ok "#521-C — NEGATIVE CONTROL: the FOR-UPDATE-only design ORPHANS (proves the advisory lock in #521-A is load-bearing)"
 
 # ── #492-1: walk a LIVE+ENABLED grandfathered seat offline (exercises the true is_enabled true->false transition) ──
 mint_gf 631 "$W1"

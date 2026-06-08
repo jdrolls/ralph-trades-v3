@@ -149,7 +149,7 @@ def test_disabled_seat_books_real_fill_and_alerts(caplog):
 
 def test_vanished_seat_row_treated_as_disabled():
     ex = _executor()
-    fake = _FakeDB(is_enabled=None, existing_position=False)  # FOR UPDATE -> None
+    fake = _FakeDB(is_enabled=None, existing_position=False)  # is_enabled SELECT -> None (row gone)
     with patch("src.live.executor.get_db", return_value=fake), \
             patch("asyncio.ensure_future") as ef:
         ex._create_position(_strategy(), _order(), 4480.0)

@@ -492,6 +492,24 @@ def _persist(db, sid, current_status, verdict, t0, t1, t2, matched, regimes, pnl
     _guard(res)
 
 
+def _effective_window_start(window_start, reset_at):
+    """#530: floor the scorer's rolling window at the per-seat evidence epoch.
+
+    execution_evidence_reset_at is stamped by the verification guard trigger on any
+    winner_id/sim_account_id change (the moment the seat's accrued live fills stop belonging
+    to its current strategy). The scorer RECOMPUTES the verdict from live_positions over
+    `today - window_days` and overwrites the stored counts; without this floor a re-pointed
+    seat (the #530 two-write exploit OR the blessed #520-4 re-verify) would re-accrue the NEW
+    winner's verdict from the OLD winner's fills still inside that rolling window. Returns the
+    later of window_start and the epoch date, so only post-swap fills count. A NULL epoch (the
+    common case — identity never changes via app code) leaves window_start unchanged.
+    """
+    if reset_at is None:
+        return window_start
+    epoch_date = reset_at.date() if hasattr(reset_at, "date") else reset_at
+    return max(window_start, epoch_date)
+
+
 def _load_live_roundtrips(db, sid, window_start_date):
     """
     Load live round trips from nt_executions as ground truth.
@@ -709,6 +727,10 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
 
     window_start = date.today() - timedelta(days=args.window_days)
     target_date = date.today()
+    # #530: never accrue across an identity-change boundary. Floor the rolling window at the
+    # seat's evidence epoch so a re-pointed winner re-accrues only from post-swap fills. This
+    # one reassignment flows into BOTH the live round-trip load and the backtest df filter below.
+    window_start = _effective_window_start(window_start, _row_get(seat, "execution_evidence_reset_at"))
 
     try:
         # Ground truth FIRST (issue #503). A seat whose live_positions carry no matched
@@ -866,6 +888,7 @@ def _load_seats(db, args):
         return db.execute(
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "ls.execution_evidence_reset_at, "
                 "w.strategy_type_id, w.instrument_id, w.parameters "
                 "FROM live_strategies ls "
                 "JOIN winners w ON ls.winner_id = w.id "
@@ -894,6 +917,7 @@ def _load_seats(db, args):
     return db.execute(
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "ls.execution_evidence_reset_at, "
             "w.strategy_type_id, w.instrument_id, w.parameters "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
