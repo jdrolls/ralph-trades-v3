@@ -324,4 +324,63 @@ Ranked; each with mitigation (S1–S9 from red-team, C1–C2 from cross-vendor d
 
 ---
 
-*Grounding provenance: research agents over `~/live/ralph-trades-v3` (bench, exec-fidelity, crons, backtester, schema/issues) + first-principles/red-team/systems analysis + a PLAN-end advisor and cross-vendor design review, all 2026-06-06. The cross-vendor design review ran as an Opus substitute pre-build; a VERIFY-time Cato re-runs against this written PRD.*
+## 16. Proposed refinement — archetype-level execution-fidelity (pooled evidence + per-seat inheritance)
+
+> **Status: PROPOSED (not adopted).** A refinement of §8.2's verification *unit* and §11's R1 rotation flywheel, aimed squarely at the **B1 matched-trade governor** that §11 already names as the binding downstream constraint. It does **not** relax S1 (circular validation) — the §12 P4 shadow-run still gates retirement of the calendar soak. Filed for build-epic triage as a follow-up issue.
+
+### 16.1 Motivation (code- and data-grounded)
+
+The §8.2 verdict accumulates its evidence **per seat**: `≥N` matched trades (`DEFAULT_MIN_MATCHED=20`) across `≥K` regimes × `≥K` sessions, at `t1_rate≥0.90`, `t0==0`. On the live fleet (2026-06-07) that governor is the bottleneck, exactly as §11 predicts:
+
+- **28 distinct winners** across 55 enabled seats — diversity is **not** the constraint.
+- Verifying seats sit at **matched_trades p50 = 1**, **regimes p50 = 1**; **15 of 37 have zero matched trades**. Median seat is ~20× away from the floor.
+
+The seats are low-frequency (donchian / orb / bb_squeeze / condor fire a few times a week), so accumulating 20 matched trades **per seat** is weeks of calendar time — and we re-pay it **28 times** for execution paths that are largely **shared**. That repetition is the waste.
+
+### 16.2 The decomposition — two layers of "executes like the backtest"
+
+§8.2 currently conflates two properties that vary on different axes:
+
+| Layer | Question | Varies by | Shareable? |
+|---|---|---|---|
+| **A — order-path fidelity** | does an order at price X fill / slip / bracket the way the backtest assumed? | **instrument × order-type × bracket-scale × regime** | **YES** — a property of the execution layer, not the strategy |
+| **B — signal-time consistency** | do *this* strategy's actual entries, at *its* signal moments, land inside Layer A's proven envelope? | the individual strategy's signal timing | NO — per-seat, but a **small** sample suffices once A holds |
+
+The per-seat ≥20-matched floor re-proves **Layer A** 28 times. Layer A is the expensive, shareable part; Layer B is the cheap, seat-specific residual.
+
+> **Why we cannot just "validate against the backtest" (the rejected shortcut):** the backtest's *idealized fill model* is the very thing on trial (see the repo `WRONG` entry, 2026-05-18, and the #461 `.v.0` fill mismatch that cost a ~$3,440 eval). Comparing a strategy to its own backtest assumes the live-vs-backtest gap is zero — which is the assumption this whole PRD exists to stop trusting. Archetype evidence must therefore be **real live fills vs backtest** (T0/T1/T2, basis-corrected), pooled — never the backtest validating itself, and never synthetic test trades counting toward the edge-bearing verdict.
+
+### 16.3 Archetype signature (from real fields)
+
+Define an execution **archetype key** from columns/tags that already exist:
+
+- **instrument root** (ES / NQ / MNQ / GC / …) → `tick_size`, basis, liquidity, slippage profile.
+- **contract scale** (full / mini / micro) via `contract_size` → `execution_verify._expected_contract_qty` (already mirrors the executor's MINI routing at `executor.py:715`).
+- **entry-mechanic class** — stop-entry breakout (`donchian`, `orb`) vs limit-entry mean-revert / scalp (`bb_squeeze`, `bb_fade`, `condor`, the `slippage_tier='aggressive'` scalpers). Derive from `strategy_type` + the existing per-strategy `slippage_tier` tag.
+- **bracket band** — SL/TP tick scale, bucketed (tight / mid / wide), since slippage sensitivity and fill-race behaviour scale with bracket distance.
+- **× regime** — the cross-cutting axis already in the verdict (`classify_session_regime`).
+
+### 16.4 Pooled verdict + inherit-on-match rule
+
+1. **Archetype evidence accumulator:** `execution_verify.accumulate_window` pools matched-trade evidence **across all seats sharing an archetype key** (sum `matched`, `t1`, `t2`, regimes, sessions; pool `t1_rate`). An archetype reaches **`archetype_verified`** when the pooled evidence clears the §8.2 floor (`≥N` matched, `≥K` regimes, `≥K` sessions, `t1_rate≥0.90`) **AND** `≥M` distinct seats contributed (so it is not one seat's quirk) **AND** every contributing seat individually has `t0==0` (no fatal hides inside a pooled average).
+2. **Inheritance:** an `edge_validated` seat whose archetype is `archetype_verified` is promoted `verifying → execution_verified` once it clears a **reduced Layer-B floor** — `≥HARD_MIN_MATCHED` (2–5) matched trades, `t0==0`, and its own small-sample `t1_rate≥0.90` — instead of the full `≥20`. The hard `t0==0` per-seat gate is **never** waived (a real fatal blocks regardless of archetype, preserving S3).
+3. **Compression:** `≥20`-per-seat → `≥20`-per-**archetype** + `≥(2–5)`-per-seat. With ~28 winners spanning an estimated ~6 archetypes, the dominant term collapses ~4–5×.
+
+Optional accelerator: the **PreMarketCheck** test-trade rig can densify Layer-A *order-path* coverage (force fills across price levels / brackets / regimes) to reach `archetype_verified` faster — but those synthetic trades prove **only** order-path mechanics and must **not** count toward the real-signal matched-trade verdict (§16.2 guard).
+
+### 16.5 Added risks / red-team (extends §10)
+
+| # | Risk | Mitigation |
+|---|---|---|
+| **S10** | **Archetype mis-grouping** — two strategies share a key but one has an execution pathology (e.g. signals cluster at the cash open where slippage is worst) | per-seat Layer-B consistency floor + the **never-waived** per-seat `t0==0` gate; keep bracket-band + regime in the key so pathological execution conditions land in a different archetype |
+| **S11** | **Synthetic ≠ real-signal execution** — a dense test-trade campaign proves order-path mechanics, not the strategy's real signal-time conditions | archetype *verdict* counts **real** pooled fills only; synthetic campaign accelerates Layer-A coverage but is excluded from the edge-bearing count |
+| **S12** | **Pooling masks a bad seat** — a clean archetype average hides one diverging seat | pooled `t1_rate` requires **every** contributing seat to individually pass `t0==0` and a per-seat min `t1_rate`; `≥M` distinct contributors |
+
+### 16.6 Fit with the rollout (does not bypass S1)
+
+- Slots **inside P2** as a verification-unit refinement and into P4 unchanged: the archetype-inherited verdicts are **shadow-run** against the per-seat soak outcome for `≥30` graduations and must agree at the §12 threshold before the soak is retired. The acceleration is in *how evidence is pooled*, not in *whether divergence is measured* — S1's safety brake is intact.
+- Calibration tunables (extends §13): `M` (min distinct seats per archetype), the reduced Layer-B matched floor, the archetype-key granularity (how finely to bucket bracket band / instrument), and whether `slippage_tier` or a richer entry-mechanic taxonomy defines the entry class.
+
+---
+
+*Grounding provenance: research agents over `~/live/ralph-trades-v3` (bench, exec-fidelity, crons, backtester, schema/issues) + first-principles/red-team/systems analysis + a PLAN-end advisor and cross-vendor design review, all 2026-06-06. The cross-vendor design review ran as an Opus substitute pre-build; a VERIFY-time Cato re-runs against this written PRD. §16 (archetype-level execution-fidelity refinement) added 2026-06-07.*
