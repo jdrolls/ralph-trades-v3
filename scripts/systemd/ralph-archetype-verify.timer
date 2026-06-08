@@ -1,0 +1,26 @@
+[Unit]
+Description=Ralph FT-pipeline shadow archetype-verify timer (Mon-Fri, after the per-seat + edge producers)
+
+[Timer]
+# Mon..Fri 23:55 UTC — LAST in the evening scorer chain:
+#   link-roundtrip 22:35 -> execution-verify 22:45 -> edge-validate 23:45 -> archetype 23:55
+# Runs after execution-verify (writes live_strategies.matched_trades/t0/t1/t2/
+# regime_buckets_covered — the per-seat evidence this producer pools) AND after
+# edge-validate (writes winners.edge_status — read by the inheritance decision),
+# so both inputs are fresh.
+#
+# SAFETY: archetype_verify is read-by-nothing on the money path — it writes ONLY
+# archetype_shadow_verdicts, never live_strategies.execution_status, and its
+# INHERITANCE_ENABLED master switch is OFF. Exact timing is therefore not
+# money-critical; ordering-after-the-producers is the only real constraint.
+#
+# Persistent=true catches up after a host-off window; the shadow run is fully
+# re-derived each pass (no per-row durability needed).
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard is the only
+# concurrency guard needed.
+OnCalendar=Mon..Fri *-*-* 23:55:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

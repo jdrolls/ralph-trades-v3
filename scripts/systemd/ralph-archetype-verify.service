@@ -1,0 +1,17 @@
+[Unit]
+Description=Ralph FT-pipeline shadow — archetype-level execution-fidelity producer (#524 §16, writes only archetype_shadow_verdicts)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/archetype-verify-wrapper.sh
+# 3600s outer cap; the wrapper's own `timeout` (ARCHETYPE_VERIFY_TIMEOUT,
+# default 3600s) yields a clean 124 first. The shadow run pools already-persisted
+# per-seat evidence (no backtest re-run), so it is fast; the cap is a hung-DB
+# backstop, not a real budget.
+TimeoutStartSec=4200
+
+[Install]
+WantedBy=default.target
