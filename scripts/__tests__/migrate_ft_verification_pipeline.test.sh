@@ -762,6 +762,11 @@ BEGIN
     END IF;
   END;
   IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered seat left grandfathered with a swapped sim_account_id'; END IF;
+  -- not partially applied: identity + status unchanged after the rejection
+  IF (SELECT sim_account_id FROM live_strategies WHERE sim_account_id=671) IS NULL
+     OR (SELECT execution_status FROM live_strategies WHERE sim_account_id=671) <> 'grandfathered' THEN
+    RAISE EXCEPTION '#520-2: row was mutated despite rejection';
+  END IF;
 END $$;
 SQL
 ok "#520-2 — leaving grandfathered with a sim_account_id swap is rejected"
@@ -793,6 +798,58 @@ BEGIN
 END $$;
 SQL
 ok "#520-3 — execution_verified seat rejects a winner_id swap while staying execution_verified (no verdict inheritance)"
+
+# ── #520-3b (ISC-3, 4th matrix cell): stay-execution_verified + sim_account_id swap REJECTED ──
+psql_db >/dev/null <<'SQL' || die "#520 — stay-verified seat swap"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',6720,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET sim_account_id=996720 WHERE id=rid; -- stays verified, seat swap
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' OR SQLERRM NOT LIKE '%staying execution_verified%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 stay-verified seat-swap pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: execution_verified seat swapped sim_account_id while staying verified'; END IF;
+  IF (SELECT sim_account_id FROM live_strategies WHERE id=rid) <> 6720 THEN
+    RAISE EXCEPTION '#520-3b: sim_account_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-3b — execution_verified seat rejects a sim_account_id swap while staying execution_verified (4th matrix cell)"
+
+# ── #520-5 (NULL semantics): a NULL->non-NULL winner_id change on a verified row is REJECTED ──
+# winner_id is nullable; the pin uses IS DISTINCT FROM (NULL-safe). A naive `<>` regression would
+# silently MISS NULL->value (NULL <> value is NULL/false). This is the witness for that edge.
+psql_db >/dev/null <<'SQL' || die "#520 — NULL->non-NULL winner change"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES (NULL,675,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET winner_id='11111111-1111-1111-1111-111111111111' WHERE id=rid; -- NULL->value, stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 NULL->value pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: NULL->non-NULL winner_id swap slipped past the pin (IS DISTINCT FROM regression?)'; END IF;
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#520-5: winner_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-5 — NULL->non-NULL winner_id change on a verified row is rejected (IS DISTINCT FROM NULL-safety witness)"
 
 # ── #520-4 (ISC-4): the LEGIT re-verify path is ALLOWED — drop OUT of verified, THEN swap ──
 # execution_verified -> verifying WITH a winner change is permitted: the verdict is dropped, so
