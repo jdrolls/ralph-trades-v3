@@ -6184,9 +6184,17 @@ class StrategyExecutor:
             now = datetime.now(timezone.utc)
             start_t = now - timedelta(seconds=180)
             # #473: never look before the position opened — excludes a prior
-            # round-trip's exit fill on a fast-flipping seat.
-            if not_before is not None and not_before > start_t:
-                start_t = not_before
+            # round-trip's exit fill on a fast-flipping seat. live_positions.opened_at
+            # is a tz-NAIVE column (DateTime, read via raw SQL → naive); treat it as
+            # UTC (dora postgres stores UTC) so it is comparable to the tz-aware
+            # window. A naive-vs-aware ``>`` would raise TypeError → swallowed by the
+            # except below → silent 0.0 → re-booking the .v.0 phantom, so normalize
+            # FIRST (mirrors the tzinfo guards elsewhere in this file).
+            if not_before is not None:
+                if getattr(not_before, "tzinfo", None) is None:
+                    not_before = not_before.replace(tzinfo=timezone.utc)
+                if not_before > start_t:
+                    start_t = not_before
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
                 row = db.execute(

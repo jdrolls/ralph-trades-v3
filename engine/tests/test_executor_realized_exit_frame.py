@@ -289,3 +289,21 @@ def test_lookup_old_not_before_does_not_widen_window():
     params = db.execute.call_args.args[1]
     assert params["start_t"] is not old           # not floored to the stale value
     assert params["start_t"] > old                # stayed at ~now-180s
+
+
+def test_lookup_naive_not_before_normalized_not_swallowed():
+    """live_positions.opened_at is a tz-NAIVE column. The lookup MUST normalize it
+    to aware UTC before comparing to the tz-aware window — a naive-vs-aware `>`
+    raises TypeError, which the broad except swallows -> 0.0 -> _resolve re-books
+    the .v.0 phantom on session_close_flattening (the exact -$2340 path). This
+    test passes the real (naive) shape and asserts no swallow + a tz-aware floor.
+    Regression for #534 Forge re-review NEW-1."""
+    from datetime import datetime, timezone
+    ex = _executor()
+    naive_recent = datetime.now(timezone.utc).replace(tzinfo=None)  # ~now, no tzinfo
+    cm, db = _patched_db(SimpleNamespace(price=4323.3))
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", -1, not_before=naive_recent)
+    assert out == 4323.3                          # did NOT raise/swallow -> real fill returned
+    params = db.execute.call_args.args[1]
+    assert params["start_t"].tzinfo is not None   # naive opened_at normalized to aware UTC
