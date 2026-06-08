@@ -24,6 +24,7 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MIG="${MIG:-$REPO_ROOT/scripts/migrate_2026-06-06_ft_verification_pipeline.sql}"
 HARD_MIG="${HARD_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_p1_hardening.sql}"   # #492 P1 hardening
+PIN_MIG="${PIN_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_grandfather_winner_pin.sql}"  # #520 identity pin
 AUDIT_MIG="${AUDIT_MIG:-$REPO_ROOT/scripts/migrate_2026-05-26_live_strategies_audit.sql}"
 CONTAINER="${CONTAINER:-ft485_migtest}"
 IMAGE="${IMAGE:-postgres:16}"
@@ -40,6 +41,7 @@ trap cleanup EXIT
 command -v docker >/dev/null 2>&1 || die "docker not available on this host"
 [ -f "$MIG" ] || die "migration not found: $MIG"
 [ -f "$HARD_MIG" ] || die "#492 hardening migration not found: $HARD_MIG"
+[ -f "$PIN_MIG" ]  || die "#520 identity-pin migration not found: $PIN_MIG"
 [ -f "$AUDIT_MIG" ] || die "audit migration not found: $AUDIT_MIG"
 
 echo "═══ #485 FT-pipeline migration test (ephemeral $IMAGE) ═══"
@@ -112,6 +114,17 @@ ok "#492 — P1 hardening migration ran clean on top of #485"
 # ── #492 idempotency: hardening migration is safe to re-run ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$HARD_MIG" >/dev/null 2>&1 || die "#492 idempotency — second run of hardening migration failed"
 ok "#492 idempotency — hardening migration re-runs clean (guarded CHECK/FK/column adds)"
+
+# ── #520: the identity-pin migration runs clean on top of #492 (its own DO verify must pass) ──
+# Loaded HERE so the pin is active for the ENTIRE remaining suite — the existing #492
+# begin_grandfather_verification / winner-swap-leak / continuation tests below double as
+# regression coverage that the pin does NOT break the blessed paths.
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$PIN_MIG" >/dev/null 2>&1 || die "#520 — identity-pin migration did not run clean"
+ok "#520 — identity-pin migration ran clean on top of #492 (source self-verify passed)"
+
+# ── #520 idempotency: identity-pin migration is safe to re-run ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$PIN_MIG" >/dev/null 2>&1 || die "#520 idempotency — second run of identity-pin migration failed"
+ok "#520 idempotency — identity-pin migration re-runs clean (CREATE OR REPLACE fn + trigger)"
 
 # ── AC4: grandfather backfill is EXPLICIT; bench row stays pending; flag default FALSE ──
 psql_db >/dev/null <<'SQL' || die "AC4 — grandfather/flag state"
@@ -699,6 +712,185 @@ BEGIN
 END $$;
 SQL
 ok "#492-1 — grandfathered continuation rejects a winner_id swap to an unvalidated winner (Forge #1 leak closed)"
+
+# ═══════════════════════════════════════════════════════════════════════════
+# #520 — identity pin: a verification verdict is strategy-specific
+# (closes the grandfather-EXIT and stay-execution_verified identity-swap paths
+#  the gf_continuation pin does not reach). Enforcement is ON here.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# ── #520-1 (ISC-1): LEAVING grandfathered with a winner_id swap is REJECTED ──
+# A grandfathered seat transitioning grandfathered->verifying while swapping winner_id must
+# be rejected by the identity pin (the verified branch would otherwise only re-check the NEW
+# winner's edge_status, not that it is the same strategy the seat was grandfathered with).
+mint_gf 670 "$W1"
+psql_db >/dev/null <<'SQL' || die "#520 — grandfather-exit winner swap"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    UPDATE live_strategies SET execution_status='verifying', winner_id='22222222-2222-2222-2222-222222222222'
+     WHERE sim_account_id=670;
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' OR SQLERRM NOT LIKE '%leaving grandfathered%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 grandfather-exit pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered seat left grandfathered with a swapped winner_id'; END IF;
+  -- not partially applied: identity + status unchanged after the rejection
+  IF (SELECT winner_id FROM live_strategies WHERE sim_account_id=670) <> '11111111-1111-1111-1111-111111111111'
+     OR (SELECT execution_status FROM live_strategies WHERE sim_account_id=670) <> 'grandfathered' THEN
+    RAISE EXCEPTION '#520-1: row was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-1 — leaving grandfathered with a winner_id swap is rejected (verification stays strategy-specific)"
+
+# ── #520-2 (ISC-2): LEAVING grandfathered with a sim_account_id swap is REJECTED ──
+mint_gf 671 "$W1"
+psql_db >/dev/null <<'SQL' || die "#520 — grandfather-exit seat swap"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    UPDATE live_strategies SET execution_status='verifying', sim_account_id=999671 WHERE sim_account_id=671;
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 seat-swap pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered seat left grandfathered with a swapped sim_account_id'; END IF;
+  -- not partially applied: identity + status unchanged after the rejection
+  IF (SELECT sim_account_id FROM live_strategies WHERE sim_account_id=671) IS NULL
+     OR (SELECT execution_status FROM live_strategies WHERE sim_account_id=671) <> 'grandfathered' THEN
+    RAISE EXCEPTION '#520-2: row was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-2 — leaving grandfathered with a sim_account_id swap is rejected"
+
+# ── #520-3 (ISC-3): an execution_verified seat may NOT swap winner_id while STAYING verified ──
+# The "follow-on write" path: a seat legitimately reaches execution_verified for W1, then a
+# later write re-points it at W2 (also edge_validated) while keeping execution_verified —
+# inheriting a verdict earned by another strategy. Must be rejected.
+psql_db >/dev/null <<'SQL' || die "#520 — stay-verified winner swap"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',672,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid; -- stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' OR SQLERRM NOT LIKE '%staying execution_verified%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 stay-verified pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: execution_verified seat swapped winner_id while staying verified'; END IF;
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) <> '11111111-1111-1111-1111-111111111111' THEN
+    RAISE EXCEPTION '#520-3: winner_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-3 — execution_verified seat rejects a winner_id swap while staying execution_verified (no verdict inheritance)"
+
+# ── #520-3b (ISC-3, 4th matrix cell): stay-execution_verified + sim_account_id swap REJECTED ──
+psql_db >/dev/null <<'SQL' || die "#520 — stay-verified seat swap"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',6720,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET sim_account_id=996720 WHERE id=rid; -- stays verified, seat swap
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' OR SQLERRM NOT LIKE '%staying execution_verified%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 stay-verified seat-swap pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: execution_verified seat swapped sim_account_id while staying verified'; END IF;
+  IF (SELECT sim_account_id FROM live_strategies WHERE id=rid) <> 6720 THEN
+    RAISE EXCEPTION '#520-3b: sim_account_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-3b — execution_verified seat rejects a sim_account_id swap while staying execution_verified (4th matrix cell)"
+
+# ── #520-5 (NULL semantics): a NULL->non-NULL winner_id change on a verified row is REJECTED ──
+# winner_id is nullable; the pin uses IS DISTINCT FROM (NULL-safe). A naive `<>` regression would
+# silently MISS NULL->value (NULL <> value is NULL/false). This is the witness for that edge.
+psql_db >/dev/null <<'SQL' || die "#520 — NULL->non-NULL winner change"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES (NULL,675,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET winner_id='11111111-1111-1111-1111-111111111111' WHERE id=rid; -- NULL->value, stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%identity pin (#520)%' THEN
+      RAISE EXCEPTION 'wrong error (expected #520 NULL->value pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: NULL->non-NULL winner_id swap slipped past the pin (IS DISTINCT FROM regression?)'; END IF;
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#520-5: winner_id was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#520-5 — NULL->non-NULL winner_id change on a verified row is rejected (IS DISTINCT FROM NULL-safety witness)"
+
+# ── #520-4 (ISC-4): the LEGIT re-verify path is ALLOWED — drop OUT of verified, THEN swap ──
+# execution_verified -> verifying WITH a winner change is permitted: the verdict is dropped, so
+# the new strategy will be re-verified from scratch (the issue's "force a fresh verifying cycle").
+psql_db >/dev/null <<'SQL' || die "#520 — re-verify cycle allowed"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',673,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  -- drop out of verified AND change winner in the same write => allowed (re-verify)
+  UPDATE live_strategies SET execution_status='verifying', winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
+  IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'verifying'
+     OR (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
+    RAISE EXCEPTION '#520-4: legit re-verify (verified->verifying + winner change) was wrongly gated';
+  END IF;
+END $$;
+SQL
+ok "#520-4 — execution_verified -> verifying WITH a winner change is allowed (forces a fresh re-verify cycle)"
+
+# ── #520-7 (ISC-7): flag OFF => the identity pin is a PURE PASS-THROUGH (no behavior change) ──
+psql_db >/dev/null <<'SQL' || die "#520 — flag-off pass-through"
+UPDATE ft_pipeline_config SET invariant_enforced=false WHERE id=true;
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',674,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  -- with the flag OFF this stay-verified winner swap (rejected under enforcement) must be ALLOWED
+  UPDATE live_strategies SET winner_id='22222222-2222-2222-2222-222222222222' WHERE id=rid;
+  IF (SELECT winner_id FROM live_strategies WHERE id=rid) <> '22222222-2222-2222-2222-222222222222' THEN
+    RAISE EXCEPTION '#520-7: flag-off pass-through failed (swap not applied)';
+  END IF;
+END $$;
+UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;  -- restore enforcement for later tests
+SQL
+ok "#520-7 — flag OFF => identity pin is a pure pass-through (swap allowed), enforcement restored"
 
 # ── #492-1: walk a LIVE+ENABLED grandfathered seat offline (exercises the true is_enabled true->false transition) ──
 mint_gf 631 "$W1"
