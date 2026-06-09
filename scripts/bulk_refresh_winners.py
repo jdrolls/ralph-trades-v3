@@ -441,12 +441,10 @@ def _worker_process_instruments(args):
                 flush=True,
             )
 
-        # Final commit
-        if not dry_run:
-            try:
-                db.commit()
-            except Exception as e:
-                print(f"[worker {worker_id}] final commit error: {e}", flush=True)
+        # No final batch commit: every winner is committed in-loop above, so nothing
+        # is pending here (and get_db()'s own exit-commit is a no-op). A swallowing
+        # final commit would only hide a failure on work that can no longer exist.
+        # (Forge LOW-3 / silent-failure-hunter LOW-1, #533)
 
     summary["total_time"] = time.time() - t_worker_start
     return summary

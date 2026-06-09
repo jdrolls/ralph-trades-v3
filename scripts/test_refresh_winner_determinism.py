@@ -14,9 +14,11 @@ path.
 
 from __future__ import annotations
 
+import ast
 import copy
 import importlib
 import multiprocessing
+import re
 import sys
 import types
 from concurrent.futures import ProcessPoolExecutor as RealProcessPoolExecutor
@@ -25,7 +27,35 @@ from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 RUN_TS = datetime(2026, 6, 8, 12, 30, 45, 123456)
+
+
+def _shim_key(k: str) -> bool:
+    return (
+        k == "sqlalchemy"
+        or k.startswith("sqlalchemy.")
+        or k == "src"
+        or k.startswith("src.")
+        or k == "refresh_winner_scores"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_modules():
+    """install_import_shims() installs inert `sqlalchemy`/`src.*` fakes into
+    sys.modules with no restore. Snapshot + restore around each test so this file
+    can't silently pollute co-collected engine tests on dora's real venv
+    (pr-test-analyzer C1, #533). Each test re-installs its own shims, so cleaning
+    up AFTER never starves the test body."""
+    before = {k: sys.modules[k] for k in list(sys.modules) if _shim_key(k)}
+    try:
+        yield
+    finally:
+        for k in [k for k in list(sys.modules) if _shim_key(k)]:
+            sys.modules.pop(k, None)
+        sys.modules.update(before)
 
 
 def install_import_shims() -> None:
@@ -417,20 +447,81 @@ def test_compute_winner_results_does_not_touch_the_db(monkeypatch):
     assert all(r.get("error") is None for r in results)
 
 
-def test_bulk_refresh_commits_per_winner_not_batched():
+def _worker_fn_source() -> str:
+    """Source of bulk_refresh_winners' fork-worker function (the persist loop)."""
+    src = (Path(__file__).resolve().parent / "bulk_refresh_winners.py").read_text()
+    tree = ast.parse(src)
+    fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_worker_process_instruments"
+    )
+    return ast.get_source_segment(src, fn)
+
+
+def test_bulk_refresh_commit_is_not_modulo_gated():
     """bulk_refresh_winners root-fix: the worker commits per-winner so the connection
     returns to `idle` (not `idle in transaction`) during each backtest. The old
-    'commit every 20' modulo gate held the transaction open across ~20 backtests.
-
-    Source-level regression (the fork-worker persist loop has no cheap behavioural
+    `summary["processed"] % 20 == 0` gate held the transaction open across ~20
+    backtests. Assert NO modulo-gated commit (`% <int> == 0`) survives in the worker
+    and an unconditional commit exists — robust to renaming the batch constant
+    (pr-test-analyzer B1). (The fork-worker persist loop has no cheap behavioural
     seam; the authoritative behavioural proof is the evening dora `pg_stat_activity`
-    check during a live refresh — see RUNBOOK 'Postgres idle in transaction')."""
-    bulk_src = (
-        Path(__file__).resolve().parent / "bulk_refresh_winners.py"
-    ).read_text()
-    # The batched-commit gate that created the idle-in-transaction window is gone.
-    assert 'summary["processed"] % 20' not in bulk_src
-    assert "Commit every 20 winners" not in bulk_src
-    # A per-winner commit now lives in the worker persist path.
-    assert "Commit per-winner" in bulk_src
-    assert "db.commit()" in bulk_src
+    check during a live refresh — see RUNBOOK 'Postgres idle in transaction'.)"""
+    worker_src = _worker_fn_source()
+    # No `% <int> == 0` modulo gate anywhere in the worker (would re-introduce batching).
+    assert not re.search(r"%\s*\d+\s*==\s*0", worker_src), \
+        "a modulo-gated commit survives in the worker — the idle-in-txn window is back"
+    # And an unconditional per-winner commit is present.
+    assert "db.commit()" in worker_src
+
+
+def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
+    """Binds the leak-fix to main()'s ACTUAL structure (pr-test-analyzer A1): a
+    regression that re-inlines a backtest into main()'s persist `with get_db()` loop
+    is the exact #533 bug, and the behavioural ordering test (which hardcodes the
+    order) would stay green through it. This AST guard fails if compute returns to the
+    persist transaction, and also asserts each winner is persisted inside a SAVEPOINT
+    (`db.begin_nested()`) so one error can't poison the batch (Forge MED-1)."""
+    src = (Path(__file__).resolve().parent / "refresh_winner_scores.py").read_text()
+    tree = ast.parse(src)
+    main_fn = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "main"
+    )
+
+    def _is_get_db_with(node: ast.With) -> bool:
+        return any(
+            isinstance(it.context_expr, ast.Call)
+            and isinstance(it.context_expr.func, ast.Name)
+            and it.context_expr.func.id == "get_db"
+            for it in node.items
+        )
+
+    def _call_names(node: ast.AST) -> set[str]:
+        names: set[str] = set()
+        for c in ast.walk(node):
+            if isinstance(c, ast.Call):
+                if isinstance(c.func, ast.Attribute):
+                    names.add(c.func.attr)
+                elif isinstance(c.func, ast.Name):
+                    names.add(c.func.id)
+        return names
+
+    # The persist block = the `with get_db()` in main() that calls persist_winner_scores.
+    persist_block = next(
+        (n for n in ast.walk(main_fn)
+         if isinstance(n, ast.With) and _is_get_db_with(n)
+         and "persist_winner_scores" in _call_names(n)),
+        None,
+    )
+    assert persist_block is not None, "no persist `with get_db()` block found in main()"
+
+    calls = _call_names(persist_block)
+    # NO backtest compute inside the open persist transaction (the #533 leak class).
+    for forbidden in ("compute_winner_scores", "compute_all_winner_scores",
+                      "compute_winner_results"):
+        assert forbidden not in calls, \
+            f"{forbidden}() is called inside main()'s persist transaction — #533 leak reintroduced"
+    # Each winner persisted inside a SAVEPOINT (Forge MED-1 transaction-poison guard).
+    assert "begin_nested" in calls, \
+        "persist loop must wrap each winner in db.begin_nested() (SAVEPOINT)"

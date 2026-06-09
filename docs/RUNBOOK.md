@@ -206,17 +206,24 @@ ORDER BY idle_for DESC;
 uncommitted work rolls back (for diagnostic tables like `winner_score_history` that
 is harmless and recomputes on the next refresh).
 
-**Root fixes (shipped in #533):**
-1. **Server-side backstop** — `idle_in_transaction_session_timeout = '10min'` on the
-   dora Postgres auto-rolls-back any session left idle inside a transaction. It only
-   touches the leak pattern; `active` backtests/scorers are unaffected. Apply
-   (after market close) with `scripts/ops_2026-06-09_idle_in_transaction_timeout.sql`.
-   Verify: a fresh `psql -c "SHOW idle_in_transaction_session_timeout;"` returns `10min`.
-2. **Producer hygiene** — the `winner_score_history` writers no longer hold a
+**Root fixes (shipped in #533) — producer hygiene is the cure, the timeout is a backstop:**
+1. **Producer hygiene (the fix)** — the `winner_score_history` writers no longer hold a
    transaction open across backtest compute: `refresh_winner_scores.py` computes ALL
-   scores before opening the persist transaction, and `bulk_refresh_winners.py`
-   commits per-winner so the connection returns to `idle` (not `idle in transaction`)
-   during each backtest.
+   scores before opening the persist transaction (and SAVEPOINTs each winner), and
+   `bulk_refresh_winners.py` commits per-winner so the connection returns to `idle`
+   (not `idle in transaction`) during each backtest. **Standing invariant for any new
+   backtest-driven scorer:** load → compute with NO DB session open → persist in a
+   short transaction (or commit per-winner). Never hold a transaction across compute.
+2. **Server-side backstop (defense-in-depth)** — `idle_in_transaction_session_timeout
+   = '30min'` on the dora Postgres auto-rolls-back any session left idle inside a
+   transaction. Per-idle-gap timer; never touches `active` backtests/scorers. 30min
+   (not 10min) clears any legitimate single-backtest idle gap with margin while still
+   killing the 55-min abandoned-leak class. Apply (after market close) with
+   `scripts/ops_2026-06-09_idle_in_transaction_timeout.sql`. Verify: a fresh
+   `psql -c "SHOW idle_in_transaction_session_timeout;"` returns `30min`.
+   **Not yet hardened:** `edge_validate.py` (live P1 cron) and `firm_score_worker.py`
+   still hold `idle in transaction` across a backtest and rely on the backstop until a
+   follow-up refactors them to precompute-then-persist.
 
 ---
 

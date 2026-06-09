@@ -631,8 +631,15 @@ def main():
                 errors += 1
                 continue
 
+            # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
+            # winner, keeping the shared transaction usable. Without it, one persist
+            # error poisons the transaction ("current transaction is aborted, commands
+            # ignored ...") so every later winner's execute also fails and the final
+            # commit silently discards the good rows — a partial-loss footgun on data
+            # that gates live promotion. (Forge MED-1, #533)
             try:
-                r = persist_winner_scores(db, w, computed)
+                with db.begin_nested():
+                    r = persist_winner_scores(db, w, computed)
             except Exception as e:
                 print(f"  ERROR: {e}")
                 errors += 1
