@@ -2,15 +2,20 @@
 Description=Ralph nightly-batch orchestrator timer (issue #535) — fire 14:05 Mountain, right after RTH close
 Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/535
 
+# *** systemd USER timer — install to ~/.config/systemd/user/, enable with
+# `systemctl --user enable --now ralph-nightly-batch.timer`. Verified on dora:
+# systemd 255 (>= 252 required for the America/Denver OnCalendar TZ suffix). ***
 [Timer]
 # 14:05 America/Denver = 5 min after the 14:00 MT (16:00 ET) equity-index RTH close.
 # DST-aware: systemd >= 252 honors a timezone suffix on OnCalendar, so this tracks
 # MST (UTC-7) / MDT (UTC-6) automatically — do NOT hardcode a fixed UTC hour (PRD §7).
 OnCalendar=Mon..Fri *-*-* 14:05:00 America/Denver
-# Catch up if the box was down at fire time (e.g. missed by a reboot window).
+# Catch up a missed fire (box down at 14:05). A catch-up at the WRONG time (e.g.
+# mid-market-hours after a reboot) is made safe by the wrapper's should_run_now guard
+# (weekday & ET>=16:00), so a catch-up never force-starts the engine during the session.
 Persistent=true
-# Tiny jitter to avoid a thundering-herd against other :05 timers.
-RandomizedDelaySec=30
+# No RandomizedDelaySec: a jitter would widen the window between a reconciler tick and
+# the batch's pause (the C2 race the wrapper now also defends against). Fire on time.
 
 [Install]
 WantedBy=timers.target

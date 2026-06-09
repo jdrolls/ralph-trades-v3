@@ -1,7 +1,11 @@
 [Unit]
+# *** systemd USER unit — install to ~/.config/systemd/user/, manage with
+# `systemctl --user`. It drives ralph-engine.service + ralph-coordinator-schedule.timer
+# which are USER units (CLAUDE.md gotcha #2). A system/root install has no user bus →
+# every `systemctl --user` call fails; the wrapper's preflight_user_bus aborts loud-and-
+# fast in that case so a mis-install can never become a silent pause/restore no-op. ***
 Description=Ralph nightly-batch orchestrator (issue #535) — pause engine, run heavy daily jobs in a clean window, always restart engine
 Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/535
-# Run after the live executor is up; the batch coordinates around it (different tables).
 After=network-online.target
 
 [Service]
@@ -12,11 +16,15 @@ EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
 ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/nightly-batch.sh
 # Phase-1 (unparallelized, sequential) worst case is ~3 h (winner-refresh ~60 min +
 # exec-verify ~49 min + edge-validate ~40 min + backfill ~16 min). 4 h outer cap as a
-# safety net; on hitting it systemd sends SIGTERM → the wrapper's TERM trap restarts
-# the engine before exiting. Phase 2 parallelization drops this to ~15–20 min.
+# safety net. On hitting it systemd SIGTERMs the main process → the wrapper runs jobs
+# in the BACKGROUND with an interruptible `wait`, so its TERM trap fires PROMPTLY
+# (kills the in-flight job, restores the engine) — it does NOT defer behind a long
+# foreground job and get SIGKILLed first. Phase 2 parallelization drops this to ~15–20 min.
 TimeoutStartSec=14400
-# On a SIGTERM, give the wrapper's trap time to restore the engine before SIGKILL.
-TimeoutStopSec=120
+# KillMode=mixed sends SIGTERM to the main bash first (the trap), then SIGKILL to the
+# whole cgroup after TimeoutStopSec. 180 s gives the trap ample room to kill the job +
+# restore the engine (a few systemctl calls, ~seconds) before the cgroup SIGKILL.
+TimeoutStopSec=180
 KillMode=mixed
 
 [Install]
