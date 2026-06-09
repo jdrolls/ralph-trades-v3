@@ -500,6 +500,31 @@ def compute_all_winner_scores(
     return results
 
 
+def compute_winner_results(
+    winners: list[dict], trigger: str, run_ts: datetime, workers: int
+) -> list[dict]:
+    """Compute ALL winner scores BEFORE any persist transaction opens (#533/#531).
+
+    Root-fix for the idle-in-transaction leak: a backtest is multi-minute, so it
+    must NOT run inside an open ``with get_db()`` transaction. If it does, the
+    transaction sits ``idle in transaction`` for the whole run, holds an
+    ``AccessShareLock``, and pile-blocks DDL on the live tables — the 2026-06-08
+    #531 incident (a 55-min idle ``INSERT INTO winner_score_history`` backend
+    blocked the #530 ``ALTER TABLE live_strategies``). Computing here means the
+    persist loop only does fast INSERT/UPDATE inside the transaction.
+
+    ``workers>1`` forks a pool — dispose the inherited DB pool (clean fork: no fd or
+    lock inherited) and warm ``DataLoader._global_cache`` first so fork workers hit
+    it copy-on-write (the PRD §4.4 hang fix). ``workers==1`` computes inline.
+    ``compute_all_winner_scores`` already returns the sequential list for
+    ``workers<=1``, so both paths return a list aligned 1:1 with ``winners``.
+    """
+    if workers > 1:
+        sync_engine.dispose()
+        preload_bars(winners)
+    return compute_all_winner_scores(winners, trigger, run_ts, workers)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Refresh winner scores on current data")
     parser.add_argument("--live", action="store_true", help="Only live-enabled winners")
@@ -577,21 +602,17 @@ def main():
     degraded = []
     critical_live = []
 
-    # Parallel path: dispose the connection pool and pre-load bars BEFORE forking.
-    # dispose() closes pooled DB connections so no live fd/lock is inherited by the
-    # fork (clean fork); preload_bars fills DataLoader._global_cache so fork workers
-    # inherit a warm cache (COW) and never load a parquet concurrently — the §4.4
-    # fix for the --workers>1 hang. workers==1 stays fully sequential (no fork,
-    # no dispose/preload needed) and computes inline in the persist loop below.
-    computed_results = None
-    if args.workers > 1:
-        sync_engine.dispose()
-        preload_bars(winners)
-        computed_results = compute_all_winner_scores(
-            winners, args.trigger, run_ts, args.workers
-        )
+    # Compute ALL scores BEFORE opening the persist transaction (#533/#531 root-fix).
+    # A backtest must never run inside an open `with get_db()` session — otherwise the
+    # transaction sits `idle in transaction` for the whole run, holds locks, and
+    # pile-blocks DDL on the live tables. compute_winner_results does the fork
+    # dispose/preload for workers>1 (PRD §4.4) and computes inline for workers==1.
+    computed_results = compute_winner_results(
+        winners, args.trigger, run_ts, args.workers
+    )
 
-    # Second DB session: persist the computed scores.
+    # Second DB session: persist the precomputed scores (fast INSERT/UPDATE only —
+    # no compute happens inside this transaction).
     with get_db() as db:
         for i, w in enumerate(winners, 1):
             wid_short = str(w["id"])[:8]
@@ -601,19 +622,24 @@ def main():
 
             print(f"\n[{i}/{len(winners)}] {wid_short} {stype} {instrument} (old={old:.1f})")
 
-            computed = (
-                computed_results[i - 1]
-                if computed_results is not None
-                else compute_winner_scores(w, args.trigger, run_ts)
-            )
+            # Precomputed before the persist session opened — never compute here
+            # (no backtest inside an open transaction; #533/#531 idle-in-tx leak).
+            computed = computed_results[i - 1]
 
             if computed.get("error"):
                 print(f"  ERROR: {computed['error']}")
                 errors += 1
                 continue
 
+            # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
+            # winner, keeping the shared transaction usable. Without it, one persist
+            # error poisons the transaction ("current transaction is aborted, commands
+            # ignored ...") so every later winner's execute also fails and the final
+            # commit silently discards the good rows — a partial-loss footgun on data
+            # that gates live promotion. (Forge MED-1, #533)
             try:
-                r = persist_winner_scores(db, w, computed)
+                with db.begin_nested():
+                    r = persist_winner_scores(db, w, computed)
             except Exception as e:
                 print(f"  ERROR: {e}")
                 errors += 1
