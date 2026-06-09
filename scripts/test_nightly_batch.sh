@@ -47,8 +47,11 @@ STATE_F="$T/engine.state"
 cmd="\${1:-}"; unit="\${2:-}"
 case "\$cmd" in
   show)
+    # mimics dora systemd 255: show is exit-0 even for a not-found unit, so the
+    # guard is the LoadState VALUE. No-bus exits 1 (empty); not-loaded prints not-found.
     [[ "\${STUB_NO_USER_BUS:-0}" == "1" ]] && exit 1
-    exit 0 ;;
+    [[ "\${STUB_ENGINE_NOT_LOADED:-0}" == "1" ]] && { echo "not-found"; exit 0; }
+    echo "loaded"; exit 0 ;;
   is-active)
     if [[ "\$unit" == "ralph-engine.service" ]]; then cat "\$STATE_F" 2>/dev/null || echo active; fi
     exit 0 ;;
@@ -235,7 +238,7 @@ make_sandbox
 rc=0; ( STUB_NO_USER_BUS=1 NIGHTLY_BATCH_JOBS="link-roundtrip" run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "2" ]] && ok "exit 2 on no user bus" || bad "expected exit 2, got $rc"
 [[ "$(count_engine_stops)" == "0" && "$(count_engine_starts)" == "0" ]] && ok "no engine state touched on bad install" || bad "engine touched despite no user bus"
-grep -q "user bus unreachable" "$REC_TG" && ok "loud abort telegram fired" || bad "no abort telegram"
+grep -q "cannot manage" "$REC_TG" && ok "loud abort telegram fired" || bad "no abort telegram"
 rm -rf "$T"
 
 # S10 — pause cannot stop the engine → contention WARN, batch still runs + restores
@@ -245,6 +248,16 @@ rc=0; ( STUB_ENGINE_STOP_FAILS=1 NIGHTLY_BATCH_JOBS="link-roundtrip" run_batch )
 grep -q "could not stop the discovery engine" "$REC_TG" && ok "contention WARN telegram fired" || bad "no contention warning on stuck engine"
 # it still attempts a second stop (re-assert)
 [[ "$(count_engine_stops)" -ge 2 ]] && ok "re-asserted engine-down (2nd stop attempt)" || bad "no second stop attempt (stops=$(count_engine_stops))"
+rm -rf "$T"
+
+# S11 — engine unit not loaded (system/root mis-install: `show` exit-0 but LoadState
+# != loaded) → fail-fast abort, NO state touched (Forge r2 HIGH residual)
+echo "S11: engine unit not loaded → fail-fast"
+make_sandbox
+rc=0; ( STUB_ENGINE_NOT_LOADED=1 NIGHTLY_BATCH_JOBS="link-roundtrip" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "2" ]] && ok "exit 2 when LoadState != loaded" || bad "expected exit 2, got $rc"
+[[ "$(count_engine_stops)" == "0" && "$(count_engine_starts)" == "0" ]] && ok "no engine state touched on not-loaded unit" || bad "engine touched despite not-loaded unit"
+grep -q "cannot manage" "$REC_TG" && ok "loud abort telegram fired (not-loaded)" || bad "no abort telegram on not-loaded"
 rm -rf "$T"
 
 echo "═══════════════════════════════"

@@ -142,11 +142,18 @@ engine_is_active() { $SYSTEMCTL is-active "$ENGINE_UNIT" 2>/dev/null | grep -qx 
 # ---------------------------------------------------------------------------
 preflight_user_bus() {
     [[ "$DRY_RUN" == "1" ]] && return 0
-    if ! $SYSTEMCTL show "$ENGINE_UNIT" --property=LoadState >/dev/null 2>&1; then
-        local msg="🆘 <b>nightly-batch ABORTED — systemd user bus unreachable</b>%0ACannot manage $ENGINE_UNIT via '$SYSTEMCTL'. This unit MUST be installed as a --user unit (~/.config/systemd/user/), not system-level. NO state was touched."
+    # `systemctl show` returns exit 0 even for a not-found unit / no reachable bus
+    # (proven on dora systemd 255 — Forge audit), so the EXIT CODE is not a guard.
+    # Assert the VALUE: LoadState=loaded proves both that the user bus is reachable
+    # AND that the engine unit actually exists in THIS manager (a system/root
+    # mis-install or a missing unit yields "not-found" or empty → abort).
+    local loadstate
+    loadstate=$($SYSTEMCTL show "$ENGINE_UNIT" --property=LoadState --value 2>/dev/null || true)
+    if [[ "$loadstate" != "loaded" ]]; then
+        local msg="🆘 <b>nightly-batch ABORTED — cannot manage $ENGINE_UNIT</b>%0ALoadState='${loadstate:-<empty>}' (need 'loaded'). The systemd user bus is unreachable or the unit is not installed here. This MUST be a --user unit (~/.config/systemd/user/), not system-level. NO state was touched."
         send_telegram "$msg"
-        logline "FATAL preflight: '$SYSTEMCTL show $ENGINE_UNIT' failed — wrong install (must be --user). Aborting before any state change."
-        echo "$(ts) FATAL: systemd user bus unreachable for '$SYSTEMCTL' — aborting (must be a --user unit)" >&2
+        logline "FATAL preflight: '$SYSTEMCTL show $ENGINE_UNIT' LoadState='${loadstate:-<empty>}' (need loaded) — wrong/incomplete install. Aborting before any state change."
+        echo "$(ts) FATAL: $ENGINE_UNIT LoadState='${loadstate:-<empty>}' (need loaded) — aborting (must be a loaded --user unit)" >&2
         return 1
     fi
     return 0
