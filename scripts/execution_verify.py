@@ -1044,6 +1044,9 @@ def preload_bars(seats: list[dict]) -> None:
     except Exception:
         mb = "?"
     print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+    if symbols and loaded == 0:
+        print(f"ALARM: systemic execution verification preload failure — loaded 0/{len(symbols)} "
+              f"instruments; workers will cold-load concurrently")
 
 
 def _prepare_for_fork(seats: list[dict]) -> None:

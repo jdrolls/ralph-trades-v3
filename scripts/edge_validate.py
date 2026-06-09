@@ -596,6 +596,10 @@ def preload_bars(winners: list[dict]) -> None:
     except Exception:
         mb = "?"
     print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+    if symbols and loaded == 0:
+        print(f"🚨 WARNING: preload loaded 0/{len(symbols)} instruments — "
+              f"{len(symbols)} workers will cold-load parquets concurrently "
+              f"(the #537 hang class); investigate DataLoader/data paths")
 
 
 def _prepare_for_fork(winners: list[dict]) -> None:
