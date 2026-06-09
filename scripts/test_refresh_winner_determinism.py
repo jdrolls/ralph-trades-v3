@@ -43,6 +43,12 @@ def install_import_shims() -> None:
 
     connection = types.ModuleType("src.database.connection")
     connection.get_db = lambda: None
+
+    class _FakeEngine:
+        def dispose(self):  # main() calls sync_engine.dispose() before forking
+            return None
+
+    connection.sync_engine = _FakeEngine()
     sys.modules["src.database.connection"] = connection
 
     data = types.ModuleType("src.data")
