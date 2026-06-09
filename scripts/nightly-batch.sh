@@ -1,0 +1,413 @@
+#!/bin/bash
+# nightly-batch.sh — Ralph nightly-batch orchestrator (issue #535, PRD docs/prd/nightly-batch-orchestration.md)
+#
+# PHASE 1 (this file): orchestrator skeleton. Pauses the discovery engine + its
+# market-pause reconciler, runs the existing heavy daily jobs SEQUENTIALLY (the
+# current single-threaded scripts/wrappers, unparallelized — Phase 2 brings the
+# ~10x parallel win), then ALWAYS restarts the engine. Ships the contention fix
+# immediately: the heavy jobs get a clean, engine-free box right after the
+# trading-day close instead of fighting the always-on 12-worker coordinator
+# (which on 2026-06-08 starved winner-refresh/exec-verify/edge-validate into
+# their timeouts — zero FT verdicts accrued).
+#
+# ─── INSTALL: THIS IS A systemd *USER* UNIT ──────────────────────────────────
+# It drives `ralph-engine.service` + `ralph-coordinator-schedule.timer`, which
+# are USER units (`systemctl --user`, CLAUDE.md gotcha #2). The unit files in
+# scripts/systemd/ MUST be installed to ~/.config/systemd/user/ and managed with
+# `systemctl --user`, NEVER /etc/systemd/system (a root/system install has no
+# user bus → every `systemctl --user` call fails). The `preflight_user_bus` check
+# below fails LOUD-AND-FAST if this is mis-installed, so a wrong install can never
+# become a silent pause/restore no-op (Forge audit CRITICAL-1, PR #536).
+#
+# ─── THE LOAD-BEARING SAFETY PROPERTY ────────────────────────────────────────
+# (PRD §4.1 step 6, acceptance criterion #2): ralph-engine is *always* restarted
+# at batch end AND the restart is VERIFIED — on normal completion, a mid-batch
+# job failure, a job timeout, AND a systemd SIGTERM. Enforced by:
+#   - an idempotent `restore_engine` trap on EXIT + INT + TERM;
+#   - jobs run in the BACKGROUND with an interruptible `wait`, so a SIGTERM fires
+#     the trap PROMPTLY (a foreground 60-min job would defer the trap past
+#     systemd's SIGKILL budget → engine left down: PR #536 review CRITICAL);
+#   - restore VERIFIES the engine came up (`is-active`) and fires a distinct LOUD
+#     alarm + ground-truth final Telegram if it did NOT (a swallowed restore
+#     failure was the #1 silent-failure finding: green message, dead discovery).
+#
+# ─── SCHEDULING ──────────────────────────────────────────────────────────────
+# The reconciler (ralph-coordinator-schedule.timer, every 15 min) asserts "engine
+# RUNNING after 16:15 ET" — it is exactly what would restart the engine mid-batch.
+# We STOP ITS TIMER *and* any in-flight reconciler .service tick for the batch,
+# then re-assert the engine stayed down (a tick that raced us is corrected). We
+# re-enable the timer in the restore trap. We `stop` (not `disable`) so a
+# crash/reboot mid-batch self-heals. A `Persistent=true` catch-up that fires at a
+# wrong time (e.g. mid-market-hours after a reboot) is guarded by `should_run_now`
+# so the batch never force-starts the engine during the session.
+#
+# ─── KNOWN PHASE-1 SOAK LIMITATION (benign; Phase 2 + Phase 6 remove it) ──────
+# The legacy per-job timers stay enabled during the ≥3-session soak. They fire at
+# 22:30–23:55 UTC; this batch fires at 14:05 MT (20:05/21:05 UTC) and each job
+# finishes well before its legacy timer, so a shared-lockfile flock-skip is
+# near-theoretical (the orchestrator releases each job's lock ~1.5 h before that
+# job's legacy timer). winner-refresh's legacy timer is 11:00 UTC (9 h away). If a
+# flock-skip DID occur, the legacy timer still runs the job that night — idempotent.
+# Phase 2 shrinks the batch to ~15–20 min (finishes ~20:25 UTC, zero overlap);
+# Phase 6 retires the legacy timers entirely. We deliberately do NOT stop the
+# legacy timers here: they are Persistent=true, so stopping them mid-window would
+# trigger an immediate catch-up burst at restore — worse than the benign overlap.
+#
+# ─── HARDENING (matches scripts/daily-ibkr-backfill.sh + the FT wrapper canon) ─
+#   - gotcha #81: NO `set -e`; `rc=0; cmd || rc=$?` everywhere.
+#   - STARTING Telegram BEFORE any $LOG_FILE redirect.
+#   - flock so an overrunning batch never overlaps the next timer fire.
+#   - per-job `timeout` (generous Phase-1 caps) → a clean 124 we name; a job
+#     timeout/failure NEVER aborts the batch (every job attempted, engine restored).
+#   - HTML-escaped FAILED tail (with a fallback if the log is unreadable).
+#   - Telegram HTTP-code-checked; WARN + alarms ALSO echo to stderr (the systemd
+#     journal is the operator's second channel when Telegram itself is down).
+#
+# USAGE:
+#   scripts/nightly-batch.sh                 # full batch (systemd timer path)
+#   DRY_RUN=1 scripts/nightly-batch.sh       # echo each action instead of running it
+#   NIGHTLY_BATCH_JOBS="link-roundtrip exec-verify" scripts/nightly-batch.sh   # subset
+#
+# Out of scope (own PRs): Phase 2 parallelization, Phase 3 shared backtest, Phase 4
+# deterministic-PMC + Claude session, Phase 5 settle-confirm, Phase 6 retire timers.
+
+set -uo pipefail
+
+# ---------------------------------------------------------------------------
+# Paths + config
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+ENGINE_DIR="$REPO_DIR/engine"
+ENV_FILE="$ENGINE_DIR/.env"
+LOG_FILE="${NIGHTLY_BATCH_LOG:-$ENGINE_DIR/nightly_batch.log}"
+LOCK_FILE="${NIGHTLY_BATCH_LOCK:-/tmp/ralph-nightly-batch.lock}"
+VENV_PY="${NIGHTLY_BATCH_PY:-$ENGINE_DIR/.venv/bin/python}"
+
+DRY_RUN="${DRY_RUN:-0}"
+
+# systemd units we pause/restore. Overridable for the stub-harness.
+ENGINE_UNIT="${NIGHTLY_BATCH_ENGINE_UNIT:-ralph-engine.service}"
+RECONCILER_TIMER="${NIGHTLY_BATCH_RECONCILER_TIMER:-ralph-coordinator-schedule.timer}"
+RECONCILER_SERVICE="${NIGHTLY_BATCH_RECONCILER_SERVICE:-ralph-coordinator-schedule.service}"
+SYSTEMCTL="${NIGHTLY_BATCH_SYSTEMCTL:-systemctl --user}"
+
+# Telegram creds (from engine .env; EnvironmentFile in the unit covers the timer path).
+TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+if [[ -f "$ENV_FILE" ]]; then
+    [[ -z "$TELEGRAM_BOT_TOKEN" ]] && TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    [[ -z "$TELEGRAM_CHAT_ID" ]] && TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+fi
+if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+    # L1: creds-absent must not be silent — the journal still records it.
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') WARN: Telegram creds absent — batch will run WITHOUT Telegram output" >&2
+fi
+
+# Track the currently-running job so a signal handler can kill it promptly.
+CURRENT_JOB_PID=""
+
+ts() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
+logline() { echo "$(ts) $*" >>"$LOG_FILE" 2>/dev/null || true; }
+
+# Telegram sender — fail-safe; captures HTTP code (feedback_curl_silent_telegram_failure).
+# A non-200 ALSO echoes to stderr so the systemd journal records the delivery failure.
+send_telegram() {
+    local text="$1"
+    [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]] && return 0
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        --max-time 15 \
+        -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d "chat_id=${TELEGRAM_CHAT_ID}" \
+        -d "parse_mode=HTML" \
+        --data-urlencode "text=${text}" 2>/dev/null || echo "000")
+    if [[ "$code" != "200" ]]; then
+        logline "WARN: Telegram send returned HTTP $code"
+        echo "$(ts) WARN: Telegram send returned HTTP $code" >&2
+    fi
+}
+
+# HTML-escape for the FAILED-tail (tracebacks break parse_mode=HTML otherwise).
+html_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# is-active check that works with the real `systemctl --user` AND the harness stub.
+engine_is_active() { $SYSTEMCTL is-active "$ENGINE_UNIT" 2>/dev/null | grep -qx active; }
+
+# ---------------------------------------------------------------------------
+# Preflight: the systemd USER bus must be reachable, or every pause/restore
+# `systemctl --user` call is a silent no-op (Forge CRITICAL-1). Fail LOUD + FAST
+# BEFORE touching any state. `show` returns non-zero / errors when there is no
+# user bus (e.g. a root/system mis-install).
+# ---------------------------------------------------------------------------
+preflight_user_bus() {
+    [[ "$DRY_RUN" == "1" ]] && return 0
+    # `systemctl show` returns exit 0 even for a not-found unit / no reachable bus
+    # (proven on dora systemd 255 — Forge audit), so the EXIT CODE is not a guard.
+    # Assert the VALUE: LoadState=loaded proves both that the user bus is reachable
+    # AND that the engine unit actually exists in THIS manager (a system/root
+    # mis-install or a missing unit yields "not-found" or empty → abort).
+    local loadstate
+    loadstate=$($SYSTEMCTL show "$ENGINE_UNIT" --property=LoadState --value 2>/dev/null || true)
+    if [[ "$loadstate" != "loaded" ]]; then
+        local msg="🆘 <b>nightly-batch ABORTED — cannot manage $ENGINE_UNIT</b>%0ALoadState='${loadstate:-<empty>}' (need 'loaded'). The systemd user bus is unreachable or the unit is not installed here. This MUST be a --user unit (~/.config/systemd/user/), not system-level. NO state was touched."
+        send_telegram "$msg"
+        logline "FATAL preflight: '$SYSTEMCTL show $ENGINE_UNIT' LoadState='${loadstate:-<empty>}' (need loaded) — wrong/incomplete install. Aborting before any state change."
+        echo "$(ts) FATAL: $ENGINE_UNIT LoadState='${loadstate:-<empty>}' (need loaded) — aborting (must be a loaded --user unit)" >&2
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Window guard: a Persistent=true catch-up (or a manual misfire) must NOT run the
+# batch + force-start the engine during market hours (Forge HIGH-2). Run only on a
+# weekday at/after the 16:00 ET cash close. The normal 14:05 MT (16:05 ET) fire
+# passes; a pre-close or weekend/overnight catch-up is a safe no-op (the reconciler
+# keeps managing the engine). Time inputs are overridable for the stub-harness.
+# ---------------------------------------------------------------------------
+should_run_now() {
+    local dow hhmm
+    dow="${NIGHTLY_BATCH_ET_DOW:-$(TZ=America/New_York date +%u)}"     # 1=Mon..7=Sun
+    hhmm="${NIGHTLY_BATCH_ET_HHMM:-$(TZ=America/New_York date +%H%M)}"
+    hhmm=$((10#$hhmm))
+    if [[ "$dow" -ge 1 && "$dow" -le 5 && "$hhmm" -ge 1600 ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# THE LOAD-BEARING TRAP — restore the engine, always, exactly once, VERIFIED.
+# ---------------------------------------------------------------------------
+_restored=0
+restore_engine() {
+    [[ "$_restored" == "1" ]] && return 0   # idempotency: EXIT + signal both fire
+    _restored=1
+
+    logline "[restore] re-enabling reconciler timer + starting engine"
+
+    if [[ "$DRY_RUN" == "1" ]]; then
+        logline "[restore] DRY_RUN: would: $SYSTEMCTL start $RECONCILER_TIMER ; $SYSTEMCTL start $ENGINE_UNIT"
+        return 0
+    fi
+
+    # Resume the market-pause reconciler, then force-start the engine now so the
+    # acceptance criterion holds even if the reconciler's next tick is 15 min away.
+    local rec_rc=0 eng_rc=0
+    $SYSTEMCTL start "$RECONCILER_TIMER" 2>>"$LOG_FILE" || rec_rc=$?
+    $SYSTEMCTL start "$ENGINE_UNIT"      2>>"$LOG_FILE" || eng_rc=$?
+
+    # VERIFY the engine actually came up — `start` can return 0 yet the unit fail
+    # seconds later, and a swallowed failure here is the worst silent failure
+    # (no discovery overnight, green message). Re-check is-active; alarm if down.
+    if engine_is_active; then
+        logline "[restore] engine confirmed active (reconciler start rc=$rec_rc)"
+        send_telegram "🟢 <b>Discovery engine restored</b> — nightly batch done, discovery resumed."
+    else
+        logline "[restore] FATAL: engine NOT active after start (eng rc=$eng_rc, reconciler rc=$rec_rc)"
+        echo "$(ts) FATAL: engine not active after restore (rc=$eng_rc)" >&2
+        send_telegram "🆘 <b>CRITICAL: nightly-batch could NOT restore the discovery engine</b> (start rc=$eng_rc). Discovery is DOWN — manual fix: <code>systemctl --user start $ENGINE_UNIT</code>"
+    fi
+}
+
+# Signal handlers: kill the in-flight job FIRST (so it cannot keep mutating state
+# after we restore), then restore, then exit. Because jobs run in the background
+# with an interruptible `wait`, the trap fires promptly (no foreground-job defer).
+on_signal() {
+    local signame="$1" code="$2"
+    logline "[signal] $signame — killing current job (pid ${CURRENT_JOB_PID:-none}), restoring engine, aborting batch"
+    if [[ -n "${CURRENT_JOB_PID:-}" ]]; then
+        kill -TERM "$CURRENT_JOB_PID" 2>/dev/null || true
+    fi
+    restore_engine
+    exit "$code"
+}
+trap 'restore_engine' EXIT
+trap 'on_signal SIGTERM 143' TERM
+trap 'on_signal SIGINT 130' INT
+
+# ---------------------------------------------------------------------------
+# Pause the engine + reconciler for the batch (verified).
+# ---------------------------------------------------------------------------
+pause_engine() {
+    logline "[pause] stopping reconciler timer + in-flight tick + engine"
+    if [[ "$DRY_RUN" == "1" ]]; then
+        logline "[pause] DRY_RUN: would: $SYSTEMCTL stop $RECONCILER_TIMER ; $SYSTEMCTL stop $RECONCILER_SERVICE ; $SYSTEMCTL stop $ENGINE_UNIT"
+        return 0
+    fi
+    # Stop the reconciler TIMER (no future ticks) AND any in-flight .service tick
+    # (a tick already running would assert "engine RUNNING" and restart it
+    # mid-batch — C2 race). Then stop the engine.
+    $SYSTEMCTL stop "$RECONCILER_TIMER"   2>>"$LOG_FILE" || true
+    $SYSTEMCTL stop "$RECONCILER_SERVICE" 2>>"$LOG_FILE" || true
+    $SYSTEMCTL stop "$ENGINE_UNIT"        2>>"$LOG_FILE" || true
+
+    # Re-assert the engine actually went down. If a reconciler tick raced it back
+    # up (C2) — or the stop itself failed (pr-test #3) — stop again and, if it is
+    # STILL up, alarm: running the batch against the live 12-worker coordinator
+    # silently defeats the whole purpose.
+    if engine_is_active; then
+        logline "[pause] engine still active after stop — racing reconciler or failed stop; stopping again"
+        $SYSTEMCTL stop "$ENGINE_UNIT" 2>>"$LOG_FILE" || true
+        if engine_is_active; then
+            logline "[pause] WARN: engine STILL active — batch will run in contention"
+            echo "$(ts) WARN: engine still active after two stop attempts — batch running in contention" >&2
+            send_telegram "⚠️ <b>nightly-batch: could not stop the discovery engine</b> — running in contention (jobs may starve as on 2026-06-08)."
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
+# proven wrappers/scripts. DAG order per PRD §4.2.
+# ---------------------------------------------------------------------------
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh"
+JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
+
+job_label() {
+    case "$1" in
+        ibkr-backfill)    echo "IBKR backfill (fresh stitched bars)";;
+        link-roundtrip)   echo "Round-trip fill linker (P2 input)";;
+        exec-verify)      echo "Execution-verify P2 (T0/T1/T2 verdicts)";;
+        archetype-verify) echo "Archetype shadow fidelity";;
+        edge-validate)    echo "Edge-validate P1 (OOS rescore)";;
+        winner-refresh)   echo "Winner-score refresh";;
+        *)                echo "$1";;
+    esac
+}
+job_timeout() {
+    case "$1" in
+        ibkr-backfill)    echo 1800;;
+        link-roundtrip)   echo 900;;
+        exec-verify)      echo 3600;;
+        archetype-verify) echo 600;;
+        edge-validate)    echo 3600;;
+        winner-refresh)   echo 5400;;
+        *)                echo 1800;;
+    esac
+}
+job_command() {
+    case "$1" in
+        ibkr-backfill)    echo "bash $SCRIPT_DIR/daily-ibkr-backfill.sh";;
+        link-roundtrip)   echo "bash $SCRIPT_DIR/link-roundtrip-wrapper.sh";;
+        exec-verify)      echo "bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
+        archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
+        edge-validate)    echo "bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
+        winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly";;
+        *)                echo "";;
+    esac
+}
+
+# Run one job in the BACKGROUND and wait on it, so the SIGTERM/SIGINT trap is not
+# deferred behind a 60-min foreground command (PR #536 review CRITICAL). Returns
+# the job's exit code (124 on timeout). On a trapped signal, `wait` is interrupted
+# and on_signal runs (killing CURRENT_JOB_PID) before this ever returns.
+run_one_job() {
+    local cmd="$1" to="$2" rc=0
+    timeout "${to}" bash -c "$cmd" >>"$LOG_FILE" 2>&1 &
+    CURRENT_JOB_PID=$!
+    wait "$CURRENT_JOB_PID" || rc=$?
+    CURRENT_JOB_PID=""
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+    # Window guard FIRST — a wrong-time catch-up is a clean no-op (no pause, no
+    # force-start). Disarm traps so the EXIT trap does not start the engine.
+    if ! should_run_now; then
+        logline "[guard] not in the post-close run window (weekday & ET>=16:00) — skipping batch (no-op)"
+        echo "$(ts) nightly-batch: outside run window — skipping (no engine state touched)" >&2
+        trap - EXIT INT TERM
+        return 0
+    fi
+
+    # Preflight the user bus BEFORE any state change. On failure, nothing was
+    # paused — disarm + abort (the EXIT trap must not try a doomed restore).
+    if ! preflight_user_bus; then
+        trap - EXIT INT TERM
+        return 2
+    fi
+
+    local batch_ts batch_start
+    batch_ts="$(ts)"
+    batch_start=$(date +%s)
+
+    send_telegram "🌙 <b>Nightly batch STARTING</b> ${batch_ts}%0AJobs: ${JOBS}"
+    logline "===== nightly-batch START (jobs: $JOBS) ====="
+
+    pause_engine
+
+    local failures=0
+    local summary=""
+    local key label cmd to rc job_start dur tail
+
+    for key in $JOBS; do
+        label="$(job_label "$key")"
+        cmd="$(job_command "$key")"
+        to="$(job_timeout "$key")"
+        if [[ -z "$cmd" ]]; then
+            logline "[job:$key] UNKNOWN job key — skipping"
+            summary="${summary}%0A❔ ${label} — unknown key (skipped)"
+            continue
+        fi
+
+        logline "[job:$key] START ($label) timeout=${to}s"
+        job_start=$(date +%s)
+        rc=0
+
+        if [[ "$DRY_RUN" == "1" ]]; then
+            logline "[job:$key] DRY_RUN: would run: timeout ${to} ${cmd}"
+        else
+            run_one_job "$cmd" "$to" || rc=$?
+        fi
+
+        dur=$(( $(date +%s) - job_start ))
+        if [[ "$rc" == "0" ]]; then
+            logline "[job:$key] OK (${dur}s)"
+            summary="${summary}%0A✅ ${label} (${dur}s)"
+        elif [[ "$rc" == "124" ]]; then
+            failures=$((failures + 1))
+            logline "[job:$key] TIMEOUT after ${to}s (rc=124)"
+            summary="${summary}%0A⏱️ ${label} — TIMEOUT (${to}s cap)"
+        else
+            failures=$((failures + 1))
+            logline "[job:$key] FAILED rc=$rc (${dur}s)"
+            summary="${summary}%0A❌ ${label} — FAILED (rc=$rc)"
+        fi
+    done
+
+    local total_dur=$(( $(date +%s) - batch_start ))
+
+    # Report the batch result. The restore trap (EXIT) sends the ground-truth
+    # engine-restored/DOWN message AFTER this, so we do NOT claim the engine is
+    # back here — we just report job outcomes.
+    if [[ "$failures" -eq 0 ]]; then
+        logline "===== nightly-batch COMPLETE (all jobs ok, ${total_dur}s) ====="
+        send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${summary}"
+    else
+        tail=$(tail -n 25 "$LOG_FILE" 2>/dev/null | html_escape)
+        [[ -z "$tail" ]] && tail="(log unreadable)"
+        logline "===== nightly-batch FINISHED with $failures failure(s) (${total_dur}s) ====="
+        send_telegram "🚨 <b>Nightly batch FINISHED with ${failures} failure(s)</b> (${total_dur}s)${summary}%0A%0A<pre>${tail}</pre>"
+    fi
+
+    [[ "$failures" -eq 0 ]] || return 1
+    return 0
+}
+
+# flock: never overlap the next timer fire. Released when fd 9 closes on exit.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    logline "SKIPPED: another nightly-batch is already running (lock: $LOCK_FILE)"
+    # No state touched yet — disarm the EXIT trap so we do not start an engine the
+    # other run is managing.
+    trap - EXIT INT TERM
+    exit 0
+fi
+
+main
+exit $?
