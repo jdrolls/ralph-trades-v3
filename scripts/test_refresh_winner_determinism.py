@@ -324,3 +324,113 @@ def test_pool_break_recomputes_inline_deterministically(monkeypatch):
     db.commit()
     broken_payloads = [params for _sql, params in db.calls]
     assert broken_payloads == sequential_payloads
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #533 / #531 — idle-in-transaction leak root-fix (root fix 2: producer hygiene).
+#
+# The leak: a winner-refresh ran a multi-minute backtest INSIDE the open persist
+# `with get_db()` transaction, so the connection sat `idle in transaction` for the
+# whole run, held locks, and pile-blocked DDL on the live tables. The fix hoists ALL
+# compute into `compute_winner_results(...)` called BEFORE the persist transaction
+# opens — the persist loop now only does fast INSERT/UPDATE inside the transaction.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _ok_winners() -> list[dict]:
+    """The non-error synthetic winners (force_error winner stripped)."""
+    return [w for w in synthetic_winners() if not w["parameters"].get("force_error")]
+
+
+def test_compute_winner_results_workers1_one_per_winner_in_order(monkeypatch):
+    """workers==1 returns exactly one computed result per winner, in input order,
+    and preserves per-winner compute errors as that winner's error dict."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+
+    winners = synthetic_winners()  # includes the force_error winner at index 1
+    results = refresh.compute_winner_results(winners, "manual", RUN_TS, 1)
+
+    assert len(results) == len(winners)
+    assert results[1].get("error") == "fresh: synthetic failure"  # error passthrough
+    assert results[0].get("error") is None and results[2].get("error") is None
+    # Order is positional (results[i] ↔ winners[i]).
+    assert results[0]["winner_id"] == "winner-001"
+    assert results[2]["winner_id"] == "winner-003"
+
+
+def test_compute_happens_before_persist_transaction_opens(monkeypatch):
+    """THE leak-fix invariant: every backtest compute completes BEFORE the first DB
+    write of the persist transaction — no compute runs while a transaction is open.
+
+    Mirrors main()'s order exactly: compute_winner_results(...) THEN `with get_db()`.
+    A shared event log proves all 'compute' events precede the first 'execute'."""
+    refresh = import_refresh_module()
+    events: list[str] = []
+
+    def recording_backtest(*args, **kwargs):
+        events.append("compute")
+        return fake_run_backtest_on_window(*args, **kwargs)
+
+    monkeypatch.setattr(refresh, "run_backtest_on_window", recording_backtest)
+    winners = _ok_winners()
+
+    # main() step 1: compute ALL scores before opening the persist transaction.
+    computed_results = refresh.compute_winner_results(winners, "manual", RUN_TS, 1)
+
+    class RecordingDb(FakeDb):
+        def execute(self, sql, params=None):
+            events.append("execute")
+            return super().execute(sql, params)
+
+    # main() step 2: persist loop — consumes precomputed results, NEVER computes here.
+    db = RecordingDb()
+    for i, _w in enumerate(winners, 1):
+        computed = computed_results[i - 1]
+        refresh.persist_winner_scores(db, winners[i - 1], computed)
+    db.commit()
+
+    assert "execute" in events, "persist loop never wrote — test is vacuous"
+    first_execute = events.index("execute")
+    total_compute = events.count("compute")
+    # Each winner triggers several backtest windows (fresh/forward/recent), so compute
+    # count > winner count — the invariant is that ALL of them land before the first
+    # persist write (no backtest inside the open transaction).
+    assert total_compute >= len(winners)
+    assert "compute" not in events[first_execute:]
+    assert events[:first_execute].count("compute") == total_compute
+
+
+def test_compute_winner_results_does_not_touch_the_db(monkeypatch):
+    """compute_winner_results is DB-independent (the proof it's hoisted out of any
+    transaction): it returns full results even if acquiring a DB session would fail."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+
+    def exploding_get_db(*_a, **_k):
+        raise AssertionError("compute_winner_results must not open a DB session")
+
+    monkeypatch.setattr(refresh, "get_db", exploding_get_db)
+    winners = _ok_winners()
+    results = refresh.compute_winner_results(winners, "manual", RUN_TS, 1)
+    assert len(results) == len(winners)
+    assert all(r.get("error") is None for r in results)
+
+
+def test_bulk_refresh_commits_per_winner_not_batched():
+    """bulk_refresh_winners root-fix: the worker commits per-winner so the connection
+    returns to `idle` (not `idle in transaction`) during each backtest. The old
+    'commit every 20' modulo gate held the transaction open across ~20 backtests.
+
+    Source-level regression (the fork-worker persist loop has no cheap behavioural
+    seam; the authoritative behavioural proof is the evening dora `pg_stat_activity`
+    check during a live refresh — see RUNBOOK 'Postgres idle in transaction')."""
+    bulk_src = (
+        Path(__file__).resolve().parent / "bulk_refresh_winners.py"
+    ).read_text()
+    # The batched-commit gate that created the idle-in-transaction window is gone.
+    assert 'summary["processed"] % 20' not in bulk_src
+    assert "Commit every 20 winners" not in bulk_src
+    # A per-winner commit now lives in the worker persist path.
+    assert "Commit per-winner" in bulk_src
+    assert "db.commit()" in bulk_src

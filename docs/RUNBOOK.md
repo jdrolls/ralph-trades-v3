@@ -187,6 +187,37 @@ If one strategy has >50% of runs:
 1. Check bandit weights: `SELECT * FROM bandit_weights ORDER BY total_wins DESC;`
 2. If heavily skewed, consider: `TRUNCATE bandit_weights;`
 
+### Postgres `idle in transaction` lock pile-up (DDL on live tables hangs)
+
+**Symptom:** an `ALTER TABLE live_strategies` / `CREATE TRIGGER` / migration hangs
+indefinitely and the live executor stalls behind it. Root cause is usually a leaked
+backend sitting `idle in transaction` holding an `AccessShareLock` the DDL's
+`ACCESS EXCLUSIVE` request queues behind (and that pending request then blocks every
+reader/writer behind it). See GOTCHAS #95 for the full apply procedure.
+
+**Find the holder:**
+```sql
+SELECT pid, state, now()-state_change AS idle_for, left(query,60)
+FROM pg_stat_activity
+WHERE state = 'idle in transaction'
+ORDER BY idle_for DESC;
+```
+`SELECT pg_terminate_backend(<pid>)` any long idle-in-transaction holder — its
+uncommitted work rolls back (for diagnostic tables like `winner_score_history` that
+is harmless and recomputes on the next refresh).
+
+**Root fixes (shipped in #533):**
+1. **Server-side backstop** — `idle_in_transaction_session_timeout = '10min'` on the
+   dora Postgres auto-rolls-back any session left idle inside a transaction. It only
+   touches the leak pattern; `active` backtests/scorers are unaffected. Apply
+   (after market close) with `scripts/ops_2026-06-09_idle_in_transaction_timeout.sql`.
+   Verify: a fresh `psql -c "SHOW idle_in_transaction_session_timeout;"` returns `10min`.
+2. **Producer hygiene** — the `winner_score_history` writers no longer hold a
+   transaction open across backtest compute: `refresh_winner_scores.py` computes ALL
+   scores before opening the persist transaction, and `bulk_refresh_winners.py`
+   commits per-winner so the connection returns to `idle` (not `idle in transaction`)
+   during each backtest.
+
 ---
 
 ## Configuration Caching Behavior

@@ -396,9 +396,13 @@ def _worker_process_instruments(args):
                             "data_days": fresh["data_days"],
                             "trigger_type": trigger,
                         })
-                        # Commit every 20 winners to limit transaction size
-                        if summary["processed"] % 20 == 0:
-                            db.commit()
+                        # Commit per-winner so the connection returns to `idle`
+                        # (NOT `idle in transaction`) during the next winner's
+                        # backtest. Batching commits across backtests is what left
+                        # the session `idle in transaction` for minutes, holding
+                        # locks that pile-block live-table DDL (#533/#531). A
+                        # backtest is seconds, so the per-winner round-trip is noise.
+                        db.commit()
                     except Exception as e:
                         summary["errors"] += 1
                         print(f"[worker {worker_id}] DB error {wid[:8]}: {e}", flush=True)
