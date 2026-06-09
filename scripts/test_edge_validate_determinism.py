@@ -126,6 +126,9 @@ class InlineExecutor:
             future.set_exception(exc)
         return future
 
+    def shutdown(self, *args, **kwargs):
+        return None
+
 
 class BrokenPoolExecutor:
     def __init__(self, *args, **kwargs):
@@ -235,7 +238,10 @@ def run_persist(edge_validate, winners, computed_results, chunk_size, fake_db):
 def test_worker_count_does_not_change_verdicts(monkeypatch):
     edge_validate = import_edge_validate_module()
     monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
-    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
+    if fork_process_pool_available():
+        monkeypatch.setattr(edge_validate, "_MP_START_METHOD", "fork")
+    else:
+        monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
 
     winners = synthetic_winners()
     one = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
@@ -278,6 +284,100 @@ def test_chunk_kill_preserves_prior_chunks(monkeypatch):
     assert [params["wid"] for _sql, params in db.calls[:2]] == ["winner-001", "winner-002"]
     assert [params["wid"] for _sql, params in db.calls[2:4]] == ["winner-003", "winner-004"]
     assert "winner-005" not in [params["wid"] for _sql, params in db.calls]
+
+
+class RecordingDb(FakeDb):
+    def __init__(self, fail_commit_on: int | None = None) -> None:
+        super().__init__(fail_commit_on=fail_commit_on)
+        self.commit_attempts = 0
+
+    def commit(self) -> None:
+        self.commit_attempts += 1
+        if self.fail_commit_on == self.commit_attempts:
+            raise RuntimeError(f"commit {self.commit_attempts} failed")
+        self.commit_count += 1
+
+    def close(self):
+        return None
+
+
+class RecordingGetDb:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+
+def install_recording_get_db(monkeypatch, db):
+    fake_conn = types.ModuleType("src.database.connection")
+    fake_conn.get_db = lambda: RecordingGetDb(db)
+
+    class _FakeEngine:
+        def dispose(self):
+            return None
+
+    fake_conn.sync_engine = _FakeEngine()
+    monkeypatch.setitem(sys.modules, "src.database.connection", fake_conn)
+
+
+def main_winners() -> list[dict]:
+    return [
+        {
+            "id": f"w-{i}",
+            "strategy_type_id": "trend",
+            "instrument_id": "ES.v.0",
+            "parameters": {},
+            "discovery_data_end": "2026-01-01",
+        }
+        for i in range(1, 6)
+    ]
+
+
+def fake_main_winner_verdict(winner, args, slippage_eta):
+    return {
+        "winner_id": winner["id"],
+        "strategy_type": winner["strategy_type_id"],
+        "instrument": winner["instrument_id"],
+        "edge_status": "discovered",
+        "reason": "synthetic main verdict",
+        "oos_expectancy": None,
+        "oos_ci_low": None,
+        "oos_trade_count": 0,
+        "error": None,
+        "is_error_defer": False,
+    }
+
+
+def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
+    monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
+    monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)
+
+    db = RecordingDb()
+    install_recording_get_db(monkeypatch, db)
+    monkeypatch.setattr(sys, "argv", ["edge_validate.py", "--chunk-size", "2"])
+    edge_validate.main()
+    assert db.commit_count == 3
+
+    db = RecordingDb(fail_commit_on=2)
+    install_recording_get_db(monkeypatch, db)
+    monkeypatch.setattr(sys, "argv", ["edge_validate.py", "--chunk-size", "2"])
+    with pytest.raises(RuntimeError, match="commit 2 failed"):
+        edge_validate.main()
+    assert db.commit_count == 1
+
+    db = RecordingDb()
+    install_recording_get_db(monkeypatch, db)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
+    monkeypatch.setattr(sys, "argv", ["edge_validate.py", "--chunk-size", "2", "--workers", "2"])
+    edge_validate.main()
+    assert db.commit_count == 3
 
 
 def test_worker_exception_error_defers_one_winner(monkeypatch):

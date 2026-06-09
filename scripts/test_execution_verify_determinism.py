@@ -247,7 +247,10 @@ def run_commit_bookkeeping(execution_verify, computed_results, fake_db):
 def test_worker_count_does_not_change_seat_verdicts(monkeypatch):
     execution_verify = import_execution_verify_module()
     monkeypatch.setattr(execution_verify, "compute_seat_verdict", fake_seat_verdict)
-    monkeypatch.setattr(execution_verify, "ProcessPoolExecutor", InlineExecutor)
+    if fork_process_pool_available():
+        monkeypatch.setattr(execution_verify, "_MP_START_METHOD", "fork")
+    else:
+        monkeypatch.setattr(execution_verify, "ProcessPoolExecutor", InlineExecutor)
 
     seats = synthetic_seats()
     one = execution_verify.compute_all_seat_verdicts(seats, args(), 0.10, 1)
