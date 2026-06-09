@@ -317,9 +317,9 @@ def main():
 
         queue = build_priority_queue(db, firms, sizes, data_end_date, shard=shard)
         total_needed = len(queue)
-        shard_tag = f" [shard {shard[0]}/{shard[1]}]" if shard else ""
-        print(f"Queue{shard_tag}: {total_needed} (winner × firm × size) slots need scoring")
         if total_needed == 0:
+            shard_tag = f" [shard {shard[0]}/{shard[1]}]" if shard else ""
+            print(f"Queue{shard_tag}: {total_needed} (winner × firm × size) slots need scoring")
             print("Nothing to do. Exiting.")
             if run_id:
                 db.execute(text("""
@@ -341,117 +341,165 @@ def main():
                 winner_order.append(winner_id)
             by_winner[winner_id].append((firm, size))
 
-        print(f"Grouped into {len(winner_order)} unique winners")
-        print()
+        winner_rows_raw = db.execute(text("""
+            SELECT id, strategy_type_id, instrument_id, parameters,
+                   apex_potential_score, winner_mode
+            FROM winners
+            WHERE id = ANY(:ids)
+        """), {"ids": winner_order}).fetchall()
+        winner_rows: dict[str, tuple] = {
+            str(r[0]): (r[1], r[2], r[3], r[4], r[5])
+            for r in winner_rows_raw
+        }
 
-        scored = 0
-        errors = 0
-        skipped = 0
-        time_budget_hit = False
-        processed_winners = 0
+    # ---- firm-score queue DB session is now CLOSED ----
+    shard_tag = f" [shard {shard[0]}/{shard[1]}]" if shard else ""
+    print(f"Queue{shard_tag}: {total_needed} (winner × firm × size) slots need scoring")
+    print(f"Grouped into {len(winner_order)} unique winners")
+    print()
 
-        for winner_id in winner_order:
-            if time.monotonic() >= deadline:
-                time_budget_hit = True
-                print(f"\n[TIME CAP] {args.max_hours}h reached; stopping")
-                break
+    scored = 0
+    errors = 0
+    skipped = 0
+    time_budget_hit = False
+    processed_winners = 0
+    computed_outcomes = []
 
-            if args.limit and processed_winners >= args.limit:
-                print(f"\n[LIMIT] --limit {args.limit} reached; stopping")
-                break
+    for winner_id in winner_order:
+        if time.monotonic() >= deadline:
+            time_budget_hit = True
+            print(f"\n[TIME CAP] {args.max_hours}h reached; stopping")
+            break
 
-            pairs = by_winner[winner_id]
-            wid_short = winner_id[:8]
-            print(f"[{processed_winners+1}/{len(winner_order)}] {wid_short}"
-                  f" — {len(pairs)} slot(s): {pairs}")
+        if args.limit and processed_winners >= args.limit:
+            print(f"\n[LIMIT] --limit {args.limit} reached; stopping")
+            break
 
-            t0 = time.time()
-            try:
-                batch = score_winner_all_firms_batched(winner_id, pairs, db)
-            except Exception as e:
-                print(f"  BATCH ERROR: {e}")
-                errors += len(pairs)
-                for firm, size in pairs:
-                    if not args.dry_run:
-                        try:
-                            upsert_score(
-                                db, winner_id, firm, size,
-                                {"error": str(e)[:500]}, None, 0,
-                            )
-                        except Exception as ue:
-                            print(f"    upsert-on-error failed: {ue}")
-                if not args.dry_run:
-                    db.commit()
-                processed_winners += 1
-                continue
+        pairs = by_winner[winner_id]
+        wid_short = winner_id[:8]
+        print(f"[{processed_winners+1}/{len(winner_order)}] {wid_short}"
+              f" — {len(pairs)} slot(s): {pairs}")
 
-            meta = batch.pop("__meta__", {})
-            data_end_ts = meta.get("data_end_timestamp")
-            elapsed_ms = int((time.time() - t0) * 1000)
-            per_pair_ms = elapsed_ms // max(len(pairs), 1)
+        t0 = time.time()
+        outcome = {
+            "winner_id": winner_id,
+            "pairs": pairs,
+            "batch": None,
+            "error": None,
+            "data_end_ts": None,
+            "per_pair_ms": 0,
+            "elapsed_ms": 0,
+        }
+        try:
+            batch = score_winner_all_firms_batched(
+                winner_id, pairs, winner_rows.get(winner_id)
+            )
+        except Exception as e:
+            print(f"  BATCH ERROR: {e}")
+            errors += len(pairs)
+            outcome["error"] = str(e)[:500]
+            computed_outcomes.append(outcome)
+            processed_winners += 1
+            continue
 
-            for (firm, size) in pairs:
-                result = batch.get((firm, size), {"error": "missing from batch"})
-                if result.get("error") is not None:
-                    errors += 1
-                    print(f"  {firm}/{size}: ERROR - {result['error']}")
-                else:
-                    scored += 1
-                    compat = result["contract_compatible"]
-                    tag = "" if compat else " [incompat]"
-                    print(f"  {firm}/{size}: eval={result['eval_pass_rate']*100:.0f}%"
-                          f" (score={result['eval_score']:.1f})"
-                          f" pa_surv={result['pa_survival_rate']*100:.0f}%"
-                          f" pa_score={result['pa_score']:.1f}{tag}")
+        meta = batch.pop("__meta__", {})
+        data_end_ts = meta.get("data_end_timestamp")
+        elapsed_ms = int((time.time() - t0) * 1000)
+        per_pair_ms = elapsed_ms // max(len(pairs), 1)
+        outcome.update({
+            "batch": batch,
+            "data_end_ts": data_end_ts,
+            "per_pair_ms": per_pair_ms,
+            "elapsed_ms": elapsed_ms,
+        })
 
-                if not args.dry_run:
-                    try:
-                        upsert_score(
-                            db, winner_id, firm, size,
-                            result, data_end_ts, per_pair_ms,
-                        )
-                    except Exception as e:
-                        print(f"    upsert failed: {e}")
+        for (firm, size) in pairs:
+            result = batch.get((firm, size), {"error": "missing from batch"})
+            if result.get("error") is not None:
+                errors += 1
+                print(f"  {firm}/{size}: ERROR - {result['error']}")
+            else:
+                scored += 1
+                compat = result["contract_compatible"]
+                tag = "" if compat else " [incompat]"
+                print(f"  {firm}/{size}: eval={result['eval_pass_rate']*100:.0f}%"
+                      f" (score={result['eval_score']:.1f})"
+                      f" pa_surv={result['pa_survival_rate']*100:.0f}%"
+                      f" pa_score={result['pa_score']:.1f}{tag}")
 
-            if not args.dry_run:
+        computed_outcomes.append(outcome)
+        processed_winners += 1
+        print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
+
+    finished_at = datetime.now()
+
+    if not args.dry_run:
+        with get_db() as db:
+            for outcome in computed_outcomes:
+                winner_id = outcome["winner_id"]
+                pairs = outcome["pairs"]
+                try:
+                    # SAVEPOINT per winner: one winner's upsert failure rolls back ONLY
+                    # that winner, keeping the connection usable for later winners.
+                    with db.begin_nested():
+                        if outcome["error"] is not None:
+                            for firm, size in pairs:
+                                upsert_score(
+                                    db, winner_id, firm, size,
+                                    {"error": outcome["error"]}, None, 0,
+                                )
+                        else:
+                            batch = outcome["batch"] or {}
+                            for firm, size in pairs:
+                                result = batch.get((firm, size), {"error": "missing from batch"})
+                                upsert_score(
+                                    db, winner_id, firm, size,
+                                    result, outcome["data_end_ts"], outcome["per_pair_ms"],
+                                )
+                except Exception as e:
+                    print(f"    upsert failed for {winner_id[:8]}: {e}")
+
                 try:
                     db.commit()
                 except Exception as e:
-                    print(f"  commit failed: {e}")
+                    print(f"  🚨 CRITICAL: firm_score_worker commit FAILED for "
+                          f"{winner_id[:8]} — 0 of {len(pairs)} firm scores persisted: {e}")
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    continue
 
-            processed_winners += 1
-            print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
-
-        finished_at = datetime.now()
-
-        # Close telemetry row
+            # Close telemetry row
+            remaining = max(total_needed - (scored + errors), 0)
+            if run_id:
+                db.execute(text("""
+                    UPDATE firm_score_runs
+                    SET finished_at = :f, scored = :s, errors = :e,
+                        skipped = :sk, unscored_remaining = :r,
+                        time_budget_hit = :t
+                    WHERE id = :id
+                """), {
+                    "f": finished_at, "s": scored, "e": errors,
+                    "sk": skipped, "r": remaining, "t": time_budget_hit,
+                    "id": run_id,
+                })
+                db.commit()
+    else:
         remaining = max(total_needed - (scored + errors), 0)
-        if run_id:
-            db.execute(text("""
-                UPDATE firm_score_runs
-                SET finished_at = :f, scored = :s, errors = :e,
-                    skipped = :sk, unscored_remaining = :r,
-                    time_budget_hit = :t
-                WHERE id = :id
-            """), {
-                "f": finished_at, "s": scored, "e": errors,
-                "sk": skipped, "r": remaining, "t": time_budget_hit,
-                "id": run_id,
-            })
-            db.commit()
 
-        print()
-        print("=" * 60)
-        print(f"RUN SUMMARY ({args.run_mode})")
-        print("=" * 60)
-        print(f"  Duration:        {(finished_at - started_at).total_seconds()/60:.1f} min")
-        print(f"  Winners:         {processed_winners}/{len(winner_order)}")
-        print(f"  Scored:          {scored}")
-        print(f"  Errors:          {errors}")
-        print(f"  Time cap hit:    {time_budget_hit}")
-        print(f"  Slots remaining: {remaining}")
-        if args.dry_run:
-            print("  (dry-run — no changes persisted)")
+    print()
+    print("=" * 60)
+    print(f"RUN SUMMARY ({args.run_mode})")
+    print("=" * 60)
+    print(f"  Duration:        {(finished_at - started_at).total_seconds()/60:.1f} min")
+    print(f"  Winners:         {processed_winners}/{len(winner_order)}")
+    print(f"  Scored:          {scored}")
+    print(f"  Errors:          {errors}")
+    print(f"  Time cap hit:    {time_budget_hit}")
+    print(f"  Slots remaining: {remaining}")
+    if args.dry_run:
+        print("  (dry-run — no changes persisted)")
 
 
 if __name__ == "__main__":

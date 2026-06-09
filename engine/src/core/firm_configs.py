@@ -1256,7 +1256,7 @@ def score_winner_for_firm(
 def score_winner_all_firms_batched(
     winner_id: str,
     firm_size_pairs: list,  # [(firm, account_size), ...]
-    db_session,
+    winner_row,
 ) -> dict:
     """Score a winner against many (firm, account_size) pairs with a shared
     backtest. The expensive work (data load, signal generation, backtest) runs
@@ -1265,7 +1265,6 @@ def score_winner_all_firms_batched(
     Returns: {(firm, account_size): result_dict}, plus a special key
     "__meta__": {"data_end_timestamp": Timestamp, "trade_count": int}.
     """
-    from sqlalchemy import text
     from src.data.loader import DataLoader
     from src.strategies import get_strategy
     from src.backtest.vectorized import VectorizedBacktester
@@ -1284,26 +1283,16 @@ def score_winner_all_firms_batched(
     if not valid_pairs:
         return results
 
-    # Load winner
-    row = db_session.execute(
-        text("""
-            SELECT w.strategy_type_id, w.instrument_id, w.parameters,
-                   w.apex_potential_score, w.winner_mode
-            FROM winners w
-            WHERE w.id = :wid
-        """),
-        {"wid": winner_id},
-    ).fetchone()
-    if row is None:
+    if winner_row is None:
         for p in valid_pairs:
             results[p] = {"error": f"Winner {winner_id} not found"}
         return results
 
-    strategy_type_id = row[0]
-    instrument_id = row[1]
-    params = row[2] if isinstance(row[2], dict) else {}
-    apex_score = float(row[3] or 0)
-    winner_mode = row[4] or "eval"
+    strategy_type_id = winner_row[0]
+    instrument_id = winner_row[1]
+    params = winner_row[2] if isinstance(winner_row[2], dict) else {}
+    apex_score = float(winner_row[3] or 0)
+    winner_mode = winner_row[4] or "eval"
     base_symbol = instrument_id.split(".")[0]
     contract_size = float(params.get("contract_size", 1.0))
 

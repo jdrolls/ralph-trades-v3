@@ -377,8 +377,8 @@ def split_oos_insample(trades_df, boundary):
     return (oos_profits, insample_profits, bad_mark)
 
 
-def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
-    """Compute the edge verdict for one winner and (unless dry-run) persist it.
+def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
+    """Compute the edge verdict for one winner with no DB access.
 
     Every fail-safe DEFER that stems from an ERROR/uncomputable condition (NULL boundary,
     backtest error, bad mark, split/CI exception) sets result['is_error_defer']=True so the
@@ -400,7 +400,6 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
     def _defer(reason, n=0, error=None, is_error=True):
         result.update(edge_status="discovered", oos_trade_count=n, reason=reason,
                       error=error, is_error_defer=is_error)
-        _persist(db, wid, "discovered", None, None, n, args.dry_run)
         return result
 
     # Fail-safe: no discovery boundary → cannot define OOS → DEFER (never pass).
@@ -437,8 +436,18 @@ def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
     # is a benign data condition, NOT a systemic error.
     result.update(edge_status=status, reason=reason, oos_expectancy=oos_exp,
                   oos_ci_low=oos_ci_low, oos_trade_count=oos_n, is_error_defer=False)
-    _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, args.dry_run)
     return result
+
+
+def validate_winner(db, winner: dict, args, slippage_eta: float) -> dict:
+    """Compute the edge verdict for one winner and (unless dry-run) persist it."""
+    r = compute_winner_verdict(winner, args, slippage_eta)
+    if not args.dry_run:
+        _persist(
+            db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
+            r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
+        )
+    return r
 
 
 def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool):
@@ -540,54 +549,96 @@ def main():
 
     with get_db() as db:
         winners = _load_winners(db, args)
-        if not winners:
-            print("No winners to process.")
-            return
 
-        print(f"Processing {len(winners)} winner(s)...\n")
-        counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0}
-        errors = 0
-        error_defers = 0
+    # ---- winners-query DB session is now CLOSED ----
+    if not winners:
+        print("No winners to process.")
+        return
 
-        for i, w in enumerate(winners, 1):
-            wid_short = str(w["id"])[:8]
+    print(f"Processing {len(winners)} winner(s)...\n")
+    counts = {"edge_validated": 0, "edge_rejected": 0, "discovered": 0}
+    errors = 0
+    error_defers = 0
+    computed = []
+
+    for i, w in enumerate(winners, 1):
+        wid = str(w["id"])
+        wid_short = wid[:8]
+        try:
+            r = compute_winner_verdict(w, args, slippage_eta)
+        except Exception as e:
+            print(f"[{i}/{len(winners)}] {wid_short} ERROR: {e}")
+            r = {
+                "winner_id": wid,
+                "strategy_type": w.get("strategy_type_id"),
+                "instrument": w.get("instrument_id"),
+                "edge_status": "discovered",
+                "reason": f"defer: compute exception: {e}",
+                "oos_expectancy": None,
+                "oos_ci_low": None,
+                "oos_trade_count": None,
+                "error": str(e),
+                "is_error_defer": True,
+            }
+            errors += 1
+
+        computed.append(r)
+        counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
+        if r.get("is_error_defer"):
+            error_defers += 1
+        exp = r["oos_expectancy"]
+        ci = r["oos_ci_low"]
+        exp_s = f"{exp:.3f}" if exp is not None else "—"
+        ci_s = f"{ci:.3f}" if ci is not None else "—"
+        stype = str(r.get("strategy_type") or "?")
+        instrument = str(r.get("instrument") or "?")
+        print(f"[{i}/{len(winners)}] {wid_short} {stype:>12} {instrument:<8} "
+              f"-> {r['edge_status']:<14} n={r['oos_trade_count']} exp={exp_s} ci_low={ci_s}")
+        print(f"            {r['reason']}")
+
+    if not args.dry_run:
+        with get_db() as db:
+            for r in computed:
+                try:
+                    # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
+                    # winner, keeping the shared transaction usable. Without it, one persist
+                    # error poisons the transaction ("current transaction is aborted, commands
+                    # ignored ...") so every later winner's execute also fails and the final
+                    # commit silently discards the good rows — a partial-loss footgun on data
+                    # that gates live promotion.
+                    with db.begin_nested():
+                        _persist(
+                            db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
+                            r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
+                        )
+                except Exception as e:
+                    print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
+                    errors += 1
+                    continue
+
             try:
-                r = validate_winner(db, w, args, slippage_eta)
+                db.commit()
             except Exception as e:
-                print(f"[{i}/{len(winners)}] {wid_short} ERROR: {e}")
-                errors += 1
-                continue
+                print(f"  🚨 CRITICAL: edge_validate commit FAILED — 0 of {len(computed)} "
+                      f"verdicts persisted: {e}")
+                raise
 
-            counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
-            if r.get("is_error_defer"):
-                error_defers += 1
-            exp = r["oos_expectancy"]
-            ci = r["oos_ci_low"]
-            exp_s = f"{exp:.3f}" if exp is not None else "—"
-            ci_s = f"{ci:.3f}" if ci is not None else "—"
-            print(f"[{i}/{len(winners)}] {wid_short} {r['strategy_type']:>12} {r['instrument']:<8} "
-                  f"-> {r['edge_status']:<14} n={r['oos_trade_count']} exp={exp_s} ci_low={ci_s}")
-            print(f"            {r['reason']}")
+    print("\n" + "=" * 80)
+    print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")
+    print(f"  edge_validated : {counts.get('edge_validated', 0)}")
+    print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
+    print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
+    print(f"  errors         : {errors}")
 
-        if not args.dry_run:
-            db.commit()
-
-        print("\n" + "=" * 80)
-        print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")
-        print(f"  edge_validated : {counts.get('edge_validated', 0)}")
-        print(f"  edge_rejected  : {counts.get('edge_rejected', 0)}")
-        print(f"  discovered/defer: {counts.get('discovered', 0)}  (of which error/uncomputable defers: {error_defers})")
-        print(f"  errors         : {errors}")
-
-        # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
-        # to a benign "no OOS data yet" run unless we surface the error-defer rate loudly.
-        total = len(winners)
-        if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
-            print(f"\n🚨 WARNING: {error_defers}/{total} ({error_defers / total * 100:.0f}%) winners "
-                  f"DEFERRED due to ERROR/uncomputable marks — exceeds "
-                  f"{ERROR_DEFER_ALARM_FRACTION * 100:.0f}% threshold. Suspect a systemic break "
-                  f"(config/loader/data), NOT benign 'no OOS data yet'. Investigate before trusting this run.")
-        print("=" * 80)
+    # Systemic-break alarm: a config/loader/data bug breaking many winners looks identical
+    # to a benign "no OOS data yet" run unless we surface the error-defer rate loudly.
+    total = len(winners)
+    if total and (error_defers / total) > ERROR_DEFER_ALARM_FRACTION:
+        print(f"\n🚨 WARNING: {error_defers}/{total} ({error_defers / total * 100:.0f}%) winners "
+              f"DEFERRED due to ERROR/uncomputable marks — exceeds "
+              f"{ERROR_DEFER_ALARM_FRACTION * 100:.0f}% threshold. Suspect a systemic break "
+              f"(config/loader/data), NOT benign 'no OOS data yet'. Investigate before trusting this run.")
+    print("=" * 80)
 
 
 if __name__ == "__main__":
