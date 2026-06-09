@@ -40,6 +40,9 @@ class RiskManager:
         self._global_daily_pnl: float = 0.0
         self._global_position_count: int = 0
         self._last_limit_log: dict[int, float] = {}  # strategy_id -> last log time
+        # #550: throttle for the "real balance not yet loaded" soft-hold warning
+        # so the session-open staleness gap does not spam the log every tick.
+        self._last_unloaded_balance_log: dict[int, float] = {}  # strategy_id -> last log time
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
         # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
@@ -84,6 +87,7 @@ class RiskManager:
         real_balance_stale: Optional[bool] = None,
         contract_worst_case_loss: Optional[float] = None,
         real_balance_safety_buffer: float = 2.0,
+        has_real_account: bool = False,
     ) -> tuple[bool, str]:
         """Check if a strategy is allowed to trade.
 
@@ -121,6 +125,19 @@ class RiskManager:
         only passes None for bench rows (where this input is unused) — for a real
         account it always passes a definite bool and degrades unknown freshness
         to True (stale) rather than silently trusting it.
+
+        #550 (open-time staleness gap): when faithful mode is off and the seat
+        IS a real (funded/eval) account (`has_real_account=True`) but its
+        in-memory real-balance is NOT yet loaded (current_balance /
+        high_water_mark are None — e.g. the session-open gap before the first
+        balance refresh), the max_drawdown breaker is HELD as a soft warning
+        instead of falling back to the phantom-prone in-memory effective_total.
+        Phantom-disabling a real account we cannot yet measure (243, 2026-06-09)
+        is worse than skipping the breaker for the brief gap; the per-strategy
+        daily_loss_limit gate still protects, and the real-dd path engages once
+        the balance loads. `has_real_account` defaults False, so every existing
+        caller (and bench/paper seats) keeps byte-identical behavior — only a
+        seat the executor knows copies to a live prop account opts in.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
@@ -244,6 +261,33 @@ class RiskManager:
                 )
                 self.disable_strategy(strategy_id)
                 return False, "max_drawdown_circuit_breaker"
+        elif not self._backtest_faithful and has_real_account:
+            # #550: a real (funded/eval) seat whose in-memory real-balance is NOT
+            # yet populated (current_balance / high_water_mark are None) — e.g. the
+            # session-open staleness gap before the executor's first real-balance
+            # refresh. We must NOT fall back to the phantom-prone in-memory
+            # effective_total here: that is exactly the #461/#473 gold .v.0
+            # opening-mark phantom (243 was disabled on a −3297 in-memory total_pnl
+            # one second after open while the real Apex account had ~$1,510 of room,
+            # 2026-06-09). Phantom-DISABLING a real account we cannot yet measure is
+            # the worst failure mode (243 blind all session), so the fail-safe is
+            # "don't phantom-disable a real account I can't measure," NOT "use the
+            # in-memory phantom." Hold as a soft warning and SKIP the max_drawdown
+            # breaker this cycle: the per-strategy daily_loss_limit gate above (fed
+            # real-time daily_pnl + unrealized) still protects the gap, and the
+            # real-dd path engages as soon as the balance loads. has_real_account is
+            # derived from a balance-INDEPENDENT signal (follower_accounts), so it is
+            # True for 243 even when current_balance is None.
+            now = time.time()
+            last = self._last_unloaded_balance_log.get(strategy_id, 0)
+            if now - last >= 300:  # Log at most once per 5 minutes
+                log.warning(
+                    "max_drawdown_skipped_real_balance_unloaded: strategy_id=%d "
+                    "effective_total=%.2f max_drawdown=%s — real account balance not "
+                    "yet loaded; holding (NOT phantom-disabling) until it loads",
+                    strategy_id, effective_total, -max_drawdown,
+                )
+                self._last_unloaded_balance_log[strategy_id] = now
         elif effective_total <= -max_drawdown:
             log.error(
                 "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "

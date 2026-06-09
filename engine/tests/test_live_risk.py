@@ -305,6 +305,172 @@ class TestMaxDrawdownRealAccount:
         assert "max_drawdown_hit_disabling_real" in caplog.text
 
 
+class TestMaxDrawdownRealBalanceUnloaded:
+    """#550 — open-time staleness gap: a real (funded/eval) seat whose in-memory
+    real-balance is not yet loaded must be HELD (soft-warn), not phantom-disabled
+    on the in-memory effective_total (the gold .v.0 opening-mark phantom)."""
+
+    def _rm(self, faithful: bool = False) -> RiskManager:
+        rm = RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def test_funded_unloaded_balance_holds_not_disables(self, caplog):
+        # The exact 243 regression: phantom total_pnl (−3297) WOULD breach via the
+        # legacy elif, but the seat IS a real account (has_real_account=True) whose
+        # balance is not yet loaded (current_balance/high_water_mark None). Must
+        # allow + NOT disable + NOT emit the phantom disable marker.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=243,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert ok is True
+        assert reason == ""
+        # Harm of the bug is the PERSISTED disable — assert it never happened.
+        assert 243 not in rm._disabled_strategies
+        assert "max_drawdown_hit_disabling" not in caplog.text
+
+    def test_funded_unloaded_soft_warning_logged(self, caplog):
+        caplog.set_level(logging.WARNING)
+        ok, _ = self._rm(faithful=False).can_trade(
+            strategy_id=2431,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert ok is True
+        assert "max_drawdown_skipped_real_balance_unloaded" in caplog.text
+
+    def test_repeated_calls_stay_allowed_and_undisabled(self):
+        # Idempotent soft-hold: calling many times in the gap never disables.
+        rm = self._rm(faithful=False)
+        for _ in range(5):
+            ok, reason = rm.can_trade(
+                strategy_id=2432,
+                current_position=0,
+                daily_pnl=0.0,
+                total_pnl=-3297.08,
+                max_positions=None,
+                daily_loss_limit=0.0,
+                max_drawdown=2000.0,
+                current_balance=None,
+                high_water_mark=None,
+                historical_pnl=0.0,
+                has_real_account=True,
+            )
+            assert ok is True
+            assert reason == ""
+        assert 2432 not in rm._disabled_strategies
+
+    def test_bench_unloaded_still_phantom_disables(self):
+        # has_real_account defaults False (bench/SimRalph — no followers). The
+        # legacy phantom path MUST be byte-identical: phantom total_pnl disables.
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=2433,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=False,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert 2433 in rm._disabled_strategies
+
+    def test_faithful_mode_with_real_account_unloaded_phantom_disables(self):
+        # Faithful mode must be unaffected: the new branch is guarded by
+        # `not self._backtest_faithful`, so a faithful seat falls through to the
+        # phantom elif exactly as before (faithful blows accounts as backtested).
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2434,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert 2434 in rm._disabled_strategies
+
+    def test_loaded_balance_still_uses_real_dd_despite_flag(self, caplog):
+        # When the balance IS loaded, has_real_account must NOT shadow the real-dd
+        # path: a healthy real_dd (−957) allows even with a phantom total_pnl, and
+        # the new soft-hold warning must NOT fire (use_real wins).
+        caplog.set_level(logging.WARNING)
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=2435,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,  # real_dd −957 healthy
+            historical_pnl=0.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+        assert ok is True
+        assert reason == ""
+        assert "max_drawdown_skipped_real_balance_unloaded" not in caplog.text
+
+    def test_loaded_balance_real_dd_breach_still_disables_with_flag(self):
+        # The genuinely-losing real account (235-class) must STILL disable on the
+        # real-dd path even with has_real_account=True — the flag only governs the
+        # unloaded gap, never weakens a measurable breach.
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=2436,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=700.0,
+            current_balance=47000.0,
+            high_water_mark=48531.48,  # real_dd −1531.48 vs −700 limit
+            historical_pnl=0.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert 2436 in rm._disabled_strategies
+
+
 class TestComputeRealBalanceStale:
     """#476 — pure staleness helper feeding the max_drawdown breaker.
 
