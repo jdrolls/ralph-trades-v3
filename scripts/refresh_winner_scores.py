@@ -26,7 +26,24 @@ import os
 import argparse
 import json
 import requests
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
+
+# Worker-pool start method = "fork" by design (PRD §4.4): the parent pre-loads each
+# instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict) and
+# then forks, so workers INHERIT the populated cache copy-on-write and get cache
+# HITS — they never load a parquet. This is what makes --workers>1 viable: the
+# 2026-06-09 hang (4% CPU, 0 scored, under BOTH fork and spawn) was 8 workers each
+# loading the same multi-hundred-MB stitched parquets concurrently, NOT a fork
+# deadlock. spawn cannot inherit the cache (fresh process memory), so it would
+# re-load per worker and re-hang — fork + preload is the correct fit. Fork safety:
+# main() disposes the SQLAlchemy pool (sync_engine.dispose()) and does no threaded
+# work before forking, so no held lock / open fd is inherited. Module-level so the
+# determinism test can pin it (determinism is a property of the pure compute fn).
+_MP_START_METHOD = "fork"
 from datetime import datetime, timedelta, date
+from functools import partial
 from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
@@ -35,7 +52,7 @@ import pandas as pd
 import numpy as np
 from sqlalchemy import text
 
-from src.database.connection import get_db
+from src.database.connection import get_db, sync_engine
 from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
@@ -239,8 +256,8 @@ def run_backtest_on_window(
     }
 
 
-def refresh_winner(db, winner: dict, trigger: str) -> dict:
-    """Compute fresh/forward/recent scores for a single winner and persist."""
+def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
+    """Compute fresh/forward/recent scores for a single winner."""
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
     instrument = winner["instrument_id"]
@@ -254,40 +271,66 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
         "instrument": instrument,
         "old_score": old_score,
         "error": None,
+        "trigger": trigger,
+        "run_ts": run_ts,
     }
 
-    # 1. FRESH — all available data
-    fresh = run_backtest_on_window(stype, instrument, params)
-    if "error" in fresh:
-        result["error"] = f"fresh: {fresh['error']}"
+    try:
+        # 1. FRESH — all available data
+        fresh = run_backtest_on_window(stype, instrument, params)
+        if "error" in fresh:
+            result["error"] = f"fresh: {fresh['error']}"
+            return result
+
+        fresh_score = compute_proxy_score(
+            fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
+        )
+
+        # 2. FORWARD — from winner's discovery date forward (pure OOS)
+        forward = run_backtest_on_window(
+            stype, instrument, params, data_start=created_at
+        )
+        forward_score = None
+        if "error" not in forward:
+            forward_score = compute_proxy_score(
+                forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
+            )
+
+        # 3. RECENT — last 30 days
+        recent_start = run_ts - timedelta(days=30)
+        recent = run_backtest_on_window(
+            stype, instrument, params, data_start=recent_start
+        )
+        recent_score = None
+        if "error" not in recent:
+            recent_score = compute_proxy_score(
+                recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
+            )
+
+        result.update({
+            "fresh_score": fresh_score,
+            "fresh_data_end": fresh["data_end"],
+            "fresh_net_profit": fresh["net_profit"],
+            "fresh_total_trades": fresh["total_trades"],
+            "fresh_win_rate": fresh["win_rate"],
+            "fresh_profit_factor": fresh["profit_factor"],
+            "fresh_max_drawdown": fresh["max_drawdown"],
+            "fresh_avg_trade": fresh["avg_trade"],
+            "fresh_data_start": fresh["data_start"],
+            "fresh_data_days": fresh["data_days"],
+            "forward_score": forward_score,
+            "recent_score": recent_score,
+        })
+        return result
+    except Exception as e:
+        result["error"] = str(e)
         return result
 
-    fresh_score = compute_proxy_score(
-        fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
-    )
 
-    # 2. FORWARD — from winner's discovery date forward (pure OOS)
-    forward = run_backtest_on_window(
-        stype, instrument, params, data_start=created_at
-    )
-    forward_score = None
-    if "error" not in forward:
-        forward_score = compute_proxy_score(
-            forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
-        )
-
-    # 3. RECENT — last 30 days
-    recent_start = datetime.now(tz=None).replace(tzinfo=None) - timedelta(days=30)
-    recent = run_backtest_on_window(
-        stype, instrument, params, data_start=recent_start
-    )
-    recent_score = None
-    if "error" not in recent:
-        recent_score = compute_proxy_score(
-            recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
-        )
-
-    now = datetime.now(tz=None).replace(tzinfo=None)
+def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
+    """Persist precomputed winner scores and return summary result data."""
+    wid = str(winner["id"])
+    now = computed["run_ts"]
 
     # Update winners table
     db.execute(text("""
@@ -308,15 +351,15 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
     """), {
         "wid": wid,
         "now": now,
-        "fresh_score": fresh_score,
-        "fresh_data_end": fresh["data_end"],
-        "fresh_net_profit": fresh["net_profit"],
-        "fresh_total_trades": fresh["total_trades"],
-        "fresh_win_rate": fresh["win_rate"],
-        "fresh_profit_factor": min(fresh["profit_factor"], 999.0),
-        "fresh_max_drawdown": fresh["max_drawdown"],
-        "forward_score": forward_score,
-        "recent_score": recent_score,
+        "fresh_score": computed["fresh_score"],
+        "fresh_data_end": computed["fresh_data_end"],
+        "fresh_net_profit": computed["fresh_net_profit"],
+        "fresh_total_trades": computed["fresh_total_trades"],
+        "fresh_win_rate": computed["fresh_win_rate"],
+        "fresh_profit_factor": min(computed["fresh_profit_factor"], 999.0),
+        "fresh_max_drawdown": computed["fresh_max_drawdown"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
     })
 
     # Append to history
@@ -333,31 +376,128 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
     """), {
         "winner_id": wid,
         "computed_at": now,
-        "fresh_score": fresh_score,
-        "forward_score": forward_score,
-        "recent_score": recent_score,
-        "net_profit": fresh["net_profit"],
-        "total_trades": fresh["total_trades"],
-        "win_rate": fresh["win_rate"],
-        "profit_factor": min(fresh["profit_factor"], 999.0),
-        "max_drawdown": fresh["max_drawdown"],
-        "avg_trade": fresh["avg_trade"],
-        "data_start": fresh["data_start"],
-        "data_end": fresh["data_end"],
-        "data_days": fresh["data_days"],
-        "trigger_type": trigger,
+        "fresh_score": computed["fresh_score"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
+        "net_profit": computed["fresh_net_profit"],
+        "total_trades": computed["fresh_total_trades"],
+        "win_rate": computed["fresh_win_rate"],
+        "profit_factor": min(computed["fresh_profit_factor"], 999.0),
+        "max_drawdown": computed["fresh_max_drawdown"],
+        "avg_trade": computed["fresh_avg_trade"],
+        "data_start": computed["fresh_data_start"],
+        "data_end": computed["fresh_data_end"],
+        "data_days": computed["fresh_data_days"],
+        "trigger_type": computed["trigger"],
     })
 
-    result.update({
-        "fresh_score": fresh_score,
-        "forward_score": forward_score,
-        "recent_score": recent_score,
-        "net_profit": fresh["net_profit"],
-        "total_trades": fresh["total_trades"],
-        "win_rate": fresh["win_rate"],
-        "data_end": fresh["data_end"],
-    })
-    return result
+    return {
+        "winner_id": computed["winner_id"],
+        "strategy_type": computed["strategy_type"],
+        "instrument": computed["instrument"],
+        "old_score": computed["old_score"],
+        "error": computed["error"],
+        "fresh_score": computed["fresh_score"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
+        "net_profit": computed["fresh_net_profit"],
+        "total_trades": computed["fresh_total_trades"],
+        "win_rate": computed["fresh_win_rate"],
+        "data_end": computed["fresh_data_end"],
+    }
+
+
+def _worker_error_result(winner: dict, trigger: str, run_ts: datetime, error: str) -> dict:
+    return {
+        "winner_id": str(winner["id"]),
+        "strategy_type": winner["strategy_type_id"],
+        "instrument": winner["instrument_id"],
+        "old_score": float(winner.get("apex_potential_score") or 0),
+        "error": error,
+        "trigger": trigger,
+        "run_ts": run_ts,
+    }
+
+
+def preload_bars(winners: list[dict]) -> None:
+    """PRD §4.4 shared bar pre-load. Load each distinct instrument's 1m bars ONCE
+    into DataLoader._global_cache (class-level) in the PARENT process, BEFORE the
+    fork. Fork workers then inherit the populated cache copy-on-write and hit it on
+    every get_data() — so they never read a parquet concurrently (the cause of the
+    --workers>1 hang). Backtests only READ bars, so the COW pages stay shared (one
+    copy of the cache across all workers, not one per worker).
+
+    Fail-soft: a symbol that fails to preload is logged and left to load on demand
+    in the worker (degrades to the old behavior for that one symbol, doesn't abort).
+    """
+    symbols = sorted({str(w["instrument_id"]).split(".")[0].upper() for w in winners})
+    loader = DataLoader()
+    loaded = 0
+    for sym in symbols:
+        try:
+            df = loader.get_data(sym)
+            if df is not None and not df.empty:
+                loaded += 1
+        except Exception as e:
+            print(f"  ⚠ preload {sym} failed ({e}) — worker will load on demand")
+    try:
+        mb = DataLoader.get_cache_stats().get("memory_mb", "?")
+    except Exception:
+        mb = "?"
+    print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+
+
+def compute_all_winner_scores(
+    winners: list[dict], trigger: str, run_ts: datetime, workers: int
+) -> list[dict]:
+    """Compute scores in INPUT ORDER, optionally across worker processes.
+
+    Resilient to worker death (money-path: these scores gate live promotion, so a
+    silently-dropped winner = stale score gating a real strategy):
+      - results are indexed by input position, so order is identical regardless of
+        worker count or completion order;
+      - a genuine per-winner compute crash in a worker is recorded as THAT winner's
+        error and not retried;
+      - if the POOL breaks (segfault/OOM → BrokenProcessPool), the not-yet-computed
+        winners are recomputed INLINE. compute_winner_scores is pure + deterministic
+        (run_ts pinned), so the inline result is identical to the worker result —
+        no winner is silently dropped or mass-mislabeled as an error because one
+        sibling OOM'd.
+    """
+    n = len(winners)
+    if workers <= 1:
+        return [compute_winner_scores(w, trigger, run_ts) for w in winners]
+
+    # Never oversubscribe the box (defensive; the orchestrator passes a sane N).
+    eff = max(1, min(workers, os.cpu_count() or 1))
+    compute_one = partial(compute_winner_scores, trigger=trigger, run_ts=run_ts)
+    results: list = [None] * n
+    mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+
+    try:
+        with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
+            fut_to_idx = {executor.submit(compute_one, w): i for i, w in enumerate(winners)}
+            for fut in as_completed(fut_to_idx):
+                i = fut_to_idx[fut]
+                try:
+                    results[i] = fut.result()
+                except BrokenProcessPool:
+                    break  # pool is dead — recompute the remainder inline below
+                except Exception as e:
+                    results[i] = _worker_error_result(winners[i], trigger, run_ts, f"worker: {e}")
+    except BrokenProcessPool:
+        pass  # fall through to inline recompute of anything unfinished
+
+    # No silent drop: any winner the pool did not finish is recomputed inline.
+    for i, w in enumerate(winners):
+        if results[i] is None:
+            try:
+                results[i] = compute_winner_scores(w, trigger, run_ts)
+            except Exception as e:
+                results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
+
+    assert all(r is not None for r in results), "compute_all_winner_scores: result gap"
+    return results
 
 
 def main():
@@ -369,7 +509,12 @@ def main():
     parser.add_argument("--trigger", type=str, default="manual",
                         choices=["weekly", "manual", "post_backfill", "pre_enable"])
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
+    parser.add_argument("--workers", type=int, default=1, help="Score compute worker processes")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+
+    run_ts = datetime.now(tz=None).replace(tzinfo=None)
 
     print("=" * 80)
     print(f"WINNER SCORE REFRESH — trigger={args.trigger}")
@@ -420,17 +565,34 @@ def main():
         if args.limit:
             winners = winners[:args.limit]
 
-        if not winners:
-            print("No winners found")
-            return
+    # ---- winners-query DB session is now CLOSED ----
+    if not winners:
+        print("No winners found")
+        return
 
-        print(f"\nProcessing {len(winners)} winner(s)...")
+    print(f"\nProcessing {len(winners)} winner(s)...")
 
-        results = []
-        errors = 0
-        degraded = []
-        critical_live = []
+    results = []
+    errors = 0
+    degraded = []
+    critical_live = []
 
+    # Parallel path: dispose the connection pool and pre-load bars BEFORE forking.
+    # dispose() closes pooled DB connections so no live fd/lock is inherited by the
+    # fork (clean fork); preload_bars fills DataLoader._global_cache so fork workers
+    # inherit a warm cache (COW) and never load a parquet concurrently — the §4.4
+    # fix for the --workers>1 hang. workers==1 stays fully sequential (no fork,
+    # no dispose/preload needed) and computes inline in the persist loop below.
+    computed_results = None
+    if args.workers > 1:
+        sync_engine.dispose()
+        preload_bars(winners)
+        computed_results = compute_all_winner_scores(
+            winners, args.trigger, run_ts, args.workers
+        )
+
+    # Second DB session: persist the computed scores.
+    with get_db() as db:
         for i, w in enumerate(winners, 1):
             wid_short = str(w["id"])[:8]
             stype = w["strategy_type_id"]
@@ -439,15 +601,21 @@ def main():
 
             print(f"\n[{i}/{len(winners)}] {wid_short} {stype} {instrument} (old={old:.1f})")
 
-            try:
-                r = refresh_winner(db, w, args.trigger)
-            except Exception as e:
-                print(f"  ERROR: {e}")
+            computed = (
+                computed_results[i - 1]
+                if computed_results is not None
+                else compute_winner_scores(w, args.trigger, run_ts)
+            )
+
+            if computed.get("error"):
+                print(f"  ERROR: {computed['error']}")
                 errors += 1
                 continue
 
-            if r.get("error"):
-                print(f"  ERROR: {r['error']}")
+            try:
+                r = persist_winner_scores(db, w, computed)
+            except Exception as e:
+                print(f"  ERROR: {e}")
                 errors += 1
                 continue
 
@@ -470,8 +638,16 @@ def main():
                 degraded.append({**r, "ratio": ratio})
                 print(f"  ⚠ DEGRADED: fresh/original={ratio*100:.0f}%")
 
-        # Commit all updates
-        db.commit()
+        # Commit all updates. A failed commit means ZERO scores persisted despite
+        # the per-winner "ok" prints above — make it LOUD (it gates live promotion)
+        # and re-raise so the caller (the #535 orchestrator) sees a non-zero exit
+        # and reports the job FAILED, instead of a green run that persisted nothing.
+        try:
+            db.commit()
+        except Exception as e:
+            print(f"  🚨 CRITICAL: winner-refresh commit FAILED — 0 of {len(results)} "
+                  f"winner score updates persisted: {e}")
+            raise
 
         # Check for critical live strategies (fresh_score below threshold)
         live_check = db.execute(text("""
