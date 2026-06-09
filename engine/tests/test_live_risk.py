@@ -315,11 +315,12 @@ class TestMaxDrawdownRealBalanceUnloaded:
         rm._backtest_faithful = faithful
         return rm
 
-    def test_funded_unloaded_balance_holds_not_disables(self, caplog):
+    def test_funded_unloaded_balance_soft_blocks_not_disables(self, caplog):
         # The exact 243 regression: phantom total_pnl (−3297) WOULD breach via the
         # legacy elif, but the seat IS a real account (has_real_account=True) whose
         # balance is not yet loaded (current_balance/high_water_mark None). Must
-        # allow + NOT disable + NOT emit the phantom disable marker.
+        # SOFT-BLOCK (False, distinct reason) + NOT persist-disable + NOT emit the
+        # phantom disable marker.
         caplog.set_level(logging.ERROR)
         rm = self._rm(faithful=False)
         ok, reason = rm.can_trade(
@@ -335,15 +336,16 @@ class TestMaxDrawdownRealBalanceUnloaded:
             historical_pnl=0.0,
             has_real_account=True,
         )
-        assert ok is True
-        assert reason == ""
-        # Harm of the bug is the PERSISTED disable — assert it never happened.
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        # The bug's harm is the PERSISTED disable — assert it never happened, so the
+        # seat auto-recovers the instant its balance loads.
         assert 243 not in rm._disabled_strategies
         assert "max_drawdown_hit_disabling" not in caplog.text
 
-    def test_funded_unloaded_soft_warning_logged(self, caplog):
+    def test_funded_unloaded_warning_logged(self, caplog):
         caplog.set_level(logging.WARNING)
-        ok, _ = self._rm(faithful=False).can_trade(
+        ok, reason = self._rm(faithful=False).can_trade(
             strategy_id=2431,
             current_position=0,
             daily_pnl=0.0,
@@ -356,11 +358,12 @@ class TestMaxDrawdownRealBalanceUnloaded:
             historical_pnl=0.0,
             has_real_account=True,
         )
-        assert ok is True
-        assert "max_drawdown_skipped_real_balance_unloaded" in caplog.text
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert "max_drawdown_real_balance_unloaded" in caplog.text
 
-    def test_repeated_calls_stay_allowed_and_undisabled(self):
-        # Idempotent soft-hold: calling many times in the gap never disables.
+    def test_repeated_calls_stay_blocked_and_undisabled(self):
+        # Idempotent soft-block: calling many times in the gap never disables.
         rm = self._rm(faithful=False)
         for _ in range(5):
             ok, reason = rm.can_trade(
@@ -376,9 +379,102 @@ class TestMaxDrawdownRealBalanceUnloaded:
                 historical_pnl=0.0,
                 has_real_account=True,
             )
-            assert ok is True
-            assert reason == ""
+            assert ok is False
+            assert reason == "max_drawdown_real_balance_unloaded"
         assert 2432 not in rm._disabled_strategies
+
+    def test_healthy_total_pnl_unloaded_still_soft_blocks(self):
+        # pr-test gap 1: the soft-block is unconditional on the in-memory total_pnl —
+        # even a HEALTHY (non-breaching) total_pnl is blocked while unmeasurable,
+        # because we cannot trust the in-memory value at all. Proves the branch is
+        # entered on the unloaded+real condition, not on the phantom magnitude.
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=2437,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-50.0,  # nowhere near -max_drawdown
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert 2437 not in rm._disabled_strategies
+
+    def test_partial_none_balance_soft_blocks(self):
+        # SFH LOW: use_real requires BOTH balance fields; a half-populated real seat
+        # (one None) cannot compute real_dd, so it must take the safe soft-block,
+        # never the phantom-disable path.
+        rm = self._rm(faithful=False)
+        ok, reason = rm.can_trade(
+            strategy_id=2438,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=None,  # partial — real_dd uncomputable
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert 2438 not in rm._disabled_strategies
+
+    def test_persistent_unloaded_escalates_once(self, caplog):
+        # HIGH-2 / SFH MEDIUM-2: a seat unmeasurable past the escalation threshold
+        # emits a ONE-SHOT ERROR alarm the operator monitors can grep.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm(faithful=False)
+        rm._unloaded_balance_escalate_seconds = 0.0  # escalate on first sight
+        for _ in range(3):
+            ok, reason = rm.can_trade(
+                strategy_id=2439,
+                current_position=0,
+                daily_pnl=0.0,
+                total_pnl=-3297.08,
+                max_positions=None,
+                daily_loss_limit=0.0,
+                max_drawdown=2000.0,
+                current_balance=None,
+                high_water_mark=None,
+                historical_pnl=0.0,
+                has_real_account=True,
+            )
+            assert ok is False
+        # Fires exactly once despite repeated unmeasurable cycles.
+        assert caplog.text.count("max_drawdown_real_balance_unloaded_persistent") == 1
+        assert 2439 in rm._unloaded_balance_escalated
+
+    def test_load_clears_unloaded_tracking(self):
+        # A seat that was unloaded, then loads, must forget its tracking so a LATER
+        # gap (next session open) escalates fresh rather than against a stale stamp.
+        rm = self._rm(faithful=False)
+        rm.can_trade(
+            strategy_id=2440, current_position=0, daily_pnl=0.0, total_pnl=-3297.08,
+            max_positions=None, daily_loss_limit=0.0, max_drawdown=2000.0,
+            current_balance=None, high_water_mark=None, historical_pnl=0.0,
+            has_real_account=True,
+        )
+        assert 2440 in rm._first_unloaded_balance_seen
+        # Balance loads, healthy real_dd → use_real path clears the tracking.
+        ok, reason = rm.can_trade(
+            strategy_id=2440, current_position=0, daily_pnl=0.0, total_pnl=-3297.08,
+            max_positions=None, daily_loss_limit=0.0, max_drawdown=2000.0,
+            current_balance=48919.38, high_water_mark=49876.46, historical_pnl=0.0,
+            real_balance_stale=False, has_real_account=True,
+        )
+        assert ok is True
+        assert reason == ""
+        assert 2440 not in rm._first_unloaded_balance_seen
+        assert 2440 not in rm._unloaded_balance_escalated
 
     def test_bench_unloaded_still_phantom_disables(self):
         # has_real_account defaults False (bench/SimRalph — no followers). The
@@ -445,7 +541,7 @@ class TestMaxDrawdownRealBalanceUnloaded:
         )
         assert ok is True
         assert reason == ""
-        assert "max_drawdown_skipped_real_balance_unloaded" not in caplog.text
+        assert "max_drawdown_real_balance_unloaded" not in caplog.text
 
     def test_loaded_balance_real_dd_breach_still_disables_with_flag(self):
         # The genuinely-losing real account (235-class) must STILL disable on the
@@ -469,6 +565,30 @@ class TestMaxDrawdownRealBalanceUnloaded:
         assert ok is False
         assert reason == "max_drawdown_circuit_breaker"
         assert 2436 in rm._disabled_strategies
+
+
+class TestHasRealAccountWiring:
+    """#550 — the executor derives `has_real_account=bool(strategy.follower_accounts)`.
+    follower_accounts is populated by a balance-INDEPENDENT SQL join, so it stays
+    truthy for a real seat even when real_balance is None. Pin the field contract
+    the derivation relies on: it must default to an empty list (never None), or a
+    truthiness regression silently reintroduces the #550 phantom-disable."""
+
+    def test_follower_accounts_field_defaults_to_list_not_none(self):
+        import dataclasses
+        from src.live.executor import LiveStrategy  # noqa: E402
+        f = next(
+            fld for fld in dataclasses.fields(LiveStrategy)
+            if fld.name == "follower_accounts"
+        )
+        # default_factory=list → the field is ALWAYS a list, so bool(...) is a safe
+        # has_real_account discriminant (empty=bench→False, populated=real→True).
+        assert f.default_factory is list
+
+    def test_bool_follower_accounts_discriminant(self):
+        # The exact derivation the executor uses, over the two real shapes.
+        assert bool([]) is False                 # bench/SimRalph → has_real_account False
+        assert bool(["APEX2573690000056"]) is True  # funded copy_master → True
 
 
 class TestComputeRealBalanceStale:
