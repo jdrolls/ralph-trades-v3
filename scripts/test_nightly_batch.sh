@@ -349,6 +349,39 @@ echo "S16: wrapper has no Telegram calls"
 grep -q "api.telegram.org" "$WRAPPER_SRC" && bad "wrapper references api.telegram.org" || ok "wrapper has no api.telegram.org"
 grep -q "send_telegram" "$WRAPPER_SRC" && bad "wrapper calls send_telegram" || ok "wrapper has no send_telegram"
 
+# S17 — PASS boundary: cat_f=0 classifies PASS (mutation guard — a FINDINGS-always
+# wrapper passed S13; this pins the other side of the boundary)
+echo "S17: clean audit classifies PASS"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+today="$(date -u +%Y-%m-%d)"
+[[ "$rc" == "0" ]] && ok "clean audit batch exits 0" || bad "expected exit 0, got $rc"
+grep -q "AUDIT_VERDICT: result=PASS cat_f=0 date=$today" "$REC_TG" && ok "PASS verdict surfaces for cat_f=0" || bad "PASS cat_f=0 verdict missing from telegram"
+rm -rf "$T"
+
+# S18 — JSONL append failure ESCALATES (the row is the PMC consumer's gate signal;
+# a swallowed failure = silent daily manual-fallback with the cause never named)
+echo "S18: JSONL append failure escalates loudly"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "append failure makes batch exit 1" || bad "expected exit 1 on append failure, got $rc"
+grep -q "❌ Post-market audit (deterministic) — FAILED" "$REC_TG" && ok "append failure surfaced as job failure" || bad "append failure not surfaced in summary"
+grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "ALARM token lands in batch log" || bad "ALARM token missing from batch log"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after append failure" || bad "engine restored $(count_engine_starts)x after append failure"
+rm -rf "$T"
+
+# S19 — producer→consumer summary contract pin: the JSONL summary arg must carry
+# cat_f=<digits> and artifact=<path> (the PMC skill Step -2 extraction patterns).
+# A summary-string reword would silently kill orchestrator mode daily.
+echo "S19: JSONL summary carries the consumer contract fields"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_CAT_F=2 run_batch ) >/dev/null 2>&1 || rc=$?
+args_line=$(grep "^post_market nightly-batch" "$T/audit-log-args.log" | tail -1)
+echo "$args_line" | grep -qE "cat_f=[0-9]+" && ok "summary carries cat_f=<digits>" || bad "summary missing cat_f=<digits>: '$args_line'"
+echo "$args_line" | grep -qE "artifact=[^ ]+/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log" && ok "summary carries artifact=<date>.log path" || bad "summary missing artifact= path: '$args_line'"
+echo "$args_line" | grep -q "^post_market nightly-batch fail " && ok "findings day logs result=fail with source=nightly-batch" || bad "expected 'post_market nightly-batch fail' prefix: '$args_line'"
+rm -rf "$T"
+
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] && { echo "ALL PASS"; exit 0; } || { echo "FAILURES PRESENT"; exit 1; }
