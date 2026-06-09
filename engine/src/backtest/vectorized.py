@@ -405,14 +405,22 @@ class VectorizedBacktester:
 
             hours = times_et.hour.values
             minutes = times_et.minute.values
-            dates = times_et.strftime("%Y-%m-%d").values
+            # #538: integer YYYYMMDD day-codes instead of per-row strftime. The
+            # strftime fallback costs ~260s on a 1.2M-row tz-aware index under
+            # pandas 3.0 (year/month/day are C-level accessors → ~2000x faster,
+            # byte-identical). Only used to match the HOLIDAY_EARLY_CLOSES keys.
+            date_codes = (
+                times_et.year.values * 10000
+                + times_et.month.values * 100
+                + times_et.day.values
+            )
 
             is_session_close_arr = (hours > SESSION_CLOSE_HOUR) | (
                 (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
             )
 
             for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
-                mask = dates == date_str
+                mask = date_codes == int(date_str.replace("-", ""))
                 if mask.any():
                     is_session_close_arr[mask] = (hours[mask] > close_h) | (
                         (hours[mask] == close_h) & (minutes[mask] >= close_m)
@@ -582,14 +590,20 @@ class VectorizedBacktesterLegacy:
 
         hours = times_et.hour.values
         minutes = times_et.minute.values
-        dates = times_et.strftime("%Y-%m-%d").values
+        # #538: integer YYYYMMDD day-codes instead of per-row strftime (see the
+        # VectorizedBacktester.run note above — same pandas-3.0 strftime trap).
+        date_codes = (
+            times_et.year.values * 10000
+            + times_et.month.values * 100
+            + times_et.day.values
+        )
 
         is_session_close_arr = (hours > SESSION_CLOSE_HOUR) | (
             (hours == SESSION_CLOSE_HOUR) & (minutes >= SESSION_CLOSE_MINUTE)
         )
 
         for date_str, (close_h, close_m) in HOLIDAY_EARLY_CLOSES.items():
-            mask = dates == date_str
+            mask = date_codes == int(date_str.replace("-", ""))
             if mask.any():
                 is_session_close_arr[mask] = (hours[mask] > close_h) | (
                     (hours[mask] == close_h) & (minutes[mask] >= close_m)
