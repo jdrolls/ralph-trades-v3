@@ -30,15 +30,18 @@ import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 
-# Worker-pool start method. MUST be "spawn" (not the Linux default "fork"): this
-# script's parent is multi-threaded (SQLAlchemy pool, requests), and fork() in a
-# multi-threaded process can DEADLOCK the workers (a child inherits a held lock and
-# blocks forever). Observed on dora 2026-06-09: a --workers 8 fork run hung at 4%
-# CPU until the job timeout killed it, zero winners scored. "spawn" starts clean
-# Python processes (no inherited locks) — slightly slower startup, deadlock-free.
-# Module-level so the determinism test can force "fork" to inherit its monkeypatched
-# fake backtest (determinism is a property of the pure compute fn, not the start method).
-_MP_START_METHOD = "spawn"
+# Worker-pool start method = "fork" by design (PRD §4.4): the parent pre-loads each
+# instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict) and
+# then forks, so workers INHERIT the populated cache copy-on-write and get cache
+# HITS — they never load a parquet. This is what makes --workers>1 viable: the
+# 2026-06-09 hang (4% CPU, 0 scored, under BOTH fork and spawn) was 8 workers each
+# loading the same multi-hundred-MB stitched parquets concurrently, NOT a fork
+# deadlock. spawn cannot inherit the cache (fresh process memory), so it would
+# re-load per worker and re-hang — fork + preload is the correct fit. Fork safety:
+# main() disposes the SQLAlchemy pool (sync_engine.dispose()) and does no threaded
+# work before forking, so no held lock / open fd is inherited. Module-level so the
+# determinism test can pin it (determinism is a property of the pure compute fn).
+_MP_START_METHOD = "fork"
 from datetime import datetime, timedelta, date
 from functools import partial
 from typing import Optional
@@ -49,7 +52,7 @@ import pandas as pd
 import numpy as np
 from sqlalchemy import text
 
-from src.database.connection import get_db
+from src.database.connection import get_db, sync_engine
 from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
@@ -416,6 +419,34 @@ def _worker_error_result(winner: dict, trigger: str, run_ts: datetime, error: st
     }
 
 
+def preload_bars(winners: list[dict]) -> None:
+    """PRD §4.4 shared bar pre-load. Load each distinct instrument's 1m bars ONCE
+    into DataLoader._global_cache (class-level) in the PARENT process, BEFORE the
+    fork. Fork workers then inherit the populated cache copy-on-write and hit it on
+    every get_data() — so they never read a parquet concurrently (the cause of the
+    --workers>1 hang). Backtests only READ bars, so the COW pages stay shared (one
+    copy of the cache across all workers, not one per worker).
+
+    Fail-soft: a symbol that fails to preload is logged and left to load on demand
+    in the worker (degrades to the old behavior for that one symbol, doesn't abort).
+    """
+    symbols = sorted({str(w["instrument_id"]).split(".")[0].upper() for w in winners})
+    loader = DataLoader()
+    loaded = 0
+    for sym in symbols:
+        try:
+            df = loader.get_data(sym)
+            if df is not None and not df.empty:
+                loaded += 1
+        except Exception as e:
+            print(f"  ⚠ preload {sym} failed ({e}) — worker will load on demand")
+    try:
+        mb = DataLoader.get_cache_stats().get("memory_mb", "?")
+    except Exception:
+        mb = "?"
+    print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+
+
 def compute_all_winner_scores(
     winners: list[dict], trigger: str, run_ts: datetime, workers: int
 ) -> list[dict]:
@@ -534,23 +565,34 @@ def main():
         if args.limit:
             winners = winners[:args.limit]
 
-        if not winners:
-            print("No winners found")
-            return
+    # ---- winners-query DB session is now CLOSED ----
+    if not winners:
+        print("No winners found")
+        return
 
-        print(f"\nProcessing {len(winners)} winner(s)...")
+    print(f"\nProcessing {len(winners)} winner(s)...")
 
-        results = []
-        errors = 0
-        degraded = []
-        critical_live = []
+    results = []
+    errors = 0
+    degraded = []
+    critical_live = []
 
-        computed_results = None
-        if args.workers > 1:
-            computed_results = compute_all_winner_scores(
-                winners, args.trigger, run_ts, args.workers
-            )
+    # Parallel path: dispose the connection pool and pre-load bars BEFORE forking.
+    # dispose() closes pooled DB connections so no live fd/lock is inherited by the
+    # fork (clean fork); preload_bars fills DataLoader._global_cache so fork workers
+    # inherit a warm cache (COW) and never load a parquet concurrently — the §4.4
+    # fix for the --workers>1 hang. workers==1 stays fully sequential (no fork,
+    # no dispose/preload needed) and computes inline in the persist loop below.
+    computed_results = None
+    if args.workers > 1:
+        sync_engine.dispose()
+        preload_bars(winners)
+        computed_results = compute_all_winner_scores(
+            winners, args.trigger, run_ts, args.workers
+        )
 
+    # Second DB session: persist the computed scores.
+    with get_db() as db:
         for i, w in enumerate(winners, 1):
             wid_short = str(w["id"])[:8]
             stype = w["strategy_type_id"]
