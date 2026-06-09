@@ -11,9 +11,21 @@ uncomputable/missing/NaT/non-finite mark, backtest error, or DB error -> DEFER
 live_strategies columns).
 """
 
-import sys, os, argparse, math
+import sys, os, argparse, math, multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, date, timedelta
+from functools import partial
 from typing import Optional
+
+# Worker-pool start method = "fork" by design: the parent pre-loads each
+# instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict)
+# and then forks, so workers inherit the populated cache copy-on-write and get
+# cache hits instead of concurrently loading the same parquets. Fork safety:
+# main() closes all DB sessions, disposes the SQLAlchemy pool, and does no
+# threaded work before forking, so no held lock / open fd is inherited.
+# Module-level so the determinism test can pin it.
+_MP_START_METHOD = "fork"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -645,6 +657,50 @@ def _defer_result(db, seat, args, reason, is_error_defer=False):
     }
 
 
+def _defer_result_dict(seat, reason, is_error_defer=False):
+    sid = _row_get(seat, "id")
+    current_status = _row_get(seat, "execution_status")
+    return {
+        "id": sid,
+        "current_status": current_status,
+        "status": "verifying",
+        "reason": reason,
+        "t0": 0,
+        "t1": 0,
+        "t2": 0,
+        "matched": 0,
+        "unmatched_bt": 0,
+        "unmatched_live": 0,
+        "coverage": 0.0,
+        "regimes": 0,
+        "pnl_gap": 0.0,
+        "is_error_defer": is_error_defer,
+    }
+
+
+def persist_seat_result(db, result, args) -> None:
+    sid = result["id"]
+    current_status = result.get("current_status")
+    if result["status"] == "verifying" and str(result.get("reason", "")).startswith("defer:"):
+        # If a prior write for this seat failed in the fresh persist session, clear the
+        # orphan partial before writing the clean defer state (issue #512), now without
+        # keeping a DB session open across compute.
+        if db is not None and not getattr(args, "dry_run", False):
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0,
+                 result["reason"], args.dry_run)
+        return
+
+    _persist(
+        db, sid, current_status, result["status"], result["t0"], result["t1"],
+        result["t2"], result["matched"], result["regimes"], result["pnl_gap"],
+        result["reason"], args.dry_run,
+    )
+
+
 def _normalize_time_series(series):
     import pandas as pd
     converted = pd.to_datetime(series, errors="coerce", utc=True)
@@ -714,7 +770,7 @@ def _params_from_seat(seat):
         return {}
 
 
-def verify_seat(db, seat, args, slippage_eta) -> dict:
+def compute_seat_verdict(seat, args, slippage_eta) -> dict:
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
     strategy_type_id = _row_get(seat, "strategy_type_id")
@@ -724,13 +780,8 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
     # size-agnostic (unit 1), so comparing live size to a literal 1 false-quarantines every
     # contract_size != 1 seat. The seat's intended count is _expected_contract_qty.
     expected_qty = _expected_contract_qty(_row_get(seat, "contract_size"))
-
-    window_start = date.today() - timedelta(days=args.window_days)
-    target_date = date.today()
-    # #530: never accrue across an identity-change boundary. Floor the rolling window at the
-    # seat's evidence epoch so a re-pointed winner re-accrues only from post-swap fills. This
-    # one reassignment flows into BOTH the live round-trip load and the backtest df filter below.
-    window_start = _effective_window_start(window_start, _row_get(seat, "execution_evidence_reset_at"))
+    window_start = _row_get(seat, "window_start")
+    target_date = _row_get(seat, "target_date")
 
     try:
         # Ground truth FIRST (issue #503). A seat whose live_positions carry no matched
@@ -744,12 +795,12 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         #       systemic error-defer alarm (is_error_defer defaults False here).
         # Seats that DO have matched fills proceed normally and still quarantine on real
         # per-trade T0 divergences ("a T0 never rides through").
-        live = _load_live_roundtrips(db, sid, window_start)
+        live = _row_get(seat, "live_roundtrips") or []
         if any(t.get("uncomputable") for t in live):
-            return _defer_result(db, seat, args, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
+            return _defer_result_dict(seat, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
         if not live:
-            return _defer_result(
-                db, seat, args,
+            return _defer_result_dict(
+                seat,
                 "defer: no matched nt_executions ground-truth fills in window — "
                 "fill-matching coverage gap, not an execution divergence",
             )
@@ -757,11 +808,11 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         ev = _import_edge_validate()
         bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
         if bt is None or bt.get("error"):
-            return _defer_result(db, seat, args, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
+            return _defer_result_dict(seat, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
 
         trades_df = bt.get("trades_df")
         if trades_df is None:
-            return _defer_result(db, seat, args, "defer: backtest returned no trades_df")
+            return _defer_result_dict(seat, "defer: backtest returned no trades_df")
 
         import pandas as pd
         df = trades_df.copy()
@@ -770,7 +821,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
 
         cfg = ev._get_instrument_config(instrument_id, slippage_eta)
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
-            return _defer_result(db, seat, args, "defer: missing instrument tick_size", True)
+            return _defer_result_dict(seat, "defer: missing instrument tick_size", True)
         tick_size = float(cfg["tick_size"])
 
         live_by_day = {}
@@ -783,7 +834,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             entry_time = row.get("EntryTime_norm")
             session_date = entry_time.date() if hasattr(entry_time, "date") else None
             if session_date is None:
-                return _defer_result(db, seat, args, "defer: backtest EntryTime could not be normalized", True)
+                return _defer_result_dict(seat, "defer: backtest EntryTime could not be normalized", True)
             action = "Buy" if row.get("Direction") == "Long" else "Sell"
             entry = {
                 "time": entry_time,
@@ -839,8 +890,8 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         # (>=1 scored session has real bars) proceeds normally.
         scored_sessions = [s for s in sessions if s.get("pairs")]
         if scored_sessions and not any(len(s.get("session_bars") or []) >= 2 for s in scored_sessions):
-            return _defer_result(
-                db, seat, args,
+            return _defer_result_dict(
+                seat,
                 "defer: regime bars unavailable for all scored sessions — data integrity, "
                 "not a fidelity verdict",
                 True,
@@ -849,7 +900,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         roll_intersected = bool(pma.detect_contract_roll_days(target_date, [instrument_id]))
         acc = accumulate_window(sessions, args.band_ticks, tick_size, args.timing_tol_secs, roll_intersected)
         if acc.get("error_defer"):
-            return _defer_result(db, seat, args, "defer: uncomputable matched trade tier", True)
+            return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
 
         status, reason = decide_execution_verdict(
             acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
@@ -858,12 +909,9 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             acc["coverage"], args.coverage_min,
             acc["unmatched_live"], args.unmatched_live_rate_max,
         )
-        _persist(
-            db, sid, current_status, status, acc["t0"], acc["t1"], acc["t2"],
-            acc["matched"], acc["regimes"], acc["pnl_gap"], reason, args.dry_run,
-        )
         return {
             "id": sid,
+            "current_status": current_status,
             "status": status,
             "reason": reason,
             "t0": acc["t0"],
@@ -878,7 +926,29 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
             "is_error_defer": False,
         }
     except Exception as exc:
-        return _defer_result(db, seat, args, f"defer: DB/orchestration error: {exc}", True)
+        return _defer_result_dict(seat, f"defer: DB/orchestration error: {exc}", True)
+
+
+def verify_seat(db, seat, args, slippage_eta) -> dict:
+    target_date = date.today()
+    window_start_base = target_date - timedelta(days=args.window_days)
+    window_start = _effective_window_start(window_start_base, _row_get(seat, "execution_evidence_reset_at"))
+    seat_dict = {
+        "id": _row_get(seat, "id"),
+        "execution_status": _row_get(seat, "execution_status"),
+        "winner_id": _row_get(seat, "winner_id"),
+        "contract_size": _row_get(seat, "contract_size"),
+        "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
+        "strategy_type_id": _row_get(seat, "strategy_type_id"),
+        "instrument_id": _row_get(seat, "instrument_id"),
+        "parameters": _row_get(seat, "parameters"),
+        "live_roundtrips": _load_live_roundtrips(db, _row_get(seat, "id"), window_start),
+        "window_start": window_start,
+        "target_date": target_date,
+    }
+    result = compute_seat_verdict(seat_dict, args, slippage_eta)
+    persist_seat_result(db, result, args)
+    return result
 
 
 def _load_seats(db, args):
@@ -931,6 +1001,128 @@ def _load_seats(db, args):
     ).fetchall()
 
 
+def _seat_to_dict(seat, db, window_start_base, target_date):
+    sid = _row_get(seat, "id")
+    window_start = _effective_window_start(
+        window_start_base, _row_get(seat, "execution_evidence_reset_at")
+    )
+    return {
+        "id": sid,
+        "execution_status": _row_get(seat, "execution_status"),
+        "winner_id": _row_get(seat, "winner_id"),
+        "contract_size": _row_get(seat, "contract_size"),
+        "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
+        "strategy_type_id": _row_get(seat, "strategy_type_id"),
+        "instrument_id": _row_get(seat, "instrument_id"),
+        "parameters": _row_get(seat, "parameters"),
+        "live_roundtrips": _load_live_roundtrips(db, sid, window_start),
+        "window_start": window_start,
+        "target_date": target_date,
+    }
+
+
+def _seat_error_defer(seat, error) -> dict:
+    return _defer_result_dict(seat, f"defer: compute exception: {error}", True)
+
+
+def preload_bars(seats: list[dict]) -> None:
+    """Load each distinct instrument once before fork so workers inherit the cache."""
+    from src.data.loader import DataLoader
+
+    symbols = sorted({str(s["instrument_id"]).split(".")[0].upper() for s in seats})
+    loader = DataLoader()
+    loaded = 0
+    for sym in symbols:
+        try:
+            df = loader.get_data(sym)
+            if df is not None and not df.empty:
+                loaded += 1
+        except Exception as e:
+            print(f"  ⚠ preload {sym} failed ({e}) — worker will load on demand")
+    try:
+        mb = DataLoader.get_cache_stats().get("memory_mb", "?")
+    except Exception:
+        mb = "?"
+    print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+    if symbols and loaded == 0:
+        print(f"ALARM: systemic execution verification preload failure — loaded 0/{len(symbols)} "
+              f"instruments; workers will cold-load concurrently")
+
+
+def _prepare_for_fork(seats: list[dict]) -> None:
+    from src.database.connection import sync_engine
+
+    sync_engine.dispose()
+    preload_bars(seats)
+
+
+def _compute_all_seat_verdicts_with_executor(seats: list[dict], args, slippage_eta, executor) -> list[dict]:
+    results: list = [None] * len(seats)
+    compute_one = partial(compute_seat_verdict, args=args, slippage_eta=slippage_eta)
+    pool_broke = False
+    try:
+        fut_to_idx = {}
+        for i, seat in enumerate(seats):
+            try:
+                fut_to_idx[executor.submit(compute_one, seat)] = i
+            except BrokenProcessPool:
+                pool_broke = True
+                break
+            except Exception as e:
+                results[i] = _seat_error_defer(seat, f"worker: {e}")
+        for fut in as_completed(fut_to_idx):
+            i = fut_to_idx[fut]
+            try:
+                results[i] = fut.result()
+            except BrokenProcessPool:
+                pool_broke = True
+                break
+            except Exception as e:
+                results[i] = _seat_error_defer(seats[i], f"worker: {e}")
+    except BrokenProcessPool:
+        pool_broke = True
+
+    if pool_broke:
+        print("ALARM: systemic execution verification worker pool broke (BrokenProcessPool) — affected seats recomputed inline")
+    for i, seat in enumerate(seats):
+        if results[i] is None:
+            try:
+                results[i] = compute_seat_verdict(seat, args, slippage_eta)
+            except Exception as e:
+                results[i] = _seat_error_defer(seat, f"inline-fallback: {e}")
+
+    assert all(r is not None for r in results), "compute_all_seat_verdicts: result gap"
+    return results
+
+
+def compute_all_seat_verdicts(seats: list[dict], args, slippage_eta, workers: int) -> list[dict]:
+    """Compute seat verdicts in INPUT ORDER, optionally across worker processes."""
+    if workers <= 1:
+        results = []
+        for seat in seats:
+            try:
+                results.append(compute_seat_verdict(seat, args, slippage_eta))
+            except Exception as e:
+                results.append(_seat_error_defer(seat, e))
+        return results
+
+    eff = max(1, min(workers, os.cpu_count() or 1))
+    mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+    try:
+        with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
+            return _compute_all_seat_verdicts_with_executor(seats, args, slippage_eta, executor)
+    except BrokenProcessPool:
+        print("ALARM: systemic execution verification worker pool broke (BrokenProcessPool) — affected seats recomputed inline")
+        results = []
+        for seat in seats:
+            try:
+                results.append(compute_seat_verdict(seat, args, slippage_eta))
+            except Exception as e:
+                results.append(_seat_error_defer(seat, f"inline-fallback: {e}"))
+        assert all(r is not None for r in results), "compute_all_seat_verdicts: result gap"
+        return results
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -953,7 +1145,15 @@ def _parse_args(argv=None):
                         help="max unmatched_live/(matched+unmatched_live) above which a seat DEFERS "
                              "— guards against overtrading bypassing the T0 check (issue #507)")
     parser.add_argument("--dry-run", action="store_true")
-    return parser.parse_args(argv)
+    parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
+    parser.add_argument("--chunk-size", type=int, default=10,
+                        help="Seats per compute/persist chunk")
+    args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.chunk_size < 1:
+        parser.error("--chunk-size must be >= 1")
+    return args
 
 
 def main(argv=None):
@@ -984,41 +1184,75 @@ def main(argv=None):
     # SIGTERM (or crash) mid-loop keeps the verdicts already committed. See issue #512.
     db = SyncSessionLocal()
     try:
-        seats = _load_seats(db, args)
-        total = len(seats)
+        seats_raw = _load_seats(db, args)
+        total = len(seats_raw)
         print(f"loaded {total} seat(s)")
-        for seat in seats:
-            result = verify_seat(db, seat, args, slippage_eta)
-            results.append(result)
-            print(
-                f"seat {result['id']}: {result['status']} "
-                f"matched={result['matched']} t0={result['t0']} t1={result['t1']} "
-                f"t2={result['t2']} unmatched_bt={result.get('unmatched_bt', 0)} "
-                f"unmatched_live={result.get('unmatched_live', 0)} "
-                f"coverage={result.get('coverage', 0.0):.3f} "
-                f"regimes={result['regimes']} reason={result['reason']}"
-            )
-            # Commit per-seat so partial progress survives a mid-loop timeout / crash. Each
-            # verify_seat write goes through _persist's scoped single-row UPDATE(s), so a
-            # per-seat commit is atomic; a seat that never commits simply re-scores next run.
-            if not args.dry_run:
-                try:
-                    db.commit()
-                    result["committed"] = True
-                except Exception as exc:
-                    # A commit failure means THIS seat's verdict did NOT persist. Roll back so
-                    # the session is usable for the next seat, mark + count it, and escalate
-                    # below — a SWALLOWED commit failure must never let the run report a healthy
-                    # ✅ COMPLETED while persisting nothing on a real-money promotion gate.
-                    db.rollback()
-                    commit_failures += 1
-                    result["committed"] = False
-                    print(
-                        f"⚠ execution_verify: per-seat commit failed for seat {result['id']} "
-                        f"— rolled back, verdict NOT persisted, seat resumes next run: {exc}"
-                    )
+        target_date = date.today()
+        window_start_base = target_date - timedelta(days=args.window_days)
+        seats = [
+            _seat_to_dict(seat, db, window_start_base, target_date)
+            for seat in seats_raw
+        ]
     finally:
         db.close()
+
+    executor = None
+    if args.workers > 1 and seats:
+        # READ is complete and the owned session is closed. Dispose + preload before fork so
+        # workers inherit only clean DB state and the shared bar cache.
+        _prepare_for_fork(seats)
+        eff = max(1, min(args.workers, os.cpu_count() or 1))
+        mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+        import gc
+        gc.freeze()
+        executor = ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx)
+
+    try:
+        for offset in range(0, len(seats), args.chunk_size):
+            chunk = seats[offset: offset + args.chunk_size]
+            if executor is None:
+                chunk_results = compute_all_seat_verdicts(chunk, args, slippage_eta, 1)
+            else:
+                chunk_results = _compute_all_seat_verdicts_with_executor(
+                    chunk, args, slippage_eta, executor
+                )
+
+            # Compute is complete before this chunk's fresh persist session opens (#533).
+            # Per-seat commits inside the chunk preserve prior verdicts on timeout/crash.
+            persist_db = SyncSessionLocal()
+            try:
+                for result in chunk_results:
+                    results.append(result)
+                    if not args.dry_run:
+                        try:
+                            persist_seat_result(persist_db, result, args)
+                            persist_db.commit()
+                            result["committed"] = True
+                        except Exception as exc:
+                            # A persist/commit failure means THIS seat's verdict did NOT persist.
+                            # Roll back so the session is usable for the next seat, mark + count
+                            # it, and escalate below — a SWALLOWED failure must never let the run
+                            # report healthy while persisting nothing on a real-money promotion gate.
+                            persist_db.rollback()
+                            commit_failures += 1
+                            result["committed"] = False
+                            print(
+                                f"⚠ execution_verify: per-seat commit failed for seat {result['id']} "
+                                f"— rolled back, verdict NOT persisted, seat resumes next run: {exc}"
+                            )
+                    print(
+                        f"seat {result['id']}: {result['status']} "
+                        f"matched={result['matched']} t0={result['t0']} t1={result['t1']} "
+                        f"t2={result['t2']} unmatched_bt={result.get('unmatched_bt', 0)} "
+                        f"unmatched_live={result.get('unmatched_live', 0)} "
+                        f"coverage={result.get('coverage', 0.0):.3f} "
+                        f"regimes={result['regimes']} reason={result['reason']}"
+                    )
+            finally:
+                persist_db.close()
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
     total = len(results)
     # Count only verdicts that actually COMMITTED. A non-dry-run seat whose commit failed did
