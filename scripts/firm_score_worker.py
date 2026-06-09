@@ -389,6 +389,10 @@ def main():
             "data_end_ts": None,
             "per_pair_ms": 0,
             "elapsed_ms": 0,
+            # Per-winner scored/error tallies so the PERSIST phase can credit ONLY the
+            # winners that actually committed toward the durable telemetry totals (#541).
+            "n_scored": 0,
+            "n_errors": 0,
         }
         try:
             batch = score_winner_all_firms_batched(
@@ -398,6 +402,7 @@ def main():
             print(f"  BATCH ERROR: {e}")
             errors += len(pairs)
             outcome["error"] = str(e)[:500]
+            outcome["n_errors"] = len(pairs)
             computed_outcomes.append(outcome)
             processed_winners += 1
             continue
@@ -427,11 +432,28 @@ def main():
                       f" pa_surv={result['pa_survival_rate']*100:.0f}%"
                       f" pa_score={result['pa_score']:.1f}{tag}")
 
+        # Mirror the global scored/errors tally per winner (missing-from-batch counts
+        # as an error, exactly like the loop above) so PERSIST can exclude rolled-back
+        # winners from the durable telemetry totals.
+        outcome["n_scored"] = sum(
+            1 for (firm, size) in pairs
+            if batch.get((firm, size), {"error": "missing from batch"}).get("error") is None
+        )
+        outcome["n_errors"] = len(pairs) - outcome["n_scored"]
+
         computed_outcomes.append(outcome)
         processed_winners += 1
         print(f"  ({elapsed_ms}ms total, {per_pair_ms}ms/slot)")
 
     finished_at = datetime.now()
+
+    # Durable counts: credit ONLY winners whose per-winner commit succeeds. A persist
+    # failure must NOT leave the cron reporting green with stale/missing firm scores —
+    # it increments persist_failures, which forces a loud alarm + non-zero exit below
+    # (silent-failure-hunter CRITICAL, graduated #512/#513 escalation pattern, #541).
+    committed_scored = 0
+    committed_errors = 0
+    persist_failures = 0
 
     if not args.dry_run:
         with get_db() as db:
@@ -457,7 +479,12 @@ def main():
                                     result, outcome["data_end_ts"], outcome["per_pair_ms"],
                                 )
                 except Exception as e:
-                    print(f"    upsert failed for {winner_id[:8]}: {e}")
+                    # SAVEPOINT rolled this winner back → it did NOT persist. Count it as a
+                    # persist failure and SKIP its commit (do not silently fall through to a
+                    # successful no-op commit, which would mask the loss).
+                    print(f"    🚨 upsert failed for {winner_id[:8]} — winner NOT persisted: {e}")
+                    persist_failures += 1
+                    continue
 
                 try:
                     db.commit()
@@ -468,10 +495,16 @@ def main():
                         db.rollback()
                     except Exception:
                         pass
+                    persist_failures += 1
                     continue
 
-            # Close telemetry row
-            remaining = max(total_needed - (scored + errors), 0)
+                # Only credit what actually committed toward durable telemetry totals.
+                committed_scored += outcome["n_scored"]
+                committed_errors += outcome["n_errors"]
+
+            # Close telemetry row with the PERSISTED counts (NOT the COMPUTE totals) so
+            # firm_score_runs never reports rolled-back winners as scored.
+            remaining = max(total_needed - (committed_scored + committed_errors), 0)
             if run_id:
                 db.execute(text("""
                     UPDATE firm_score_runs
@@ -480,12 +513,14 @@ def main():
                         time_budget_hit = :t
                     WHERE id = :id
                 """), {
-                    "f": finished_at, "s": scored, "e": errors,
+                    "f": finished_at, "s": committed_scored, "e": committed_errors,
                     "sk": skipped, "r": remaining, "t": time_budget_hit,
                     "id": run_id,
                 })
                 db.commit()
     else:
+        committed_scored = scored
+        committed_errors = errors
         remaining = max(total_needed - (scored + errors), 0)
 
     print()
@@ -496,10 +531,23 @@ def main():
     print(f"  Winners:         {processed_winners}/{len(winner_order)}")
     print(f"  Scored:          {scored}")
     print(f"  Errors:          {errors}")
+    if not args.dry_run:
+        print(f"  Persisted:       scored={committed_scored} errors={committed_errors}")
+        print(f"  Persist failures:{persist_failures}")
     print(f"  Time cap hit:    {time_budget_hit}")
     print(f"  Slots remaining: {remaining}")
     if args.dry_run:
         print("  (dry-run — no changes persisted)")
+
+    # Escalate: a persist failure means firm scores silently did NOT land while the run
+    # otherwise looks healthy. Surface it loudly and exit non-zero so the cron wrapper /
+    # systemd unit reports FAILED instead of green (the run-firm-score.sh wrapper exec's
+    # this script, so a non-zero exit propagates).
+    if persist_failures:
+        print(f"\n🚨 CRITICAL: firm_score_worker — {persist_failures} winner(s) FAILED to "
+              f"persist; firm scores NOT written. Investigate before trusting the "
+              f"leaderboard.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

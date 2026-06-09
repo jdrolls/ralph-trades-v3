@@ -149,3 +149,116 @@ def test_score_winner_all_firms_batched_signature_uses_preloaded_winner_row():
     args = [a.arg for a in fn.args.args]
     assert "winner_row" in args
     assert "db_session" not in args
+
+
+def test_persist_commit_failure_escalates_to_nonzero_exit(monkeypatch, capsys):
+    """Behavioural proof of the #541 escalation: a per-winner PERSIST commit failure must
+    NOT report green. It increments persist_failures, prints a 🚨 CRITICAL alarm, exits
+    non-zero (so run-firm-score.sh / systemd reports FAILED), and writes the PERSISTED
+    (committed) count to firm_score_runs — not the COMPUTE total (silent-failure-hunter
+    CRITICAL). Drives the real main() under shims (so the import helpers are exercised)."""
+    fsw = import_firm_score_worker_module()
+
+    monkeypatch.setattr(fsw, "ALL_FIRM_CONFIGS", {"apex": {50000: {}}})
+    monkeypatch.setattr(fsw, "get_firm_config", lambda firm, size: {})
+    monkeypatch.setattr(fsw, "latest_data_date", lambda: None)
+    monkeypatch.setattr(
+        fsw, "build_priority_queue",
+        lambda db, firms, sizes, data_end_date, shard=None: [("w1", "apex", 50000, 0)],
+    )
+    monkeypatch.setattr(
+        fsw, "score_winner_all_firms_batched",
+        lambda winner_id, pairs, winner_row: {
+            ("apex", 50000): {
+                "contract_compatible": True, "eval_pass_rate": 0.5, "eval_score": 50.0,
+                "pa_survival_rate": 0.4, "pa_avg_cycles": 1.0, "pa_avg_extracted": 100.0,
+                "pa_score": 50.0,
+            },
+            "__meta__": {"data_end_timestamp": None},
+        },
+    )
+    monkeypatch.setattr(fsw, "upsert_score", lambda *a, **k: None)
+
+    telemetry: dict = {}
+
+    class _Result:
+        def __init__(self, scalar_val=None, rows=None):
+            self._scalar, self._rows = scalar_val, rows or []
+
+        def scalar(self):
+            return self._scalar
+
+        def fetchall(self):
+            return self._rows
+
+    class _ReadDb:
+        def execute(self, sql, params=None):
+            s = str(sql)
+            if "INSERT INTO firm_score_runs" in s:
+                return _Result(scalar_val=7)
+            if "id = ANY" in s:
+                return _Result(rows=[("w1", "trend", "ES.v.0", {}, 80.0, "eval")])
+            return _Result()
+
+        def commit(self):
+            pass
+
+    class _Savepoint:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _PersistDb:
+        def __init__(self):
+            self.n_commits = 0
+
+        def begin_nested(self):
+            return _Savepoint()
+
+        def execute(self, sql, params=None):
+            telemetry.update(params or {})
+            return _Result()
+
+        def commit(self):
+            self.n_commits += 1
+            if self.n_commits == 1:  # per-winner commit fails; telemetry commit succeeds
+                raise RuntimeError("simulated commit failure")
+
+        def rollback(self):
+            pass
+
+    class _Ctx:
+        def __init__(self, db):
+            self.db = db
+
+        def __enter__(self):
+            return self.db
+
+        def __exit__(self, *a):
+            return False
+
+    sessions: list = []
+
+    def _fake_get_db():
+        db = _ReadDb() if not sessions else _PersistDb()
+        sessions.append(db)
+        return _Ctx(db)
+
+    monkeypatch.setattr(fsw, "get_db", _fake_get_db)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["firm_score_worker.py", "--firm", "apex", "--account-sizes", "50000"],
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        fsw.main()
+    assert exc.value.code == 1
+
+    out = capsys.readouterr().out
+    assert "🚨 CRITICAL: firm_score_worker" in out
+    assert "Persist failures:1" in out
+    # firm_score_runs telemetry records the PERSISTED count (0), not the COMPUTE total (1).
+    assert telemetry.get("s") == 0
+    assert telemetry.get("e") == 0
