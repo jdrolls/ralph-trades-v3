@@ -294,7 +294,12 @@ job_command() {
         exec-verify)      echo "bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
         edge-validate)    echo "bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
-        winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly";;
+        # --workers parallelizes the score compute (#535 Phase 2 / #538). Safe here:
+        # the batch pauses ralph-engine for its duration, so the cores are free, and
+        # the run lands in the post-close window (futures near the daily halt → the
+        # live executor is mostly idle). refresh_winner_scores caps eff at os.cpu_count
+        # and --workers 1 stays byte-identical. Override via WINNER_REFRESH_WORKERS.
+        winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
         *)                echo "";;
     esac
 }
