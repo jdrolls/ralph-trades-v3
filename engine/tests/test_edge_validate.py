@@ -313,6 +313,7 @@ class _Args:
         self.ci_seed = kw.get("ci_seed", 486)
         self.expectancy_bound_frac = kw.get("expectancy_bound_frac", 0.5)
         self.dry_run = kw.get("dry_run", False)
+        self.tp_optimistic_fill = kw.get("tp_optimistic_fill", False)
 
 
 def test_validate_winner_defers_on_null_boundary_no_write_when_dry():
@@ -359,6 +360,52 @@ def test_validate_winner_defers_on_bad_mark_never_passes(real_pandas, monkeypatc
     assert "fail-safe" in r["reason"]
     _, params = db.calls[0]
     assert params["s"] == "discovered" and params["va"] is None
+
+
+def test_compute_winner_verdict_passes_adverse_tp_fill_by_default(monkeypatch):
+    """#494: edge_validate's verdict path opts into the worst-case adverse-TP fill."""
+    captured = {}
+
+    def _capture(stype, instrument, params, eta, conservative_tp_fill=False):
+        captured["conservative_tp_fill"] = conservative_tp_fill
+        return {"error": "stop here"}  # short-circuit to DEFER
+
+    monkeypatch.setattr(ev, "run_full_backtest", _capture)
+    w = {"id": "wtp", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-01"}
+    ev.compute_winner_verdict(w, _Args(), 0.10)
+    assert captured["conservative_tp_fill"] is True
+
+
+def test_compute_winner_verdict_tp_optimistic_flag_reverts_to_legacy(monkeypatch):
+    """#494: --tp-optimistic-fill threads through as conservative_tp_fill=False."""
+    captured = {}
+
+    def _capture(stype, instrument, params, eta, conservative_tp_fill=False):
+        captured["conservative_tp_fill"] = conservative_tp_fill
+        return {"error": "stop here"}
+
+    monkeypatch.setattr(ev, "run_full_backtest", _capture)
+    w = {"id": "wtp2", "strategy_type_id": "orb", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-05-01"}
+    ev.compute_winner_verdict(w, _Args(tp_optimistic_fill=True), 0.10)
+    assert captured["conservative_tp_fill"] is False
+
+
+def test_get_instrument_config_threads_conservative_tp_fill(monkeypatch):
+    """#494: the flag lands in the backtester instrument config; defaults OFF."""
+    import types
+
+    fake_apex = types.SimpleNamespace(
+        INSTRUMENT_CONFIG={"ES": {"tick_value": 12.5, "point_value": 50.0, "fee": 4.0}}
+    )
+    fake_mod = types.SimpleNamespace(ApexPhaseSimulator=fake_apex)
+    monkeypatch.setitem(sys.modules, "src.core.apex", fake_mod)
+
+    cfg_off = ev._get_instrument_config("ES.v.0", 0.10)
+    cfg_on = ev._get_instrument_config("ES.v.0", 0.10, conservative_tp_fill=True)
+    assert cfg_off["conservative_tp_fill"] is False        # default OFF — shared callers safe
+    assert cfg_on["conservative_tp_fill"] is True
 
 
 def test_persist_raises_on_multi_row_update():

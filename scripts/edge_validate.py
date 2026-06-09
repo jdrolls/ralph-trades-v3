@@ -28,14 +28,18 @@ Verdict polarity:
                           OR an uncomputable discovery baseline (re-scores later; edge_status
                           is non-terminal).
 
-KNOWN LIMITATION (PRD §10 risk S8 — tracked as a follow-up, do NOT fix here): the shared
-`VectorizedBacktester` applies adverse slippage to entries / stop exits / session exits but
-fills take-profit exits at the exact target (no slippage). So this "conservative fill" is
-worst-case on the losing side but mildly optimistic on TP exits → OOS expectancy is a slight
-OVER-estimate of the true conservative edge. Making TP fills adverse re-prices the shared
-engine globally (PRD §5.3 / §9.4 mandate ZERO backtester change for this epic), so it is
-deferred to a scoped, flagged follow-up. Using the pessimistic tier (η=0.10) is still strictly
-more conservative than the weekly refresh's standard tier (η=0.05).
+CONSERVATIVE-TP FILL (PRD §10 risk S8 — issue #494, FIXED behind a flag): the shared
+`VectorizedBacktester` historically applied adverse slippage to entries / stop exits /
+session exits but filled take-profit exits at the exact target (no slippage), making the
+"conservative fill" worst-case on the losing side but mildly optimistic on TP exits → a
+slight OVER-estimate of the true conservative edge. edge_validate now opts into a symmetric
+worst-case fill via the `conservative_tp_fill` instrument-config flag (long TP fills at
+target*(1 - eta*vol), short at target*(1 + eta*vol)). The flag defaults OFF in the shared
+engine, so every OTHER backtest consumer (weekly refresh, execution_verify, discovery) is
+unchanged — no global re-pricing (PRD §5.3 / §9.4). Pass `--tp-optimistic-fill` (with
+`--dry-run`) to reproduce the legacy TP-optimistic verdicts for delta measurement. Using
+the pessimistic tier (η=0.10) remains strictly more conservative than the weekly refresh's
+standard tier (η=0.05).
 
 CAUSALITY ASSUMPTION: OOS trades are produced by running the strategy over full history and
 splitting by entry time (same data contract as scripts/refresh_winner_scores.py). This is
@@ -229,8 +233,14 @@ def _conservative_slippage_eta() -> float:
     return float(SLIPPAGE_TIERS["pessimistic"])
 
 
-def _get_instrument_config(symbol: str, slippage_eta: float) -> Optional[dict]:
-    """Backtester instrument config (mirrors refresh_winner_scores.py) with the conservative eta."""
+def _get_instrument_config(
+    symbol: str, slippage_eta: float, conservative_tp_fill: bool = False
+) -> Optional[dict]:
+    """Backtester instrument config (mirrors refresh_winner_scores.py) with the conservative eta.
+
+    conservative_tp_fill defaults False so the shared caller execution_verify.py
+    (which doesn't pass it) stays byte-identical (#494 S8).
+    """
     from src.core.apex import ApexPhaseSimulator  # type: ignore
 
     base = symbol.split(".")[0]
@@ -242,14 +252,25 @@ def _get_instrument_config(symbol: str, slippage_eta: float) -> Optional[dict]:
         "point_value": apex_cfg["point_value"],
         "fee": apex_cfg["fee"],
         "slippage_eta": slippage_eta,
+        "conservative_tp_fill": conservative_tp_fill,
     }
 
 
-def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict, slippage_eta: float) -> dict:
+def run_full_backtest(
+    strategy_type_id: str,
+    instrument_id: str,
+    params: dict,
+    slippage_eta: float,
+    conservative_tp_fill: bool = False,
+) -> dict:
     """Run ONE full-history backtest with conservative fill.
 
     Returns {"trades_df": DataFrame} (cols incl. EntryTime, Profit) or {"error": str}.
     Any failure path returns {"error": ...} so the caller fail-safes (DEFER), never passes.
+
+    conservative_tp_fill defaults False so the shared caller execution_verify.py
+    stays byte-identical; edge_validate's own verdict path passes True for the
+    worst-case (adverse-TP) fill (#494 S8).
     """
     import pandas as pd  # type: ignore
     from src.data.loader import DataLoader  # type: ignore
@@ -257,7 +278,7 @@ def run_full_backtest(strategy_type_id: str, instrument_id: str, params: dict, s
     from src.backtest.vectorized import VectorizedBacktester  # type: ignore
 
     symbol = instrument_id.split(".")[0]
-    inst_config = _get_instrument_config(symbol, slippage_eta)
+    inst_config = _get_instrument_config(symbol, slippage_eta, conservative_tp_fill)
     if not inst_config:
         return {"error": f"No instrument config for {symbol}"}
 
@@ -406,7 +427,12 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     if boundary is None:
         return _defer("defer: NULL discovery_data_end — cannot define OOS boundary")
 
-    bt = run_full_backtest(stype, instrument, params, slippage_eta)
+    # #494 (S8): edge_validate opts into the worst-case adverse-TP fill by default.
+    # --tp-optimistic-fill reverts to the legacy TP-optimistic fill — used ONLY to
+    # measure the validated-set delta, never as the edge-gate default.
+    tp_optimistic = bool(getattr(args, "tp_optimistic_fill", False))
+    conservative_tp_fill = not tp_optimistic
+    bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill)
     if "error" in bt:
         return _defer(f"defer: {bt['error']}", error=bt["error"])
 
@@ -535,12 +561,17 @@ def main():
     parser.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
     parser.add_argument("--expectancy-bound-frac", type=float, default=DEFAULT_EXPECTANCY_BOUND_FRAC)
     parser.add_argument("--dry-run", action="store_true", help="Compute verdicts but do NOT write to the DB")
+    parser.add_argument("--tp-optimistic-fill", action="store_true",
+                        help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
+                             "exits). For measuring the #494 validated-set delta ONLY — pair with "
+                             "--dry-run. Default is the worst-case adverse-TP fill.")
     args = parser.parse_args()
 
     slippage_eta = _conservative_slippage_eta()
+    tp_fill_mode = "TP-optimistic (legacy)" if args.tp_optimistic_fill else "adverse-TP (conservative)"
 
     print("=" * 80)
-    print(f"EDGE-VALIDATED ENGINE (#486) — conservative fill eta={slippage_eta}, "
+    print(f"EDGE-VALIDATED ENGINE (#486) — conservative fill eta={slippage_eta}, tp_fill={tp_fill_mode}, "
           f"min_oos_trades={max(HARD_MIN_OOS_TRADES, args.min_oos_trades)}, ci={args.ci_confidence}, "
           f"bound_frac={args.expectancy_bound_frac}{'  [DRY-RUN]' if args.dry_run else ''}")
     print("=" * 80)

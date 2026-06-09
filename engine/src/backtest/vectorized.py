@@ -98,6 +98,7 @@ def run_backtest_numba(
     point_value: float,
     fee: float,
     eta: float,
+    conservative_tp_fill: bool,
 ) -> Tuple[
     np.ndarray,  # entry_indices
     np.ndarray,  # exit_indices
@@ -124,6 +125,13 @@ def run_backtest_numba(
         signal_indices: Pre-filtered indices where signals exist (optimization!)
         tp_dist, sl_dist: Take profit / stop loss in price terms
         point_value, fee, eta: Instrument config
+        conservative_tp_fill: When True, apply adverse volatility slippage to
+            take-profit exits (worst-case fill) — long TP fills at
+            target*(1 - eta*vol), short TP at target*(1 + eta*vol). When False
+            (default for every existing caller), TP exits fill at the exact
+            target with no slippage, preserving prior behavior byte-for-byte.
+            See issue #494 (S8) — entries/stops/session exits already adverse;
+            this closes the TP-optimistic gap behind an explicit flag.
 
     Returns:
         Tuple of result arrays and trade count
@@ -218,7 +226,12 @@ def run_backtest_numba(
                 exit_reason = EXIT_SL
                 mae = sl_dist
             elif current_high >= target_price:
-                exit_price = target_price
+                if conservative_tp_fill:
+                    vol = volatility[i]
+                    impact = eta * vol
+                    exit_price = target_price * (1.0 - impact)
+                else:
+                    exit_price = target_price
                 exit_reason = EXIT_TP
                 mae = max(0.0, entry_price - current_low)
             elif is_session_close:
@@ -239,7 +252,12 @@ def run_backtest_numba(
                 exit_reason = EXIT_SL
                 mae = sl_dist
             elif current_low <= target_price:
-                exit_price = target_price
+                if conservative_tp_fill:
+                    vol = volatility[i]
+                    impact = eta * vol
+                    exit_price = target_price * (1.0 + impact)
+                else:
+                    exit_price = target_price
                 exit_reason = EXIT_TP
                 mae = max(0.0, current_high - entry_price)
             elif is_session_close:
@@ -338,6 +356,11 @@ class VectorizedBacktester:
         self.eta = instrument_config.get(
             "slippage_eta", 0.1
         )  # Volatility impact constant
+        # #494 (S8): adverse TP-exit slippage, OFF by default so every existing
+        # caller is byte-identical. Only edge_validate opts in (worst-case fill).
+        self.conservative_tp_fill = bool(
+            instrument_config.get("conservative_tp_fill", False)
+        )
 
         # V3.9: Performance timing (optional debug)
         self._last_timing = {}
@@ -462,6 +485,7 @@ class VectorizedBacktester:
             float(self.point_value),
             float(self.fee),
             float(self.eta),
+            bool(self.conservative_tp_fill),
         )
 
         t_numba = time.perf_counter()
@@ -547,6 +571,10 @@ class VectorizedBacktesterLegacy:
         self.point_value = instrument_config.get("point_value", 20.0)
         self.fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get("slippage_eta", 0.1)
+        # #494 (S8): mirror the primary engine's adverse-TP flag (OFF by default).
+        self.conservative_tp_fill = bool(
+            instrument_config.get("conservative_tp_fill", False)
+        )
 
     def run(
         self, data: pd.DataFrame, signals: pd.DataFrame, tp_ticks: int, sl_ticks: int
@@ -656,7 +684,12 @@ class VectorizedBacktesterLegacy:
                     exit_reason = "SL"
                     mae = sl_dist
                 elif current_high >= target_price:
-                    exit_price = target_price
+                    if self.conservative_tp_fill:
+                        vol = volatility[i]
+                        impact = self.eta * vol
+                        exit_price = target_price * (1 - impact)
+                    else:
+                        exit_price = target_price
                     exit_reason = "TP"
                     mae = max(0.0, entry_price - current_low)
                 elif is_session_close:
@@ -677,7 +710,12 @@ class VectorizedBacktesterLegacy:
                     exit_reason = "SL"
                     mae = sl_dist
                 elif current_low <= target_price:
-                    exit_price = target_price
+                    if self.conservative_tp_fill:
+                        vol = volatility[i]
+                        impact = self.eta * vol
+                        exit_price = target_price * (1 + impact)
+                    else:
+                        exit_price = target_price
                     exit_reason = "TP"
                     mae = max(0.0, current_high - entry_price)
                 elif is_session_close:
