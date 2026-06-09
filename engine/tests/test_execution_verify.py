@@ -962,16 +962,26 @@ def _install_main_stubs(monkeypatch, db, seat_ids, status="verifying"):
 
     monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
     monkeypatch.setattr(xv, "_load_seats", lambda _db, _args: [{"id": sid} for sid in seat_ids])
+    # #544: main() now READs seats into plain dicts up front (no DB in compute), computes via
+    # compute_all_seat_verdicts, and persists via persist_seat_result + per-seat commit. Stub
+    # each stage; the commit/rollback/escalation invariants under test are unchanged.
+    monkeypatch.setattr(
+        xv, "_seat_to_dict",
+        lambda seat, _db, _ws, _td: {"id": seat["id"]},
+    )
 
-    def _fake_verify(fake_db, seat, _args, _eta):
-        sid = seat["id"]
-        fake_db.last_seat = sid  # so _CommitCountingDB.commit() knows which seat
-        return {
-            "id": sid, "status": status, "matched": 0, "t0": 0, "t1": 0,
+    def _fake_compute_all(seats, _args, _eta, _workers):
+        return [{
+            "id": s["id"], "status": status, "matched": 0, "t0": 0, "t1": 0,
             "t2": 0, "regimes": 0, "reason": "stub",
-        }
+        } for s in seats]
 
-    monkeypatch.setattr(xv, "verify_seat", _fake_verify)
+    monkeypatch.setattr(xv, "compute_all_seat_verdicts", _fake_compute_all)
+
+    def _fake_persist(fake_db, result, _args):
+        fake_db.last_seat = result["id"]  # so _CommitCountingDB.commit() knows which seat
+
+    monkeypatch.setattr(xv, "persist_seat_result", _fake_persist)
 
 
 def test_main_commits_per_seat_not_once(monkeypatch):

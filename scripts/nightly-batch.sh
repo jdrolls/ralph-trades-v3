@@ -293,9 +293,13 @@ job_command() {
     case "$1" in
         ibkr-backfill)    echo "bash $SCRIPT_DIR/daily-ibkr-backfill.sh";;
         link-roundtrip)   echo "bash $SCRIPT_DIR/link-roundtrip-wrapper.sh";;
-        exec-verify)      echo "bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
+        # --workers parallelizes scorer compute. Safe here: the batch pauses ralph-engine
+        # so the cores are free and the run lands in the post-close window. The scorers
+        # cap eff at os.cpu_count and --workers 1 stays byte-identical; wrappers default
+        # to 1 OUTSIDE the batch.
+        exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
-        edge-validate)    echo "bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
+        edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
         # --workers parallelizes the score compute (#535 Phase 2 / #538). Safe here:
         # the batch pauses ralph-engine for its duration, so the cores are free, and
         # the run lands in the post-close window (futures near the daily halt → the

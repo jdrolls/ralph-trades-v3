@@ -66,8 +66,21 @@ import os
 import argparse
 import math
 import random
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime
+from functools import partial
 from typing import Optional
+
+# Worker-pool start method = "fork" by design: the parent pre-loads each
+# instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict)
+# and then forks, so workers inherit the populated cache copy-on-write and get
+# cache hits instead of concurrently loading the same parquets. Fork safety:
+# main() closes all DB sessions, disposes the SQLAlchemy pool, and does no
+# threaded work before forking, so no held lock / open fd is inherited.
+# Module-level so the determinism test can pin it.
+_MP_START_METHOD = "fork"
 
 # Conservative fill = the worst-case slippage tier. Kept as a literal fallback so the
 # decision/CI path never needs src.config (which would drag the engine venv into tests).
@@ -548,6 +561,118 @@ def _load_winners(db, args):
     return winners
 
 
+def _compute_error_defer(winner: dict, error) -> dict:
+    wid = str(winner["id"])
+    return {
+        "winner_id": wid,
+        "strategy_type": winner.get("strategy_type_id"),
+        "instrument": winner.get("instrument_id"),
+        "edge_status": "discovered",
+        "reason": f"defer: compute exception: {error}",
+        "oos_expectancy": None,
+        "oos_ci_low": None,
+        "oos_trade_count": None,
+        "error": str(error),
+        "is_error_defer": True,
+    }
+
+
+def preload_bars(winners: list[dict]) -> None:
+    """Load each distinct instrument once before fork so workers inherit the cache."""
+    from src.data.loader import DataLoader  # type: ignore
+
+    symbols = sorted({str(w["instrument_id"]).split(".")[0].upper() for w in winners})
+    loader = DataLoader()
+    loaded = 0
+    for sym in symbols:
+        try:
+            df = loader.get_data(sym)
+            if df is not None and not df.empty:
+                loaded += 1
+        except Exception as e:
+            print(f"  ⚠ preload {sym} failed ({e}) — worker will load on demand")
+    try:
+        mb = DataLoader.get_cache_stats().get("memory_mb", "?")
+    except Exception:
+        mb = "?"
+    print(f"  preloaded {loaded}/{len(symbols)} instruments into shared cache ({mb} MB)")
+
+
+def _prepare_for_fork(winners: list[dict]) -> None:
+    from src.database.connection import sync_engine  # type: ignore
+
+    sync_engine.dispose()
+    preload_bars(winners)
+
+
+def _compute_all_winner_verdicts_with_executor(
+    winners: list[dict], args, slippage_eta: float, executor
+) -> list[dict]:
+    n = len(winners)
+    results: list = [None] * n
+    compute_one = partial(compute_winner_verdict, args=args, slippage_eta=slippage_eta)
+
+    try:
+        fut_to_idx = {}
+        for i, w in enumerate(winners):
+            try:
+                fut_to_idx[executor.submit(compute_one, w)] = i
+            except BrokenProcessPool:
+                break
+            except Exception as e:
+                results[i] = _compute_error_defer(w, f"worker: {e}")
+        for fut in as_completed(fut_to_idx):
+            i = fut_to_idx[fut]
+            try:
+                results[i] = fut.result()
+            except BrokenProcessPool:
+                break
+            except Exception as e:
+                results[i] = _compute_error_defer(winners[i], f"worker: {e}")
+    except BrokenProcessPool:
+        pass
+
+    # No silent drop: any winner the pool did not finish is recomputed inline.
+    for i, w in enumerate(winners):
+        if results[i] is None:
+            try:
+                results[i] = compute_winner_verdict(w, args, slippage_eta)
+            except Exception as e:
+                results[i] = _compute_error_defer(w, f"inline-fallback: {e}")
+
+    assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
+    return results
+
+
+def compute_all_winner_verdicts(
+    winners: list[dict], args, slippage_eta: float, workers: int
+) -> list[dict]:
+    """Compute verdicts in INPUT ORDER, optionally across worker processes."""
+    if workers <= 1:
+        results = []
+        for w in winners:
+            try:
+                results.append(compute_winner_verdict(w, args, slippage_eta))
+            except Exception as e:
+                results.append(_compute_error_defer(w, e))
+        return results
+
+    eff = max(1, min(workers, os.cpu_count() or 1))
+    mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+    try:
+        with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
+            return _compute_all_winner_verdicts_with_executor(winners, args, slippage_eta, executor)
+    except BrokenProcessPool:
+        results = []
+        for w in winners:
+            try:
+                results.append(compute_winner_verdict(w, args, slippage_eta))
+            except Exception as e:
+                results.append(_compute_error_defer(w, f"inline-fallback: {e}"))
+        assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
+        return results
+
+
 def main():
     parser = argparse.ArgumentParser(description="Edge-validated engine — OOS backtest re-score (#486)")
     parser.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
@@ -561,11 +686,18 @@ def main():
     parser.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
     parser.add_argument("--expectancy-bound-frac", type=float, default=DEFAULT_EXPECTANCY_BOUND_FRAC)
     parser.add_argument("--dry-run", action="store_true", help="Compute verdicts but do NOT write to the DB")
+    parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
+    parser.add_argument("--chunk-size", type=int, default=50,
+                        help="Winners per compute/persist chunk")
     parser.add_argument("--tp-optimistic-fill", action="store_true",
                         help="Revert to the LEGACY TP-optimistic fill (no slippage on take-profit "
                              "exits). For measuring the #494 validated-set delta ONLY — pair with "
                              "--dry-run. Default is the worst-case adverse-TP fill.")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.chunk_size < 1:
+        parser.error("--chunk-size must be >= 1")
 
     slippage_eta = _conservative_slippage_eta()
     tp_fill_mode = "TP-optimistic (legacy)" if args.tp_optimistic_fill else "adverse-TP (conservative)"
@@ -591,68 +723,79 @@ def main():
     errors = 0
     error_defers = 0
     computed = []
+    executor = None
+    if args.workers > 1:
+        # READ is complete and the winners-query session is closed. Dispose + preload before
+        # fork so workers inherit only clean DB state and the shared bar cache.
+        _prepare_for_fork(winners)
+        eff = max(1, min(args.workers, os.cpu_count() or 1))
+        mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+        import gc
+        gc.freeze()
+        executor = ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx)
 
-    for i, w in enumerate(winners, 1):
-        wid = str(w["id"])
-        wid_short = wid[:8]
-        try:
-            r = compute_winner_verdict(w, args, slippage_eta)
-        except Exception as e:
-            print(f"[{i}/{len(winners)}] {wid_short} ERROR: {e}")
-            r = {
-                "winner_id": wid,
-                "strategy_type": w.get("strategy_type_id"),
-                "instrument": w.get("instrument_id"),
-                "edge_status": "discovered",
-                "reason": f"defer: compute exception: {e}",
-                "oos_expectancy": None,
-                "oos_ci_low": None,
-                "oos_trade_count": None,
-                "error": str(e),
-                "is_error_defer": True,
-            }
-            errors += 1
+    try:
+        for offset in range(0, len(winners), args.chunk_size):
+            chunk = winners[offset: offset + args.chunk_size]
+            if executor is None:
+                chunk_results = compute_all_winner_verdicts(chunk, args, slippage_eta, 1)
+            else:
+                chunk_results = _compute_all_winner_verdicts_with_executor(
+                    chunk, args, slippage_eta, executor
+                )
 
-        computed.append(r)
-        counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
-        if r.get("is_error_defer"):
-            error_defers += 1
-        exp = r["oos_expectancy"]
-        ci = r["oos_ci_low"]
-        exp_s = f"{exp:.3f}" if exp is not None else "—"
-        ci_s = f"{ci:.3f}" if ci is not None else "—"
-        stype = str(r.get("strategy_type") or "?")
-        instrument = str(r.get("instrument") or "?")
-        print(f"[{i}/{len(winners)}] {wid_short} {stype:>12} {instrument:<8} "
-              f"-> {r['edge_status']:<14} n={r['oos_trade_count']} exp={exp_s} ci_low={ci_s}")
-        print(f"            {r['reason']}")
-
-    if not args.dry_run:
-        with get_db() as db:
-            for r in computed:
-                try:
-                    # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
-                    # winner, keeping the shared transaction usable. Without it, one persist
-                    # error poisons the transaction ("current transaction is aborted, commands
-                    # ignored ...") so every later winner's execute also fails and the final
-                    # commit silently discards the good rows — a partial-loss footgun on data
-                    # that gates live promotion.
-                    with db.begin_nested():
-                        _persist(
-                            db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
-                            r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
-                        )
-                except Exception as e:
-                    print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
+            # Chunk boundaries depend only on input order + chunk size. Compute completes
+            # before this chunk's persist session opens (#533), so a timeout preserves all
+            # prior committed chunks.
+            for j, r in enumerate(chunk_results, 1):
+                i = offset + j
+                wid_short = str(r["winner_id"])[:8]
+                if r.get("is_error_defer") and str(r.get("reason", "")).startswith("defer: compute exception:"):
                     errors += 1
-                    continue
+                    print(f"[{i}/{len(winners)}] {wid_short} ERROR: {r.get('error')}")
+                computed.append(r)
+                counts[r["edge_status"]] = counts.get(r["edge_status"], 0) + 1
+                if r.get("is_error_defer"):
+                    error_defers += 1
+                exp = r["oos_expectancy"]
+                ci = r["oos_ci_low"]
+                exp_s = f"{exp:.3f}" if exp is not None else "—"
+                ci_s = f"{ci:.3f}" if ci is not None else "—"
+                stype = str(r.get("strategy_type") or "?")
+                instrument = str(r.get("instrument") or "?")
+                print(f"[{i}/{len(winners)}] {wid_short} {stype:>12} {instrument:<8} "
+                      f"-> {r['edge_status']:<14} n={r['oos_trade_count']} exp={exp_s} ci_low={ci_s}")
+                print(f"            {r['reason']}")
 
-            try:
-                db.commit()
-            except Exception as e:
-                print(f"  🚨 CRITICAL: edge_validate commit FAILED — 0 of {len(computed)} "
-                      f"verdicts persisted: {e}")
-                raise
+            if not args.dry_run:
+                with get_db() as db:
+                    for r in chunk_results:
+                        try:
+                            # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
+                            # winner, keeping the shared transaction usable. Without it, one persist
+                            # error poisons the transaction ("current transaction is aborted, commands
+                            # ignored ...") so every later winner's execute also fails and the final
+                            # commit silently discards the good rows — a partial-loss footgun on data
+                            # that gates live promotion.
+                            with db.begin_nested():
+                                _persist(
+                                    db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
+                                    r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
+                                )
+                        except Exception as e:
+                            print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
+                            errors += 1
+                            continue
+
+                    try:
+                        db.commit()
+                    except Exception as e:
+                        print(f"  🚨 CRITICAL: edge_validate commit FAILED — 0 of {len(chunk_results)} "
+                              f"verdicts in current chunk persisted: {e}")
+                        raise
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
     print("\n" + "=" * 80)
     print(f"SUMMARY{'  [DRY-RUN — no writes]' if args.dry_run else ''}")

@@ -107,7 +107,7 @@ RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
 
 EXIT_CODE=0
-timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" --workers "${EDGE_VALIDATE_WORKERS:-1}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
 # result Telegram fires — losing the COMPLETED/FAILED signal is the exact
 # silent-failure mode this wrapper exists to prevent.

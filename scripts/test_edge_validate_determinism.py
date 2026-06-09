@@ -1,0 +1,317 @@
+"""
+Determinism tests for edge_validate parallel scorer plumbing.
+
+Imports are shimmed so these tests do not need sqlalchemy, pandas, numpy, or the
+engine venv. The expensive pandas-dependent compute function is monkeypatched
+with a pure deterministic fake keyed by winner id.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import multiprocessing
+import sys
+import types
+from concurrent.futures import Future
+from concurrent.futures import ProcessPoolExecutor as RealProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+def _shim_key(k: str) -> bool:
+    return (
+        k == "sqlalchemy"
+        or k.startswith("sqlalchemy.")
+        or k == "src"
+        or k.startswith("src.")
+        or k == "edge_validate"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_modules():
+    before = {k: sys.modules[k] for k in list(sys.modules) if _shim_key(k)}
+    try:
+        yield
+    finally:
+        for k in [k for k in list(sys.modules) if _shim_key(k)]:
+            sys.modules.pop(k, None)
+        sys.modules.update(before)
+
+
+def install_import_shims() -> None:
+    sqlalchemy = types.ModuleType("sqlalchemy")
+    sqlalchemy.text = lambda sql: sql
+    sys.modules["sqlalchemy"] = sqlalchemy
+
+    src = types.ModuleType("src")
+    src.__path__ = []
+    sys.modules["src"] = src
+
+    database = types.ModuleType("src.database")
+    database.__path__ = []
+    sys.modules["src.database"] = database
+
+    connection = types.ModuleType("src.database.connection")
+    connection.get_db = lambda: None
+
+    class _FakeEngine:
+        def dispose(self):
+            return None
+
+    connection.sync_engine = _FakeEngine()
+    sys.modules["src.database.connection"] = connection
+
+    data = types.ModuleType("src.data")
+    data.__path__ = []
+    sys.modules["src.data"] = data
+
+    loader = types.ModuleType("src.data.loader")
+
+    class DataLoader:
+        pass
+
+    loader.DataLoader = DataLoader
+    sys.modules["src.data.loader"] = loader
+
+
+def import_edge_validate_module():
+    install_import_shims()
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    sys.modules.pop("edge_validate", None)
+    return importlib.import_module("edge_validate")
+
+
+class ForkProcessPoolExecutor(RealProcessPoolExecutor):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("mp_context", multiprocessing.get_context("fork"))
+        super().__init__(*args, **kwargs)
+
+
+def identity(value: int) -> int:
+    return value
+
+
+def fork_process_pool_available() -> bool:
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return False
+    try:
+        with ForkProcessPoolExecutor(max_workers=1) as executor:
+            return executor.submit(identity, 1).result(timeout=10) == 1
+    except (NotImplementedError, OSError, PermissionError):
+        return False
+
+
+class InlineExecutor:
+    def __init__(self, *args, **kwargs):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def submit(self, fn, *args):
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            future.set_exception(exc)
+        return future
+
+
+class BrokenPoolExecutor:
+    def __init__(self, *args, **kwargs):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def submit(self, fn, *args):
+        future: Future = Future()
+        future.set_exception(BrokenProcessPool("simulated worker death"))
+        return future
+
+
+class FakeDb:
+    def __init__(self, fail_commit_on: int | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.commit_count = 0
+        self.fail_commit_on = fail_commit_on
+        self.rowcount = 1
+
+    def execute(self, sql, params=None):
+        self.calls.append((str(sql), copy.deepcopy(params or {})))
+        return self
+
+    def commit(self) -> None:
+        self.commit_count += 1
+        if self.fail_commit_on == self.commit_count:
+            raise RuntimeError(f"commit {self.commit_count} failed")
+
+    def begin_nested(self):
+        class _CM:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, exc_type, exc, traceback):
+                return False
+
+        return _CM()
+
+
+def args():
+    return SimpleNamespace(dry_run=False)
+
+
+def synthetic_winners() -> list[dict]:
+    return [
+        {"id": "winner-001", "strategy_type_id": "trend", "instrument_id": "ES.v.0"},
+        {"id": "winner-002", "strategy_type_id": "mr", "instrument_id": "NQ.v.0"},
+        {"id": "winner-003", "strategy_type_id": "orb", "instrument_id": "CL.v.0"},
+        {"id": "winner-004", "strategy_type_id": "keltner", "instrument_id": "RTY.v.0"},
+        {"id": "winner-005", "strategy_type_id": "va", "instrument_id": "YM.v.0"},
+    ]
+
+
+def fake_winner_verdict(winner, args, slippage_eta):
+    wid = winner["id"]
+    if wid == "winner-003":
+        return {
+            "winner_id": wid,
+            "strategy_type": winner["strategy_type_id"],
+            "instrument": winner["instrument_id"],
+            "edge_status": "discovered",
+            "reason": "defer: synthetic uncomputable mark",
+            "oos_expectancy": None,
+            "oos_ci_low": None,
+            "oos_trade_count": None,
+            "error": "synthetic",
+            "is_error_defer": True,
+        }
+    idx = int(wid.rsplit("-", 1)[1])
+    return {
+        "winner_id": wid,
+        "strategy_type": winner["strategy_type_id"],
+        "instrument": winner["instrument_id"],
+        "edge_status": "edge_rejected" if idx % 2 else "discovered",
+        "reason": f"synthetic verdict {idx}",
+        "oos_expectancy": float(idx) / 10.0,
+        "oos_ci_low": -float(idx) / 100.0,
+        "oos_trade_count": 20 + idx,
+        "error": None,
+        "is_error_defer": False,
+    }
+
+
+def run_persist(edge_validate, winners, computed_results, chunk_size, fake_db):
+    for offset in range(0, len(winners), chunk_size):
+        chunk_results = computed_results[offset: offset + chunk_size]
+        for result in chunk_results:
+            with fake_db.begin_nested():
+                edge_validate._persist(
+                    fake_db,
+                    result["winner_id"],
+                    result["edge_status"],
+                    result["oos_expectancy"],
+                    result["oos_ci_low"],
+                    result["oos_trade_count"],
+                    dry_run=False,
+                )
+        fake_db.commit()
+    return fake_db.calls
+
+
+def test_worker_count_does_not_change_verdicts(monkeypatch):
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
+
+    winners = synthetic_winners()
+    one = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+    four = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 4)
+
+    assert one == four
+    assert [r["winner_id"] for r in four] == [w["id"] for w in winners]
+    assert four[2]["is_error_defer"] is True
+
+
+def test_persisted_writes_identical_across_workers_and_chunk_sizes(monkeypatch):
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
+
+    winners = synthetic_winners()
+    one = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+    four = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 4)
+
+    calls_one = run_persist(edge_validate, winners, one, 2, FakeDb())
+    calls_four = run_persist(edge_validate, winners, four, 2, FakeDb())
+    calls_large_chunk = run_persist(edge_validate, winners, four, 50, FakeDb())
+
+    assert calls_one == calls_four == calls_large_chunk
+    assert [params["wid"] for _sql, params in calls_one] == [w["id"] for w in winners]
+
+
+def test_chunk_kill_preserves_prior_chunks(monkeypatch):
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+
+    winners = synthetic_winners()
+    computed = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+    db = FakeDb(fail_commit_on=2)
+
+    with pytest.raises(RuntimeError, match="commit 2 failed"):
+        run_persist(edge_validate, winners, computed, 2, db)
+
+    assert db.commit_count == 2
+    assert [params["wid"] for _sql, params in db.calls[:2]] == ["winner-001", "winner-002"]
+    assert [params["wid"] for _sql, params in db.calls[2:4]] == ["winner-003", "winner-004"]
+    assert "winner-005" not in [params["wid"] for _sql, params in db.calls]
+
+
+def test_worker_exception_error_defers_one_winner(monkeypatch):
+    edge_validate = import_edge_validate_module()
+
+    def maybe_raise(winner, args, slippage_eta):
+        if winner["id"] == "winner-004":
+            raise RuntimeError("synthetic boom")
+        return fake_winner_verdict(winner, args, slippage_eta)
+
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", maybe_raise)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", InlineExecutor)
+
+    results = edge_validate.compute_all_winner_verdicts(synthetic_winners(), args(), 0.10, 4)
+    by_id = {result["winner_id"]: result for result in results}
+
+    assert by_id["winner-004"]["is_error_defer"] is True
+    assert by_id["winner-004"]["edge_status"] == "discovered"
+    assert by_id["winner-004"]["reason"].startswith(
+        ("defer: compute exception:", "defer: compute exception: worker:", "defer: compute exception: inline-fallback:")
+    )
+    assert by_id["winner-001"]["reason"] == "synthetic verdict 1"
+    assert by_id["winner-005"]["reason"] == "synthetic verdict 5"
+
+
+def test_broken_process_pool_falls_back_gap_free(monkeypatch):
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+
+    winners = synthetic_winners()
+    sequential = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", BrokenPoolExecutor)
+    broken = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 4)
+
+    assert len(broken) == len(winners)
+    assert all(result is not None for result in broken)
+    assert broken == sequential

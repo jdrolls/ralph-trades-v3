@@ -101,11 +101,28 @@ def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
     assert persist_block is not None, "no persist `with get_db()` block found in main()"
 
     calls = _call_names(persist_block)
-    for forbidden in ("run_full_backtest", "compute_winner_verdict", "validate_winner"):
+    for forbidden in (
+        "run_full_backtest",
+        "compute_winner_verdict",
+        "compute_all_winner_verdicts",
+        "_compute_all_winner_verdicts_with_executor",
+        "validate_winner",
+    ):
         assert forbidden not in calls, \
             f"{forbidden}() is called inside main()'s persist transaction — #541 leak reintroduced"
     assert "begin_nested" in calls, \
         "persist loop must wrap each winner in db.begin_nested() (SAVEPOINT)"
+
+    get_db_blocks = [
+        n for n in ast.walk(main_fn)
+        if isinstance(n, ast.With) and _is_get_db_with(n)
+    ]
+    assert get_db_blocks, "no `with get_db()` blocks found in main()"
+    for block in get_db_blocks:
+        block_calls = _call_names(block)
+        for forbidden in ("compute_all_winner_verdicts", "_compute_all_winner_verdicts_with_executor"):
+            assert forbidden not in block_calls, \
+                f"{forbidden}() is called inside a main() `with get_db()` block — #533 leak reintroduced"
 
 
 def test_score_winner_all_firms_batched_signature_uses_preloaded_winner_row():
