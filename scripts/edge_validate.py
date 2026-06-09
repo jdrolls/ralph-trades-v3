@@ -611,6 +611,7 @@ def _compute_all_winner_verdicts_with_executor(
     n = len(winners)
     results: list = [None] * n
     compute_one = partial(compute_winner_verdict, args=args, slippage_eta=slippage_eta)
+    pool_broke = False
 
     try:
         fut_to_idx = {}
@@ -618,6 +619,7 @@ def _compute_all_winner_verdicts_with_executor(
             try:
                 fut_to_idx[executor.submit(compute_one, w)] = i
             except BrokenProcessPool:
+                pool_broke = True
                 break
             except Exception as e:
                 results[i] = _compute_error_defer(w, f"worker: {e}")
@@ -626,13 +628,16 @@ def _compute_all_winner_verdicts_with_executor(
             try:
                 results[i] = fut.result()
             except BrokenProcessPool:
+                pool_broke = True
                 break
             except Exception as e:
                 results[i] = _compute_error_defer(winners[i], f"worker: {e}")
     except BrokenProcessPool:
-        pass
+        pool_broke = True
 
     # No silent drop: any winner the pool did not finish is recomputed inline.
+    if pool_broke:
+        print("🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners inline; later chunks degrade to single-process")
     for i, w in enumerate(winners):
         if results[i] is None:
             try:
@@ -663,6 +668,7 @@ def compute_all_winner_verdicts(
         with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
             return _compute_all_winner_verdicts_with_executor(winners, args, slippage_eta, executor)
     except BrokenProcessPool:
+        print("🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners inline; later chunks degrade to single-process")
         results = []
         for w in winners:
             try:

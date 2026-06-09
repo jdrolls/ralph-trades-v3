@@ -1056,12 +1056,14 @@ def _prepare_for_fork(seats: list[dict]) -> None:
 def _compute_all_seat_verdicts_with_executor(seats: list[dict], args, slippage_eta, executor) -> list[dict]:
     results: list = [None] * len(seats)
     compute_one = partial(compute_seat_verdict, args=args, slippage_eta=slippage_eta)
+    pool_broke = False
     try:
         fut_to_idx = {}
         for i, seat in enumerate(seats):
             try:
                 fut_to_idx[executor.submit(compute_one, seat)] = i
             except BrokenProcessPool:
+                pool_broke = True
                 break
             except Exception as e:
                 results[i] = _seat_error_defer(seat, f"worker: {e}")
@@ -1070,12 +1072,15 @@ def _compute_all_seat_verdicts_with_executor(seats: list[dict], args, slippage_e
             try:
                 results[i] = fut.result()
             except BrokenProcessPool:
+                pool_broke = True
                 break
             except Exception as e:
                 results[i] = _seat_error_defer(seats[i], f"worker: {e}")
     except BrokenProcessPool:
-        pass
+        pool_broke = True
 
+    if pool_broke:
+        print("ALARM: systemic execution verification worker pool broke (BrokenProcessPool) — affected seats recomputed inline")
     for i, seat in enumerate(seats):
         if results[i] is None:
             try:
@@ -1104,6 +1109,7 @@ def compute_all_seat_verdicts(seats: list[dict], args, slippage_eta, workers: in
         with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
             return _compute_all_seat_verdicts_with_executor(seats, args, slippage_eta, executor)
     except BrokenProcessPool:
+        print("ALARM: systemic execution verification worker pool broke (BrokenProcessPool) — affected seats recomputed inline")
         results = []
         for seat in seats:
             try:
