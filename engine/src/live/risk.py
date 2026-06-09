@@ -40,6 +40,19 @@ class RiskManager:
         self._global_daily_pnl: float = 0.0
         self._global_position_count: int = 0
         self._last_limit_log: dict[int, float] = {}  # strategy_id -> last log time
+        # #550: state for the "real balance not yet loaded" soft-BLOCK gate.
+        # _last_unloaded_balance_log throttles the recurring warning so the
+        # staleness gap does not spam the log every tick. _first_unloaded_balance_seen
+        # stamps when a seat FIRST became unmeasurable so we can escalate if it stays
+        # that way past _unloaded_balance_escalate_seconds (the balance feed only
+        # runs twice daily, so a NULL-balance eval / failing feed can sit unloaded
+        # for HOURS — that is operator-actionable, not a brief session-open blip).
+        # _unloaded_balance_escalated dedups the one-shot escalation. All three are
+        # cleared for a strategy the moment its real balance loads (use_real path).
+        self._last_unloaded_balance_log: dict[int, float] = {}  # strategy_id -> last log time
+        self._first_unloaded_balance_seen: dict[int, float] = {}  # strategy_id -> first-unloaded epoch
+        self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
+        self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
         # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
@@ -84,6 +97,7 @@ class RiskManager:
         real_balance_stale: Optional[bool] = None,
         contract_worst_case_loss: Optional[float] = None,
         real_balance_safety_buffer: float = 2.0,
+        has_real_account: bool = False,
     ) -> tuple[bool, str]:
         """Check if a strategy is allowed to trade.
 
@@ -121,6 +135,21 @@ class RiskManager:
         only passes None for bench rows (where this input is unused) — for a real
         account it always passes a definite bool and degrades unknown freshness
         to True (stale) rather than silently trusting it.
+
+        #550 (open-time staleness gap): when faithful mode is off and the seat
+        IS a real (funded/eval) account (`has_real_account=True`) but its
+        in-memory real-balance is NOT yet loaded (current_balance /
+        high_water_mark None — the session-open gap before the first balance
+        refresh, which can persist for HOURS since the feed runs twice daily),
+        the breaker SOFT-BLOCKS (returns False WITHOUT disabling) instead of
+        falling back to the phantom-prone in-memory effective_total. This neither
+        phantom-disables a real account we cannot measure (243, 2026-06-09) NOR
+        lets it trade unprotected in a window where the #476 breaker and #387
+        floor gate are both inert; the seat auto-recovers the instant its balance
+        loads. A seat unmeasurable past `_unloaded_balance_escalate_seconds`
+        emits a one-shot ERROR alarm. `has_real_account` defaults False, so every
+        existing caller (and bench/paper seats) keeps byte-identical behavior —
+        only a seat the executor knows copies to a live prop account opts in.
         """
         # Strategy has been emergency-disabled
         if strategy_id in self._disabled_strategies:
@@ -226,6 +255,9 @@ class RiskManager:
             and high_water_mark is not None
         )
         if use_real:
+            # #550: the balance loaded → forget any prior unloaded-gap tracking so
+            # a future gap escalates fresh.
+            self._clear_unloaded_tracking(strategy_id)
             real_dd = float(current_balance) - float(high_water_mark)
             if real_balance_stale is True:
                 breaker_value = min(real_dd, effective_total)
@@ -244,6 +276,60 @@ class RiskManager:
                 )
                 self.disable_strategy(strategy_id)
                 return False, "max_drawdown_circuit_breaker"
+        elif not self._backtest_faithful and has_real_account:
+            # #550: a real (funded/eval) seat whose in-memory real-balance is NOT
+            # yet populated (current_balance / high_water_mark are None — or, rarely,
+            # only one of the two). This is the session-open staleness gap before the
+            # executor's first real-balance refresh, and because the balance feed runs
+            # only twice daily it can persist for HOURS on a NULL-balance eval or a
+            # failing feed.
+            #
+            # We must NOT fall back to the phantom-prone in-memory effective_total
+            # here: that is exactly the #461/#473 gold .v.0 opening-mark phantom (243
+            # was emergency-disabled on a −3297 in-memory total_pnl one second after
+            # open while the real Apex account had ~$1,510 of room, 2026-06-09).
+            #
+            # SOFT-BLOCK (return False WITHOUT disable_strategy) — NOT allow, NOT
+            # phantom-disable:
+            #   • never persists a disable → the seat auto-recovers the moment its
+            #     balance loads and the real-dd path engages (no manual re-enable);
+            #   • never lets an UNMEASURABLE real account open new entries in the gap,
+            #     where BOTH the #476 breaker AND the #387 floor gate are inert (both
+            #     require a loaded balance) and only daily_loss_limit would remain
+            #     (which is $0 for Apex intraday-trail). Blocking entry for the gap is
+            #     strictly safer than trading an account that may already be past its
+            #     trailing floor.
+            # has_real_account is derived from a balance-INDEPENDENT signal
+            # (follower_accounts), so it stays True for 243 even when current_balance
+            # is None; status-blown accounts are excluded from that join and fall to
+            # the phantom-disable path below (correct — terminal accounts disable).
+            now = time.time()
+            first = self._first_unloaded_balance_seen.setdefault(strategy_id, now)
+            if (
+                now - first >= self._unloaded_balance_escalate_seconds
+                and strategy_id not in self._unloaded_balance_escalated
+            ):
+                # One-shot escalation: a real seat unmeasurable well past a normal
+                # load is an operator-actionable feed fault (greppable ALARM token
+                # the post-market / live-trading monitors surface).
+                log.error(
+                    "🚨 max_drawdown_real_balance_unloaded_persistent: strategy_id=%d "
+                    "unmeasurable_for=%.0fs — real balance never loaded; seat soft-blocked "
+                    "the whole gap. Check the balance-refresh pipeline.",
+                    strategy_id, now - first,
+                )
+                self._unloaded_balance_escalated.add(strategy_id)
+            else:
+                last = self._last_unloaded_balance_log.get(strategy_id, 0)
+                if now - last >= 300:  # Log at most once per 5 minutes
+                    log.warning(
+                        "max_drawdown_real_balance_unloaded: strategy_id=%d "
+                        "effective_total=%.2f max_drawdown=%s — real account balance not "
+                        "yet loaded; soft-blocking (NOT disabling) until it loads",
+                        strategy_id, effective_total, -max_drawdown,
+                    )
+                    self._last_unloaded_balance_log[strategy_id] = now
+            return False, "max_drawdown_real_balance_unloaded"
         elif effective_total <= -max_drawdown:
             log.error(
                 "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "
@@ -279,6 +365,14 @@ class RiskManager:
             return False, "global_daily_loss_limit"
 
         return True, ""
+
+    def _clear_unloaded_tracking(self, strategy_id: int) -> None:
+        """#550: forget a seat's unloaded-balance tracking once its real balance
+        loads, so a later fresh gap (e.g. the next session open) escalates from
+        scratch rather than against a stale first-seen timestamp."""
+        self._first_unloaded_balance_seen.pop(strategy_id, None)
+        self._unloaded_balance_escalated.discard(strategy_id)
+        self._last_unloaded_balance_log.pop(strategy_id, None)
 
     def disable_strategy(self, strategy_id: int) -> None:
         """Emergency-disable a strategy."""

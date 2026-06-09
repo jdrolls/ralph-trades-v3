@@ -7366,6 +7366,15 @@ class StrategyExecutor:
                         drawdown_type=strategy.real_drawdown_type,
                         real_balance_stale=_real_balance_stale,
                         contract_worst_case_loss=_contract_worst_case_loss,
+                        # #550: signal that this seat copies to at least one live
+                        # prop-firm account, derived from follower_accounts — which
+                        # is populated by a balance-INDEPENDENT join (any non-terminal
+                        # prop_farm row), so it stays True even during the session-open
+                        # gap where strategy.real_balance is still None. Lets the
+                        # breaker hold (soft-warn) instead of phantom-disabling a real
+                        # account whose balance is not yet loaded. Bench/SimRalph seats
+                        # have no followers → False → phantom-path behavior unchanged.
+                        has_real_account=bool(strategy.follower_accounts),
                     )
 
                     if not can_trade:
