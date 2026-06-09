@@ -238,8 +238,8 @@ def _get_instrument_config(
 ) -> Optional[dict]:
     """Backtester instrument config (mirrors refresh_winner_scores.py) with the conservative eta.
 
-    conservative_tp_fill defaults False so shared callers (execution_verify.py,
-    revalidate_winners.py) that don't pass it stay byte-identical (#494 S8).
+    conservative_tp_fill defaults False so the shared caller execution_verify.py
+    (which doesn't pass it) stays byte-identical (#494 S8).
     """
     from src.core.apex import ApexPhaseSimulator  # type: ignore
 
@@ -268,9 +268,9 @@ def run_full_backtest(
     Returns {"trades_df": DataFrame} (cols incl. EntryTime, Profit) or {"error": str}.
     Any failure path returns {"error": ...} so the caller fail-safes (DEFER), never passes.
 
-    conservative_tp_fill defaults False so shared callers (execution_verify.py,
-    revalidate_winners.py) stay byte-identical; edge_validate's own verdict path
-    passes True for the worst-case (adverse-TP) fill (#494 S8).
+    conservative_tp_fill defaults False so the shared caller execution_verify.py
+    stays byte-identical; edge_validate's own verdict path passes True for the
+    worst-case (adverse-TP) fill (#494 S8).
     """
     import pandas as pd  # type: ignore
     from src.data.loader import DataLoader  # type: ignore
@@ -430,7 +430,8 @@ def compute_winner_verdict(winner: dict, args, slippage_eta: float) -> dict:
     # #494 (S8): edge_validate opts into the worst-case adverse-TP fill by default.
     # --tp-optimistic-fill reverts to the legacy TP-optimistic fill — used ONLY to
     # measure the validated-set delta, never as the edge-gate default.
-    conservative_tp_fill = not getattr(args, "tp_optimistic_fill", False)
+    tp_optimistic = bool(getattr(args, "tp_optimistic_fill", False))
+    conservative_tp_fill = not tp_optimistic
     bt = run_full_backtest(stype, instrument, params, slippage_eta, conservative_tp_fill)
     if "error" in bt:
         return _defer(f"defer: {bt['error']}", error=bt["error"])

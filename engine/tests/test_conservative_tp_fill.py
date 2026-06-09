@@ -67,14 +67,16 @@ def _arrays(n: int):
     return opens, highs, lows, closes, is_sc, vol
 
 
-def _run(entry_long, entry_short, highs, lows, closes, conservative_tp_fill):
-    opens, _h, _l, _c, is_sc, vol = _arrays(len(highs))
+def _run(entry_long, entry_short, highs, lows, closes, conservative_tp_fill, is_sc=None):
+    opens, _h, _l, _c, default_sc, vol = _arrays(len(highs))
+    if is_sc is not None:
+        default_sc = np.asarray(is_sc, dtype=np.bool_)
     el = np.asarray(entry_long, dtype=np.bool_)
     es = np.asarray(entry_short, dtype=np.bool_)
     sig_idx = np.where(el | es)[0].astype(np.int64)
     return run_backtest_numba(
         opens, np.asarray(highs, dtype=np.float64), np.asarray(lows, dtype=np.float64),
-        np.asarray(closes, dtype=np.float64), el, es, is_sc, vol, sig_idx,
+        np.asarray(closes, dtype=np.float64), el, es, default_sc, vol, sig_idx,
         TP_DIST, SL_DIST, POINT_VALUE, FEE, ETA, conservative_tp_fill,
     )
 
@@ -157,6 +159,42 @@ def test_flag_touches_only_tp_sl_exit_unchanged():
     assert off[4][0] == on[4][0]            # exit_prices
     assert off[6][0] == on[6][0]            # profits
     assert off[7][0] == on[7][0]            # maes
+
+
+def test_session_close_exit_unchanged_by_flag():
+    """pr-test gap: a SESSION_CLOSE exit must be byte-identical ON vs OFF.
+
+    Same `(1±impact)` shape as the TP branch → the most plausible spot for a
+    future copy-paste regression. Long entry, no TP/SL, session-close at bar 1.
+    """
+    from src.backtest.vectorized import EXIT_SESSION_CLOSE
+    highs = [100.0, 100.5, 100.0, 100.0]      # < target 110.1 → no TP
+    lows = [100.0, 99.5, 100.0, 100.0]        # > stop 95.1 → no SL
+    closes = [100.0, 100.0, 100.0, 100.0]
+    sc = [False, True, False, False]          # session close at the in-position bar
+    off = _run([True, False, False, False], [False] * 4, highs, lows, closes, False, is_sc=sc)
+    on = _run([True, False, False, False], [False] * 4, highs, lows, closes, True, is_sc=sc)
+    assert off[8] == 1 and on[8] == 1
+    assert off[5][0] == EXIT_SESSION_CLOSE and on[5][0] == EXIT_SESSION_CLOSE
+    assert off[4][0] == on[4][0]              # exit_prices identical
+    assert off[6][0] == on[6][0]              # profits identical
+    assert off[7][0] == on[7][0]              # maes identical
+
+
+def test_data_end_exit_unchanged_by_flag():
+    """pr-test gap: a DATA_END exit (position open at final bar) is flag-invariant."""
+    from src.backtest.vectorized import EXIT_DATA_END
+    # No TP/SL/session for the whole frame → position rides to the end → DATA_END.
+    highs = [100.0, 100.5, 100.5, 100.5]      # < target → never TP
+    lows = [100.0, 99.5, 99.5, 99.5]          # > stop → never SL
+    closes = [100.0, 100.0, 100.0, 100.2]
+    off = _run([True, False, False, False], [False] * 4, highs, lows, closes, False)
+    on = _run([True, False, False, False], [False] * 4, highs, lows, closes, True)
+    assert off[8] == 1 and on[8] == 1
+    assert off[5][0] == EXIT_DATA_END and on[5][0] == EXIT_DATA_END
+    assert off[4][0] == on[4][0]              # exit_prices identical
+    assert off[6][0] == on[6][0]              # profits identical
+    assert off[7][0] == on[7][0]              # maes identical
 
 
 if __name__ == "__main__":
