@@ -690,11 +690,8 @@ def persist_seat_result(db, result, args) -> None:
                 db.rollback()
             except Exception:
                 pass
-        try:
-            _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0,
-                     result["reason"], args.dry_run)
-        except Exception as exc:
-            result["reason"] = f"{result['reason']}; persist error: {exc}"
+        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0,
+                 result["reason"], args.dry_run)
         return
 
     _persist(
