@@ -26,7 +26,8 @@ import os
 import argparse
 import json
 import requests
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta, date
 from functools import partial
 from typing import Optional
@@ -407,20 +408,53 @@ def _worker_error_result(winner: dict, trigger: str, run_ts: datetime, error: st
 def compute_all_winner_scores(
     winners: list[dict], trigger: str, run_ts: datetime, workers: int
 ) -> list[dict]:
-    """Compute scores in input order, optionally across worker processes."""
-    if workers == 1:
-        return [compute_winner_scores(winner, trigger, run_ts) for winner in winners]
+    """Compute scores in INPUT ORDER, optionally across worker processes.
 
+    Resilient to worker death (money-path: these scores gate live promotion, so a
+    silently-dropped winner = stale score gating a real strategy):
+      - results are indexed by input position, so order is identical regardless of
+        worker count or completion order;
+      - a genuine per-winner compute crash in a worker is recorded as THAT winner's
+        error and not retried;
+      - if the POOL breaks (segfault/OOM → BrokenProcessPool), the not-yet-computed
+        winners are recomputed INLINE. compute_winner_scores is pure + deterministic
+        (run_ts pinned), so the inline result is identical to the worker result —
+        no winner is silently dropped or mass-mislabeled as an error because one
+        sibling OOM'd.
+    """
+    n = len(winners)
+    if workers <= 1:
+        return [compute_winner_scores(w, trigger, run_ts) for w in winners]
+
+    # Never oversubscribe the box (defensive; the orchestrator passes a sane N).
+    eff = max(1, min(workers, os.cpu_count() or 1))
     compute_one = partial(compute_winner_scores, trigger=trigger, run_ts=run_ts)
-    with ProcessPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(compute_one, winner) for winner in winners]
-        computed = []
-        for winner, future in zip(winners, futures):
+    results: list = [None] * n
+
+    try:
+        with ProcessPoolExecutor(max_workers=eff) as executor:
+            fut_to_idx = {executor.submit(compute_one, w): i for i, w in enumerate(winners)}
+            for fut in as_completed(fut_to_idx):
+                i = fut_to_idx[fut]
+                try:
+                    results[i] = fut.result()
+                except BrokenProcessPool:
+                    break  # pool is dead — recompute the remainder inline below
+                except Exception as e:
+                    results[i] = _worker_error_result(winners[i], trigger, run_ts, f"worker: {e}")
+    except BrokenProcessPool:
+        pass  # fall through to inline recompute of anything unfinished
+
+    # No silent drop: any winner the pool did not finish is recomputed inline.
+    for i, w in enumerate(winners):
+        if results[i] is None:
             try:
-                computed.append(future.result())
+                results[i] = compute_winner_scores(w, trigger, run_ts)
             except Exception as e:
-                computed.append(_worker_error_result(winner, trigger, run_ts, f"worker: {e}"))
-        return computed
+                results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
+
+    assert all(r is not None for r in results), "compute_all_winner_scores: result gap"
+    return results
 
 
 def main():
@@ -550,8 +584,16 @@ def main():
                 degraded.append({**r, "ratio": ratio})
                 print(f"  ⚠ DEGRADED: fresh/original={ratio*100:.0f}%")
 
-        # Commit all updates
-        db.commit()
+        # Commit all updates. A failed commit means ZERO scores persisted despite
+        # the per-winner "ok" prints above — make it LOUD (it gates live promotion)
+        # and re-raise so the caller (the #535 orchestrator) sees a non-zero exit
+        # and reports the job FAILED, instead of a green run that persisted nothing.
+        try:
+            db.commit()
+        except Exception as e:
+            print(f"  🚨 CRITICAL: winner-refresh commit FAILED — 0 of {len(results)} "
+                  f"winner score updates persisted: {e}")
+            raise
 
         # Check for critical live strategies (fresh_score below threshold)
         live_check = db.execute(text("""

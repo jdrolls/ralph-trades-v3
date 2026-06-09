@@ -20,6 +20,8 @@ import multiprocessing
 import sys
 import types
 from concurrent.futures import ProcessPoolExecutor as RealProcessPoolExecutor
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -166,16 +168,10 @@ def fork_process_pool_available() -> bool:
         return False
 
 
-class InlineFuture:
-    def __init__(self, fn, *args):
-        self.fn = fn
-        self.args = args
-
-    def result(self):
-        return self.fn(*self.args)
-
-
 class InlineExecutor:
+    """Fallback executor for sandboxes without fork. Returns REAL resolved Futures
+    so the production `as_completed(...)` path works identically (no fake future)."""
+
     def __init__(self, *args, **kwargs):
         return None
 
@@ -186,7 +182,31 @@ class InlineExecutor:
         return False
 
     def submit(self, fn, *args):
-        return InlineFuture(fn, *args)
+        f: Future = Future()
+        try:
+            f.set_result(fn(*args))
+        except Exception as e:  # noqa: BLE001
+            f.set_exception(e)
+        return f
+
+
+class BrokenPoolExecutor:
+    """Simulates a pool that dies: every future resolves to BrokenProcessPool, so
+    the production code must recompute ALL winners inline (no silent drop)."""
+
+    def __init__(self, *args, **kwargs):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return False
+
+    def submit(self, fn, *args):
+        f: Future = Future()
+        f.set_exception(BrokenProcessPool("simulated worker death"))
+        return f
 
 
 def synthetic_winners() -> list[dict]:
@@ -261,3 +281,34 @@ def test_worker_count_does_not_change_persisted_payloads(monkeypatch):
         payload.get("now", payload.get("computed_at")) == RUN_TS
         for payload in sequential_payloads
     )
+
+
+def test_pool_break_recomputes_inline_deterministically(monkeypatch):
+    """If the worker pool dies (BrokenProcessPool), every winner is recomputed
+    inline and the persisted payloads are IDENTICAL to the all-sequential run —
+    one OOM'd worker can never silently drop or mass-error its siblings."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+
+    winners = synthetic_winners()
+    sequential_payloads = run_compute_persist_pipeline(refresh, winners, workers=1)
+
+    # Force the pool to die on every future; the fallback must fill all results.
+    monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
+    broken = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
+    assert len(broken) == len(winners)
+    assert all(r is not None for r in broken)
+    # winner-002 carries force_error → its inline recompute is a clean compute error
+    # (NOT a "worker:"/"inline-fallback:" infra error); the others compute normally.
+    assert broken[1].get("error") == "fresh: synthetic failure"
+    assert broken[0].get("error") is None and broken[2].get("error") is None
+
+    # And the end-to-end persisted payloads match the sequential run byte-for-byte.
+    db = FakeDb()
+    for winner, computed in zip(winners, broken):
+        if computed.get("error"):
+            continue
+        refresh.persist_winner_scores(db, winner, computed)
+    db.commit()
+    broken_payloads = [params for _sql, params in db.calls]
+    assert broken_payloads == sequential_payloads
