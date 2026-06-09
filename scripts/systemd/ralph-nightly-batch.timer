@@ -1,0 +1,16 @@
+[Unit]
+Description=Ralph nightly-batch orchestrator timer (issue #535) — fire 14:05 Mountain, right after RTH close
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/535
+
+[Timer]
+# 14:05 America/Denver = 5 min after the 14:00 MT (16:00 ET) equity-index RTH close.
+# DST-aware: systemd >= 252 honors a timezone suffix on OnCalendar, so this tracks
+# MST (UTC-7) / MDT (UTC-6) automatically — do NOT hardcode a fixed UTC hour (PRD §7).
+OnCalendar=Mon..Fri *-*-* 14:05:00 America/Denver
+# Catch up if the box was down at fire time (e.g. missed by a reboot window).
+Persistent=true
+# Tiny jitter to avoid a thundering-herd against other :05 timers.
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=Ralph nightly-batch orchestrator (issue #535) — pause engine, run heavy daily jobs in a clean window, always restart engine
+Documentation=https://github.com/jdrolls/ralph-trades-v3/issues/535
+# Run after the live executor is up; the batch coordinates around it (different tables).
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# Dash prefix = optional: the unit still starts if .env is absent (creds fail-safe).
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/nightly-batch.sh
+# Phase-1 (unparallelized, sequential) worst case is ~3 h (winner-refresh ~60 min +
+# exec-verify ~49 min + edge-validate ~40 min + backfill ~16 min). 4 h outer cap as a
+# safety net; on hitting it systemd sends SIGTERM → the wrapper's TERM trap restarts
+# the engine before exiting. Phase 2 parallelization drops this to ~15–20 min.
+TimeoutStartSec=14400
+# On a SIGTERM, give the wrapper's trap time to restore the engine before SIGKILL.
+TimeoutStopSec=120
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
