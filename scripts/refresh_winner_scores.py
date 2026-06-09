@@ -26,7 +26,9 @@ import os
 import argparse
 import json
 import requests
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, date
+from functools import partial
 from typing import Optional
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
@@ -239,8 +241,8 @@ def run_backtest_on_window(
     }
 
 
-def refresh_winner(db, winner: dict, trigger: str) -> dict:
-    """Compute fresh/forward/recent scores for a single winner and persist."""
+def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
+    """Compute fresh/forward/recent scores for a single winner."""
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
     instrument = winner["instrument_id"]
@@ -254,40 +256,66 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
         "instrument": instrument,
         "old_score": old_score,
         "error": None,
+        "trigger": trigger,
+        "run_ts": run_ts,
     }
 
-    # 1. FRESH — all available data
-    fresh = run_backtest_on_window(stype, instrument, params)
-    if "error" in fresh:
-        result["error"] = f"fresh: {fresh['error']}"
+    try:
+        # 1. FRESH — all available data
+        fresh = run_backtest_on_window(stype, instrument, params)
+        if "error" in fresh:
+            result["error"] = f"fresh: {fresh['error']}"
+            return result
+
+        fresh_score = compute_proxy_score(
+            fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
+        )
+
+        # 2. FORWARD — from winner's discovery date forward (pure OOS)
+        forward = run_backtest_on_window(
+            stype, instrument, params, data_start=created_at
+        )
+        forward_score = None
+        if "error" not in forward:
+            forward_score = compute_proxy_score(
+                forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
+            )
+
+        # 3. RECENT — last 30 days
+        recent_start = run_ts - timedelta(days=30)
+        recent = run_backtest_on_window(
+            stype, instrument, params, data_start=recent_start
+        )
+        recent_score = None
+        if "error" not in recent:
+            recent_score = compute_proxy_score(
+                recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
+            )
+
+        result.update({
+            "fresh_score": fresh_score,
+            "fresh_data_end": fresh["data_end"],
+            "fresh_net_profit": fresh["net_profit"],
+            "fresh_total_trades": fresh["total_trades"],
+            "fresh_win_rate": fresh["win_rate"],
+            "fresh_profit_factor": fresh["profit_factor"],
+            "fresh_max_drawdown": fresh["max_drawdown"],
+            "fresh_avg_trade": fresh["avg_trade"],
+            "fresh_data_start": fresh["data_start"],
+            "fresh_data_days": fresh["data_days"],
+            "forward_score": forward_score,
+            "recent_score": recent_score,
+        })
+        return result
+    except Exception as e:
+        result["error"] = str(e)
         return result
 
-    fresh_score = compute_proxy_score(
-        fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
-    )
 
-    # 2. FORWARD — from winner's discovery date forward (pure OOS)
-    forward = run_backtest_on_window(
-        stype, instrument, params, data_start=created_at
-    )
-    forward_score = None
-    if "error" not in forward:
-        forward_score = compute_proxy_score(
-            forward["net_profit"], forward["max_drawdown"], forward["total_trades"]
-        )
-
-    # 3. RECENT — last 30 days
-    recent_start = datetime.now(tz=None).replace(tzinfo=None) - timedelta(days=30)
-    recent = run_backtest_on_window(
-        stype, instrument, params, data_start=recent_start
-    )
-    recent_score = None
-    if "error" not in recent:
-        recent_score = compute_proxy_score(
-            recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
-        )
-
-    now = datetime.now(tz=None).replace(tzinfo=None)
+def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
+    """Persist precomputed winner scores and return summary result data."""
+    wid = str(winner["id"])
+    now = computed["run_ts"]
 
     # Update winners table
     db.execute(text("""
@@ -308,15 +336,15 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
     """), {
         "wid": wid,
         "now": now,
-        "fresh_score": fresh_score,
-        "fresh_data_end": fresh["data_end"],
-        "fresh_net_profit": fresh["net_profit"],
-        "fresh_total_trades": fresh["total_trades"],
-        "fresh_win_rate": fresh["win_rate"],
-        "fresh_profit_factor": min(fresh["profit_factor"], 999.0),
-        "fresh_max_drawdown": fresh["max_drawdown"],
-        "forward_score": forward_score,
-        "recent_score": recent_score,
+        "fresh_score": computed["fresh_score"],
+        "fresh_data_end": computed["fresh_data_end"],
+        "fresh_net_profit": computed["fresh_net_profit"],
+        "fresh_total_trades": computed["fresh_total_trades"],
+        "fresh_win_rate": computed["fresh_win_rate"],
+        "fresh_profit_factor": min(computed["fresh_profit_factor"], 999.0),
+        "fresh_max_drawdown": computed["fresh_max_drawdown"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
     })
 
     # Append to history
@@ -333,31 +361,66 @@ def refresh_winner(db, winner: dict, trigger: str) -> dict:
     """), {
         "winner_id": wid,
         "computed_at": now,
-        "fresh_score": fresh_score,
-        "forward_score": forward_score,
-        "recent_score": recent_score,
-        "net_profit": fresh["net_profit"],
-        "total_trades": fresh["total_trades"],
-        "win_rate": fresh["win_rate"],
-        "profit_factor": min(fresh["profit_factor"], 999.0),
-        "max_drawdown": fresh["max_drawdown"],
-        "avg_trade": fresh["avg_trade"],
-        "data_start": fresh["data_start"],
-        "data_end": fresh["data_end"],
-        "data_days": fresh["data_days"],
-        "trigger_type": trigger,
+        "fresh_score": computed["fresh_score"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
+        "net_profit": computed["fresh_net_profit"],
+        "total_trades": computed["fresh_total_trades"],
+        "win_rate": computed["fresh_win_rate"],
+        "profit_factor": min(computed["fresh_profit_factor"], 999.0),
+        "max_drawdown": computed["fresh_max_drawdown"],
+        "avg_trade": computed["fresh_avg_trade"],
+        "data_start": computed["fresh_data_start"],
+        "data_end": computed["fresh_data_end"],
+        "data_days": computed["fresh_data_days"],
+        "trigger_type": computed["trigger"],
     })
 
-    result.update({
-        "fresh_score": fresh_score,
-        "forward_score": forward_score,
-        "recent_score": recent_score,
-        "net_profit": fresh["net_profit"],
-        "total_trades": fresh["total_trades"],
-        "win_rate": fresh["win_rate"],
-        "data_end": fresh["data_end"],
-    })
-    return result
+    return {
+        "winner_id": computed["winner_id"],
+        "strategy_type": computed["strategy_type"],
+        "instrument": computed["instrument"],
+        "old_score": computed["old_score"],
+        "error": computed["error"],
+        "fresh_score": computed["fresh_score"],
+        "forward_score": computed["forward_score"],
+        "recent_score": computed["recent_score"],
+        "net_profit": computed["fresh_net_profit"],
+        "total_trades": computed["fresh_total_trades"],
+        "win_rate": computed["fresh_win_rate"],
+        "data_end": computed["fresh_data_end"],
+    }
+
+
+def _worker_error_result(winner: dict, trigger: str, run_ts: datetime, error: str) -> dict:
+    return {
+        "winner_id": str(winner["id"]),
+        "strategy_type": winner["strategy_type_id"],
+        "instrument": winner["instrument_id"],
+        "old_score": float(winner.get("apex_potential_score") or 0),
+        "error": error,
+        "trigger": trigger,
+        "run_ts": run_ts,
+    }
+
+
+def compute_all_winner_scores(
+    winners: list[dict], trigger: str, run_ts: datetime, workers: int
+) -> list[dict]:
+    """Compute scores in input order, optionally across worker processes."""
+    if workers == 1:
+        return [compute_winner_scores(winner, trigger, run_ts) for winner in winners]
+
+    compute_one = partial(compute_winner_scores, trigger=trigger, run_ts=run_ts)
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(compute_one, winner) for winner in winners]
+        computed = []
+        for winner, future in zip(winners, futures):
+            try:
+                computed.append(future.result())
+            except Exception as e:
+                computed.append(_worker_error_result(winner, trigger, run_ts, f"worker: {e}"))
+        return computed
 
 
 def main():
@@ -369,7 +432,12 @@ def main():
     parser.add_argument("--trigger", type=str, default="manual",
                         choices=["weekly", "manual", "post_backfill", "pre_enable"])
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram")
+    parser.add_argument("--workers", type=int, default=1, help="Score compute worker processes")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+
+    run_ts = datetime.now(tz=None).replace(tzinfo=None)
 
     print("=" * 80)
     print(f"WINNER SCORE REFRESH — trigger={args.trigger}")
@@ -431,6 +499,12 @@ def main():
         degraded = []
         critical_live = []
 
+        computed_results = None
+        if args.workers > 1:
+            computed_results = compute_all_winner_scores(
+                winners, args.trigger, run_ts, args.workers
+            )
+
         for i, w in enumerate(winners, 1):
             wid_short = str(w["id"])[:8]
             stype = w["strategy_type_id"]
@@ -439,15 +513,21 @@ def main():
 
             print(f"\n[{i}/{len(winners)}] {wid_short} {stype} {instrument} (old={old:.1f})")
 
-            try:
-                r = refresh_winner(db, w, args.trigger)
-            except Exception as e:
-                print(f"  ERROR: {e}")
+            computed = (
+                computed_results[i - 1]
+                if computed_results is not None
+                else compute_winner_scores(w, args.trigger, run_ts)
+            )
+
+            if computed.get("error"):
+                print(f"  ERROR: {computed['error']}")
                 errors += 1
                 continue
 
-            if r.get("error"):
-                print(f"  ERROR: {r['error']}")
+            try:
+                r = persist_winner_scores(db, w, computed)
+            except Exception as e:
+                print(f"  ERROR: {e}")
                 errors += 1
                 continue
 
