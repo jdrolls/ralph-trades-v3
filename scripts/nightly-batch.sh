@@ -262,7 +262,7 @@ pause_engine() {
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh"
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh post-market-audit"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {
@@ -273,6 +273,7 @@ job_label() {
         archetype-verify) echo "Archetype shadow fidelity";;
         edge-validate)    echo "Edge-validate P1 (OOS rescore)";;
         winner-refresh)   echo "Winner-score refresh";;
+        post-market-audit) echo "Post-market audit (deterministic)";;
         *)                echo "$1";;
     esac
 }
@@ -284,6 +285,7 @@ job_timeout() {
         archetype-verify) echo 600;;
         edge-validate)    echo 3600;;
         winner-refresh)   echo 5400;;
+        post-market-audit) echo 1800;;
         *)                echo 1800;;
     esac
 }
@@ -300,6 +302,7 @@ job_command() {
         # live executor is mostly idle). refresh_winner_scores caps eff at os.cpu_count
         # and --workers 1 stays byte-identical. Override via WINNER_REFRESH_WORKERS.
         winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
+        post-market-audit) echo "bash $SCRIPT_DIR/post-market-audit-wrapper.sh";;
         *)                echo "";;
     esac
 }
@@ -386,6 +389,29 @@ main() {
     done
 
     local total_dur=$(( $(date +%s) - batch_start ))
+
+    case " $JOBS " in
+        *" post-market-audit "*)
+            local verdict_file verdict_line escaped_verdict today_utc
+            verdict_file="$ENGINE_DIR/post_market_audit_verdict.txt"
+            verdict_line=""
+            escaped_verdict=""
+            today_utc="$(date -u +%Y-%m-%d)"
+            if [[ -f "$verdict_file" ]]; then
+                verdict_line=$(head -n 1 "$verdict_file" 2>/dev/null || true)
+            fi
+            if [[ -n "$verdict_line" && "$verdict_line" == *"date=${today_utc}"* ]]; then
+                escaped_verdict=$(printf '%s' "$verdict_line" | html_escape 2>/dev/null || true)
+                if [[ -n "$escaped_verdict" ]]; then
+                    summary="${summary}%0A${escaped_verdict}"
+                else
+                    summary="${summary}%0A❔ audit verdict unavailable"
+                fi
+            else
+                summary="${summary}%0A❔ audit verdict unavailable"
+            fi
+            ;;
+    esac
 
     # Report the batch result. The restore trap (EXIT) sends the ground-truth
     # engine-restored/DOWN message AFTER this, so we do NOT claim the engine is

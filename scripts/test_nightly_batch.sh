@@ -10,6 +10,7 @@
 #   S6 DRY_RUN                   S7 restore FAILS → loud CRITICAL alarm
 #   S8 window-guard skip (no-op) S9 systemd user-bus unreachable → fail-fast abort
 #   S10 pause can't stop engine → contention WARN (no silent run-against-live)
+#   S11 engine unit not loaded    S12-S16 post-market audit job/verdict cases
 #
 # Portable: macOS has no `timeout`/`flock` (Linux-only) — both stubbed, so this
 # runs on the Mac dev host AND on dora.
@@ -19,7 +20,9 @@ set -uo pipefail
 
 THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="$THIS_DIR/nightly-batch.sh"
+WRAPPER_SRC="$THIS_DIR/post-market-audit-wrapper.sh"
 [[ -f "$SRC" ]] || { echo "FATAL: $SRC not found"; exit 2; }
+[[ -f "$WRAPPER_SRC" ]] || { echo "FATAL: $WRAPPER_SRC not found"; exit 2; }
 
 PASS=0
 FAIL=0
@@ -31,6 +34,14 @@ make_sandbox() {
     T="$(mktemp -d)"
     mkdir -p "$T/scripts" "$T/engine" "$T/bin"
     cp "$SRC" "$T/scripts/nightly-batch.sh"
+    cp "$WRAPPER_SRC" "$T/scripts/post-market-audit-wrapper.sh"
+    chmod +x "$T/scripts/post-market-audit-wrapper.sh"
+
+    # The real wrapper writes verdicts under $HOME/live/ralph-trades-v3/engine,
+    # while nightly-batch reads $REPO_DIR/engine. Symlink them in the sandbox so
+    # the wrapper's real output path is exactly the file the batch surfaces.
+    mkdir -p "$T/live/ralph-trades-v3/logs"
+    ln -s "$T/engine" "$T/live/ralph-trades-v3/engine"
 
     REC_SYS="$T/systemctl.log"; : >"$REC_SYS"
     REC_TG="$T/telegram.log";   : >"$REC_TG"
@@ -114,6 +125,35 @@ echo "ran:winner-refresh" >> "$T/jobs.log"
 exit 0
 EOF
     chmod +x "$T/bin/py-stub"
+
+    cat >"$T/scripts/run_full_post_market_audit.sh" <<EOF
+#!/bin/bash
+echo "ran:post-market-audit" >> "$T/jobs.log"
+audit_date="\${1:-}"
+echo "post-market audit for \$audit_date"
+cat_f="\${STUB_AUDIT_CAT_F:-0}"
+i=0
+while [[ "\$i" -lt "\$cat_f" ]]; do
+  echo "CATEGORY F stub finding \$i"
+  i=\$((i + 1))
+done
+exit "\${STUB_AUDIT_RC:-0}"
+EOF
+    chmod +x "$T/scripts/run_full_post_market_audit.sh"
+
+    cat >"$T/scripts/log_audit_run.sh" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$T/audit-log-args.log"
+if [[ -n "\${STUB_LOG_VERDICT_LINE:-}" ]]; then
+  printf '%s\n' "\$STUB_LOG_VERDICT_LINE" > "$T/engine/post_market_audit_verdict.txt"
+fi
+if [[ "\${STUB_LOG_DELETE_VERDICT:-0}" == "1" ]]; then
+  rm -f "$T/engine/post_market_audit_verdict.txt"
+fi
+[[ "\${STUB_LOG_RC:-0}" != "0" ]] && exit "\$STUB_LOG_RC"
+exit 0
+EOF
+    chmod +x "$T/scripts/log_audit_run.sh"
 }
 
 # run the batch with the window-guard forced OPEN (weekday 17:00 ET) unless the
@@ -126,6 +166,7 @@ run_batch() {
     NIGHTLY_BATCH_LOCK="$T/batch.lock" \
     NIGHTLY_BATCH_ET_DOW="${NIGHTLY_BATCH_ET_DOW:-2}" \
     NIGHTLY_BATCH_ET_HHMM="${NIGHTLY_BATCH_ET_HHMM:-1700}" \
+    HOME="$T" \
     TELEGRAM_BOT_TOKEN="x" TELEGRAM_CHAT_ID="y" \
     bash "$T/scripts/nightly-batch.sh"
 }
@@ -184,6 +225,7 @@ NIGHTLY_BATCH_LOG="$T/engine/nightly_batch.log" \
 NIGHTLY_BATCH_LOCK="$T/batch.lock" \
 NIGHTLY_BATCH_ET_DOW="2" NIGHTLY_BATCH_ET_HHMM="1700" \
 TELEGRAM_BOT_TOKEN="x" TELEGRAM_CHAT_ID="y" \
+HOME="$T" \
 SLEEP_JOB="execution-verify-wrapper" NIGHTLY_BATCH_JOBS="exec-verify winner-refresh" \
 bash "$T/scripts/nightly-batch.sh" >/dev/null 2>&1 &
 bpid=$!
@@ -258,6 +300,86 @@ rc=0; ( STUB_ENGINE_NOT_LOADED=1 NIGHTLY_BATCH_JOBS="link-roundtrip" run_batch )
 [[ "$rc" == "2" ]] && ok "exit 2 when LoadState != loaded" || bad "expected exit 2, got $rc"
 [[ "$(count_engine_stops)" == "0" && "$(count_engine_starts)" == "0" ]] && ok "no engine state touched on not-loaded unit" || bad "engine touched despite not-loaded unit"
 grep -q "cannot manage" "$REC_TG" && ok "loud abort telegram fired (not-loaded)" || bad "no abort telegram on not-loaded"
+rm -rf "$T"
+
+# S12 — post-market-audit is the final default job and dispatches last
+echo "S12: post-market-audit default ordering"
+grep -q '^JOBS_DEFAULT=".* winner-refresh post-market-audit"$' "$SRC" && ok "JOBS_DEFAULT ends with post-market-audit" || bad "JOBS_DEFAULT does not end with post-market-audit"
+make_sandbox
+rc=0; ( run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "default batch with post-market-audit exits 0" || bad "expected exit 0, got $rc"
+last_job=$(tail -n 1 "$T/jobs.log" 2>/dev/null || true)
+[[ "$last_job" == "ran:post-market-audit" ]] && ok "post-market-audit dispatched last" || bad "last job was '${last_job:-<empty>}'"
+rm -rf "$T"
+
+# S13 — today's verdict line is surfaced in the COMPLETE telegram
+echo "S13: today's audit verdict surfaces"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_CAT_F=2 run_batch ) >/dev/null 2>&1 || rc=$?
+today="$(date -u +%Y-%m-%d)"
+[[ "$rc" == "0" ]] && ok "findings verdict does not fail batch" || bad "expected exit 0, got $rc"
+grep -q "AUDIT_VERDICT: result=FINDINGS cat_f=2 date=$today" "$REC_TG" && ok "today verdict appears in COMPLETE telegram" || bad "today verdict missing from COMPLETE telegram"
+rm -rf "$T"
+
+# S14 — stale or missing verdict is unavailable, never fatal
+echo "S14: unavailable verdict is fail-proof"
+make_sandbox
+stale_line="AUDIT_VERDICT: result=PASS cat_f=0 date=1970-01-01 artifact=/tmp/stale.log"
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_VERDICT_LINE="$stale_line" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "stale verdict leaves successful batch exit 0" || bad "expected exit 0 with stale verdict, got $rc"
+grep -q "audit verdict unavailable" "$REC_TG" && ok "stale verdict reported unavailable" || bad "stale verdict was not reported unavailable"
+rm -rf "$T"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_DELETE_VERDICT=1 run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "missing verdict leaves successful batch exit 0" || bad "expected exit 0 with missing verdict, got $rc"
+grep -q "audit verdict unavailable" "$REC_TG" && ok "missing verdict reported unavailable" || bad "missing verdict was not reported unavailable"
+rm -rf "$T"
+
+# S15 — audit rc != 0 marks job failed and still restores engine
+echo "S15: audit job failure"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "audit job failure makes batch exit 1" || bad "expected exit 1, got $rc"
+grep -q "❌ Post-market audit (deterministic) — FAILED (rc=7)" "$REC_TG" && ok "audit failure surfaced in summary" || bad "audit failure not surfaced in summary"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit failure" || bad "engine restored $(count_engine_starts)x after audit failure"
+rm -rf "$T"
+
+# S16 — wrapper has no Telegram surface
+echo "S16: wrapper has no Telegram calls"
+grep -q "api.telegram.org" "$WRAPPER_SRC" && bad "wrapper references api.telegram.org" || ok "wrapper has no api.telegram.org"
+grep -q "send_telegram" "$WRAPPER_SRC" && bad "wrapper calls send_telegram" || ok "wrapper has no send_telegram"
+
+# S17 — PASS boundary: cat_f=0 classifies PASS (mutation guard — a FINDINGS-always
+# wrapper passed S13; this pins the other side of the boundary)
+echo "S17: clean audit classifies PASS"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+today="$(date -u +%Y-%m-%d)"
+[[ "$rc" == "0" ]] && ok "clean audit batch exits 0" || bad "expected exit 0, got $rc"
+grep -q "AUDIT_VERDICT: result=PASS cat_f=0 date=$today" "$REC_TG" && ok "PASS verdict surfaces for cat_f=0" || bad "PASS cat_f=0 verdict missing from telegram"
+rm -rf "$T"
+
+# S18 — JSONL append failure ESCALATES (the row is the PMC consumer's gate signal;
+# a swallowed failure = silent daily manual-fallback with the cause never named)
+echo "S18: JSONL append failure escalates loudly"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "append failure makes batch exit 1" || bad "expected exit 1 on append failure, got $rc"
+grep -q "❌ Post-market audit (deterministic) — FAILED" "$REC_TG" && ok "append failure surfaced as job failure" || bad "append failure not surfaced in summary"
+grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "ALARM token lands in batch log" || bad "ALARM token missing from batch log"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after append failure" || bad "engine restored $(count_engine_starts)x after append failure"
+rm -rf "$T"
+
+# S19 — producer→consumer summary contract pin: the JSONL summary arg must carry
+# cat_f=<digits> and artifact=<path> (the PMC skill Step -2 extraction patterns).
+# A summary-string reword would silently kill orchestrator mode daily.
+echo "S19: JSONL summary carries the consumer contract fields"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_CAT_F=2 run_batch ) >/dev/null 2>&1 || rc=$?
+args_line=$(grep "^post_market nightly-batch" "$T/audit-log-args.log" | tail -1)
+echo "$args_line" | grep -qE "cat_f=[0-9]+" && ok "summary carries cat_f=<digits>" || bad "summary missing cat_f=<digits>: '$args_line'"
+echo "$args_line" | grep -qE "artifact=[^ ]+/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log" && ok "summary carries artifact=<date>.log path" || bad "summary missing artifact= path: '$args_line'"
+echo "$args_line" | grep -q "^post_market nightly-batch fail " && ok "findings day logs result=fail with source=nightly-batch" || bad "expected 'post_market nightly-batch fail' prefix: '$args_line'"
 rm -rf "$T"
 
 echo "═══════════════════════════════"
