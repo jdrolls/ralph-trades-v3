@@ -26,8 +26,19 @@ import os
 import argparse
 import json
 import requests
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
+
+# Worker-pool start method. MUST be "spawn" (not the Linux default "fork"): this
+# script's parent is multi-threaded (SQLAlchemy pool, requests), and fork() in a
+# multi-threaded process can DEADLOCK the workers (a child inherits a held lock and
+# blocks forever). Observed on dora 2026-06-09: a --workers 8 fork run hung at 4%
+# CPU until the job timeout killed it, zero winners scored. "spawn" starts clean
+# Python processes (no inherited locks) — slightly slower startup, deadlock-free.
+# Module-level so the determinism test can force "fork" to inherit its monkeypatched
+# fake backtest (determinism is a property of the pure compute fn, not the start method).
+_MP_START_METHOD = "spawn"
 from datetime import datetime, timedelta, date
 from functools import partial
 from typing import Optional
@@ -430,9 +441,10 @@ def compute_all_winner_scores(
     eff = max(1, min(workers, os.cpu_count() or 1))
     compute_one = partial(compute_winner_scores, trigger=trigger, run_ts=run_ts)
     results: list = [None] * n
+    mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
 
     try:
-        with ProcessPoolExecutor(max_workers=eff) as executor:
+        with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
             fut_to_idx = {executor.submit(compute_one, w): i for i, w in enumerate(winners)}
             for fut in as_completed(fut_to_idx):
                 i = fut_to_idx[fut]

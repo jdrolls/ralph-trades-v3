@@ -264,8 +264,14 @@ def run_compute_persist_pipeline(refresh, winners: list[dict], workers: int) -> 
 def test_worker_count_does_not_change_persisted_payloads(monkeypatch):
     refresh = import_refresh_module()
     monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
-    executor_cls = ForkProcessPoolExecutor if fork_process_pool_available() else InlineExecutor
-    monkeypatch.setattr(refresh, "ProcessPoolExecutor", executor_cls)
+    # Production uses "spawn" (deadlock-safe), but spawn re-imports the module fresh
+    # and would lose the monkeypatched fake. Force "fork" here so workers inherit the
+    # fake via the forked address space; determinism is a property of the pure compute
+    # fn, independent of start method. No-fork sandboxes fall back to an inline executor.
+    if fork_process_pool_available():
+        monkeypatch.setattr(refresh, "_MP_START_METHOD", "fork")
+    else:
+        monkeypatch.setattr(refresh, "ProcessPoolExecutor", InlineExecutor)
 
     winners = synthetic_winners()
     sequential_payloads = run_compute_persist_pipeline(refresh, winners, workers=1)
