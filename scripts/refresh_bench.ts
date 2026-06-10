@@ -400,6 +400,9 @@ interface DigestPayload {
   bypassCount: number;
   windowStart: string;
   rowErrors: string[];
+  // Issue #558 Phase 2 (SFH F1): the coverage section MUST reach the operator
+  // surface — the demand list is the edge_validate backlog-drain priority queue.
+  coverage?: CoverageSummarySection;
 }
 
 // Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
@@ -1392,7 +1395,7 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   const activity =
     payload.graduations.length + payload.retirements.length +
     payload.enrollments.length + payload.rotations.length +
-    payload.promotions.length;
+    payload.promotions.length + (payload.coverage?.picks_attempted ?? 0);
   if (activity === 0 && payload.rowErrors.length === 0) {
     return;
   }
@@ -1401,10 +1404,25 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   lines.push(`Window: ${payload.windowStart}`);
   lines.push(`Graduations: ${payload.graduations.length}`);
   lines.push(`Retirements: ${payload.retirements.length}`);
-  lines.push(`Enrollments: ${payload.enrollments.length}`);
+  // SFH F4: skipped results carry useful reasons but are NOT enrollments — count
+  // them separately so an all-skip night cannot render as success.
+  const enrolledN = payload.enrollments.filter((e) => e.status === 'enrolled').length;
+  const enrollSkipsN = payload.enrollments.length - enrolledN;
+  lines.push(`Enrollments: ${enrolledN}${enrollSkipsN > 0 ? ` (skips: ${enrollSkipsN})` : ''}`);
   lines.push(`Rotations: ${payload.rotations.length}`);
   lines.push(`Promotions: ${payload.promotions.length}`);
   lines.push(`Bypasses (last 7d): ${payload.bypassCount}`);
+  // SFH F1: coverage block — attempted-vs-enrolled divergence + top demand.
+  if (payload.coverage) {
+    const c = payload.coverage;
+    lines.push(`Coverage (quorum ${c.quorum}): attempted=${c.picks_attempted} enrolled=${c.picks_enrolled}, demand=${c.demand.length} archetypes`);
+    for (const d of c.demand.slice(0, 3)) {
+      lines.push(`  • ${d.akey}: need ${d.shortfall} more (${d.reason}, vol=${d.discoveryVolume})`);
+    }
+    if (c.demand.length > 3) {
+      lines.push(`  • …and ${c.demand.length - 3} more below quorum`);
+    }
+  }
   if (payload.rowErrors.length > 0) {
     lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
     for (const re of payload.rowErrors.slice(0, 5)) {
@@ -1966,7 +1984,9 @@ async function runCoverageEnrollment(
     SELECT w.instrument_id,
            w.strategy_type_id,
            w.contract_size,
-           (w.parameters->>'sl_ticks')::float AS sl_ticks,
+           CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                THEN (w.parameters->>'sl_ticks')::float
+                ELSE NULL END                       AS sl_ticks,
            COUNT(*)::int AS n
       FROM winners w
       JOIN instruments i ON i.id = w.instrument_id
@@ -1974,7 +1994,10 @@ async function runCoverageEnrollment(
        AND w.trials_at_discovery > 0
        AND w.apex_potential_score IS NOT NULL
        AND i.active = true
-     GROUP BY w.instrument_id, w.strategy_type_id, w.contract_size, (w.parameters->>'sl_ticks')::float
+     GROUP BY w.instrument_id, w.strategy_type_id, w.contract_size,
+              CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                   THEN (w.parameters->>'sl_ticks')::float
+                   ELSE NULL END
   `;
   const volumeByArchetype = new Map<string, number>();
   for (const row of volumeRows) {
@@ -1994,7 +2017,9 @@ async function runCoverageEnrollment(
            w.instrument_id,
            w.strategy_type_id,
            w.contract_size,
-           (w.parameters->>'sl_ticks')::float AS sl_ticks
+           CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                THEN (w.parameters->>'sl_ticks')::float
+                ELSE NULL END                       AS sl_ticks
       FROM live_strategies ls
       JOIN winners w ON w.id = ls.winner_id
      WHERE ls.role = 'bench'
@@ -2008,10 +2033,9 @@ async function runCoverageEnrollment(
     benchWinnersByArchetype.set(akey, set);
   }
 
-  const MIN_ARCHETYPE_VOLUME = 10;
   const targets: ArchetypeTarget[] = [];
   for (const [akey, n] of volumeByArchetype.entries()) {
-    if (n < MIN_ARCHETYPE_VOLUME) continue;
+    if (n < COVERAGE_MIN_DISCOVERY_VOLUME) continue;
     targets.push({
       akey,
       discoveryVolume: n,
@@ -2039,7 +2063,9 @@ async function runCoverageEnrollment(
       w.instrument_id                                             AS instrument_id,
       w.strategy_type_id                                          AS strategy_type_id,
       w.contract_size                                             AS contract_size,
-      (w.parameters->>'sl_ticks')::float                          AS sl_ticks,
+      CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+           THEN (w.parameters->>'sl_ticks')::float
+           ELSE NULL END                                          AS sl_ticks,
       CASE WHEN w.trials_at_discovery > 0
            THEN w.net_profit::numeric / w.trials_at_discovery
            ELSE NULL END                                          AS backtest_expectancy_per_trade,
@@ -2107,47 +2133,59 @@ async function runCoverageEnrollment(
     quorum: opts.coverageQuorum,
   });
 
+  // SFH F2: assign the coverage section BEFORE any enrollment attempt and mutate it
+  // in place — a mid-loop throw can no longer drop the telemetry after partial work.
+  const coverageSection: CoverageSummarySection = {
+    quorum: opts.coverageQuorum,
+    targets_considered: targets.length,
+    picks_attempted: plan.picks.length,
+    picks_enrolled: 0,
+    demand: plan.demand,
+  };
+  summary.coverage = coverageSection;
+
   if (opts.dryRun) {
     emitDrySql(opts, 'COVERAGE enrollment plan (#558 Phase 2)', {
       quorum: opts.coverageQuorum,
       targets_considered: targets.length,
       validated_pool: validatedCandidates.length,
+      // SFH F5: the dry-run plan has NOT been filtered by tryEnrollOne's guard chain
+      // (lookahead/roll/blown/real-account/free-seat), so it can overstate the live
+      // seat count — exactly the attempted-vs-enrolled gap the live run reports.
+      guards_not_applied: true,
       picks: plan.picks,
       demand: plan.demand,
     });
-    summary.coverage = {
-      quorum: opts.coverageQuorum,
-      targets_considered: targets.length,
-      picks_attempted: plan.picks.length,
-      picks_enrolled: 0,
-      demand: plan.demand,
-    };
+    // SFH F5: claim dry-run picks in the shared ledger so the legacy pass's dry-run
+    // cannot render the same winner seated twice in one combined preview.
+    for (const pick of plan.picks) crossFirmEnrolledWinnerIds.add(pick.winner_id);
     return;
   }
 
   // (6) Enroll picks through the fully-guarded path; share the cross-firm ledger.
+  // SFH F2: per-pick isolation — one throwing pick is recorded and the rest proceed.
   const candidateById = new Map(validatedCandidates.map((c) => [c.winner_id, c]));
-  let picksEnrolled = 0;
   for (const pick of plan.picks) {
     const candidate = candidateById.get(pick.winner_id);
-    if (!candidate) continue;
-    const result = await tryEnrollOne(sql, opts, { ...candidate, firm: pick.firm }, pick.firm, 'pa');
-    summary.enrollments.push(result);
-    if (result.status === 'enrolled') {
-      picksEnrolled += 1;
-      crossFirmEnrolledWinnerIds.add(pick.winner_id);
+    if (!candidate) {
+      // SFH F7: unreachable by construction, but never let a pick vanish recordless.
+      pushRowError(summary, `coverage pick winner_id=${pick.winner_id}`, new Error('pick missing from candidate pool'));
+      continue;
+    }
+    try {
+      const result = await tryEnrollOne(sql, opts, { ...candidate, firm: pick.firm }, pick.firm, 'pa');
+      summary.enrollments.push(result);
+      if (result.status === 'enrolled') {
+        coverageSection.picks_enrolled += 1;
+        crossFirmEnrolledWinnerIds.add(pick.winner_id);
+      }
+    } catch (e) {
+      // pushRowError keeps MassDisableGuardError/RealAccountLinkError FATAL.
+      pushRowError(summary, `coverage enroll winner_id=${pick.winner_id} firm=${pick.firm}`, e);
     }
   }
-
-  // (7) Demand + counts are the operator-facing artifact: the demand list IS the
-  // edge_validate backlog-drain priority queue.
-  summary.coverage = {
-    quorum: opts.coverageQuorum,
-    targets_considered: targets.length,
-    picks_attempted: plan.picks.length,
-    picks_enrolled: picksEnrolled,
-    demand: plan.demand,
-  };
+  // (7) coverageSection (already on summary) is the operator-facing artifact: the
+  // demand list IS the edge_validate backlog-drain priority queue.
 }
 
 /**
@@ -4375,6 +4413,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       bypassCount: summary.bypassCount,
       windowStart: summary.startedAt,
       rowErrors: summary.rowErrors,
+      coverage: summary.coverage,
     });
   }
 
