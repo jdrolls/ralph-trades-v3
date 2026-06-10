@@ -7,6 +7,7 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  classifyPairOutcomes,
   filterRotateCandidates,
   planReconcile,
   type ReconcileFtbRow,
@@ -194,6 +195,33 @@ describe('planReconcile', () => {
     expect(allNull.collapseRetires).toEqual([
       { bench_row_id: 62, winner_id: 'ALL_NULL', sim_account_id: 602, firm: 'goat', survivor_bench_row_id: 61 },
     ]);
+  });
+});
+
+describe('classifyPairOutcomes', () => {
+  test('pair-keyed parity: every requested pair is disabled or skipped with a reason — even two pairs on one seat', () => {
+    // The #558 divergence shape: seat 700 carries TWO pairs — one safe, one holding
+    // an open position. Seat-keyed reporting would drop the open-position skip.
+    const requested = [
+      { winner_id: 'W_SAFE', sim_account_id: 700 },
+      { winner_id: 'W_OPEN_POS', sim_account_id: 700 },
+      { winner_id: 'W_PINNED', sim_account_id: 701 },
+      { winner_id: 'W_GONE', sim_account_id: 702 },
+      { winner_id: 'W_SAFE', sim_account_id: 700 }, // duplicate request — counted once
+    ];
+    const eligible = new Set(['W_SAFE:700']);
+    const openPos = new Set(['W_OPEN_POS:700']);
+
+    const { disabledPairs, skipped } = classifyPairOutcomes(requested, eligible, openPos);
+
+    expect(disabledPairs).toEqual([{ winner_id: 'W_SAFE', sim_account_id: 700 }]);
+    expect(skipped).toEqual([
+      { winner_id: 'W_OPEN_POS', sim_account_id: 700, reason: 'open_position' },
+      { winner_id: 'W_PINNED', sim_account_id: 701, reason: 'not_eligible' },
+      { winner_id: 'W_GONE', sim_account_id: 702, reason: 'not_eligible' },
+    ]);
+    // Parity invariant: unique requested == disabled + skipped.
+    expect(disabledPairs.length + skipped.length).toBe(4);
   });
 });
 
