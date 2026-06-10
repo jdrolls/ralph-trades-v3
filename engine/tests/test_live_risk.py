@@ -497,10 +497,11 @@ class TestMaxDrawdownRealBalanceUnloaded:
         assert reason == "max_drawdown_circuit_breaker"
         assert 2433 in rm._disabled_strategies
 
-    def test_faithful_mode_with_real_account_unloaded_phantom_disables(self):
-        # Faithful mode must be unaffected: the new branch is guarded by
-        # `not self._backtest_faithful`, so a faithful seat falls through to the
-        # phantom elif exactly as before (faithful blows accounts as backtested).
+    def test_faithful_real_account_unloaded_soft_blocks(self):
+        # #550b: a REAL seat in faithful mode with an unloaded balance must
+        # SOFT-BLOCK (not phantom-disable) — the prod config is faithful, and this
+        # is the exact 243 path. The soft-block branch is now gated on
+        # has_real_account, not `not faithful`.
         rm = self._rm(faithful=True)
         ok, reason = rm.can_trade(
             strategy_id=2434,
@@ -516,8 +517,74 @@ class TestMaxDrawdownRealBalanceUnloaded:
             has_real_account=True,
         )
         assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert 2434 not in rm._disabled_strategies
+
+    def test_faithful_bench_unloaded_still_phantom_disables(self):
+        # Byte-identical for bench/eval in faithful mode: no real account
+        # (has_real_account False) → effective_total phantom path, disables.
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2441,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3297.08,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=False,
+        )
+        assert ok is False
         assert reason == "max_drawdown_circuit_breaker"
-        assert 2434 in rm._disabled_strategies
+        assert 2441 in rm._disabled_strategies
+
+    def test_faithful_real_account_loaded_uses_real_dd_not_phantom(self):
+        # #550b core fix — the 243 prod case: faithful mode, real seat, balance
+        # LOADED healthy (real_dd −957) while phantom total_pnl (−3540) would breach.
+        # Must use real_dd → ALLOW, NOT phantom-disable.
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2442,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,  # real_dd −957 healthy
+            historical_pnl=0.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+        assert ok is True
+        assert reason == ""
+        assert 2442 not in rm._disabled_strategies
+
+    def test_faithful_real_account_loaded_breach_disables(self):
+        # A genuinely-blown real account in faithful mode still disables on real_dd
+        # (real money ground truth) — the ungating never weakens a measurable breach.
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2443,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=700.0,
+            current_balance=47000.0,
+            high_water_mark=48531.48,  # real_dd −1531.48 vs −700
+            historical_pnl=0.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert 2443 in rm._disabled_strategies
 
     def test_loaded_balance_still_uses_real_dd_despite_flag(self, caplog):
         # When the balance IS loaded, has_real_account must NOT shadow the real-dd
