@@ -136,12 +136,23 @@ class RiskManager:
         account it always passes a definite bool and degrades unknown freshness
         to True (stale) rather than silently trusting it.
 
-        #550 (open-time staleness gap): when faithful mode is off and the seat
-        IS a real (funded/eval) account (`has_real_account=True`) but its
-        in-memory real-balance is NOT yet loaded (current_balance /
-        high_water_mark None — the session-open gap before the first balance
-        refresh, which can persist for HOURS since the feed runs twice daily),
-        the breaker SOFT-BLOCKS (returns False WITHOUT disabling) instead of
+        #550b (real-account breaker applies in faithful mode too): the
+        real-account paths above are gated on `(not faithful) OR has_real_account`,
+        not `not faithful` alone. The live executor runs faithful so pure bench
+        seats (no real account → has_real_account False) blow exactly as
+        backtested, but any seat with a real prop account (funded OR eval — both
+        carry follower_accounts) is protected by its actual account drawdown even
+        in faithful mode; otherwise faithful mode disables a funded gold seat on
+        the phantom .v.0 in-memory total_pnl (243, 2026-06-09) while the real
+        account has room. Purely additive: non-faithful mode and
+        bench-without-a-real-account in faithful are byte-identical.
+
+        #550 (open-time staleness gap): when the seat IS a real (funded/eval)
+        account (`has_real_account=True`) but its in-memory real-balance is NOT
+        yet loaded (current_balance / high_water_mark None — the session-open gap
+        before the first balance refresh, which can persist for HOURS since the
+        feed runs twice daily), the breaker SOFT-BLOCKS (returns False WITHOUT
+        disabling) — in either mode — instead of
         falling back to the phantom-prone in-memory effective_total. This neither
         phantom-disables a real account we cannot measure (243, 2026-06-09) NOR
         lets it trade unprotected in a window where the #476 breaker and #387
@@ -249,8 +260,19 @@ class RiskManager:
         # drawdown that the daily-cadence balance feed has not yet caught is covered
         # by the per-strategy daily_loss_limit gate above, which the executor feeds
         # real-time `daily_pnl + unrealized_pnl`.
+        # #550b: the real-account breaker is gated on `(not faithful) OR
+        # has_real_account`, NOT `not faithful` alone. The live executor runs in
+        # backtest-faithful mode (RALPH_LIVE_BACKTEST_FAITHFUL=true) so bench/eval
+        # seats blow exactly as backtested — but a REAL funded seat's actual account
+        # drawdown is ground truth that must protect it even in faithful mode. With
+        # the old `not faithful` gate, faithful mode disabled funded gold seat 243 on
+        # the phantom in-memory total_pnl (the .v.0 opening mark) instead of the real
+        # account — the #476 protection was dormant in prod (2026-06-09). This clause
+        # is purely ADDITIVE to faithful mode (real seats only); non-faithful mode is
+        # byte-identical (the `not faithful` disjunct already covers every seat), and
+        # bench seats in faithful mode keep effective_total (has_real_account False).
         use_real = (
-            not self._backtest_faithful
+            (not self._backtest_faithful or has_real_account)
             and current_balance is not None
             and high_water_mark is not None
         )
@@ -259,7 +281,10 @@ class RiskManager:
             # a future gap escalates fresh.
             self._clear_unloaded_tracking(strategy_id)
             real_dd = float(current_balance) - float(high_water_mark)
-            if real_balance_stale is True:
+            if real_balance_stale is True and not has_real_account:
+                # #476 strict-fallback for a NON-real seat (the non-faithful
+                # bench-with-balance edge): effective_total is a valid live signal,
+                # so take the STRICTER of it and the stale real_dd.
                 breaker_value = min(real_dd, effective_total)
                 if effective_total < real_dd:
                     log.warning(
@@ -267,7 +292,22 @@ class RiskManager:
                         strategy_id, real_dd, effective_total,
                     )
             else:
+                # Fresh balance, OR a REAL seat with a stale balance. For a real seat
+                # we deliberately do NOT fold effective_total into the breaker even
+                # when stale (#550b / Forge HIGH): effective_total can be the gold
+                # .v.0 in-memory phantom (#472), so `min(real_dd, effective_total)`
+                # would pick the phantom (−3297 vs a healthy real_dd −957) and
+                # phantom-disable a real funded account on a stale window — the exact
+                # bug #476/#550 exist to kill. The real account drawdown is ground
+                # truth; intraday drawdown the stale balance has not yet caught is
+                # covered by the real-time daily_loss_limit gate above. A stale
+                # real_dd that itself breaches still disables below.
                 breaker_value = real_dd
+                if real_balance_stale is True:  # ⇒ has_real_account here
+                    log.warning(
+                        "real_balance_stale_real_account_trusting_real_dd: strategy_id=%d real_dd=%.2f effective_total=%.2f — NOT folding phantom-prone effective_total; daily_loss_limit covers the gap",
+                        strategy_id, real_dd, effective_total,
+                    )
 
             if breaker_value <= -max_drawdown:
                 log.error(
@@ -276,13 +316,15 @@ class RiskManager:
                 )
                 self.disable_strategy(strategy_id)
                 return False, "max_drawdown_circuit_breaker"
-        elif not self._backtest_faithful and has_real_account:
-            # #550: a real (funded/eval) seat whose in-memory real-balance is NOT
-            # yet populated (current_balance / high_water_mark are None — or, rarely,
-            # only one of the two). This is the session-open staleness gap before the
-            # executor's first real-balance refresh, and because the balance feed runs
-            # only twice daily it can persist for HOURS on a NULL-balance eval or a
-            # failing feed.
+        elif has_real_account:
+            # #550 / #550b: a real (funded/eval) seat whose in-memory real-balance is
+            # NOT yet populated (current_balance / high_water_mark are None — or,
+            # rarely, only one of the two). Reached in EITHER mode (the #550b gate is
+            # has_real_account, not `not faithful`), so a real seat is soft-blocked
+            # rather than phantom-disabled even under backtest-faithful mode. This is
+            # the session-open staleness gap before the executor's first real-balance
+            # refresh, and because the balance feed runs only twice daily it can
+            # persist for HOURS on a NULL-balance eval or a failing feed.
             #
             # We must NOT fall back to the phantom-prone in-memory effective_total
             # here: that is exactly the #461/#473 gold .v.0 opening-mark phantom (243
