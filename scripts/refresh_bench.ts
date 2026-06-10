@@ -34,6 +34,7 @@ type Command =
   | 'retire'
   | 'enroll'
   | 'rotate'
+  | 'reconcile'
   | 'promote'
   | 'enroll-verification-cohort'
   | 'full'
@@ -49,7 +50,8 @@ type RetireReason =
   | 'rule_violation'
   | 'quarantine'
   | 'upstream_demoted'
-  | 'rotated_out';
+  | 'rotated_out'
+  | 'cross_firm_collapse';
 
 interface CliOptions {
   command: Command | null;
@@ -171,6 +173,11 @@ interface RotationResult {
   retired_bench_row_id: number;
   enrolled_winner_id: string;
   enrolled_bench_row_id: number;
+}
+
+export interface BenchLiveStrategyPair {
+  winner_id: string;
+  sim_account_id: number;
 }
 
 interface UpdateDelta {
@@ -313,6 +320,10 @@ Commands:
   enroll-verification-cohort
                     Enroll explicit pinned verification winners on distinct bench seats
   rotate            For full benches: if better candidate available, replace worst
+  reconcile         One-time two-ledger cleanup: collapse duplicate active ftb rows,
+                    then disable orphaned enabled bench live_strategies pairs.
+                    First production cleanup may exceed ${MASS_DISABLE_THRESHOLD} disables;
+                    run --dry-run first, then apply with --wipe-bench if the plan says so.
   promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
   status            Print per-firm bench inventory
@@ -388,7 +399,7 @@ function parseCli(argv: string[]): CliOptions {
     verificationCohortMaxdd: null,
   };
 
-  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'promote', 'enroll-verification-cohort', 'full', 'status'];
+  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'reconcile', 'promote', 'enroll-verification-cohort', 'full', 'status'];
 
   if (argv.length === 0) {
     return opts;
@@ -825,16 +836,19 @@ export function assertDisableCountWithinThreshold(
 }
 
 /**
- * disableBenchLiveStrategies — Issue #375 — the ONLY sanctioned path for
- * disabling bench `live_strategies` rows inside refresh_bench.
+ * disableBenchLiveStrategies / disableBenchLiveStrategyPairs — Issue #375 —
+ * the ONLY sanctioned paths for disabling bench `live_strategies` rows inside
+ * refresh_bench.
  *
  * There is intentionally NO raw `UPDATE live_strategies SET is_enabled = false`
  * anywhere else in this file. If a future feature (e.g. a rotate/retire step
  * that should also stand down the companion bench live_strategy) needs to
- * disable rows, it MUST route through here so it inherits BOTH guards:
+ * disable rows, it MUST route through one of these functions so it inherits
+ * BOTH guards:
  *
- *   1. SCOPING: only ever `role = 'bench' AND sim_account_id IN (...)` — never a
- *      blanket disable. An empty simAccountIds list is a no-op.
+ *   1. SCOPING: only ever `role = 'bench'` plus either `sim_account_id IN (...)`
+ *      or exact `(winner_id, sim_account_id)` pairs — never a blanket disable.
+ *      Empty scopes are no-ops.
  *   2. BLAST-RADIUS: counts the rows that WOULD be disabled and calls
  *      assertDisableCountWithinThreshold first; aborts (no UPDATE) when the
  *      count exceeds MASS_DISABLE_THRESHOLD without `--wipe-bench`.
@@ -865,6 +879,7 @@ async function disableBenchLiveStrategies(
     FROM live_strategies ls
     WHERE ls.role = 'bench'
       AND ls.is_enabled = true
+      AND ls.verification_pin = false
       AND ls.sim_account_id IN ${sql(simAccountIds)}
       AND NOT EXISTS (
             SELECT 1 FROM live_positions lp
@@ -882,6 +897,7 @@ async function disableBenchLiveStrategies(
     JOIN live_positions lp ON lp.live_strategy_id = ls.id
     WHERE ls.role = 'bench'
       AND ls.is_enabled = true
+      AND ls.verification_pin = false
       AND ls.sim_account_id IN ${sql(simAccountIds)}
       AND lp.closed_at IS NULL
   `;
@@ -914,8 +930,137 @@ async function disableBenchLiveStrategies(
            updated_at = now()
      WHERE id IN ${sql(ids)}
        AND role = 'bench'
+       AND verification_pin = false
   `;
   return { disabled: ids.length, skippedOpenPosition };
+}
+
+export interface BenchPairDisableSkip {
+  winner_id: string;
+  sim_account_id: number;
+  reason: 'open_position' | 'not_eligible';
+}
+
+export interface BenchPairDisableResult {
+  disabled: number;
+  disabledPairs: BenchLiveStrategyPair[];
+  skipped: BenchPairDisableSkip[];
+}
+
+/**
+ * classifyPairOutcomes — PURE pair-keyed parity classifier for the pair-scoped
+ * disable. Every requested pair lands in exactly ONE bucket:
+ *   - disabledPairs: an eligible enabled/non-pinned bench row exists, no open position
+ *   - skipped(open_position): row exists but holds an open live_position (gotcha #83)
+ *   - skipped(not_eligible): pinned, already disabled, wrong role, or no matching row
+ * Invariant: uniqueRequested.length === disabledPairs.length + skipped.length.
+ * Seat-keyed reporting is NOT sufficient here: two pairs can share one seat (the
+ * exact #558 divergence shape), and a seat-set diff silently drops one of them.
+ */
+export function classifyPairOutcomes(
+  requested: BenchLiveStrategyPair[],
+  eligibleKeys: Set<string>,
+  openPositionKeys: Set<string>,
+): { disabledPairs: BenchLiveStrategyPair[]; skipped: BenchPairDisableSkip[] } {
+  const disabledPairs: BenchLiveStrategyPair[] = [];
+  const skipped: BenchPairDisableSkip[] = [];
+  const seen = new Set<string>();
+  for (const p of requested) {
+    const key = `${p.winner_id}:${p.sim_account_id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (eligibleKeys.has(key)) {
+      disabledPairs.push({ winner_id: p.winner_id, sim_account_id: p.sim_account_id });
+    } else {
+      skipped.push({
+        winner_id: p.winner_id,
+        sim_account_id: p.sim_account_id,
+        reason: openPositionKeys.has(key) ? 'open_position' : 'not_eligible',
+      });
+    }
+  }
+  return { disabledPairs, skipped };
+}
+
+async function disableBenchLiveStrategyPairs(
+  sql: Sql,
+  pairs: BenchLiveStrategyPair[],
+  opts: CliOptions,
+): Promise<BenchPairDisableResult> {
+  if (pairs.length === 0) {
+    return { disabled: 0, disabledPairs: [], skipped: [] };
+  }
+
+  const winnerIds = pairs.map((p) => p.winner_id);
+  const simAccountIds = pairs.map((p) => p.sim_account_id);
+
+  const candidates = await sql<{ id: number; winner_id: string; sim_account_id: number }[]>`
+    WITH pair_scope AS (
+      SELECT *
+      FROM unnest(${winnerIds}::uuid[], ${simAccountIds}::int[]) AS p(winner_id, sim_account_id)
+    )
+    SELECT ls.id, ls.winner_id, ls.sim_account_id
+    FROM live_strategies ls
+    JOIN pair_scope p
+      ON p.winner_id = ls.winner_id
+     AND p.sim_account_id = ls.sim_account_id
+    WHERE ls.role = 'bench'
+      AND ls.is_enabled = true
+      AND ls.verification_pin = false
+      AND NOT EXISTS (
+            SELECT 1 FROM live_positions lp
+             WHERE lp.live_strategy_id = ls.id
+               AND lp.closed_at IS NULL
+          )
+  `;
+
+  const withOpenPosition = await sql<{ winner_id: string; sim_account_id: number }[]>`
+    WITH pair_scope AS (
+      SELECT *
+      FROM unnest(${winnerIds}::uuid[], ${simAccountIds}::int[]) AS p(winner_id, sim_account_id)
+    )
+    SELECT DISTINCT ls.winner_id, ls.sim_account_id
+    FROM live_strategies ls
+    JOIN pair_scope p
+      ON p.winner_id = ls.winner_id
+     AND p.sim_account_id = ls.sim_account_id
+    JOIN live_positions lp ON lp.live_strategy_id = ls.id
+    WHERE ls.role = 'bench'
+      AND ls.is_enabled = true
+      AND ls.verification_pin = false
+      AND lp.closed_at IS NULL
+  `;
+
+  const eligibleKeys = new Set(candidates.map((c) => `${c.winner_id}:${c.sim_account_id}`));
+  const openPositionKeys = new Set(withOpenPosition.map((r) => `${r.winner_id}:${r.sim_account_id}`));
+  const { disabledPairs, skipped } = classifyPairOutcomes(pairs, eligibleKeys, openPositionKeys);
+
+  const ids = candidates.map((c) => c.id);
+  assertDisableCountWithinThreshold(ids.length, opts);
+
+  if (ids.length === 0) {
+    return { disabled: 0, disabledPairs: [], skipped };
+  }
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'DISABLE bench live_strategies (scoped role=bench + winner/seat pairs)', {
+      pairs,
+      live_strategy_ids: ids,
+      skipped,
+      wipe_bench: opts.wipeBench,
+    });
+    return { disabled: ids.length, disabledPairs, skipped };
+  }
+
+  await sql`
+    UPDATE live_strategies
+       SET is_enabled = false,
+           updated_at = now()
+     WHERE id IN ${sql(ids)}
+       AND role = 'bench'
+       AND verification_pin = false
+  `;
+  return { disabled: ids.length, disabledPairs, skipped };
 }
 
 /**
@@ -1403,7 +1548,14 @@ async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   await retirePredicate(sql, opts, summary, 'rule_violation', predicateFailDllBreach);
 }
 
-type RetirePredicateFn = (sql: Sql, opts: CliOptions) => Promise<{ bench_row_id: number; was_graduated: boolean }[]>;
+type RetirePredicateRow = {
+  bench_row_id: number;
+  sim_account_id: number;
+  winner_id: string;
+  was_graduated: boolean;
+};
+
+type RetirePredicateFn = (sql: Sql, opts: CliOptions) => Promise<RetirePredicateRow[]>;
 
 async function retirePredicate(
   sql: Sql,
@@ -1417,9 +1569,25 @@ async function retirePredicate(
       emitDrySql(opts, `RETIRE predicate=${reason}`, { firm: opts.firm });
       return;
     }
-    const rows = await fn(sql, opts);
-    for (const r of rows as { bench_row_id: number; was_graduated: boolean }[]) {
+    // Atomicity (silent-failure F2): the ftb retire UPDATE and the companion
+    // live_strategies stand-down commit or roll back TOGETHER. Without the txn, a
+    // threshold/SQL error AFTER the retire committed leaves non-replayable retired
+    // ftb rows whose ls seats stay enabled (zombies trading) — the exact #558 class.
+    const { rows, disabled } = await sql.begin(async (tx) => {
+      const retiredRows = await fn(tx as unknown as Sql, opts);
+      const disableResult = retiredRows.length > 0
+        ? await disableBenchLiveStrategyPairs(tx as unknown as Sql, retiredRows.map((r) => ({
+            winner_id: r.winner_id,
+            sim_account_id: r.sim_account_id,
+          })), opts)
+        : { disabled: 0, disabledPairs: [], skipped: [] } satisfies BenchPairDisableResult;
+      return { rows: retiredRows, disabled: disableResult };
+    });
+    for (const r of rows as RetirePredicateRow[]) {
       summary.retirements.push({ bench_row_id: r.bench_row_id, reason, was_graduated: r.was_graduated });
+    }
+    for (const skip of disabled.skipped) {
+      summary.rowErrors.push(`retire(${reason}) disable skipped winner=${skip.winner_id} seat=${skip.sim_account_id}: ${skip.reason}`);
     }
   } catch (e) {
     pushRowError(summary, `retire(${reason})`, e);
@@ -1446,11 +1614,11 @@ async function retirePredicate(
 //    the separate `assertNotLiveOnRealAccount` check at enroll-time.
 // Code IS canonical; PRD §9 reconciled in this commit too.
 
-async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
   // on either phase, with enough trades and enough time to be a real signal (not noise).
   // Race-protection clause inlined verbatim per L916-925; opts.firm filter parameterized per L1314.
-  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+  return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'retired',
            retired_at = now(),
@@ -1471,15 +1639,17 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
+               sim_account_id,
+               winner_id,
                (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
   `;
 }
 
-async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 RETIRE_TIMEOUT — verbatim. Testing rows that have aged past 60 days without graduating.
   // Note: PRD §9 has NO sim_trade_count condition here (the inline scaffold comment was wrong);
   // testing-only by spec, so was_graduated is structurally always false.
-  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+  return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'retired',
            retired_at = now(),
@@ -1496,13 +1666,16 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ ben
                 AND lp.closed_at IS NULL
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
-     RETURNING id AS bench_row_id, false AS was_graduated
+     RETURNING id AS bench_row_id,
+               sim_account_id,
+               winner_id,
+               false AS was_graduated
   `;
 }
 
-async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 FAIL_QUARANTINE — verbatim. Any non-zero quarantine event terminally fails the row.
-  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+  return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'failed',
            retired_at = now(),
@@ -1520,13 +1693,15 @@ async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ be
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
+               sim_account_id,
+               winner_id,
                (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
   `;
 }
 
-async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number; was_graduated: boolean }[]> {
+async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 FAIL_DLL_BREACH — verbatim. Any non-zero daily-loss-limit breach is a rule violation.
-  return sql<{ bench_row_id: number; was_graduated: boolean }[]>`
+  return sql<RetirePredicateRow[]>`
     UPDATE forward_test_bench
        SET status = 'failed',
            retired_at = now(),
@@ -1544,6 +1719,8 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ ben
            )
        ${opts.firm ? sql`AND firm = ${opts.firm}` : sql``}
      RETURNING id AS bench_row_id,
+               sim_account_id,
+               winner_id,
                (graduated_pa_at IS NOT NULL OR graduated_eval_at IS NOT NULL) AS was_graduated
   `;
 }
@@ -1776,6 +1953,29 @@ async function tryEnrollOne(
   `;
   if (already[0]?.exists === true) {
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'already_enrolled_for_firm' };
+  }
+
+  const crossFirmDuplicate = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM forward_test_bench
+      WHERE winner_id = ${cand.winner_id}
+        AND status IN ('testing','graduated')
+    ) AS exists
+  `;
+  if (crossFirmDuplicate[0]?.exists === true) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'cross_firm_duplicate_winner' };
+  }
+
+  const zombieEnabledSeat = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM live_strategies
+      WHERE winner_id = ${cand.winner_id}
+        AND role = 'bench'
+        AND is_enabled = true
+    ) AS exists
+  `;
+  if (zombieEnabledSeat[0]?.exists === true) {
+    return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'zombie_enabled_seat' };
   }
 
   try {
@@ -2707,6 +2907,13 @@ async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
       AND id NOT IN (
         SELECT sim_account_id FROM forward_test_bench
         WHERE status IN ('testing','graduated')
+          AND sim_account_id IS NOT NULL
+      )
+      AND id NOT IN (
+        SELECT sim_account_id FROM live_strategies
+        WHERE role = 'bench'
+          AND is_enabled = true
+          AND sim_account_id IS NOT NULL
       )
     ORDER BY id
     LIMIT 1
@@ -2720,10 +2927,11 @@ async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
 
 async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   const cfgs = await loadConfig(sql, opts.firm);
+  const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
     try {
-      await rotateFirm(sql, opts, summary, cfg);
+      await rotateFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds);
     } catch (e) {
       pushRowError(summary, `rotate(${cfg.firm})`, e);
     }
@@ -2735,7 +2943,21 @@ async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
 // noisy rotation when scores are functionally tied.
 const ROTATE_THRESHOLD = 0.15;
 
-async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, cfg: ConfigRow): Promise<void> {
+export function filterRotateCandidates(
+  cands: Candidate[],
+  crossFirmEnrolledWinnerIds: Set<string>,
+  selfWinnerId: string,
+): Candidate[] {
+  return cands.filter((c) => !crossFirmEnrolledWinnerIds.has(c.winner_id) && c.winner_id !== selfWinnerId);
+}
+
+async function rotateFirm(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  cfg: ConfigRow,
+  crossFirmEnrolledWinnerIds: Set<string>,
+): Promise<void> {
   // Only rotate when the firm bench is at capacity (no room to enroll).
   const active = await sql<{ n: number }[]>`
     SELECT COUNT(*)::int AS n
@@ -2759,10 +2981,20 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
   if (worst.length === 0) return;
   const w = worst[0];
 
-  // Pull top PA candidate. Skip self (a row already in the bench shouldn't rotate against itself).
+  // Pull top PA candidate. Filter before the spread comparison so a rotation
+  // never retires a row and then discovers the replacement is already benched.
   const cands = await fetchTopCandidates(sql, cfg.firm, 'pa');
-  const top = cands.find((c) => c.winner_id !== w.winner_id);
-  if (!top) return;
+  const filtered = filterRotateCandidates(cands, crossFirmEnrolledWinnerIds, w.winner_id);
+  const top = filtered[0];
+  if (!top) {
+    // F6: starvation must be VISIBLE — an all-filtered candidate pool reads
+    // identically to "no rotation warranted" otherwise, and grows likelier as the
+    // bench approaches #558 coverage targets (every top-N winner already seated).
+    if (cands.length > 0) {
+      summary.rowErrors.push(`rotate(${cfg.firm}): all ${cands.length} candidates filtered (cross-firm dedup/self) — rotation starved`);
+    }
+    return;
+  }
 
   // Comparison: candidate's projected score (phase1_score / scaled to bench-comparable range)
   // versus worst's forward_score_pa. The dashboard's phase1_score and forward_score_pa are
@@ -2784,31 +3016,50 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
   }
 
   // Same-statement retire with race-protection (open bench position blocks).
-  const retired = await sql<{ id: number }[]>`
-    UPDATE forward_test_bench
-       SET status = 'retired',
-           retired_at = now(),
-           retire_reason = 'rotated_out'
-     WHERE id = ${w.id}
-       AND status = 'testing'
-       AND verification_pin = false
-       AND NOT EXISTS (
-             SELECT 1 FROM live_positions lp
-               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
-              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND ls.role = 'bench'
-                AND lp.closed_at IS NULL
-           )
-     RETURNING id
-  `;
-  if (retired.length === 0) return; // race-protection deferred or already mutated
+  // Atomicity (silent-failure F2 sibling): retire + companion stand-down commit or
+  // roll back together; the replacement enroll keeps its own transaction below.
+  const { retired, disabled } = await sql.begin(async (tx) => {
+    const retiredRows = await tx<{ id: number }[]>`
+      UPDATE forward_test_bench
+         SET status = 'retired',
+             retired_at = now(),
+             retire_reason = 'rotated_out'
+       WHERE id = ${w.id}
+         AND status = 'testing'
+         AND verification_pin = false
+         AND NOT EXISTS (
+               SELECT 1 FROM live_positions lp
+                 JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+                WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                  AND ls.role = 'bench'
+                  AND lp.closed_at IS NULL
+             )
+       RETURNING id
+    `;
+    const disableResult = retiredRows.length > 0
+      ? await disableBenchLiveStrategyPairs(tx as unknown as Sql, [{
+          winner_id: w.winner_id,
+          sim_account_id: w.sim_account_id,
+        }], opts)
+      : { disabled: 0, disabledPairs: [], skipped: [] } satisfies BenchPairDisableResult;
+    return { retired: retiredRows, disabled: disableResult };
+  });
+  if (retired.length === 0) {
+    // F6 sibling: report the defer like reconcile/auto_bump do instead of a bare return.
+    summary.rowErrors.push(`rotate(${cfg.firm}) retire deferred bench_row=${w.id}: race-protection blocked retire`);
+    return;
+  }
 
   summary.retirements.push({ bench_row_id: w.id, reason: 'rotated_out', was_graduated: false });
+  for (const skip of disabled.skipped) {
+    summary.rowErrors.push(`rotate(${cfg.firm}) disable skipped winner=${skip.winner_id} seat=${skip.sim_account_id}: ${skip.reason}`);
+  }
 
   // Enroll the top candidate via the same path that enroll() uses.
   const enroll = await tryEnrollOne(sql, opts, top, cfg.firm, 'pa');
   summary.enrollments.push(enroll);
   if (enroll.status === 'enrolled' && enroll.bench_row_id > 0) {
+    crossFirmEnrolledWinnerIds.add(top.winner_id);
     summary.rotations.push({
       firm: cfg.firm,
       retired_bench_row_id: w.id,
@@ -3358,6 +3609,267 @@ function incrementCount(map: Map<string, number>, key: string): void {
 }
 
 // ============================================================================
+// RECONCILE — one-time two-ledger cleanup for issue #558 Phase 1
+// ============================================================================
+
+export interface ReconcileFtbRow {
+  id: number;
+  winner_id: string;
+  firm: string;
+  firms: string[] | null;
+  sim_account_id: number;
+  sim_trade_count: number | null;
+  verification_pin: boolean;
+  status: BenchStatus;
+}
+
+export interface ReconcileLsRow {
+  winner_id: string;
+  sim_account_id: number;
+  role: string;
+  is_enabled: boolean;
+  verification_pin: boolean;
+}
+
+export interface ReconcileCollapseRetire {
+  bench_row_id: number;
+  winner_id: string;
+  sim_account_id: number;
+  firm: string;
+  survivor_bench_row_id: number;
+}
+
+export interface ReconcileSurvivorFirmsUpdate {
+  bench_row_id: number;
+  winner_id: string;
+  firms: string[];
+}
+
+export interface ReconcilePlan {
+  collapseRetires: ReconcileCollapseRetire[];
+  survivorFirmsUpdates: ReconcileSurvivorFirmsUpdate[];
+  lsDisablePairs: BenchLiveStrategyPair[];
+}
+
+function activePairKey(winnerId: string, simAccountId: number): string {
+  return `${winnerId}:${simAccountId}`;
+}
+
+function sortedDistinct(values: string[]): string[] {
+  return Array.from(new Set(values.filter((v) => v.length > 0))).sort((a, b) => a.localeCompare(b));
+}
+
+function survivorSort(a: ReconcileFtbRow, b: ReconcileFtbRow): number {
+  if (a.verification_pin !== b.verification_pin) return a.verification_pin ? -1 : 1;
+  const tradeDiff = (b.sim_trade_count ?? 0) - (a.sim_trade_count ?? 0);
+  if (tradeDiff !== 0) return tradeDiff;
+  return a.id - b.id;
+}
+
+export function planReconcile(ftbRows: ReconcileFtbRow[], lsRows: ReconcileLsRow[]): ReconcilePlan {
+  const collapseRetires: ReconcileCollapseRetire[] = [];
+  const survivorFirmsUpdates: ReconcileSurvivorFirmsUpdate[] = [];
+  const activeAfterCollapse = new Set<string>();
+
+  const byWinner = new Map<string, ReconcileFtbRow[]>();
+  for (const row of ftbRows) {
+    if (row.status !== 'testing' && row.status !== 'graduated') continue;
+    const rows = byWinner.get(row.winner_id) ?? [];
+    rows.push(row);
+    byWinner.set(row.winner_id, rows);
+  }
+
+  for (const group of byWinner.values()) {
+    if (group.length === 1) {
+      const only = group[0];
+      activeAfterCollapse.add(activePairKey(only.winner_id, only.sim_account_id));
+      continue;
+    }
+
+    const ordered = [...group].sort(survivorSort);
+    const survivor = ordered[0];
+    activeAfterCollapse.add(activePairKey(survivor.winner_id, survivor.sim_account_id));
+
+    const unionFirms = sortedDistinct(group.flatMap((row) => [row.firm, ...(row.firms ?? [])]));
+    const survivorCurrentFirms = sortedDistinct([survivor.firm, ...(survivor.firms ?? [])]);
+    if (!survivor.verification_pin && unionFirms.join('|') !== survivorCurrentFirms.join('|')) {
+      survivorFirmsUpdates.push({
+        bench_row_id: survivor.id,
+        winner_id: survivor.winner_id,
+        firms: unionFirms,
+      });
+    }
+
+    for (const row of ordered.slice(1)) {
+      if (row.verification_pin) {
+        activeAfterCollapse.add(activePairKey(row.winner_id, row.sim_account_id));
+        continue;
+      }
+      collapseRetires.push({
+        bench_row_id: row.id,
+        winner_id: row.winner_id,
+        sim_account_id: row.sim_account_id,
+        firm: row.firm,
+        survivor_bench_row_id: survivor.id,
+      });
+    }
+  }
+
+  const seenDisablePairs = new Set<string>();
+  const lsDisablePairs: BenchLiveStrategyPair[] = [];
+  for (const row of lsRows) {
+    if (row.role !== 'bench' || row.is_enabled !== true || row.verification_pin === true) continue;
+    const key = activePairKey(row.winner_id, row.sim_account_id);
+    if (activeAfterCollapse.has(key) || seenDisablePairs.has(key)) continue;
+    seenDisablePairs.add(key);
+    lsDisablePairs.push({ winner_id: row.winner_id, sim_account_id: row.sim_account_id });
+  }
+
+  return { collapseRetires, survivorFirmsUpdates, lsDisablePairs };
+}
+
+async function runReconcile(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  try {
+    const ftbRows = await sql<ReconcileFtbRow[]>`
+      SELECT id,
+             winner_id,
+             firm,
+             firms,
+             sim_account_id,
+             sim_trade_count,
+             verification_pin,
+             status
+        FROM forward_test_bench
+       WHERE status IN ('testing','graduated')
+       ORDER BY winner_id, id
+    `;
+    const lsRows = await sql<ReconcileLsRow[]>`
+      SELECT winner_id,
+             sim_account_id,
+             role,
+             is_enabled,
+             verification_pin
+        FROM live_strategies
+       WHERE role = 'bench'
+         AND is_enabled = true
+       ORDER BY winner_id, sim_account_id
+    `;
+    const plan = planReconcile(ftbRows, lsRows);
+    const thresholdWarning =
+      plan.lsDisablePairs.length > MASS_DISABLE_THRESHOLD && !opts.wipeBench
+        ? `apply requires --wipe-bench because ${plan.lsDisablePairs.length} live_strategies disables exceed threshold ${MASS_DISABLE_THRESHOLD}`
+        : null;
+
+    if (opts.dryRun) {
+      emitDrySql(opts, 'RECONCILE two-ledger plan', {
+        counts: {
+          collapse_retires: plan.collapseRetires.length,
+          survivor_firms_updates: plan.survivorFirmsUpdates.length,
+          ls_disable_pairs: plan.lsDisablePairs.length,
+        },
+        threshold_warning: thresholdWarning,
+        collapse_retires: plan.collapseRetires,
+        survivor_firms_updates: plan.survivorFirmsUpdates,
+        ls_disable_pairs: plan.lsDisablePairs,
+      });
+      return;
+    }
+
+    assertDisableCountWithinThreshold(plan.lsDisablePairs.length, opts);
+
+    // Atomicity (silent-failure F1): the ENTIRE apply — survivor firms[] updates,
+    // collapse retires, and pair disables — commits or rolls back as ONE transaction.
+    // A mid-plan failure can never leave the ledgers half-reconciled; the operator
+    // re-runs after fixing the cause and the plan recomputes cleanly (idempotent).
+    const applied = await sql.begin(async (tx) => {
+      const firmsUpdated: number[] = [];
+      const firmsSkipped: number[] = [];
+      for (const update of plan.survivorFirmsUpdates) {
+        // F9: rowcount-checked like the collapse retire — a row pinned/retired
+        // between plan and apply must be REPORTED, not silently skipped.
+        const updated = await tx<{ id: number }[]>`
+          UPDATE forward_test_bench
+             SET firms = ${update.firms}
+           WHERE id = ${update.bench_row_id}
+             AND verification_pin = false
+             AND status IN ('testing','graduated')
+           RETURNING id
+        `;
+        (updated.length === 1 ? firmsUpdated : firmsSkipped).push(update.bench_row_id);
+      }
+
+      const retireIds = plan.collapseRetires.map((r) => r.bench_row_id);
+      let retired: { bench_row_id: number; winner_id: string; sim_account_id: number }[] = [];
+      if (retireIds.length > 0) {
+        retired = await tx<{ bench_row_id: number; winner_id: string; sim_account_id: number }[]>`
+          UPDATE forward_test_bench
+             SET status = 'retired',
+                 retired_at = now(),
+                 retire_reason = 'cross_firm_collapse'
+           WHERE id IN ${tx(retireIds)}
+             AND status IN ('testing','graduated')
+             AND verification_pin = false
+             AND NOT EXISTS (
+                   SELECT 1 FROM live_positions lp
+                     JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+                    WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                      AND ls.role = 'bench'
+                      AND lp.closed_at IS NULL
+                 )
+           RETURNING id AS bench_row_id,
+                     winner_id,
+                     sim_account_id
+        `;
+      }
+
+      // F5: a collapse-retire deferred by the seat-scoped race guard MUST NOT have
+      // its ls pair disabled anyway — that would invert the divergence (active ftb
+      // row on a disabled seat that silently stops producing fills). Drop deferred
+      // pairs from the disable set; the next reconcile run re-plans them.
+      const retiredIdSet = new Set(retired.map((r) => r.bench_row_id));
+      const deferredPairKeys = new Set(
+        plan.collapseRetires
+          .filter((r) => !retiredIdSet.has(r.bench_row_id))
+          .map((r) => `${r.winner_id}:${r.sim_account_id}`),
+      );
+      const disablePairs = plan.lsDisablePairs.filter(
+        (p) => !deferredPairKeys.has(`${p.winner_id}:${p.sim_account_id}`),
+      );
+
+      const disabled = disablePairs.length > 0
+        ? await disableBenchLiveStrategyPairs(tx as unknown as Sql, disablePairs, opts)
+        : { disabled: 0, disabledPairs: [], skipped: [] } satisfies BenchPairDisableResult;
+
+      return { retireIds, retired, disabled, firmsUpdated, firmsSkipped, deferredPairKeys };
+    });
+
+    const retiredIds = new Set(applied.retired.map((r) => r.bench_row_id));
+    for (const row of applied.retired) {
+      summary.retirements.push({ bench_row_id: row.bench_row_id, reason: 'cross_firm_collapse', was_graduated: false });
+    }
+    for (const id of applied.retireIds) {
+      if (!retiredIds.has(id)) {
+        summary.rowErrors.push(`reconcile collapse retire deferred bench_row=${id}: race-protection blocked retire (its ls pair disable was also deferred)`);
+      }
+    }
+    for (const id of applied.firmsSkipped) {
+      summary.rowErrors.push(`reconcile firms update skipped bench_row=${id}: row pinned/retired between plan and apply`);
+    }
+    if (applied.disabled.disabled > MASS_DISABLE_THRESHOLD && opts.wipeBench) {
+      summary.rowErrors.push(`reconcile disabled ${applied.disabled.disabled} bench live_strategies with --wipe-bench`);
+    }
+    for (const skip of applied.disabled.skipped) {
+      summary.rowErrors.push(`reconcile disable skipped winner=${skip.winner_id} seat=${skip.sim_account_id}: ${skip.reason}`);
+    }
+  } catch (e) {
+    // Silent-failure F1: reconcile is an operator-run repair command — ANY apply
+    // failure is SYSTEMIC (drives errors.length > 0 → non-zero exit / FAILED alert),
+    // never a quiet rowErrors line. The txn above already rolled back all writes.
+    summary.errors.push(`reconcile: ${(e as Error).message}`);
+  }
+}
+
+// ============================================================================
 // STATUS — per-firm bench inventory
 // ============================================================================
 
@@ -3475,6 +3987,7 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
     case 'retire':   await runRetire(sql, opts, s);   break;
     case 'enroll':   await runEnroll(sql, opts, s);   break;
     case 'rotate':   await runRotate(sql, opts, s);   break;
+    case 'reconcile': await runReconcile(sql, opts, s); break;
     case 'graduate': await runGraduate(sql, opts, s); break;
     case 'promote':  await runPromote(sql, opts, s);  break;
     case 'enroll-verification-cohort': {
