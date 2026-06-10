@@ -2222,7 +2222,12 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.id = ${winnerId}
-      AND w.status IN ('validated','deployed')
+      -- Verification cohort gates on the FT-pipeline edge gate (edge_status='edge_validated'),
+      -- NOT the legacy discovery `status`. edge_validated is exactly what a cohort winner is
+      -- forward-tested for (execution fidelity on an already-edge-proven strategy); the legacy
+      -- status filter wrongly excluded discovered-but-edge_validated winners (the regular picker
+      -- benches discovered-status winners too — this command was stricter than the picker).
+      AND w.edge_status = 'edge_validated'
       AND w.net_profit > 0
       AND w.trials_at_discovery > 0
       AND w.apex_potential_score IS NOT NULL
