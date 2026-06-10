@@ -35,6 +35,7 @@ type Command =
   | 'enroll'
   | 'rotate'
   | 'promote'
+  | 'enroll-verification-cohort'
   | 'full'
   | 'status';
 
@@ -70,6 +71,12 @@ interface CliOptions {
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
   autoBumpEvict: boolean;
+  // Verification cohort pinning — deliberately clustered seats that picker/auto-bump must ignore.
+  verificationCohortWinners: string[];
+  verificationCohortAccountPattern: string | null;
+  verificationCohortContractSize: number | null;
+  verificationCohortDll: number | null;
+  verificationCohortMaxdd: number | null;
 }
 
 // Issue #375 — defensive blast-radius cap. Any single refresh_bench run may
@@ -303,6 +310,8 @@ Commands:
   graduate          Run graduation predicates; testing -> graduated where qualified
   retire            Run retirement predicates; testing/graduated -> retired/failed where qualified
   enroll            Fill empty bench seats by enrolling top-N firm/phase winners
+  enroll-verification-cohort
+                    Enroll explicit pinned verification winners on distinct bench seats
   rotate            For full benches: if better candidate available, replace worst
   promote           Promote execution-verified + edge-validated bench rows; auto-fill free verification seats
   full              All of the above in sequence (update -> retire -> enroll -> rotate -> graduate -> promote)
@@ -335,6 +344,11 @@ Options:
   --auto-bump-evict            Issue #488 / PRD §9.6 — permit auto-bump to rotate out out-of-tenure,
                                non-protected testing rows. Without it, auto-bump only fills already-free
                                seats and logs would-evict rows.
+  --winners <uuid,...>         Verification cohort winner ids (required for enroll-verification-cohort)
+  --account-pattern <prefix>   Verification cohort bench account name prefix (example: SimRalph-)
+  --contract-size <N>          Verification cohort contract_size (default: 1)
+  --dll <N>                    Verification cohort daily_loss_limit (default: 500)
+  --maxdd <N>                  Verification cohort max_drawdown (default: 2000)
   --help                       Print this usage and exit
 
 NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
@@ -367,9 +381,14 @@ function parseCli(argv: string[]): CliOptions {
     diversificationStrict: false,
     wipeBench: false,
     autoBumpEvict: false,
+    verificationCohortWinners: [],
+    verificationCohortAccountPattern: null,
+    verificationCohortContractSize: null,
+    verificationCohortDll: null,
+    verificationCohortMaxdd: null,
   };
 
-  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'promote', 'full', 'status'];
+  const validCommands: Command[] = ['update', 'graduate', 'retire', 'enroll', 'rotate', 'promote', 'enroll-verification-cohort', 'full', 'status'];
 
   if (argv.length === 0) {
     return opts;
@@ -477,6 +496,49 @@ function parseCli(argv: string[]): CliOptions {
         opts.autoBumpEvict = true;
         i += 1;
         break;
+      case '--winners': {
+        const v = requireValue(argv, ++i, a);
+        opts.verificationCohortWinners = v.split(',').map((part) => part.trim()).filter((part) => part.length > 0);
+        i += 1;
+        break;
+      }
+      case '--account-pattern':
+        opts.verificationCohortAccountPattern = requireValue(argv, ++i, a);
+        i += 1;
+        break;
+      case '--contract-size': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseFloat(v);
+        if (!Number.isFinite(n) || n <= 0) {
+          process.stderr.write(`Error: --contract-size requires a positive number (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.verificationCohortContractSize = n;
+        i += 1;
+        break;
+      }
+      case '--dll': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 0) {
+          process.stderr.write(`Error: --dll requires a non-negative integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.verificationCohortDll = n;
+        i += 1;
+        break;
+      }
+      case '--maxdd': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 0) {
+          process.stderr.write(`Error: --maxdd requires a non-negative integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.verificationCohortMaxdd = n;
+        i += 1;
+        break;
+      }
       case '--emit-telegram':
         opts.emitTelegram = true;
         i += 1;
@@ -1394,6 +1456,8 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<{ bench
            retired_at = now(),
            retire_reason = 'decay'
      WHERE status IN ('testing', 'graduated')
+       -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
+       AND verification_pin = false
        AND (forward_score_pa IS NOT NULL OR forward_score_eval IS NOT NULL)
        AND (forward_score_pa < 0.40 OR forward_score_eval < 0.40)
        AND sim_trade_count >= 15
@@ -1421,6 +1485,8 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<{ ben
            retired_at = now(),
            retire_reason = 'timeout'
      WHERE status = 'testing'
+       -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
+       AND verification_pin = false
        AND (CURRENT_DATE - enrolled_at::date) > 60
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
@@ -1442,6 +1508,8 @@ async function predicateFailQuarantine(sql: Sql, opts: CliOptions): Promise<{ be
            retired_at = now(),
            retire_reason = 'quarantine'
      WHERE status IN ('testing', 'graduated')
+       -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
+       AND verification_pin = false
        AND quarantine_events > 0
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
@@ -1464,6 +1532,8 @@ async function predicateFailDllBreach(sql: Sql, opts: CliOptions): Promise<{ ben
            retired_at = now(),
            retire_reason = 'rule_violation'
      WHERE status IN ('testing', 'graduated')
+       -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
+       AND verification_pin = false
        AND dll_breaches > 0
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
@@ -1809,6 +1879,344 @@ async function tryEnrollOne(
   return { firm, phase, winner_id: cand.winner_id, sim_account_id: seat, bench_row_id: benchRowId, status: 'enrolled' };
 }
 
+interface VerificationSeat {
+  id: number;
+  name: string;
+}
+
+async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<number> {
+  const winnerIds = opts.verificationCohortWinners;
+  if (winnerIds.length === 0) {
+    process.stderr.write('refresh_bench: enroll-verification-cohort requires --winners <uuid,uuid,...>\n');
+    return 2;
+  }
+
+  const contractSize = opts.verificationCohortContractSize ?? 1;
+  const dll = opts.verificationCohortDll ?? 500;
+  const maxdd = opts.verificationCohortMaxdd ?? 2000;
+  const accountPattern = opts.verificationCohortAccountPattern;
+  const firm = await resolveVerificationCohortFirm(sql, opts);
+  if (firm === null) {
+    process.stderr.write('refresh_bench: enroll-verification-cohort refused — no enabled forward_test_config firm found; pass --firm\n');
+    return 2;
+  }
+
+  let seats: VerificationSeat[];
+  try {
+    seats = await loadEligibleVerificationSeats(sql, accountPattern);
+  } catch (e) {
+    summary.errors.push(`enroll-verification-cohort seat lookup failed: ${(e as Error).message}`);
+    return 5;
+  }
+  let nextSeatIndex = 0;
+
+  for (const winnerId of winnerIds) {
+    try {
+      const alreadyPinned = await isAlreadyPinnedEnrolled(sql, winnerId);
+      if (alreadyPinned) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'already_pinned_enrolled' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=already_pinned_enrolled\n`);
+        continue;
+      }
+
+      const alreadyActive = await sql<{ exists: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM forward_test_bench
+          WHERE winner_id = ${winnerId}
+            AND status IN ('testing','graduated')
+        ) AS exists
+      `;
+      if (alreadyActive[0]?.exists === true) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'already_active_unpinned' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=already_active_unpinned\n`);
+        continue;
+      }
+
+      if (await isLiveOnRealAccount(sql, winnerId)) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'live_on_real_account' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=live_on_real_account\n`);
+        continue;
+      }
+
+      const cand = await fetchWinnerSnapshot(sql, winnerId, firm, 'eval');
+      if (cand === null) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'winner_snapshot_not_found' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=winner_snapshot_not_found\n`);
+        continue;
+      }
+      if (!(cand.backtest_expectancy_per_trade > 0)) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'bt_expectancy_non_positive' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=bt_expectancy_non_positive\n`);
+        continue;
+      }
+      if (!cand.backtest_training_end_date) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=missing_training_end_date\n`);
+        continue;
+      }
+
+      try {
+        await assertNoLookAheadLeakage(sql, winnerId);
+        await assertNoContractRoll(sql, cand.instrument_id, opts.allowRollTest);
+      } catch (e) {
+        const reason = (e as Error).message;
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=${reason}\n`);
+        continue;
+      }
+      if (!(await isInstrumentActive(sql, cand.instrument_id))) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'instrument_inactive' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=instrument_inactive\n`);
+        continue;
+      }
+      if (await blownRecently(sql, winnerId, 30)) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'blown_within_30d' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=blown_within_30d\n`);
+        continue;
+      }
+
+      const seat = seats[nextSeatIndex] ?? null;
+      if (seat === null) {
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'no_free_bench_seat' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort skip winner=${winnerId} reason=no_free_bench_seat\n`);
+        continue;
+      }
+      nextSeatIndex += 1;
+
+      await assertNotLiveOnRealAccount(sql, seat.id);
+      const flat = await assertFlatMaster(sql, seat.id);
+      if (flat.deferred) {
+        const reason = `open_position ${flat.reason ?? 'unknown'}`;
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1, status: 'deferred', reason };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort defer winner=${winnerId} seat=${seat.id} reason=${reason}\n`);
+        continue;
+      }
+
+      if (opts.dryRun) {
+        emitDrySql(opts, 'ENROLL verification cohort', {
+          firm,
+          winner_id: winnerId,
+          sim_account_id: seat.id,
+          account_name: seat.name,
+          contract_size: contractSize,
+          daily_loss_limit: dll,
+          max_drawdown: maxdd,
+          verification_pin: true,
+        });
+        const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: -1, status: 'enrolled', reason: 'dry-run' };
+        summary.enrollments.push(res);
+        process.stdout.write(`verification-cohort dry-run winner=${winnerId} firm=${firm} seat=${seat.id}\n`);
+        continue;
+      }
+
+      let benchRowId = -1;
+      await sql.begin(async (tx) => {
+        const liveConflict = await tx<{ id: number }[]>`
+          SELECT id FROM live_strategies
+          WHERE winner_id = ${winnerId}
+            AND sim_account_id = ${seat.id}
+            AND role = 'live'
+          FOR UPDATE
+        `;
+        if (liveConflict.length > 0) {
+          throw new Error(`refusing to alter role=live live_strategy id=${liveConflict[0].id}`);
+        }
+
+        const rows = await tx<{ id: number }[]>`
+          INSERT INTO forward_test_bench (
+            winner_id,
+            firm,
+            sim_account_id,
+            status,
+            backtest_expectancy_per_trade,
+            backtest_pa_score_at_enrollment,
+            backtest_eval_score_at_enrollment,
+            backtest_training_end_date,
+            expected_weekly_trades,
+            firms,
+            enrolled_at,
+            verification_pin
+          ) VALUES (
+            ${winnerId},
+            ${firm},
+            ${seat.id},
+            'testing',
+            ${cand.backtest_expectancy_per_trade},
+            ${cand.backtest_pa_score_at_enrollment},
+            ${cand.backtest_eval_score_at_enrollment},
+            ${cand.backtest_training_end_date},
+            ${cand.expected_weekly_trades},
+            ${[firm]},
+            now(),
+            true
+          )
+          RETURNING id
+        `;
+        benchRowId = rows[0].id;
+
+        const liveRows = await tx<{ id: number }[]>`
+          INSERT INTO live_strategies (
+            winner_id,
+            sim_account_id,
+            is_enabled,
+            role,
+            execution_status,
+            max_positions,
+            trading_days,
+            entry_timing_mode,
+            contract_size,
+            daily_loss_limit,
+            max_drawdown,
+            verification_pin,
+            created_at,
+            updated_at
+          ) VALUES (
+            ${winnerId},
+            ${seat.id},
+            true,
+            'bench',
+            'pending',
+            1,
+            'Mon,Tue,Wed,Thu,Fri',
+            'signal_close',
+            ${contractSize},
+            ${dll},
+            ${maxdd},
+            true,
+            now(),
+            now()
+          )
+          ON CONFLICT (winner_id, sim_account_id) DO UPDATE
+            SET is_enabled = EXCLUDED.is_enabled,
+                role = EXCLUDED.role,
+                execution_status = EXCLUDED.execution_status,
+                max_positions = EXCLUDED.max_positions,
+                trading_days = EXCLUDED.trading_days,
+                entry_timing_mode = EXCLUDED.entry_timing_mode,
+                contract_size = EXCLUDED.contract_size,
+                daily_loss_limit = EXCLUDED.daily_loss_limit,
+                max_drawdown = EXCLUDED.max_drawdown,
+                verification_pin = EXCLUDED.verification_pin,
+                updated_at = now()
+          WHERE live_strategies.role <> 'live'
+          RETURNING id
+        `;
+        if (liveRows.length === 0) {
+          throw new Error(`refusing to alter role=live live_strategy for winner=${winnerId} seat=${seat.id}`);
+        }
+      });
+
+      const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: seat.id, bench_row_id: benchRowId, status: 'enrolled' };
+      summary.enrollments.push(res);
+      process.stdout.write(`verification-cohort enrolled winner=${winnerId} firm=${firm} bench_row=${benchRowId} seat=${seat.id}\n`);
+    } catch (e) {
+      pushRowError(summary, `enroll-verification-cohort winner_id=${winnerId}`, e);
+      process.stderr.write(`refresh_bench: enroll-verification-cohort winner=${winnerId} skipped: ${(e as Error).message}\n`);
+    }
+  }
+
+  return summary.errors.length > 0 ? 5 : 0;
+}
+
+async function resolveVerificationCohortFirm(sql: Sql, opts: CliOptions): Promise<string | null> {
+  if (opts.firm !== null) return opts.firm;
+  const rows = await sql<{ firm: string }[]>`
+    SELECT firm FROM forward_test_config
+    WHERE enabled = true
+    ORDER BY firm
+    LIMIT 1
+  `;
+  return rows[0]?.firm ?? null;
+}
+
+async function loadEligibleVerificationSeats(sql: Sql, accountPattern: string | null): Promise<VerificationSeat[]> {
+  const rows = await sql<{ id: number; name: string }[]>`
+    SELECT id, name FROM sim_accounts
+    WHERE role = 'bench'
+      ${accountPattern === null ? sql`` : sql`AND name LIKE ${accountPattern + '%'}`}
+      AND id NOT IN (
+        SELECT sim_account_id FROM forward_test_bench
+        WHERE status IN ('testing','graduated')
+      )
+    ORDER BY id
+  `;
+  return rows.map((row): VerificationSeat => ({ id: row.id, name: row.name }));
+}
+
+async function isAlreadyPinnedEnrolled(sql: Sql, winnerId: string): Promise<boolean> {
+  const rows = await sql<{ exists: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM forward_test_bench
+      WHERE winner_id = ${winnerId}
+        AND status IN ('testing','graduated')
+        AND verification_pin = true
+    ) AS exists
+  `;
+  return rows[0]?.exists === true;
+}
+
+async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, phase: Phase): Promise<Candidate | null> {
+  const rows = await sql<{
+    winner_id: string;
+    instrument_id: string;
+    strategy_type_id: string;
+    backtest_expectancy_per_trade: string | number | null;
+    backtest_pa_score_at_enrollment: string | number | null;
+    backtest_eval_score_at_enrollment: string | number | null;
+    backtest_training_end_date: Date | null;
+    expected_weekly_trades: string | number | null;
+    score: string | number | null;
+  }[]>`
+    SELECT
+      w.id                                                        AS winner_id,
+      w.instrument_id                                             AS instrument_id,
+      w.strategy_type_id                                          AS strategy_type_id,
+      CASE WHEN w.trials_at_discovery > 0
+           THEN w.net_profit::numeric / w.trials_at_discovery
+           ELSE NULL END                                          AS backtest_expectancy_per_trade,
+      w.apex_potential_score                                      AS backtest_pa_score_at_enrollment,
+      w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
+      r.backtest_end                                              AS backtest_training_end_date,
+      COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
+      w.apex_potential_score                                      AS score
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    WHERE w.id = ${winnerId}
+      AND w.status IN ('validated','deployed')
+      AND w.net_profit > 0
+      AND w.trials_at_discovery > 0
+      AND w.apex_potential_score IS NOT NULL
+      AND r.backtest_end IS NOT NULL
+    LIMIT 1
+  `;
+  const r = rows[0] ?? null;
+  if (r === null) return null;
+  return {
+    winner_id: r.winner_id,
+    firm,
+    phase,
+    backtest_expectancy_per_trade: r.backtest_expectancy_per_trade === null ? 0 : Number(r.backtest_expectancy_per_trade),
+    backtest_pa_score_at_enrollment: r.backtest_pa_score_at_enrollment === null ? null : Number(r.backtest_pa_score_at_enrollment),
+    backtest_eval_score_at_enrollment: r.backtest_eval_score_at_enrollment === null ? null : Number(r.backtest_eval_score_at_enrollment),
+    backtest_training_end_date: r.backtest_training_end_date === null ? '' : r.backtest_training_end_date.toISOString().slice(0, 10),
+    expected_weekly_trades: r.expected_weekly_trades === null ? null : Number(r.expected_weekly_trades),
+    instrument_id: r.instrument_id,
+    strategy_type_id: r.strategy_type_id,
+    score: r.score === null ? 0 : Number(r.score),
+  };
+}
+
 async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise<Candidate[]> {
   // SCHEMA-REALITY (2026-05-15, issue #259 Phantom-4 close-out + 2026-05-15 hot-fix):
   //
@@ -1924,10 +2332,11 @@ interface DiversityPickResult {
 }
 
 async function loadCurrentBenchDiversity(sql: Sql, firm: string): Promise<DiversitySnapshot> {
-  const rows = await sql<{ winner_id: string; instrument_id: string | null; strategy_type_id: string | null }[]>`
+  const rows = await sql<{ winner_id: string; instrument_id: string | null; strategy_type_id: string | null; verification_pin: boolean }[]>`
     SELECT b.winner_id,
            w.instrument_id     AS instrument_id,
-           w.strategy_type_id  AS strategy_type_id
+           w.strategy_type_id  AS strategy_type_id,
+           b.verification_pin  AS verification_pin
       FROM forward_test_bench b
       JOIN winners w ON w.id = b.winner_id
      WHERE b.firm = ${firm}
@@ -1941,6 +2350,9 @@ async function loadCurrentBenchDiversity(sql: Sql, firm: string): Promise<Divers
   };
   for (const r of rows) {
     snap.enrolledWinnerIds.add(r.winner_id);
+    // Verification-pinned rows still seed winner dedup, but they do not consume
+    // instrument/strategy diversity cap budget for the daily picker.
+    if (r.verification_pin === true) continue;
     const inst = r.instrument_id ?? '__unknown__';
     const st = r.strategy_type_id ?? '__unknown__';
     snap.instrumentCount.set(inst, (snap.instrumentCount.get(inst) ?? 0) + 1);
@@ -2144,7 +2556,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false, autoBumpEvict: false }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
@@ -2306,6 +2718,7 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
     FROM forward_test_bench
     WHERE firm = ${cfg.firm}
       AND status = 'testing'
+      AND verification_pin = false
     ORDER BY forward_score_pa ASC NULLS LAST
     LIMIT 1
   `;
@@ -2344,6 +2757,7 @@ async function rotateFirm(sql: Sql, opts: CliOptions, summary: RefreshSummary, c
            retire_reason = 'rotated_out'
      WHERE id = ${w.id}
        AND status = 'testing'
+       AND verification_pin = false
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -2492,6 +2906,7 @@ interface AutoBumpOccupantRow {
   matched_trades: number | string | null;
   expected_weekly_trades: number | string | null;
   forward_score: number | string | null;
+  verification_pin: boolean;
 }
 
 interface AutoBumpWaitingRow {
@@ -2687,7 +3102,8 @@ async function loadAutoBumpOccupants(sql: Sql, opts: CliOptions): Promise<SeatOc
            -- #488 / PRD §9.6: use winners.trades_per_tradeable_day * 7 as the same expected-rate proxy
            -- used by candidate enrollment snapshots, so bump priority is progress-rate rather than recency.
            COALESCE(w.trades_per_tradeable_day, 0) * 7 AS expected_weekly_trades,
-           w.forward_score AS forward_score
+           w.forward_score AS forward_score,
+           b.verification_pin AS verification_pin
       FROM forward_test_bench b
       JOIN winners w ON w.id = b.winner_id
       LEFT JOIN live_strategies ls
@@ -2707,6 +3123,7 @@ async function loadAutoBumpOccupants(sql: Sql, opts: CliOptions): Promise<SeatOc
     targetN: DEFAULT_TARGET_N,
     expectedWeeklyTrades: Number(row.expected_weekly_trades ?? 0),
     forwardScore: row.forward_score === null ? null : Number(row.forward_score),
+    verificationPin: row.verification_pin === true,
   }));
 }
 
@@ -2866,6 +3283,7 @@ export async function applyAutoBumpEvictions(
                retire_reason = 'rotated_out'
          WHERE id = ${benchRowId}
            AND status = 'testing'
+           AND verification_pin = false
            AND NOT EXISTS (
                  SELECT 1 FROM live_positions lp
                    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -3025,6 +3443,19 @@ async function runSingleStep(sql: Sql, opts: CliOptions): Promise<number> {
     case 'rotate':   await runRotate(sql, opts, s);   break;
     case 'graduate': await runGraduate(sql, opts, s); break;
     case 'promote':  await runPromote(sql, opts, s);  break;
+    case 'enroll-verification-cohort': {
+      const exitCode = await runEnrollVerificationCohort(sql, opts, s);
+      s.finishedAt = new Date().toISOString();
+      if (!opts.dryRun) appendLearning(s);
+      if (opts.json) process.stdout.write(JSON.stringify(s, null, 2) + '\n');
+      for (const rowErr of s.rowErrors) {
+        process.stderr.write(`refresh_bench: row-skip (non-fatal): ${rowErr}\n`);
+      }
+      for (const errMsg of s.errors) {
+        process.stderr.write(`refresh_bench: error: ${errMsg}\n`);
+      }
+      return exitCode;
+    }
     default:
       process.stderr.write(`refresh_bench: runSingleStep called with unsupported command ${opts.command}\n`);
       return 2;

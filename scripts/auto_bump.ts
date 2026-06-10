@@ -7,6 +7,7 @@ export interface SeatOccupant {
   targetN: number;
   expectedWeeklyTrades: number;
   forwardScore: number | null;
+  verificationPin: boolean;
 }
 
 export interface WaitingCandidate {
@@ -48,6 +49,7 @@ interface OccupantScore {
   isSlow: boolean;
   isGood: boolean;
   slowGoodPending: boolean;
+  pinned: boolean;
 }
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -74,6 +76,7 @@ export function planAutoBump(
     const rawAgeHours = (nowMs - safeDateMs(occupant.enrolledAt)) / HOUR_MS;
     const ageHours = Math.max(AGE_HOURS_EPSILON, finiteOrZero(rawAgeHours));
     const forwardScore = occupant.forwardScore;
+    const pinned = occupant.verificationPin === true;
 
     return {
       occupant,
@@ -84,11 +87,12 @@ export function planAutoBump(
       isSlow: finiteOrZero(occupant.expectedWeeklyTrades) <= safeSlowWeeklyTradesThreshold,
       isGood: forwardScore !== null && Number.isFinite(forwardScore) && forwardScore >= safeSlowGoodMinForwardScore,
       slowGoodPending: false,
+      pinned,
     };
   }).map((score): OccupantScore => ({
     ...score,
     // AC#3: slow-but-good seats only receive quota protection while still pending N.
-    slowGoodPending: score.isSlow && score.isGood && !score.reachedN,
+    slowGoodPending: score.isSlow && score.isGood && !score.reachedN && !score.pinned,
   }));
 
   const reserved = Math.ceil(safeSlowQuotaFraction * safeTotalSeats);
@@ -121,6 +125,7 @@ export function planAutoBump(
       // AC#3: tenure floor, reached-N promotion exit, and slow quota all block eviction-for-room.
       !score.withinTenure &&
       !score.reachedN &&
+      !score.pinned &&
       !protectedSet.has(score.occupant.benchRowId)
     )
     .sort((a, b) => {
@@ -135,9 +140,10 @@ export function planAutoBump(
   enroll.push(...remainingWaiting.slice(0, evictionCount));
 
   const leftoverWaiting = waitingByPriority.length - enroll.length;
+  const pinnedCount = scored.filter((score) => score.pinned).length;
   const reason =
     `free_filled=${freeSeatEnrollCount}; evictions=${evict.length}; ` +
-    `protected_slow=${protectedSlow.length}; leftover_waiting=${leftoverWaiting}`;
+    `protected_slow=${protectedSlow.length}; pinned=${pinnedCount}; leftover_waiting=${leftoverWaiting}`;
 
   return { enroll, evict, protectedSlow, reason };
 }
