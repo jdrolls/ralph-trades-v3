@@ -31,6 +31,7 @@ function occupant(overrides: Partial<SeatOccupant> = {}): SeatOccupant {
     targetN: overrides.targetN ?? 30,
     expectedWeeklyTrades: overrides.expectedWeeklyTrades ?? 12,
     forwardScore: overrides.forwardScore ?? 0.5,
+    verificationPin: overrides.verificationPin ?? false,
   };
 }
 
@@ -131,6 +132,43 @@ describe('planAutoBump', () => {
 
     expect(plan.evict).toEqual([41]);
     expect(plan.enroll.map((c) => c.winnerId)).toEqual(['BETTER_WAIT']);
+  });
+
+  test('pinned out-of-tenure low-progress occupant is never evicted for room', () => {
+    const plan = planAutoBump(
+      [occupant({ benchRowId: 51, enrolledAt: hoursAgo(100), matchedTrades: 0, expectedWeeklyTrades: 20, forwardScore: 0.1, verificationPin: true })],
+      [waiting({ winnerId: 'BETTER_WAIT', expectedWeeklyTrades: 35, forwardScore: 0.8 })],
+      0,
+      NOW,
+      cfg({ totalSeats: 1 }),
+    );
+
+    expect(plan.evict).not.toContain(51);
+    expect(plan.evict).toEqual([]);
+    expect(plan.enroll).toEqual([]);
+    expect(plan.reason).toContain('pinned=1');
+  });
+
+  test('pinned slow-good occupant does not consume slow quota', () => {
+    const plan = planAutoBump(
+      [
+        occupant({ benchRowId: 61, enrolledAt: hoursAgo(72), matchedTrades: 4, expectedWeeklyTrades: 2, forwardScore: 0.99, verificationPin: true }),
+        occupant({ benchRowId: 62, enrolledAt: hoursAgo(72), matchedTrades: 4, expectedWeeklyTrades: 3, forwardScore: 0.75 }),
+        occupant({ benchRowId: 63, enrolledAt: hoursAgo(72), matchedTrades: 4, expectedWeeklyTrades: 20, forwardScore: 0.2 }),
+      ],
+      [
+        waiting({ winnerId: 'FAST_A', expectedWeeklyTrades: 50, forwardScore: 0.95 }),
+        waiting({ winnerId: 'FAST_B', expectedWeeklyTrades: 45, forwardScore: 0.94 }),
+      ],
+      0,
+      NOW,
+      cfg({ totalSeats: 4, slowStrategyQuotaFraction: 0.25 }),
+    );
+
+    expect(plan.protectedSlow).toEqual([62]);
+    expect(plan.protectedSlow).not.toContain(61);
+    expect(plan.evict).toEqual([63]);
+    expect(plan.evict).not.toContain(61);
   });
 
   test('waiting priority uses expected progress-rate, not recency or input order', () => {

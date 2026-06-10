@@ -124,6 +124,22 @@ describe('Diversified picker — instrument cap', () => {
     expect(result.picked.length).toBe(0);
     expect(result.rejected[0].reason).toBe('instrument_cap');
   });
+
+  test('snapshot with pinned cohort excluded from counts leaves instrument cap room', () => {
+    const snap = emptySnap();
+    for (const w of ['PIN_1', 'PIN_2', 'PIN_3']) snap.enrolledWinnerIds.add(w);
+    const cands = [
+      makeCandidate({ winner_id: 'WIN_NEW_A', instrument_id: 'PL.v.0', strategy_type_id: 'breakout', score: 100 }),
+      makeCandidate({ winner_id: 'PIN_1', instrument_id: 'PL.v.0', strategy_type_id: 'trend', score: 99 }),
+    ];
+
+    const result = pickDiversifiedCandidates(cands, snap, 2, 10);
+
+    expect(result.instrumentCap).toBe(2);
+    expect(result.picked.map((c) => c.winner_id)).toEqual(['WIN_NEW_A']);
+    expect(result.rejected[0].winner_id).toBe('PIN_1');
+    expect(result.rejected[0].reason).toBe('duplicate_winner');
+  });
 });
 
 describe('Diversified picker — strategy_type cap', () => {
