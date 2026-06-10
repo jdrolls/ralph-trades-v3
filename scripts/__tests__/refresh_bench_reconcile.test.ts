@@ -20,7 +20,8 @@ function ftb(overrides: Partial<ReconcileFtbRow> & { id: number; winner_id: stri
     firm: overrides.firm,
     firms: overrides.firms ?? null,
     sim_account_id: overrides.sim_account_id,
-    sim_trade_count: overrides.sim_trade_count ?? 0,
+    // Preserve an EXPLICIT null (prod column is nullable) — only default when omitted.
+    sim_trade_count: overrides.sim_trade_count === undefined ? 0 : overrides.sim_trade_count,
     verification_pin: overrides.verification_pin ?? false,
     status: overrides.status ?? 'testing',
   };
@@ -136,6 +137,63 @@ describe('planReconcile', () => {
 
     expect(plan.collapseRetires.map((r) => r.bench_row_id)).toEqual([13, 11]);
     expect(plan.collapseRetires.every((r) => r.survivor_bench_row_id === 12)).toBe(true);
+  });
+
+  test('multiple pinned rows in one winner group: no pinned row is ever retired or disabled, even on ls pin-drift', () => {
+    // Winner with TWO pinned ftb rows (operator-managed pair) + one unpinned sibling.
+    const ftbRows = [
+      ftb({ id: 41, winner_id: 'DOUBLE_PIN', firm: 'apex', sim_account_id: 401, sim_trade_count: 10, verification_pin: true }),
+      ftb({ id: 42, winner_id: 'DOUBLE_PIN', firm: 'goat', sim_account_id: 402, sim_trade_count: 5, verification_pin: true }),
+      ftb({ id: 43, winner_id: 'DOUBLE_PIN', firm: 'mffu', sim_account_id: 403, sim_trade_count: 99 }),
+    ];
+    // Ledger pin-drift: seat 402's ls row is NOT pinned even though its ftb row is.
+    // The active-after-collapse set (not the ls pin filter) must protect it from disable.
+    const lsRows = [
+      ls({ winner_id: 'DOUBLE_PIN', sim_account_id: 401, verification_pin: true }),
+      ls({ winner_id: 'DOUBLE_PIN', sim_account_id: 402, verification_pin: false }),
+      ls({ winner_id: 'DOUBLE_PIN', sim_account_id: 403 }),
+    ];
+
+    const plan = planReconcile(ftbRows, lsRows);
+
+    // Survivor = id 41 (pin first, then trade count desc). Pinned non-survivor 42 stays active.
+    // Only the unpinned sibling 43 retires — despite carrying the highest trade count.
+    expect(plan.collapseRetires).toEqual([
+      { bench_row_id: 43, winner_id: 'DOUBLE_PIN', sim_account_id: 403, firm: 'mffu', survivor_bench_row_id: 41 },
+    ]);
+    // Pinned survivor never gets a firms[] rewrite.
+    expect(plan.survivorFirmsUpdates).toEqual([]);
+    // Retired sibling's ls pair is disabled; BOTH pinned seats survive — including the
+    // pin-drifted seat 402 whose protection comes from activeAfterCollapse, not the ls pin.
+    expect(plan.lsDisablePairs).toEqual([
+      { winner_id: 'DOUBLE_PIN', sim_account_id: 403 },
+    ]);
+  });
+
+  test('NULL sim_trade_count sorts as 0 and survivor pick stays deterministic', () => {
+    // Mixed null/number: the numbered row wins even with a small count.
+    const mixed = planReconcile(
+      [
+        ftb({ id: 51, winner_id: 'NULL_MIX', firm: 'apex', sim_account_id: 501, sim_trade_count: null }),
+        ftb({ id: 52, winner_id: 'NULL_MIX', firm: 'goat', sim_account_id: 502, sim_trade_count: 3 }),
+        ftb({ id: 53, winner_id: 'NULL_MIX', firm: 'mffu', sim_account_id: 503, sim_trade_count: null }),
+      ],
+      [],
+    );
+    expect(mixed.collapseRetires.every((r) => r.survivor_bench_row_id === 52)).toBe(true);
+    expect(mixed.collapseRetires.map((r) => r.bench_row_id)).toEqual([51, 53]);
+
+    // All-null group: deterministic lowest-id survivor (a NaN-poisoned sort would not be).
+    const allNull = planReconcile(
+      [
+        ftb({ id: 61, winner_id: 'ALL_NULL', firm: 'apex', sim_account_id: 601, sim_trade_count: null }),
+        ftb({ id: 62, winner_id: 'ALL_NULL', firm: 'goat', sim_account_id: 602, sim_trade_count: null }),
+      ],
+      [],
+    );
+    expect(allNull.collapseRetires).toEqual([
+      { bench_row_id: 62, winner_id: 'ALL_NULL', sim_account_id: 602, firm: 'goat', survivor_bench_row_id: 61 },
+    ]);
   });
 });
 
