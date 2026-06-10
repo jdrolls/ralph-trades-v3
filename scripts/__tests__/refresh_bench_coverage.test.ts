@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { planCoverageEnrollment, type CoverageCandidate } from '../refresh_bench.ts';
+import { coverageCandidateIsPlannable, planCoverageEnrollment, type CoverageCandidate } from '../refresh_bench.ts';
 
 function makeCandidate(overrides: Partial<{
   winner_id: string;
@@ -239,5 +239,45 @@ describe('planCoverageEnrollment — determinism', () => {
       { winner_id: 'A1', akey: 'A', firm: 'a' },
       { winner_id: 'B1', akey: 'B', firm: 'a' },
     ]);
+  });
+});
+
+describe("coverageCandidateIsPlannable (guard pre-filter)", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const now = Date.parse("2026-06-10T05:00:00Z");
+  test("look-ahead: backtest_end inside (or at) the 14d window is NOT plannable; older is", () => {
+    expect(coverageCandidateIsPlannable(new Date(now - 13 * DAY), null, false, now)).toBe(false);
+    expect(coverageCandidateIsPlannable(new Date(now - 14 * DAY), null, false, now)).toBe(false); // >= boundary, mirrors guard
+    expect(coverageCandidateIsPlannable(new Date(now - 15 * DAY), null, false, now)).toBe(true);
+    expect(coverageCandidateIsPlannable(null, null, false, now)).toBe(true);
+  });
+  test("contract roll: roll within (or at) now+14d blocks; later/NULL passes; allowRollTest overrides", () => {
+    const oldEnd = new Date(now - 30 * DAY);
+    expect(coverageCandidateIsPlannable(oldEnd, new Date(now + 1 * DAY), false, now)).toBe(false);
+    expect(coverageCandidateIsPlannable(oldEnd, new Date(now + 14 * DAY), false, now)).toBe(false); // <= boundary
+    expect(coverageCandidateIsPlannable(oldEnd, new Date(now + 15 * DAY), false, now)).toBe(true);
+    expect(coverageCandidateIsPlannable(oldEnd, null, false, now)).toBe(true);
+    expect(coverageCandidateIsPlannable(oldEnd, new Date(now + 1 * DAY), true, now)).toBe(true); // override
+  });
+  test("roll-blocked high-volume candidates no longer starve plannable picks (the 2026-06-10 roll-week regression shape)", () => {
+    // One headroom slot. Higher-score candidate would be roll-blocked; pre-filter
+    // removes it from the pool BEFORE planning, so the plannable one gets the slot.
+    const mk = (id, akey, score) => ({
+      winner_id: id, firm: "", phase: "pa", backtest_expectancy_per_trade: 1,
+      backtest_pa_score_at_enrollment: score, backtest_eval_score_at_enrollment: score,
+      backtest_training_end_date: "2026-05-01", expected_weekly_trades: 5,
+      instrument_id: "X.v.0", strategy_type_id: "orb", score, akey,
+    });
+    const pool = [mk("PLANNABLE", "GC|standard|stop_breakout|wide", 50)];
+    const plan = planCoverageEnrollment({
+      targets: [
+        { akey: "NG|micro|limit_scalp|wide", discoveryVolume: 500, currentDistinctBenchWinners: 0 },
+        { akey: "GC|standard|stop_breakout|wide", discoveryVolume: 84, currentDistinctBenchWinners: 2 },
+      ],
+      validatedCandidates: pool, // roll-blocked NG candidate already filtered OUT
+      firmHeadroom: { apex: 1 },
+      quorum: 3,
+    });
+    expect(plan.picks).toEqual([{ winner_id: "PLANNABLE", akey: "GC|standard|stop_breakout|wide", firm: "apex" }]);
   });
 });

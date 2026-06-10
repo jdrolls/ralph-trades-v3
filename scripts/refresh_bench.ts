@@ -307,6 +307,28 @@ export function deriveArchetypeKey(
   return `${root}|${scale}|${mechanic}|${band}`;
 }
 
+/**
+ * Coverage pool guard pre-filter (PURE). Mirrors the two deterministic enroll
+ * guards so the headroom-bounded planner never spends a slot on a certain reject:
+ *  - look-ahead (assertNoLookAheadLeakage semantics): blocked when
+ *    backtest_end >= now − 14d  (note >=, matching the guard's boundary op)
+ *  - contract roll (assertNoContractRoll semantics): blocked when a known
+ *    next roll date <= now + 14d; NULL roll date passes through; allowRollTest
+ *    overrides exactly like the CLI flag does for tryEnrollOne.
+ * tryEnrollOne remains the authoritative enforcement — this only shapes the pool.
+ */
+export function coverageCandidateIsPlannable(
+  backtestEnd: Date | null,
+  nextRollDate: Date | null,
+  allowRollTest: boolean,
+  nowMs: number,
+): boolean {
+  const DAY = 24 * 60 * 60 * 1000;
+  if (backtestEnd !== null && backtestEnd.getTime() >= nowMs - 14 * DAY) return false;
+  if (!allowRollTest && nextRollDate !== null && nextRollDate.getTime() <= nowMs + 14 * DAY) return false;
+  return true;
+}
+
 function pickFirmWithMostHeadroom(firmHeadroom: Map<string, number>): string | null {
   let bestFirm: string | null = null;
   let bestHeadroom = 0;
@@ -2060,6 +2082,7 @@ async function runCoverageEnrollment(
     backtest_training_end_date: Date | null;
     expected_weekly_trades: string | number | null;
     score: string | number | null;
+    next_roll_date: Date | null;
   }[]>`
     SELECT
       w.id                                                        AS winner_id,
@@ -2076,10 +2099,19 @@ async function runCoverageEnrollment(
       w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
       r.backtest_end                                              AS backtest_training_end_date,
       COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
-      w.apex_potential_score                                      AS score
+      w.apex_potential_score                                      AS score,
+      roll.roll_date                                              AS next_roll_date
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     JOIN instruments i ON i.id = w.instrument_id
+    LEFT JOIN LATERAL (
+      SELECT rc.roll_date
+        FROM instrument_roll_calendar rc
+       WHERE rc.instrument_id = w.instrument_id
+         AND rc.roll_date >= CURRENT_DATE
+       ORDER BY rc.roll_date ASC
+       LIMIT 1
+    ) roll ON true
    WHERE w.edge_status = 'edge_validated'
      AND w.net_profit > 0
      AND w.trials_at_discovery > 0
@@ -2097,7 +2129,21 @@ async function runCoverageEnrollment(
               AND ls.is_enabled = true
          )
   `;
-  const validatedCandidates: CoverageCandidate[] = candidateRows
+  // Guard pre-filter (planner starvation fix, 2026-06-10): the planner is headroom-
+  // bounded, so a pick that tryEnrollOne will certainly reject (contract roll within
+  // 14d, look-ahead window) burns a slot a guard-passing lower-volume candidate
+  // needed — during roll week the whole plan can starve to 0 enrollments. Apply the
+  // two cheap, deterministic guards to the POOL before planning. tryEnrollOne still
+  // re-runs both authoritatively (defense in depth); semantics mirror
+  // assertNoContractRoll / assertNoLookAheadLeakage exactly (boundary ops included).
+  const plannableRows = candidateRows.filter((r) =>
+    coverageCandidateIsPlannable(
+      r.backtest_training_end_date,
+      r.next_roll_date,
+      opts.allowRollTest,
+      Date.now(),
+    ));
+  const validatedCandidates: CoverageCandidate[] = plannableRows
     .filter((r) => !crossFirmEnrolledWinnerIds.has(r.winner_id))
     .map((r) => ({
       winner_id: r.winner_id,
