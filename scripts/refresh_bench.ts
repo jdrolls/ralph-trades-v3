@@ -1466,6 +1466,9 @@ function appendLearning(summary: RefreshSummary): void {
       rotations: summary.rotations,
       errors: summary.errors,
       rowErrors: summary.rowErrors,
+      // Issue #558 Phase 2 (SFH re-review blocker): the coverage section — incl. the
+      // demand queue — gets a DURABLE surface even on digest-silent nights.
+      coverage: summary.coverage ?? null,
     };
     appendFileSync(path, JSON.stringify(record) + '\n');
   } catch (e) {
@@ -1943,7 +1946,7 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
     } catch (e) {
       // Visible but non-fatal: a broken coverage pass must not kill the legacy fill,
       // and pushRowError keeps safety-guard trips (mass-disable / real-account) FATAL.
-      pushRowError(summary, 'coverage', e);
+      pushRowError(summary, 'coverage PASS-LEVEL failure (entire coverage pass aborted)', e);
     }
   }
   for (const cfg of cfgs) {
