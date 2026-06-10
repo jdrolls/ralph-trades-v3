@@ -129,10 +129,21 @@ def test_decide_inheritance_own_t0_blocks_first():
     assert reason == "per-seat t0>0 fatal — never waived"
 
 
-def test_decide_inheritance_gold_gated_blocks():
+def test_decide_inheritance_gold_no_longer_blocks():
     status, reason = av.decide_inheritance(_seat(), "archetype_verified", True)
-    assert status == "not_inherited"
-    assert "gold/metal" in reason
+    assert status == "inherit_execution_verified"
+    assert "would inherit" in reason
+
+
+def test_decide_inheritance_gold_matches_non_gold_verdict():
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=7, t1_each=7, t0_each=0, count=3))
+    assert pooled["status"] == "archetype_verified"
+    seat = _seat(matched=5, t0=0, t1=5)
+    gold_status, gold_reason = av.decide_inheritance(seat, pooled["status"], True)
+    non_gold_status, non_gold_reason = av.decide_inheritance(seat, pooled["status"], False)
+    assert (gold_status, gold_reason) == (non_gold_status, non_gold_reason)
+    assert gold_status == "inherit_execution_verified"
+    assert "would inherit" in gold_reason
 
 
 def test_decide_inheritance_archetype_unverified_blocks():
