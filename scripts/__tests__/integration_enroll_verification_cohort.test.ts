@@ -213,4 +213,19 @@ describe('enroll-verification-cohort', () => {
     expect(r.code).toBe(2);
     expect(r.stderr).toContain('--winners');
   });
+
+  // Regression for PR #555 silent-failure-hunter F1/F2: a run where a requested winner
+  // cannot be seated must report a loud aggregate tally + exit non-zero, NOT exit 0.
+  test('exits non-zero with INCOMPLETE + SUMMARY when a requested winner cannot be seated', async () => {
+    const bogus = '00000000-0000-0000-0000-0000000000ff'; // not a real winner → snapshot null → skipped
+    const r = runBun([
+      'enroll-verification-cohort',
+      '--firm', TEST_FIRM,
+      '--winners', bogus,
+      '--account-pattern', ACCOUNT_PREFIX,
+    ]);
+    expect(r.code).not.toBe(0);
+    expect(r.stdout).toContain('verification-cohort SUMMARY requested=1 enrolled=0');
+    expect(r.stderr).toContain('INCOMPLETE');
+  });
 });

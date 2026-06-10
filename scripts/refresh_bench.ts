@@ -1891,6 +1891,9 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
     return 2;
   }
 
+  // Snapshot enrollments length so the end-of-run tally counts only THIS command's rows.
+  const enrollBaseline = summary.enrollments.length;
+
   const contractSize = opts.verificationCohortContractSize ?? 1;
   const dll = opts.verificationCohortDll ?? 500;
   const maxdd = opts.verificationCohortMaxdd ?? 2000;
@@ -2126,7 +2129,33 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
     }
   }
 
-  return summary.errors.length > 0 ? 5 : 0;
+  // F1/F2 (silent-failure-hunter, PR #555): an enroll run where 0-of-N winners actually seat
+  // must NOT report success — the archetype verifier would then silently never reach its
+  // >=3-distinct-seat quorum. Emit a loud aggregate tally and return non-zero on ANY shortfall
+  // (a winner neither newly-enrolled nor already-pinned). `already_pinned_enrolled` is the only
+  // legitimate no-op; dry-run rows carry status 'enrolled', so dry-runs still exit 0.
+  const cohortRows = summary.enrollments.slice(enrollBaseline);
+  const enrolledCount = cohortRows.filter((r) => r.status === 'enrolled').length;
+  const alreadyPinned = cohortRows.filter((r) => r.status === 'skipped' && r.reason === 'already_pinned_enrolled').length;
+  const deferredCount = cohortRows.filter((r) => r.status === 'deferred').length;
+  const skippedCount = cohortRows.filter((r) => r.status === 'skipped' && r.reason !== 'already_pinned_enrolled').length;
+  const noSeatCount = cohortRows.filter((r) => r.reason === 'no_free_bench_seat').length;
+  const requested = winnerIds.length;
+  const accountedFor = enrolledCount + alreadyPinned;
+  process.stdout.write(
+    `verification-cohort SUMMARY requested=${requested} enrolled=${enrolledCount} ` +
+    `already_pinned=${alreadyPinned} skipped=${skippedCount} deferred=${deferredCount} no_seat=${noSeatCount}\n`,
+  );
+
+  if (summary.errors.length > 0) return 5;
+  if (accountedFor < requested) {
+    process.stderr.write(
+      `refresh_bench: enroll-verification-cohort INCOMPLETE — ${requested - accountedFor} of ${requested} ` +
+      `winner(s) not seated (enrolled=${enrolledCount} already_pinned=${alreadyPinned}); see skip/defer reasons above\n`,
+    );
+    return 6;
+  }
+  return 0;
 }
 
 async function resolveVerificationCohortFirm(sql: Sql, opts: CliOptions): Promise<string | null> {
