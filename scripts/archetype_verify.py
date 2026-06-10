@@ -239,12 +239,16 @@ def pool_archetype_evidence(contributors) -> dict:
 
 
 def decide_inheritance(seat, archetype_status, gold_gated):
+    # gold_gated is retained as an observability input (the caller still records it on the
+    # shadow row) but NO LONGER blocks inheritance: the gold .v.0-mark realized-fill bug
+    # (#473) shipped + deployed 2026-06-08, and the residual #472 is unrealized-only —
+    # open-position marks across session boundaries — which does not touch the closed
+    # round-trip fills this verifier measures via nt_executions ground truth. Gold execution
+    # fidelity is now trustworthy for pooling, so gold seats run the normal inheritance logic.
     try:
         own_t0 = _safe_int(seat.get("t0") if isinstance(seat, dict) else None)
         if own_t0 > 0:
             return ("not_inherited", "per-seat t0>0 fatal — never waived")
-        if gold_gated:
-            return ("not_inherited", "gold/metal root gated pending marking fix #472/#473")
         if archetype_status != "archetype_verified":
             return ("not_inherited", "archetype not verified")
         edge_status = seat.get("edge_status") if isinstance(seat, dict) else None
