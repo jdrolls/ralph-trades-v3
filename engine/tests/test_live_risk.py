@@ -244,7 +244,11 @@ class TestMaxDrawdownRealAccount:
         assert ok is False
         assert reason == "max_drawdown_circuit_breaker"
 
-    def test_faithful_mode_ignores_real_dd(self):
+    def test_faithful_mode_bench_no_real_account_uses_effective_total(self):
+        # Post-#550b: faithful mode ignores real_dd ONLY for a seat with no real
+        # account (has_real_account omitted → False). A real seat in faithful mode
+        # now DOES use real_dd (see TestMaxDrawdownRealBalanceUnloaded faithful
+        # cases). Here, balance present but no follower account → effective_total.
         ok, reason = self._rm(faithful=True).can_trade(
             strategy_id=47604,
             current_position=0,
@@ -585,6 +589,57 @@ class TestMaxDrawdownRealBalanceUnloaded:
         assert ok is False
         assert reason == "max_drawdown_circuit_breaker"
         assert 2443 in rm._disabled_strategies
+
+    def test_faithful_real_account_stale_healthy_trusts_real_dd(self, caplog):
+        # #550b / Forge HIGH: faithful + real + STALE balance. real_dd is healthy
+        # (−957) but effective_total is the gold phantom (−3540). The old
+        # min(real_dd, effective_total) would pick the phantom and disable. The fix
+        # trusts real_dd for a real seat → ALLOW, NOT disable, and must NOT emit the
+        # legacy strict-fallback marker (that folds in the phantom).
+        caplog.set_level(logging.WARNING)
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2444,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-3540.0,  # gold .v.0 phantom
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,  # real_dd −957 healthy
+            historical_pnl=0.0,
+            real_balance_stale=True,
+            has_real_account=True,
+        )
+        assert ok is True
+        assert reason == ""
+        assert 2444 not in rm._disabled_strategies
+        assert "real_balance_stale_using_strict_fallback" not in caplog.text
+        assert "real_balance_stale_real_account_trusting_real_dd" in caplog.text
+
+    def test_faithful_real_account_stale_breach_still_disables(self):
+        # A stale real_dd that ITSELF breaches still disables — trusting real_dd
+        # never weakens a real measured breach, it only refuses to fold in the
+        # phantom effective_total.
+        rm = self._rm(faithful=True)
+        ok, reason = rm.can_trade(
+            strategy_id=2445,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-100.0,  # healthy phantom — must NOT be the deciding value
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47376.0,
+            high_water_mark=49876.0,  # real_dd −2500 breach
+            historical_pnl=0.0,
+            real_balance_stale=True,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert 2445 in rm._disabled_strategies
 
     def test_loaded_balance_still_uses_real_dd_despite_flag(self, caplog):
         # When the balance IS loaded, has_real_account must NOT shadow the real-dd
