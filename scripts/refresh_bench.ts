@@ -69,6 +69,9 @@ interface CliOptions {
   // Issue #374 — diversified picker controls
   targetBenchSize: number | null;
   diversificationStrict: boolean;
+  // Issue #558 — archetype coverage picker controls
+  coverageDisabled: boolean;
+  coverageQuorum: number;
   // Issue #375 — explicit gate for any wholesale live_strategies disable.
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
@@ -102,6 +105,8 @@ export const DIVERSITY_MIN_UNIQUE_INSTRUMENTS = 5;        // strict-mode floor (
 export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (acceptance criterion)
 export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
 export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
+export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
+const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
 
 interface ConfigRow {
   firm: string;
@@ -156,6 +161,45 @@ interface Candidate {
   strategy_type_id: string;
   // Derived bookkeeping
   score: number;
+}
+
+export interface ArchetypeTarget {
+  akey: string;
+  discoveryVolume: number;
+  currentDistinctBenchWinners: number;
+}
+
+export interface CoverageCandidate extends Candidate {
+  akey: string;
+}
+
+export interface CoveragePick {
+  winner_id: string;
+  akey: string;
+  firm: string;
+}
+
+export interface CoverageDemand {
+  akey: string;
+  discoveryVolume: number;
+  have: number;
+  need: number;
+  validatedSupply: number;
+  shortfall: number;
+  reason: 'no_validated_supply' | 'capacity_starved';
+}
+
+export interface CoveragePlan {
+  picks: CoveragePick[];
+  demand: CoverageDemand[];
+}
+
+interface CoverageSummarySection {
+  quorum: number;
+  targets_considered: number;
+  picks_attempted: number;
+  picks_enrolled: number;
+  demand: CoverageDemand[];
 }
 
 interface EnrollmentResult {
@@ -218,6 +262,7 @@ interface RefreshSummary {
   rotations: RotationResult[];
   graduations: GraduationDelta[];
   promotions: PromotionDelta[];
+  coverage?: CoverageSummarySection;
   /**
    * SYSTEMIC failures only — drive a non-zero (FAILED) exit code. Examples: the
    * whole pipeline aborted, a mass-disable blast-radius guard tripped, or a
@@ -232,6 +277,118 @@ interface RefreshSummary {
    */
   rowErrors: string[];
   bypassCount: number;
+}
+
+const AGGRESSIVE_SLIPPAGE_STRATEGY_TYPES = new Set<string>(['grid_scalp', 'bb_fade', 'micro_scalp', 'vwap_bands', 'rsi_bounce']);
+
+function entryMechanicClass(strategyTypeId: string | null): string {
+  const t = (strategyTypeId ?? '').trim().toLowerCase();
+  if (AGGRESSIVE_SLIPPAGE_STRATEGY_TYPES.has(t)) return 'limit_scalp';
+  if (t === 'donchian' || t === 'orb') return 'stop_breakout';
+  if (t === 'bb_squeeze' || t === 'condor') return 'limit_revert';
+  return `type:${t || 'unknown'}`;
+}
+
+export function deriveArchetypeKey(
+  instrumentId: string | null,
+  contractSize: number | null,
+  strategyTypeId: string | null,
+  slTicks: number | null,
+): string {
+  const root = (instrumentId ?? '').split('.')[0].toUpperCase() || 'UNKNOWN';
+  const scale = contractSize === null || Number.isNaN(contractSize) ? 'standard' : (contractSize < 1.0 ? 'micro' : 'standard');
+  const mechanic = entryMechanicClass(strategyTypeId);
+  let band = 'unknown';
+  if (slTicks !== null && !Number.isNaN(slTicks)) {
+    if (slTicks <= 16) band = 'tight';
+    else if (slTicks <= 40) band = 'mid';
+    else band = 'wide';
+  }
+  return `${root}|${scale}|${mechanic}|${band}`;
+}
+
+function pickFirmWithMostHeadroom(firmHeadroom: Map<string, number>): string | null {
+  let bestFirm: string | null = null;
+  let bestHeadroom = 0;
+  for (const [firm, headroom] of firmHeadroom.entries()) {
+    if (headroom <= 0) continue;
+    if (bestFirm === null || headroom > bestHeadroom || (headroom === bestHeadroom && firm < bestFirm)) {
+      bestFirm = firm;
+      bestHeadroom = headroom;
+    }
+  }
+  return bestFirm;
+}
+
+export function planCoverageEnrollment(input: {
+  targets: ArchetypeTarget[];
+  validatedCandidates: CoverageCandidate[];
+  firmHeadroom: Record<string, number>;
+  quorum: number;
+}): CoveragePlan {
+  const targets = [...input.targets].sort((a, b) => {
+    if (b.discoveryVolume !== a.discoveryVolume) return b.discoveryVolume - a.discoveryVolume;
+    return a.akey.localeCompare(b.akey);
+  });
+  const candidatesByArchetype = new Map<string, CoverageCandidate[]>();
+  const distinctSupplyByArchetype = new Map<string, Set<string>>();
+  for (const candidate of input.validatedCandidates) {
+    const group = candidatesByArchetype.get(candidate.akey) ?? [];
+    group.push(candidate);
+    candidatesByArchetype.set(candidate.akey, group);
+    const supply = distinctSupplyByArchetype.get(candidate.akey) ?? new Set<string>();
+    supply.add(candidate.winner_id);
+    distinctSupplyByArchetype.set(candidate.akey, supply);
+  }
+  for (const group of candidatesByArchetype.values()) {
+    group.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.winner_id.localeCompare(b.winner_id);
+    });
+  }
+
+  const headroom = new Map<string, number>();
+  for (const [firm, n] of Object.entries(input.firmHeadroom)) headroom.set(firm, n);
+  const pickedWinnerIds = new Set<string>();
+  const picks: CoveragePick[] = [];
+  const demand: CoverageDemand[] = [];
+
+  for (const target of targets) {
+    if (target.currentDistinctBenchWinners >= input.quorum) continue;
+    const need = input.quorum - target.currentDistinctBenchWinners;
+    const candidates = candidatesByArchetype.get(target.akey) ?? [];
+    const validatedSupply = distinctSupplyByArchetype.get(target.akey)?.size ?? 0;
+    let seated = 0;
+    let blockedByCapacity = false;
+
+    for (const candidate of candidates) {
+      if (seated >= need) break;
+      if (pickedWinnerIds.has(candidate.winner_id)) continue;
+      const firm = pickFirmWithMostHeadroom(headroom);
+      if (firm === null) {
+        blockedByCapacity = true;
+        break;
+      }
+      picks.push({ winner_id: candidate.winner_id, akey: target.akey, firm });
+      pickedWinnerIds.add(candidate.winner_id);
+      headroom.set(firm, (headroom.get(firm) ?? 0) - 1);
+      seated += 1;
+    }
+
+    if (seated < need) {
+      demand.push({
+        akey: target.akey,
+        discoveryVolume: target.discoveryVolume,
+        have: target.currentDistinctBenchWinners,
+        need,
+        validatedSupply,
+        shortfall: need - seated,
+        reason: blockedByCapacity ? 'capacity_starved' : 'no_validated_supply',
+      });
+    }
+  }
+
+  return { picks, demand };
 }
 
 interface DigestPayload {
@@ -344,6 +501,9 @@ Options:
                                >=4 strategy types, no winner duplicated) cannot be satisfied. Default
                                is best-effort: enroll the most diverse subset that passes per-instrument
                                20% / per-strategy-type 25% caps; never duplicate a winner.
+  --no-coverage                Issue #558 — skip the archetype coverage-floor primary enrollment pass
+  --coverage-quorum <N>        Issue #558 — distinct edge_validated winners required per archetype
+                               before legacy diversified fill runs (default: ${DEFAULT_COVERAGE_QUORUM})
   --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
   --wipe-bench                 Issue #375 — REQUIRED to disable more than ${MASS_DISABLE_THRESHOLD} live_strategies
                                rows in one run. Without it, any disable path may only disable rows it is
@@ -390,6 +550,8 @@ function parseCli(argv: string[]): CliOptions {
     help: false,
     targetBenchSize: null,
     diversificationStrict: false,
+    coverageDisabled: false,
+    coverageQuorum: DEFAULT_COVERAGE_QUORUM,
     wipeBench: false,
     autoBumpEvict: false,
     verificationCohortWinners: [],
@@ -493,6 +655,21 @@ function parseCli(argv: string[]): CliOptions {
         opts.diversificationStrict = true;
         i += 1;
         break;
+      case '--no-coverage':
+        opts.coverageDisabled = true;
+        i += 1;
+        break;
+      case '--coverage-quorum': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 1) {
+          process.stderr.write(`Error: --coverage-quorum requires a positive integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.coverageQuorum = n;
+        i += 1;
+        break;
+      }
       case '--wipe-bench':
         // Issue #375 — explicit, intentional opt-in for a wholesale bench
         // live_strategies disable. WITHOUT this flag, any disable path may only
@@ -2790,7 +2967,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, coverageDisabled: false, coverageQuorum: DEFAULT_COVERAGE_QUORUM, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
