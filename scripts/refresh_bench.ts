@@ -69,6 +69,9 @@ interface CliOptions {
   // Issue #374 — diversified picker controls
   targetBenchSize: number | null;
   diversificationStrict: boolean;
+  // Issue #558 — archetype coverage picker controls
+  coverageDisabled: boolean;
+  coverageQuorum: number;
   // Issue #375 — explicit gate for any wholesale live_strategies disable.
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
@@ -102,6 +105,8 @@ export const DIVERSITY_MIN_UNIQUE_INSTRUMENTS = 5;        // strict-mode floor (
 export const DIVERSITY_MIN_UNIQUE_STRATEGY_TYPES = 4;     // strict-mode floor (acceptance criterion)
 export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fetched before filtering
 export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
+export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
+const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
 
 interface ConfigRow {
   firm: string;
@@ -156,6 +161,45 @@ interface Candidate {
   strategy_type_id: string;
   // Derived bookkeeping
   score: number;
+}
+
+export interface ArchetypeTarget {
+  akey: string;
+  discoveryVolume: number;
+  currentDistinctBenchWinners: number;
+}
+
+export interface CoverageCandidate extends Candidate {
+  akey: string;
+}
+
+export interface CoveragePick {
+  winner_id: string;
+  akey: string;
+  firm: string;
+}
+
+export interface CoverageDemand {
+  akey: string;
+  discoveryVolume: number;
+  have: number;
+  need: number;
+  validatedSupply: number;
+  shortfall: number;
+  reason: 'no_validated_supply' | 'capacity_starved';
+}
+
+export interface CoveragePlan {
+  picks: CoveragePick[];
+  demand: CoverageDemand[];
+}
+
+interface CoverageSummarySection {
+  quorum: number;
+  targets_considered: number;
+  picks_attempted: number;
+  picks_enrolled: number;
+  demand: CoverageDemand[];
 }
 
 interface EnrollmentResult {
@@ -218,6 +262,7 @@ interface RefreshSummary {
   rotations: RotationResult[];
   graduations: GraduationDelta[];
   promotions: PromotionDelta[];
+  coverage?: CoverageSummarySection;
   /**
    * SYSTEMIC failures only — drive a non-zero (FAILED) exit code. Examples: the
    * whole pipeline aborted, a mass-disable blast-radius guard tripped, or a
@@ -234,6 +279,118 @@ interface RefreshSummary {
   bypassCount: number;
 }
 
+const AGGRESSIVE_SLIPPAGE_STRATEGY_TYPES = new Set<string>(['grid_scalp', 'bb_fade', 'micro_scalp', 'vwap_bands', 'rsi_bounce']);
+
+function entryMechanicClass(strategyTypeId: string | null): string {
+  const t = (strategyTypeId ?? '').trim().toLowerCase();
+  if (AGGRESSIVE_SLIPPAGE_STRATEGY_TYPES.has(t)) return 'limit_scalp';
+  if (t === 'donchian' || t === 'orb') return 'stop_breakout';
+  if (t === 'bb_squeeze' || t === 'condor') return 'limit_revert';
+  return `type:${t || 'unknown'}`;
+}
+
+export function deriveArchetypeKey(
+  instrumentId: string | null,
+  contractSize: number | null,
+  strategyTypeId: string | null,
+  slTicks: number | null,
+): string {
+  const root = (instrumentId ?? '').split('.')[0].toUpperCase() || 'UNKNOWN';
+  const scale = contractSize === null || Number.isNaN(contractSize) ? 'standard' : (contractSize < 1.0 ? 'micro' : 'standard');
+  const mechanic = entryMechanicClass(strategyTypeId);
+  let band = 'unknown';
+  if (slTicks !== null && !Number.isNaN(slTicks)) {
+    if (slTicks <= 16) band = 'tight';
+    else if (slTicks <= 40) band = 'mid';
+    else band = 'wide';
+  }
+  return `${root}|${scale}|${mechanic}|${band}`;
+}
+
+function pickFirmWithMostHeadroom(firmHeadroom: Map<string, number>): string | null {
+  let bestFirm: string | null = null;
+  let bestHeadroom = 0;
+  for (const [firm, headroom] of firmHeadroom.entries()) {
+    if (headroom <= 0) continue;
+    if (bestFirm === null || headroom > bestHeadroom || (headroom === bestHeadroom && firm < bestFirm)) {
+      bestFirm = firm;
+      bestHeadroom = headroom;
+    }
+  }
+  return bestFirm;
+}
+
+export function planCoverageEnrollment(input: {
+  targets: ArchetypeTarget[];
+  validatedCandidates: CoverageCandidate[];
+  firmHeadroom: Record<string, number>;
+  quorum: number;
+}): CoveragePlan {
+  const targets = [...input.targets].sort((a, b) => {
+    if (b.discoveryVolume !== a.discoveryVolume) return b.discoveryVolume - a.discoveryVolume;
+    return a.akey.localeCompare(b.akey);
+  });
+  const candidatesByArchetype = new Map<string, CoverageCandidate[]>();
+  const distinctSupplyByArchetype = new Map<string, Set<string>>();
+  for (const candidate of input.validatedCandidates) {
+    const group = candidatesByArchetype.get(candidate.akey) ?? [];
+    group.push(candidate);
+    candidatesByArchetype.set(candidate.akey, group);
+    const supply = distinctSupplyByArchetype.get(candidate.akey) ?? new Set<string>();
+    supply.add(candidate.winner_id);
+    distinctSupplyByArchetype.set(candidate.akey, supply);
+  }
+  for (const group of candidatesByArchetype.values()) {
+    group.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.winner_id.localeCompare(b.winner_id);
+    });
+  }
+
+  const headroom = new Map<string, number>();
+  for (const [firm, n] of Object.entries(input.firmHeadroom)) headroom.set(firm, n);
+  const pickedWinnerIds = new Set<string>();
+  const picks: CoveragePick[] = [];
+  const demand: CoverageDemand[] = [];
+
+  for (const target of targets) {
+    if (target.currentDistinctBenchWinners >= input.quorum) continue;
+    const need = input.quorum - target.currentDistinctBenchWinners;
+    const candidates = candidatesByArchetype.get(target.akey) ?? [];
+    const validatedSupply = distinctSupplyByArchetype.get(target.akey)?.size ?? 0;
+    let seated = 0;
+    let blockedByCapacity = false;
+
+    for (const candidate of candidates) {
+      if (seated >= need) break;
+      if (pickedWinnerIds.has(candidate.winner_id)) continue;
+      const firm = pickFirmWithMostHeadroom(headroom);
+      if (firm === null) {
+        blockedByCapacity = true;
+        break;
+      }
+      picks.push({ winner_id: candidate.winner_id, akey: target.akey, firm });
+      pickedWinnerIds.add(candidate.winner_id);
+      headroom.set(firm, (headroom.get(firm) ?? 0) - 1);
+      seated += 1;
+    }
+
+    if (seated < need) {
+      demand.push({
+        akey: target.akey,
+        discoveryVolume: target.discoveryVolume,
+        have: target.currentDistinctBenchWinners,
+        need,
+        validatedSupply,
+        shortfall: need - seated,
+        reason: blockedByCapacity ? 'capacity_starved' : 'no_validated_supply',
+      });
+    }
+  }
+
+  return { picks, demand };
+}
+
 interface DigestPayload {
   graduations: GraduationDelta[];
   retirements: RetireDelta[];
@@ -243,6 +400,9 @@ interface DigestPayload {
   bypassCount: number;
   windowStart: string;
   rowErrors: string[];
+  // Issue #558 Phase 2 (SFH F1): the coverage section MUST reach the operator
+  // surface — the demand list is the edge_validate backlog-drain priority queue.
+  coverage?: CoverageSummarySection;
 }
 
 // Allowlist of columns the UPDATE path may touch. Snapshot columns are explicitly
@@ -344,6 +504,9 @@ Options:
                                >=4 strategy types, no winner duplicated) cannot be satisfied. Default
                                is best-effort: enroll the most diverse subset that passes per-instrument
                                20% / per-strategy-type 25% caps; never duplicate a winner.
+  --no-coverage                Issue #558 — skip the archetype coverage-floor primary enrollment pass
+  --coverage-quorum <N>        Issue #558 — distinct edge_validated winners required per archetype
+                               before legacy diversified fill runs (default: ${DEFAULT_COVERAGE_QUORUM})
   --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
   --wipe-bench                 Issue #375 — REQUIRED to disable more than ${MASS_DISABLE_THRESHOLD} live_strategies
                                rows in one run. Without it, any disable path may only disable rows it is
@@ -390,6 +553,8 @@ function parseCli(argv: string[]): CliOptions {
     help: false,
     targetBenchSize: null,
     diversificationStrict: false,
+    coverageDisabled: false,
+    coverageQuorum: DEFAULT_COVERAGE_QUORUM,
     wipeBench: false,
     autoBumpEvict: false,
     verificationCohortWinners: [],
@@ -493,6 +658,21 @@ function parseCli(argv: string[]): CliOptions {
         opts.diversificationStrict = true;
         i += 1;
         break;
+      case '--no-coverage':
+        opts.coverageDisabled = true;
+        i += 1;
+        break;
+      case '--coverage-quorum': {
+        const v = requireValue(argv, ++i, a);
+        const n = Number.parseInt(v, 10);
+        if (!Number.isFinite(n) || n < 1) {
+          process.stderr.write(`Error: --coverage-quorum requires a positive integer (got '${v}')\n`);
+          process.exit(2);
+        }
+        opts.coverageQuorum = n;
+        i += 1;
+        break;
+      }
       case '--wipe-bench':
         // Issue #375 — explicit, intentional opt-in for a wholesale bench
         // live_strategies disable. WITHOUT this flag, any disable path may only
@@ -1215,7 +1395,7 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   const activity =
     payload.graduations.length + payload.retirements.length +
     payload.enrollments.length + payload.rotations.length +
-    payload.promotions.length;
+    payload.promotions.length + (payload.coverage?.picks_attempted ?? 0);
   if (activity === 0 && payload.rowErrors.length === 0) {
     return;
   }
@@ -1224,10 +1404,25 @@ async function emitTelegramDigest(payload: DigestPayload): Promise<void> {
   lines.push(`Window: ${payload.windowStart}`);
   lines.push(`Graduations: ${payload.graduations.length}`);
   lines.push(`Retirements: ${payload.retirements.length}`);
-  lines.push(`Enrollments: ${payload.enrollments.length}`);
+  // SFH F4: skipped results carry useful reasons but are NOT enrollments — count
+  // them separately so an all-skip night cannot render as success.
+  const enrolledN = payload.enrollments.filter((e) => e.status === 'enrolled').length;
+  const enrollSkipsN = payload.enrollments.length - enrolledN;
+  lines.push(`Enrollments: ${enrolledN}${enrollSkipsN > 0 ? ` (skips: ${enrollSkipsN})` : ''}`);
   lines.push(`Rotations: ${payload.rotations.length}`);
   lines.push(`Promotions: ${payload.promotions.length}`);
   lines.push(`Bypasses (last 7d): ${payload.bypassCount}`);
+  // SFH F1: coverage block — attempted-vs-enrolled divergence + top demand.
+  if (payload.coverage) {
+    const c = payload.coverage;
+    lines.push(`Coverage (quorum ${c.quorum}): attempted=${c.picks_attempted} enrolled=${c.picks_enrolled}, demand=${c.demand.length} archetypes`);
+    for (const d of c.demand.slice(0, 3)) {
+      lines.push(`  • ${d.akey}: need ${d.shortfall} more (${d.reason}, vol=${d.discoveryVolume})`);
+    }
+    if (c.demand.length > 3) {
+      lines.push(`  • …and ${c.demand.length - 3} more below quorum`);
+    }
+  }
   if (payload.rowErrors.length > 0) {
     lines.push(`Row skips (non-fatal): ${payload.rowErrors.length}`);
     for (const re of payload.rowErrors.slice(0, 5)) {
@@ -1271,6 +1466,9 @@ function appendLearning(summary: RefreshSummary): void {
       rotations: summary.rotations,
       errors: summary.errors,
       rowErrors: summary.rowErrors,
+      // Issue #558 Phase 2 (SFH re-review blocker): the coverage section — incl. the
+      // demand queue — gets a DURABLE surface even on digest-silent nights.
+      coverage: summary.coverage ?? null,
     };
     appendFileSync(path, JSON.stringify(record) + '\n');
   } catch (e) {
@@ -1738,10 +1936,259 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   // When --firm scopes the run to a single firm we still seed from ALL firms so a
   // single-firm refresh won't re-enroll a winner already live on another firm's bench.
   const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
+  // Issue #558 Phase 2 — COVERAGE pass runs FIRST: seat edge_validated winners into
+  // below-quorum archetypes (discovery-volume order) so the bench validates execution
+  // paths the #524 inheritance flywheel can reuse. The legacy diversified per-firm
+  // pass then fills remaining headroom. Coverage shares the same cross-firm ledger.
+  if (!opts.coverageDisabled) {
+    try {
+      await runCoverageEnrollment(sql, opts, summary, cfgs, crossFirmEnrolledWinnerIds);
+    } catch (e) {
+      // Visible but non-fatal: a broken coverage pass must not kill the legacy fill,
+      // and pushRowError keeps safety-guard trips (mass-disable / real-account) FATAL.
+      pushRowError(summary, 'coverage PASS-LEVEL failure (entire coverage pass aborted)', e);
+    }
+  }
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
     await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds);
   }
+}
+
+/**
+ * Issue #558 Phase 2 — archetype coverage enrollment (the PRIMARY picker objective).
+ *
+ * Loads (1) per-archetype discovery volume over all guard-shaped winners on active
+ * instruments, (2) the current bench's distinct-winner count per archetype, and
+ * (3) the edge_validated, not-yet-benched candidate pool — derives archetype keys
+ * IN TS via deriveArchetypeKey (single source of mapping truth, mirrored from
+ * scripts/archetype_verify.py), plans seats via the pure planCoverageEnrollment,
+ * and enrolls each pick through tryEnrollOne so EVERY enroll guard (lookahead,
+ * contract roll, instrument active, blown-recently, real-account, cross-firm dupe,
+ * zombie seat, free seat) applies unchanged. Unmet demand — below-quorum archetypes
+ * with no validated supply or no firm headroom — is recorded in summary.coverage and
+ * is the edge_validate backlog-drain priority queue (#544/#501).
+ */
+async function runCoverageEnrollment(
+  sql: Sql,
+  opts: CliOptions,
+  summary: RefreshSummary,
+  cfgs: ConfigRow[],
+  crossFirmEnrolledWinnerIds: Set<string>,
+): Promise<void> {
+  // (1) Discovery volume per archetype — raw fields out, akey derived in TS.
+  const volumeRows = await sql<{
+    instrument_id: string;
+    strategy_type_id: string;
+    contract_size: number | null;
+    sl_ticks: number | null;
+    n: number;
+  }[]>`
+    SELECT w.instrument_id,
+           w.strategy_type_id,
+           w.contract_size,
+           CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                THEN (w.parameters->>'sl_ticks')::float
+                ELSE NULL END                       AS sl_ticks,
+           COUNT(*)::int AS n
+      FROM winners w
+      JOIN instruments i ON i.id = w.instrument_id
+     WHERE w.net_profit > 0
+       AND w.trials_at_discovery > 0
+       AND w.apex_potential_score IS NOT NULL
+       AND i.active = true
+     GROUP BY w.instrument_id, w.strategy_type_id, w.contract_size,
+              CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                   THEN (w.parameters->>'sl_ticks')::float
+                   ELSE NULL END
+  `;
+  const volumeByArchetype = new Map<string, number>();
+  for (const row of volumeRows) {
+    const akey = deriveArchetypeKey(row.instrument_id, row.contract_size, row.strategy_type_id, row.sl_ticks);
+    volumeByArchetype.set(akey, (volumeByArchetype.get(akey) ?? 0) + Number(row.n));
+  }
+
+  // (2) Current bench distinct-winner count per archetype (enabled execution rows).
+  const benchRows = await sql<{
+    winner_id: string;
+    instrument_id: string;
+    strategy_type_id: string;
+    contract_size: number | null;
+    sl_ticks: number | null;
+  }[]>`
+    SELECT DISTINCT ls.winner_id,
+           w.instrument_id,
+           w.strategy_type_id,
+           w.contract_size,
+           CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                THEN (w.parameters->>'sl_ticks')::float
+                ELSE NULL END                       AS sl_ticks
+      FROM live_strategies ls
+      JOIN winners w ON w.id = ls.winner_id
+     WHERE ls.role = 'bench'
+       AND ls.is_enabled = true
+  `;
+  const benchWinnersByArchetype = new Map<string, Set<string>>();
+  for (const row of benchRows) {
+    const akey = deriveArchetypeKey(row.instrument_id, row.contract_size, row.strategy_type_id, row.sl_ticks);
+    const set = benchWinnersByArchetype.get(akey) ?? new Set<string>();
+    set.add(row.winner_id);
+    benchWinnersByArchetype.set(akey, set);
+  }
+
+  const targets: ArchetypeTarget[] = [];
+  for (const [akey, n] of volumeByArchetype.entries()) {
+    if (n < COVERAGE_MIN_DISCOVERY_VOLUME) continue;
+    targets.push({
+      akey,
+      discoveryVolume: n,
+      currentDistinctBenchWinners: benchWinnersByArchetype.get(akey)?.size ?? 0,
+    });
+  }
+
+  // (3) Validated candidate pool — edge_status gate (FT-pipeline, PR #556 doctrine:
+  // NEVER the legacy winners.status), not already on the bench in EITHER ledger.
+  const candidateRows = await sql<{
+    winner_id: string;
+    instrument_id: string;
+    strategy_type_id: string;
+    contract_size: number | null;
+    sl_ticks: number | null;
+    backtest_expectancy_per_trade: string | number | null;
+    backtest_pa_score_at_enrollment: string | number | null;
+    backtest_eval_score_at_enrollment: string | number | null;
+    backtest_training_end_date: Date | null;
+    expected_weekly_trades: string | number | null;
+    score: string | number | null;
+  }[]>`
+    SELECT
+      w.id                                                        AS winner_id,
+      w.instrument_id                                             AS instrument_id,
+      w.strategy_type_id                                          AS strategy_type_id,
+      w.contract_size                                             AS contract_size,
+      CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+           THEN (w.parameters->>'sl_ticks')::float
+           ELSE NULL END                                          AS sl_ticks,
+      CASE WHEN w.trials_at_discovery > 0
+           THEN w.net_profit::numeric / w.trials_at_discovery
+           ELSE NULL END                                          AS backtest_expectancy_per_trade,
+      w.apex_potential_score                                      AS backtest_pa_score_at_enrollment,
+      w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
+      r.backtest_end                                              AS backtest_training_end_date,
+      COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
+      w.apex_potential_score                                      AS score
+    FROM winners w
+    JOIN runs r ON r.id = w.run_id
+    JOIN instruments i ON i.id = w.instrument_id
+   WHERE w.edge_status = 'edge_validated'
+     AND w.net_profit > 0
+     AND w.trials_at_discovery > 0
+     AND w.apex_potential_score IS NOT NULL
+     AND r.backtest_end IS NOT NULL
+     AND i.active = true
+     AND NOT EXISTS (
+           SELECT 1 FROM forward_test_bench b
+            WHERE b.winner_id = w.id
+              AND b.status IN ('testing','graduated')
+         )
+     AND NOT EXISTS (
+           SELECT 1 FROM live_strategies ls
+            WHERE ls.winner_id = w.id
+              AND ls.is_enabled = true
+         )
+  `;
+  const validatedCandidates: CoverageCandidate[] = candidateRows
+    .filter((r) => !crossFirmEnrolledWinnerIds.has(r.winner_id))
+    .map((r) => ({
+      winner_id: r.winner_id,
+      firm: '',
+      phase: 'pa' as Phase,
+      backtest_expectancy_per_trade: r.backtest_expectancy_per_trade === null ? 0 : Number(r.backtest_expectancy_per_trade),
+      backtest_pa_score_at_enrollment: r.backtest_pa_score_at_enrollment === null ? null : Number(r.backtest_pa_score_at_enrollment),
+      backtest_eval_score_at_enrollment: r.backtest_eval_score_at_enrollment === null ? null : Number(r.backtest_eval_score_at_enrollment),
+      backtest_training_end_date: r.backtest_training_end_date === null ? '' : r.backtest_training_end_date.toISOString().slice(0, 10),
+      expected_weekly_trades: r.expected_weekly_trades === null ? null : Number(r.expected_weekly_trades),
+      instrument_id: r.instrument_id,
+      strategy_type_id: r.strategy_type_id,
+      score: r.score === null ? 0 : Number(r.score),
+      akey: deriveArchetypeKey(r.instrument_id, r.contract_size, r.strategy_type_id, r.sl_ticks),
+    }));
+
+  // (4) Per-firm headroom against target_bench_size (enabled firms only; loadConfig
+  // already applied any --firm scoping).
+  const firmHeadroom: Record<string, number> = {};
+  for (const cfg of cfgs) {
+    if (!cfg.enabled) continue;
+    const active = await sql<{ n: number }[]>`
+      SELECT COUNT(*)::int AS n
+        FROM forward_test_bench
+       WHERE firm = ${cfg.firm}
+         AND status IN ('testing','graduated')
+    `;
+    firmHeadroom[cfg.firm] = Math.max(0, (opts.maxBenchPerFirm ?? cfg.target_bench_size) - (active[0]?.n ?? 0));
+  }
+
+  // (5) Pure plan.
+  const plan = planCoverageEnrollment({
+    targets,
+    validatedCandidates,
+    firmHeadroom,
+    quorum: opts.coverageQuorum,
+  });
+
+  // SFH F2: assign the coverage section BEFORE any enrollment attempt and mutate it
+  // in place — a mid-loop throw can no longer drop the telemetry after partial work.
+  const coverageSection: CoverageSummarySection = {
+    quorum: opts.coverageQuorum,
+    targets_considered: targets.length,
+    picks_attempted: plan.picks.length,
+    picks_enrolled: 0,
+    demand: plan.demand,
+  };
+  summary.coverage = coverageSection;
+
+  if (opts.dryRun) {
+    emitDrySql(opts, 'COVERAGE enrollment plan (#558 Phase 2)', {
+      quorum: opts.coverageQuorum,
+      targets_considered: targets.length,
+      validated_pool: validatedCandidates.length,
+      // SFH F5: the dry-run plan has NOT been filtered by tryEnrollOne's guard chain
+      // (lookahead/roll/blown/real-account/free-seat), so it can overstate the live
+      // seat count — exactly the attempted-vs-enrolled gap the live run reports.
+      guards_not_applied: true,
+      picks: plan.picks,
+      demand: plan.demand,
+    });
+    // SFH F5: claim dry-run picks in the shared ledger so the legacy pass's dry-run
+    // cannot render the same winner seated twice in one combined preview.
+    for (const pick of plan.picks) crossFirmEnrolledWinnerIds.add(pick.winner_id);
+    return;
+  }
+
+  // (6) Enroll picks through the fully-guarded path; share the cross-firm ledger.
+  // SFH F2: per-pick isolation — one throwing pick is recorded and the rest proceed.
+  const candidateById = new Map(validatedCandidates.map((c) => [c.winner_id, c]));
+  for (const pick of plan.picks) {
+    const candidate = candidateById.get(pick.winner_id);
+    if (!candidate) {
+      // SFH F7: unreachable by construction, but never let a pick vanish recordless.
+      pushRowError(summary, `coverage pick winner_id=${pick.winner_id}`, new Error('pick missing from candidate pool'));
+      continue;
+    }
+    try {
+      const result = await tryEnrollOne(sql, opts, { ...candidate, firm: pick.firm }, pick.firm, 'pa');
+      summary.enrollments.push(result);
+      if (result.status === 'enrolled') {
+        coverageSection.picks_enrolled += 1;
+        crossFirmEnrolledWinnerIds.add(pick.winner_id);
+      }
+    } catch (e) {
+      // pushRowError keeps MassDisableGuardError/RealAccountLinkError FATAL.
+      pushRowError(summary, `coverage enroll winner_id=${pick.winner_id} firm=${pick.firm}`, e);
+    }
+  }
+  // (7) coverageSection (already on summary) is the operator-facing artifact: the
+  // demand list IS the edge_validate backlog-drain priority queue.
 }
 
 /**
@@ -2790,7 +3237,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, coverageDisabled: false, coverageQuorum: DEFAULT_COVERAGE_QUORUM, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
@@ -3969,6 +4416,7 @@ async function runFull(sql: Sql, opts: CliOptions): Promise<RefreshSummary> {
       bypassCount: summary.bypassCount,
       windowStart: summary.startedAt,
       rowErrors: summary.rowErrors,
+      coverage: summary.coverage,
     });
   }
 
