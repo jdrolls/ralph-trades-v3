@@ -129,10 +129,19 @@ EOF
 #!/bin/bash
 echo "ran:$j" >> "$T/jobs.log"
 if [[ "\${FAIL_JOB:-}" == "$j" ]]; then exit 1; fi
-# S22 (#548): spawn a long-lived grandchild then exit, simulating the wrapper dying
-# (timeout/crash) while its scorer python keeps running. The grandchild inherits the
-# job's setsid process group, so kill_job_group must reap it.
-if [[ "\${ORPHAN_JOB:-}" == "$j" ]]; then sleep 300 & echo \$! > "\${ORPHAN_PIDFILE:-/dev/null}"; exit 0; fi
+# S22/S23 (#548): spawn a long-lived grandchild then exit, simulating the wrapper
+# dying (timeout/crash) while its scorer python keeps running. The grandchild
+# inherits the job's setsid process group, so kill_job_group must reap it.
+# ORPHAN_IGNORES_TERM=1 → a SIGTERM-ignoring grandchild (python SIG_IGN, no killable
+# sleep child), so only the kill -KILL escalation branch can reap it (S23).
+if [[ "\${ORPHAN_JOB:-}" == "$j" ]]; then
+  if [[ "\${ORPHAN_IGNORES_TERM:-0}" == "1" ]]; then
+    python3 -c 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)' &
+  else
+    sleep 300 &
+  fi
+  echo \$! > "\${ORPHAN_PIDFILE:-/dev/null}"; exit 0
+fi
 if [[ "\${SLEEP_JOB:-}" == "$j" ]]; then sleep 2; fi
 exit 0
 EOF
@@ -443,6 +452,36 @@ if [[ -n "$gc_pid" ]]; then
     kill -0 "$gc_pid" 2>/dev/null && bad "grandchild $gc_pid still alive — NOT reaped (#548)" || ok "grandchild reaped by process-group kill"
 fi
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after orphan reap" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S23 — #548: a SIGTERM-IGNORING orphan is reaped only by the kill -KILL escalation
+# branch (mutation guard for the grace-expiry path pr-test flagged untested).
+echo "S23: TERM-ignoring orphan reaped by SIGKILL escalation (#548)"
+make_sandbox
+GC_PIDFILE="$T/grandchild.pid"
+rc=0; ( ORPHAN_JOB="edge-validate-wrapper" ORPHAN_IGNORES_TERM=1 ORPHAN_PIDFILE="$GC_PIDFILE" \
+        NIGHTLY_BATCH_JOB_KILL_GRACE=2 NIGHTLY_BATCH_JOBS="edge-validate" run_batch ) >/dev/null 2>&1 || rc=$?
+gc_pid=$(cat "$GC_PIDFILE" 2>/dev/null || true)
+[[ -n "$gc_pid" ]] && ok "TERM-ignoring grandchild spawned (pid $gc_pid)" || bad "grandchild pid not recorded"
+if [[ -n "$gc_pid" ]]; then
+    sleep 1
+    # TERM alone cannot kill it (SIG_IGN); only the kill -KILL escalation can.
+    kill -0 "$gc_pid" 2>/dev/null && bad "grandchild $gc_pid survived — SIGKILL escalation never ran (#548)" || ok "grandchild reaped by kill -KILL escalation"
+fi
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after escalation reap" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S24 — a PARTIAL and a real FAILURE in the same run → failure OVERRIDES partial
+# (exit 1, FINISHED), and BOTH markers appear in the summary.
+echo "S24: partial + failure in one run → failure wins"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" FAIL_JOB="execution-verify-wrapper" \
+        NIGHTLY_BATCH_JOBS="edge-validate exec-verify winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "failure overrides partial → exit 1" || bad "expected exit 1, got $rc"
+grep -q "FINISHED with 1 failure" "$REC_TG" && ok "FINISHED telegram (1 failure, partial not counted)" || bad "no FINISHED telegram"
+grep -q "PARTIAL" "$REC_TG" && ok "partial still surfaced alongside failure" || bad "partial not surfaced"
+grep -q "FAILED (rc=1)" "$REC_TG" && ok "real failure surfaced" || bad "failure not surfaced"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored on mixed partial+failure" || bad "engine restored $(count_engine_starts)x"
 rm -rf "$T"
 
 echo "═══════════════════════════════"

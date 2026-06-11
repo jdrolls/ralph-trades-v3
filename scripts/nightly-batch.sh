@@ -307,9 +307,13 @@ job_timeout() {
     case "$1" in
         ibkr-backfill)    echo 1800;;
         link-roundtrip)   echo 900;;
-        exec-verify)      echo 3600;;
+        # Outer cap = inner scorer budget (3600) + ~300s grace, so the wrapper's
+        # inner `timeout` self-times-out CLEANLY first (writes its 124 alert) and the
+        # scorer keeps its FULL 3600 budget — no implicit haircut (Forge MED). The
+        # process-group reap is the backstop if the outer ever has to fire.
+        exec-verify)      echo 3900;;
         archetype-verify) echo 600;;
-        edge-validate)    echo 3600;;
+        edge-validate)    echo 3900;;
         winner-refresh)   echo 5400;;
         post-market-audit) echo 1800;;
         *)                echo 1800;;
@@ -323,15 +327,16 @@ job_command() {
         # so the cores are free and the run lands in the post-close window. The scorers
         # cap eff at os.cpu_count and --workers 1 stays byte-identical; wrappers default
         # to 1 OUTSIDE the batch.
-        # Drive the wrapper's INNER `timeout` below our OUTER cap (3600s here) so the
-        # inner self-times-out cleanly (writes its own 124 alert, returns 124) BEFORE
-        # the outer kill fires — #548 cap-alignment (was inner 7200 / 3600 ≥ outer →
-        # outer always killed the wrapper, orphaning the grandchild python). The
-        # process-group reap in run_one_job is the backstop for any ProcessPool
-        # workers the inner timeout's python-death still leaves behind.
-        exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} EXECUTION_VERIFY_TIMEOUT=${EXECUTION_VERIFY_TIMEOUT:-3300} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
+        # Pin the wrapper's INNER `timeout` to the scorer's full 3600 budget, BELOW
+        # the 3900 OUTER cap (job_timeout) — so the inner self-times-out cleanly
+        # (writes its own 124 alert, returns 124) ~300s BEFORE the outer kill, with
+        # NO budget haircut (Forge MED). Fixes #548's original inner 7200 / outer
+        # 3600 inversion (outer always killed → orphaned grandchild python). The
+        # run_one_job process-group reap is the backstop for any ProcessPool workers
+        # the inner timeout's python-death still leaves behind.
+        exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} EXECUTION_VERIFY_TIMEOUT=${EXECUTION_VERIFY_TIMEOUT:-3600} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
-        edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} EDGE_VALIDATE_TIMEOUT=${EDGE_VALIDATE_TIMEOUT:-3300} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
+        edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} EDGE_VALIDATE_TIMEOUT=${EDGE_VALIDATE_TIMEOUT:-3600} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
         # --workers parallelizes the score compute (#535 Phase 2 / #538). Safe here:
         # the batch pauses ralph-engine for its duration, so the cores are free, and
         # the run lands in the post-close window (futures near the daily halt → the
@@ -355,14 +360,32 @@ job_command() {
 # TERM first, then SIGKILL any survivor after JOB_KILL_GRACE seconds.
 kill_job_group() {
     local pid="$1" i
-    [[ -z "$pid" ]] && return 0
-    kill -0 -- "-$pid" 2>/dev/null || return 0   # group gone → nothing to reap
-    kill -TERM -- "-$pid" 2>/dev/null || true
-    for (( i=0; i<JOB_KILL_GRACE; i++ )); do
-        kill -0 -- "-$pid" 2>/dev/null || return 0
-        sleep 1
-    done
-    kill -KILL -- "-$pid" 2>/dev/null || true
+    # Numeric guard — never run `kill -- -` on empty/garbage (would target our own
+    # group / error). Covers the empty-pid case too.
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        # Steady state: the group (PGID==pid) is formed → reap the WHOLE group
+        # (wrapper + inner `timeout python3` + ProcessPool grandchildren).
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        for (( i=0; i<JOB_KILL_GRACE; i++ )); do
+            kill -0 -- "-$pid" 2>/dev/null || return 0
+            sleep 1
+        done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    else
+        # No group with PGID==pid. Either the job already finished (normal path →
+        # the direct-pid probe below also fails → no-op) OR a signal landed in the
+        # LAUNCH WINDOW before the child called setsid(2), so it is still a lone
+        # process in the batch's OWN group (Forge HIGH). Fall back to a direct-pid
+        # kill so a launch-window job can never survive into the engine-restore.
+        kill -0 "$pid" 2>/dev/null || return 0
+        kill -TERM "$pid" 2>/dev/null || true
+        for (( i=0; i<JOB_KILL_GRACE; i++ )); do
+            kill -0 "$pid" 2>/dev/null || return 0
+            sleep 1
+        done
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
 }
 
 run_one_job() {
