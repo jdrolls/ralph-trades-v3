@@ -66,6 +66,21 @@ class Settings(BaseSettings):
     ralph_loop_sleep_ms: int = Field(
         default=10, description="Sleep between iterations (ms)"
     )
+    # #564: stale-fill round-trip detector. A booked round-trip whose realized
+    # move magnitude exceeds the strategy's own widest bracket leg by more than
+    # this multiple is physically impossible under correct fills (the 2026-06-10
+    # GC 15:01 stale-fill phantom: 45.5pt realized move vs a 13.9pt TP bracket =
+    # 3.3x). Default 2.5 catches that live-funded phantom while staying above
+    # gold's ~25pt `.v.0` frame-mix on a standard bracket (so a normal frame-mixed
+    # gold round-trip is not false-flagged). It deliberately under-catches wide-
+    # bracket bench phantoms (#564 follow-up: frame-consistent compare + exit-kind
+    # gate + absolute cap). Observe-only: marks live_positions.entry_suspect and
+    # emits a loud alarm; it never blocks a trade or rewrites P&L. Mirror the
+    # _DEFAULT_STALE_FILL_MOVE_MULT fallback in executor.py if you change this.
+    ralph_stale_fill_move_mult: float = Field(
+        default=2.5,
+        description="Flag a round-trip suspect when |exit-entry| > this * max(tp,sl) bracket distance",
+    )
 
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(

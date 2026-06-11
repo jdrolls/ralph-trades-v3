@@ -196,6 +196,49 @@ def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     return not name.startswith(_FWD_TEST_PREFIX)
 
 
+# #564: fallback for the stale-fill move multiple when config can't be read.
+# MUST mirror config.Settings.ralph_stale_fill_move_mult's default. 2.5 catches
+# the high-value live-funded 243 phantom (45.5pt move vs a 13.9pt bracket = 3.3x)
+# while staying above gold's ~25pt `.v.0` frame-mix on a standard bracket so a
+# normal frame-mixed gold round-trip is not false-flagged.
+_DEFAULT_STALE_FILL_MOVE_MULT = 2.5
+
+
+def _is_stale_fill_roundtrip(
+    entry_price: float,
+    exit_price: float,
+    tp_ticks: int,
+    sl_ticks: int,
+    tick_size: float,
+    move_mult: float,
+) -> bool:
+    """Issue #564: is this closed round-trip's realized move physically impossible
+    under correct fills — i.e. a stale-entry-fill phantom?
+
+    A bracketed strategy can only realize a move up to ~its widest bracket leg
+    (TP on a winner, SL on a loser, market on a session/signal close). When the
+    NT sim-master feed froze on 2026-06-10 the GC entry booked at a ~45pt-stale
+    price while the exit booked at the real market, producing a 45.5pt realized
+    move against a 13.9pt TP bracket (3.3x) — an impossibility that booked a
+    phantom +$4,550. This check is FRAME-INTERNAL (entry vs exit on the same
+    instrument), so it is immune to gold's ~25pt ``.v.0`` frame offset that makes
+    an entry-time IBKR-mark comparison unusable for ``.v.0``-offset instruments.
+
+    Returns True when ``|exit - entry| > move_mult * max(tp_dist, sl_dist)``.
+    Guard: a strategy with NO bracket (tp_ticks == sl_ticks == 0) or a
+    non-positive ``tick_size``/``move_mult`` has no reference distance, so it can
+    never be flagged (returns False) — never divide-by-zero, never false-flag a
+    bracketless strategy.
+    """
+    try:
+        bracket_dist = max(int(tp_ticks or 0), int(sl_ticks or 0)) * float(tick_size or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if bracket_dist <= 0 or move_mult <= 0:
+        return False
+    return abs(float(exit_price) - float(entry_price)) > move_mult * bracket_dist
+
+
 @dataclass
 class LiveStrategy:
     """A strategy enabled for live trading."""
@@ -6469,6 +6512,29 @@ class StrategyExecutor:
 
         realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
 
+        # #564: stale-fill round-trip guard (read-only here — the suspect MARK is a
+        # separate best-effort UPDATE after the critical close below, so a missing
+        # entry_suspect column can never brick a position close). If the realized
+        # move dwarfs the strategy's own bracket distance the entry fill was almost
+        # certainly a stale/frozen-feed price (the 2026-06-10 GC 15:01 phantom).
+        try:
+            from src.config import get_settings
+            _stale_mult = float(get_settings().ralph_stale_fill_move_mult)
+        except Exception as _cfg_e:  # noqa: BLE001 — config read must never break a close
+            log.warning(
+                "stale_fill_mult_config_read_failed: %s — using default %.2f (#564)",
+                _cfg_e, _DEFAULT_STALE_FILL_MOVE_MULT,
+            )
+            _stale_mult = _DEFAULT_STALE_FILL_MOVE_MULT
+        is_suspect = _is_stale_fill_roundtrip(
+            entry_price=entry_price,
+            exit_price=exit_price,
+            tp_ticks=int(strategy.parameters.get("tp_ticks", 0) or 0),
+            sl_ticks=int(strategy.parameters.get("sl_ticks", 0) or 0),
+            tick_size=strategy.tick_size,
+            move_mult=_stale_mult,
+        )
+
         with get_db() as db:
             result = db.execute(
                 text("""
@@ -6502,6 +6568,51 @@ class StrategyExecutor:
             log.info(
                 "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
                 strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+            )
+
+        # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
+        # (the early `return` on a 0-row UPDATE above means we only reach here on a
+        # confirmed close). The alarm is a synchronous greppable WARNING — the
+        # post-market audit + deploy-parity cron scrape the journal, so it surfaces
+        # without an async Telegram call. The DB mark runs in its OWN txn +
+        # try/except so a missing entry_suspect column (code deployed before the
+        # additive migration) degrades to "alarm logged, mark skipped" and can
+        # NEVER block a position close.
+        if is_suspect:
+            _bracket_dist = max(
+                int(strategy.parameters.get("tp_ticks", 0) or 0),
+                int(strategy.parameters.get("sl_ticks", 0) or 0),
+            ) * strategy.tick_size
+            log.warning(
+                "🚨 stale_fill_suspect: strategy_id=%d account=%s instrument=%s "
+                "entry=%.4f exit=%.4f realized_move=%.4f bracket_dist=%.4f "
+                "move_mult=%.2f pnl=%.2f — round-trip move dwarfs the bracket; "
+                "entry fill likely stale/frozen-feed (#564). P&L flagged SUSPECT.",
+                strategy.id, strategy.broker_account_name, strategy.instrument_id,
+                entry_price, exit_price, abs(exit_price - entry_price),
+                _bracket_dist, _stale_mult, realized_pnl,
+            )
+            self._mark_position_suspect(strategy.id, pos.id)
+
+    def _mark_position_suspect(self, strategy_id: int, pos_id: int) -> None:
+        """#564: best-effort suspect MARK on a closed position. Its own txn +
+        try/except so a missing ``entry_suspect`` column (code deployed before the
+        additive migration) degrades to "alarm logged, mark skipped" and can NEVER
+        block a position close. Called only after a confirmed close + a fired
+        ``🚨 stale_fill_suspect`` alarm."""
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                db.execute(
+                    text("UPDATE live_positions SET entry_suspect = TRUE WHERE id = :id"),
+                    {"id": pos_id},
+                )
+        except Exception as _mark_e:  # noqa: BLE001 — marking must never break a close
+            log.warning(
+                "stale_fill_suspect_mark_failed: strategy_id=%d pos_id=%d error=%s "
+                "(entry_suspect column missing pre-migration?) — alarm already logged (#564)",
+                strategy_id, pos_id, str(_mark_e),
             )
 
     async def _warmup_position_state(self) -> None:
