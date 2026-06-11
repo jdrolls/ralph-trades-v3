@@ -225,9 +225,18 @@ def load_live_data(db, target_date):
     start_dt = mt_start.astimezone(pytz.utc).replace(tzinfo=None)
     end_dt = mt_end.astimezone(pytz.utc).replace(tzinfo=None)
 
+    # field [4] is the EFFECTIVE BROKER ACCOUNT, not sa.name. CrossTrade and
+    # NinjaTrader execute/report fills under sim_accounts.broker_account_name
+    # when that override is set (e.g. sa.name='SimCT-Apex-3' but the broker
+    # account is 'SimCT-Apex3' — the deliberate, load-bearing CrossTrade-routing
+    # override; do NOT "fix" the name itself). Keying NT-exec / CrossTrade-
+    # position matching on raw sa.name misses every override account and emits
+    # false PHANTOM_DB_FILL / unreconciled RACE_FILL_MISS findings (issue #563:
+    # 5 false phantoms on sid 243, 2026-06-10). COALESCE resolves the override.
     strat_rows = db.execute(text("""
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
-               sa.name, ls.contract_size, ls.daily_loss_limit, ls.max_drawdown,
+               COALESCE(sa.broker_account_name, sa.name), ls.contract_size,
+               ls.daily_loss_limit, ls.max_drawdown,
                ls.session_start, ls.session_end, sa.role
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
@@ -1496,7 +1505,9 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
         base = e["instrument"].split(" ")[0]
         by_acct_instr[(e["account"], base)].append(e)
 
-    # account → broker_account map from strategies (sim_account name vs broker_account_name)
+    # sid → effective broker account (field [4] is already COALESCE(broker_account_name,
+    # name); see load_live_data). NT execs report under the broker account, so this
+    # map keys phantom-fill matching on the same name space the NT side uses (issue #563).
     sid_account = {s[0]: s[4] for s in strats}
 
     # 1. Phantom DB fills: Ralph Filled but no NT exec

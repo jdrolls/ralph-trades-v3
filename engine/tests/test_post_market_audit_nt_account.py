@@ -1,0 +1,167 @@
+"""Regression tests for post_market_audit NT-exec account matching (#563).
+
+`cross_check_nt` reconciles Ralph DB rows against NinjaTrader executions by
+account name. NT (and CrossTrade) execute/report fills under
+`sim_accounts.broker_account_name` when that override is set — e.g. sid 243's
+sim account is `SimCT-Apex-3` (hyphen) but the broker account is `SimCT-Apex3`
+(no hyphen, the deliberate CrossTrade-routing override).
+
+Before #563, `load_live_data` selected raw `sa.name` into strat field [4], so
+every NT exec under an override account failed to match and produced false
+`F_BUG_PHANTOM_DB_FILL` findings (5 on sid 243, 2026-06-10) and silently
+unreconciled `F_BUG_RACE_FILL_MISS` execs. The fix selects
+`COALESCE(sa.broker_account_name, sa.name)` so field [4] carries the effective
+broker account the NT side uses.
+
+These tests pin the consumer behavior (`cross_check_nt` keys correctly on the
+effective account in field [4]) AND the producer change (the SELECT uses
+COALESCE). They assert the bug→fix DELTA: with the raw sim name in field [4]
+the false phantom / silent race-skip reproduce; with the effective broker
+account they do not. The end-to-end SQL proof is the real-data audit run on
+2026-06-10 (acceptance #1), which this unit suite cannot exercise without a DB.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import re
+from datetime import datetime
+from pathlib import Path
+
+
+def load_post_market_audit_module():
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "post_market_audit.py"
+    spec = importlib.util.spec_from_file_location("post_market_audit", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SID = 243
+RAW_NAME = "SimCT-Apex-3"      # sim_accounts.name
+BROKER_NAME = "SimCT-Apex3"    # sim_accounts.broker_account_name (NT/CrossTrade side)
+
+
+def _strat(account: str, sid: int = SID, instr: str = "GC.v.0"):
+    """A `strats` row as cross_check_nt indexes it: [0]=id, [2]=instr, [4]=account."""
+    return (sid, "donchian", instr, "{}", account, 1, 500, 2000, None, None)
+
+
+def _order(sid: int, created_at: datetime, status: str = "Filled"):
+    """A `live_orders` row: [0]=sid, [1]=status, [2]=err, [3]=created_at."""
+    return (sid, status, None, created_at)
+
+
+def _nt_exec(account: str, ts: datetime, instr: str = "GC 06-26", mkt_pos="Long"):
+    return {
+        "ts_utc": ts,
+        "exec_id": "x1",
+        "instrument": instr,
+        "account": account,
+        "price": 4480.0,
+        "quantity": 1,
+        "mkt_pos": mkt_pos,
+        "operation": "Buy",
+        "order_id": "o1",
+    }
+
+
+def _phantoms(findings):
+    return [f for f in findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
+
+
+def _race_misses(findings):
+    return [f for f in findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
+
+
+# ── Phantom-fill path (ISC-1 / ISC-2) ──────────────────────────────────────
+
+def test_override_account_exec_matches_no_phantom():
+    """FIX: effective broker account in field [4] + NT exec under that name → no phantom."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 13, 46, 0)
+    findings = m.cross_check_nt(
+        strats=[_strat(BROKER_NAME)],
+        orders=[_order(SID, t)],
+        positions=[],
+        nt_execs=[_nt_exec(BROKER_NAME, t)],
+    )
+    assert _phantoms(findings) == [], _phantoms(findings)
+
+
+def test_raw_simname_against_override_exec_reproduces_false_phantom():
+    """BUG: raw sa.name in field [4] can't match the override-named NT exec → false phantom.
+
+    This is the exact 2026-06-10 sid-243 failure. It proves the account key is
+    load-bearing and that COALESCE (which supplies BROKER_NAME) is what closes it,
+    so test_override_account_exec_matches_no_phantom is not passing by coincidence.
+    """
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 13, 46, 0)
+    findings = m.cross_check_nt(
+        strats=[_strat(RAW_NAME)],
+        orders=[_order(SID, t)],
+        positions=[],
+        nt_execs=[_nt_exec(BROKER_NAME, t)],
+    )
+    assert len(_phantoms(findings)) == 1
+
+
+def test_genuinely_missing_exec_still_flags_phantom():
+    """ISC-A1: the fix does not blanket-suppress — a real missing exec still flags."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    findings = m.cross_check_nt(
+        strats=[_strat("SimCT-Apex-2", sid=244, instr="MNQ.v.0")],
+        orders=[_order(244, t)],
+        positions=[],
+        nt_execs=[],  # no NT exec at all
+    )
+    assert len(_phantoms(findings)) == 1
+
+
+# ── Race-fill-miss path (ISC-3) ─────────────────────────────────────────────
+
+def test_race_fill_miss_uses_effective_account():
+    """FIX (AC #3): an unmatched override-account NT exec is reconciled against the
+    strategy via the effective account → attributed RACE_FILL_MISS for the sid."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)  # post 13:30 UTC session open
+    findings = m.cross_check_nt(
+        strats=[_strat(BROKER_NAME)],
+        orders=[],       # no Ralph order
+        positions=[],    # no closed position to match the exit
+        nt_execs=[_nt_exec(BROKER_NAME, t)],
+    )
+    misses = _race_misses(findings)
+    assert len(misses) == 1 and misses[0]["strategy_id"] == SID, misses
+
+
+def test_race_fill_miss_invisible_under_raw_simname():
+    """BUG: raw sa.name can't map the override-named exec → exec silently unreconciled."""
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    findings = m.cross_check_nt(
+        strats=[_strat(RAW_NAME)],
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec(BROKER_NAME, t)],
+    )
+    assert _race_misses(findings) == []
+
+
+# ── Producer-side SQL fix (pins the actual change in CI) ─────────────────────
+
+def test_load_live_data_select_uses_coalesce_broker_account():
+    """The strat-load SELECT must resolve the broker override; raw sa.name regresses #563.
+
+    The real fix is SQL-side, so the unit suite can only static-pin it here; the
+    end-to-end proof is the 2026-06-10 real-data audit run (acceptance #1).
+    """
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "post_market_audit.py"
+    src = script_path.read_text()
+    # The load_live_data SELECT field [4] must be the COALESCE, not bare `sa.name,`.
+    assert re.search(r"COALESCE\(\s*sa\.broker_account_name\s*,\s*sa\.name\s*\)", src), \
+        "load_live_data SELECT no longer COALESCEs broker_account_name — #563 regression"
