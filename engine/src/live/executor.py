@@ -196,6 +196,41 @@ def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     return not name.startswith(_FWD_TEST_PREFIX)
 
 
+def _is_stale_fill_roundtrip(
+    entry_price: float,
+    exit_price: float,
+    tp_ticks: int,
+    sl_ticks: int,
+    tick_size: float,
+    move_mult: float,
+) -> bool:
+    """Issue #564: is this closed round-trip's realized move physically impossible
+    under correct fills — i.e. a stale-entry-fill phantom?
+
+    A bracketed strategy can only realize a move up to ~its widest bracket leg
+    (TP on a winner, SL on a loser, market on a session/signal close). When the
+    NT sim-master feed froze on 2026-06-10 the GC entry booked at a ~45pt-stale
+    price while the exit booked at the real market, producing a 45.5pt realized
+    move against a 13.9pt TP bracket (3.3x) — an impossibility that booked a
+    phantom +$4,550. This check is FRAME-INTERNAL (entry vs exit on the same
+    instrument), so it is immune to gold's ~25pt ``.v.0`` frame offset that makes
+    an entry-time IBKR-mark comparison unusable for ``.v.0``-offset instruments.
+
+    Returns True when ``|exit - entry| > move_mult * max(tp_dist, sl_dist)``.
+    Guard: a strategy with NO bracket (tp_ticks == sl_ticks == 0) or a
+    non-positive ``tick_size``/``move_mult`` has no reference distance, so it can
+    never be flagged (returns False) — never divide-by-zero, never false-flag a
+    bracketless strategy.
+    """
+    try:
+        bracket_dist = max(int(tp_ticks or 0), int(sl_ticks or 0)) * float(tick_size or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if bracket_dist <= 0 or move_mult <= 0:
+        return False
+    return abs(float(exit_price) - float(entry_price)) > move_mult * bracket_dist
+
+
 @dataclass
 class LiveStrategy:
     """A strategy enabled for live trading."""
@@ -6469,15 +6504,41 @@ class StrategyExecutor:
 
         realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
 
+        # #564: stale-fill round-trip guard. If the realized move dwarfs the
+        # strategy's own bracket distance the entry fill was almost certainly a
+        # stale/frozen-feed price (the 2026-06-10 GC 15:01 phantom). Mark the row
+        # suspect so the daily P&L summary / post-market audit flags this P&L
+        # instead of reporting it as legitimate profit. Observe-only — we still
+        # book the realized P&L (rewriting it is out of scope), we only flag it.
+        try:
+            from src.config import get_settings
+            _stale_mult = float(get_settings().ralph_stale_fill_move_mult)
+        except Exception:  # noqa: BLE001 — config read must never break a close
+            _stale_mult = 1.5
+        is_suspect = _is_stale_fill_roundtrip(
+            entry_price=entry_price,
+            exit_price=exit_price,
+            tp_ticks=int(strategy.parameters.get("tp_ticks", 0) or 0),
+            sl_ticks=int(strategy.parameters.get("sl_ticks", 0) or 0),
+            tick_size=strategy.tick_size,
+            move_mult=_stale_mult,
+        )
+
         with get_db() as db:
             result = db.execute(
                 text("""
                     UPDATE live_positions
                     SET closed_at = NOW(), realized_pnl = :rpnl,
-                        current_price = :eprice, unrealized_pnl = 0
+                        current_price = :eprice, unrealized_pnl = 0,
+                        entry_suspect = :suspect
                     WHERE id = :id AND closed_at IS NULL
                 """),
-                {"id": pos.id, "rpnl": round(realized_pnl, 2), "eprice": exit_price},
+                {
+                    "id": pos.id,
+                    "rpnl": round(realized_pnl, 2),
+                    "eprice": exit_price,
+                    "suspect": is_suspect,
+                },
             )
 
             # #473 (HIGH-1): only fold P&L into the in-memory accumulators when the
@@ -6503,6 +6564,26 @@ class StrategyExecutor:
                 "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
                 strategy.id, entry_price, exit_price, realized_pnl, exit_source,
             )
+
+            # #564: loud, greppable alarm for a stale-fill phantom round-trip.
+            # The post-market audit + deploy-parity cron scrape the journal, so a
+            # WARNING with a distinct token surfaces it without an async Telegram
+            # call (this close path is synchronous). entry_suspect is already
+            # persisted above so the P&L summary can flag the booked figure.
+            if is_suspect:
+                _bracket_dist = max(
+                    int(strategy.parameters.get("tp_ticks", 0) or 0),
+                    int(strategy.parameters.get("sl_ticks", 0) or 0),
+                ) * strategy.tick_size
+                log.warning(
+                    "🚨 stale_fill_suspect: strategy_id=%d account=%s instrument=%s "
+                    "entry=%.4f exit=%.4f realized_move=%.4f bracket_dist=%.4f "
+                    "move_mult=%.2f pnl=%.2f — round-trip move dwarfs the bracket; "
+                    "entry fill likely stale/frozen-feed (#564). P&L flagged SUSPECT.",
+                    strategy.id, strategy.broker_account_name, strategy.instrument_id,
+                    entry_price, exit_price, abs(exit_price - entry_price),
+                    _bracket_dist, _stale_mult, realized_pnl,
+                )
 
     async def _warmup_position_state(self) -> None:
         """Replay today's signal history to determine simulated position state.
