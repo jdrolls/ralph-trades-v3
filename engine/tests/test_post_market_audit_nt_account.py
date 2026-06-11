@@ -122,6 +122,25 @@ def test_genuinely_missing_exec_still_flags_phantom():
     assert len(_phantoms(findings)) == 1
 
 
+def test_non_override_account_still_matches_under_name():
+    """Fall-through: for the majority of accounts broker_account_name == name, so
+    COALESCE resolves to the same value and matching is byte-identical (no-op).
+
+    Documents the common production path: a non-override account (e.g.
+    'SimCT-Apex-2') whose NT exec reports under the same name still matches → no
+    phantom. Guards against a future change that breaks the COALESCE fall-through.
+    """
+    m = load_post_market_audit_module()
+    t = datetime(2026, 6, 10, 14, 0, 0)
+    findings = m.cross_check_nt(
+        strats=[_strat("SimCT-Apex-2", sid=244, instr="MNQ.v.0")],
+        orders=[_order(244, t)],
+        positions=[],
+        nt_execs=[_nt_exec("SimCT-Apex-2", t, instr="MNQ 06-26")],
+    )
+    assert _phantoms(findings) == [], _phantoms(findings)
+
+
 # ── Race-fill-miss path (ISC-3) ─────────────────────────────────────────────
 
 def test_race_fill_miss_uses_effective_account():
@@ -165,3 +184,23 @@ def test_load_live_data_select_uses_coalesce_broker_account():
     # The load_live_data SELECT field [4] must be the COALESCE, not bare `sa.name,`.
     assert re.search(r"COALESCE\(\s*sa\.broker_account_name\s*,\s*sa\.name\s*\)", src), \
         "load_live_data SELECT no longer COALESCEs broker_account_name — #563 regression"
+
+
+def test_load_live_data_select_positional_contract():
+    """Lock the positional tuple contract the fix depends on (Forge LOW).
+
+    field [4] is consumed by index everywhere (cross_check_nt s[4], sid_account,
+    sid_by_acct_instr). The COALESCE must stay in the 5th column slot — immediately
+    after w.parameters::text (field [3]) — and sa.role must remain the trailing
+    column (it is carved off into bench_strategy_ids before strats is truncated to
+    r[:10]). A future SELECT reorder would keep the regex guard above green while
+    silently moving the effective account off [4]; this pins the order.
+    """
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "post_market_audit.py"
+    src = script_path.read_text()
+    assert re.search(
+        r"w\.parameters::text,\s*COALESCE\(\s*sa\.broker_account_name\s*,\s*sa\.name\s*\)",
+        src,
+    ), "COALESCE effective-account moved off field [4] (must follow w.parameters::text) — #563"
+    assert re.search(r"ls\.session_end,\s*sa\.role\s*\n\s*FROM live_strategies", src), \
+        "sa.role no longer the trailing SELECT column — strats[:10] carve-out assumption broken"
