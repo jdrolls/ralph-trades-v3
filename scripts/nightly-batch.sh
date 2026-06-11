@@ -92,6 +92,19 @@ RECONCILER_TIMER="${NIGHTLY_BATCH_RECONCILER_TIMER:-ralph-coordinator-schedule.t
 RECONCILER_SERVICE="${NIGHTLY_BATCH_RECONCILER_SERVICE:-ralph-coordinator-schedule.service}"
 SYSTEMCTL="${NIGHTLY_BATCH_SYSTEMCTL:-systemctl --user}"
 
+# Jobs whose per-job TIMEOUT (rc=124) is an EXPECTED partial-progress outcome, NOT a
+# batch failure. edge-validate drains a large OOS-rescore backlog and banks chunked
+# progress each night (#544); it is DESIGNED to run to the cap until the backlog
+# clears. A clean 124 here must NOT mark the batch FAILED — that fired a nightly
+# false-alarm Telegram AND blocked Phase 6's "proven session" count (#535). A
+# NON-124 failure (a real crash) from these jobs is STILL a failure. Space-separated;
+# override via NIGHTLY_BATCH_PARTIAL_OK_JOBS.
+PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate}"
+
+# Grace between SIGTERM and SIGKILL when reaping a timed-out job's process group (#548)
+# and when `timeout --kill-after` escalates on its own direct child.
+JOB_KILL_GRACE="${NIGHTLY_BATCH_JOB_KILL_GRACE:-30}"
+
 # Telegram creds (from engine .env; EnvironmentFile in the unit covers the timer path).
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
@@ -216,9 +229,11 @@ restore_engine() {
 # with an interruptible `wait`, the trap fires promptly (no foreground-job defer).
 on_signal() {
     local signame="$1" code="$2"
-    logline "[signal] $signame — killing current job (pid ${CURRENT_JOB_PID:-none}), restoring engine, aborting batch"
+    logline "[signal] $signame — killing current job group (pid ${CURRENT_JOB_PID:-none}), restoring engine, aborting batch"
     if [[ -n "${CURRENT_JOB_PID:-}" ]]; then
-        kill -TERM "$CURRENT_JOB_PID" 2>/dev/null || true
+        # Kill the WHOLE process group, not just the leader, so the job's wrapper
+        # AND its orphaned grandchild scorer workers die together (#548).
+        kill_job_group "$CURRENT_JOB_PID"
     fi
     restore_engine
     exit "$code"
@@ -277,13 +292,28 @@ job_label() {
         *)                echo "$1";;
     esac
 }
+# Jobs in PARTIAL_OK_ON_TIMEOUT treat a clean rc=124 as partial progress, not failure.
+job_partial_ok_on_timeout() {
+    case " $PARTIAL_OK_ON_TIMEOUT " in
+        *" $1 "*) return 0 ;;
+        *)        return 1 ;;
+    esac
+}
 job_timeout() {
+    # Single knob to shrink every cap for the stub-harness process-group reap test (#548).
+    if [[ -n "${NIGHTLY_BATCH_JOB_TIMEOUT_OVERRIDE:-}" ]]; then
+        echo "$NIGHTLY_BATCH_JOB_TIMEOUT_OVERRIDE"; return
+    fi
     case "$1" in
         ibkr-backfill)    echo 1800;;
         link-roundtrip)   echo 900;;
-        exec-verify)      echo 3600;;
+        # Outer cap = inner scorer budget (3600) + ~300s grace, so the wrapper's
+        # inner `timeout` self-times-out CLEANLY first (writes its 124 alert) and the
+        # scorer keeps its FULL 3600 budget — no implicit haircut (Forge MED). The
+        # process-group reap is the backstop if the outer ever has to fire.
+        exec-verify)      echo 3900;;
         archetype-verify) echo 600;;
-        edge-validate)    echo 3600;;
+        edge-validate)    echo 3900;;
         winner-refresh)   echo 5400;;
         post-market-audit) echo 1800;;
         *)                echo 1800;;
@@ -297,9 +327,16 @@ job_command() {
         # so the cores are free and the run lands in the post-close window. The scorers
         # cap eff at os.cpu_count and --workers 1 stays byte-identical; wrappers default
         # to 1 OUTSIDE the batch.
-        exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
+        # Pin the wrapper's INNER `timeout` to the scorer's full 3600 budget, BELOW
+        # the 3900 OUTER cap (job_timeout) — so the inner self-times-out cleanly
+        # (writes its own 124 alert, returns 124) ~300s BEFORE the outer kill, with
+        # NO budget haircut (Forge MED). Fixes #548's original inner 7200 / outer
+        # 3600 inversion (outer always killed → orphaned grandchild python). The
+        # run_one_job process-group reap is the backstop for any ProcessPool workers
+        # the inner timeout's python-death still leaves behind.
+        exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} EXECUTION_VERIFY_TIMEOUT=${EXECUTION_VERIFY_TIMEOUT:-3600} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
-        edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
+        edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} EDGE_VALIDATE_TIMEOUT=${EDGE_VALIDATE_TIMEOUT:-3600} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
         # --workers parallelizes the score compute (#535 Phase 2 / #538). Safe here:
         # the batch pauses ralph-engine for its duration, so the cores are free, and
         # the run lands in the post-close window (futures near the daily halt → the
@@ -315,11 +352,53 @@ job_command() {
 # deferred behind a 60-min foreground command (PR #536 review CRITICAL). Returns
 # the job's exit code (124 on timeout). On a trapped signal, `wait` is interrupted
 # and on_signal runs (killing CURRENT_JOB_PID) before this ever returns.
+# Reap a job's ENTIRE process group (#548). The job is a `setsid` leader so its
+# PGID == PID; `kill -- -PID` signals the whole group. On normal completion the
+# group is already empty (the kill -0 probe short-circuits → no-op). On timeout or
+# signal it kills orphaned grandchildren — the wrapper's inner `timeout python3` and
+# its ProcessPool workers — that `timeout`'s direct-child SIGTERM leaves behind.
+# TERM first, then SIGKILL any survivor after JOB_KILL_GRACE seconds.
+kill_job_group() {
+    local pid="$1" i
+    # Numeric guard — never run `kill -- -` on empty/garbage (would target our own
+    # group / error). Covers the empty-pid case too.
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 0
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        # Steady state: the group (PGID==pid) is formed → reap the WHOLE group
+        # (wrapper + inner `timeout python3` + ProcessPool grandchildren).
+        kill -TERM -- "-$pid" 2>/dev/null || true
+        for (( i=0; i<JOB_KILL_GRACE; i++ )); do
+            kill -0 -- "-$pid" 2>/dev/null || return 0
+            sleep 1
+        done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    else
+        # No group with PGID==pid. Either the job already finished (normal path →
+        # the direct-pid probe below also fails → no-op) OR a signal landed in the
+        # LAUNCH WINDOW before the child called setsid(2), so it is still a lone
+        # process in the batch's OWN group (Forge HIGH). Fall back to a direct-pid
+        # kill so a launch-window job can never survive into the engine-restore.
+        kill -0 "$pid" 2>/dev/null || return 0
+        kill -TERM "$pid" 2>/dev/null || true
+        for (( i=0; i<JOB_KILL_GRACE; i++ )); do
+            kill -0 "$pid" 2>/dev/null || return 0
+            sleep 1
+        done
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+}
+
 run_one_job() {
     local cmd="$1" to="$2" rc=0
-    timeout "${to}" bash -c "$cmd" >>"$LOG_FILE" 2>&1 &
+    # `setsid` → this job is its OWN process-group leader (PGID == the backgrounded
+    # PID), so EVERY descendant (timeout → wrapper bash → inner `timeout python3` →
+    # ProcessPool workers) inherits the group and can be reaped as one (#548).
+    # `--kill-after` escalates SIGTERM→SIGKILL on timeout's direct child; the
+    # post-wait kill_job_group then reaps any grandchild survivors.
+    setsid timeout --kill-after="${JOB_KILL_GRACE}" "${to}" bash -c "$cmd" >>"$LOG_FILE" 2>&1 &
     CURRENT_JOB_PID=$!
     wait "$CURRENT_JOB_PID" || rc=$?
+    kill_job_group "$CURRENT_JOB_PID"
     CURRENT_JOB_PID=""
     return "$rc"
 }
@@ -354,6 +433,7 @@ main() {
     pause_engine
 
     local failures=0
+    local partials=0
     local summary=""
     local key label cmd to rc job_start dur tail
 
@@ -382,9 +462,17 @@ main() {
             logline "[job:$key] OK (${dur}s)"
             summary="${summary}%0A✅ ${label} (${dur}s)"
         elif [[ "$rc" == "124" ]]; then
-            failures=$((failures + 1))
-            logline "[job:$key] TIMEOUT after ${to}s (rc=124)"
-            summary="${summary}%0A⏱️ ${label} — TIMEOUT (${to}s cap)"
+            if job_partial_ok_on_timeout "$key"; then
+                # Backlog-draining job hit the cap as DESIGNED — banked chunk progress,
+                # not a failure (#535). Does NOT increment failures → batch stays clean.
+                partials=$((partials + 1))
+                logline "[job:$key] PARTIAL — timeout after ${to}s (rc=124); backlog-draining, chunk progress banked"
+                summary="${summary}%0A⏳ ${label} — PARTIAL (${to}s cap; backlog-draining, progress banked)"
+            else
+                failures=$((failures + 1))
+                logline "[job:$key] TIMEOUT after ${to}s (rc=124)"
+                summary="${summary}%0A⏱️ ${label} — TIMEOUT (${to}s cap)"
+            fi
         else
             failures=$((failures + 1))
             logline "[job:$key] FAILED rc=$rc (${dur}s)"
@@ -421,8 +509,13 @@ main() {
     # engine-restored/DOWN message AFTER this, so we do NOT claim the engine is
     # back here — we just report job outcomes.
     if [[ "$failures" -eq 0 ]]; then
-        logline "===== nightly-batch COMPLETE (all jobs ok, ${total_dur}s) ====="
-        send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${summary}"
+        if [[ "$partials" -gt 0 ]]; then
+            logline "===== nightly-batch COMPLETE ($partials partial, ${total_dur}s) ====="
+            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s, ${partials} partial)${summary}"
+        else
+            logline "===== nightly-batch COMPLETE (all jobs ok, ${total_dur}s) ====="
+            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${summary}"
+        fi
     else
         tail=$(tail -n 25 "$LOG_FILE" 2>/dev/null | html_escape)
         [[ -z "$tail" ]] && tail="(log unreadable)"

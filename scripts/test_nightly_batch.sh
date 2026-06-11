@@ -11,6 +11,9 @@
 #   S8 window-guard skip (no-op) S9 systemd user-bus unreachable → fail-fast abort
 #   S10 pause can't stop engine → contention WARN (no silent run-against-live)
 #   S11 engine unit not loaded    S12-S16 post-market audit job/verdict cases
+#   S17-S19 audit PASS-boundary / JSONL-escalation / consumer-contract pin
+#   S20 edge-validate timeout = PARTIAL not failure (#535)  S21 non-124 from a
+#   partial-OK job is STILL a failure  S22 #548 orphaned grandchild reaped on timeout
 #
 # Portable: macOS has no `timeout`/`flock` (Linux-only) — both stubbed, so this
 # runs on the Mac dev host AND on dora.
@@ -85,11 +88,25 @@ EOF
 
     cat >"$T/bin/timeout" <<'EOF'
 #!/bin/bash
+# Skip getopt-style options (e.g. --kill-after=N, --signal=TERM) THEN the duration,
+# so this matches both `timeout 3600 cmd` and `timeout --kill-after=30 3600 cmd` (#548).
+while [[ "$1" == -* ]]; do shift; done
 dur="$1"; shift
 if [[ -n "${TIMEOUT_MATCH:-}" && "$*" == *"$TIMEOUT_MATCH"* ]]; then exit 124; fi
 exec "$@"
 EOF
     chmod +x "$T/bin/timeout"
+
+    # Portable `setsid` for the harness — macOS lacks util-linux setsid (Linux-only,
+    # same class as timeout/flock). Genuinely create a new session/group via Python's
+    # os.setsid() then exec, so kill_job_group's `kill -- -PID` targets the job group
+    # exactly as real setsid does on dora. Only the harness uses this stub; prod uses
+    # the real setsid on PATH.
+    cat >"$T/bin/setsid" <<'EOF'
+#!/bin/bash
+exec python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+EOF
+    chmod +x "$T/bin/setsid"
 
     cat >"$T/bin/flock" <<'EOF'
 #!/bin/bash
@@ -112,6 +129,19 @@ EOF
 #!/bin/bash
 echo "ran:$j" >> "$T/jobs.log"
 if [[ "\${FAIL_JOB:-}" == "$j" ]]; then exit 1; fi
+# S22/S23 (#548): spawn a long-lived grandchild then exit, simulating the wrapper
+# dying (timeout/crash) while its scorer python keeps running. The grandchild
+# inherits the job's setsid process group, so kill_job_group must reap it.
+# ORPHAN_IGNORES_TERM=1 → a SIGTERM-ignoring grandchild (python SIG_IGN, no killable
+# sleep child), so only the kill -KILL escalation branch can reap it (S23).
+if [[ "\${ORPHAN_JOB:-}" == "$j" ]]; then
+  if [[ "\${ORPHAN_IGNORES_TERM:-0}" == "1" ]]; then
+    python3 -c 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)' &
+  else
+    sleep 300 &
+  fi
+  echo \$! > "\${ORPHAN_PIDFILE:-/dev/null}"; exit 0
+fi
 if [[ "\${SLEEP_JOB:-}" == "$j" ]]; then sleep 2; fi
 exit 0
 EOF
@@ -206,13 +236,14 @@ grep -q "FINISHED with 1 failure" "$REC_TG" && ok "FAILED telegram fired" || bad
 grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued after failure" || bad "batch aborted after failure"
 rm -rf "$T"
 
-# S3 — a job TIMES OUT (rc 124)
-echo "S3: job timeout (rc 124)"
+# S3 — a MUST-COMPLETE job TIMES OUT (rc 124) → exit 1 (exec-verify is NOT partial-OK)
+echo "S3: must-complete job timeout (rc 124)"
 make_sandbox
-rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" == "1" ]] && ok "exit 1 when a job times out" || bad "expected exit 1, got $rc"
+rc=0; ( TIMEOUT_MATCH="execution-verify-wrapper" NIGHTLY_BATCH_JOBS="exec-verify winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "exit 1 when a must-complete job times out" || bad "expected exit 1, got $rc"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after timeout" || bad "engine restored $(count_engine_starts)x"
 grep -q "TIMEOUT" "$REC_TG" && ok "TIMEOUT surfaced in telegram" || bad "timeout not surfaced"
+grep -q "FINISHED with 1 failure" "$REC_TG" && ok "must-complete timeout marks batch FAILED" || bad "no FAILED telegram on must-complete timeout"
 rm -rf "$T"
 
 # S4 — SIGTERM mid-batch → TERM trap kills job + restores engine PROMPTLY, exit 143
@@ -380,6 +411,77 @@ args_line=$(grep "^post_market nightly-batch" "$T/audit-log-args.log" | tail -1)
 echo "$args_line" | grep -qE "cat_f=[0-9]+" && ok "summary carries cat_f=<digits>" || bad "summary missing cat_f=<digits>: '$args_line'"
 echo "$args_line" | grep -qE "artifact=[^ ]+/[0-9]{4}-[0-9]{2}-[0-9]{2}\.log" && ok "summary carries artifact=<date>.log path" || bad "summary missing artifact= path: '$args_line'"
 echo "$args_line" | grep -q "^post_market nightly-batch fail " && ok "findings day logs result=fail with source=nightly-batch" || bad "expected 'post_market nightly-batch fail' prefix: '$args_line'"
+rm -rf "$T"
+
+# S20 — edge-validate TIMEOUT (rc 124) is a PARTIAL, not a failure (#535): the batch
+# stays clean (exit 0, COMPLETE not 🚨 FINISHED), so it counts as a proven session.
+echo "S20: edge-validate timeout = PARTIAL (clean batch)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "edge-validate timeout → exit 0 (clean)" || bad "expected exit 0, got $rc"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "COMPLETE telegram on partial" || bad "no COMPLETE telegram"
+grep -q "FINISHED with" "$REC_TG" && bad "spurious FAILURE alarm on partial-OK timeout" || ok "no false FAILURE alarm"
+grep -q "1 partial" "$REC_TG" && ok "partial count surfaced in COMPLETE" || bad "partial count not surfaced"
+grep -q "PARTIAL" "$REC_TG" && ok "PARTIAL line in summary" || bad "no PARTIAL summary line"
+grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued past partial" || bad "batch aborted after partial"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after partial" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S21 — a NON-124 failure from a partial-OK job is STILL a failure (only a clean
+# timeout is forgiven; a real edge-validate crash must NOT be masked).
+echo "S21: non-124 crash from partial-OK job still fails"
+make_sandbox
+rc=0; ( FAIL_JOB="edge-validate-wrapper" NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "edge-validate rc=1 → exit 1 (not masked)" || bad "expected exit 1, got $rc"
+grep -q "FINISHED with 1 failure" "$REC_TG" && ok "real crash marked FAILED" || bad "crash not surfaced as failure"
+grep -q "PARTIAL" "$REC_TG" && bad "non-124 crash wrongly classed PARTIAL" || ok "crash not classed PARTIAL"
+rm -rf "$T"
+
+# S22 — #548: an orphaned grandchild (scorer python surviving its wrapper) is reaped
+# by the process-group kill after a job timeout — does NOT leak past batch end.
+echo "S22: orphaned grandchild reaped on job timeout (#548)"
+make_sandbox
+GC_PIDFILE="$T/grandchild.pid"
+rc=0; ( ORPHAN_JOB="edge-validate-wrapper" ORPHAN_PIDFILE="$GC_PIDFILE" \
+        NIGHTLY_BATCH_JOB_KILL_GRACE=2 NIGHTLY_BATCH_JOBS="edge-validate" run_batch ) >/dev/null 2>&1 || rc=$?
+gc_pid=$(cat "$GC_PIDFILE" 2>/dev/null || true)
+[[ -n "$gc_pid" ]] && ok "grandchild was spawned (pid $gc_pid)" || bad "grandchild pid not recorded"
+if [[ -n "$gc_pid" ]]; then
+    # Give kill_job_group's TERM→KILL escalation a beat to land, then assert dead.
+    sleep 3
+    kill -0 "$gc_pid" 2>/dev/null && bad "grandchild $gc_pid still alive — NOT reaped (#548)" || ok "grandchild reaped by process-group kill"
+fi
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after orphan reap" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S23 — #548: a SIGTERM-IGNORING orphan is reaped only by the kill -KILL escalation
+# branch (mutation guard for the grace-expiry path pr-test flagged untested).
+echo "S23: TERM-ignoring orphan reaped by SIGKILL escalation (#548)"
+make_sandbox
+GC_PIDFILE="$T/grandchild.pid"
+rc=0; ( ORPHAN_JOB="edge-validate-wrapper" ORPHAN_IGNORES_TERM=1 ORPHAN_PIDFILE="$GC_PIDFILE" \
+        NIGHTLY_BATCH_JOB_KILL_GRACE=2 NIGHTLY_BATCH_JOBS="edge-validate" run_batch ) >/dev/null 2>&1 || rc=$?
+gc_pid=$(cat "$GC_PIDFILE" 2>/dev/null || true)
+[[ -n "$gc_pid" ]] && ok "TERM-ignoring grandchild spawned (pid $gc_pid)" || bad "grandchild pid not recorded"
+if [[ -n "$gc_pid" ]]; then
+    sleep 1
+    # TERM alone cannot kill it (SIG_IGN); only the kill -KILL escalation can.
+    kill -0 "$gc_pid" 2>/dev/null && bad "grandchild $gc_pid survived — SIGKILL escalation never ran (#548)" || ok "grandchild reaped by kill -KILL escalation"
+fi
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after escalation reap" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S24 — a PARTIAL and a real FAILURE in the same run → failure OVERRIDES partial
+# (exit 1, FINISHED), and BOTH markers appear in the summary.
+echo "S24: partial + failure in one run → failure wins"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" FAIL_JOB="execution-verify-wrapper" \
+        NIGHTLY_BATCH_JOBS="edge-validate exec-verify winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "failure overrides partial → exit 1" || bad "expected exit 1, got $rc"
+grep -q "FINISHED with 1 failure" "$REC_TG" && ok "FINISHED telegram (1 failure, partial not counted)" || bad "no FINISHED telegram"
+grep -q "PARTIAL" "$REC_TG" && ok "partial still surfaced alongside failure" || bad "partial not surfaced"
+grep -q "FAILED (rc=1)" "$REC_TG" && ok "real failure surfaced" || bad "failure not surfaced"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored on mixed partial+failure" || bad "engine restored $(count_engine_starts)x"
 rm -rf "$T"
 
 echo "═══════════════════════════════"
