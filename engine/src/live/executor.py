@@ -61,6 +61,16 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     return ts  # Already tz-naive, assume UTC
 
 
+def _unrealized_dll_breached(
+    daily_pnl: float,
+    unrealized_pnl: float,
+    daily_loss_limit: Optional[float],
+) -> bool:
+    if daily_loss_limit is None or daily_loss_limit <= 0:
+        return False
+    return (daily_pnl + unrealized_pnl) <= -daily_loss_limit
+
+
 # Issue #343: signal-evaluation input-window sizing.
 #
 # The live executor only holds 1m bars and resamples them up to the strategy's
@@ -332,7 +342,7 @@ class LiveStrategy:
     contract_size: float = 1.0
     max_positions: Optional[int] = None
     daily_loss_limit: Optional[float] = None
-    max_drawdown: float = 2000.0
+    max_drawdown: Optional[float] = None
     session: Optional[SessionConfig] = None
 
     # Runtime state
@@ -796,7 +806,7 @@ class StrategyExecutor:
                 contract_size=float(row.contract_size or 1.0),
                 max_positions=row.max_positions,  # None = no limit (faithful execution)
                 daily_loss_limit=float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
-                max_drawdown=float(row.max_drawdown or 2000),
+                max_drawdown=float(row.max_drawdown) if row.max_drawdown is not None else None,
                 point_value=float(row.point_value or 20.0),
                 tick_size=float(row.tick_value or 12.5) / float(row.point_value or 20.0),
                 session=session,
@@ -948,6 +958,15 @@ class StrategyExecutor:
                 "startup_no_daily_loss_limit: strategy_ids=%s — daily_loss_limit is NULL or ≤0, no DLL check will run",
                 sorted(zero_limit_ids),
             )
+        no_mdd_ids = [
+            s.id for s in self.strategies
+            if s.max_drawdown is None or s.max_drawdown <= 0
+        ]
+        if no_mdd_ids:
+            log.warning(
+                "startup_no_max_drawdown: strategy_ids=%s — max_drawdown is NULL or ≤0, no per-seat maxDD breaker will run",
+                sorted(no_mdd_ids),
+            )
 
         log.info("strategies_loaded: count=%d", len(self.strategies))
 
@@ -1031,7 +1050,7 @@ class StrategyExecutor:
         for row in rows:
             s = strat_map[row.id]
             db_dll = float(row.daily_loss_limit) if row.daily_loss_limit is not None else None
-            db_mdd = float(row.max_drawdown or 2000)
+            db_mdd = float(row.max_drawdown) if row.max_drawdown is not None else None
             db_cs = float(row.contract_size or 1.0)
             db_fp = (
                 db_dll, db_mdd, db_cs,
@@ -7613,8 +7632,11 @@ class StrategyExecutor:
                 for _s in list(self.strategies):
                     if (
                         _s.current_position != 0
-                        and _s.daily_loss_limit is not None
-                        and (_s.daily_pnl + _s.unrealized_pnl) <= -_s.daily_loss_limit
+                        and _unrealized_dll_breached(
+                            _s.daily_pnl,
+                            _s.unrealized_pnl,
+                            _s.daily_loss_limit,
+                        )
                         and _s.id not in self._flatten_pending
                     ):
                         log.warning(
