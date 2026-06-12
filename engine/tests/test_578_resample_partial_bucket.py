@@ -28,8 +28,10 @@ suite importorskips it; CI on dora runs the full set.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import sys
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # Pollution immunity (house pattern, see test_session_close_no_strftime.py):
@@ -92,7 +94,9 @@ _drop_incomplete_trailing_bucket = _executor_mod._drop_incomplete_trailing_bucke
 
 from src.strategies.orb import ORBStrategy  # noqa: E402
 
-RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+# Use the executor's own aggregation spec so these tests can never drift from
+# the production resample semantics.
+RESAMPLE_AGG = StrategyExecutor._RESAMPLE_AGG
 
 
 def _bars_1m(rows: list[tuple[str, float, float, float, float]]) -> pd.DataFrame:
@@ -175,6 +179,27 @@ class TestDropIncompleteTrailingBucket:
         _drop_incomplete_trailing_bucket(res, df.index, 15)
         assert len(res) == n_before
 
+    @pytest.mark.parametrize("tf_minutes,offset", [(5, "5min"), (30, "30min"), (60, "60min")])
+    def test_other_timeframes(self, tf_minutes, offset):
+        # Full first bucket + one 1m bar into the second -> partial dropped.
+        df = _bars_1m(
+            [
+                (str(pd.Timestamp("2026-06-11 12:00:00") + pd.Timedelta(minutes=m)), 1, 2, 0.5, 1.5)
+                for m in range(0, tf_minutes + 1)
+            ]
+        )
+        res = df.resample(offset).agg(RESAMPLE_AGG).dropna()
+        assert len(res) == 2
+        out = _drop_incomplete_trailing_bucket(res, df.index, tf_minutes)
+        assert len(out) == 1
+        assert out.index[-1] == pd.Timestamp("2026-06-11 12:00:00")
+
+    def test_tf_minutes_constant_covers_every_resample_offset(self):
+        # #578 (Forge LOW-1): a TF present in _TF_TO_OFFSET but missing from
+        # _TF_MINUTES would silently fall back to 1 minute and disable the
+        # partial-bucket drop for that timeframe.
+        assert set(_executor_mod._TF_MINUTES) == set(StrategyExecutor._TF_TO_OFFSET)
+
 
 # ---------------------------------------------------------------------------
 # Regression: ORB direction agreement on the PL fixture spanning the
@@ -215,12 +240,16 @@ _REAL_PRIOR_BUCKETS = [
 _ORB_PARAMS = {"range_period": 5, "atr_ratio_threshold": 0.0, "base_timeframe": "15m"}
 
 
-def _pl_fixture_1m(through: str) -> pd.DataFrame:
+def _pl_fixture_1m(through: str, shift: "pd.Timedelta | None" = None) -> pd.DataFrame:
     """1m PL fixture: 55 quiet background buckets + the real diverging window.
 
     Background lows sit above the real full-bar close (1671.0) and highs below
     the real partial-bar close (1685.7) so the rolling-5 range edges replicate
     the live geometry: partial close breaks ABOVE, full close breaks BELOW.
+
+    ``shift`` (a multiple of 15min) translates every timestamp — used by the
+    end-to-end test, whose bars must be wall-clock-recent to clear the
+    executor's max_age staleness gate.
     """
     rows = []
     start = pd.Timestamp("2026-06-11 01:45:00")
@@ -229,7 +258,10 @@ def _pl_fixture_1m(through: str) -> pd.DataFrame:
         rows.append((str(ts), 1679.0, 1683.0 + (i % 3), 1676.0 - (i % 3), 1680.0))
     rows += _REAL_PRIOR_BUCKETS
     rows += [r for r in _REAL_1615_BUCKET if pd.Timestamp(r[0]) <= pd.Timestamp(through)]
-    return _bars_1m(rows)
+    df = _bars_1m(rows)
+    if shift is not None:
+        df.index = df.index + shift
+    return df
 
 
 class TestOrbPlDirectionRegression578:
@@ -275,18 +307,22 @@ class TestOrbPlDirectionRegression578:
 
 
 class TestWiringContracts578:
+    """Assignment-anchored (the helper is pure — a call whose result is
+    discarded would leave every behavioral test green while fully
+    reintroducing the live inversion)."""
+
     def test_generate_signal_wires_helper_at_both_resample_sites(self):
         src = inspect.getsource(StrategyExecutor.generate_signal)
-        assert src.count("_drop_incomplete_trailing_bucket(") >= 2, (
-            "#578: generate_signal must drop the partial trailing bucket on "
-            "both the MTF and the single-TF resample paths"
+        assert src.count("= _drop_incomplete_trailing_bucket(") >= 2, (
+            "#578: generate_signal must ASSIGN the helper's result on both "
+            "the MTF and the single-TF resample paths"
         )
 
     def test_warmup_replay_wires_helper_at_both_resample_sites(self):
         src = inspect.getsource(StrategyExecutor._warmup_position_state)
-        assert src.count("_drop_incomplete_trailing_bucket(") >= 2, (
-            "#578: warmup replay must not fabricate positions from partial "
-            "buckets"
+        assert src.count("= _drop_incomplete_trailing_bucket(") >= 2, (
+            "#578: warmup replay must ASSIGN the helper's result on both "
+            "resample paths or it can fabricate phantom warmup positions"
         )
 
     def test_stale_check_is_bar_close_based(self):
@@ -295,3 +331,94 @@ class TestWiringContracts578:
             "#578: max_age must measure from bucket CLOSE (label + tf), or "
             "completed-bucket evaluation burns the budget on bar duration"
         )
+        assert "if now_utc - bar_close > max_age:" in src, (
+            "#578: the stale comparison itself must consume bar_close — the "
+            "definition alone proves nothing"
+        )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: generate_signal through a fake feed — the watermark × partial-
+# bucket interaction that produced #578, exercised behaviorally.
+# ---------------------------------------------------------------------------
+
+
+class _FakeFeed:
+    def __init__(self, df: pd.DataFrame):
+        self._df = df
+
+    def is_ready(self, instrument_id: str) -> bool:
+        return True
+
+    def get_bars(self, instrument_id: str, limit: int) -> pd.DataFrame:
+        return self._df.iloc[-limit:]
+
+
+def _make_executor(df: pd.DataFrame) -> "StrategyExecutor":
+    ex = StrategyExecutor.__new__(StrategyExecutor)  # no __init__: no DB/IBKR
+    ex.md_feed = _FakeFeed(df)
+    ex._strategy_modules = {"orb": ORBStrategy()}
+    return ex
+
+
+def _make_strategy() -> SimpleNamespace:
+    return SimpleNamespace(
+        id=170,
+        strategy_type_id="orb",
+        instrument_id="PL.v.0",
+        parameters=dict(_ORB_PARAMS),
+        current_position=0,
+        warmup_position=0,
+        warmup_entry_price=0.0,
+        session=None,
+        _last_evaluated_bar_time=None,
+        _last_entry_bar_time=None,
+        tick_size=0.1,
+    )
+
+
+class TestGenerateSignalEndToEnd578:
+    """Two-tick replay of the 2026-06-11 incident, time-shifted to the present
+    so the bars clear the executor's wall-clock max_age gate.
+
+    Tick A = 16:16 (first minute of the 16:15 bucket has closed): pre-fix the
+    partial bucket emitted the inverted Buy; post-fix the newest evaluable bar
+    is the completed 16:00 bucket (no signal) and the watermark parks there.
+
+    Tick B = 16:30 (16:15 bucket complete): the completed bar is newly unseen,
+    evaluated exactly once, and emits the backtest's Sell.
+    """
+
+    @staticmethod
+    def _shift() -> pd.Timedelta:
+        now = pd.Timestamp.utcnow().tz_localize(None)
+        target = now.floor("15min") - pd.Timedelta(minutes=15)
+        return target - pd.Timestamp("2026-06-11 16:15:00")
+
+    def test_partial_then_completed_bucket_evaluates_once_with_bt_direction(self):
+        shift = self._shift()
+        strategy = _make_strategy()
+
+        # --- Tick A: feed holds bars through the 16:15 1m bar (1-min partial)
+        df_a = _pl_fixture_1m("2026-06-11 16:15:00", shift=shift)
+        sig_a = asyncio.run(_make_executor(df_a).generate_signal(strategy))
+        assert sig_a is None, (
+            f"partial 16:15 bucket must not signal (pre-fix this was the "
+            f"inverted live Buy); got {sig_a!r}"
+        )
+        # Watermark parked on the completed 16:00 bucket, NOT the partial.
+        wm_a = pd.Timestamp(strategy._last_evaluated_bar_time)
+        assert wm_a == pd.Timestamp("2026-06-11 16:00:00") + shift
+
+        # --- Tick B: feed holds the completed 16:15 bucket
+        df_b = _pl_fixture_1m("2026-06-11 16:29:00", shift=shift)
+        sig_b = asyncio.run(_make_executor(df_b).generate_signal(strategy))
+        assert sig_b is not None, "completed 16:15 bucket must emit the BT signal"
+        assert sig_b["action"] == "Sell"  # the backtest's direction
+        assert pd.Timestamp(sig_b["_bar_time"]) == pd.Timestamp("2026-06-11 16:15:00") + shift
+        wm_b = pd.Timestamp(strategy._last_evaluated_bar_time)
+        assert wm_b == pd.Timestamp("2026-06-11 16:15:00") + shift
+
+        # --- Tick B again (same data): watermark dedup — evaluated ONCE.
+        sig_b2 = asyncio.run(_make_executor(df_b).generate_signal(strategy))
+        assert sig_b2 is None, "no new complete bucket -> no re-evaluation"

@@ -87,6 +87,13 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
 # raises IBKRFeed.MAX_BARS_PER_INSTRUMENT so this wider request is not silently
 # truncated by the ring-buffer cap — validation proved raising the cap alone is
 # NOT sufficient (the request size is the binding constraint).
+# #578 (Forge LOW-1): single source of truth for timeframe -> minutes. Must
+# stay key-aligned with StrategyExecutor._TF_TO_OFFSET — a TF present there
+# but missing here would silently fall back to 1 minute and disable the
+# partial-bucket drop for that timeframe (pinned by a dict-parity test).
+_TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+
+
 def _signal_window_bar_limit(base_tf: str) -> int:
     """Return the number of trailing 1m bars to request for signal evaluation.
 
@@ -94,7 +101,7 @@ def _signal_window_bar_limit(base_tf: str) -> int:
     bars, the strategy sees a window long enough for its rolling indicators to
     warm to backtester-equivalent values. See the module-level note for #343.
     """
-    tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+    tf_minutes = _TF_MINUTES
     tf_mult = tf_minutes.get(base_tf, 1)
     # 1000 1m bars per base_tf-minute => 5m -> 5000, 15m -> 15000 (capped by
     # MAX_BARS_PER_INSTRUMENT). Floor of 500 keeps 1m strategies unchanged.
@@ -123,8 +130,13 @@ def _signal_window_bar_limit(base_tf: str) -> int:
 # data covers its full period: last_1m_label + 1min >= T + N. Coverage-based
 # (not wall-clock) completeness is deterministic and matches what the
 # backtester would see; on sparse instruments the bucket is evaluated when the
-# first print of the NEXT bucket arrives, which only delays — never changes —
-# the bar's values.
+# first print of the NEXT bucket arrives. The delay never changes the bar's
+# VALUES, but a bucket completing more than max_age (30 min) after its close
+# — e.g. the session-final bucket, only completable at reopen — is then
+# discarded by the stale-break as too old to act on. That discard is
+# intentional fail-safe behavior (chasing an hour-old breakout at reopen
+# prices is worse than the divergence it creates) and surfaces in the journal
+# as signal_lookback_stale_break.
 def _drop_incomplete_trailing_bucket(
     resampled: pd.DataFrame, source_index: pd.DatetimeIndex, tf_minutes: int
 ) -> pd.DataFrame:
@@ -1474,7 +1486,7 @@ class StrategyExecutor:
         # which requires 675+ 1m bars. Without this, the HTF filter runs on
         # incomplete data and produces unreliable trend signals.
         base_tf = strategy.parameters.get("base_timeframe", "1m")
-        tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+        tf_minutes = _TF_MINUTES
         tf_mult = tf_minutes.get(base_tf, 1)
         bar_limit = _signal_window_bar_limit(base_tf)
 
@@ -1522,6 +1534,16 @@ class StrategyExecutor:
                             "resampled_bars: instrument=%s timeframe=%s bars=%d",
                             strategy.instrument_id, tf, len(resampled),
                         )
+                    else:
+                        # #578 (review): a required HTF frame we cannot build
+                        # must not silently degrade the strategy into trading
+                        # WITHOUT its trend filter — skip this eval loudly.
+                        log.warning(
+                            "mtf_htf_frame_empty_skipping_eval: strategy_id=%d "
+                            "instrument=%s timeframe=%s input_bars=%d",
+                            strategy.id, strategy.instrument_id, tf, len(df),
+                        )
+                        return None
         elif base_tf != "1m":
             # Single-TF strategy with non-1m base (e.g., trend on 15m):
             # resample 1m bars to match what the backtester would provide
@@ -6965,7 +6987,7 @@ class StrategyExecutor:
 
             # Fetch bars (same logic as generate_signal)
             base_tf = strategy.parameters.get("base_timeframe", "1m")
-            tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+            tf_minutes = _TF_MINUTES
             tf_mult = tf_minutes.get(base_tf, 1)
             bar_limit = _signal_window_bar_limit(base_tf)
 
