@@ -18,8 +18,12 @@
 --      known by definition (account_size), so NULL is never the right initial state.
 --        current_balance    IS NULL → account_size
 --        high_water_mark    IS NULL → GREATEST(current_balance, account_size)
---        balance_updated_at IS NULL → NOW()   (the seed IS a fresh truth: a new
---                                              eval account starts at account_size)
+--        balance_updated_at IS NULL → NOW()  ONLY when the trigger seeded the
+--                                            balance (Forge HIGH-2): the seed IS
+--                                            fresh truth for a NEW account; a
+--                                            caller-provided balance without a
+--                                            timestamp is NOT stamped and falls
+--                                            to the executor's fail-safe-stale path.
 --      A trigger (not a column DEFAULT) because a DEFAULT cannot reference another
 --      column (account_size). BEFORE INSERT covers EVERY creation path — manual SQL
 --      (row 30's path), the API insert (api/src/routes/prop-farm.ts), and any script.
@@ -37,6 +41,14 @@
 --     is the loosest correct HWM (matches update_prop_farm_balances.py semantics).
 --   * Coexists with prop_farm_accounts_block_bench_master (independent columns;
 --     both BEFORE INSERT, alphabetical firing order, no interaction).
+--   * ⚠️ Re-creating a row for an EXISTING mid-life account MUST pass
+--     current_balance explicitly (the 07-ADD-NEW-FIRM-RUNBOOK template does) —
+--     an omitted balance is indistinguishable from a new account and will be
+--     seeded to account_size until the next balance-refresh corrects it.
+--   * ⚠️ Future-proofing (Forge MED-2): BEFORE INSERT also fires on COPY and on
+--     the INSERT arm of ON CONFLICT DO UPDATE (where seeded values are discarded
+--     if the UPDATE arm runs). No prop_farm_accounts upsert/COPY path exists
+--     today; revisit this trigger if one is added.
 --
 -- Idempotent — CREATE OR REPLACE FUNCTION + DROP TRIGGER IF EXISTS.
 -- Self-verifying — final DO block RAISEs if the trigger is not installed.
@@ -61,15 +73,15 @@ BEGIN
     -- account UNMEASURABLE and the #550b risk gate soft-blocks every entry.
     IF NEW.current_balance IS NULL THEN
         NEW.current_balance := NEW.account_size;
-    END IF;
-
-    -- balance_updated_at tracks when current_balance was last written; the
-    -- INSERT writes it (seeded or caller-provided), so stamp when omitted.
-    -- The stamp is fresh truth at creation time and keeps the #553 staleness
-    -- alarm armed (it fires later if the refresh job never covers this
-    -- account) instead of the unloaded soft-block.
-    IF NEW.balance_updated_at IS NULL THEN
-        NEW.balance_updated_at := NOW();
+        -- Stamp ONLY when WE seeded (Forge HIGH-2): for a brand-new account,
+        -- balance = account_size IS fresh truth at creation, and the stamp
+        -- keeps the #553 staleness alarm armed for the never-refreshed case.
+        -- A caller-provided balance WITHOUT a timestamp (e.g. a mid-life
+        -- account re-insert) is deliberately NOT stamped — it falls to the
+        -- executor's fail-safe-stale path instead of reading as fresh.
+        IF NEW.balance_updated_at IS NULL THEN
+            NEW.balance_updated_at := NOW();
+        END IF;
     END IF;
 
     IF NEW.high_water_mark IS NULL THEN

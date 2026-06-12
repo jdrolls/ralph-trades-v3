@@ -394,10 +394,10 @@ def test_handle_breach_dry_run_does_not_write(upfb, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# #576 — NULL-balance backstop: seed to account_size instead of skipping
+# #576 — NULL-balance backstop: ALARM-ONLY (no auto-seed — Forge HIGH-1)
 # ---------------------------------------------------------------------------
 
-def _seed_row(**overrides) -> dict:
+def _null_balance_row(**overrides) -> dict:
     row = {
         "id": 30,
         "account_name": "APEX2573690000057",
@@ -414,9 +414,12 @@ def _seed_row(**overrides) -> dict:
     return row
 
 
-def test_seed_null_balance_writes_account_size(upfb, monkeypatch):
-    session = MagicMock()
-    updates: list[tuple[int, Decimal]] = []
+def test_alarm_unmeasurable_never_writes(upfb, monkeypatch):
+    # Forge HIGH-1: a feedless NULL-balance account may be dead/blown firm-side
+    # (auto-blow needs a fresh snapshot, so it can never fire for it) — writing
+    # account_size would flip the safe soft-block into trading at real_dd=0.
+    # The backstop must be ALARM-ONLY.
+    updates: list = []
     telegrams: list[str] = []
     monkeypatch.setattr(
         upfb, "update_balance_in_db",
@@ -425,53 +428,47 @@ def test_seed_null_balance_writes_account_size(upfb, monkeypatch):
     monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
     args = SimpleNamespace(dry_run=False, no_telegram=False)
 
-    seeded = upfb.seed_null_balance(session, _seed_row(), "no NT snapshot found", args)
+    upfb.alarm_unmeasurable_account(_null_balance_row(), "no NT snapshot found", args)
 
-    assert seeded == Decimal("50000")
-    assert updates == [(30, Decimal("50000"))]
-    # Distinct, escalated alert — NOT the routine [SKIP-STALE] noise.
+    assert updates == []  # NEVER writes
     assert len(telegrams) == 1
+    # Distinct, escalated alert — NOT the routine ⚠️ [SKIP-STALE] noise.
     assert "🚨" in telegrams[0]
-    assert "SEEDED" in telegrams[0]
+    assert "UNMEASURABLE" in telegrams[0]
     assert "#576" in telegrams[0]
     assert "APEX2573690000057" in telegrams[0]
     assert "no NT snapshot found" in telegrams[0]
+    assert "NOT auto-seeded" in telegrams[0]
 
 
-def test_seed_null_balance_dry_run_does_not_write(upfb, monkeypatch):
-    session = MagicMock()
-    updates: list = []
-    telegrams: list[str] = []
-    monkeypatch.setattr(
-        upfb, "update_balance_in_db",
-        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
-    )
-    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
-    args = SimpleNamespace(dry_run=True, no_telegram=False)
+def test_alarm_unmeasurable_logs_error_level(upfb, monkeypatch, caplog):
+    import logging as _logging
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: None)
+    caplog.set_level(_logging.ERROR, logger=upfb.logger.name)
+    args = SimpleNamespace(dry_run=False, no_telegram=True)
 
-    upfb.seed_null_balance(session, _seed_row(), "no NT snapshot found", args)
+    upfb.alarm_unmeasurable_account(_null_balance_row(), "no NT snapshot found", args)
 
-    assert updates == []
-    assert len(telegrams) == 1
-    assert "DRY-RUN" in telegrams[0]
+    assert "NULL-BALANCE-UNMEASURABLE" in caplog.text
+    assert "🚨" in caplog.text
 
 
-def test_main_seeds_null_balance_row_and_commits(upfb, monkeypatch):
+def test_main_alarms_null_balance_row_and_does_not_commit(upfb, monkeypatch):
     """End-to-end wiring through main(): the exact row-30 shape (NULL balance,
-    zero nt_account_snapshots rows) must be SEEDED + committed + 🚨-alerted —
-    not silently left NULL as on 2026-06-11."""
+    zero nt_account_snapshots rows) must be 🚨-alarmed, NOT written, NOT
+    committed — and must not be silently skipped as on 2026-06-11."""
     import contextlib
 
     session = MagicMock()
     telegrams: list[str] = []
-    updates: list[tuple[int, Decimal]] = []
+    updates: list = []
 
     @contextlib.contextmanager
     def fake_get_db():
         yield session
 
     monkeypatch.setattr(upfb, "get_db", fake_get_db)
-    monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [_seed_row()])
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [_null_balance_row()])
     monkeypatch.setattr(
         upfb, "update_balance_in_db",
         lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
@@ -482,16 +479,52 @@ def test_main_seeds_null_balance_row_and_commits(upfb, monkeypatch):
     rc = upfb.main()
 
     assert rc == 0
-    assert updates == [(30, Decimal("50000"))]
-    session.commit.assert_called_once()
-    # Per-account escalation + run summary both surfaced.
-    assert any("SEEDED" in m and "🚨" in m for m in telegrams)
-    assert any("Seeded (NULL balance, #576): 1" in m for m in telegrams)
+    assert updates == []
+    session.commit.assert_not_called()
+    assert any("UNMEASURABLE" in m and "🚨" in m for m in telegrams)
+
+
+def test_main_null_balance_sanity_rejected_snapshot_alarms(upfb, monkeypatch):
+    """SFH finding 3: NULL-balance row whose FRESH snapshot fails the sanity
+    rails (e.g. NT garbage CashValue at provisioning) is still unmeasurable —
+    must take the 🚨 alarm path, not the routine ⚠️ skip."""
+    import contextlib
+    import datetime as _dt
+
+    session = MagicMock()
+    telegrams: list[str] = []
+    updates: list = []
+
+    @contextlib.contextmanager
+    def fake_get_db():
+        yield session
+
+    # Fresh snapshot, value far above the sanity ceiling (not a breach — above
+    # the floor too) → apply_safety_guards rejects, balance stays NULL.
+    row = _null_balance_row(
+        snap_observed_at=_dt.datetime.now(_dt.timezone.utc),
+        snap_cash_value=65000,
+    )
+    monkeypatch.setattr(upfb, "get_db", fake_get_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [row])
+    monkeypatch.setattr(
+        upfb, "update_balance_in_db",
+        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
+    )
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
+    monkeypatch.setattr(sys, "argv", ["update_prop_farm_balances.py"])
+
+    rc = upfb.main()
+
+    assert rc == 0
+    assert updates == []
+    session.commit.assert_not_called()
+    assert any("UNMEASURABLE" in m and "snapshot rejected" in m for m in telegrams)
 
 
 def test_main_loaded_balance_stale_snapshot_still_skips(upfb, monkeypatch):
     """A row with a LOADED balance and a stale/missing snapshot keeps the
-    pre-#576 skip behavior — the seed path is NULL-balance-only."""
+    pre-#576 skip behavior — the alarm path is NULL-balance-only."""
     import contextlib
 
     session = MagicMock()
@@ -502,7 +535,7 @@ def test_main_loaded_balance_stale_snapshot_still_skips(upfb, monkeypatch):
     def fake_get_db():
         yield session
 
-    row = _seed_row(current_balance=Decimal("49500"))
+    row = _null_balance_row(current_balance=Decimal("49500"))
     monkeypatch.setattr(upfb, "get_db", fake_get_db)
     monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [row])
     monkeypatch.setattr(
@@ -518,4 +551,4 @@ def test_main_loaded_balance_stale_snapshot_still_skips(upfb, monkeypatch):
     assert updates == []
     session.commit.assert_not_called()
     assert any("skipping" in m for m in telegrams)
-    assert not any("SEEDED" in m for m in telegrams)
+    assert not any("UNMEASURABLE" in m for m in telegrams)

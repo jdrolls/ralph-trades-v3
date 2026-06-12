@@ -26,7 +26,9 @@ def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
     escalation. Follows the engine's existing sync send_telegram pattern
     (engine/src/jobs/eval_threshold_monitor.py / scripts/update_prop_farm_balances.py):
     requests.post with explicit non-200 logging (feedback_curl_silent_telegram_failure)
-    and a broad except → warning so a Telegram failure can NEVER break the risk gate.
+    and a broad except so a Telegram failure can NEVER break the risk gate; send
+    failures log at 🚨 ERROR (one-shot page, no retry — a lost page must clear the
+    monitor-grep threshold, SFH review).
     Token/chat come from pydantic settings — os.environ is NOT populated from .env in
     this process (see __init__ note on ralph_live_backtest_faithful)."""
     try:
@@ -51,13 +53,21 @@ def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
             timeout=10,
         )
         if getattr(resp, "status_code", None) != 200:
-            log.warning(
-                "telegram_send_non_200: status=%s body=%s",
+            # 🚨 + ERROR (SFH review): this is a ONE-SHOT page with no retry —
+            # a lost page recreates the exact journal-only failure class #576
+            # fixes, so the failure itself must clear the 🚨/ERROR
+            # monitor-grep threshold.
+            log.error(
+                "🚨 telegram_send_non_200: status=%s body=%s — persistent unloaded-balance page LOST for strategy_id=%d",
                 getattr(resp, "status_code", "?"),
                 str(getattr(resp, "text", ""))[:200],
+                strategy_id,
             )
     except Exception as exc:
-        log.warning("telegram_send_exception: %s", exc)
+        log.error(
+            "🚨 telegram_send_exception: %s — persistent unloaded-balance page LOST for strategy_id=%d",
+            exc, strategy_id,
+        )
 
 
 def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
@@ -74,7 +84,10 @@ def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float
             daemon=True,
         ).start()
     except Exception as exc:
-        log.warning("telegram_thread_spawn_failed: %s", exc)
+        log.error(
+            "🚨 telegram_thread_spawn_failed: %s — persistent unloaded-balance page LOST for strategy_id=%d",
+            exc, strategy_id,
+        )
 
 
 @dataclass

@@ -1274,6 +1274,7 @@ class TestUnloadedPersistentTelegram:
         )
         risk_mod._post_unloaded_persistent_telegram(278, 900.0)
         assert "telegram_send_non_200" in caplog.text
+        assert "\U0001f6a8" in caplog.text  # 🚨 — must clear the monitor-grep threshold
 
     def test_post_body_never_raises(self, monkeypatch, caplog):
         # A Telegram failure can NEVER break the risk gate.
@@ -1292,6 +1293,7 @@ class TestUnloadedPersistentTelegram:
         )
         risk_mod._post_unloaded_persistent_telegram(278, 900.0)  # must not raise
         assert "telegram_send_exception" in caplog.text
+        assert "\U0001f6a8" in caplog.text  # 🚨 — must clear the monitor-grep threshold
 
     def test_post_body_skips_when_unconfigured(self, monkeypatch):
         risk_mod = self._mod()

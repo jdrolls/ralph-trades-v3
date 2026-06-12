@@ -93,23 +93,26 @@ router.post('/api/prop-farm/accounts', async (c) => {
   // unmeasurable account makes the #550b risk gate (engine/src/live/risk.py)
   // soft-block EVERY entry on its live seats until a balance loads (seat 278
   // sat out its entire first session, 2026-06-11). A new account starts at
-  // account_size by definition. The DB BEFORE INSERT trigger
-  // (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) backstops all
-  // insert paths (and fills high_water_mark / balance_updated_at); this keeps
-  // the API layer explicit.
-  const seededBalance = current_balance ?? account_size;
+  // account_size by definition. `||` (not `??`): an explicit 0 is never a
+  // valid balance for these accounts (it would sit $50k under the sanity
+  // floor), so falsy values seed too. high_water_mark is seeded as well so
+  // the executor can measure the seat even if the DB BEFORE INSERT trigger
+  // (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) is not yet
+  // applied (executor needs BOTH non-NULL); the trigger remains the backstop
+  // for all other insert paths and fills balance_updated_at.
+  const seededBalance = current_balance || account_size;
 
   const result = await sql`
     INSERT INTO prop_farm_accounts (
       firm, account_name, account_size, drawdown_type, winner_id,
       sim_account_id, strategy_type, instrument, status,
       eval_cost, activation_cost, eval_start_date, current_balance, notes,
-      profit_target_amount
+      profit_target_amount, high_water_mark
     ) VALUES (
       ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
       ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
       ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${seededBalance}, ${notes || null},
-      ${profitTargetAmount}
+      ${profitTargetAmount}, GREATEST(${seededBalance}::numeric, ${account_size}::numeric)
     )
     RETURNING *
   `;
