@@ -211,6 +211,45 @@ class TestMaxDrawdownDisabled:
         assert ok is False
         assert reason == "max_drawdown_real_balance_unloaded"
 
+    def test_none_max_drawdown_real_unloaded_still_alarms_once(self, caplog):
+        """#565 review (Forge H4): the one-shot disarm alarm must fire even in
+        the unloaded-balance window (which can persist for HOURS) — it sits
+        BEFORE the use_real split, not inside it."""
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+
+        ok, reason = rm.can_trade(
+            strategy_id=56506,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            current_balance=None,
+            high_water_mark=None,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert caplog.text.count("🚨 real_account_max_drawdown_disabled") == 1
+
+        caplog.clear()
+        ok, reason = rm.can_trade(
+            strategy_id=56506,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            current_balance=None,
+            high_water_mark=None,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert "🚨 real_account_max_drawdown_disabled" not in caplog.text
+
     def test_positive_max_drawdown_real_breach_still_disables(self):
         ok, reason = self._rm().can_trade(
             strategy_id=56505,

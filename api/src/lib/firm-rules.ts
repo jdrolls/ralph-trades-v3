@@ -177,7 +177,9 @@ export const FIRM_DAILY_LOSS_LIMIT: Record<string, Record<number, number | null>
 // FIRM_DRAWDOWN for Apex: FIRM_DRAWDOWN keeps an older dashboard EOD-pessimism
 // convention, while live-seat risk limits must match apex.py:1475-1481 exactly.
 export const FIRM_TRAILING_DRAWDOWN: Record<string, Record<number, number>> = {
-  apex:         { 50000: 2000 },
+  // All four Apex sizes per apex.py:1469-1490 — an unmapped size would derive
+  // maxDrawdown=null = breaker DISABLED on a real seat (#565 review / Forge H5).
+  apex:         { 25000: 1000, 50000: 2000, 100000: 3000, 150000: 4000 },
   tradeify:     { 50000: 2000, 100000: 3000 },
   bulenox:      { 50000: 2500, 100000: 3000 },
   lucid:        { 50000: 2000, 100000: 3000 },

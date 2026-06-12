@@ -784,8 +784,9 @@ export interface LiveStrategyEntry {
   is_enabled: boolean;
   contract_size: number;
   max_positions: number;
-  daily_loss_limit: number;
-  max_drawdown: number;
+  // #565: NULL/0 = limit disabled (bench seats are NULL by design)
+  daily_loss_limit: number | null;
+  max_drawdown: number | null;
   current_position: number;
   daily_pnl: number;
   total_pnl: number;
@@ -936,8 +937,10 @@ export interface StrategyDetailResponse {
 export interface EnableStrategyConfig {
   sim_account_id: number;
   contract_size?: number;
-  max_drawdown?: number;
-  daily_loss_limit?: number;
+  // #565: omit (undefined) = API derives from the seat's firm + trail type.
+  // Explicit null = "no limit" (gate disabled). Explicit number = operator override.
+  max_drawdown?: number | null;
+  daily_loss_limit?: number | null;
   max_positions?: number;
 }
 

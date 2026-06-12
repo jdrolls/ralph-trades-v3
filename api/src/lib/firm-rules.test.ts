@@ -100,7 +100,12 @@ describe('seat-limit firm mirrors (#565 / #470)', () => {
   });
 
   test('FIRM_TRAILING_DRAWDOWN mirrors live-seat trailing values', () => {
+    // All four Apex sizes pinned to apex.py:1469-1490 — an unmapped size would
+    // disarm the breaker on a real seat (#565 review / Forge H5).
+    expect(FIRM_TRAILING_DRAWDOWN.apex[25000]).toBe(1000);
     expect(FIRM_TRAILING_DRAWDOWN.apex[50000]).toBe(2000);
+    expect(FIRM_TRAILING_DRAWDOWN.apex[100000]).toBe(3000);
+    expect(FIRM_TRAILING_DRAWDOWN.apex[150000]).toBe(4000);
     expect(FIRM_TRAILING_DRAWDOWN.goat[50000]).toBe(2000);
     expect(FIRM_TRAILING_DRAWDOWN.goat[100000]).toBe(3000);
     expect(FIRM_TRAILING_DRAWDOWN.bulenox[50000]).toBe(2500);
@@ -125,13 +130,24 @@ describe('deriveSeatLimits (#565 / #470)', () => {
   });
 
   test('Apex unknown trail and unmapped EOD size return null limits except mapped max drawdown', () => {
+    // 25K EOD: DLL unmapped (only 50K is Apex-confirmed → null, mirroring the
+    // python resolver's degrade-to-0) but trailing IS mapped (1000).
     expect(deriveSeatLimits('apex', 25000, 'eod')).toEqual({
       dailyLossLimit: null,
-      maxDrawdown: null,
+      maxDrawdown: 1000,
+    });
+    expect(deriveSeatLimits('apex', 100000, 'eod')).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: 3000,
     });
     expect(deriveSeatLimits('apex', 50000, null)).toEqual({
       dailyLossLimit: null,
       maxDrawdown: 2000,
+    });
+    // Truly unmapped size: both null (and loud console.error).
+    expect(deriveSeatLimits('apex', 75000, 'eod')).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
     });
   });
 

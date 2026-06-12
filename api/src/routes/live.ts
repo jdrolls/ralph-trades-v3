@@ -364,11 +364,17 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   let resolvedMaxDrawdown = bodyHasMaxDrawdown ? body.max_drawdown ?? null : null;
 
   if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
+    // Funded-FIRST account choice, matching the #565 migration's chosen-PFA
+    // ordering: funded statuses (NOT eval/blown/closed) beat eval, eval beats
+    // terminal, newest within a tier. Firm is lowercased to match the engine
+    // convention (#565 review / Forge C2 + M11).
     const seatFirmRows = await sql<SeatFirmLimitsRow[]>`
-      SELECT firm, account_size, apex_trail_type
+      SELECT lower(firm) AS firm, account_size, apex_trail_type
       FROM prop_farm_accounts
       WHERE sim_account_id = ${sim_account_id}
-      ORDER BY (status IN ('eval','eval_passed','pa_active')) DESC, id DESC
+      ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
+               (status = 'eval') DESC,
+               id DESC
       LIMIT 1
     `;
     const seatFirm = seatFirmRows[0] ?? null;

@@ -258,6 +258,21 @@ class RiskManager:
         # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
         effective_total = total_pnl + historical_pnl
         mdd_enabled = max_drawdown is not None and max_drawdown > 0
+        # One-shot disarm alarm (#565 / Forge H4): fire for ANY real seat with a
+        # disabled max_drawdown, BEFORE the use_real split — the unloaded-balance
+        # gap (`elif has_real_account` below) can persist for HOURS, and a real
+        # seat must never sit in that window silently disarmed. Deduped per
+        # strategy via _mdd_disabled_real_warned.
+        if (
+            has_real_account
+            and not mdd_enabled
+            and strategy_id not in self._mdd_disabled_real_warned
+        ):
+            log.error(
+                "🚨 real_account_max_drawdown_disabled: strategy_id=%d — real seat has NULL/0 max_drawdown; real-account breaker DISARMED. Set a max_drawdown for funded/eval seats.",
+                strategy_id,
+            )
+            self._mdd_disabled_real_warned.add(strategy_id)
         # #476: for a real (funded) account, trust the real drawdown when FRESH and
         # only fall back to the phantom-prone effective_total when the balance is
         # STALE. We deliberately do NOT keep effective_total as an always-on OR-gate
@@ -314,17 +329,6 @@ class RiskManager:
                         "real_balance_stale_real_account_trusting_real_dd: strategy_id=%d real_dd=%.2f effective_total=%.2f — NOT folding phantom-prone effective_total; daily_loss_limit covers the gap",
                         strategy_id, real_dd, effective_total,
                     )
-
-            if (
-                has_real_account
-                and not mdd_enabled
-                and strategy_id not in self._mdd_disabled_real_warned
-            ):
-                log.error(
-                    "🚨 real_account_max_drawdown_disabled: strategy_id=%d — real seat has NULL/0 max_drawdown; real-account breaker DISARMED. Set a max_drawdown for funded/eval seats.",
-                    strategy_id,
-                )
-                self._mdd_disabled_real_warned.add(strategy_id)
 
             if mdd_enabled and breaker_value <= -max_drawdown:
                 log.error(

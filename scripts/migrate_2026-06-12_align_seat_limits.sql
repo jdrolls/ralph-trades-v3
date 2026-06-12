@@ -18,8 +18,10 @@
 --      omitted inserts land NULL instead of generic 500/2000.
 --   4. Updates bench rows to NULL/NULL; test rows are untouched.
 --   5. Updates live rows from the chosen prop_farm_accounts seat metadata:
---        - funded (pa_active/eval_passed): daily_loss_limit is derived, existing
---          max_drawdown is preserved.
+--        - funded (ANY PFA on the sim with status NOT IN eval/blown/closed —
+--          covers pa_active, eval_passed, payout_received, future statuses):
+--          daily_loss_limit is derived, existing max_drawdown is preserved
+--          (it is the #476/#550/#552 real-account breaker threshold).
 --        - non-funded: daily_loss_limit and max_drawdown are derived.
 --        - live with no PFA row: both limits become NULL.
 --        - unknown firm or unmapped size: row is left unchanged and noticed.
@@ -50,6 +52,14 @@ CREATE TEMP TABLE _seat_limit_pre ON COMMIT DROP AS
 SELECT id, role, is_enabled, sim_account_id, daily_loss_limit, max_drawdown
   FROM live_strategies;
 
+-- Funded-FIRST seat choice (#565 review / Forge CRITICAL-1): funded statuses get
+-- strict priority over plain 'eval', which gets priority over terminal rows —
+-- a sim holding BOTH a funded PFA and a NEWER eval PFA must still classify
+-- funded (the old single-boolean ordering tied them and id DESC picked the
+-- newer eval, silently overwriting the funded breaker threshold).
+-- "Funded" is fail-safe: any status that is not provably non-funded ('eval')
+-- or terminal ('blown','closed') counts — covers pa_active, eval_passed,
+-- payout_received, and any future funded-ish status.
 CREATE TEMP TABLE _seat_limit_chosen_pfa ON COMMIT DROP AS
 SELECT DISTINCT ON (sim_account_id)
        id AS prop_farm_account_id,
@@ -60,8 +70,17 @@ SELECT DISTINCT ON (sim_account_id)
        apex_trail_type
   FROM prop_farm_accounts
  ORDER BY sim_account_id,
-          (status IN ('eval','eval_passed','pa_active')) DESC,
+          (status NOT IN ('eval','blown','closed')) DESC,
+          (status = 'eval') DESC,
           id DESC;
+
+-- Independent funded flag per sim (#565 review / Forge CRITICAL-1): max_drawdown
+-- preservation and its self-verify key off "does ANY funded PFA exist on this
+-- sim", NOT off whichever single row DISTINCT ON happened to choose.
+CREATE TEMP TABLE _seat_limit_funded_sims ON COMMIT DROP AS
+SELECT DISTINCT sim_account_id
+  FROM prop_farm_accounts
+ WHERE status NOT IN ('eval','blown','closed');
 
 CREATE TEMP TABLE _seat_limit_firm_limits(
     firm VARCHAR,
@@ -74,7 +93,10 @@ CREATE TEMP TABLE _seat_limit_firm_limits(
 -- Each tuple is cited by the header source ranges above; Apex is from apex.py:1475-1481,1534-1568.
 INSERT INTO _seat_limit_firm_limits(firm, account_size, daily_loss_limit, trailing_drawdown)
 VALUES
+    ('apex', 25000, NULL, 1000),
     ('apex', 50000, NULL, 2000),
+    ('apex', 100000, NULL, 3000),
+    ('apex', 150000, NULL, 4000),
     ('tradeify', 50000, NULL, 2000),
     ('tradeify', 100000, NULL, 3000),
     ('bulenox', 50000, NULL, 2500),
@@ -108,8 +130,8 @@ SELECT ls.id,
            WHEN ls.role = 'bench' THEN 'bench'
            WHEN ls.role = 'test' THEN 'test'
            WHEN ls.role = 'live' AND pfa.sim_account_id IS NULL THEN 'live-with-no-pfa-row'
+           WHEN ls.role = 'live' AND fs.sim_account_id IS NOT NULL THEN 'funded-live'
            WHEN ls.role = 'live' AND fl.firm IS NULL THEN 'unknown-firm-or-unmapped'
-           WHEN ls.role = 'live' AND pfa.status IN ('pa_active','eval_passed') THEN 'funded-live'
            WHEN ls.role = 'live' THEN 'non-funded-live'
            ELSE 'out-of-scope'
        END AS classification,
@@ -118,7 +140,12 @@ SELECT ls.id,
            WHEN ls.role = 'test' THEN ls.daily_loss_limit
            WHEN ls.role = 'live' AND pfa.sim_account_id IS NULL THEN NULL::NUMERIC
            WHEN ls.role = 'live' AND fl.firm IS NULL THEN ls.daily_loss_limit
-           WHEN ls.role = 'live' AND pfa.firm = 'apex' AND pfa.apex_trail_type = 'eod' THEN 1000::NUMERIC
+           -- Apex EOD DLL mirrors apex.py apex_daily_loss_limit() EXACTLY:
+           -- only sizes present in APEX_EOD_DAILY_LOSS_LIMIT (50K=1000) carry a
+           -- limit; any other size degrades to "no modeled limit" (NULL here,
+           -- 0.0 in python) rather than inventing a figure (#565 review / Forge H6).
+           WHEN ls.role = 'live' AND pfa.firm = 'apex' AND pfa.apex_trail_type = 'eod'
+               THEN CASE WHEN pfa.account_size = 50000 THEN 1000::NUMERIC ELSE NULL::NUMERIC END
            WHEN ls.role = 'live' AND pfa.firm = 'apex' AND pfa.apex_trail_type = 'intraday' THEN NULL::NUMERIC
            WHEN ls.role = 'live' AND pfa.firm = 'apex' AND pfa.apex_trail_type IS NULL THEN ls.daily_loss_limit
            WHEN ls.role = 'live' THEN fl.daily_loss_limit
@@ -128,23 +155,29 @@ SELECT ls.id,
            WHEN ls.role = 'bench' THEN NULL::NUMERIC
            WHEN ls.role = 'test' THEN ls.max_drawdown
            WHEN ls.role = 'live' AND pfa.sim_account_id IS NULL THEN NULL::NUMERIC
+           -- Funded preservation keys off the EXISTS flag (ANY funded PFA on the
+           -- sim), and is checked BEFORE the unmapped-firm branch so a funded
+           -- seat can never have its real-account breaker threshold rewritten
+           -- (#565 review / Forge CRITICAL-1).
+           WHEN ls.role = 'live' AND fs.sim_account_id IS NOT NULL THEN ls.max_drawdown
            WHEN ls.role = 'live' AND fl.firm IS NULL THEN ls.max_drawdown
-           WHEN ls.role = 'live' AND pfa.status IN ('pa_active','eval_passed') THEN ls.max_drawdown
            WHEN ls.role = 'live' THEN fl.trailing_drawdown
            ELSE ls.max_drawdown
        END AS target_max_drawdown
   FROM live_strategies ls
   LEFT JOIN _seat_limit_chosen_pfa pfa ON pfa.sim_account_id = ls.sim_account_id
+  LEFT JOIN _seat_limit_funded_sims fs ON fs.sim_account_id = ls.sim_account_id
   LEFT JOIN _seat_limit_firm_limits fl
     ON fl.firm = pfa.firm
    AND fl.account_size = pfa.account_size;
 
+-- Self-verify snapshot is EXISTS-based (NOT chosen-row-based) so it cannot
+-- share a blind spot with the classification it checks (#565 review / Forge C1).
 CREATE TEMP TABLE _seat_limit_pre_funded_maxdd ON COMMIT DROP AS
 SELECT ls.id, ls.max_drawdown
   FROM live_strategies ls
-  JOIN _seat_limit_chosen_pfa pfa ON pfa.sim_account_id = ls.sim_account_id
- WHERE ls.role = 'live'
-   AND pfa.status IN ('pa_active','eval_passed');
+  JOIN _seat_limit_funded_sims fs ON fs.sim_account_id = ls.sim_account_id
+ WHERE ls.role = 'live';
 
 CREATE TEMP TABLE _seat_limit_class_counts_before ON COMMIT DROP AS
 SELECT classification,

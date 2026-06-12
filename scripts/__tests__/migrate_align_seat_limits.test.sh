@@ -86,11 +86,12 @@ CREATE TABLE live_positions (
 -- live_strategies.id is asserted explicitly below so the per-branch expectations
 -- are stable regardless of insert order.
 
--- sim_accounts 1..11
+-- sim_accounts 1..13
 INSERT INTO sim_accounts(id, name) VALUES
   (1,'bench-enabled'),(2,'bench-disabled'),(3,'apex-eod'),(4,'apex-intraday'),
   (5,'apex-nulltrail'),(6,'goat-eval'),(7,'bulenox-funded'),(8,'bulenox-eval'),
-  (9,'live-no-pfa'),(10,'test-role'),(11,'unknown-firm');
+  (9,'live-no-pfa'),(10,'test-role'),(11,'unknown-firm'),
+  (12,'funded-with-newer-eval'),(13,'apex-100k-eod');
 
 INSERT INTO prop_farm_accounts(sim_account_id, firm, account_size, status, apex_trail_type) VALUES
   (3,  'apex',    50000, 'eval',      'eod'),
@@ -100,7 +101,15 @@ INSERT INTO prop_farm_accounts(sim_account_id, firm, account_size, status, apex_
   (7,  'bulenox', 50000, 'pa_active', NULL),
   (8,  'bulenox', 50000, 'eval',      NULL),
   (10, 'apex',    50000, 'eval',      'eod'),   -- attached to a TEST-role seat (must stay untouched)
-  (11, 'topstep', 50000, 'eval',      NULL);
+  (11, 'topstep', 50000, 'eval',      NULL),
+  -- Forge CRITICAL-1 regression: funded PFA first, then a NEWER (higher id)
+  -- eval PFA on the SAME sim. Funded must still win classification, so the
+  -- seat's max_drawdown is preserved.
+  (12, 'bulenox', 50000, 'payout_received', NULL),
+  (12, 'bulenox', 50000, 'eval',     NULL),
+  -- Forge H6 regression: Apex non-50K EOD — trailing maps (3000) but the EOD
+  -- DLL is unmapped at 100K and must degrade to NULL like apex.py (NOT 1000).
+  (13, 'apex',   100000, 'eval',     'eod');
 -- sim 9 intentionally has NO prop_farm_accounts row.
 
 -- live_strategies, explicit ids so assertions are positional-stable.
@@ -115,13 +124,15 @@ INSERT INTO live_strategies(id, sim_account_id, role, is_enabled, daily_loss_lim
   (8, 8,  'live',  true,  500, 2000),   -- bulenox eval    -> NULL/2500
   (9, 9,  'live',  true,  500, 2000),   -- live no-pfa     -> NULL/NULL
   (10,10, 'test',  true,  500, 3000),   -- test role       -> untouched 500/3000
-  (11,11, 'live',  true,  500, 2000);   -- unknown firm    -> untouched 500/2000 + notice
+  (11,11, 'live',  true,  500, 2000),   -- unknown firm    -> untouched 500/2000 + notice
+  (12,12, 'live',  true,  500, 1800),   -- funded + NEWER eval -> NULL/1800 (maxDD PRESERVED despite newer eval row)
+  (13,13, 'live',  true,  500, 2000);   -- apex 100K eod   -> NULL/3000 (EOD DLL unmapped at 100K)
 SELECT setval(pg_get_serial_sequence('live_strategies','id'), 100, false);
 SELECT setval(pg_get_serial_sequence('sim_accounts','id'), 100, false);
 SQL
 }
 seed_schema
-ok "minimal schema + per-branch seed loaded (11 live_strategies, 8 prop_farm_accounts)"
+ok "minimal schema + per-branch seed loaded (13 live_strategies, 11 prop_farm_accounts)"
 
 # ── AC1: migration runs clean (its own DO-block self-verify must pass) ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$MIG" >/dev/null 2>&1 \
@@ -148,7 +159,9 @@ BEGIN
     (8,  NULL, 2500, true,  false),  -- bulenox eval
     (9,  NULL, NULL, true,  true),   -- live no-pfa
     (10, 500,  3000, false, false),  -- test role untouched
-    (11, 500,  2000, false, false);  -- unknown firm untouched
+    (11, 500,  2000, false, false),  -- unknown firm untouched
+    (12, NULL, 1800, true,  false),  -- funded + newer eval: dll NULL, maxdd PRESERVED at 1800
+    (13, NULL, 3000, true,  false);  -- apex 100K eod: dll NULL (unmapped size), maxdd 3000
 
   SELECT string_agg(
            format('id=%s expected(dll=%s,maxdd=%s) got(dll=%s,maxdd=%s)',
@@ -171,7 +184,7 @@ BEGIN
   END IF;
 END $$;
 SQL
-ok "AC2 — all 11 classification branches landed the expected limits"
+ok "AC2 — all 13 classification branches landed the expected limits"
 
 # ── AC4: enabled-count invariance (10 enabled before, 10 after) ──
 psql_db >/dev/null <<'SQL' || die "AC4 — enabled-count invariance"
@@ -179,12 +192,12 @@ DO $$
 DECLARE n int;
 BEGIN
   SELECT COUNT(*) FILTER (WHERE is_enabled) INTO n FROM live_strategies;
-  IF n <> 10 THEN
-    RAISE EXCEPTION 'AC4 — expected 10 enabled rows, found %', n;
+  IF n <> 12 THEN
+    RAISE EXCEPTION 'AC4 — expected 12 enabled rows, found %', n;
   END IF;
 END $$;
 SQL
-ok "AC4 — enabled-count unchanged (10 enabled, only row 2 disabled)"
+ok "AC4 — enabled-count unchanged (12 enabled, only row 2 disabled)"
 
 # ── AC5: column defaults dropped — an INSERT omitting the limit columns lands NULL ──
 psql_db >/dev/null <<'SQL' || die "AC5 — defaults dropped"
