@@ -384,6 +384,46 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         logger.warning("Telegram send failed: %s", exc)
 
 
+def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Namespace) -> None:
+    """#576 backstop: a non-terminal account with NULL current_balance that this
+    run cannot populate is UNMEASURABLE — the #550b real-account breaker
+    (engine/src/live/risk.py) soft-blocks every entry on its live seats until a
+    balance loads. Seat 278 (APEX2573690000057, created with NULL balance and
+    zero nt_account_snapshots rows) sat out its entire first session, 2026-06-11.
+
+    This is deliberately ALARM-ONLY — it does NOT write a balance (Forge
+    cross-vendor HIGH-1): "no snapshot + NULL balance" on an arbitrary-age row
+    does NOT imply "freshly created at account_size". The account could be
+    dead/blown firm-side — exactly the case where NT stops publishing AND
+    auto-blow can never fire (mark_account_blown requires a fresh snapshot).
+    Seeding it would flip the SAFE soft-block into trading at real_dd=0.
+    account_size is only ground truth AT CREATION, which the BEFORE INSERT
+    trigger (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) owns.
+
+    So: 🚨 ERROR log + 🚨 Telegram, every run, until an operator either fixes
+    the NT AccountItem feed or seeds/closes the row manually. The message is
+    DISTINCT from the routine ⚠️ [SKIP-STALE] noise.
+    """
+    account_id = row["id"]
+    account_name = row["account_name"]
+    firm = row["firm"]
+
+    logger.error(
+        "🚨 [NULL-BALANCE-UNMEASURABLE] #%s %s (%s): current_balance is NULL and %s — "
+        "account is unmeasurable; its live seats are soft-blocked by the risk gate "
+        "(#576). NOT auto-seeding (account may be dead/blown firm-side).",
+        account_id, account_name, firm, skip_reason,
+    )
+    send_telegram(
+        f"🚨 Prop balance: {account_name} ({firm}) has NULL balance and "
+        f"{skip_reason} — account is UNMEASURABLE and its live seats are "
+        f"soft-blocked by the risk gate (#576). NOT auto-seeded (a feedless "
+        f"account may be dead/blown). Fix NT AccountItem publishing for this "
+        f"account, or verify it at the firm and seed/close the row manually.",
+        args.no_telegram,
+    )
+
+
 def fetch_accounts(session) -> list[dict]:
     result = session.execute(ACCOUNTS_QUERY)
     return [dict(row._mapping) for row in result.fetchall()]
@@ -491,6 +531,7 @@ def main() -> int:
     )
 
     updated = 0
+    unmeasurable = 0  # #576: NULL-balance rows this run could not populate (alarm-only)
     skipped = 0
     blown = 0
     refused_open = 0
@@ -529,7 +570,6 @@ def main() -> int:
                     snap_observed = row["snap_observed_at"]
                     fresh, age_s = snapshot_is_fresh(snap_observed, now_utc)
                     if not fresh:
-                        skipped += 1
                         if snap_observed is None:
                             reason = "no NT snapshot found"
                         else:
@@ -542,6 +582,14 @@ def main() -> int:
                                 f"> window={fresh_window}s "
                                 f"(observed_at={obs_iso})"
                             )
+                        if row["current_balance"] is None:
+                            # #576: NULL balance + no usable snapshot = the seat is
+                            # unmeasurable and soft-blocked all day. Escalate LOUD
+                            # — deliberately no auto-seed (see docstring).
+                            alarm_unmeasurable_account(row, reason, args)
+                            unmeasurable += 1
+                            continue
+                        skipped += 1
                         logger.warning(
                             "[SKIP-STALE] #%s %s (%s): %s",
                             account_id, account_name, firm, reason,
@@ -574,6 +622,14 @@ def main() -> int:
 
                     ok, skip_reason = apply_safety_guards(row, new_balance)
                     if not ok:
+                        if row["current_balance"] is None:
+                            # #576 (SFH finding 3): a NULL-balance row whose fresh
+                            # snapshot fails the sanity rails (e.g. NT CashValue
+                            # garbage at provisioning) stays unmeasurable too —
+                            # same 🚨 escalation, not the routine ⚠️ skip.
+                            alarm_unmeasurable_account(row, f"snapshot rejected: {skip_reason}", args)
+                            unmeasurable += 1
+                            continue
                         skipped += 1
                         logger.warning(
                             "[SKIP] #%s %s (%s): %s",
@@ -629,8 +685,8 @@ def main() -> int:
         return 1
 
     logger.info(
-        "Done: %d updated, %d blown, %d refused-open, %d skipped, %d errors%s",
-        updated, blown, refused_open, skipped, errors,
+        "Done: %d updated, %d unmeasurable, %d blown, %d refused-open, %d skipped, %d errors%s",
+        updated, unmeasurable, blown, refused_open, skipped, errors,
         " (dry-run)" if args.dry_run else "",
     )
 
@@ -646,6 +702,8 @@ def main() -> int:
             f"{prefix} Prop balances: {updated} updated, {blown} auto-blown "
             f"(largest delta: +{format_money(largest_pos)} / {format_money(largest_neg)})"
         )
+        if unmeasurable:
+            summary += f"\n🚨 Unmeasurable (NULL balance, #576): {unmeasurable}"
         if skipped:
             summary += f"\nSkipped: {skipped}"
         if refused_open:

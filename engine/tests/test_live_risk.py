@@ -1152,3 +1152,184 @@ class TestHotReloadDispatch:
             self._run(executor._maybe_reload_strategies())
 
         executor._reload_strategies.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# #576 ask 3 — persistent unloaded-balance alarm must reach Telegram
+# ---------------------------------------------------------------------------
+
+class TestUnloadedPersistentTelegram:
+    """#576: on 2026-06-11 the one-shot 🚨 max_drawdown_real_balance_unloaded_persistent
+    ERROR reached only the journal and seat 278 stayed soft-blocked all session
+    (76 blocks). The escalation must also page via Telegram — fire-and-forget,
+    one-shot per seat per gap, and NEVER able to break the risk gate."""
+
+    @staticmethod
+    def _mod():
+        """Return the REAL src.live.risk module, healing sibling sys.modules
+        pollution: test_bar_export_alert.py stubs src.live.risk as a MagicMock
+        (sys.modules.setdefault) when it is collected first, which turns every
+        call in this file into a silent MagicMock no-op. risk.py is
+        dependency-light (its src.config import is lazy inside __init__), so
+        re-importing the real module here is safe under the sibling's stubs."""
+        import importlib
+        mod = sys.modules.get("src.live.risk")
+        if mod is None or isinstance(mod, MagicMock):
+            sys.modules.pop("src.live.risk", None)
+            mod = importlib.import_module("src.live.risk")
+        return mod
+
+    def _rm(self, faithful: bool = False):
+        rm = self._mod().RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def _unloaded_call(self, rm, sid: int):
+        return rm.can_trade(
+            strategy_id=sid,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-50.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=None,
+            high_water_mark=None,
+            historical_pnl=0.0,
+            has_real_account=True,
+        )
+
+    def test_persistent_escalation_sends_telegram_once(self, monkeypatch):
+        # The Telegram send fires exactly once per gap, alongside the one-shot
+        # journal ERROR — repeated unmeasurable cycles must not re-page.
+        risk_mod = self._mod()
+        calls: list[tuple[int, float]] = []
+        monkeypatch.setattr(
+            risk_mod, "_send_unloaded_persistent_telegram",
+            lambda sid, dur: calls.append((sid, dur)),
+        )
+        rm = self._rm(faithful=False)
+        rm._unloaded_balance_escalate_seconds = 0.0  # escalate on first sight
+        for _ in range(3):
+            ok, reason = self._unloaded_call(rm, 5760)
+            assert ok is False
+            assert reason == "max_drawdown_real_balance_unloaded"
+        assert len(calls) == 1
+        assert calls[0][0] == 5760
+
+    def test_pre_escalation_warning_does_not_page(self, monkeypatch):
+        # Below the 900s threshold the recurring WARNING is journal-only.
+        risk_mod = self._mod()
+        calls: list[tuple[int, float]] = []
+        monkeypatch.setattr(
+            risk_mod, "_send_unloaded_persistent_telegram",
+            lambda sid, dur: calls.append((sid, dur)),
+        )
+        rm = self._rm(faithful=False)  # default 900s threshold — not reached
+        ok, reason = self._unloaded_call(rm, 5761)
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+        assert calls == []
+
+    def test_post_body_sends_with_alarm_token(self, monkeypatch):
+        # Sync body: posts to the Telegram API with the greppable alarm token,
+        # token/chat from pydantic settings (NOT os.environ).
+        risk_mod = self._mod()
+        posted: dict = {}
+
+        class _FakeRequests:
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                posted["url"] = url
+                posted["json"] = json
+                posted["timeout"] = timeout
+                return SimpleNamespace(status_code=200, text="ok")
+
+        monkeypatch.setitem(sys.modules, "requests", _FakeRequests)
+        monkeypatch.setattr(
+            sys.modules["src.config"], "get_settings",
+            lambda: SimpleNamespace(telegram_bot_token="TOK576", telegram_chat_id="CHAT576"),
+        )
+        risk_mod._post_unloaded_persistent_telegram(278, 900.0)
+        assert "TOK576" in posted["url"]
+        assert posted["json"]["chat_id"] == "CHAT576"
+        assert "max_drawdown_real_balance_unloaded_persistent" in posted["json"]["text"]
+        assert "strategy_id=278" in posted["json"]["text"]
+        assert posted["timeout"] == 10
+
+    def test_post_body_logs_non_200(self, monkeypatch, caplog):
+        # feedback_curl_silent_telegram_failure: a non-200 must be surfaced.
+        risk_mod = self._mod()
+        caplog.set_level(logging.WARNING, logger="src.live.risk")
+
+        class _FakeRequests:
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                return SimpleNamespace(status_code=500, text="server error")
+
+        monkeypatch.setitem(sys.modules, "requests", _FakeRequests)
+        monkeypatch.setattr(
+            sys.modules["src.config"], "get_settings",
+            lambda: SimpleNamespace(telegram_bot_token="T", telegram_chat_id="C"),
+        )
+        risk_mod._post_unloaded_persistent_telegram(278, 900.0)
+        assert "telegram_send_non_200" in caplog.text
+        assert "\U0001f6a8" in caplog.text  # 🚨 — must clear the monitor-grep threshold
+
+    def test_post_body_never_raises(self, monkeypatch, caplog):
+        # A Telegram failure can NEVER break the risk gate.
+        risk_mod = self._mod()
+        caplog.set_level(logging.WARNING, logger="src.live.risk")
+
+        class _FakeRequests:
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                raise RuntimeError("network down")
+
+        monkeypatch.setitem(sys.modules, "requests", _FakeRequests)
+        monkeypatch.setattr(
+            sys.modules["src.config"], "get_settings",
+            lambda: SimpleNamespace(telegram_bot_token="T", telegram_chat_id="C"),
+        )
+        risk_mod._post_unloaded_persistent_telegram(278, 900.0)  # must not raise
+        assert "telegram_send_exception" in caplog.text
+        assert "\U0001f6a8" in caplog.text  # 🚨 — must clear the monitor-grep threshold
+
+    def test_post_body_skips_when_unconfigured(self, monkeypatch):
+        risk_mod = self._mod()
+        posted: list = []
+
+        class _FakeRequests:
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                posted.append(url)
+                return SimpleNamespace(status_code=200, text="ok")
+
+        monkeypatch.setitem(sys.modules, "requests", _FakeRequests)
+        monkeypatch.setattr(
+            sys.modules["src.config"], "get_settings",
+            lambda: SimpleNamespace(telegram_bot_token="", telegram_chat_id=""),
+        )
+        risk_mod._post_unloaded_persistent_telegram(278, 900.0)
+        assert posted == []
+
+    def test_wrapper_executes_post_on_thread(self, monkeypatch):
+        # The wrapper must actually run the POST (on a daemon thread, so the
+        # event loop is never blocked).
+        import threading as _threading
+        risk_mod = self._mod()
+        done = _threading.Event()
+
+        class _FakeRequests:
+            @staticmethod
+            def post(url, json=None, timeout=None):
+                done.set()
+                return SimpleNamespace(status_code=200, text="ok")
+
+        monkeypatch.setitem(sys.modules, "requests", _FakeRequests)
+        monkeypatch.setattr(
+            sys.modules["src.config"], "get_settings",
+            lambda: SimpleNamespace(telegram_bot_token="T", telegram_chat_id="C"),
+        )
+        risk_mod._send_unloaded_persistent_telegram(278, 900.0)
+        assert done.wait(timeout=10), "telegram POST never executed on the worker thread"
