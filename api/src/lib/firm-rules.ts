@@ -200,6 +200,10 @@ export function deriveSeatLimits(
     return { dailyLossLimit: null, maxDrawdown: null };
   }
 
+  // Defensive normalization (#565 review / silent-failure H3): the migration
+  // lowercases firm; this surface must agree with it even for non-SQL callers.
+  firm = firm.toLowerCase().trim();
+
   if (firm === 'apex') {
     const maxDrawdown = FIRM_TRAILING_DRAWDOWN.apex?.[accountSize] ?? null;
     if (apexTrailType === 'eod') {

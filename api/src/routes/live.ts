@@ -388,15 +388,38 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     if (!bodyHasMaxDrawdown) {
       resolvedMaxDrawdown = derivedLimits.maxDrawdown;
     }
+
+    // #565 review (silent-failure H2): never let a derivation dead-end pass
+    // silently. Alarm-grade greppable tokens — PostMarketCheck / Gate 9b are
+    // the standing backstops, this is the at-enable signal.
+    if (seatFirm === null) {
+      console.error('🚨 seat_enable_no_prop_farm_account', {
+        winnerId, sim_account_id,
+        note: 'no PFA row for this sim — limits land NULL (paper seat semantics)',
+      });
+    } else if (!bodyHasMaxDrawdown && derivedLimits.maxDrawdown === null) {
+      console.error('🚨 seat_enabled_without_max_drawdown', {
+        winnerId, sim_account_id,
+        firm: seatFirm.firm, account_size: seatFirm.account_size,
+        apex_trail_type: seatFirm.apex_trail_type,
+        note: 'derivation produced NULL maxDD for a PFA-linked seat — breaker disarmed',
+      });
+    }
   }
 
-  // Create or update live_strategy
+  // Create or update live_strategy.
+  // #565 review (silent-failure M3): on RE-enable with limits omitted, PRESERVE
+  // the existing row's operator-tuned values (e.g. a room-based tightened DLL)
+  // instead of overwriting with firm-generic derivation. Explicit body values
+  // still always win.
   const result = await sql`
     INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
     VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${resolvedDailyLossLimit}, ${resolvedMaxDrawdown})
     ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
       is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
-      daily_loss_limit = ${resolvedDailyLossLimit}, max_drawdown = ${resolvedMaxDrawdown}, updated_at = NOW()
+      daily_loss_limit = CASE WHEN ${bodyHasDailyLossLimit} THEN ${resolvedDailyLossLimit}::numeric ELSE live_strategies.daily_loss_limit END,
+      max_drawdown = CASE WHEN ${bodyHasMaxDrawdown} THEN ${resolvedMaxDrawdown}::numeric ELSE live_strategies.max_drawdown END,
+      updated_at = NOW()
     RETURNING *
   `;
 

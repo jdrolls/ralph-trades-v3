@@ -258,6 +258,10 @@ class RiskManager:
         # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
         effective_total = total_pnl + historical_pnl
         mdd_enabled = max_drawdown is not None and max_drawdown > 0
+        if mdd_enabled:
+            # Re-arm the disarm alarm per episode: if the seat's maxDD comes back
+            # (hot-reload fixed the row), a LATER disarm alarms again.
+            self._mdd_disabled_real_warned.discard(strategy_id)
         # One-shot disarm alarm (#565 / Forge H4): fire for ANY real seat with a
         # disabled max_drawdown, BEFORE the use_real split — the unloaded-balance
         # gap (`elif has_real_account` below) can persist for HOURS, and a real

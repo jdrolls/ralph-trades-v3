@@ -193,6 +193,45 @@ SELECT *
  WHERE target_daily_loss_limit IS DISTINCT FROM pre_daily_loss_limit
     OR target_max_drawdown IS DISTINCT FROM pre_max_drawdown;
 
+-- Pre-flight sanity on prop_farm_accounts (#565 review / silent-failure C2):
+-- an EMPTY or partially-restored pfa table would classify EVERY live seat
+-- 'live-with-no-pfa-row' → NULL/NULL → fleet-wide breaker disarm that the
+-- other self-verifies would wave through GREEN. Abort loudly instead.
+-- Pre-wipe ground truth: exactly 1 of ~36 live seats (SimRalph-4) genuinely
+-- has no PFA row, so >25% no-pfa classification = corrupted/incomplete table.
+DO $$
+DECLARE
+    n_pfa INT;
+    n_live INT;
+    n_no_pfa INT;
+    no_pfa_ids TEXT;
+BEGIN
+    SELECT COUNT(*) INTO n_pfa FROM prop_farm_accounts;
+    IF n_pfa = 0 THEN
+        RAISE EXCEPTION
+            '#565 seat-limit alignment refused — prop_farm_accounts is EMPTY. Applying now would NULL every live seat''s limits (fleet-wide breaker disarm). Restore the table first.';
+    END IF;
+
+    SELECT COUNT(*) FILTER (WHERE classification = 'live-with-no-pfa-row'),
+           COUNT(*) FILTER (WHERE role = 'live')
+      INTO n_no_pfa, n_live
+      FROM _seat_limit_classified;
+    IF n_live > 0 AND n_no_pfa * 4 > n_live THEN
+        RAISE EXCEPTION
+            '#565 seat-limit alignment refused — % of % live seats classify live-with-no-pfa-row (>25%%). prop_farm_accounts looks incomplete/mid-restore; refusing the implied mass disarm.',
+            n_no_pfa, n_live;
+    END IF;
+
+    SELECT COALESCE(string_agg(id::TEXT, ',' ORDER BY id::TEXT), '')
+      INTO no_pfa_ids
+      FROM _seat_limit_classified
+     WHERE classification = 'live-with-no-pfa-row';
+    IF no_pfa_ids <> '' THEN
+        RAISE NOTICE '#565 live seats with NO prop_farm_accounts row get NULL/NULL limits (paper seats, by design); live_strategies.id=%',
+            no_pfa_ids;
+    END IF;
+END $$;
+
 DO $$
 DECLARE
     n_open INT;
@@ -262,6 +301,7 @@ DECLARE
     after_enabled INT;
     bad_bench INT;
     changed_funded INT;
+    bad_live_null INT;
     default_count INT;
     rec RECORD;
 BEGIN
@@ -289,6 +329,22 @@ BEGIN
     IF changed_funded <> 0 THEN
         RAISE EXCEPTION '#565 self-verify failed — % funded-classified row(s) changed max_drawdown',
             changed_funded;
+    END IF;
+
+    -- #565 review / silent-failure C2: an ENABLED live seat may only end with a
+    -- disarmed maxDD if it genuinely has no prop_farm_accounts row (paper seat).
+    -- Any other enabled live row landing NULL/<=0 means the derivation went
+    -- wrong — abort the whole transaction rather than ship a silent disarm.
+    SELECT COUNT(*) INTO bad_live_null
+      FROM live_strategies ls
+      JOIN _seat_limit_classified c ON c.id = ls.id
+     WHERE ls.role = 'live'
+       AND ls.is_enabled
+       AND (ls.max_drawdown IS NULL OR ls.max_drawdown <= 0)
+       AND c.classification <> 'live-with-no-pfa-row';
+    IF bad_live_null <> 0 THEN
+        RAISE EXCEPTION '#565 self-verify failed — % enabled live seat(s) with a PFA link ended with NULL/0 max_drawdown (breaker disarm)',
+            bad_live_null;
     END IF;
 
     SELECT COUNT(*) INTO default_count
