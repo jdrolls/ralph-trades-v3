@@ -203,6 +203,15 @@ def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
 # normal frame-mixed gold round-trip is not false-flagged.
 _DEFAULT_STALE_FILL_MOVE_MULT = 2.5
 
+# #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
+# entry fill cannot be matched in nt_executions (or fails the price-identity gate),
+# the exit window is floored at opened_at - this grace so a fast NT-side TP/SL exit
+# (whose fill can land 70ms-4s BEFORE the live_positions INSERT, receipts 4222/4189)
+# is still inside the lookup window, while staying tight enough that a prior
+# round-trip's exit is only matchable if it landed within this grace of the INSERT
+# AND our own exit fill is absent.
+_EXIT_FILL_ANCHOR_GRACE_S = 5.0
+
 
 def _is_stale_fill_roundtrip(
     entry_price: float,
@@ -6269,9 +6278,144 @@ class StrategyExecutor:
             )
         return 0.0
 
+    def _lookup_broker_entry_fill_time(
+        self, account: str, base_symbol: str, position_qty: int, opened_at_utc=None,
+    ):
+        """Return THIS position's broker ENTRY fill row (price + nt_time), or None.
+
+        #577 uses this row to anchor the exit-fill lower bound to "after THIS
+        entry" instead of "after the DB INSERT": receipts 4222/4189 show the
+        NinjaTrader-side TP/SL round-trip can beat the live_positions INSERT by
+        milliseconds to seconds, so an ``opened_at`` floor can exclude the real
+        exit fill and book a fabricated flat close. Match shape intentionally
+        mirrors ``_lookup_broker_exit_fill_price`` (account + base instrument +
+        side) but entry side is the held side: Long for positive quantity, Short
+        for negative quantity. Defensive contract: guards query nothing, naive
+        timestamps are normalized to aware UTC before any comparison/query use,
+        returned ``nt_time`` is never naive, and all lookup failures return None.
+        """
+        from datetime import timedelta, timezone
+        from types import SimpleNamespace
+        from sqlalchemy import text
+
+        if not account or position_qty == 0 or opened_at_utc is None:
+            return None
+        entry_side = "Long" if position_qty > 0 else "Short"
+        try:
+            if getattr(opened_at_utc, "tzinfo", None) is None:
+                opened_at_utc = opened_at_utc.replace(tzinfo=timezone.utc)
+            start_t = opened_at_utc - timedelta(seconds=120)
+            end_t = opened_at_utc + timedelta(seconds=5)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price, nt_time
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time DESC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "start_t": start_t,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and getattr(row, "nt_time", None) is not None:
+                nt_time = row.nt_time
+                if getattr(row.nt_time, "tzinfo", None) is None:
+                    nt_time = row.nt_time.replace(tzinfo=timezone.utc)
+                    return SimpleNamespace(price=row.price, nt_time=nt_time)
+                return row
+        except Exception as e:  # noqa: BLE001 - must never break close handling
+            log.debug(
+                "broker_entry_fill_time_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return None
+
+    def _compute_exit_fill_anchor(
+        self, strategy, account: str, base_symbol: str, position_qty: int,
+        opened_at=None, entry_price=None,
+    ):
+        """Compute the #577 exit-fill lower-bound anchor for THIS position.
+
+        ``opened_at`` is too late for fast NT-side TP/SL round-trips: receipts
+        4222 and 4189 show the real broker exit can land 70ms-4s before the
+        live_positions INSERT, so flooring the lookup at the DB row write drops
+        the real fill and books exit==entry. The preferred anchor is therefore
+        THIS position's real entry-fill ``nt_time`` from ``nt_executions``.
+
+        #473 HIGH-2 remains protected because exit fills must follow this
+        position's entry. The entry row is accepted only through a price-identity
+        gate: our position entry was resolved from broker fills, so its
+        ``avg_entry_price`` should equal the matching entry-side row, while a
+        prior round-trip's entry-side row almost never sits at the identical
+        price. If our entry is missing or fails that gate, the fallback is a tight
+        5s grace floor; a prior trip's exit can only match if it landed within 5s
+        of THIS INSERT and our own exit fill is absent, instead of losing every
+        fast-round-trip real fill as the old ``opened_at`` anchor did.
+
+        Naive/aware contract: ``live_positions.opened_at`` is tz-naive and
+        ``nt_executions.nt_time`` is tz-aware, so normalize to aware UTC before
+        any comparison. The #473 failure mode was a TypeError swallowed by a broad
+        except; this helper normalizes first and fail-safes to the unchanged
+        ``opened_at`` on any unexpected error, never raising into close handling.
+        """
+        from datetime import timedelta, timezone
+
+        if opened_at is None:
+            return None
+
+        try:
+            opened_at_utc = (
+                opened_at.replace(tzinfo=timezone.utc)
+                if getattr(opened_at, "tzinfo", None) is None
+                else opened_at
+            )
+            grace_floor = opened_at_utc - timedelta(seconds=_EXIT_FILL_ANCHOR_GRACE_S)
+            row = self._lookup_broker_entry_fill_time(
+                account, base_symbol, position_qty, opened_at_utc,
+            )
+
+            anchor = grace_floor
+            if (
+                entry_price is not None
+                and row is not None
+                and getattr(row, "price", None) is not None
+            ):
+                entry_price_f = float(entry_price)
+                tick_size = getattr(strategy, "tick_size", None)
+                band = (
+                    2 * tick_size
+                    if tick_size and tick_size > 0
+                    else 0.0005 * entry_price_f
+                )
+                if abs(float(row.price) - entry_price_f) <= band:
+                    nt_time = getattr(row, "nt_time", None)
+                    if nt_time is not None:
+                        anchor = (
+                            nt_time.replace(tzinfo=timezone.utc)
+                            if getattr(nt_time, "tzinfo", None) is None
+                            else nt_time
+                        )
+            return anchor
+        except Exception as e:  # noqa: BLE001 — exit anchor must never break a close
+            log.warning(
+                "exit_fill_anchor_compute_error: strategy_id=%s error=%s — using opened_at anchor (#577)",
+                getattr(strategy, "id", None), str(e), exc_info=True,
+            )
+            return opened_at
+
     def _resolve_exit_fill_price(
         self, strategy: "LiveStrategy", passed_exit_price: float, position_qty: int,
-        opened_at=None,
+        opened_at=None, entry_price=None,
     ) -> tuple[float, str]:
         """Issue #473: resolve the realized/exit price to BOOK, preferring the real
         traded-contract exit fill (``nt_executions.price``) over the passed ``.v.0``
@@ -6290,6 +6434,13 @@ class StrategyExecutor:
              instruments have no frame offset, so the matched real fill ~= the
              passed bar-close and no divergence is flagged.
 
+        #577: the ``not_before`` anchor is now THIS position's real entry-fill
+        time (or a tight 5s grace floor), not the ``live_positions.opened_at`` DB
+        INSERT time. Fast NinjaTrader-side TP/SL fills can arrive in
+        ``nt_executions`` before the row INSERT, and anchoring at ``opened_at``
+        excluded the real exit fill, falling back to exit==entry and realized
+        P&L 0.0.
+
         Returns ``(price_to_book, source)`` with ``source`` one of
         ``"broker"`` | ``"passed"``. Fail-safe: any error keeps the passed price
         and is logged; this NEVER raises into the close path and can only improve
@@ -6298,8 +6449,12 @@ class StrategyExecutor:
         try:
             instrument = strategy.live_instrument_id or strategy.instrument_id
             base_symbol = instrument.replace(".v.0", "").replace(" ", "").split(" ")[0]
+            anchor = self._compute_exit_fill_anchor(
+                strategy, strategy.broker_account_name, base_symbol, position_qty,
+                opened_at=opened_at, entry_price=entry_price,
+            )
             broker = self._lookup_broker_exit_fill_price(
-                strategy.broker_account_name, base_symbol, position_qty, not_before=opened_at,
+                strategy.broker_account_name, base_symbol, position_qty, not_before=anchor,
             )
         except Exception as e:  # noqa: BLE001 — exit-fill lookup must never break the close path
             log.warning(
@@ -6504,11 +6659,38 @@ class StrategyExecutor:
 
         # #473: prefer the broker's REAL traded-contract exit fill over the passed
         # .v.0 mark so the realized leg shares the entry's reference frame. Anchor
-        # the lookup to this position's opened_at so a fast-flipping seat cannot
-        # match a prior round-trip's exit fill.
+        # the lookup to this position's real entry-fill time (#577) so a fast
+        # round-trip can still match its exit fill when the fill beat the DB row
+        # write, while preserving the #473 prior-trip exclusion.
         exit_price, exit_source = self._resolve_exit_fill_price(
-            strategy, exit_price, quantity, opened_at=getattr(pos, "opened_at", None),
+            strategy, exit_price, quantity,
+            opened_at=getattr(pos, "opened_at", None),
+            entry_price=entry_price,
         )
+
+        # #577: observe-only fabricated-flat diagnostic. If the exit price came from a
+        # non-fill source ("passed") AND it landed ~equal to the entry (within half a
+        # tick) on a non-zero-qty close, the real exit fill was very likely missing/late
+        # in nt_executions and we just booked a phantom flat close (realized_pnl 0.0).
+        # Greppable for the post-market audit. No DB write; never raises.
+        # NOTE the #564 interaction: a fabricated exit==entry blinds the stale-fill
+        # detector (|move|=0); once the real fill is booked the detector evaluates the
+        # true move — do NOT change the detector here (#570 owns v2).
+        try:
+            if (
+                exit_source == "passed"
+                and strategy.tick_size
+                and quantity != 0
+                and abs(exit_price - entry_price) < strategy.tick_size / 2.0
+            ):
+                log.warning(
+                    "🚨 exit_equals_entry_suspect: strategy_id=%d pos_id=%d entry=%.4f "
+                    "exit_source=passed — booked flat close from a non-fill source; real "
+                    "exit fill may be missing/late in nt_executions (#577). P&L 0.0 is SUSPECT.",
+                    strategy.id, pos.id, entry_price,
+                )
+        except Exception:  # noqa: BLE001 — observe-only diagnostic must never break a close
+            pass
 
         realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
 
