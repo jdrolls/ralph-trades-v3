@@ -27,9 +27,13 @@
 --      A trigger (not a column DEFAULT) because a DEFAULT cannot reference another
 --      column (account_size). BEFORE INSERT covers EVERY creation path — manual SQL
 --      (row 30's path), the API insert (api/src/routes/prop-farm.ts), and any script.
---   2. One-time backfill of existing non-terminal NULL-balance rows (0 rows at
---      authoring time — row 30 was operator-seeded 2026-06-12 02:44 UTC — so this is
---      a no-op safety net for re-application).
+--   2. Pre-existing non-terminal NULL-balance rows are REPORTED, NOT auto-seeded
+--      (Forge re-review NEW-HIGH): account_size is ground truth only AT CREATION;
+--      an arbitrary-age NULL row may be a dead/blown feedless account, and seeding
+--      it would fabricate fresh health (real_dd=0) on the exact account class
+--      auto-blow can never catch. Legacy NULL rows stay soft-blocked and are
+--      🚨-alarmed every run by update_prop_farm_balances.py until an operator
+--      resolves them. (0 such rows at authoring time.)
 --
 -- SAFETY POSTURE:
 --   * INSERT-only trigger — UPDATEs are untouched, so the balance updater's writes,
@@ -101,26 +105,29 @@ CREATE TRIGGER prop_farm_accounts_seed_balance
     EXECUTE FUNCTION seed_prop_farm_account_balance();
 
 -- ─────────────────────────────────────────────────────────────────────────
--- 2. Backfill existing non-terminal NULL-balance rows (expected 0 rows;
---    no-op safety net mirroring the trigger semantics)
+-- 2. Pre-existing non-terminal NULL-balance rows: REPORT-ONLY (Forge
+--    re-review NEW-HIGH). Auto-seeding an arbitrary-AGE NULL row at apply
+--    time is the same fabricated-fresh-health hazard the updater backstop
+--    deliberately avoids: "NULL balance + no broker proof" can be a
+--    dead/blown feedless account (auto-blow can never fire for it — it
+--    needs a fresh snapshot), and a seeded balance would flip its safe
+--    #550b soft-block into trading at real_dd=0. account_size is ground
+--    truth ONLY at creation (the trigger's domain). Legacy NULL rows stay
+--    NULL → soft-blocked → 🚨-alarmed EVERY run by
+--    update_prop_farm_balances.py alarm_unmeasurable_account() until an
+--    operator verifies the account at the firm and seeds/closes it manually.
 -- ─────────────────────────────────────────────────────────────────────────
 
-UPDATE prop_farm_accounts
-   SET current_balance    = account_size,
-       high_water_mark    = GREATEST(COALESCE(high_water_mark, 0), account_size),
-       balance_updated_at = COALESCE(balance_updated_at, NOW()),
-       updated_at         = NOW()
- WHERE current_balance IS NULL
-   AND status NOT IN ('blown', 'closed', 'payout_received');
-
 -- ─────────────────────────────────────────────────────────────────────────
--- 3. Self-verify — abort LOUD if the trigger is not installed
+-- 3. Self-verify — abort LOUD if the trigger is not installed; REPORT any
+--    pre-existing NULL-balance rows (operator action items, not auto-fixes)
 -- ─────────────────────────────────────────────────────────────────────────
 
 DO $$
 DECLARE
     trig_count integer;
     null_rows  integer;
+    r RECORD;
 BEGIN
     SELECT COUNT(*) INTO trig_count
       FROM pg_trigger
@@ -136,10 +143,16 @@ BEGIN
      WHERE current_balance IS NULL
        AND status NOT IN ('blown', 'closed', 'payout_received');
     IF null_rows <> 0 THEN
-        RAISE EXCEPTION 'SELF-VERIFY FAILED: % non-terminal rows still have NULL current_balance after backfill', null_rows;
+        RAISE WARNING 'SELF-VERIFY: % pre-existing non-terminal NULL-balance row(s) — NOT auto-seeded (see header). Each stays soft-blocked + 🚨-alarmed until an operator verifies it at the firm and seeds/closes it:', null_rows;
+        FOR r IN SELECT id, account_name, firm, status FROM prop_farm_accounts
+                  WHERE current_balance IS NULL
+                    AND status NOT IN ('blown', 'closed', 'payout_received')
+        LOOP
+            RAISE WARNING '  → id=% account=% firm=% status=%', r.id, r.account_name, r.firm, r.status;
+        END LOOP;
     END IF;
 
-    RAISE NOTICE 'SELF-VERIFY OK: seed trigger installed, 0 non-terminal NULL-balance rows';
+    RAISE NOTICE 'SELF-VERIFY OK: seed trigger installed (% pre-existing NULL-balance rows reported above)', null_rows;
 END;
 $$;
 
