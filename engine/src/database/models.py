@@ -494,8 +494,8 @@ class LiveStrategyModel(Base):
         String(20), default="Mon,Tue,Wed,Thu,Fri"
     )
 
-    daily_loss_limit: Mapped[Optional[float]] = mapped_column(Numeric, default=500)
-    max_drawdown: Mapped[Optional[float]] = mapped_column(Numeric, default=2000)
+    daily_loss_limit: Mapped[Optional[float]] = mapped_column(Numeric, default=None)
+    max_drawdown: Mapped[Optional[float]] = mapped_column(Numeric, default=None)
 
     current_position: Mapped[int] = mapped_column(Integer, default=0)
     daily_pnl: Mapped[Optional[float]] = mapped_column(Numeric, default=0)
