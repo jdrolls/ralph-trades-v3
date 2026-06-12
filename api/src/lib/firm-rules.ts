@@ -137,3 +137,96 @@ export function getProfitTargetAmount(
 ): number | null {
   return FIRM_PROFIT_TARGET[firm]?.[accountSize] ?? null;
 }
+
+// ============================================================================
+// Live-seat limit lookup (issues #565 / #470)
+// ============================================================================
+//
+// Canonical source: engine/src/core/firm_configs.py daily_loss_limit and
+// trailing_drawdown fields:
+//   tradeify      lines 83-135
+//   bulenox       lines 137-202
+//   lucid         lines 204-254
+//   mffu          lines 259-289
+//   blusky        lines 300-353
+//   goat          lines 364-418
+//   tradeday      lines 429-483
+//   blueguardian  lines 493-549
+// Apex EOD daily-loss limits are canonical in engine/src/core/apex.py:1534-1537,
+// with trail-type behavior in apex.py:1539-1568. Apex 50K trailing_drawdown is
+// canonical in engine/src/core/apex.py:1475-1481.
+//
+// Python daily_loss_limit=0 means no modeled daily-loss limit. Mirror it as null
+// here so deploy-time inserts do not fabricate generic 500/2000 seat limits.
+export const APEX_EOD_DAILY_LOSS_LIMIT: Record<number, number> = {
+  50000: 1000,
+};
+
+export const FIRM_DAILY_LOSS_LIMIT: Record<string, Record<number, number | null>> = {
+  tradeify:     { 50000: null, 100000: null },
+  bulenox:      { 50000: null, 100000: null },
+  lucid:        { 50000: null, 100000: null },
+  mffu:         { 50000: null },
+  blusky:       { 50000: 1000, 100000: 2000 },
+  goat:         { 50000: 1250, 100000: 2500 },
+  tradeday:     { 50000: null, 100000: null },
+  blueguardian: { 50000: null, 100000: null },
+};
+
+// This is the #470 live-seat trailing-DD mirror. It intentionally differs from
+// FIRM_DRAWDOWN for Apex: FIRM_DRAWDOWN keeps an older dashboard EOD-pessimism
+// convention, while live-seat risk limits must match apex.py:1475-1481 exactly.
+export const FIRM_TRAILING_DRAWDOWN: Record<string, Record<number, number>> = {
+  apex:         { 50000: 2000 },
+  tradeify:     { 50000: 2000, 100000: 3000 },
+  bulenox:      { 50000: 2500, 100000: 3000 },
+  lucid:        { 50000: 2000, 100000: 3000 },
+  mffu:         { 50000: 2000 },
+  blusky:       { 50000: 2000, 100000: 3000 },
+  goat:         { 50000: 2000, 100000: 3000 },
+  tradeday:     { 50000: 2000, 100000: 3000 },
+  blueguardian: { 50000: 2500, 100000: 3500 },
+};
+
+export function deriveSeatLimits(
+  firm: string | null,
+  accountSize: number | null,
+  apexTrailType: string | null,
+): { dailyLossLimit: number | null; maxDrawdown: number | null } {
+  if (firm === null || accountSize === null) {
+    console.error('deriveSeatLimits_unknown_seat', { firm, accountSize, apexTrailType });
+    return { dailyLossLimit: null, maxDrawdown: null };
+  }
+
+  if (firm === 'apex') {
+    const maxDrawdown = FIRM_TRAILING_DRAWDOWN.apex?.[accountSize] ?? null;
+    if (apexTrailType === 'eod') {
+      const dailyLossLimit = APEX_EOD_DAILY_LOSS_LIMIT[accountSize] ?? null;
+      if (dailyLossLimit === null) {
+        console.error('deriveSeatLimits_apex_eod_size_unmapped', { firm, accountSize, apexTrailType });
+      }
+      return { dailyLossLimit, maxDrawdown };
+    }
+    if (apexTrailType === 'intraday') {
+      return { dailyLossLimit: null, maxDrawdown };
+    }
+
+    console.error('deriveSeatLimits_apex_trail_type_unknown', { firm, accountSize, apexTrailType });
+    return { dailyLossLimit: null, maxDrawdown };
+  }
+
+  const firmDailyLossLimits = FIRM_DAILY_LOSS_LIMIT[firm];
+  const firmTrailingDrawdowns = FIRM_TRAILING_DRAWDOWN[firm];
+  if (firmDailyLossLimits === undefined || firmTrailingDrawdowns === undefined) {
+    console.error('deriveSeatLimits_firm_unknown', { firm, accountSize, apexTrailType });
+    return { dailyLossLimit: null, maxDrawdown: null };
+  }
+
+  const dailyLossLimit = firmDailyLossLimits[accountSize] ?? null;
+  const maxDrawdown = firmTrailingDrawdowns[accountSize] ?? null;
+  if (maxDrawdown === null && firmDailyLossLimits[accountSize] === undefined) {
+    console.error('deriveSeatLimits_account_size_unmapped', { firm, accountSize, apexTrailType });
+  }
+
+  return { dailyLossLimit, maxDrawdown };
+}

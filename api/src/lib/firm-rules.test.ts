@@ -11,7 +11,11 @@
 
 import { describe, expect, test } from 'bun:test';
 import {
+  APEX_EOD_DAILY_LOSS_LIMIT,
+  deriveSeatLimits,
+  FIRM_DAILY_LOSS_LIMIT,
   FIRM_PROFIT_TARGET,
+  FIRM_TRAILING_DRAWDOWN,
   getProfitTargetAmount,
 } from './firm-rules';
 
@@ -68,5 +72,99 @@ describe('getProfitTargetAmount', () => {
     // The account that exposed this bug: TDFYSL50854545642 (tradeify, 50K).
     // Operator manually patched profit_target=3000 — confirms lookup.
     expect(getProfitTargetAmount('tradeify', 50000)).toBe(3000);
+  });
+});
+
+describe('seat-limit firm mirrors (#565 / #470)', () => {
+  test('Apex EOD daily-loss limit pins the canonical 50K value', () => {
+    expect(APEX_EOD_DAILY_LOSS_LIMIT[50000]).toBe(1000);
+  });
+
+  test('FIRM_DAILY_LOSS_LIMIT mirrors firm_configs.py daily_loss_limit values', () => {
+    expect(FIRM_DAILY_LOSS_LIMIT.goat[50000]).toBe(1250);
+    expect(FIRM_DAILY_LOSS_LIMIT.goat[100000]).toBe(2500);
+    expect(FIRM_DAILY_LOSS_LIMIT.blusky[50000]).toBe(1000);
+    expect(FIRM_DAILY_LOSS_LIMIT.blusky[100000]).toBe(2000);
+
+    expect(FIRM_DAILY_LOSS_LIMIT.tradeify[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.tradeify[100000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.bulenox[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.bulenox[100000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.lucid[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.lucid[100000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.mffu[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.tradeday[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.tradeday[100000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.blueguardian[50000]).toBeNull();
+    expect(FIRM_DAILY_LOSS_LIMIT.blueguardian[100000]).toBeNull();
+  });
+
+  test('FIRM_TRAILING_DRAWDOWN mirrors live-seat trailing values', () => {
+    expect(FIRM_TRAILING_DRAWDOWN.apex[50000]).toBe(2000);
+    expect(FIRM_TRAILING_DRAWDOWN.goat[50000]).toBe(2000);
+    expect(FIRM_TRAILING_DRAWDOWN.goat[100000]).toBe(3000);
+    expect(FIRM_TRAILING_DRAWDOWN.bulenox[50000]).toBe(2500);
+    expect(FIRM_TRAILING_DRAWDOWN.bulenox[100000]).toBe(3000);
+    expect(FIRM_TRAILING_DRAWDOWN.blueguardian[50000]).toBe(2500);
+    expect(FIRM_TRAILING_DRAWDOWN.blueguardian[100000]).toBe(3500);
+    expect(FIRM_TRAILING_DRAWDOWN.tradeify[50000]).toBe(2000);
+    expect(FIRM_TRAILING_DRAWDOWN.tradeify[100000]).toBe(3000);
+  });
+});
+
+describe('deriveSeatLimits (#565 / #470)', () => {
+  test('derives Apex EOD and intraday seats without generic defaults', () => {
+    expect(deriveSeatLimits('apex', 50000, 'eod')).toEqual({
+      dailyLossLimit: 1000,
+      maxDrawdown: 2000,
+    });
+    expect(deriveSeatLimits('apex', 50000, 'intraday')).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: 2000,
+    });
+  });
+
+  test('Apex unknown trail and unmapped EOD size return null limits except mapped max drawdown', () => {
+    expect(deriveSeatLimits('apex', 25000, 'eod')).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+    });
+    expect(deriveSeatLimits('apex', 50000, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: 2000,
+    });
+  });
+
+  test('derives mapped non-Apex firm seats', () => {
+    expect(deriveSeatLimits('goat', 50000, null)).toEqual({
+      dailyLossLimit: 1250,
+      maxDrawdown: 2000,
+    });
+    expect(deriveSeatLimits('bulenox', 50000, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: 2500,
+    });
+  });
+
+  test('unknown firm or unknown size returns no fabricated 500/2000 defaults', () => {
+    expect(deriveSeatLimits('topstep', 50000, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+    });
+    expect(deriveSeatLimits('goat', 25000, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+    });
+  });
+
+  test('null firm or size returns no limits', () => {
+    expect(deriveSeatLimits(null, 50000, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+    });
+    expect(deriveSeatLimits('goat', null, null)).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+    });
   });
 });
