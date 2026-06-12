@@ -6435,12 +6435,27 @@ class StrategyExecutor:
                 if abs(float(row.price) - entry_price_f) <= band:
                     nt_time = getattr(row, "nt_time", None)
                     if nt_time is not None:
-                        anchor = (
+                        nt_time_utc = (
                             nt_time.replace(tzinfo=timezone.utc)
                             if getattr(nt_time, "tzinfo", None) is None
                             else nt_time
                         )
-                        anchor_source = "entry_fill"
+                        # Strictly-tightening clamp (#577 Forge re-review HIGH-1
+                        # residual): the entry-fill anchor may only NARROW the
+                        # window relative to the grace floor, never widen it — a
+                        # single same-price prior-trip entry inside the lookback
+                        # could otherwise pass the price gate and re-open up to
+                        # 10s of prior-trip exposure. Both receipts (entry-fill
+                        # lag 1.0s / 4.3s) sit inside the 5s grace, so the clamp
+                        # costs nothing legitimate; an exit fill landing >5s
+                        # before its own INSERT fails LOUD (pnl=0 + the
+                        # exit_equals_entry_suspect alarm) instead of risking a
+                        # silent wrong-fill booking.
+                        anchor = max(nt_time_utc, grace_floor)
+                        anchor_source = (
+                            "entry_fill" if nt_time_utc >= grace_floor
+                            else "grace_floor_clamped"
+                        )
             # #577 review SFH LOW-3: record which anchor each close used so the
             # next P&L incident triage reads it from the journal instead of
             # reconstructing the decision by hand.

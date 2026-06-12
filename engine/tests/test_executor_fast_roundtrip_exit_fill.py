@@ -263,6 +263,32 @@ def test_prior_roundtrip_exit_still_excluded_high2():
     assert rejected_anchor == grace_floor
 
 
+def test_anchor_clamped_to_grace_floor_never_widens():
+    """#577 Forge re-review HIGH-1 residual: a price-gate-passing entry row OLDER
+    than the grace floor (same-price prior-trip entry inside the lookback) must
+    NOT widen the window — the anchor clamps to the grace floor. The entry-fill
+    anchor only ever narrows."""
+    ex = _executor()
+    strat = _gold_strategy()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160)
+    opened_at_utc = opened_at.replace(tzinfo=timezone.utc)
+    grace_floor = opened_at_utc - timedelta(seconds=5.0)
+    # Same price as avg_entry (passes the gate) but 12s old — beyond the grace.
+    old_same_price_row = SimpleNamespace(
+        price=4134.3,
+        nt_time=opened_at_utc - timedelta(seconds=12),
+    )
+
+    with patch.object(ex, "_lookup_broker_entry_fill_time", return_value=old_same_price_row):
+        anchor = ex._compute_exit_fill_anchor(
+            strat, strat.broker_account_name, "GC", 1,
+            opened_at=opened_at, entry_price=4134.3,
+        )
+
+    assert anchor == grace_floor          # clamped, NOT the 12s-old fill time
+    assert anchor > old_same_price_row.nt_time
+
+
 def test_entry_fill_time_lookup_guards():
     ex = _executor()
     opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
