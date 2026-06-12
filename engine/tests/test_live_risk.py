@@ -40,6 +40,7 @@ for _mod in [
 sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
 
 from src.live.risk import RiskManager  # noqa: E402
+from src.live.executor import _unrealized_dll_breached  # noqa: E402
 from src.live.session import get_session_config  # noqa: E402
 
 
@@ -115,6 +116,133 @@ class TestDailyLossLimitGate:
             max_drawdown=2000.0,
         )
         assert ok is True
+
+
+class TestMaxDrawdownDisabled:
+    """max_drawdown None/0 disables the per-seat maxDD breaker."""
+
+    def _rm(self, faithful: bool = False) -> RiskManager:
+        rm = RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def test_none_max_drawdown_non_real_allows_huge_negative_total(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=56501,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-999999.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            has_real_account=False,
+        )
+        assert ok is True
+        assert reason == ""
+
+    def test_zero_max_drawdown_non_real_allows_huge_negative_total(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=56502,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-999999.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=0.0,
+            has_real_account=False,
+        )
+        assert ok is True
+        assert reason == ""
+
+    def test_none_max_drawdown_real_loaded_allows_and_warns_once(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+
+        ok, reason = rm.can_trade(
+            strategy_id=56503,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            current_balance=1.0,
+            high_water_mark=100000.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+
+        assert ok is True
+        assert reason == ""
+        assert caplog.text.count("🚨 real_account_max_drawdown_disabled") == 1
+
+        caplog.clear()
+        ok, reason = rm.can_trade(
+            strategy_id=56503,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            current_balance=1.0,
+            high_water_mark=100000.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+
+        assert ok is True
+        assert reason == ""
+        assert "🚨 real_account_max_drawdown_disabled" not in caplog.text
+
+    def test_none_max_drawdown_real_unloaded_soft_blocks_without_typeerror(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=56504,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=-999999.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=None,
+            current_balance=None,
+            high_water_mark=None,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_real_balance_unloaded"
+
+    def test_positive_max_drawdown_real_breach_still_disables(self):
+        ok, reason = self._rm().can_trade(
+            strategy_id=56505,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,
+            max_drawdown=2000.0,
+            current_balance=47000.0,
+            high_water_mark=50000.0,
+            real_balance_stale=False,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+
+
+class TestUnrealizedDllBreached:
+    """Pure helper for realized + unrealized daily-loss force-flatten."""
+
+    def test_none_limit_is_disabled(self):
+        assert _unrealized_dll_breached(-500.0, 0.0, None) is False
+
+    def test_zero_limit_is_disabled(self):
+        assert _unrealized_dll_breached(-500.0, 0.0, 0.0) is False
+
+    def test_positive_limit_breaches_when_combined_pnl_exceeds_limit(self):
+        assert _unrealized_dll_breached(-250.0, -251.0, 500.0) is True
+
+    def test_positive_limit_allows_when_combined_pnl_under_limit(self):
+        assert _unrealized_dll_breached(-250.0, -249.0, 500.0) is False
 
 
 class TestMaxDrawdownRealAccount:
@@ -821,7 +949,7 @@ def _db_fp(row) -> tuple:
     """Reproduce the DB-side fingerprint computed in _maybe_reload_strategies."""
     return (
         float(row.daily_loss_limit) if row.daily_loss_limit is not None else None,
-        float(row.max_drawdown or 2000),
+        float(row.max_drawdown) if row.max_drawdown is not None else None,
         float(row.contract_size or 1.0),
         row.max_positions,
         row.session_start or _time(9, 30),
@@ -855,6 +983,11 @@ class TestHotReloadFingerprint:
         strat = _make_strategy(sid=1, max_drawdown=1000.0)
         row = _make_db_row(id=1, max_drawdown=3000.0)
         assert _db_fp(row) != self._fp(strat)
+
+    def test_unchanged_none_max_drawdown_matches(self):
+        strat = _make_strategy(sid=1, max_drawdown=None)
+        row = _make_db_row(id=1, max_drawdown=None)
+        assert _db_fp(row) == self._fp(strat)
 
     def test_detects_contract_size_change(self):
         strat = _make_strategy(sid=1, contract_size=0.5)
