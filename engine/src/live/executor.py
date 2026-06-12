@@ -87,6 +87,13 @@ def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
 # raises IBKRFeed.MAX_BARS_PER_INSTRUMENT so this wider request is not silently
 # truncated by the ring-buffer cap — validation proved raising the cap alone is
 # NOT sufficient (the request size is the binding constraint).
+# #578 (Forge LOW-1): single source of truth for timeframe -> minutes. Must
+# stay key-aligned with StrategyExecutor._TF_TO_OFFSET — a TF present there
+# but missing here would silently fall back to 1 minute and disable the
+# partial-bucket drop for that timeframe (pinned by a dict-parity test).
+_TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+
+
 def _signal_window_bar_limit(base_tf: str) -> int:
     """Return the number of trailing 1m bars to request for signal evaluation.
 
@@ -94,11 +101,64 @@ def _signal_window_bar_limit(base_tf: str) -> int:
     bars, the strategy sees a window long enough for its rolling indicators to
     warm to backtester-equivalent values. See the module-level note for #343.
     """
-    tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+    tf_minutes = _TF_MINUTES
     tf_mult = tf_minutes.get(base_tf, 1)
     # 1000 1m bars per base_tf-minute => 5m -> 5000, 15m -> 15000 (capped by
     # MAX_BARS_PER_INSTRUMENT). Floor of 500 keeps 1m strategies unchanged.
     return max(500, 1000 * tf_mult)
+
+
+# Issue #578: resampled higher-timeframe frames must not include the trailing
+# PARTIAL bucket.
+#
+# The IBKR feed already excludes the in-progress 1m bar (issue #243), but the
+# resample step `df.resample(offset).agg(...)` re-creates the exact same
+# phantom class one level up: at 16:16:00 the 15m bucket labeled 16:15 holds
+# only ONE completed 1m bar, yet it is evaluated as if it were a full bar.
+# Combined with the watermark lookback (V4.1.42), every base_tf != 1m bucket
+# was evaluated exactly once — at its FIRST minute, as a ~1-minute partial —
+# and never again once complete. The backtester only ever sees completed
+# buckets, so this is pure live-vs-backtest divergence.
+#
+# Concrete inversion (2026-06-11, ORB PL.v.0, sids 170/244/251): the 16:15
+# partial bucket's close (1685.7 = the 16:15 1m close) poked 0.2 above the
+# rolling 5-bar high (1685.5) -> live emitted Buy; the completed 16:15 bar
+# closed at 1671.0, far below the rolling low (1675.1) -> the backtest emitted
+# Sell on the very same bar. Live bought the top of a 19-pt collapse.
+#
+# A bucket labeled T at timeframe N minutes is complete once the source 1m
+# data covers its full period: last_1m_label + 1min >= T + N. Coverage-based
+# (not wall-clock) completeness is deterministic and matches what the
+# backtester would see; on sparse instruments the bucket is evaluated when the
+# first print of the NEXT bucket arrives. The delay never changes the bar's
+# VALUES, but a bucket completing more than max_age (30 min) after its close
+# — e.g. the session-final bucket, only completable at reopen — is then
+# discarded by the stale-break as too old to act on. That discard is
+# intentional fail-safe behavior (chasing an hour-old breakout at reopen
+# prices is worse than the divergence it creates) and surfaces in the journal
+# as signal_lookback_stale_break.
+def _drop_incomplete_trailing_bucket(
+    resampled: pd.DataFrame, source_index: pd.DatetimeIndex, tf_minutes: int
+) -> pd.DataFrame:
+    """Drop the trailing resample bucket if the 1m source doesn't cover it.
+
+    Args:
+        resampled: base_tf frame produced by ``df.resample(...).agg(...).dropna()``.
+        source_index: index of the 1m source frame (completed 1m bars only).
+        tf_minutes: bucket size in minutes (e.g. 15 for "15m").
+
+    Returns:
+        ``resampled`` unchanged, or with the last row removed when that row is
+        a partial bucket. Never mutates the input.
+    """
+    if resampled.empty or len(source_index) == 0 or tf_minutes <= 1:
+        return resampled
+    bucket_end = resampled.index[-1] + pd.Timedelta(minutes=tf_minutes)
+    # A completed 1m bar labeled t covers [t, t+1min).
+    source_end = source_index[-1] + pd.Timedelta(minutes=1)
+    if source_end < bucket_end:
+        return resampled.iloc[:-1]
+    return resampled
 
 
 # V4.1.40 (issue #239): Forward-test alert suppression.
@@ -1426,7 +1486,7 @@ class StrategyExecutor:
         # which requires 675+ 1m bars. Without this, the HTF filter runs on
         # incomplete data and produces unreliable trend signals.
         base_tf = strategy.parameters.get("base_timeframe", "1m")
-        tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+        tf_minutes = _TF_MINUTES
         tf_mult = tf_minutes.get(base_tf, 1)
         bar_limit = _signal_window_bar_limit(base_tf)
 
@@ -1464,18 +1524,36 @@ class StrategyExecutor:
                 offset = self._TF_TO_OFFSET.get(tf)
                 if offset:
                     resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    # #578: never evaluate a partial trailing bucket.
+                    resampled = _drop_incomplete_trailing_bucket(
+                        resampled, df.index, tf_minutes.get(tf, 1)
+                    )
                     if not resampled.empty:
                         data[tf] = resampled
                         log.debug(
                             "resampled_bars: instrument=%s timeframe=%s bars=%d",
                             strategy.instrument_id, tf, len(resampled),
                         )
+                    else:
+                        # #578 (review): a required HTF frame we cannot build
+                        # must not silently degrade the strategy into trading
+                        # WITHOUT its trend filter — skip this eval loudly.
+                        log.warning(
+                            "mtf_htf_frame_empty_skipping_eval: strategy_id=%d "
+                            "instrument=%s timeframe=%s input_bars=%d",
+                            strategy.id, strategy.instrument_id, tf, len(df),
+                        )
+                        return None
         elif base_tf != "1m":
             # Single-TF strategy with non-1m base (e.g., trend on 15m):
             # resample 1m bars to match what the backtester would provide
             offset = self._TF_TO_OFFSET.get(base_tf)
             if offset:
                 data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                # #578: never evaluate a partial trailing bucket — the
+                # backtester only sees completed bars (root cause of the
+                # ORB PL direction inversion).
+                data = _drop_incomplete_trailing_bucket(data, df.index, tf_mult)
                 if data.empty or len(data) < 50:
                     return None
 
@@ -1573,13 +1651,20 @@ class StrategyExecutor:
             bt = pd.Timestamp(bar_time)
             if bt.tzinfo is not None:
                 bt = bt.tz_convert("UTC").tz_localize(None)
-            if now_utc - bt > max_age:
+            # #578: measure staleness from the bar's CLOSE, not its label.
+            # Post-#578 a base_tf bucket is evaluated when it completes
+            # (label + tf_minutes), so label-based age would burn most of the
+            # 30-min budget on the bar's own duration (and would make a 60m
+            # strategy permanently stale). For 1m bars this shifts the
+            # threshold by exactly one minute.
+            bar_close = bt + pd.Timedelta(minutes=tf_mult)
+            if now_utc - bar_close > max_age:
                 # V4.1.42 (issue #271): break, not continue — loop runs
                 # newest-to-oldest, so once we hit a stale bar every older bar
                 # is also stale.
                 log.info(
                     "signal_lookback_stale_break: strategy_id=%d bar_time=%s age=%s",
-                    strategy.id, bt, (now_utc - bt),
+                    strategy.id, bt, (now_utc - bar_close),
                 )
                 break
             bar = recent.iloc[i]
@@ -6902,7 +6987,7 @@ class StrategyExecutor:
 
             # Fetch bars (same logic as generate_signal)
             base_tf = strategy.parameters.get("base_timeframe", "1m")
-            tf_minutes = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
+            tf_minutes = _TF_MINUTES
             tf_mult = tf_minutes.get(base_tf, 1)
             bar_limit = _signal_window_bar_limit(base_tf)
 
@@ -6931,12 +7016,20 @@ class StrategyExecutor:
                     offset = self._TF_TO_OFFSET.get(tf)
                     if offset:
                         resampled = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                        # #578: warmup replay must not see partial buckets
+                        # either, or it can fabricate a phantom warmup
+                        # position from a transient partial-bar signal.
+                        resampled = _drop_incomplete_trailing_bucket(
+                            resampled, df.index, tf_minutes.get(tf, 1)
+                        )
                         if not resampled.empty:
                             data[tf] = resampled
             elif base_tf != "1m":
                 offset = self._TF_TO_OFFSET.get(base_tf)
                 if offset:
                     data = df.resample(offset).agg(self._RESAMPLE_AGG).dropna()
+                    # #578: see generate_signal — completed buckets only.
+                    data = _drop_incomplete_trailing_bucket(data, df.index, tf_mult)
                     if data.empty or len(data) < 50:
                         continue
 
