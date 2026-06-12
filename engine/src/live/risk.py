@@ -52,6 +52,7 @@ class RiskManager:
         self._last_unloaded_balance_log: dict[int, float] = {}  # strategy_id -> last log time
         self._first_unloaded_balance_seen: dict[int, float] = {}  # strategy_id -> first-unloaded epoch
         self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
+        self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
         self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
@@ -86,7 +87,7 @@ class RiskManager:
         total_pnl: float,
         max_positions: Optional[int],
         daily_loss_limit: Optional[float],
-        max_drawdown: float,
+        max_drawdown: Optional[float],
         *,
         historical_pnl: float = 0.0,
         current_balance: Optional[float] = None,
@@ -104,9 +105,13 @@ class RiskManager:
         Returns:
             (can_trade, reason) - reason is empty if can_trade is True
 
-        Note: max_positions and daily_loss_limit are optional. When None,
-        those checks are skipped to allow faithful backtest execution.
-        Only max_drawdown (emergency shutoff) is always enforced.
+        Note: max_positions, daily_loss_limit, and max_drawdown are optional.
+        When max_positions is None, its check is skipped. When daily_loss_limit
+        or max_drawdown is None or <= 0, that per-seat breaker is disabled to
+        allow faithful backtest execution. A real (funded/eval) seat whose
+        max_drawdown is disabled emits a one-shot ERROR alarm with token
+        "🚨 real_account_max_drawdown_disabled"; the real-account breaker is
+        DISARMED for that seat but can_trade does not block it for that reason.
 
         #387 (real-balance drawdown gate): when the linked prop-firm account's
         live balance data is supplied (current_balance / high_water_mark / firm),
@@ -252,6 +257,7 @@ class RiskManager:
         # reset of live_strategies.total_pnl does not erase cumulative drawdown.
         # historical_pnl defaults to 0.0 → behavior unchanged when not supplied.
         effective_total = total_pnl + historical_pnl
+        mdd_enabled = max_drawdown is not None and max_drawdown > 0
         # #476: for a real (funded) account, trust the real drawdown when FRESH and
         # only fall back to the phantom-prone effective_total when the balance is
         # STALE. We deliberately do NOT keep effective_total as an always-on OR-gate
@@ -309,7 +315,18 @@ class RiskManager:
                         strategy_id, real_dd, effective_total,
                     )
 
-            if breaker_value <= -max_drawdown:
+            if (
+                has_real_account
+                and not mdd_enabled
+                and strategy_id not in self._mdd_disabled_real_warned
+            ):
+                log.error(
+                    "🚨 real_account_max_drawdown_disabled: strategy_id=%d — real seat has NULL/0 max_drawdown; real-account breaker DISARMED. Set a max_drawdown for funded/eval seats.",
+                    strategy_id,
+                )
+                self._mdd_disabled_real_warned.add(strategy_id)
+
+            if mdd_enabled and breaker_value <= -max_drawdown:
                 log.error(
                     "max_drawdown_hit_disabling_real: strategy_id=%d real_dd=%.2f current_balance=%.2f high_water_mark=%.2f stale=%s breaker_value=%.2f max_drawdown=%s",
                     strategy_id, real_dd, float(current_balance), float(high_water_mark), bool(real_balance_stale), breaker_value, -max_drawdown,
@@ -345,6 +362,7 @@ class RiskManager:
             # (follower_accounts), so it stays True for 243 even when current_balance
             # is None; status-blown accounts are excluded from that join and fall to
             # the phantom-disable path below (correct — terminal accounts disable).
+            mdd_display = -max_drawdown if max_drawdown is not None else None
             now = time.time()
             first = self._first_unloaded_balance_seen.setdefault(strategy_id, now)
             if (
@@ -356,9 +374,9 @@ class RiskManager:
                 # the post-market / live-trading monitors surface).
                 log.error(
                     "🚨 max_drawdown_real_balance_unloaded_persistent: strategy_id=%d "
-                    "unmeasurable_for=%.0fs — real balance never loaded; seat soft-blocked "
+                    "unmeasurable_for=%.0fs max_drawdown=%s — real balance never loaded; seat soft-blocked "
                     "the whole gap. Check the balance-refresh pipeline.",
-                    strategy_id, now - first,
+                    strategy_id, now - first, mdd_display,
                 )
                 self._unloaded_balance_escalated.add(strategy_id)
             else:
@@ -368,11 +386,11 @@ class RiskManager:
                         "max_drawdown_real_balance_unloaded: strategy_id=%d "
                         "effective_total=%.2f max_drawdown=%s — real account balance not "
                         "yet loaded; soft-blocking (NOT disabling) until it loads",
-                        strategy_id, effective_total, -max_drawdown,
+                        strategy_id, effective_total, mdd_display,
                     )
                     self._last_unloaded_balance_log[strategy_id] = now
             return False, "max_drawdown_real_balance_unloaded"
-        elif effective_total <= -max_drawdown:
+        elif mdd_enabled and effective_total <= -max_drawdown:
             log.error(
                 "max_drawdown_hit_disabling: strategy_id=%d total_pnl=%s "
                 "historical_pnl=%s effective_total=%s max_drawdown=%s",
