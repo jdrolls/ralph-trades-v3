@@ -767,6 +767,65 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
             fi
         fi
     fi
+
+    # ========== Gate 9b: disabled maxDD breaker on a real seat (issue #565) ==========
+    # #565 made NULL/<=0 max_drawdown mean "per-seat breaker disabled" — correct
+    # and BY DESIGN for bench seats (and live seats with no prop account, e.g. a
+    # SimRalph live seat). But an enabled NON-bench seat that is linked to a
+    # prop_farm_accounts row should always carry a maxDD: NULL there means the
+    # real-account breaker threshold is missing → the seat trades with the
+    # #476/#550 breaker DISARMED. The Gate 9 cliff SQL above silently DROPS such
+    # rows (NULL comparisons exclude them), so this dedicated check exists.
+    # Tiering: seat with ANY prop_farm_accounts row → CRITICAL (real money, even
+    # evals cost real fees); seat with no PFA row at all → soft WARNING (NULL is
+    # the designed value, surface for awareness only).
+    GATE9B_PSQL_RC=0
+    GATE9B_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id,
+                sa.name,
+                ls.role,
+                COALESCE(ls.max_drawdown::text, 'NULL'),
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM prop_farm_accounts p
+                    WHERE p.sim_account_id = ls.sim_account_id
+                ) THEN 'has_pfa' ELSE 'no_pfa' END AS pfa_link
+         FROM live_strategies ls
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         WHERE ls.is_enabled = TRUE
+           AND ls.role <> 'bench'
+           AND (ls.max_drawdown IS NULL OR ls.max_drawdown <= 0)
+         ORDER BY ls.id" 2>&1) || GATE9B_PSQL_RC=$?
+
+    if (( GATE9B_PSQL_RC != 0 )); then
+        log_critical "GATE_9" \
+            "psql query for disabled-maxDD real seats failed (rc=$GATE9B_PSQL_RC). Cannot verify breaker coverage — refusing to pass."
+    else
+        GATE9B_ROWS=$(echo "$GATE9B_RAW" | grep -v '^$' || true)
+        GATE9B_REAL_ROWS=$(echo "$GATE9B_ROWS" | awk -F'|' '$5 == "has_pfa"')
+        GATE9B_NOPFA_ROWS=$(echo "$GATE9B_ROWS" | awk -F'|' '$5 == "no_pfa"')
+        GATE9B_REAL_COUNT=0
+        GATE9B_NOPFA_COUNT=0
+        [[ -n "$GATE9B_REAL_ROWS"  ]] && GATE9B_REAL_COUNT=$(echo "$GATE9B_REAL_ROWS"  | wc -l | tr -d ' ')
+        [[ -n "$GATE9B_NOPFA_ROWS" ]] && GATE9B_NOPFA_COUNT=$(echo "$GATE9B_NOPFA_ROWS" | wc -l | tr -d ' ')
+
+        if (( GATE9B_REAL_COUNT > 0 )); then
+            GATE9B_REAL_DETAIL=$(echo "$GATE9B_REAL_ROWS" | awk -F'|' '{
+                printf "id=%s sim=%s role=%s maxdd=%s; ", $1, $2, $3, $4
+            }' | sed 's/; $//')
+            log_critical "GATE_9" \
+                "${GATE9B_REAL_COUNT} enabled non-bench seat(s) linked to a prop account have NULL/0 max_drawdown — real-account breaker DISARMED: ${GATE9B_REAL_DETAIL}. Set a firm-derived max_drawdown before trading."
+        fi
+        if (( GATE9B_NOPFA_COUNT > 0 )); then
+            GATE9B_NOPFA_DETAIL=$(echo "$GATE9B_NOPFA_ROWS" | awk -F'|' '{
+                printf "id=%s sim=%s role=%s maxdd=%s; ", $1, $2, $3, $4
+            }' | sed 's/; $//')
+            ALERTS="${ALERTS}Gate 9b WARN: ${GATE9B_NOPFA_COUNT} enabled non-bench seat(s) with NO prop account run with maxDD disabled (by design for paper seats): ${GATE9B_NOPFA_DETAIL}\n"
+            ALL_OK=false
+        fi
+        if (( GATE9B_REAL_COUNT == 0 && GATE9B_NOPFA_COUNT == 0 )); then
+            echo "Gate 9b OK: every enabled non-bench prop-linked seat carries a max_drawdown"
+        fi
+    fi
     # ========== End Gate 9 ==========
 
     # ========== Gate 10: NT Grid CSV auto-export drift (issue #242) ==========

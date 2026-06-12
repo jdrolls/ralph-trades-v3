@@ -198,6 +198,7 @@ def detect_daily_loss_limit(conn) -> list[Alert]:
             LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id
             WHERE ls.is_enabled = true
               AND ls.daily_loss_limit IS NOT NULL
+              AND ls.daily_loss_limit > 0  -- #565: NULL/0 = limit disabled; 0 would alert on any daily_pnl <= 0
               AND ls.daily_pnl IS NOT NULL
               AND ls.daily_pnl <= -1 * ls.daily_loss_limit
             """

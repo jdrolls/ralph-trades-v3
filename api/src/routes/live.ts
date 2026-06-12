@@ -12,6 +12,7 @@ import { authMiddleware } from '../middleware/auth';
 import {
   computeDrawdownRemaining,
   computeDrawdownConsumedPct,
+  deriveSeatLimits,
 } from '../lib/firm-rules';
 
 // Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
@@ -29,6 +30,20 @@ router.use('*', authMiddleware);
 const HAS_MINI_INSTRUMENTS = new Set([
   'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'CL.v.0', 'NG.v.0', 'GC.v.0', 'SI.v.0',
 ]);
+
+type EnableLiveStrategyBody = {
+  sim_account_id?: number;
+  contract_size?: number;
+  max_positions?: number | null;
+  daily_loss_limit?: number | null;
+  max_drawdown?: number | null;
+};
+
+type SeatFirmLimitsRow = {
+  firm: string | null;
+  account_size: number | null;
+  apex_trail_type: string | null;
+};
 
 router.get('/api/live/status', async (c) => {
   const strategies = await sql`
@@ -300,8 +315,8 @@ router.get('/api/live/winners/:winnerId/score-history', async (c) => {
 // V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)
 router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const winnerId = c.req.param('winnerId');
-  const body = await c.req.json();
-  const { sim_account_id, contract_size = 1.0, max_positions = null, daily_loss_limit = null, max_drawdown = 2000 } = body;
+  const body = await c.req.json() as EnableLiveStrategyBody;
+  const { sim_account_id, contract_size = 1.0, max_positions = null } = body;
 
   if (!sim_account_id) {
     return c.json({ error: 'sim_account_id is required' }, 400);
@@ -343,13 +358,68 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }, 409);
   }
 
-  // Create or update live_strategy
+  const bodyHasDailyLossLimit = 'daily_loss_limit' in body;
+  const bodyHasMaxDrawdown = 'max_drawdown' in body;
+  let resolvedDailyLossLimit = bodyHasDailyLossLimit ? body.daily_loss_limit ?? null : null;
+  let resolvedMaxDrawdown = bodyHasMaxDrawdown ? body.max_drawdown ?? null : null;
+
+  if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
+    // Funded-FIRST account choice, matching the #565 migration's chosen-PFA
+    // ordering: funded statuses (NOT eval/blown/closed) beat eval, eval beats
+    // terminal, newest within a tier. Firm is lowercased to match the engine
+    // convention (#565 review / Forge C2 + M11).
+    const seatFirmRows = await sql<SeatFirmLimitsRow[]>`
+      SELECT lower(firm) AS firm, account_size, apex_trail_type
+      FROM prop_farm_accounts
+      WHERE sim_account_id = ${sim_account_id}
+      ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
+               (status = 'eval') DESC,
+               id DESC
+      LIMIT 1
+    `;
+    const seatFirm = seatFirmRows[0] ?? null;
+    const derivedLimits = seatFirm === null
+      ? { dailyLossLimit: null, maxDrawdown: null }
+      : deriveSeatLimits(seatFirm.firm, seatFirm.account_size, seatFirm.apex_trail_type);
+
+    if (!bodyHasDailyLossLimit) {
+      resolvedDailyLossLimit = derivedLimits.dailyLossLimit;
+    }
+    if (!bodyHasMaxDrawdown) {
+      resolvedMaxDrawdown = derivedLimits.maxDrawdown;
+    }
+
+    // #565 review (silent-failure H2): never let a derivation dead-end pass
+    // silently. Alarm-grade greppable tokens — PostMarketCheck / Gate 9b are
+    // the standing backstops, this is the at-enable signal.
+    if (seatFirm === null) {
+      console.error('🚨 seat_enable_no_prop_farm_account', {
+        winnerId, sim_account_id,
+        note: 'no PFA row for this sim — limits land NULL (paper seat semantics)',
+      });
+    } else if (!bodyHasMaxDrawdown && derivedLimits.maxDrawdown === null) {
+      console.error('🚨 seat_enabled_without_max_drawdown', {
+        winnerId, sim_account_id,
+        firm: seatFirm.firm, account_size: seatFirm.account_size,
+        apex_trail_type: seatFirm.apex_trail_type,
+        note: 'derivation produced NULL maxDD for a PFA-linked seat — breaker disarmed',
+      });
+    }
+  }
+
+  // Create or update live_strategy.
+  // #565 review (silent-failure M3): on RE-enable with limits omitted, PRESERVE
+  // the existing row's operator-tuned values (e.g. a room-based tightened DLL)
+  // instead of overwriting with firm-generic derivation. Explicit body values
+  // still always win.
   const result = await sql`
     INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
-    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${daily_loss_limit}, ${max_drawdown})
+    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${resolvedDailyLossLimit}, ${resolvedMaxDrawdown})
     ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
       is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
-      daily_loss_limit = ${daily_loss_limit}, max_drawdown = ${max_drawdown}, updated_at = NOW()
+      daily_loss_limit = CASE WHEN ${bodyHasDailyLossLimit} THEN ${resolvedDailyLossLimit}::numeric ELSE live_strategies.daily_loss_limit END,
+      max_drawdown = CASE WHEN ${bodyHasMaxDrawdown} THEN ${resolvedMaxDrawdown}::numeric ELSE live_strategies.max_drawdown END,
+      updated_at = NOW()
     RETURNING *
   `;
 

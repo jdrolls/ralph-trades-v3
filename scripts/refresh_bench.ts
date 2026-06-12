@@ -543,8 +543,8 @@ Options:
   --winners <uuid,...>         Verification cohort winner ids (required for enroll-verification-cohort)
   --account-pattern <prefix>   Verification cohort bench account name prefix (example: SimRalph-)
   --contract-size <N>          Verification cohort contract_size (default: 1)
-  --dll <N>                    Verification cohort daily_loss_limit (default: 500)
-  --maxdd <N>                  Verification cohort max_drawdown (default: 2000)
+  --dll <N>                    Verification cohort daily_loss_limit (default: NULL)
+  --maxdd <N>                  Verification cohort max_drawdown (default: NULL)
   --help                       Print this usage and exit
 
 NOTE: --bypass-bench does NOT exist on this tool. Bypass lives on the deploy path (FindStrategy).
@@ -2542,10 +2542,10 @@ async function tryEnrollOne(
     `;
     benchRowId = rows[0].id;
 
-    // Companion: enable the bench live_strategy on `seat`. Defaults work for
-    // contract_size / max_positions / DLL / drawdown — bench observes signal-quality,
-    // not P&L optimization; per-strategy overrides come later if needed. ON CONFLICT
-    // makes this idempotent if the row already exists (double-deploy guard).
+    // Companion: enable the bench live_strategy on `seat`. The INSERT omits
+    // daily_loss_limit/max_drawdown so bench rows land NULL after #565 drops the
+    // old generic DB defaults; bench observes signal quality, not P&L optimization.
+    // ON CONFLICT makes this idempotent if the row already exists (double-deploy guard).
     await tx`
       INSERT INTO live_strategies (
         winner_id,
@@ -2588,8 +2588,8 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
   const enrollBaseline = summary.enrollments.length;
 
   const contractSize = opts.verificationCohortContractSize ?? 1;
-  const dll = opts.verificationCohortDll ?? 500;
-  const maxdd = opts.verificationCohortMaxdd ?? 2000;
+  const dll: number | null = opts.verificationCohortDll ?? null;
+  const maxdd: number | null = opts.verificationCohortMaxdd ?? null;
   const accountPattern = opts.verificationCohortAccountPattern;
   const firm = await resolveVerificationCohortFirm(sql, opts);
   if (firm === null) {

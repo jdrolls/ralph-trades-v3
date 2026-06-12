@@ -1027,6 +1027,12 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
                 for sid in ids:
                     patterns["suppression_gates_by_strategy"][int(sid)]["startup_no_daily_loss_limit"] += 1
+            elif "startup_no_max_drawdown" in line:
+                # #565 sibling of the DLL marker — seats running with the
+                # per-seat maxDD breaker disabled (NULL/0; by design for bench).
+                ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
+                for sid in ids:
+                    patterns["suppression_gates_by_strategy"][int(sid)]["startup_no_max_drawdown"] += 1
             elif "entry_price_estimate_failed" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
@@ -1616,6 +1622,7 @@ SUPPRESSION_GATE_ORDER = [
     "zero_quantity",
     "entry_price_estimate_failed",
     "startup_no_daily_loss_limit",
+    "startup_no_max_drawdown",
 ]
 
 # Suppression gates whose presence makes a non-zero
