@@ -212,6 +212,14 @@ _DEFAULT_STALE_FILL_MOVE_MULT = 2.5
 # AND our own exit fill is absent.
 _EXIT_FILL_ANCHOR_GRACE_S = 5.0
 
+# #577 (review SFH MED-1 / Forge HIGH-1): lookback (seconds) for the entry-fill
+# anchor lookup. The receipts (4222/4189) show the entry fill beats the
+# live_positions INSERT by 70ms-4.3s, so 15s is generous for the legitimate case
+# while making a same-price prior-entry collision (donchian/ORB re-entry at the
+# same breakout level) require a sub-15s flip — and a sub-15s prior trip's exit
+# is already inside the grace floor. A wider window buys nothing legitimate.
+_ENTRY_FILL_ANCHOR_LOOKBACK_S = 15.0
+
 
 def _is_stale_fill_roundtrip(
     entry_price: float,
@@ -6290,9 +6298,14 @@ class StrategyExecutor:
         exit fill and book a fabricated flat close. Match shape intentionally
         mirrors ``_lookup_broker_exit_fill_price`` (account + base instrument +
         side) but entry side is the held side: Long for positive quantity, Short
-        for negative quantity. Defensive contract: guards query nothing, naive
-        timestamps are normalized to aware UTC before any comparison/query use,
-        returned ``nt_time`` is never naive, and all lookup failures return None.
+        for negative quantity. Ambiguity fail-safe (#577 review, Forge HIGH-1 /
+        MED): if MORE than one entry-side fill sits in the lookback window (fast
+        same-side re-entry, or a multi-row partial/scale-in entry whose
+        ``avg_entry_price`` matches no single row), return None — the caller's
+        grace floor is the safe anchor; never guess between candidate fills.
+        Defensive contract: guards query nothing, naive timestamps are normalized
+        to aware UTC before any comparison/query use, returned ``nt_time`` is
+        never naive, and all lookup failures return None.
         """
         from datetime import timedelta, timezone
         from types import SimpleNamespace
@@ -6304,10 +6317,10 @@ class StrategyExecutor:
         try:
             if getattr(opened_at_utc, "tzinfo", None) is None:
                 opened_at_utc = opened_at_utc.replace(tzinfo=timezone.utc)
-            start_t = opened_at_utc - timedelta(seconds=120)
+            start_t = opened_at_utc - timedelta(seconds=_ENTRY_FILL_ANCHOR_LOOKBACK_S)
             end_t = opened_at_utc + timedelta(seconds=5)
             with get_db() as db:
-                row = db.execute(
+                rows = db.execute(
                     text("""
                         SELECT price, nt_time
                         FROM nt_executions
@@ -6317,7 +6330,7 @@ class StrategyExecutor:
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
                         ORDER BY nt_time DESC
-                        LIMIT 1
+                        LIMIT 2
                     """),
                     {
                         "account": account,
@@ -6326,16 +6339,28 @@ class StrategyExecutor:
                         "start_t": start_t,
                         "end_t": end_t,
                     },
-                ).fetchone()
-            if row and getattr(row, "nt_time", None) is not None:
+                ).fetchall()
+            if rows and len(rows) > 1:
+                log.info(
+                    "entry_fill_anchor_ambiguous: account=%s instr=%s candidates=%d "
+                    "— using grace-floor anchor (#577)",
+                    account, base_symbol, len(rows),
+                )
+                return None
+            row = rows[0] if rows else None
+            if row is not None and getattr(row, "nt_time", None) is not None:
                 nt_time = row.nt_time
                 if getattr(row.nt_time, "tzinfo", None) is None:
                     nt_time = row.nt_time.replace(tzinfo=timezone.utc)
                     return SimpleNamespace(price=row.price, nt_time=nt_time)
                 return row
         except Exception as e:  # noqa: BLE001 - must never break close handling
-            log.debug(
-                "broker_entry_fill_time_lookup_error: account=%s instr=%s error=%s",
+            # WARNING not debug (#577 review SFH HIGH-1): the live executor runs at
+            # INFO, and a persistent failure here (schema drift, pool exhaustion)
+            # silently degrades EVERY close's anchor to the grace floor fleet-wide.
+            log.warning(
+                "broker_entry_fill_time_lookup_error: account=%s instr=%s error=%s "
+                "— falling back to grace-floor anchor (#577)",
                 account, base_symbol, str(e),
             )
         return None
@@ -6373,18 +6398,28 @@ class StrategyExecutor:
         if opened_at is None:
             return None
 
+        # Normalize BEFORE the main try so the error fallback below can return an
+        # aware-UTC anchor (#577 review SFH LOW-1: a naive fallback is safe today
+        # only because the sole consumer re-normalizes; don't rely on courtesy).
+        # The normalize itself is guarded — an unexpected opened_at shape falls
+        # back to the unchanged value (pre-#577 behavior).
         try:
             opened_at_utc = (
                 opened_at.replace(tzinfo=timezone.utc)
                 if getattr(opened_at, "tzinfo", None) is None
                 else opened_at
             )
+        except Exception:  # noqa: BLE001 — unknown opened_at shape; keep pre-#577 anchor
+            return opened_at
+
+        try:
             grace_floor = opened_at_utc - timedelta(seconds=_EXIT_FILL_ANCHOR_GRACE_S)
             row = self._lookup_broker_entry_fill_time(
                 account, base_symbol, position_qty, opened_at_utc,
             )
 
             anchor = grace_floor
+            anchor_source = "grace_floor"
             if (
                 entry_price is not None
                 and row is not None
@@ -6405,13 +6440,21 @@ class StrategyExecutor:
                             if getattr(nt_time, "tzinfo", None) is None
                             else nt_time
                         )
+                        anchor_source = "entry_fill"
+            # #577 review SFH LOW-3: record which anchor each close used so the
+            # next P&L incident triage reads it from the journal instead of
+            # reconstructing the decision by hand.
+            log.info(
+                "exit_fill_anchor_resolved: strategy_id=%s source=%s anchor=%s",
+                getattr(strategy, "id", None), anchor_source, anchor.isoformat(),
+            )
             return anchor
         except Exception as e:  # noqa: BLE001 — exit anchor must never break a close
             log.warning(
                 "exit_fill_anchor_compute_error: strategy_id=%s error=%s — using opened_at anchor (#577)",
                 getattr(strategy, "id", None), str(e), exc_info=True,
             )
-            return opened_at
+            return opened_at_utc
 
     def _resolve_exit_fill_price(
         self, strategy: "LiveStrategy", passed_exit_price: float, position_qty: int,
@@ -6677,11 +6720,14 @@ class StrategyExecutor:
         # detector (|move|=0); once the real fill is booked the detector evaluates the
         # true move — do NOT change the detector here (#570 owns v2).
         try:
+            _suspect_tick = float(getattr(strategy, "tick_size", 0) or 0)
+            # Falsy tick_size must not silently disable the alarm (#577 review SFH
+            # LOW-4): fall back to an exact-equality epsilon.
+            _suspect_eps = _suspect_tick / 2.0 if _suspect_tick > 0 else 1e-9
             if (
                 exit_source == "passed"
-                and strategy.tick_size
                 and quantity != 0
-                and abs(exit_price - entry_price) < strategy.tick_size / 2.0
+                and abs(exit_price - entry_price) < _suspect_eps
             ):
                 log.warning(
                     "🚨 exit_equals_entry_suspect: strategy_id=%d pos_id=%d entry=%.4f "
@@ -6689,8 +6735,14 @@ class StrategyExecutor:
                     "exit fill may be missing/late in nt_executions (#577). P&L 0.0 is SUSPECT.",
                     strategy.id, pos.id, entry_price,
                 )
-        except Exception:  # noqa: BLE001 — observe-only diagnostic must never break a close
-            pass
+        except Exception as _diag_e:  # noqa: BLE001 — observe-only diagnostic must never break a close
+            # Never-empty (#577 review SFH HIGH-2): this WARNING is the only signal
+            # for the fabricated-flat class — a broken alarm must itself be loud,
+            # or the system silently regresses to the pre-#577 dark state.
+            log.warning(
+                "exit_equals_entry_suspect_check_failed: strategy_id=%s error=%s (#577)",
+                getattr(strategy, "id", None), str(_diag_e),
+            )
 
         realized_pnl = (exit_price - entry_price) * quantity * strategy.point_value
 

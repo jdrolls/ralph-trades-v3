@@ -16,9 +16,10 @@ def _executor():
     return StrategyExecutor.__new__(StrategyExecutor)
 
 
-def _patched_db(fetchone_return):
+def _patched_db_rows(fetchall_return):
+    """get_db() replacement whose db.execute().fetchall() returns the given list."""
     db = MagicMock()
-    db.execute.return_value.fetchone.return_value = fetchone_return
+    db.execute.return_value.fetchall.return_value = fetchall_return
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
@@ -90,12 +91,15 @@ def test_close_position_4222_end_to_end_books_real_fill():
         assert not_before == entry_time
         return 4167.3
 
+    # Pass the FABRICATED exit==entry bar price (the actual 4222 incident shape),
+    # NOT the broker fill — under a revert the close books 4134.3 / rpnl 0.0 and
+    # this test fails (pr-test Gap 1: passed-price must not alias the broker fill).
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_lookup_broker_entry_fill_time", return_value=entry_row), \
          patch.object(ex, "_lookup_broker_exit_fill_price", side_effect=exit_lookup), \
          patch.object(ex, "_record_rejection_event"), \
          patch.object(ex, "_save_strategy_state"):
-        ex._close_position(strat, 4167.3)
+        ex._close_position(strat, 4134.3)
 
     update_calls = [c for c in db.execute.call_args_list if "rpnl" in (c.args[1] if len(c.args) > 1 else {})]
     assert update_calls, "expected an UPDATE live_positions call with rpnl params"
@@ -178,7 +182,10 @@ def test_anchor_failsafe_returns_opened_at_on_error():
             opened_at=opened_at, entry_price=4134.3,
         )
 
-    assert anchor is opened_at
+    # Error fallback = the pre-#577 opened_at anchor, normalized to aware UTC
+    # (SFH LOW-1: a naive fallback was safe only by consumer courtesy).
+    assert anchor == opened_at.replace(tzinfo=timezone.utc)
+    assert anchor.tzinfo is not None
 
 
 def test_exit_equals_entry_from_passed_source_warns(caplog):
@@ -271,3 +278,157 @@ def test_entry_fill_time_lookup_guards():
     with patch("src.live.executor.get_db") as get_db:
         assert ex._lookup_broker_entry_fill_time("SimRalph-1", "GC", 1, None) is None
         get_db.assert_not_called()
+
+
+def test_entry_fill_time_lookup_body_long_side_and_window():
+    """pr-test Gap 2: execute the lookup BODY — SQL params (side mapping, 15s/+5s
+    window bounds), DESC pick, and the returned row passthrough."""
+    ex = _executor()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
+    fill_time = datetime(2026, 6, 11, 19, 1, 7, 480203, tzinfo=timezone.utc)
+    row = SimpleNamespace(price=4134.3, nt_time=fill_time)
+    cm, db = _patched_db_rows([row])
+
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_entry_fill_time("SimRalph-5", "GC", 1, opened_at)
+
+    assert out is row  # aware nt_time passes through unwrapped
+    params = db.execute.call_args.args[1]
+    assert params["side"] == "Long"          # qty=+1 entry side
+    assert params["account"] == "SimRalph-5"
+    assert params["instr_like"] == "GC%"
+    assert params["start_t"] == opened_at - timedelta(seconds=15.0)
+    assert params["end_t"] == opened_at + timedelta(seconds=5)
+
+
+def test_entry_fill_time_lookup_short_side_mapping():
+    ex = _executor()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
+    cm, db = _patched_db_rows([])
+
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_entry_fill_time("SimRalph-5", "GC", -1, opened_at)
+
+    assert out is None  # no rows -> None
+    assert db.execute.call_args.args[1]["side"] == "Short"  # qty=-1 entry side
+
+
+def test_entry_fill_time_lookup_normalizes_naive_nt_time():
+    """A naive nt_time row (driver/schema drift shape) is normalized to aware UTC
+    before being returned — the #473 swallowed-TypeError class."""
+    ex = _executor()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
+    naive_fill = datetime(2026, 6, 11, 19, 1, 7, 480203)  # NO tzinfo
+    cm, _db = _patched_db_rows([SimpleNamespace(price=4134.3, nt_time=naive_fill)])
+
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_entry_fill_time("SimRalph-5", "GC", 1, opened_at)
+
+    assert out is not None
+    assert out.nt_time.tzinfo is not None
+    assert out.nt_time == naive_fill.replace(tzinfo=timezone.utc)
+    assert out.price == 4134.3
+
+
+def test_entry_fill_time_lookup_ambiguous_candidates_returns_none():
+    """#577 review (Forge HIGH-1/MED): two entry-side fills in the window (fast
+    same-side re-entry, or a multi-row partial entry) -> ambiguous -> None, so the
+    anchor falls back to the safe grace floor instead of guessing between fills."""
+    ex = _executor()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
+    r1 = SimpleNamespace(price=4134.3, nt_time=opened_at - timedelta(seconds=1))
+    r2 = SimpleNamespace(price=4134.3, nt_time=opened_at - timedelta(seconds=9))
+    cm, _db = _patched_db_rows([r1, r2])
+
+    with patch("src.live.executor.get_db", return_value=cm):
+        out = ex._lookup_broker_entry_fill_time("SimRalph-5", "GC", 1, opened_at)
+
+    assert out is None
+
+
+def test_entry_fill_time_lookup_error_warns_not_debug(caplog):
+    """#577 review (SFH HIGH-1): the lookup's broad-except swallow must surface at
+    WARNING — the live executor runs at INFO, so a debug-only swallow silently
+    degrades every close's anchor fleet-wide."""
+    ex = _executor()
+    opened_at = datetime(2026, 6, 11, 19, 1, 8, 489160, tzinfo=timezone.utc)
+
+    caplog.set_level(logging.WARNING)
+    with patch("src.live.executor.get_db", side_effect=RuntimeError("pool exhausted")):
+        out = ex._lookup_broker_entry_fill_time("SimRalph-5", "GC", 1, opened_at)
+
+    assert out is None
+    assert "broker_entry_fill_time_lookup_error" in caplog.text
+
+
+def test_exit_equals_entry_broker_source_does_not_warn(caplog):
+    """pr-test Gap 3: a broker-sourced genuine flat scratch (exit fill == entry
+    fill — legal) must NOT fire the suspect alarm; the gate is exit_source ==
+    'passed', not the price delta alone."""
+    ex = _executor()
+    strat = _gold_strategy()
+    pos = SimpleNamespace(
+        id=4222, quantity=1, avg_entry_price=4134.3,
+        opened_at=datetime(2026, 6, 11, 19, 1, 8, 489160),
+    )
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = pos
+    db.execute.return_value.rowcount = 1
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+
+    caplog.set_level(logging.WARNING)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4134.3, "broker")), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 4134.3)
+
+    assert "exit_equals_entry_suspect" not in caplog.text
+
+
+def test_suspect_check_failure_is_loud(caplog):
+    """#577 review (SFH HIGH-2): if the suspect-check itself raises, the failure
+    must be logged at WARNING — a dark alarm regresses to the pre-#577 state."""
+    ex = _executor()
+
+    # tick_size raises ONLY on its first access, which is the diagnostic's
+    # getattr (resolve is patched out, and nothing earlier in _close_position
+    # touches tick_size); later #564 accesses get a normal value.
+    class _BoomStrategy:
+        id = 577
+        broker_account_name = "SimRalph-1"
+        live_instrument_id = "GC.v.0"
+        instrument_id = "GC.v.0"
+        parameters = {"sl_ticks": 400, "tp_ticks": 400}
+        point_value = 100.0
+        daily_pnl = 0.0
+        total_pnl = 0.0
+        _tick_calls = 0
+
+        @property
+        def tick_size(self):
+            type(self)._tick_calls += 1
+            if type(self)._tick_calls == 1:
+                raise RuntimeError("tick_size exploded")
+            return 0.1
+
+    boom = _BoomStrategy()
+    pos = SimpleNamespace(
+        id=4222, quantity=1, avg_entry_price=4134.3,
+        opened_at=datetime(2026, 6, 11, 19, 1, 8, 489160),
+    )
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = pos
+    db.execute.return_value.rowcount = 1
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+
+    caplog.set_level(logging.WARNING)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4134.3, "passed")), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(boom, 4134.3)  # must not raise
+
+    assert "exit_equals_entry_suspect_check_failed" in caplog.text
