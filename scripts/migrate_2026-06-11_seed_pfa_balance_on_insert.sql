@@ -61,12 +61,15 @@ BEGIN
     -- account UNMEASURABLE and the #550b risk gate soft-blocks every entry.
     IF NEW.current_balance IS NULL THEN
         NEW.current_balance := NEW.account_size;
-        -- The seed is fresh truth at creation time; stamping it keeps the
-        -- #553 staleness alarm armed (it fires later if the refresh job
-        -- never covers this account) instead of the unloaded soft-block.
-        IF NEW.balance_updated_at IS NULL THEN
-            NEW.balance_updated_at := NOW();
-        END IF;
+    END IF;
+
+    -- balance_updated_at tracks when current_balance was last written; the
+    -- INSERT writes it (seeded or caller-provided), so stamp when omitted.
+    -- The stamp is fresh truth at creation time and keeps the #553 staleness
+    -- alarm armed (it fires later if the refresh job never covers this
+    -- account) instead of the unloaded soft-block.
+    IF NEW.balance_updated_at IS NULL THEN
+        NEW.balance_updated_at := NOW();
     END IF;
 
     IF NEW.high_water_mark IS NULL THEN

@@ -1164,9 +1164,23 @@ class TestUnloadedPersistentTelegram:
     (76 blocks). The escalation must also page via Telegram — fire-and-forget,
     one-shot per seat per gap, and NEVER able to break the risk gate."""
 
+    @staticmethod
+    def _mod():
+        """Return the REAL src.live.risk module, healing sibling sys.modules
+        pollution: test_bar_export_alert.py stubs src.live.risk as a MagicMock
+        (sys.modules.setdefault) when it is collected first, which turns every
+        call in this file into a silent MagicMock no-op. risk.py is
+        dependency-light (its src.config import is lazy inside __init__), so
+        re-importing the real module here is safe under the sibling's stubs."""
+        import importlib
+        mod = sys.modules.get("src.live.risk")
+        if mod is None or isinstance(mod, MagicMock):
+            sys.modules.pop("src.live.risk", None)
+            mod = importlib.import_module("src.live.risk")
+        return mod
+
     def _rm(self, faithful: bool = False):
-        from src.live.risk import RiskManager as _RM
-        rm = _RM()
+        rm = self._mod().RiskManager()
         rm._backtest_faithful = faithful
         return rm
 
@@ -1188,7 +1202,7 @@ class TestUnloadedPersistentTelegram:
     def test_persistent_escalation_sends_telegram_once(self, monkeypatch):
         # The Telegram send fires exactly once per gap, alongside the one-shot
         # journal ERROR — repeated unmeasurable cycles must not re-page.
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         calls: list[tuple[int, float]] = []
         monkeypatch.setattr(
             risk_mod, "_send_unloaded_persistent_telegram",
@@ -1205,7 +1219,7 @@ class TestUnloadedPersistentTelegram:
 
     def test_pre_escalation_warning_does_not_page(self, monkeypatch):
         # Below the 900s threshold the recurring WARNING is journal-only.
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         calls: list[tuple[int, float]] = []
         monkeypatch.setattr(
             risk_mod, "_send_unloaded_persistent_telegram",
@@ -1220,7 +1234,7 @@ class TestUnloadedPersistentTelegram:
     def test_post_body_sends_with_alarm_token(self, monkeypatch):
         # Sync body: posts to the Telegram API with the greppable alarm token,
         # token/chat from pydantic settings (NOT os.environ).
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         posted: dict = {}
 
         class _FakeRequests:
@@ -1245,7 +1259,7 @@ class TestUnloadedPersistentTelegram:
 
     def test_post_body_logs_non_200(self, monkeypatch, caplog):
         # feedback_curl_silent_telegram_failure: a non-200 must be surfaced.
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         caplog.set_level(logging.WARNING, logger="src.live.risk")
 
         class _FakeRequests:
@@ -1263,7 +1277,7 @@ class TestUnloadedPersistentTelegram:
 
     def test_post_body_never_raises(self, monkeypatch, caplog):
         # A Telegram failure can NEVER break the risk gate.
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         caplog.set_level(logging.WARNING, logger="src.live.risk")
 
         class _FakeRequests:
@@ -1280,7 +1294,7 @@ class TestUnloadedPersistentTelegram:
         assert "telegram_send_exception" in caplog.text
 
     def test_post_body_skips_when_unconfigured(self, monkeypatch):
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         posted: list = []
 
         class _FakeRequests:
@@ -1301,7 +1315,7 @@ class TestUnloadedPersistentTelegram:
         # The wrapper must actually run the POST (on a daemon thread, so the
         # event loop is never blocked).
         import threading as _threading
-        import src.live.risk as risk_mod
+        risk_mod = self._mod()
         done = _threading.Event()
 
         class _FakeRequests:
