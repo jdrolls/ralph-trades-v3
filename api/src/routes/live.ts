@@ -12,6 +12,7 @@ import { authMiddleware } from '../middleware/auth';
 import {
   computeDrawdownRemaining,
   computeDrawdownConsumedPct,
+  deriveSeatLimits,
 } from '../lib/firm-rules';
 
 // Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
@@ -29,6 +30,20 @@ router.use('*', authMiddleware);
 const HAS_MINI_INSTRUMENTS = new Set([
   'ES.v.0', 'NQ.v.0', 'YM.v.0', 'RTY.v.0', 'CL.v.0', 'NG.v.0', 'GC.v.0', 'SI.v.0',
 ]);
+
+type EnableLiveStrategyBody = {
+  sim_account_id?: number;
+  contract_size?: number;
+  max_positions?: number | null;
+  daily_loss_limit?: number | null;
+  max_drawdown?: number | null;
+};
+
+type SeatFirmLimitsRow = {
+  firm: string | null;
+  account_size: number | null;
+  apex_trail_type: string | null;
+};
 
 router.get('/api/live/status', async (c) => {
   const strategies = await sql`
@@ -300,8 +315,8 @@ router.get('/api/live/winners/:winnerId/score-history', async (c) => {
 // V4.0.4: Instruments that have tradeable mini equivalents (10:1 ratio)
 router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   const winnerId = c.req.param('winnerId');
-  const body = await c.req.json();
-  const { sim_account_id, contract_size = 1.0, max_positions = null, daily_loss_limit = null, max_drawdown = 2000 } = body;
+  const body = await c.req.json() as EnableLiveStrategyBody;
+  const { sim_account_id, contract_size = 1.0, max_positions = null } = body;
 
   if (!sim_account_id) {
     return c.json({ error: 'sim_account_id is required' }, 400);
@@ -343,13 +358,39 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
     }, 409);
   }
 
+  const bodyHasDailyLossLimit = 'daily_loss_limit' in body;
+  const bodyHasMaxDrawdown = 'max_drawdown' in body;
+  let resolvedDailyLossLimit = bodyHasDailyLossLimit ? body.daily_loss_limit ?? null : null;
+  let resolvedMaxDrawdown = bodyHasMaxDrawdown ? body.max_drawdown ?? null : null;
+
+  if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
+    const seatFirmRows = await sql<SeatFirmLimitsRow[]>`
+      SELECT firm, account_size, apex_trail_type
+      FROM prop_farm_accounts
+      WHERE sim_account_id = ${sim_account_id}
+      ORDER BY (status IN ('eval','eval_passed','pa_active')) DESC, id DESC
+      LIMIT 1
+    `;
+    const seatFirm = seatFirmRows[0] ?? null;
+    const derivedLimits = seatFirm === null
+      ? { dailyLossLimit: null, maxDrawdown: null }
+      : deriveSeatLimits(seatFirm.firm, seatFirm.account_size, seatFirm.apex_trail_type);
+
+    if (!bodyHasDailyLossLimit) {
+      resolvedDailyLossLimit = derivedLimits.dailyLossLimit;
+    }
+    if (!bodyHasMaxDrawdown) {
+      resolvedMaxDrawdown = derivedLimits.maxDrawdown;
+    }
+  }
+
   // Create or update live_strategy
   const result = await sql`
     INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, contract_size, max_positions, daily_loss_limit, max_drawdown)
-    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${daily_loss_limit}, ${max_drawdown})
+    VALUES (${winnerId}, ${sim_account_id}, TRUE, ${contract_size}, ${max_positions}, ${resolvedDailyLossLimit}, ${resolvedMaxDrawdown})
     ON CONFLICT (winner_id, sim_account_id) DO UPDATE SET
       is_enabled = TRUE, contract_size = ${contract_size}, max_positions = ${max_positions},
-      daily_loss_limit = ${daily_loss_limit}, max_drawdown = ${max_drawdown}, updated_at = NOW()
+      daily_loss_limit = ${resolvedDailyLossLimit}, max_drawdown = ${resolvedMaxDrawdown}, updated_at = NOW()
     RETURNING *
   `;
 
