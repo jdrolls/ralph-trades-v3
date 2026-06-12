@@ -384,6 +384,54 @@ def send_telegram(message: str, no_telegram: bool) -> None:
         logger.warning("Telegram send failed: %s", exc)
 
 
+def seed_null_balance(session, row: dict, skip_reason: str, args: argparse.Namespace) -> Decimal:
+    """#576 backstop: a non-terminal account with NULL current_balance and no
+    usable NT snapshot is UNMEASURABLE — the #550b real-account breaker
+    (engine/src/live/risk.py) soft-blocks every entry on its live seats until a
+    balance loads. Seat 278 (APEX2573690000057, created with NULL balance and
+    zero nt_account_snapshots rows) sat out its entire first session, 2026-06-11.
+
+    A new account's starting balance is account_size by definition, so seed it
+    instead of skipping. The BEFORE INSERT trigger
+    (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) covers new rows
+    at creation; this covers pre-trigger rows and any later path that nulls the
+    balance. The Telegram is 🚨-escalated and DISTINCT from the routine
+    [SKIP-STALE] noise — the missing NT snapshot still needs an operator (NT is
+    not publishing AccountItem for this account).
+
+    UPDATE_QUERY also stamps balance_updated_at=NOW() and raises
+    high_water_mark via GREATEST, so the seeded row is fully measurable.
+    """
+    account_id = row["id"]
+    account_name = row["account_name"]
+    firm = row["firm"]
+    seed_balance = to_decimal(row["account_size"])
+
+    if args.dry_run:
+        logger.warning(
+            "[DRY-SEED-NULL-BALANCE] #%s %s (%s): would seed current_balance=%s (%s)",
+            account_id, account_name, firm, format_money(seed_balance), skip_reason,
+        )
+    else:
+        update_balance_in_db(session, account_id, seed_balance)
+        logger.warning(
+            "[SEED-NULL-BALANCE] #%s %s (%s): current_balance was NULL with %s — "
+            "seeded to account_size %s",
+            account_id, account_name, firm, skip_reason, format_money(seed_balance),
+        )
+
+    prefix = "🧪 DRY-RUN " if args.dry_run else ""
+    send_telegram(
+        f"{prefix}🚨 Prop balance: {account_name} ({firm}) had NULL balance and "
+        f"{skip_reason} — SEEDED current_balance to account_size "
+        f"{format_money(seed_balance)} so the risk gate can measure it (#576). "
+        f"NT snapshot feed has no usable data for this account — check NT "
+        f"AccountItem publishing.",
+        args.no_telegram,
+    )
+    return seed_balance
+
+
 def fetch_accounts(session) -> list[dict]:
     result = session.execute(ACCOUNTS_QUERY)
     return [dict(row._mapping) for row in result.fetchall()]
@@ -491,6 +539,7 @@ def main() -> int:
     )
 
     updated = 0
+    seeded = 0  # #576: NULL-balance rows seeded to account_size
     skipped = 0
     blown = 0
     refused_open = 0
@@ -529,7 +578,6 @@ def main() -> int:
                     snap_observed = row["snap_observed_at"]
                     fresh, age_s = snapshot_is_fresh(snap_observed, now_utc)
                     if not fresh:
-                        skipped += 1
                         if snap_observed is None:
                             reason = "no NT snapshot found"
                         else:
@@ -542,6 +590,14 @@ def main() -> int:
                                 f"> window={fresh_window}s "
                                 f"(observed_at={obs_iso})"
                             )
+                        if row["current_balance"] is None:
+                            # #576: NULL balance + no usable snapshot = the seat is
+                            # unmeasurable and soft-blocked all day. Seed instead
+                            # of skip (see seed_null_balance docstring).
+                            seed_null_balance(session, row, reason, args)
+                            seeded += 1
+                            continue
+                        skipped += 1
                         logger.warning(
                             "[SKIP-STALE] #%s %s (%s): %s",
                             account_id, account_name, firm, reason,
@@ -618,7 +674,7 @@ def main() -> int:
                     continue
 
             # Commit the batch only if we actually wrote anything.
-            if not args.dry_run and (updated > 0 or blown > 0):
+            if not args.dry_run and (updated > 0 or blown > 0 or seeded > 0):
                 session.commit()
     except Exception as exc:
         logger.exception("Fatal error during prop balance update: %s", exc)
@@ -629,12 +685,12 @@ def main() -> int:
         return 1
 
     logger.info(
-        "Done: %d updated, %d blown, %d refused-open, %d skipped, %d errors%s",
-        updated, blown, refused_open, skipped, errors,
+        "Done: %d updated, %d seeded, %d blown, %d refused-open, %d skipped, %d errors%s",
+        updated, seeded, blown, refused_open, skipped, errors,
         " (dry-run)" if args.dry_run else "",
     )
 
-    if errors == 0 and (updated > 0 or blown > 0):
+    if errors == 0 and (updated > 0 or blown > 0 or seeded > 0):
         if deltas:
             largest_pos = max(deltas)
             largest_neg = min(deltas)
@@ -646,6 +702,8 @@ def main() -> int:
             f"{prefix} Prop balances: {updated} updated, {blown} auto-blown "
             f"(largest delta: +{format_money(largest_pos)} / {format_money(largest_neg)})"
         )
+        if seeded:
+            summary += f"\nSeeded (NULL balance, #576): {seeded}"
         if skipped:
             summary += f"\nSkipped: {skipped}"
         if refused_open:

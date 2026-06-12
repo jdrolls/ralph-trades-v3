@@ -75,16 +75,28 @@ If the assigned strategy's instrument is NOT enabled, request enablement BEFORE 
 ```sql
 INSERT INTO prop_farm_accounts (
   account_name, firm, account_size, sim_account_id, status,
-  drawdown_type, eval_cost, instrument, strategy_type, notes, created_at
+  drawdown_type, eval_cost, instrument, strategy_type, notes, created_at,
+  current_balance, high_water_mark
 ) VALUES (
   'BX103090-04', 'bulenox', 50000, 32, 'eval',
-  'static', 39.50, 'PL', 'orb',
+  'trailing', 39.50, 'PL', 'orb',
   'Quantum Phoenix (PL.v.0 orb 5m 2x). Copy-trades from SimCT-Bulenox-1.',
-  NOW()
+  NOW(),
+  50000, 50000  -- #576: starting balance = account_size; NEVER leave NULL
 );
 ```
 
 The `notes` column is the source of truth for "what strategy is supposed to be running" — keep it current when strategies are swapped.
+
+**Always seed `current_balance` and `high_water_mark` to `account_size` (#576).** A
+NULL `current_balance` makes the account unmeasurable: the #550b real-account risk
+gate (`engine/src/live/risk.py`) soft-blocks every entry on the account's live seats
+until a balance loads, and the balance updater can't populate it until NT publishes
+`nt_account_snapshots` rows for the new account (which often lags the first session).
+Seat 278 (APEX2573690000057) sat out its entire first day this way on 2026-06-11.
+The DB `BEFORE INSERT` trigger (`scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql`)
+now auto-seeds these when omitted, but be explicit anyway. (`drawdown_type` must be
+`'trailing'` or `'eod'` — the live CHECK constraint rejects other values.)
 
 ### 7. Verify the wiring end-to-end
 

@@ -13,11 +13,68 @@ Risk management exists to:
 """
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Optional
 
 log = logging.getLogger(__name__)
+
+
+def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
+    """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
+    escalation. Follows the engine's existing sync send_telegram pattern
+    (engine/src/jobs/eval_threshold_monitor.py / scripts/update_prop_farm_balances.py):
+    requests.post with explicit non-200 logging (feedback_curl_silent_telegram_failure)
+    and a broad except → warning so a Telegram failure can NEVER break the risk gate.
+    Token/chat come from pydantic settings — os.environ is NOT populated from .env in
+    this process (see __init__ note on ralph_live_backtest_faithful)."""
+    try:
+        import requests
+        from src.config import get_settings
+
+        settings = get_settings()
+        token = getattr(settings, "telegram_bot_token", "")
+        chat_id = getattr(settings, "telegram_chat_id", "")
+        if not token or not chat_id:
+            log.info("telegram_skipped: telegram_bot_token/telegram_chat_id not configured")
+            return
+        msg = (
+            f"\U0001f6a8 Ralph risk gate: strategy_id={strategy_id} real account balance "
+            f"NEVER loaded for {unmeasurable_for:.0f}s — seat soft-blocked the whole gap "
+            f"(max_drawdown_real_balance_unloaded_persistent). Check the balance-refresh "
+            f"pipeline / prop_farm_accounts.current_balance. (#576)"
+        )
+        resp = requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={"chat_id": chat_id, "text": msg},
+            timeout=10,
+        )
+        if getattr(resp, "status_code", None) != 200:
+            log.warning(
+                "telegram_send_non_200: status=%s body=%s",
+                getattr(resp, "status_code", "?"),
+                str(getattr(resp, "text", ""))[:200],
+            )
+    except Exception as exc:
+        log.warning("telegram_send_exception: %s", exc)
+
+
+def _send_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
+    """#576 ask 3: fire-and-forget wrapper. can_trade() is sync code running ON the
+    executor's event loop, so a blocking 10s HTTP call would stall every strategy's
+    tick — the POST runs on a daemon thread instead. One-shot per seat per gap
+    (gated by _unloaded_balance_escalated at the call site), so thread volume is
+    bounded. Never raises."""
+    try:
+        threading.Thread(
+            target=_post_unloaded_persistent_telegram,
+            args=(strategy_id, unmeasurable_for),
+            name=f"tg-unloaded-{strategy_id}",
+            daemon=True,
+        ).start()
+    except Exception as exc:
+        log.warning("telegram_thread_spawn_failed: %s", exc)
 
 
 @dataclass
@@ -387,6 +444,9 @@ class RiskManager:
                     strategy_id, now - first, mdd_display,
                 )
                 self._unloaded_balance_escalated.add(strategy_id)
+                # #576 ask 3: page the operator — on 2026-06-11 this alarm reached
+                # only the journal and seat 278 stayed dark all session (76 blocks).
+                _send_unloaded_persistent_telegram(strategy_id, now - first)
             else:
                 last = self._last_unloaded_balance_log.get(strategy_id, 0)
                 if now - last >= 300:  # Log at most once per 5 minutes

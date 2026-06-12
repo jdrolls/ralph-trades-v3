@@ -89,6 +89,16 @@ router.post('/api/prop-farm/accounts', async (c) => {
       ? overrideProfitTarget
       : getProfitTargetAmount(firm, Number(account_size));
 
+  // Issue #576: never create an account with NULL current_balance — an
+  // unmeasurable account makes the #550b risk gate (engine/src/live/risk.py)
+  // soft-block EVERY entry on its live seats until a balance loads (seat 278
+  // sat out its entire first session, 2026-06-11). A new account starts at
+  // account_size by definition. The DB BEFORE INSERT trigger
+  // (scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql) backstops all
+  // insert paths (and fills high_water_mark / balance_updated_at); this keeps
+  // the API layer explicit.
+  const seededBalance = current_balance ?? account_size;
+
   const result = await sql`
     INSERT INTO prop_farm_accounts (
       firm, account_name, account_size, drawdown_type, winner_id,
@@ -98,7 +108,7 @@ router.post('/api/prop-farm/accounts', async (c) => {
     ) VALUES (
       ${firm}, ${account_name || null}, ${account_size}, ${drawdown_type || null}, ${winner_id || null},
       ${sim_account_id || null}, ${strategy_type || null}, ${instrument || null}, ${status},
-      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${current_balance || null}, ${notes || null},
+      ${eval_cost || null}, ${activation_cost || null}, ${eval_start_date || null}, ${seededBalance}, ${notes || null},
       ${profitTargetAmount}
     )
     RETURNING *

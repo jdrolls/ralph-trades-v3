@@ -1,0 +1,131 @@
+-- Issue #576 — Live seat 278 (CL) blocked ALL session: new prop_farm_accounts row
+-- created with NULL balance, balance-refresh never populated it.
+--
+-- ROOT CAUSE (journal + DB confirmed 2026-06-11):
+--   * prop_farm_accounts row 30 (APEX2573690000057) was created 02:47 UTC via the
+--     manual seat-deploy SQL (docs/prop-farming/14-NEW-ACCOUNT-CHECKLIST.md template,
+--     which omits current_balance/high_water_mark) → NULL balance.
+--   * The balance updater (scripts/update_prop_farm_balances.py) keys on
+--     nt_account_snapshots by account_name; NT published ZERO snapshots for the new
+--     account, so both runs (13:20, 20:05 UTC) logged
+--     "[SKIP-STALE] #30 ... no NT snapshot found" and left the NULL in place.
+--   * The #550b real-account breaker (engine/src/live/risk.py) correctly fail-safed
+--     to soft-block (max_drawdown_real_balance_unloaded, 76 blocks) — the seat sat
+--     out its entire first session.
+--
+-- WHAT THIS DOES (additive, idempotent, self-verifying):
+--   1. BEFORE INSERT trigger on prop_farm_accounts: a new row's starting balance is
+--      known by definition (account_size), so NULL is never the right initial state.
+--        current_balance    IS NULL → account_size
+--        high_water_mark    IS NULL → GREATEST(current_balance, account_size)
+--        balance_updated_at IS NULL → NOW()   (the seed IS a fresh truth: a new
+--                                              eval account starts at account_size)
+--      A trigger (not a column DEFAULT) because a DEFAULT cannot reference another
+--      column (account_size). BEFORE INSERT covers EVERY creation path — manual SQL
+--      (row 30's path), the API insert (api/src/routes/prop-farm.ts), and any script.
+--   2. One-time backfill of existing non-terminal NULL-balance rows (0 rows at
+--      authoring time — row 30 was operator-seeded 2026-06-12 02:44 UTC — so this is
+--      a no-op safety net for re-application).
+--
+-- SAFETY POSTURE:
+--   * INSERT-only trigger — UPDATEs are untouched, so the balance updater's writes,
+--     auto-blown flips, and operator UPDATEs behave exactly as before.
+--   * Caller-provided values always win (only NULLs are filled).
+--   * account_size is NOT NULL (schema) — the seed can never produce NULL.
+--   * high_water_mark uses GREATEST(current_balance, account_size): importing a
+--     mid-life account (balance < start) still floors HWM at account start, which
+--     is the loosest correct HWM (matches update_prop_farm_balances.py semantics).
+--   * Coexists with prop_farm_accounts_block_bench_master (independent columns;
+--     both BEFORE INSERT, alphabetical firing order, no interaction).
+--
+-- Idempotent — CREATE OR REPLACE FUNCTION + DROP TRIGGER IF EXISTS.
+-- Self-verifying — final DO block RAISEs if the trigger is not installed.
+--
+-- NOT auto-applied by the PR that lands it. Apply on dora deliberately:
+--   cat scripts/migrate_2026-06-11_seed_pfa_balance_on_insert.sql \
+--     | ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f -"
+
+\set ON_ERROR_STOP on
+
+BEGIN;
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- 1. Seed function + BEFORE INSERT trigger
+-- ─────────────────────────────────────────────────────────────────────────
+
+CREATE OR REPLACE FUNCTION seed_prop_farm_account_balance()
+RETURNS trigger AS $$
+BEGIN
+    -- #576: a freshly-created account's starting balance is account_size by
+    -- definition. NULL current_balance on an enabled live seat makes the
+    -- account UNMEASURABLE and the #550b risk gate soft-blocks every entry.
+    IF NEW.current_balance IS NULL THEN
+        NEW.current_balance := NEW.account_size;
+        -- The seed is fresh truth at creation time; stamping it keeps the
+        -- #553 staleness alarm armed (it fires later if the refresh job
+        -- never covers this account) instead of the unloaded soft-block.
+        IF NEW.balance_updated_at IS NULL THEN
+            NEW.balance_updated_at := NOW();
+        END IF;
+    END IF;
+
+    IF NEW.high_water_mark IS NULL THEN
+        -- Floor at account_size: even a mid-life import (balance < start)
+        -- peaked at least at its starting balance.
+        NEW.high_water_mark := GREATEST(NEW.current_balance, NEW.account_size);
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS prop_farm_accounts_seed_balance ON prop_farm_accounts;
+CREATE TRIGGER prop_farm_accounts_seed_balance
+    BEFORE INSERT ON prop_farm_accounts
+    FOR EACH ROW
+    EXECUTE FUNCTION seed_prop_farm_account_balance();
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- 2. Backfill existing non-terminal NULL-balance rows (expected 0 rows;
+--    no-op safety net mirroring the trigger semantics)
+-- ─────────────────────────────────────────────────────────────────────────
+
+UPDATE prop_farm_accounts
+   SET current_balance    = account_size,
+       high_water_mark    = GREATEST(COALESCE(high_water_mark, 0), account_size),
+       balance_updated_at = COALESCE(balance_updated_at, NOW()),
+       updated_at         = NOW()
+ WHERE current_balance IS NULL
+   AND status NOT IN ('blown', 'closed', 'payout_received');
+
+-- ─────────────────────────────────────────────────────────────────────────
+-- 3. Self-verify — abort LOUD if the trigger is not installed
+-- ─────────────────────────────────────────────────────────────────────────
+
+DO $$
+DECLARE
+    trig_count integer;
+    null_rows  integer;
+BEGIN
+    SELECT COUNT(*) INTO trig_count
+      FROM pg_trigger
+     WHERE tgrelid = 'prop_farm_accounts'::regclass
+       AND tgname  = 'prop_farm_accounts_seed_balance'
+       AND NOT tgisinternal;
+    IF trig_count <> 1 THEN
+        RAISE EXCEPTION 'SELF-VERIFY FAILED: prop_farm_accounts_seed_balance trigger not installed (count=%)', trig_count;
+    END IF;
+
+    SELECT COUNT(*) INTO null_rows
+      FROM prop_farm_accounts
+     WHERE current_balance IS NULL
+       AND status NOT IN ('blown', 'closed', 'payout_received');
+    IF null_rows <> 0 THEN
+        RAISE EXCEPTION 'SELF-VERIFY FAILED: % non-terminal rows still have NULL current_balance after backfill', null_rows;
+    END IF;
+
+    RAISE NOTICE 'SELF-VERIFY OK: seed trigger installed, 0 non-terminal NULL-balance rows';
+END;
+$$;
+
+COMMIT;

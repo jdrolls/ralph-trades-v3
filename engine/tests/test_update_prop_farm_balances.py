@@ -391,3 +391,131 @@ def test_handle_breach_dry_run_does_not_write(upfb, monkeypatch):
     assert upfb.mark_account_blown.call_count == 0
     assert upfb.disable_strategy.call_count == 0
     assert any("DRY-RUN" in m and "ACCOUNT BLOWN" in m for m in sent)
+
+
+# ---------------------------------------------------------------------------
+# #576 — NULL-balance backstop: seed to account_size instead of skipping
+# ---------------------------------------------------------------------------
+
+def _seed_row(**overrides) -> dict:
+    row = {
+        "id": 30,
+        "account_name": "APEX2573690000057",
+        "firm": "apex",
+        "account_size": 50000,
+        "current_balance": None,
+        "high_water_mark": None,
+        "sim_account_id": 70,
+        "status": "eval",
+        "snap_observed_at": None,
+        "snap_cash_value": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_seed_null_balance_writes_account_size(upfb, monkeypatch):
+    session = MagicMock()
+    updates: list[tuple[int, Decimal]] = []
+    telegrams: list[str] = []
+    monkeypatch.setattr(
+        upfb, "update_balance_in_db",
+        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
+    )
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
+    args = SimpleNamespace(dry_run=False, no_telegram=False)
+
+    seeded = upfb.seed_null_balance(session, _seed_row(), "no NT snapshot found", args)
+
+    assert seeded == Decimal("50000")
+    assert updates == [(30, Decimal("50000"))]
+    # Distinct, escalated alert — NOT the routine [SKIP-STALE] noise.
+    assert len(telegrams) == 1
+    assert "🚨" in telegrams[0]
+    assert "SEEDED" in telegrams[0]
+    assert "#576" in telegrams[0]
+    assert "APEX2573690000057" in telegrams[0]
+    assert "no NT snapshot found" in telegrams[0]
+
+
+def test_seed_null_balance_dry_run_does_not_write(upfb, monkeypatch):
+    session = MagicMock()
+    updates: list = []
+    telegrams: list[str] = []
+    monkeypatch.setattr(
+        upfb, "update_balance_in_db",
+        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
+    )
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
+    args = SimpleNamespace(dry_run=True, no_telegram=False)
+
+    upfb.seed_null_balance(session, _seed_row(), "no NT snapshot found", args)
+
+    assert updates == []
+    assert len(telegrams) == 1
+    assert "DRY-RUN" in telegrams[0]
+
+
+def test_main_seeds_null_balance_row_and_commits(upfb, monkeypatch):
+    """End-to-end wiring through main(): the exact row-30 shape (NULL balance,
+    zero nt_account_snapshots rows) must be SEEDED + committed + 🚨-alerted —
+    not silently left NULL as on 2026-06-11."""
+    import contextlib
+
+    session = MagicMock()
+    telegrams: list[str] = []
+    updates: list[tuple[int, Decimal]] = []
+
+    @contextlib.contextmanager
+    def fake_get_db():
+        yield session
+
+    monkeypatch.setattr(upfb, "get_db", fake_get_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [_seed_row()])
+    monkeypatch.setattr(
+        upfb, "update_balance_in_db",
+        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
+    )
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
+    monkeypatch.setattr(sys, "argv", ["update_prop_farm_balances.py"])
+
+    rc = upfb.main()
+
+    assert rc == 0
+    assert updates == [(30, Decimal("50000"))]
+    session.commit.assert_called_once()
+    # Per-account escalation + run summary both surfaced.
+    assert any("SEEDED" in m and "🚨" in m for m in telegrams)
+    assert any("Seeded (NULL balance, #576): 1" in m for m in telegrams)
+
+
+def test_main_loaded_balance_stale_snapshot_still_skips(upfb, monkeypatch):
+    """A row with a LOADED balance and a stale/missing snapshot keeps the
+    pre-#576 skip behavior — the seed path is NULL-balance-only."""
+    import contextlib
+
+    session = MagicMock()
+    telegrams: list[str] = []
+    updates: list = []
+
+    @contextlib.contextmanager
+    def fake_get_db():
+        yield session
+
+    row = _seed_row(current_balance=Decimal("49500"))
+    monkeypatch.setattr(upfb, "get_db", fake_get_db)
+    monkeypatch.setattr(upfb, "fetch_accounts", lambda s: [row])
+    monkeypatch.setattr(
+        upfb, "update_balance_in_db",
+        lambda s, account_id, new_balance: updates.append((account_id, new_balance)),
+    )
+    monkeypatch.setattr(upfb, "send_telegram", lambda msg, no_tg: telegrams.append(msg))
+    monkeypatch.setattr(sys, "argv", ["update_prop_farm_balances.py"])
+
+    rc = upfb.main()
+
+    assert rc == 0
+    assert updates == []
+    session.commit.assert_not_called()
+    assert any("skipping" in m for m in telegrams)
+    assert not any("SEEDED" in m for m in telegrams)
