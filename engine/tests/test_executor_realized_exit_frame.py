@@ -235,17 +235,24 @@ def test_close_position_zero_row_update_skips_pnl_accumulation():
 
 def test_resolve_long_position_books_broker_and_anchors_opened_at():
     """LONG close (qty=+1) resolves via the broker fill, and the lookup is anchored
-    to the position's opened_at (#473 HIGH-2 per-close anchor)."""
+    to THIS position's real entry-fill time (#577 + #473 HIGH-2 anchor)."""
+    from datetime import datetime, timezone
     ex = _executor()
     strat = _gold_strategy(sl_ticks=63)
-    opened = object()  # opaque sentinel — only identity is asserted
-    with patch.object(ex, "_lookup_broker_exit_fill_price", return_value=4330.0) as lookup, \
+    opened = datetime(2026, 6, 11, 19, 1, 8, 489160)
+    anchor = datetime(2026, 6, 11, 19, 1, 7, 480203, tzinfo=timezone.utc)
+    entry_row = SimpleNamespace(price=4328.2, nt_time=anchor)
+    with patch.object(ex, "_lookup_broker_entry_fill_time", return_value=entry_row), \
+         patch.object(ex, "_lookup_broker_exit_fill_price", return_value=4330.0) as lookup, \
          patch.object(ex, "_record_rejection_event"):
-        price, source = ex._resolve_exit_fill_price(strat, 4355.0, 1, opened_at=opened)
+        price, source = ex._resolve_exit_fill_price(
+            strat, 4355.0, 1, opened_at=opened, entry_price=4328.2,
+        )
     assert (price, source) == (4330.0, "broker")
-    # qty=+1 passed through; opened_at forwarded as the not_before anchor.
+    # qty=+1 passed through; entry nt_time is forwarded as the not_before anchor.
     assert lookup.call_args.args[2] == 1
-    assert lookup.call_args.kwargs["not_before"] is opened
+    assert lookup.call_args.kwargs["not_before"] == anchor
+    assert lookup.call_args.kwargs["not_before"] <= opened.replace(tzinfo=timezone.utc)
 
 
 def test_resolve_books_broker_even_if_audit_raises():
