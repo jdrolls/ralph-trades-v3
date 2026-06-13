@@ -78,6 +78,7 @@ class _FakeDB:
 
 class _Args:
     window_days = xv.DEFAULT_WINDOW_DAYS
+    match_staleness_days = xv.DEFAULT_MATCH_STALENESS_DAYS
     min_matched = xv.DEFAULT_MIN_MATCHED
     t1_rate = xv.DEFAULT_T1_RATE_THRESHOLD
     min_regimes = xv.DEFAULT_MIN_REGIMES
@@ -116,6 +117,52 @@ def _session(day, pairs, bars, unmatched_bt=0, unmatched_live=0):
         "unmatched_bt": unmatched_bt,
         "unmatched_live": unmatched_live,
     }
+
+
+def _clean_pair_at(epoch, i=0):
+    return _pair(
+        "Buy", "Buy",
+        100.0 + i, 101.0 + i,
+        100.0 + i, 101.0 + i,
+        t_bt=epoch, t_live=epoch,
+    )
+
+
+def _bad_pair_at(epoch, i=0):
+    return _pair(
+        "Buy", "Buy",
+        100.0 + i, 101.0 + i,
+        100.0 + i, 106.0 + i,
+        t_bt=epoch, t_live=epoch,
+    )
+
+
+def _sessions_from_pairs(day0, pair_fn, count, start_epoch, per_day=5, unmatched_bt=0, unmatched_live=0):
+    sessions = []
+    for offset in range(0, count, per_day):
+        pairs = [
+            pair_fn(start_epoch + (offset + i) * 60, offset + i)
+            for i in range(min(per_day, count - offset))
+        ]
+        sessions.append(_session(
+            day0 + xv.timedelta(days=len(sessions)),
+            pairs,
+            [100.0, 100.2, 100.4],
+            unmatched_bt=unmatched_bt,
+            unmatched_live=unmatched_live,
+        ))
+    return sessions
+
+
+def _decide_from_acc(acc, min_sessions=3, staleness_days=None):
+    return xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], acc["regimes"],
+        acc["sessions"], acc["roll_intersected"], acc["pnl_gap"],
+        20, 0.90, 1, min_sessions,
+        acc["coverage"], 0.10,
+        acc["unmatched_live"], 0.50,
+        staleness_days,
+    )
 
 
 def test_known_good_replay_validates_t0_zero():
@@ -278,6 +325,157 @@ def test_cumulative_not_per_day():
     assert status == "execution_verified", reason
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# Rolling last-N matched verdict window (issue #589)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_rolling_slice_recent_20_pass_older_20_bad_do_not_block():
+    old_bad = _sessions_from_pairs(xv.date(2026, 1, 1), _bad_pair_at, 20, 1_767_225_600)
+    recent_clean = _sessions_from_pairs(xv.date(2026, 1, 10), _clean_pair_at, 20, 1_768_003_200)
+    acc = xv.accumulate_window(old_bad + recent_clean, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20
+    assert acc["t1"] == 20 and acc["t2"] == 0
+    assert status == "execution_verified", reason
+
+
+def test_self_heal_forward_bug_era_t2_falls_out_of_recent_slice():
+    bug_era = _sessions_from_pairs(xv.date(2026, 2, 1), _bad_pair_at, 20, 1_769_904_000)
+    healed = _sessions_from_pairs(xv.date(2026, 2, 20), _clean_pair_at, 20, 1_771_545_600)
+    acc = xv.accumulate_window(bug_era + healed, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["t0"] == 0
+    assert acc["t1"] == 20 and acc["t2"] == 0
+    assert status == "execution_verified", reason
+
+
+def test_self_heal_inverse_recent_degradation_fails():
+    early_clean = _sessions_from_pairs(xv.date(2026, 3, 1), _clean_pair_at, 20, 1_772_323_200)
+    recent_bad = _sessions_from_pairs(xv.date(2026, 3, 20), _bad_pair_at, 20, 1_773_964_800)
+    acc = xv.accumulate_window(early_clean + recent_bad, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20
+    assert acc["t1"] == 0 and acc["t2"] == 20
+    assert status == "exec_failed", reason
+
+
+def test_low_frequency_accumulates_20_matched_over_six_weeks_within_staleness_window():
+    sessions = []
+    start_epoch = 1_775_001_600
+    for i in range(20):
+        day = xv.date(2026, 4, 1) + xv.timedelta(days=i * 2)
+        epoch = start_epoch + i * 2 * 86400
+        sessions.append(_session(day, [_clean_pair_at(epoch, i)], [100.0, 100.2, 100.4]))
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert (sessions[-1]["session_date"] - sessions[0]["session_date"]).days > xv.DEFAULT_WINDOW_DAYS
+    assert acc["matched"] == 20
+    assert acc["sessions"] == 20
+    assert status == "execution_verified", reason
+
+
+def test_staleness_defer_reason_when_recent_window_has_too_few_matches():
+    sessions = _sessions_from_pairs(xv.date(2026, 5, 1), _clean_pair_at, 10, 1_777_593_600)
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc, min_sessions=1, staleness_days=90)
+    assert status == "verifying"
+    assert "below minimum 20 within 90d staleness window" in reason
+
+
+def test_count_floor_reason_unchanged_without_staleness_context():
+    status, reason = xv.decide_execution_verdict(
+        0, 10, 0, 10, 1, 3, True, None, 20, 0.90, 1, 3, 1.0, 0.10, 0, 0.50,
+    )
+    assert status == "verifying"
+    assert reason == "defer: matched trades 10 below minimum 20"
+
+
+def test_rolling_slice_deterministic_with_equal_timestamps():
+    sessions = [
+        _session(xv.date(2026, 6, 1), [_bad_pair_at(1_780_272_000, i) for i in range(5)],
+                 [100.0, 100.2, 100.4]),
+        *_sessions_from_pairs(xv.date(2026, 6, 2), _clean_pair_at, 20, 1_780_272_000),
+    ]
+    acc1 = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    acc2 = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    verdict1 = _decide_from_acc(acc1)
+    verdict2 = _decide_from_acc(acc2)
+    assert acc1 == acc2
+    assert verdict1 == verdict2
+    assert verdict1[0] == "execution_verified"
+
+
+def test_bug_era_unmatched_excluded_from_recent_span():
+    old_polluted = _sessions_from_pairs(
+        xv.date(2026, 7, 1), _bad_pair_at, 20, 1_782_864_000,
+        unmatched_bt=500, unmatched_live=500,
+    )
+    recent_clean = _sessions_from_pairs(xv.date(2026, 7, 20), _clean_pair_at, 20, 1_784_505_600)
+    acc = xv.accumulate_window(old_polluted + recent_clean, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20
+    assert acc["unmatched_bt"] == 0
+    assert acc["unmatched_live"] == 0
+    assert acc["coverage"] == 1.0
+    assert status == "execution_verified", reason
+
+
+def test_span_includes_selected_sessions_unmatched_excludes_earlier():
+    # #589 review (code-reviewer #1 / pr-test #1): the span boundary keys off the SELECTED
+    # sessions' own session_date (not a UTC-epoch-derived date), so unmatched in the recent
+    # span ARE counted while earlier non-selected sessions are excluded — host-tz-independent.
+    # Distinct from test_bug_era_unmatched_excluded_*: there recent unmatched were 0; here the
+    # recent (incl. the boundary/earliest selected) session carries unmatched that MUST count.
+    old_polluted = _sessions_from_pairs(
+        xv.date(2026, 8, 1), _bad_pair_at, 20, 1_785_542_400,
+        unmatched_bt=999, unmatched_live=999,
+    )
+    recent_clean = _sessions_from_pairs(
+        xv.date(2026, 8, 20), _clean_pair_at, 20, 1_787_184_000,
+        unmatched_bt=10, unmatched_live=0,
+    )  # 20 over 4 sessions × 10 = 40 in-span unmatched_bt
+    acc = xv.accumulate_window(old_polluted + recent_clean, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20 and acc["t1"] == 20
+    # recent unmatched counted (incl. the earliest selected session); old 999s excluded.
+    assert acc["unmatched_bt"] == 40, acc["unmatched_bt"]
+    assert acc["unmatched_live"] == 0
+    assert status == "execution_verified", reason
+
+
+def test_twenty_matched_low_coverage_defers_not_verifies():
+    # #589 review (pr-test #2): the seat-196 case — a seat that REACHES min_matched but whose
+    # in-span backtest coverage is below the floor must DEFER (verifying), never verify. Locks
+    # that the rolling window did not loosen the fidelity bar by zeroing in-span unmatched.
+    recent = _sessions_from_pairs(
+        xv.date(2026, 9, 1), _clean_pair_at, 20, 1_788_000_000,
+        unmatched_bt=50, unmatched_live=0,
+    )  # 4 sessions × 50 = 200 in-span unmatched_bt → coverage = 20/220 ≈ 0.091 < 0.10
+    acc = xv.accumulate_window(recent, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20 and acc["t1"] == 20
+    assert acc["coverage"] < 0.10, acc["coverage"]
+    assert status == "verifying" and "coverage" in reason, reason
+
+
+def test_malformed_timestamp_pair_in_selected_slice_error_defers():
+    # #589 review (pr-test #3): a pair with no finite timestamp sorts oldest (_pair_sort_epoch
+    # -> -inf) and, in a sparse (<N) slice, IS selected; classify_trade_tier then DEFERs on the
+    # non-finite timestamp, so accumulate_window must error_defer (kept-and-deferred, not
+    # silently dropped), never producing a partial verdict.
+    malformed = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=None, t_live=None)
+    sessions = [
+        _session(
+            xv.date(2026, 10, 1),
+            [_clean_pair_at(1_790_000_000, 0), _clean_pair_at(1_790_000_060, 1), malformed],
+            [100.0, 100.2, 100.4],
+        )
+    ]
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    assert acc["error_defer"] is True
+
+
 def test_basis_corrected_band_not_byte_equality():
     pairs = [
         _pair("Buy", "Buy", 100.0 + i, 101.0 + i, 125.0 + i, 126.0 + i)
@@ -347,6 +545,7 @@ def test_default_calibration_constants():
     assert xv.DEFAULT_MIN_REGIMES == 1
     assert xv.DEFAULT_T1_RATE_THRESHOLD == 0.90
     assert xv.DEFAULT_MIN_MATCHED == 20
+    assert xv.DEFAULT_MATCH_STALENESS_DAYS == 90
     assert xv.DEFAULT_MIN_SESSIONS == 3
 
 
@@ -873,12 +1072,13 @@ def test_verify_seat_wires_coverage_and_unmatched_live_into_decide(monkeypatch, 
     monkeypatch.setattr(xv, "decide_execution_verdict", spy)
     xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
     a = captured["a"]
-    assert len(a) == 16, a
+    assert len(a) == 17, a
     # idx 12 coverage, 13 coverage_min, 14 unmatched_live, 15 unmatched_live_rate_max
     assert a[12] == 1.0                                  # matched/(matched+unmatched_bt)=1/1
     assert a[13] == xv.DEFAULT_COVERAGE_MIN
     assert a[14] == 0                                    # no unmatched live in this fixture
     assert a[15] == xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
+    assert a[16] == xv.DEFAULT_MATCH_STALENESS_DAYS
 
 
 def test_verify_seat_total_regime_blackout_defers_is_error_defer(monkeypatch, real_pandas):
