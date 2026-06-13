@@ -17,6 +17,13 @@ from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, date, timedelta
 from functools import partial
 from typing import Optional
+from zoneinfo import ZoneInfo
+
+# Eastern Time — the frame the live executor's SessionConfig gate operates in, and the
+# frame the VectorizedBacktester uses for its session-close flatten. _normalize_time_series
+# yields naive-UTC EntryTimes, so the #590 session filter localizes UTC -> ET before
+# applying the seat's live session window. Module-level so tests can pin it.
+ET = ZoneInfo("America/New_York")
 
 # Worker-pool start method = "fork" by design: the parent pre-loads each
 # instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict)
@@ -872,6 +879,50 @@ def _params_from_seat(seat):
         return {}
 
 
+def _resolve_live_session(seat):
+    """Resolve the seat's live trading-session window EXACTLY as the executor does (#590).
+
+    The live executor gates every entry on `SessionConfig.can_enter()`
+    (engine/src/live/executor.py: `if strategy.session and not strategy.session.can_enter(): continue`)
+    — default RTH 09:30-16:00 ET, Mon-Fri, with no new entries in the last
+    `no_new_entries_minutes`. The VectorizedBacktester counterfactual has NO session-OPEN
+    gate (it only flattens at 16:59 ET), so it enters across the full overnight Globex
+    session — trades the live RTH-gated seat structurally never takes. Those inflate
+    `unmatched_bt` and depress coverage (issue #590: 13-65% of backtest entries on mature
+    bench seats fall outside the live session; filtering to the live window ~doubles coverage).
+
+    Fail-safe: any import/resolve failure returns None so the caller SKIPS filtering and
+    preserves the pre-#590 (no-filter) behavior — it never raises and never wrongly drops.
+    """
+    try:
+        from src.live.session import get_session_config  # type: ignore
+        return get_session_config(
+            _row_get(seat, "session_start"),
+            _row_get(seat, "session_end"),
+            _row_get(seat, "trading_days"),
+        )
+    except Exception:
+        return None
+
+
+def _entry_in_live_session(entry_time, session) -> bool:
+    """True if a backtest EntryTime (naive-UTC, from _normalize_time_series) falls inside the
+    seat's live session entry window. Mirrors the executor's `session.can_enter()` gate.
+
+    Fail-safe: on any conversion error returns True (keep the entry) — the filter must never
+    DROP a backtest signal it cannot classify, only ones it can confirm are off-session.
+    """
+    try:
+        import pandas as pd  # type: ignore
+        ts = pd.Timestamp(entry_time)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        et = ts.tz_convert(ET).to_pydatetime()
+        return bool(session.can_enter(et))
+    except Exception:
+        return True
+
+
 def compute_seat_verdict(seat, args, slippage_eta) -> dict:
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
@@ -930,6 +981,17 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         for trade in live:
             live_by_day.setdefault(trade.get("session_date"), []).append(trade)
 
+        # #590: drop backtest entries the live executor structurally CANNOT take — those
+        # outside the seat's live session window (overnight Globex / pre-open / after-close /
+        # off-days). The VectorizedBacktester has no session-OPEN gate; the live executor gates
+        # every entry on session.can_enter(). Counting off-session backtest signals as
+        # unmatched_bt is an apples-to-oranges coverage gap, not an execution divergence
+        # (matched-pair tier classification is unaffected — divergence detection still fires on
+        # the trades that DID pair). Default ON; `--no-session-filter` reverts for delta
+        # measurement. session=None (resolve failure) fail-safes to the pre-#590 no-filter path.
+        session = None if getattr(args, "no_session_filter", False) else _resolve_live_session(seat)
+        out_of_session = 0
+
         bt_by_day = {}
         bt_rows_by_day = {}
         for _, row in df.iterrows():
@@ -937,6 +999,9 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             session_date = entry_time.date() if hasattr(entry_time, "date") else None
             if session_date is None:
                 return _defer_result_dict(seat, "defer: backtest EntryTime could not be normalized", True)
+            if session is not None and not _entry_in_live_session(entry_time, session):
+                out_of_session += 1
+                continue
             action = "Buy" if row.get("Direction") == "Long" else "Sell"
             entry = {
                 "time": entry_time,
@@ -1033,6 +1098,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
             "pnl_gap": acc["pnl_gap"],
+            # #590 diagnostic (not persisted): backtest entries dropped as off-session.
+            "off_session_bt_dropped": out_of_session,
             "is_error_defer": False,
         }
     except Exception as exc:
@@ -1053,6 +1120,10 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
         "parameters": _row_get(seat, "parameters"),
+        # #590: live session window (None-safe — get_session_config defaults to RTH).
+        "session_start": _row_get(seat, "session_start"),
+        "session_end": _row_get(seat, "session_end"),
+        "trading_days": _row_get(seat, "trading_days"),
         "live_roundtrips": _load_live_roundtrips(db, _row_get(seat, "id"), window_start),
         "window_start": window_start,
         "target_date": target_date,
@@ -1070,6 +1141,7 @@ def _load_seats(db, args):
             text(
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, "
+                "ls.session_start, ls.session_end, ls.trading_days, "
                 "w.strategy_type_id, w.instrument_id, w.parameters "
                 "FROM live_strategies ls "
                 "JOIN winners w ON ls.winner_id = w.id "
@@ -1099,6 +1171,7 @@ def _load_seats(db, args):
         text(
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, "
+                "ls.session_start, ls.session_end, ls.trading_days, "
             "w.strategy_type_id, w.instrument_id, w.parameters "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
@@ -1126,6 +1199,11 @@ def _seat_to_dict(seat, db, window_start_base, target_date):
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
         "parameters": _row_get(seat, "parameters"),
+        # #590: thread the seat's live session window so compute_seat_verdict can filter the
+        # backtest counterfactual to entries the live executor could actually take.
+        "session_start": _row_get(seat, "session_start"),
+        "session_end": _row_get(seat, "session_end"),
+        "trading_days": _row_get(seat, "trading_days"),
         "live_roundtrips": _load_live_roundtrips(db, sid, window_start),
         "window_start": window_start,
         "target_date": target_date,
@@ -1259,6 +1337,9 @@ def _parse_args(argv=None):
     parser.add_argument("--unmatched-live-rate-max", type=float, default=DEFAULT_UNMATCHED_LIVE_RATE_MAX,
                         help="max unmatched_live/(matched+unmatched_live) above which a seat DEFERS "
                              "— guards against overtrading bypassing the T0 check (issue #507)")
+    parser.add_argument("--no-session-filter", action="store_true",
+                        help="disable the #590 live-session filter on backtest entries (revert to "
+                             "counting off-session backtest signals as unmatched_bt; for delta measurement)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
@@ -1364,6 +1445,7 @@ def main(argv=None):
                         f"t2={result['t2']} unmatched_bt={result.get('unmatched_bt', 0)} "
                         f"unmatched_live={result.get('unmatched_live', 0)} "
                         f"coverage={result.get('coverage', 0.0):.3f} "
+                        f"off_session_bt_dropped={result.get('off_session_bt_dropped', 0)} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:
