@@ -1432,5 +1432,118 @@ def test_compute_seat_verdict_no_session_filter_keeps_all(real_session, monkeypa
     assert res["unmatched_bt"] == 6
 
 
+def test_compute_seat_verdict_boundary_pair_is_scored_not_dropped(real_session, monkeypatch):
+    # Forge HIGH regression: a backtest signal forming just BEFORE the open (09:28 ET) that the
+    # live executor executes just AFTER 09:30 is a legitimate pair within timing tolerance. The
+    # filter must NOT drop it pre-pairing (that would orphan the live trade into unmatched_live
+    # and mask an open-boundary divergence). It must stay tier-classified (matched). Only the
+    # truly off-session UNMATCHED entry (02:00 ET overnight) is dropped from unmatched_bt.
+    pd = _restore_real("pandas")
+    mon = xv.date(2026, 6, 8)
+    entries = [_et_to_utc_str(mon, 9, 28), _et_to_utc_str(mon, 2, 0)]  # boundary-pre-open, overnight
+
+    class _EV:
+        @staticmethod
+        def run_full_backtest(stid, iid, params, eta, **kw):
+            rows = [
+                {"EntryTime": entries[0], "Direction": "Long", "EntryPrice": 100.0, "ExitPrice": 101.0},
+                {"EntryTime": entries[1], "Direction": "Long", "EntryPrice": 200.0, "ExitPrice": 201.0},
+            ]
+            return {"trades_df": pd.DataFrame(rows)}
+
+        @staticmethod
+        def _get_instrument_config(iid, eta):
+            return {"tick_size": 0.25}
+
+    class _PMA:
+        @staticmethod
+        def _map_bt_to_live(bt_entries, live_trades, tol):
+            # index 0 (09:28, pre-open) pairs with the in-session live trade; index 1 unmapped.
+            return {0}, {0}, {1}, set()
+
+        @staticmethod
+        def detect_contract_roll_days(target_date, instruments):
+            return []
+
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _PMA())
+    # Provide regime bars so the scored-session regime guard does not error-defer.
+    monkeypatch.setattr(xv, "_load_session_closes", lambda iid, dates: {mon: [100.0, 101.0, 102.0]})
+
+    seat = _filter_seat()
+    from datetime import datetime as _dt
+    seat["live_roundtrips"] = [{
+        "opened_at": _dt(2026, 6, 8, 13, 30),  # 09:30 ET (naive-UTC), action Buy
+        "closed_at": _dt(2026, 6, 8, 14, 0),
+        "action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0,
+        "session_date": mon, "uncomputable": False,
+    }]
+
+    class _LowMin(_Args):
+        no_session_filter = False
+        min_matched = 1  # so matched=1 is not swamped by the staleness floor for this assertion
+
+    res = xv.compute_seat_verdict(seat, _LowMin(), 0.0)
+    assert res["matched"] == 1            # the 09:28 boundary entry PAIRED and was tier-scored
+    assert res["unmatched_bt"] == 0       # the overnight 02:00 entry excluded from coverage gap
+    assert res["off_session_bt_dropped"] == 1  # exactly that one overnight entry dropped
+
+
+def test_entry_in_live_session_overnight_session(real_session, real_pandas):
+    # pr-test gap: an overnight (start > end) session — get_session_config with start 18:00, end
+    # 17:00 next day. can_enter is active OUTSIDE 17:00-18:00. Verifies the start>end branch runs.
+    from datetime import time as _t
+    pd = real_pandas
+    sess = real_session.get_session_config(_t(18, 0), _t(17, 0), "Sun,Mon,Tue,Wed,Thu")
+    mon = xv.date(2026, 6, 8)  # Monday (in trading_days)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 22)), sess) is True   # 22:00 ET active
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True   # 10:00 ET active
+    # The 17:00-18:00 ET maintenance gap is inactive; can_enter False there.
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 17, 30)), sess) is False
+
+
+def test_entry_in_live_session_exact_boundaries(real_session, real_pandas):
+    # pr-test gap: pin the inclusive-open / exclusive-cutoff edges (no_new_entries=5 -> 15:55).
+    pd = real_pandas
+    sess = real_session.get_session_config(None, None, None)
+    mon = xv.date(2026, 6, 8)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 9, 30)), sess) is True   # 09:30:00 inclusive open
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 15, 54)), sess) is True  # last enterable minute
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 15, 55)), sess) is False # cutoff (no new entries)
+
+
+def test_entry_in_live_session_winter_est_offset(real_session, real_pandas):
+    # pr-test gap: pin the UTC->ET localization across DST. January is EST (UTC-5), not EDT (UTC-4).
+    pd = real_pandas
+    sess = real_session.get_session_config(None, None, None)
+    jan = xv.date(2026, 1, 12)  # Monday in winter (EST)
+    # 09:00 EST is pre-open -> off-session; 10:00 EST is in-session. _et_to_utc_str builds from ET
+    # wall-clock so it emits 14:00 / 15:00 UTC respectively (UTC-5).
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(jan, 9)), sess) is False
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(jan, 10)), sess) is True
+
+
+def test_summary_warns_on_fleetwide_silent_noop(monkeypatch, capsys):
+    # silent-failure HIGH regression: filter ENABLED but resolved on 0 backtested seats -> the
+    # SUMMARY must emit the dead-gate WARN (not a healthy run). Drive main() with stubbed compute
+    # returning session_filter_resolved=False for every seat.
+    db = _CommitCountingDB()
+    _install_main_stubs(monkeypatch, db, seat_ids=[1, 2])
+
+    def _all_unresolved(seats, _args, _eta, _workers):
+        return [{
+            "id": s["id"], "status": "verifying", "matched": 0, "t0": 0, "t1": 0, "t2": 0,
+            "regimes": 0, "reason": "stub", "off_session_bt_dropped": 0,
+            "session_filter_resolved": False,
+        } for s in seats]
+
+    monkeypatch.setattr(xv, "compute_all_seat_verdicts", _all_unresolved)
+    rc = xv.main(["--dry-run"])
+    out = capsys.readouterr().out
+    assert "session_filter_resolved_seats=0/2" in out
+    assert "silent no-op" in out
+    assert rc == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

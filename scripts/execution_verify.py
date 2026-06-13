@@ -901,7 +901,12 @@ def _resolve_live_session(seat):
             _row_get(seat, "session_end"),
             _row_get(seat, "trading_days"),
         )
-    except Exception:
+    except Exception as exc:
+        # Surface the swallowed cause (matching this file's _load_session_closes WARN precedent)
+        # so a systematic regression (bad import / changed signature) is not invisible. The
+        # fail-safe (no filter) is preserved; main()'s fleet-wide no-op WARN is the aggregate signal.
+        print(f"WARN: #590 live-session resolve failed for seat {_row_get(seat, 'id')}: {exc} "
+              f"— session filter SKIPPED (unmatched_bt reverts to pre-#590)")
         return None
 
 
@@ -981,14 +986,17 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         for trade in live:
             live_by_day.setdefault(trade.get("session_date"), []).append(trade)
 
-        # #590: drop backtest entries the live executor structurally CANNOT take — those
-        # outside the seat's live session window (overnight Globex / pre-open / after-close /
-        # off-days). The VectorizedBacktester has no session-OPEN gate; the live executor gates
-        # every entry on session.can_enter(). Counting off-session backtest signals as
-        # unmatched_bt is an apples-to-oranges coverage gap, not an execution divergence
-        # (matched-pair tier classification is unaffected — divergence detection still fires on
-        # the trades that DID pair). Default ON; `--no-session-filter` reverts for delta
-        # measurement. session=None (resolve failure) fail-safes to the pre-#590 no-filter path.
+        # #590: the VectorizedBacktester has no session-OPEN gate; the live executor gates every
+        # entry on session.can_enter() (default RTH 09:30-16:00 ET). Off-session backtest signals
+        # (overnight Globex / pre-open / after-close / off-days) the live seat never executes
+        # inflate unmatched_bt — an apples-to-oranges coverage gap, not an execution divergence.
+        # We do NOT pre-filter the entries before pairing: a signal forming just before the open
+        # (e.g. 09:28) and executed by the live seat just after 09:30 is a LEGITIMATE pair within
+        # the timing tolerance, and dropping its off-session BT side pre-pairing would orphan the
+        # live trade into unmatched_live (unscored) and MASK an open-boundary divergence (Forge
+        # HIGH). Instead: pair on ALL entries (boundary pairs stay tier-classified), then exclude
+        # only the OFF-SESSION *unmatched* entries from the coverage gap below. Default ON;
+        # `--no-session-filter` reverts. session=None (resolve failure) -> pre-#590 no-filter path.
         session = None if getattr(args, "no_session_filter", False) else _resolve_live_session(seat)
         out_of_session = 0
 
@@ -999,9 +1007,6 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             session_date = entry_time.date() if hasattr(entry_time, "date") else None
             if session_date is None:
                 return _defer_result_dict(seat, "defer: backtest EntryTime could not be normalized", True)
-            if session is not None and not _entry_in_live_session(entry_time, session):
-                out_of_session += 1
-                continue
             action = "Buy" if row.get("Direction") == "Long" else "Sell"
             entry = {
                 "time": entry_time,
@@ -1038,6 +1043,20 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 bt_entries_day, bt_trades_day, live_trades_day, mapped_bt, mapped_live
             )
 
+            # #590: exclude OFF-SESSION *unmatched* BT entries from the coverage gap. A matched
+            # (paired) off-session boundary entry stays in `pairs` -> tier-classified (no masking);
+            # only a backtest signal the live seat NEVER executed AND that falls outside the live
+            # session window is dropped from unmatched_bt. session=None -> count all (pre-#590).
+            if session is not None:
+                in_session_unmapped = [
+                    i for i in unmapped_bt
+                    if _entry_in_live_session(bt_entries_day[i]["time"], session)
+                ]
+                unmatched_bt_count = len(in_session_unmapped)
+                out_of_session += (len(unmapped_bt) - len(in_session_unmapped))
+            else:
+                unmatched_bt_count = len(unmapped_bt)
+
             sessions.append({
                 "session_date": session_date,
                 "bt_entries": bt_entries_day,
@@ -1045,7 +1064,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 # Real bars (#507); empty list -> degenerate low_vol (fail-safe, never crashes).
                 "session_bars": regime_closes_by_day.get(session_date, []),
                 "pairs": pairs,
-                "unmatched_bt": len(unmapped_bt),
+                "unmatched_bt": unmatched_bt_count,
                 "unmatched_live": len(unmapped_live),
             })
 
@@ -1098,8 +1117,13 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
             "pnl_gap": acc["pnl_gap"],
-            # #590 diagnostic (not persisted): backtest entries dropped as off-session.
+            # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
+            # coverage gap, and whether the live-session filter actually resolved for this seat.
+            # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
+            # class: if session resolution regresses, the filter quietly reverts to pre-#590 and
+            # the run still reports a healthy ✅).
             "off_session_bt_dropped": out_of_session,
+            "session_filter_resolved": (session is not None),
             "is_error_defer": False,
         }
     except Exception as exc:
@@ -1467,8 +1491,26 @@ def main(argv=None):
     verifying = sum(1 for r in results if r["status"] == "verifying" and _committed(r))
     error_defers = sum(1 for r in results if r.get("is_error_defer"))
 
+    # #590: aggregate the live-session filter's effect so a fleet-wide silent no-op is visible.
+    off_session_total = sum(int(r.get("off_session_bt_dropped", 0)) for r in results)
+    # Seats that actually ran the backtest carry the session_filter_resolved key (early defers
+    # — no live fills, backtest error — do not). Among those, how many resolved a session?
+    filter_seats = [r for r in results if "session_filter_resolved" in r]
+    resolved_seats = sum(1 for r in filter_seats if r.get("session_filter_resolved"))
+
     print("SUMMARY")
-    print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers} commit_failures={commit_failures}")
+    print(f"total={total} verified={verified} exec_failed={failed} quarantined={quarantined} verifying={verifying} error_defers={error_defers} commit_failures={commit_failures} off_session_bt_dropped_total={off_session_total} session_filter_resolved_seats={resolved_seats}/{len(filter_seats)}")
+    # #590 dead-gate guard (silent-failure review HIGH): if the filter is ENABLED but resolved on
+    # 0 of the seats that ran a backtest, it has silently reverted to pre-#590 (e.g. src.live.session
+    # import regression / dropped session columns) while the run still reads healthy. Surface it.
+    if not getattr(args, "no_session_filter", False) and filter_seats and resolved_seats == 0:
+        print("WARN: #590 session filter ENABLED but resolved on 0 of "
+              f"{len(filter_seats)} backtested seat(s) — filter is a silent no-op "
+              "(check src.live.session import / live_strategies session columns); unmatched_bt reverted to pre-#590")
+    elif not getattr(args, "no_session_filter", False) and resolved_seats >= 3 and off_session_total == 0:
+        print(f"WARN: #590 session filter resolved on {resolved_seats} seat(s) but dropped 0 "
+              "off-session backtest entries fleet-wide — unexpected for RTH-gated seats "
+              "(entry-time classification may be failing)")
     # A zero-seat run is a silent no-op without this WARN: the cohort is now tightly
     # scoped to enabled role='bench' pending/verifying seats, so an empty result (no
     # candidates, or a mis-scoped/mis-cased cohort) would otherwise complete "healthy"
