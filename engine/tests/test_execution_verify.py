@@ -421,6 +421,61 @@ def test_bug_era_unmatched_excluded_from_recent_span():
     assert status == "execution_verified", reason
 
 
+def test_span_includes_selected_sessions_unmatched_excludes_earlier():
+    # #589 review (code-reviewer #1 / pr-test #1): the span boundary keys off the SELECTED
+    # sessions' own session_date (not a UTC-epoch-derived date), so unmatched in the recent
+    # span ARE counted while earlier non-selected sessions are excluded — host-tz-independent.
+    # Distinct from test_bug_era_unmatched_excluded_*: there recent unmatched were 0; here the
+    # recent (incl. the boundary/earliest selected) session carries unmatched that MUST count.
+    old_polluted = _sessions_from_pairs(
+        xv.date(2026, 8, 1), _bad_pair_at, 20, 1_785_542_400,
+        unmatched_bt=999, unmatched_live=999,
+    )
+    recent_clean = _sessions_from_pairs(
+        xv.date(2026, 8, 20), _clean_pair_at, 20, 1_787_184_000,
+        unmatched_bt=10, unmatched_live=0,
+    )  # 20 over 4 sessions × 10 = 40 in-span unmatched_bt
+    acc = xv.accumulate_window(old_polluted + recent_clean, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20 and acc["t1"] == 20
+    # recent unmatched counted (incl. the earliest selected session); old 999s excluded.
+    assert acc["unmatched_bt"] == 40, acc["unmatched_bt"]
+    assert acc["unmatched_live"] == 0
+    assert status == "execution_verified", reason
+
+
+def test_twenty_matched_low_coverage_defers_not_verifies():
+    # #589 review (pr-test #2): the seat-196 case — a seat that REACHES min_matched but whose
+    # in-span backtest coverage is below the floor must DEFER (verifying), never verify. Locks
+    # that the rolling window did not loosen the fidelity bar by zeroing in-span unmatched.
+    recent = _sessions_from_pairs(
+        xv.date(2026, 9, 1), _clean_pair_at, 20, 1_788_000_000,
+        unmatched_bt=50, unmatched_live=0,
+    )  # 4 sessions × 50 = 200 in-span unmatched_bt → coverage = 20/220 ≈ 0.091 < 0.10
+    acc = xv.accumulate_window(recent, 4, 0.25, 180, True, min_matched=20)
+    status, reason = _decide_from_acc(acc)
+    assert acc["matched"] == 20 and acc["t1"] == 20
+    assert acc["coverage"] < 0.10, acc["coverage"]
+    assert status == "verifying" and "coverage" in reason, reason
+
+
+def test_malformed_timestamp_pair_in_selected_slice_error_defers():
+    # #589 review (pr-test #3): a pair with no finite timestamp sorts oldest (_pair_sort_epoch
+    # -> -inf) and, in a sparse (<N) slice, IS selected; classify_trade_tier then DEFERs on the
+    # non-finite timestamp, so accumulate_window must error_defer (kept-and-deferred, not
+    # silently dropped), never producing a partial verdict.
+    malformed = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=None, t_live=None)
+    sessions = [
+        _session(
+            xv.date(2026, 10, 1),
+            [_clean_pair_at(1_790_000_000, 0), _clean_pair_at(1_790_000_060, 1), malformed],
+            [100.0, 100.2, 100.4],
+        )
+    ]
+    acc = xv.accumulate_window(sessions, 4, 0.25, 180, True, min_matched=20)
+    assert acc["error_defer"] is True
+
+
 def test_basis_corrected_band_not_byte_equality():
     pairs = [
         _pair("Buy", "Buy", 100.0 + i, 101.0 + i, 125.0 + i, 126.0 + i)

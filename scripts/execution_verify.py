@@ -14,7 +14,7 @@ live_strategies columns).
 import sys, os, argparse, math, multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime, date, timedelta, timezone
+from datetime import datetime, date, timedelta
 from functools import partial
 from typing import Optional
 
@@ -271,15 +271,6 @@ def _pair_sort_epoch(pair):
     return float("-inf")
 
 
-def _epoch_to_utc_date(epoch):
-    if not _is_finite_number(epoch):
-        return None
-    try:
-        return datetime.fromtimestamp(float(epoch), timezone.utc).date()
-    except Exception:
-        return None
-
-
 def _session_date_value(value):
     if value is None:
         return None
@@ -410,10 +401,18 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     for item in selected_pairs:
         selected_by_session.setdefault(item["session_index"], []).append(item)
 
-    span_start_date = None
-    if selected_pairs:
-        oldest_selected = min(selected_pairs, key=lambda item: (item["sort_epoch"], item["original_index"]))
-        span_start_date = _epoch_to_utc_date(oldest_selected["sort_epoch"])
+    # Span start = earliest session_date among sessions holding a SELECTED pair, computed in the
+    # SAME basis as the `session_date >= span_start_date` comparison below. (#589 review: the
+    # first cut derived span_start from a UTC epoch->date while session_date is the tz-naive
+    # session column — the two agree on a UTC host like dora but diverge <=1 day on a non-UTC
+    # host, which could exclude a boundary session's unmatched counts and inflate coverage.
+    # Keying off the selected sessions' own dates removes the cross-tz coupling entirely.)
+    selected_session_dates = [
+        _session_date_value(sessions[idx].get("session_date"))
+        for idx in selected_by_session
+    ]
+    selected_session_dates = [d for d in selected_session_dates if d is not None]
+    span_start_date = min(selected_session_dates) if selected_session_dates else None
 
     for session_index, session in enumerate(sessions):
         pairs = session.get("pairs") or []
