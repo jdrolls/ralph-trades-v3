@@ -14,7 +14,7 @@ live_strategies columns).
 import sys, os, argparse, math, multiprocessing
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from functools import partial
 from typing import Optional
 
@@ -34,6 +34,9 @@ _MP_START_METHOD = "fork"
 
 # PRD §13 tunable
 DEFAULT_WINDOW_DAYS = 10
+# PRD §13 tunable (issue #589) — load enough recent evidence for low-frequency faithful
+# seats, then verdict over the most-recent N matched trades instead of a fixed calendar slice.
+DEFAULT_MATCH_STALENESS_DAYS = 90
 # PRD §13 tunable
 DEFAULT_MIN_MATCHED = 20
 # PRD §13 tunable
@@ -249,6 +252,43 @@ def _pair_parts(pair):
     return pair[0], pair[1]
 
 
+def _pair_sort_epoch(pair):
+    """Sort key timestamp for the #589 rolling recent-N matched slice.
+
+    Prefer the live open epoch because promotion fidelity is keyed to real execution
+    chronology; fall back to the BT entry epoch if the live epoch is missing. If both
+    are absent/non-finite, sort as oldest so malformed timestamps cannot displace newer
+    computable pairs into the verdict slice. If such a pair is still selected because the
+    sample is sparse, classify_trade_tier fail-safes to DEFER on the missing timestamp.
+    """
+    bt_trade, live_trade = _pair_parts(pair)
+    live_epoch = live_trade.get("opened_at_s") if isinstance(live_trade, dict) else None
+    if _is_finite_number(live_epoch):
+        return float(live_epoch)
+    bt_epoch = bt_trade.get("entry_time_s") if isinstance(bt_trade, dict) else None
+    if _is_finite_number(bt_epoch):
+        return float(bt_epoch)
+    return float("-inf")
+
+
+def _epoch_to_utc_date(epoch):
+    if not _is_finite_number(epoch):
+        return None
+    try:
+        return datetime.fromtimestamp(float(epoch), timezone.utc).date()
+    except Exception:
+        return None
+
+
+def _session_date_value(value):
+    if value is None:
+        return None
+    try:
+        return value.date() if hasattr(value, "date") else value
+    except Exception:
+        return None
+
+
 def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_bt, mapped_live):
     """Pair mapped BT entries to mapped live round-trips, consuming each live index ONCE.
 
@@ -297,9 +337,16 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
     return pairs
 
 
-def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected) -> dict:
+def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
+                      min_matched=DEFAULT_MIN_MATCHED) -> dict:
     """
-    Accumulate per-session fidelity counts over the whole verification window.
+    Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
+
+    The caller still loads a bounded staleness window. Inside that loaded evidence, the
+    verdict unit is the most-recent `min_matched` matched pairs, while per-session basis is
+    computed from ALL pairs in each contributing session because basis is a market-frame
+    offset, not a fidelity score. Unmatched counts are restricted to sessions at/after the
+    oldest selected matched timestamp so bug-era coverage gaps stop poisoning self-healed seats.
     """
     t0 = 0
     t1 = 0
@@ -335,7 +382,40 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "error_defer": error_defer,
         }
 
-    for session in sessions:
+    matched_pairs = []
+    original_index = 0
+    for session_index, session in enumerate(sessions):
+        for pair in session.get("pairs") or []:
+            matched_pairs.append({
+                "session_index": session_index,
+                "pair": pair,
+                "sort_epoch": _pair_sort_epoch(pair),
+                "original_index": original_index,
+            })
+            original_index += 1
+
+    try:
+        needed = int(min_matched)
+    except Exception:
+        needed = DEFAULT_MIN_MATCHED
+    if needed < 1:
+        needed = DEFAULT_MIN_MATCHED
+
+    # Stable, deterministic #589 slice: equal timestamps fall back to original traversal order.
+    # If fewer than N matched pairs exist, keep all of them so decide_execution_verdict's
+    # unchanged count gate emits the benign defer rather than silently dropping evidence.
+    ordered_pairs = sorted(matched_pairs, key=lambda item: (item["sort_epoch"], item["original_index"]))
+    selected_pairs = ordered_pairs[-needed:] if len(ordered_pairs) >= needed else ordered_pairs
+    selected_by_session = {}
+    for item in selected_pairs:
+        selected_by_session.setdefault(item["session_index"], []).append(item)
+
+    span_start_date = None
+    if selected_pairs:
+        oldest_selected = min(selected_pairs, key=lambda item: (item["sort_epoch"], item["original_index"]))
+        span_start_date = _epoch_to_utc_date(oldest_selected["sort_epoch"])
+
+    for session_index, session in enumerate(sessions):
         pairs = session.get("pairs") or []
         diffs = []
         for pair in pairs:
@@ -346,7 +426,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 pass
         basis = _median(diffs) if diffs else 0.0
 
-        for pair in pairs:
+        for item in selected_by_session.get(session_index, []):
+            pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
             tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs)
             if tier == "DEFER":
@@ -359,12 +440,29 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             elif tier == "T2":
                 t2 += 1
 
-        unmatched_bt_total += int(session.get("unmatched_bt") or 0)
-        unmatched_live_total += int(session.get("unmatched_live") or 0)
+        session_date = _session_date_value(session.get("session_date"))
+        try:
+            unmatched_bt = int(session.get("unmatched_bt") or 0)
+            unmatched_live = int(session.get("unmatched_live") or 0)
+        except Exception:
+            return _result(error_defer=True)
+        if span_start_date is None:
+            unmatched_bt_total += unmatched_bt
+            unmatched_live_total += unmatched_live
+        elif session_date is None:
+            if unmatched_bt or unmatched_live:
+                return _result(error_defer=True)
+        else:
+            try:
+                if session_date >= span_start_date:
+                    unmatched_bt_total += unmatched_bt
+                    unmatched_live_total += unmatched_live
+            except Exception:
+                if unmatched_bt or unmatched_live:
+                    return _result(error_defer=True)
 
-        if pairs:
+        if selected_by_session.get(session_index):
             regimes_seen.add(classify_session_regime(session.get("session_bars") or []))
-            session_date = session.get("session_date")
             if session_date is not None:
                 sessions_seen.add(session_date)
 
@@ -374,7 +472,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
 def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_intersected, pnl_gap,
                              min_matched, t1_rate_threshold, min_regimes, min_sessions,
                              coverage=1.0, coverage_min=0.0,
-                             unmatched_live=0, unmatched_live_rate_max=1.0) -> (str, str):
+                             unmatched_live=0, unmatched_live_rate_max=1.0,
+                             match_staleness_days=None) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -396,6 +495,10 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
 
         needed_matched = max(HARD_MIN_MATCHED, int(min_matched))
         if matched < needed_matched:
+            if match_staleness_days is not None:
+                return ("verifying",
+                        f"defer: matched trades {matched} below minimum {needed_matched} "
+                        f"within {int(match_staleness_days)}d staleness window")
             return ("verifying", f"defer: matched trades {matched} below minimum {needed_matched}")
         if regimes < min_regimes:
             return ("verifying", f"defer: regime buckets {regimes} below minimum {min_regimes}")
@@ -510,7 +613,7 @@ def _effective_window_start(window_start, reset_at):
     execution_evidence_reset_at is stamped by the verification guard trigger on any
     winner_id/sim_account_id change (the moment the seat's accrued live fills stop belonging
     to its current strategy). The scorer RECOMPUTES the verdict from live_positions over
-    `today - window_days` and overwrites the stored counts; without this floor a re-pointed
+    the #589 staleness load span and overwrites the stored counts; without this floor a re-pointed
     seat (the #530 two-write exploit OR the blessed #520-4 re-verify) would re-accrue the NEW
     winner's verdict from the OLD winner's fills still inside that rolling window. Returns the
     later of window_start and the epoch date, so only post-swap fills count. A NULL epoch (the
@@ -898,7 +1001,14 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             )
 
         roll_intersected = bool(pma.detect_contract_roll_days(target_date, [instrument_id]))
-        acc = accumulate_window(sessions, args.band_ticks, tick_size, args.timing_tol_secs, roll_intersected)
+        acc = accumulate_window(
+            sessions,
+            args.band_ticks,
+            tick_size,
+            args.timing_tol_secs,
+            roll_intersected,
+            min_matched=args.min_matched,
+        )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
 
@@ -908,6 +1018,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             args.min_matched, args.t1_rate, args.min_regimes, args.min_sessions,
             acc["coverage"], args.coverage_min,
             acc["unmatched_live"], args.unmatched_live_rate_max,
+            getattr(args, "match_staleness_days", None),
         )
         return {
             "id": sid,
@@ -931,7 +1042,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
 
 def verify_seat(db, seat, args, slippage_eta) -> dict:
     target_date = date.today()
-    window_start_base = target_date - timedelta(days=args.window_days)
+    match_staleness_days = getattr(args, "match_staleness_days", args.window_days)
+    window_start_base = target_date - timedelta(days=match_staleness_days)
     window_start = _effective_window_start(window_start_base, _row_get(seat, "execution_evidence_reset_at"))
     seat_dict = {
         "id": _row_get(seat, "id"),
@@ -1131,7 +1243,11 @@ def _parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Verify per-seat execution fidelity from nt_executions ground truth.")
     parser.add_argument("--strategy-id", type=int, default=None)
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS)
+    parser.add_argument("--window-days", type=int, default=DEFAULT_WINDOW_DAYS,
+                        help="legacy knob retained for compatibility; #589 evaluation/load "
+                             "span is driven by --match-staleness-days")
+    parser.add_argument("--match-staleness-days", type=int, default=DEFAULT_MATCH_STALENESS_DAYS,
+                        help="load/filter span for rolling last-N matched evidence (issue #589)")
     parser.add_argument("--min-matched", type=int, default=DEFAULT_MIN_MATCHED)
     parser.add_argument("--t1-rate", type=float, default=DEFAULT_T1_RATE_THRESHOLD)
     parser.add_argument("--min-regimes", type=int, default=DEFAULT_MIN_REGIMES)
@@ -1153,6 +1269,8 @@ def _parse_args(argv=None):
         parser.error("--workers must be >= 1")
     if args.chunk_size < 1:
         parser.error("--chunk-size must be >= 1")
+    if args.match_staleness_days < 1:
+        parser.error("--match-staleness-days must be >= 1")
     return args
 
 
@@ -1170,7 +1288,8 @@ def main(argv=None):
     slippage_eta = ev._conservative_slippage_eta()
 
     print("execution_verify: per-seat execution-fidelity scorer")
-    print(f"window_days={args.window_days} min_matched={args.min_matched} "
+    print(f"window_days={args.window_days} match_staleness_days={args.match_staleness_days} "
+          f"min_matched={args.min_matched} "
           f"coverage_min={args.coverage_min} unmatched_live_rate_max={args.unmatched_live_rate_max} "
           f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} dry_run={args.dry_run}")
 
@@ -1188,7 +1307,7 @@ def main(argv=None):
         total = len(seats_raw)
         print(f"loaded {total} seat(s)")
         target_date = date.today()
-        window_start_base = target_date - timedelta(days=args.window_days)
+        window_start_base = target_date - timedelta(days=args.match_staleness_days)
         seats = [
             _seat_to_dict(seat, db, window_start_base, target_date)
             for seat in seats_raw
