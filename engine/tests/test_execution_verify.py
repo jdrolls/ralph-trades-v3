@@ -1256,5 +1256,181 @@ def test_main_dry_run_never_commits(monkeypatch):
     assert rc == 0
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# #590: live-session filter on the backtest counterfactual
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@pytest.fixture
+def real_session(real_pandas):
+    # _resolve_live_session imports `from src.live.session import get_session_config`. A
+    # polluting sibling can mock `src` in sys.modules; restore the real engine package chain
+    # so these tests exercise the SAME SessionConfig.can_enter() gate the live executor uses.
+    _restore_real("src")
+    return _restore_real("src.live.session")
+
+
+def _et_to_utc_str(day, hour_et, minute_et=0):
+    # Build a naive-UTC EntryTime string for a given ET wall-clock time (EDT in June = UTC-4),
+    # matching what _normalize_time_series yields. 2026-06-08 is a Monday.
+    from zoneinfo import ZoneInfo
+    from datetime import datetime as _dt
+    et = _dt(day.year, day.month, day.day, hour_et, minute_et, tzinfo=ZoneInfo("America/New_York"))
+    utc = et.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+    return utc.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def test_entry_in_live_session_rth_vs_offsession(real_session, real_pandas):
+    sess = real_session.get_session_config(None, None, None)  # default RTH 09:30-16:00 Mon-Fri
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)  # Monday
+    # In RTH: 10:00 ET and 11:00 ET (= 14:00 / 15:00 UTC)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 11)), sess) is True
+    # Pre-open overnight (02:00 ET), and after-close (18:00 ET) — live never enters here.
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 2)), sess) is False
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 18)), sess) is False
+    # Last 5 minutes before close (15:57 ET) — can_enter() is False (no_new_entries window).
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 15, 57)), sess) is False
+
+
+def test_entry_in_live_session_off_day(real_session, real_pandas):
+    sess = real_session.get_session_config(None, None, None)
+    pd = real_pandas
+    sat = xv.date(2026, 6, 6)  # Saturday — not in trading_days
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(sat, 11)), sess) is False
+
+
+def test_entry_in_live_session_failsafe_keeps_unclassifiable(real_session):
+    # A conversion failure must KEEP the entry (return True), never silently drop a signal.
+    sess = real_session.get_session_config(None, None, None)
+    assert xv._entry_in_live_session(object(), sess) is True
+    assert xv._entry_in_live_session(None, sess) is True
+
+
+def test_resolve_live_session_defaults_to_rth(real_session, real_pandas):
+    seat = {"session_start": None, "session_end": None, "trading_days": None}
+    sess = xv._resolve_live_session(seat)
+    assert sess is not None
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False
+
+
+def test_resolve_live_session_failsafe_returns_none(monkeypatch):
+    # If get_session_config cannot be imported/resolved, _resolve_live_session returns None so
+    # the caller SKIPS filtering (pre-#590 behavior) rather than crashing the scorer.
+    import builtins
+    real_import = builtins.__import__
+
+    def _boom(name, *a, **k):
+        if name == "src.live.session" or name.startswith("src.live.session"):
+            raise ImportError("simulated")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", _boom)
+    assert xv._resolve_live_session({"session_start": None}) is None
+
+
+def test_no_session_filter_arg_parsing():
+    assert xv._parse_args([]).no_session_filter is False
+    assert xv._parse_args(["--no-session-filter"]).no_session_filter is True
+
+
+class _FilterArgs(_Args):
+    no_session_filter = False
+
+
+def _install_compute_stubs(monkeypatch, entry_utc_strs):
+    """Stub compute_seat_verdict's heavy deps so the #590 session filter is the only variable.
+
+    Backtest returns one trade per entry time; NOTHING pairs (mapped_*=[]), so every IN-SCOPE
+    backtest entry becomes unmatched_bt. The filter decides which entries are in scope.
+    """
+    pd = _restore_real("pandas")
+
+    class _EV:
+        @staticmethod
+        def run_full_backtest(stid, iid, params, eta, **kw):
+            rows = [{
+                "EntryTime": s, "Direction": "Long",
+                "EntryPrice": 100.0 + i, "ExitPrice": 101.0 + i,
+            } for i, s in enumerate(entry_utc_strs)]
+            return {"trades_df": pd.DataFrame(rows)}
+
+        @staticmethod
+        def _get_instrument_config(iid, eta):
+            return {"tick_size": 0.25}
+
+    class _PMA:
+        @staticmethod
+        def _map_bt_to_live(bt_entries, live_trades, tol):
+            # Nothing pairs: every in-scope backtest entry is unmatched_bt.
+            return [], [], list(range(len(bt_entries))), []
+
+        @staticmethod
+        def detect_contract_roll_days(target_date, instruments):
+            return []
+
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _PMA())
+    return pd
+
+
+def _filter_seat():
+    return {
+        "id": 999,
+        "execution_status": "verifying",
+        "winner_id": "w",
+        "contract_size": 1,
+        "execution_evidence_reset_at": None,
+        "strategy_type_id": "orb",
+        "instrument_id": "NQ.v.0",
+        "parameters": {"sl_ticks": 20, "tp_ticks": 40},
+        "session_start": None, "session_end": None, "trading_days": None,
+        "live_roundtrips": [{
+            "opened_at": None, "closed_at": None, "action": "Buy", "size": 1,
+            "entry_price": 100.0, "exit_price": 101.0,
+            "session_date": xv.date(2026, 6, 8), "uncomputable": False,
+        }],
+        "window_start": xv.date(2026, 6, 1),
+        "target_date": xv.date(2026, 6, 8),
+    }
+
+
+def test_compute_seat_verdict_drops_off_session_bt(real_session, monkeypatch):
+    # 2 in-session (10:00, 11:00 ET) + 4 off-session (02:00, 04:00 ET pre-open; 18:00, 19:00 ET
+    # post-close) backtest entries, all Monday. The live RTH filter must exclude the 4
+    # off-session entries from unmatched_bt and report off_session_bt_dropped=4.
+    mon = xv.date(2026, 6, 8)
+    entries = [
+        _et_to_utc_str(mon, 10), _et_to_utc_str(mon, 11),
+        _et_to_utc_str(mon, 2), _et_to_utc_str(mon, 4),
+        _et_to_utc_str(mon, 18), _et_to_utc_str(mon, 19),
+    ]
+    _install_compute_stubs(monkeypatch, entries)
+    res = xv.compute_seat_verdict(_filter_seat(), _FilterArgs(), 0.0)
+    assert res["off_session_bt_dropped"] == 4
+    assert res["unmatched_bt"] == 2  # only the 2 in-session unpaired entries
+
+
+def test_compute_seat_verdict_no_session_filter_keeps_all(real_session, monkeypatch):
+    # With --no-session-filter, ALL 6 backtest entries count as unmatched_bt (pre-#590 behavior).
+    mon = xv.date(2026, 6, 8)
+    entries = [
+        _et_to_utc_str(mon, 10), _et_to_utc_str(mon, 11),
+        _et_to_utc_str(mon, 2), _et_to_utc_str(mon, 4),
+        _et_to_utc_str(mon, 18), _et_to_utc_str(mon, 19),
+    ]
+    _install_compute_stubs(monkeypatch, entries)
+
+    class _NoFilter(_Args):
+        no_session_filter = True
+
+    res = xv.compute_seat_verdict(_filter_seat(), _NoFilter(), 0.0)
+    assert res["off_session_bt_dropped"] == 0
+    assert res["unmatched_bt"] == 6
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
