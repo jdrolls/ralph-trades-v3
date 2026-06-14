@@ -1,31 +1,34 @@
 import sys
-for _m in ("numpy", "pandas"):
-    _mod = sys.modules.get(_m)
-    if _mod is not None and not isinstance(_mod, type(sys)):  # MagicMock, not a real module
-        for _k in [k for k in list(sys.modules) if k == _m or k.startswith(_m + ".")]:
+import os
+import types as _types
+
+# --- sibling-pollution immunity (graduated FixIssue gotcha) ---
+# Sibling tests (e.g. test_bar_export_alert) replace pandas/numpy/sqlalchemy AND src.* in
+# sys.modules with MagicMocks at import time; pytest imports ALL test modules during collection,
+# so those mocks are cached by the time this module imports. Set sys.path, then drop every
+# MagicMock-contaminated entry for the modules we depend on (real modules are KEPT) so the imports
+# below resolve to the REAL source — making this test order-independent. Without dropping the
+# mocked `src.live.session`, `SessionConfig` would be a MagicMock and `can_enter()` a mock value.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ENGINE = os.path.join(_HERE, "..")
+_SCRIPTS = os.path.join(_HERE, "..", "..", "scripts")
+for _path in (_SCRIPTS, _ENGINE):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+for _prefix in ("numpy", "pandas", "sqlalchemy", "src", "refresh_winner_scores"):
+    for _k in [k for k in list(sys.modules) if k == _prefix or k.startswith(_prefix + ".")]:
+        if not isinstance(sys.modules[_k], _types.ModuleType):  # MagicMock, not a real module
             del sys.modules[_k]
+
 import numpy  # noqa: F401  (real)
 import pandas as pd  # real
 
-import os
 from datetime import time
 
 import pytest
 
-
-_mod = sys.modules.get("sqlalchemy")
-if _mod is not None and not isinstance(_mod, type(sys)):
-    for _k in [k for k in list(sys.modules) if k == "sqlalchemy" or k.startswith("sqlalchemy.")]:
-        del sys.modules[_k]
-
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_ENGINE = os.path.join(_HERE, "..")
-_SCRIPTS = os.path.join(_HERE, "..", "..", "scripts")
-for _path in (_ENGINE, _SCRIPTS):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
-
-from src.live.session import SessionConfig
+from src.live.session import SessionConfig  # real (mock dropped above)
 from refresh_winner_scores import compute_rth_aggregates, _entry_to_et  # noqa
 
 
