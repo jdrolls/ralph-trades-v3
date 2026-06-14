@@ -539,6 +539,8 @@ def main() -> int:
     best_dist: dict = {}
 
     # Compute + persist in input-order chunks so a long run banks durable progress.
+    # Per-winner output streams (flush=True) so a slow/timed-out run still shows the
+    # verdicts it DID complete — backtests are multi-minute on big instruments.
     from src.database.connection import get_db as _get_db  # type: ignore
     for start in range(0, len(winners), args.chunk_size):
         chunk = winners[start:start + args.chunk_size]
@@ -551,15 +553,6 @@ def main() -> int:
                      "scored": False, "best_session": None, "sessions_tried": None,
                      "reason": f"defer: compute exception: {e}", "is_error_defer": True}
             computed.append(r)
-
-        if not args.dry_run:
-            with _get_db() as db:
-                for r in computed:
-                    if r["scored"]:
-                        _persist_session(db, r["winner_id"], r["best_session"],
-                                         r["sessions_tried"], SESSION_GRID_VERSION, dry_run=False)
-
-        for r in computed:
             results.append(r)
             if r["scored"]:
                 scored += 1
@@ -571,7 +564,15 @@ def main() -> int:
             if not args.json:
                 tag = (f"best={r['best_session']} K={r['sessions_tried']}"
                        if r["scored"] else "DEFER")
-                print(f"  {r['winner_id'][:8]} {str(r.get('instrument')):10} {tag:22} {r['reason']}")
+                print(f"  {str(r['winner_id'])[:8]} {str(r.get('instrument')):10} {tag:22} {r['reason']}",
+                      flush=True)
+
+        if not args.dry_run:
+            with _get_db() as db:
+                for r in computed:
+                    if r["scored"]:
+                        _persist_session(db, r["winner_id"], r["best_session"],
+                                         r["sessions_tried"], SESSION_GRID_VERSION, dry_run=False)
 
     processed = len(results)
     summary = {
