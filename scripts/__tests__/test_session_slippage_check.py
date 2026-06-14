@@ -74,17 +74,17 @@ def test_percentile_cont():
     assert m.percentile_cont([1, 2, 3, 4], 1.0) == 4.0
 
 
-def test_pair_entries_nearest_1to1_and_exclusions():
+def test_pair_entries_most_adverse_and_exclusions():
     base = _utc(2026, 6, 15, 13, 0)
     from datetime import timedelta
     e = lambda acct, side, px, dt, root="MNQ": m.Entry(acct, side, px, dt, root)
     entries = [
         e("SimCT-Apex-1", "Long", 100.00, base),                       # sim master
-        e("APEX-123",     "Long", 100.50, base + timedelta(seconds=1)),# eligible follower (1 tick? 0.25 -> 2t)
+        e("APEX-123",     "Long", 100.50, base + timedelta(seconds=1)),# eligible follower (0.25 tick -> 2t)
         e("APEX-123",     "Long", 100.25, base + timedelta(seconds=8)),# too far (>5s) for this sim
         e("SimRalph-7",   "Long", 100.50, base + timedelta(seconds=1)),# bench follower -> EXCLUDED
     ]
-    pairs = m.pair_entries(entries, max_gap_secs=5.0)
+    pairs = m.pair_entries(entries, 0.25, max_gap_secs=5.0)
     assert len(pairs) == 1, pairs
     sim, fol, slip = pairs[0]
     assert sim.account == "SimCT-Apex-1" and fol.account == "APEX-123"
@@ -95,7 +95,23 @@ def test_pair_entries_nearest_1to1_and_exclusions():
         e("APEX-123",     "Short", 100.50, base),       # opposite side
         e("APEX-123",     "Long", 100.50, base, "ES"),  # different root
     ]
-    assert m.pair_entries(entries2) == []
+    assert m.pair_entries(entries2, 0.25) == []
+
+
+def test_pair_entries_picks_most_adverse_not_nearest():
+    # Two follower fills within the window: a NEARER good fill and a slightly-later
+    # WORSE fill. The conservative gate must keep the worse one (Forge #2).
+    base = _utc(2026, 6, 15, 13, 0)
+    from datetime import timedelta
+    e = lambda acct, px, dt: m.Entry(acct, "Long", px, dt, "MNQ")
+    entries = [
+        e("SimCT-Apex-1", 100.00, base),
+        e("APEX-123", 100.25, base + timedelta(milliseconds=200)),  # nearer, only 1 tick worse
+        e("APEX-123", 101.00, base + timedelta(seconds=2)),         # later, 4 ticks worse
+    ]
+    pairs = m.pair_entries(entries, 0.25)
+    assert len(pairs) == 1
+    assert pairs[0][2] == 4  # most-adverse, not the nearer 1-tick fill
 
 
 def test_pair_entries_consume_once():
@@ -108,8 +124,27 @@ def test_pair_entries_consume_once():
         e("SimCT-Apex-1", "Long", 100.00, base + timedelta(seconds=1)),
         e("APEX-123",     "Long", 100.50, base + timedelta(milliseconds=500)),
     ]
-    pairs = m.pair_entries(entries)
+    pairs = m.pair_entries(entries, 0.25)
     assert len(pairs) == 1
+
+
+def test_pair_entries_uses_passed_tick_not_fallback():
+    # Same prices, different tick -> different slip. Proves the resolved DB tick is
+    # used, not the per-root fallback (Forge #3). 0.50 price diff: tick 0.25 -> 2t,
+    # tick 0.05 -> 10t.
+    base = _utc(2026, 6, 15, 13, 0)
+    e = lambda acct, px: m.Entry(acct, "Long", px, base, "MNQ")
+    entries = [e("SimCT-Apex-1", 100.00), e("APEX-123", 100.50)]
+    assert m.pair_entries(list(entries), 0.25)[0][2] == 2
+    assert m.pair_entries(list(entries), 0.05)[0][2] == 10
+
+
+def test_round_half_away():
+    assert m._round_half_away(0.5) == 1
+    assert m._round_half_away(1.5) == 2     # not banker's 2... (2 here) ; 2.5 -> 3 proves half-away
+    assert m._round_half_away(2.5) == 3     # banker's would give 2
+    assert m._round_half_away(-0.5) == -1
+    assert m._round_half_away(2.4) == 2
 
 
 def test_evaluate_floors_pass():
@@ -120,17 +155,32 @@ def test_evaluate_floors_pass():
 
 
 def test_evaluate_floors_floor1_fail():
-    # sl_ticks=2 < 2*median(2.0)=4 -> floor1 fails.
+    # sl_ticks=2 < 2*median(2.0)=4 -> floor1 fails; floor2 (1.5<=1250) passes.
     v = m.evaluate_floors(n_pairs=30, median_ticks=2.0, p95_ticks=3.0, sl_ticks_val=2,
                           tick_value=0.5, contract_size=1.0, daily_loss_limit=2500.0, min_pairs=20)
     assert v.verdict == "FAIL", v
+    # Pin the attribution so a swapped-floor-logic bug can't pass (pr-test M1).
+    assert v.floors[0].name == "floor1_sl_vs_median" and v.floors[0].passed is False
+    assert v.floors[1].name == "floor2_p95_vs_dll" and v.floors[1].passed is True
 
 
 def test_evaluate_floors_floor2_fail():
-    # SI-like blowout: p95=130 * $25 * 1 = $3250 > 0.5*2500=$1250.
+    # SI-like blowout: p95=130 * $25 * 1 = $3250 > 0.5*2500=$1250; floor1 (300>=70) passes.
     v = m.evaluate_floors(n_pairs=30, median_ticks=35.0, p95_ticks=130.0, sl_ticks_val=300,
                           tick_value=25.0, contract_size=1.0, daily_loss_limit=2500.0, min_pairs=20)
     assert v.verdict == "FAIL", v
+    assert v.floors[0].name == "floor1_sl_vs_median" and v.floors[0].passed is True
+    assert v.floors[1].name == "floor2_p95_vs_dll" and v.floors[1].passed is False
+
+
+def test_evaluate_floors_exact_boundaries_pass():
+    # The literal go/no-go comparators on a real-money gate (pr-test M2):
+    #   floor1 >= (sl == 2*median), floor2 <= (p95_risk == 0.5*DLL), n >= min (n == min).
+    # sl=2 == 2*median(1.0); p95_risk = 2*0.5*1 = 1.0 == 0.5*DLL(2.0); n == min_pairs.
+    v = m.evaluate_floors(n_pairs=20, median_ticks=1.0, p95_ticks=2.0, sl_ticks_val=2,
+                          tick_value=0.5, contract_size=1.0, daily_loss_limit=2.0, min_pairs=20)
+    assert v.verdict == "PASS", v
+    assert v.floors[0].passed is True and v.floors[1].passed is True
 
 
 def test_evaluate_floors_insufficient_data():

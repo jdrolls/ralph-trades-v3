@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass, field, asdict
@@ -81,6 +82,14 @@ def parse_hhmm(s: str) -> time:
     return time(h, m)
 
 
+def _round_half_away(x: float) -> float:
+    """Round half AWAY from zero — matches Postgres ROUND (docs/12 uses it) and is
+    the conservative direction for a slippage gate (a +0.5-tick adverse fill rounds
+    to 1, not 0). Python's built-in round() is banker's (half-to-even) and would
+    under-report half-tick slippage toward leniency."""
+    return math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
+
+
 def slip_ticks(side: str, sim_price: float, follower_price: float, tick_size: float) -> Optional[float]:
     """Cross-broker entry slippage in ticks, POSITIVE = follower filled WORSE.
 
@@ -88,6 +97,7 @@ def slip_ticks(side: str, sim_price: float, follower_price: float, tick_size: fl
     Short: follower sold lower  -> (sim - follower) / tick
     Mirrors docs/prop-farming/12. Returns None for an unknown side or a
     non-positive tick (so a bad row drops out rather than corrupting the metric).
+    Rounds half-away-from-zero to match Postgres ROUND and stay conservative.
     """
     if tick_size is None or tick_size <= 0:
         return None
@@ -98,7 +108,7 @@ def slip_ticks(side: str, sim_price: float, follower_price: float, tick_size: fl
         raw = (sim_price - follower_price) / tick_size
     else:
         return None
-    return round(raw)
+    return _round_half_away(raw)
 
 
 def et_time_in_window(dt_utc: datetime, start_t: time, end_t: time) -> bool:
@@ -148,14 +158,20 @@ class Entry:
         return not self.account.startswith(_SIM_MASTER_PREFIX) and not self.account.startswith(_BENCH_PREFIX)
 
 
-def pair_entries(entries: list[Entry], max_gap_secs: float = 5.0) -> list[tuple[Entry, Entry, float]]:
-    """Pair each SIM-master entry to its NEAREST-in-time eligible-follower entry
+def pair_entries(entries: list[Entry], tick_size: float, max_gap_secs: float = 5.0) -> list[tuple[Entry, Entry, float]]:
+    """Pair each SIM-master entry to the MOST ADVERSE eligible-follower entry
     (same side, same root, |Δt| < max_gap_secs), consuming each follower once.
 
-    This TIGHTENS docs/12's SQL self-join (which emits every qualifying pair) to a
-    1:1 nearest match. For the real ~1:1 sim->follower data the two are identical;
-    the 1:1 form avoids the many-to-many double-count the docs JOIN would produce
-    in a dense window (cf. the FixIssue nearest-match acceptance/consume-once rule).
+    Conservative-by-design for a safety gate: among the candidate follower fills
+    inside the copy-trade window we keep the WORST (largest positive slip), not the
+    nearest-in-time — a fast good fill must not mask a delayed bad one (Forge #2).
+    same-account-pair + same-root + same-side + the tight window keep candidates to
+    the genuine copy of that entry; consuming each follower once avoids the
+    many-to-many double-count (cf. the FixIssue nearest-match consume-once rule).
+
+    `tick_size` is the seat's AUTHORITATIVE tick (instruments.tick_size), not a
+    per-root guess — a wrong tick under-reports slippage toward a false PASS
+    (Forge #3). Callers resolve it once for the single-root cohort.
 
     Returns (sim_entry, follower_entry, slip_ticks) per matched pair.
     """
@@ -165,25 +181,24 @@ def pair_entries(entries: list[Entry], max_gap_secs: float = 5.0) -> list[tuple[
     pairs: list[tuple[Entry, Entry, float]] = []
     # Deterministic order: earliest sim first.
     for s in sorted(sims, key=lambda e: e.nt_time):
-        best: Optional[int] = None
-        best_gap = max_gap_secs
+        worst_i: Optional[int] = None
+        worst_slip: Optional[float] = None
         for i, f in enumerate(followers):
             if i in used:
                 continue
             if f.side != s.side or f.root != s.root or f.account == s.account:
                 continue
-            gap = abs((s.nt_time - f.nt_time).total_seconds())
-            if gap < best_gap:
-                best, best_gap = i, gap
-        if best is None:
+            if abs((s.nt_time - f.nt_time).total_seconds()) >= max_gap_secs:
+                continue
+            st = slip_ticks(s.side, float(s.price), float(f.price), tick_size)
+            if st is None:
+                continue
+            if worst_slip is None or st > worst_slip:
+                worst_i, worst_slip = i, st
+        if worst_i is None:
             continue
-        f = followers[best]
-        tick = _TICK_SIZE_FALLBACK.get(s.root, _DEFAULT_TICK_SIZE)
-        st = slip_ticks(s.side, float(s.price), float(f.price), tick)
-        if st is None:
-            continue
-        used.add(best)
-        pairs.append((s, f, st))
+        used.add(worst_i)
+        pairs.append((s, followers[worst_i], worst_slip))
     return pairs
 
 
@@ -339,10 +354,19 @@ def fetch_window_entries(db, seat: SeatSpec, days: int, start_t: time, end_t: ti
     rows = db.execute(text("""
         SELECT account, side, price, nt_time, instrument
           FROM nt_executions
-         WHERE classification IN ('matched_order','matched_position','mirror')
+         -- ENTRY fills only: sim-master entries are 'matched_order', followers are
+         -- 'mirror'; the sim EXIT class 'matched_position' (#280) is EXCLUDED so an
+         -- entry is never paired to an exit (verified vs prod nt_executions). The
+         -- gate measures ENTRY slippage specifically.
+         WHERE classification IN ('matched_order','mirror')
+         -- the seat's ROOT only: without this, a multi-instrument account's clean
+         -- (e.g. MNQ) pairs would pool into one median/p95 and be floor-checked with
+         -- THIS seat's tick_value/DLL -> false PASS for a seat with no in-window data
+         -- (Forge #1). Handles both 'MNQ 09-26' and 'MNQ.v.0' instrument forms.
+           AND split_part(split_part(instrument, ' ', 1), '.', 1) = :root
            AND nt_time >= NOW() - make_interval(days => :days)
            AND account = ANY(:accounts)
-    """), {"days": days, "accounts": accounts}).fetchall()
+    """), {"days": days, "accounts": accounts, "root": seat.root}).fetchall()
 
     out: list[Entry] = []
     for r in rows:
@@ -366,7 +390,10 @@ def run_check(strategy_id: int, start_t: time, end_t: time, days: int,
         seat = resolve_seat(db, strategy_id)
         entries = fetch_window_entries(db, seat, days, start_t, end_t)
 
-    pairs = pair_entries(entries)
+    # Resolve the seat's authoritative tick once for the single-root cohort; the
+    # per-root fallback is a last resort only when instruments.tick_size is absent.
+    tick = seat.tick_size if (seat.tick_size and seat.tick_size > 0) else _TICK_SIZE_FALLBACK.get(seat.root, _DEFAULT_TICK_SIZE)
+    pairs = pair_entries(entries, tick_size=tick)
     slips = [p[2] for p in pairs]
     median = percentile_cont(slips, 0.5)
     p95 = percentile_cont(slips, 0.95)
@@ -384,7 +411,7 @@ def main() -> int:
     ap.add_argument("--strategy-id", type=int, required=True, help="live_strategies.id")
     ap.add_argument("--session-start", default="08:00", help="ET window start HH:MM (default 08:00 — OVERLAP pre-RTH)")
     ap.add_argument("--session-end", default="09:30", help="ET window end HH:MM (default 09:30 — RTH open)")
-    ap.add_argument("--days", type=int, default=30, help="lookback trading-day window (default 30)")
+    ap.add_argument("--days", type=int, default=30, help="calendar-day lookback window (default 30)")
     ap.add_argument("--min-pairs", type=int, default=20, help="min paired fills to certify (default 20)")
     ap.add_argument("--sl-ticks", type=int, default=None, help="override winner sl_ticks for Floor 1")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of a human report")

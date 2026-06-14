@@ -53,8 +53,13 @@ No live seat gets a non-RTH session until ALL of:
 - **Gate B** needs #600 (or a manual verified-tier reset).
 
 ## 4. Gate C — deploy the widened watchdog (safe to deploy now)
-The widen only auto-restarts a **down** executor during 08:00–09:30 ET, when
-nothing trades yet (pure upside; zero fills disrupted). Deploy git-only:
+The widen covers BOTH recovery paths (down/failed service AND active-but-stale
+heartbeat) into 08:00–09:30 ET. **Pre-pilot** (no OVERLAP seats) nothing trades
+before RTH, so a restart in that band has no open position to disrupt. **Once an
+OVERLAP seat is live**, a stale-heartbeat restart in 08:00–09:30 ET *can* interrupt
+a live OVERLAP position — accepted tradeoff: the executor reloads open positions
+on restart, so auto-recovering a wedged executor beats leaving it wedged through
+the window. Deploy git-only:
 ```bash
 # from a clean origin/main after this PR merges:
 git archive origin/main -- scripts/ralph-live-heartbeat.sh | ssh dora 'cd ~/live/ralph-trades-v3 && tar -x'

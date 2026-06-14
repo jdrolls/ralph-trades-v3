@@ -17,12 +17,18 @@
 #
 # Window start widened 13:30→12:00 UTC for the OVERLAP-window pilot (#597 /
 # EPIC #595·P0.5): OVERLAP seats enter from 08:00 ET (= 12:00 UTC under EDT),
-# BEFORE RTH's 09:30 ET open, so a pre-open executor crash must be auto-
-# recovered, not merely alerted. Pre-pilot this only ever auto-restarts a
-# DOWN executor during 08:00–09:30 ET when nothing is trading yet — pure
-# upside (ready for the open), zero fills disrupted. (The UTC bounds assume
-# EDT, matching this script's existing convention; a DST-correct ET gate is
-# out of scope for #597 and tracked with the rest of the watchdog work.)
+# BEFORE RTH's 09:30 ET open, so a pre-open executor failure must be auto-
+# recovered, not merely alerted. This widens BOTH recovery paths below — a
+# down/failed service AND an active-but-stale heartbeat — into the 08:00–09:30
+# ET band. Pre-pilot, no seat trades before RTH, so a restart in that band has
+# no open position to disrupt. ONCE OVERLAP seats are live, a stale-heartbeat
+# restart during 08:00–09:30 ET CAN interrupt a live OVERLAP position — an
+# accepted tradeoff: the executor reloads open positions on restart, so
+# auto-recovering a wedged executor beats leaving it wedged through the window.
+# (The UTC bounds assume EDT, matching this script's existing convention; under
+# EST 12:00 UTC = 07:00 ET, which only over-covers the pre-market hour and is
+# harmless. A DST-correct ET gate — and the pre-existing 20:00-UTC end bound
+# that drops the final RTH hour under EST — are out of scope for #597.)
 #
 # Boot grace (BOOT_GRACE_SEC=900, i.e. 15 min) — the executor's cold-start
 # sequence runs IBKR contract qualification + bar loading sequentially across
@@ -83,10 +89,10 @@ log() {
 
 # In-market check: 12:00–20:00 UTC Mon–Fri (widened from 13:30 for #597, see header).
 # DOW: 1=Mon ... 5=Fri ... 7=Sun
-# MARKET_SESSION_START_UTC is overridable purely so the stub-harness can pin a
-# boundary; production leaves it at the default 1200.
-MARKET_SESSION_START_UTC="${MARKET_SESSION_START_UTC:-1200}"
-MARKET_SESSION_END_UTC="${MARKET_SESSION_END_UTC:-2000}"
+# Session bounds in UTC (widened start; see header). Plain constants — NOT env-
+# overridable, so production can't silently shift the watchdog's auto-restart window.
+MARKET_SESSION_START_UTC=1200
+MARKET_SESSION_END_UTC=2000
 in_market_session() {
     local dow
     dow=$(date -u +%u)
