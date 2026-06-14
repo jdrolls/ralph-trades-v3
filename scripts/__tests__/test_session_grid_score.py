@@ -448,6 +448,48 @@ def test_persist_chunk_no_scored_items_is_noop():
     assert persisted == 0 and failures == 0 and db.committed is False and db.executed == []
 
 
+def test_sentinel_persists_globex_end_to_end():
+    """#610 END-TO-END (closes pr-test + Forge LOW): a permanent <2-in-sample winner's verdict
+    from the REAL compute_session_score, fed through the REAL persist_chunk, actually WRITES
+    best_session=GLOBEX + the grid_version to the DB (not merely returns scored=True). This is the
+    non-tautological convergence proof — it drives compute -> persist -> the row write that
+    removes the winner from the `session_scored_at IS NULL` cohort. Engine I/O is stubbed (restored
+    in finally); the fake db keys rowcount off params['wid']."""
+    _ensure_sqlalchemy_stub()
+    try:
+        import edge_validate as ev
+    except Exception as exc:                       # depless Mac w/o edge_validate deps -> dora runs it
+        print(f"    (skip: edge_validate import: {exc})")
+        return
+
+    class _DF:
+        columns = ["EntryTime", "Profit"]
+        def __len__(self): return 1
+
+    class _Args:
+        validation_frac = 0.3
+
+    saved_bt = ev.run_full_backtest
+    saved_split = sgs._split_trades_by_session
+    ev.run_full_backtest = lambda *a, **k: {"trades_df": _DF()}
+    sgs._split_trades_by_session = lambda df, b, vf: ({}, False, None)   # val_boundary=None
+    try:
+        winner = {"id": "w-e2e", "strategy_type_id": "donchian", "instrument_id": "MNQ",
+                  "parameters": {}, "discovery_data_end": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        r = sgs.compute_session_score(winner, _Args(), slippage_eta=0.0)   # REAL compute
+    finally:
+        ev.run_full_backtest = saved_bt
+        sgs._split_trades_by_session = saved_split
+
+    assert r["scored"] is True and r["best_session"] == "GLOBEX", r["reason"]
+    db = _FakeDB({"w-e2e": 1})
+    persisted, failures = sgs.persist_chunk(_fake_get_db(db), [r], 7)      # REAL persist
+    assert persisted == 1 and failures == 0 and db.committed is True
+    wrote = db.executed[0]                                                 # the actual row write
+    assert wrote["bs"] == "GLOBEX" and wrote["gv"] == 7 and wrote["wid"] == "w-e2e"
+    assert wrote["k"] == 0        # sessions_tried=0 persisted -> distinct from a window verdict
+
+
 def test_cohort_order_is_oldest_first_for_resumable_drain():
     """Forge #598 MED (gating): the cron-wired nightly drain is budget-bounded and only
     SCORED winners persist session_scored_at, so the default cohort MUST be ordered
