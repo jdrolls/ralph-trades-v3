@@ -74,11 +74,16 @@ Usage (on dora):
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
+import multiprocessing
 import os
 import sys
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
+from functools import partial
 from typing import Callable, Optional
 
 # scripts/ on path so `import edge_validate` (sibling) reuses its exact OOS primitives;
@@ -109,6 +114,12 @@ BASELINE_SESSION = "GLOBEX"           # the 24/5 no-filter baseline (and the saf
 # >this fraction of processed winners ERROR-deferring (not benign "no OOS data yet") signals
 # a systemic break (config/loader/data). Standalone script -> loud stdout alarm (not Telegram).
 ERROR_DEFER_ALARM_FRACTION = 0.25
+
+# Worker-pool start method = "fork" by design (mirrors edge_validate / refresh_winner_scores,
+# #537/#544): the parent pre-loads each instrument's bars into the process-wide DataLoader cache
+# and disposes the SQLAlchemy engine BEFORE forking, so workers inherit a populated cache
+# copy-on-write and hold no DB lock / open fd. --workers 1 stays byte-identical (the serial path).
+_MP_START_METHOD = "fork"
 
 
 # --------------------------------------------------------------------------- #
@@ -706,6 +717,73 @@ def _load_winners(db, args, grid_version: int):
     return winners
 
 
+def _compute_error_defer(w: dict, error) -> dict:
+    """The error-defer result shape for a winner whose compute raised (is_error_defer=True so it
+    feeds the systemic-break alarm and is NEVER persisted as a scored verdict). Identical to the
+    inline except-block the serial path used before #613 parallelization (plus strategy_type, which
+    no consumer keys on — purely additive)."""
+    return {"winner_id": str(w["id"]), "instrument": w.get("instrument_id"),
+            "strategy_type": w.get("strategy_type_id"),
+            "scored": False, "best_session": None, "sessions_tried": None,
+            "reason": f"defer: compute exception: {error}", "is_error_defer": True}
+
+
+def _compute_chunk(winners: list, args, slippage_eta: float, executor) -> list:
+    """Compute one chunk's session verdicts in INPUT ORDER. executor=None -> serial (byte-identical
+    to the pre-#613 single-process path). With an executor, submit across worker processes and place
+    each result at its INPUT index (as_completed returns out of order). Mirrors
+    edge_validate._compute_all_winner_verdicts_with_executor (#544): a BrokenProcessPool NEVER drops
+    a winner — every unfilled slot is recomputed inline (later chunks degrade to single-process).
+    The CI bootstrap uses a FIXED seed, so worker results are byte-identical to serial."""
+    if executor is None:
+        out = []
+        for w in winners:
+            try:
+                out.append(compute_session_score(w, args, slippage_eta))
+            except Exception as e:                 # never let one winner abort the batch
+                out.append(_compute_error_defer(w, e))
+        return out
+
+    n = len(winners)
+    results: list = [None] * n
+    compute_one = partial(compute_session_score, args=args, slippage_eta=slippage_eta)
+    pool_broke = False
+    try:
+        fut_to_idx = {}
+        for i, w in enumerate(winners):
+            try:
+                fut_to_idx[executor.submit(compute_one, w)] = i
+            except BrokenProcessPool:
+                pool_broke = True
+                break
+            except Exception as e:
+                results[i] = _compute_error_defer(w, f"worker-submit: {e}")
+        for fut in as_completed(fut_to_idx):
+            i = fut_to_idx[fut]
+            try:
+                results[i] = fut.result()
+            except BrokenProcessPool:
+                pool_broke = True
+                break
+            except Exception as e:
+                results[i] = _compute_error_defer(winners[i], f"worker: {e}")
+    except BrokenProcessPool:
+        pool_broke = True
+
+    if pool_broke:
+        print("  🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners "
+              "inline; later chunks degrade to single-process", flush=True)
+    # No silent drop: any slot the pool did not fill is recomputed inline.
+    for i, w in enumerate(winners):
+        if results[i] is None:
+            try:
+                results[i] = compute_session_score(w, args, slippage_eta)
+            except Exception as e:
+                results[i] = _compute_error_defer(w, f"inline-fallback: {e}")
+    assert all(r is not None for r in results), "_compute_chunk: result gap"
+    return results
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="#598 session-grid scorer (re-rank research only).")
     ap.add_argument("--winner-id", type=str, default=None, help="Single winner UUID")
@@ -727,11 +805,16 @@ def main() -> int:
     ap.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
     ap.add_argument("--expectancy-bound-frac", type=float, default=DEFAULT_EXPECTANCY_BOUND_FRAC)
     ap.add_argument("--chunk-size", type=int, default=50, help="Winners per persist chunk")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="Backtest compute worker processes (fork pool; 1 = serial, byte-identical). "
+                         "Caps at os.cpu_count(). Safe only when ralph-engine is paused (free cores).")
     ap.add_argument("--dry-run", action="store_true", help="Compute but do NOT write the DB")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     if args.chunk_size < 1:
         ap.error("--chunk-size must be >= 1")
+    if args.workers < 1:
+        ap.error("--workers must be >= 1")
     if not (0.0 <= args.validation_frac < 1.0):
         ap.error("--validation-frac must be in [0.0, 1.0)")
 
@@ -769,39 +852,49 @@ def main() -> int:
     persisted = persist_failures = 0
     best_dist: dict = {}
 
+    # Optional fork pool (#613): the winners-query session is CLOSED, so dispose the DB engine and
+    # preload each instrument's bars before forking (workers inherit the cache COW + hold no DB lock
+    # — the #537/#544 contract). --workers 1 -> executor=None -> the serial path (byte-identical).
+    executor = None
+    if args.workers > 1:
+        ev._prepare_for_fork(winners)   # sync_engine.dispose() + preload_bars (shared, proven)
+        eff = max(1, min(args.workers, os.cpu_count() or 1))
+        mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+        gc.freeze()                     # keep the preloaded cache pages out of child GC churn (COW)
+        executor = ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx)
+        if not args.json:
+            print(f"  parallel compute: {eff} worker process(es)", flush=True)
+
     # Compute + persist in input-order chunks so a long run banks durable progress.
     # Per-winner output streams (flush=True) so a slow/timed-out run still shows the
     # verdicts it DID complete — backtests are multi-minute on big instruments.
     from src.database.connection import get_db as _get_db  # type: ignore
-    for start in range(0, len(winners), args.chunk_size):
-        chunk = winners[start:start + args.chunk_size]
-        computed = []
-        for w in chunk:
-            try:
-                r = compute_session_score(w, args, slippage_eta)
-            except Exception as e:  # never let one winner abort the batch
-                r = {"winner_id": str(w["id"]), "instrument": w.get("instrument_id"),
-                     "scored": False, "best_session": None, "sessions_tried": None,
-                     "reason": f"defer: compute exception: {e}", "is_error_defer": True}
-            computed.append(r)
-            results.append(r)
-            if r["scored"]:
-                scored += 1
-                best_dist[r["best_session"]] = best_dist.get(r["best_session"], 0) + 1
-            elif r.get("is_error_defer"):
-                error_defers += 1
-            else:
-                benign_defers += 1
-            if not args.json:
-                tag = (f"best={r['best_session']} K={r['sessions_tried']}"
-                       if r["scored"] else "DEFER")
-                print(f"  {str(r['winner_id'])[:8]} {str(r.get('instrument')):10} {tag:22} {r['reason']}",
-                      flush=True)
+    try:
+        for start in range(0, len(winners), args.chunk_size):
+            chunk = winners[start:start + args.chunk_size]
+            computed = _compute_chunk(chunk, args, slippage_eta, executor)   # input-order
+            for r in computed:
+                results.append(r)
+                if r["scored"]:
+                    scored += 1
+                    best_dist[r["best_session"]] = best_dist.get(r["best_session"], 0) + 1
+                elif r.get("is_error_defer"):
+                    error_defers += 1
+                else:
+                    benign_defers += 1
+                if not args.json:
+                    tag = (f"best={r['best_session']} K={r['sessions_tried']}"
+                           if r["scored"] else "DEFER")
+                    print(f"  {str(r['winner_id'])[:8]} {str(r.get('instrument')):10} {tag:22} {r['reason']}",
+                          flush=True)
 
-        if not args.dry_run:
-            p, f = persist_chunk(_get_db, computed, SESSION_GRID_VERSION)
-            persisted += p
-            persist_failures += f
+            if not args.dry_run:
+                p, f = persist_chunk(_get_db, computed, SESSION_GRID_VERSION)
+                persisted += p
+                persist_failures += f
+    finally:
+        if executor is not None:
+            executor.shutdown()
 
     processed = len(results)
     summary = {
