@@ -122,6 +122,21 @@ def recovery_rate(pairs: list) -> Optional[float]:
     return agree / len(usable)
 
 
+def decide_verdict(rate, sampled: int, usable: int) -> tuple:
+    """Spike verdict from the recovery rate. `usable` is the count of winners with a
+    full-grid best (recovery_rate's denominator) — NOT len(pairs), which can include
+    winners whose full_best is None and are excluded from the rate. Requiring
+    usable >= min_compared keeps a sliver-of-the-sample run from emitting a confident
+    ADOPT/RUN verdict (the count the guard checks must be the same population the rate
+    is computed over). Returns (verdict, min_compared)."""
+    min_compared = max(3, (sampled + 1) // 2) if sampled else 0
+    if rate is None or usable < min_compared:
+        return "INSUFFICIENT_SAMPLE", min_compared
+    if rate >= 0.90:
+        return "ADOPT_SHORTLIST", min_compared
+    return "RUN_FULL_GRID", min_compared
+
+
 def et_in_window(et: datetime, start_t, end_t) -> bool:
     """ET time-of-day membership in [start, end), wrap-aware. PURE window check — NO
     day-of-week filter and NO close-cutoff (those belong to the live executor, not the
@@ -342,21 +357,18 @@ def main() -> int:
 
     rate = recovery_rate(pairs)
     sampled = len(winners)
-    compared = len(pairs)
+    compared = len(pairs)                                  # produced trades + a cheap nomination
+    usable = sum(1 for (_, f) in pairs if f is not None)   # ALSO have a full-grid best = the rate's denominator
     skipped = sampled - compared
-    # A recovery_rate over only a sliver of the sample is NOT a confident verdict — a
-    # recurring backtest/data error could drop most winners and still print a clean
-    # ADOPT/RUN verdict (silent-failure MED). Require enough winners to actually compare.
-    min_compared = max(3, (sampled + 1) // 2) if sampled else 0
-    if rate is None or compared < min_compared:
-        verdict = "INSUFFICIENT_SAMPLE"
-    elif rate >= 0.90:
-        verdict = "ADOPT_SHORTLIST"
-    else:
-        verdict = "RUN_FULL_GRID"
+    # A recovery_rate over only a sliver of the USABLE sample is not a confident verdict
+    # — a recurring backtest/data error (or many full_best=None winners) could leave the
+    # rate computed over too few comparisons while still printing a clean ADOPT/RUN. The
+    # guard must count `usable` (the rate's own denominator), not len(pairs) — Forge MED.
+    verdict, min_compared = decide_verdict(rate, sampled, usable)
     summary = {
         "winners_sampled": sampled,
         "winners_compared": compared,
+        "winners_usable": usable,
         "winners_skipped": skipped,
         "min_compared_for_verdict": min_compared,
         "recovery_rate": rate,
