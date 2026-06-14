@@ -17,7 +17,7 @@ ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/nightly-bat
 # Cap must EXCEED the sum of the per-job timeouts (the sequential worst case), or
 # systemd SIGTERMs the batch mid-run before the last jobs get their full budget.
 # Envelope = backfill 1800 + link 900 + exec-verify 3900 + archetype 600 +
-# edge-validate 3900 + session-grid 1800 (#598) + winner-refresh 5400 + audit 1800
+# edge-validate 3900 + winner-refresh 5400 + session-grid 1800 (#598) + audit 1800
 # = 20100 s (~5.58 h). 21600 s (6 h) clears it with margin (Forge MED — the old
 # 14400/4 h cap was UNDER the envelope, so a legitimately-long night could be cut
 # short). In practice the batch runs ~80 min + the session-grid drain (only

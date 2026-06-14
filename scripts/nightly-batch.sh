@@ -280,7 +280,7 @@ pause_engine() {
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate session-grid winner-refresh post-market-audit"
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh session-grid post-market-audit"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {
@@ -319,10 +319,12 @@ job_timeout() {
         archetype-verify) echo 600;;
         edge-validate)    echo 3900;;
         # Bounded incremental nightly drain of the #598 session-grid re-score backlog
-        # (multi-day, ~16k winners). PARTIAL_OK + resumable cohort: a clean 124 banks the
-        # chunks it committed and resumes next night. Modest cap (vs edge-validate's 3900)
-        # keeps research re-rank from dominating the batch envelope. Override SESSION_GRID_TIMEOUT.
-        session-grid)     echo "${SESSION_GRID_TIMEOUT:-1800}";;
+        # (multi-day, ~16k winners). OUTER cap 1800 = inner SESSION_GRID_TIMEOUT (1500,
+        # set in job_command) + ~300s grace, so the wrapper's inner `timeout` self-times-
+        # out CLEANLY first → a clean 124 the batch classifies PARTIAL (banks committed
+        # SAVEPOINT chunks, resumes next night). Modest vs edge-validate's 3900 — keeps the
+        # research re-rank from dominating the batch envelope. The process-group reap backs it.
+        session-grid)     echo 1800;;
         winner-refresh)   echo 5400;;
         post-market-audit) echo 1800;;
         *)                echo 1800;;
@@ -353,12 +355,14 @@ job_command() {
         # and --workers 1 stays byte-identical. Override via WINNER_REFRESH_WORKERS.
         winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
         # #598 session-grid scorer — RE-RANK RESEARCH ONLY (writes additive winners.best_session
-        # columns no picker/executor reads). Inlined like winner-refresh: single-threaded (no
-        # ProcessPool to orphan), so the batch's outer `timeout` + process-group reap suffice — no
-        # dedicated wrapper. No --rescore: the default cohort is exactly the un-scored / stale-vintage
-        # fleet, so each night drains the next chunk deterministically and resumes where it left off.
-        # Small --chunk-size: a partial-timeout (PARTIAL_OK) loses at most the in-flight chunk.
-        session-grid)     echo "$VENV_PY $SCRIPT_DIR/session_grid_score.py --chunk-size ${SESSION_GRID_CHUNK_SIZE:-25}";;
+        # columns no picker/executor reads). WRAPPED (not inlined) because the scorer prints
+        # "🚨 ALARM"/"🚨 persist anomaly" but ALWAYS exits 0 — the wrapper greps for 🚨 and pages
+        # even at exit 0 (silent-failure shield, same role as edge-validate-wrapper). Inner
+        # SESSION_GRID_TIMEOUT (1500) < the OUTER job_timeout (1800) so the inner self-times-out
+        # cleanly → a clean 124 the batch classifies PARTIAL (banks SAVEPOINT chunks, resumes next
+        # night). Scorer is single-threaded (no ProcessPool to orphan). No --rescore: the default
+        # cohort is the un-scored / stale-vintage fleet, drained oldest-first + resumably.
+        session-grid)     echo "SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-25} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
         post-market-audit) echo "bash $SCRIPT_DIR/post-market-audit-wrapper.sh";;
         *)                echo "";;
     esac

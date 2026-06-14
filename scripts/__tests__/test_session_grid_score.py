@@ -370,6 +370,24 @@ def test_persist_chunk_no_scored_items_is_noop():
     assert persisted == 0 and failures == 0 and db.committed is False and db.executed == []
 
 
+def test_cohort_order_is_oldest_first_for_resumable_drain():
+    """Forge #598 MED (gating): the cron-wired nightly drain is budget-bounded and only
+    SCORED winners persist session_scored_at, so the default cohort MUST be ordered
+    oldest-first (FIFO) or the backlog tail starves under a newest-first order — the
+    freshest winners would be re-touched every night and the older tail never converge.
+    Raw-SQL ordering invariant → assert the clause structurally (behaviour proven by the
+    dora real-artifact smoke)."""
+    import inspect
+    src = inspect.getsource(sgs._load_winners)
+    # Target the actual ORDER BY clause, not a prose substring (the explanatory comment
+    # references the old order by name, so a bare "edge_validated_at DESC" check would
+    # false-trip on the comment, not the code).
+    assert "ORDER BY COALESCE(edge_validated_at, validated_at) ASC" in src, \
+        "default cohort must drain oldest-first (FIFO) so the bounded nightly run converges"
+    assert "ORDER BY edge_validated_at DESC" not in src, \
+        "the starving newest-first ORDER BY clause must be gone"
+
+
 def test_assert_no_oos_leak_boundary_day_inclusive():
     """Forge HIGH re-verify: a midnight (date-granular) boundary makes the WHOLE boundary day
     in-sample, so a boundary-day trade (e.g. 14:00) must NOT be flagged as a leak; only a
