@@ -360,9 +360,13 @@ job_command() {
         # even at exit 0 (silent-failure shield, same role as edge-validate-wrapper). Inner
         # SESSION_GRID_TIMEOUT (1500) < the OUTER job_timeout (1800) so the inner self-times-out
         # cleanly → a clean 124 the batch classifies PARTIAL (banks SAVEPOINT chunks, resumes next
-        # night). Scorer is single-threaded (no ProcessPool to orphan). No --rescore: the default
-        # cohort is the un-scored / stale-vintage fleet, drained oldest-first + resumably.
-        session-grid)     echo "SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-25} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
+        # night). #613: --workers parallelizes the per-winner backtest compute — safe here because
+        # the batch pauses ralph-engine so the cores are free; the scorer caps eff at os.cpu_count,
+        # --workers 1 stays byte-identical, and the run_one_job process-group reap is the backstop
+        # for any ProcessPool workers the inner timeout's python-death leaves behind (same as
+        # edge-validate/winner-refresh). No --rescore: the default cohort is the un-scored /
+        # stale-vintage fleet, drained oldest-first + resumably.
+        session-grid)     echo "SESSION_GRID_WORKERS=${SESSION_GRID_WORKERS:-8} SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-25} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
         post-market-audit) echo "bash $SCRIPT_DIR/post-market-audit-wrapper.sh";;
         *)                echo "";;
     esac

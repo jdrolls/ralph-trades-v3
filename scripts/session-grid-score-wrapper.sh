@@ -41,6 +41,10 @@ LOCK_FILE="${SESSION_GRID_LOCK:-/tmp/ralph-session-grid-score.lock}"
 # fires first so a bounded nightly drain yields a clean 124 the batch names PARTIAL.
 RUN_TIMEOUT="${SESSION_GRID_TIMEOUT:-1500}"
 CHUNK_SIZE="${SESSION_GRID_CHUNK_SIZE:-25}"
+# #613: --workers parallelizes the per-winner backtest compute. Defaults to 1 (serial,
+# byte-identical) OUTSIDE the batch; the nightly batch sets SESSION_GRID_WORKERS because it
+# pauses ralph-engine for its duration → the cores are free. The scorer caps eff at os.cpu_count.
+WORKERS="${SESSION_GRID_WORKERS:-1}"
 # Overridable for the stub-harness (defaults to the engine venv python).
 PYBIN="${SESSION_GRID_PY:-$ENGINE_DIR/.venv/bin/python3}"
 
@@ -86,7 +90,7 @@ trap 'rm -f "$RUN_OUT"' EXIT
 
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" "$PYBIN" -u "$SCRIPT_DIR/session_grid_score.py" \
-    --chunk-size "$CHUNK_SIZE" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+    --chunk-size "$CHUNK_SIZE" --workers "$WORKERS" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort before the paging block (losing the
 # alarm/FAILED signal is the exact silent-failure mode this wrapper exists to prevent).
 cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true

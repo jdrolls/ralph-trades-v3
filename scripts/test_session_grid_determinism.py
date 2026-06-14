@@ -1,0 +1,308 @@
+"""
+Determinism tests for session_grid_score's #613 parallel scorer plumbing.
+
+Imports are shimmed so these tests need no sqlalchemy / pandas / numpy / engine venv —
+session_grid_score's heavy imports (edge_validate, src.live.session, src.database) are all
+LAZY (inside functions), so the module imports bare. The expensive per-winner compute
+(compute_session_score) is monkeypatched with a pure deterministic fake keyed by winner id.
+
+Mirrors test_edge_validate_determinism.py (the #544 sibling): proves --workers N produces
+byte-identical, INPUT-ORDER verdicts vs serial, a BrokenProcessPool never drops a winner,
+and main() arms the executor + persists per chunk.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import multiprocessing
+import sys
+import types
+from concurrent.futures import Future
+from concurrent.futures import ProcessPoolExecutor as RealProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+def _shim_key(k: str) -> bool:
+    return (
+        k == "sqlalchemy"
+        or k.startswith("sqlalchemy.")
+        or k == "src"
+        or k.startswith("src.")
+        or k == "edge_validate"
+        or k == "session_grid_score"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _restore_sys_modules():
+    before = {k: sys.modules[k] for k in list(sys.modules) if _shim_key(k)}
+    try:
+        yield
+    finally:
+        for k in [k for k in list(sys.modules) if _shim_key(k)]:
+            sys.modules.pop(k, None)
+        sys.modules.update(before)
+
+
+def install_import_shims() -> None:
+    sqlalchemy = types.ModuleType("sqlalchemy")
+    sqlalchemy.text = lambda sql: sql
+    sys.modules["sqlalchemy"] = sqlalchemy
+
+    src = types.ModuleType("src"); src.__path__ = []
+    sys.modules["src"] = src
+    database = types.ModuleType("src.database"); database.__path__ = []
+    sys.modules["src.database"] = database
+    connection = types.ModuleType("src.database.connection")
+    connection.get_db = lambda: None
+
+    class _FakeEngine:
+        def dispose(self):
+            return None
+
+    connection.sync_engine = _FakeEngine()
+    sys.modules["src.database.connection"] = connection
+
+    live = types.ModuleType("src.live"); live.__path__ = []
+    sys.modules["src.live"] = live
+    session = types.ModuleType("src.live.session")
+    session.SESSION_GRID_VERSION = 1
+    sys.modules["src.live.session"] = session
+
+    # edge_validate is imported lazily as `ev` inside main(); shim the two members main() uses.
+    edge_validate = types.ModuleType("edge_validate")
+    edge_validate._conservative_slippage_eta = lambda: 0.10
+    edge_validate._prepare_for_fork = lambda winners: None
+    sys.modules["edge_validate"] = edge_validate
+
+
+def import_sgs_module():
+    install_import_shims()
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    sys.modules.pop("session_grid_score", None)
+    return importlib.import_module("session_grid_score")
+
+
+class ForkProcessPoolExecutor(RealProcessPoolExecutor):
+    def __init__(self, *args, **kwargs):
+        kwargs.setdefault("mp_context", multiprocessing.get_context("fork"))
+        super().__init__(*args, **kwargs)
+
+
+class InlineExecutor:
+    """Runs submitted work synchronously in-process; same Future contract as a real pool."""
+    def __init__(self, *a, **k):
+        return None
+
+    def submit(self, fn, *args):
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            future.set_exception(exc)
+        return future
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class BrokenPoolExecutor:
+    def __init__(self, *a, **k):
+        return None
+
+    def submit(self, fn, *args):
+        future: Future = Future()
+        future.set_exception(BrokenProcessPool("simulated worker death"))
+        return future
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+def args():
+    return SimpleNamespace(dry_run=False, validation_frac=0.3)
+
+
+def synthetic_winners() -> list[dict]:
+    return [
+        {"id": "winner-001", "strategy_type_id": "trend", "instrument_id": "ES.v.0"},
+        {"id": "winner-002", "strategy_type_id": "mr", "instrument_id": "NQ.v.0"},
+        {"id": "winner-003", "strategy_type_id": "orb", "instrument_id": "CL.v.0"},
+        {"id": "winner-004", "strategy_type_id": "keltner", "instrument_id": "RTY.v.0"},
+        {"id": "winner-005", "strategy_type_id": "va", "instrument_id": "YM.v.0"},
+    ]
+
+
+def fake_session_score(winner, args, slippage_eta):
+    """Deterministic synthetic verdict. winner-003 is a permanent <2-in-sample sentinel
+    (scored=True GLOBEX); winner-002/004 are transient defers; the rest score a window."""
+    wid = winner["id"]
+    base = {"winner_id": wid, "instrument": winner["instrument_id"],
+            "strategy_type": winner["strategy_type_id"]}
+    idx = int(wid.rsplit("-", 1)[1])
+    if wid == "winner-003":
+        return {**base, "scored": True, "best_session": "GLOBEX", "sessions_tried": 0,
+                "reason": "sentinel: synthetic permanent <2-in-sample", "is_error_defer": False}
+    if idx % 2 == 0:
+        return {**base, "scored": False, "best_session": None, "sessions_tried": None,
+                "reason": "defer: synthetic transient too-few-OOS", "is_error_defer": False}
+    return {**base, "scored": True, "best_session": "RTH", "sessions_tried": 3,
+            "reason": f"synthetic window verdict {idx}", "is_error_defer": False}
+
+
+def test_worker_count_does_not_change_verdicts(monkeypatch):
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    winners = synthetic_winners()
+    serial = sgs._compute_chunk(winners, args(), 0.10, None)
+    parallel = sgs._compute_chunk(winners, args(), 0.10, InlineExecutor())
+    assert serial == parallel
+    # INPUT ORDER preserved (as_completed returns out of order; position-indexed must restore it).
+    assert [r["winner_id"] for r in parallel] == [w["id"] for w in winners]
+    assert parallel[2]["best_session"] == "GLOBEX" and parallel[2]["scored"] is True  # sentinel
+
+
+def test_broken_process_pool_falls_back_gap_free(monkeypatch):
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    winners = synthetic_winners()
+    serial = sgs._compute_chunk(winners, args(), 0.10, None)
+    broken = sgs._compute_chunk(winners, args(), 0.10, BrokenPoolExecutor())  # every submit dies
+    assert len(broken) == len(winners)
+    assert all(r is not None for r in broken)
+    assert broken == serial          # inline recompute reproduces the serial verdicts exactly
+
+
+def test_worker_exception_error_defers_one_winner(monkeypatch):
+    sgs = import_sgs_module()
+
+    def maybe_raise(winner, args, slippage_eta):
+        if winner["id"] == "winner-004":
+            raise RuntimeError("synthetic boom")
+        return fake_session_score(winner, args, slippage_eta)
+
+    monkeypatch.setattr(sgs, "compute_session_score", maybe_raise)
+    results = sgs._compute_chunk(synthetic_winners(), args(), 0.10, InlineExecutor())
+    by_id = {r["winner_id"]: r for r in results}
+    assert by_id["winner-004"]["is_error_defer"] is True
+    assert by_id["winner-004"]["scored"] is False
+    assert by_id["winner-004"]["reason"].startswith("defer: compute exception:")
+    # the other winners are untouched
+    assert by_id["winner-001"]["reason"] == "synthetic window verdict 1"
+    assert by_id["winner-005"]["reason"] == "synthetic window verdict 5"
+
+
+def test_real_fork_pool_byte_identical(monkeypatch):
+    """When a real fork pool is available, prove serial == fork-pool on a module-level fake
+    (picklable). Skips on platforms without fork. The dora real-data byte-identical run is the
+    production proof; this guards the plumbing in CI."""
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("no fork start method")
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    winners = synthetic_winners()
+    serial = sgs._compute_chunk(winners, args(), 0.10, None)
+    try:
+        with ForkProcessPoolExecutor(max_workers=2) as ex:
+            forked = sgs._compute_chunk(winners, args(), 0.10, ex)
+    except (NotImplementedError, OSError, PermissionError) as e:
+        pytest.skip(f"fork pool unavailable: {e}")
+    assert forked == serial
+    assert [r["winner_id"] for r in forked] == [w["id"] for w in winners]
+
+
+# --------------------------------------------------------------------------- #
+# main() — the executor arms with --workers and persist_chunk commits per chunk.
+# --------------------------------------------------------------------------- #
+
+class RecordingDb:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.commit_count = 0
+        self.rowcount = 1
+
+    def execute(self, sql, params=None):
+        self.calls.append((str(sql), copy.deepcopy(params or {})))
+        return self
+
+    def commit(self):
+        self.commit_count += 1
+
+    def begin_nested(self):
+        class _CM:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *a):
+                return False
+
+        return _CM()
+
+
+class RecordingGetDb:
+    def __init__(self, db):
+        self.db = db
+
+    def __enter__(self):
+        return self.db
+
+    def __exit__(self, *a):
+        return False
+
+
+def install_recording_get_db(monkeypatch, db):
+    conn = types.ModuleType("src.database.connection")
+    conn.get_db = lambda: RecordingGetDb(db)
+
+    class _FakeEngine:
+        def dispose(self):
+            return None
+
+    conn.sync_engine = _FakeEngine()
+    monkeypatch.setitem(sys.modules, "src.database.connection", conn)
+
+
+def main_winners() -> list[dict]:
+    return [
+        {"id": f"w-{i}", "strategy_type_id": "trend", "instrument_id": "ES.v.0",
+         "parameters": {}, "discovery_data_end": "2026-01-01"}
+        for i in range(1, 6)
+    ]
+
+
+def fake_main_score(winner, args, slippage_eta):
+    # every winner SCORES (so persist_chunk writes one row per winner -> one commit per chunk)
+    return {"winner_id": winner["id"], "instrument": winner["instrument_id"],
+            "strategy_type": winner["strategy_type_id"], "scored": True,
+            "best_session": "GLOBEX", "sessions_tried": 0,
+            "reason": "synthetic main verdict", "is_error_defer": False}
+
+
+def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "_load_winners", lambda db, args, gv: main_winners())
+    monkeypatch.setattr(sgs, "compute_session_score", fake_main_score)
+
+    # Serial: 5 winners / chunk-size 2 -> 3 chunks -> 3 commits.
+    db = RecordingDb()
+    install_recording_get_db(monkeypatch, db)
+    monkeypatch.setattr(sys, "argv", ["session_grid_score.py", "--chunk-size", "2"])
+    assert sgs.main() == 0
+    assert db.commit_count == 3
+    assert [p["wid"] for _s, p in db.calls] == [w["id"] for w in main_winners()]
+
+    # --workers 2 arms the (Inline) executor and still commits 3 chunks, same writes.
+    db2 = RecordingDb()
+    install_recording_get_db(monkeypatch, db2)
+    monkeypatch.setattr(sgs, "ProcessPoolExecutor", InlineExecutor)
+    monkeypatch.setattr(sys, "argv", ["session_grid_score.py", "--chunk-size", "2", "--workers", "2"])
+    assert sgs.main() == 0
+    assert db2.commit_count == 3
+    assert [p["wid"] for _s, p in db2.calls] == [w["id"] for w in main_winners()]
