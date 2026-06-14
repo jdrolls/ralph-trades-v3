@@ -101,6 +101,12 @@ ALARM="$(grep -F '🚨' "$RUN_OUT" || true)"
 if [ "$EXIT_CODE" -eq 0 ]; then
     if [[ -n "$ALARM" ]]; then
         echo "$END_TS session-grid completed exit 0 WITH systemic-break alarm" >> "$LOG_FILE"
+        # THIRD CHANNEL (#610, Forge LOW): echo the alarm marker to stderr so the systemd
+        # journal captures it INDEPENDENTLY of the other two channels — send_telegram swallows
+        # curl failures (|| true), and the >>"$LOG_FILE" appends are best-effort (an unwritable
+        # log dir is non-fatal by design). A journal line survives both an unreachable Telegram
+        # AND an unwritable log, so the exit-0 systemic-break signal is never fully lost.
+        echo "🚨 ralph-session-grid SYSTEMIC-BREAK ALARM (exit 0) at $END_TS — see $LOG_FILE" >&2
         # Producer/consumer signal-emission: surface the alarm even on success.
         send_telegram "🚨 <b>Session-Grid (#598): SYSTEMIC-BREAK ALARM</b>
 Re-score exited 0 but flagged a systemic error-defer rate and/or persist anomaly — suspect a config/loader/data break, NOT benign 'no OOS data yet'. (Research-only: best_session columns; no live impact.)
