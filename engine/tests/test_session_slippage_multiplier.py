@@ -2,10 +2,22 @@ from __future__ import annotations
 
 import os
 import sys
+import types as _types
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+# Sibling-pollution immunity (graduated FixIssue gotcha): test_bar_export_alert et al.
+# stub `src.live.session` (among others) as a MagicMock at import time, and pytest caches
+# it during collection. Drop ONLY the MagicMock-contaminated module(s) THIS test imports —
+# NOT a blanket `src.*` wipe, which would also evict the polluter's own `src.config` mock
+# (that it never re-imports) and break the polluter's tests under combined collection.
+# Real ModuleType entries are KEPT.
+for _prefix in ("src.live.session",):
+    for _k in [k for k in list(sys.modules) if k == _prefix or k.startswith(_prefix + ".")]:
+        if not isinstance(sys.modules[_k], _types.ModuleType):
+            del sys.modules[_k]
 
 from src.live.session import session_slippage_multiplier  # noqa: E402
 

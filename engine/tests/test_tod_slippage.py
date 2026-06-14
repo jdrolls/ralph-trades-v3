@@ -17,14 +17,20 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 
-def _drop_if_mocked(mod: str) -> None:
-    cur = sys.modules.get(mod)
-    if cur is not None and type(cur).__name__ == "MagicMock":
-        for key in [k for k in list(sys.modules) if k == mod or k.startswith(mod + ".")]:
+def _drop_if_mocked(prefix: str) -> None:
+    """Drop MagicMock-contaminated sys.modules entries under `prefix` (real ModuleType
+    entries are KEPT) so imports resolve to the REAL modules. Handles per-submodule mocks
+    (e.g. a sibling stubbing `src.live.session`), not just the top-level name."""
+    import types as _types
+    for key in [k for k in list(sys.modules) if k == prefix or k.startswith(prefix + ".")]:
+        if not isinstance(sys.modules[key], _types.ModuleType):
             sys.modules.pop(key, None)
 
 
-for _m in ("numpy", "pandas"):
+# numpy/pandas are stubbed by some siblings; src.live.session / src.backtest.vectorized by
+# others. Drop ONLY the modules THIS test imports — NOT a blanket `src.*` wipe, which would
+# also evict the polluter's own `src.config` mock (never re-imported) and break its tests.
+for _m in ("numpy", "pandas", "src.live.session", "src.backtest.vectorized"):
     _drop_if_mocked(_m)
 
 import numpy as np  # noqa: E402
