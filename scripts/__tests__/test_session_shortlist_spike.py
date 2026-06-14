@@ -102,6 +102,20 @@ def test_recovery_rate():
     assert sp.recovery_rate([]) is None
 
 
+def test_decide_verdict_gates_on_usable_not_pairs():
+    # min_compared for sampled=10 is max(3, (10+1)//2) = max(3, 5) = 5.
+    # Enough usable -> a real verdict.
+    assert sp.decide_verdict(1.0, 10, 6) == ("ADOPT_SHORTLIST", 5)
+    assert sp.decide_verdict(0.5, 10, 6) == ("RUN_FULL_GRID", 5)
+    # The Forge MED: sampled large, len(pairs) could be high, but only 4 winners have a
+    # full-grid best (usable=4 < 5) -> must be INSUFFICIENT, never a confident verdict.
+    assert sp.decide_verdict(1.0, 10, 4)[0] == "INSUFFICIENT_SAMPLE"
+    # rate None (no usable winner at all) -> INSUFFICIENT regardless.
+    assert sp.decide_verdict(None, 10, 0)[0] == "INSUFFICIENT_SAMPLE"
+    # Exact boundary: usable == min_compared passes. sampled=4 -> min_compared=max(3,2)=3.
+    assert sp.decide_verdict(0.95, 4, 3) == ("ADOPT_SHORTLIST", 3)
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0
