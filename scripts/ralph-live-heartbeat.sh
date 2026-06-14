@@ -11,9 +11,18 @@
 #      to the journal as `executor_heartbeat: ...`) is older than 5 min,
 #      meaning the in-process watchdog itself has stalled.
 #
-# Restarts are SCOPED to market sessions (13:30–20:00 UTC Mon–Fri) — outside
+# Restarts are SCOPED to market sessions (12:00–20:00 UTC Mon–Fri) — outside
 # those hours we alert via Telegram but do NOT auto-restart, since the engine
 # may be intentionally stopped over weekends/holidays.
+#
+# Window start widened 13:30→12:00 UTC for the OVERLAP-window pilot (#597 /
+# EPIC #595·P0.5): OVERLAP seats enter from 08:00 ET (= 12:00 UTC under EDT),
+# BEFORE RTH's 09:30 ET open, so a pre-open executor crash must be auto-
+# recovered, not merely alerted. Pre-pilot this only ever auto-restarts a
+# DOWN executor during 08:00–09:30 ET when nothing is trading yet — pure
+# upside (ready for the open), zero fills disrupted. (The UTC bounds assume
+# EDT, matching this script's existing convention; a DST-correct ET gate is
+# out of scope for #597 and tracked with the rest of the watchdog work.)
 #
 # Boot grace (BOOT_GRACE_SEC=900, i.e. 15 min) — the executor's cold-start
 # sequence runs IBKR contract qualification + bar loading sequentially across
@@ -72,8 +81,12 @@ log() {
     fi
 }
 
-# In-market check: 13:30–20:00 UTC Mon–Fri.
+# In-market check: 12:00–20:00 UTC Mon–Fri (widened from 13:30 for #597, see header).
 # DOW: 1=Mon ... 5=Fri ... 7=Sun
+# MARKET_SESSION_START_UTC is overridable purely so the stub-harness can pin a
+# boundary; production leaves it at the default 1200.
+MARKET_SESSION_START_UTC="${MARKET_SESSION_START_UTC:-1200}"
+MARKET_SESSION_END_UTC="${MARKET_SESSION_END_UTC:-2000}"
 in_market_session() {
     local dow
     dow=$(date -u +%u)
@@ -82,8 +95,8 @@ in_market_session() {
     fi
     local hhmm
     hhmm=$(date -u +%H%M)
-    # Bash arithmetic on hhmm: 1330 ≤ hhmm < 2000
-    if [[ "$hhmm" -ge 1330 && "$hhmm" -lt 2000 ]]; then
+    # Bash arithmetic on hhmm: START ≤ hhmm < END (default 1200 ≤ hhmm < 2000).
+    if [[ "$hhmm" -ge "$MARKET_SESSION_START_UTC" && "$hhmm" -lt "$MARKET_SESSION_END_UTC" ]]; then
         return 0
     fi
     return 1
