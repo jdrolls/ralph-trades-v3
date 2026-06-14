@@ -425,6 +425,266 @@ def test_insample_et_agrees_with_split_oos_insample():
             f"boundary {boundary}: _insample_et {len(derived)} != split insample {len(insample)}")
 
 
+# --------------------------------------------------------------------------- #
+# Third never-touched holdout (#598) — _session_slices, _val_boundary_from,
+# and the SELECT-VALIDATION confirm gate inside decide_session_verdict.
+# --------------------------------------------------------------------------- #
+
+def test_session_slices_both_shapes():
+    # 2-way legacy shape -> train = insample, selval empty.
+    train, selval, ins, oos = sgs._session_slices({"insample": [1.0, 2.0], "oos": [3.0]})
+    assert train == [1.0, 2.0] and selval == [] and ins == [1.0, 2.0] and oos == [3.0]
+    # 3-way shape -> train/selval split; insample = train + selval.
+    t2, sv2, ins2, oos2 = sgs._session_slices({"train": [1.0], "selval": [2.0], "oos": [3.0]})
+    assert t2 == [1.0] and sv2 == [2.0] and ins2 == [1.0, 2.0] and oos2 == [3.0]
+    # oos returned BY REFERENCE (identity preserved for id()-keyed fake ci_fn).
+    o = [9.0] * 3
+    assert sgs._session_slices({"insample": [1.0], "oos": o})[3] is o
+    # empty / missing -> safe empties.
+    assert sgs._session_slices({}) == ([], [], [], [])
+
+
+def test_val_boundary_from():
+    from datetime import datetime as _dt
+    assert sgs._val_boundary_from([], 0.3) is None          # no data
+    assert sgs._val_boundary_from([_dt(2026, 1, 1)], 0.3) is None   # <2 entries
+    xs = [_dt(2026, 1, d) for d in range(1, 11)]            # 10 daily entries
+    assert sgs._val_boundary_from(xs, 0.0) is None          # frac 0 -> disabled
+    # frac 0.3, n=10 -> idx = floor(0.7*10)-1 = 6 -> the 7th entry is the last TRAIN one.
+    b = sgs._val_boundary_from(xs, 0.3)
+    assert b == xs[6]
+    # unsorted input is sorted internally (deterministic).
+    assert sgs._val_boundary_from(list(reversed(xs)), 0.3) == xs[6]
+    # extreme frac still leaves >=1 train and >=1 selval (clamp to n-2).
+    assert sgs._val_boundary_from(xs, 0.99) == xs[0]
+
+
+def _sessions3(base_train, base_selval, base_oos, win, win_train, win_selval, win_oos):
+    return {
+        "GLOBEX": {"train": base_train, "selval": base_selval, "oos": base_oos},
+        win: {"train": win_train, "selval": win_selval, "oos": win_oos},
+    }
+
+
+def test_selval_gate_pass_certifies_window():
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions3([1.0] * 20, [1.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [3.0] * 20, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20,
+                                   expectancy_bound_frac=0.5)
+    assert r["scored"] is True and r["best_session"] == "OVERLAP", r["reason"]
+    assert r["best_window_selval_n"] == 20 and r["best_window_selval_exp"] == 3.0
+
+
+def test_selval_gate_nonpositive_falls_back():
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    # window is TRAIN-lucky (train 3.0) but SELVAL expectancy <= 0 -> baseline, even though
+    # the OOS gates (faked) would pass.
+    s = _sessions3([1.0] * 20, [1.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [-1.0] * 20, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert "SELECT-VALIDATION expectancy" in r["reason"]
+
+
+def test_selval_gate_does_not_beat_baseline_falls_back():
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    # window SELVAL 3.0 does NOT beat baseline SELVAL 5.0 -> baseline. base_in = mean([1]*20+[5]*20)=3>0.
+    s = _sessions3([1.0] * 20, [5.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [3.0] * 20, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert "does not beat 24/5 baseline" in r["reason"]
+
+
+def test_selval_gate_insufficient_trades_falls_back():
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    # only 10 SELVAL trades (< min 20) -> cannot confirm -> conservative baseline.
+    s = _sessions3([1.0] * 20, [1.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [3.0] * 10, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert "cannot confirm" in r["reason"]
+
+
+def test_selval_gate_inactive_when_validation_disabled():
+    # SAME shape whose SELVAL would FAIL, but validation_enabled=False -> SELVAL ignored,
+    # OOS gates (faked pass) certify the window. Proves the flag gates the third holdout.
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions3([1.0] * 20, [1.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [-9.0] * 20, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=False)
+    assert r["scored"] is True and r["best_session"] == "OVERLAP", r["reason"]
+
+
+def test_selval_gate_empty_selval_falls_back():
+    # An EMPTY SELECT-VALIDATION slice (0 < min) -> cannot confirm -> conservative baseline,
+    # even with a TRAIN-lucky pick and faked-pass OOS gates. (G2: ties/same-day can yield
+    # empty selval despite frac>0; the length gate must catch it.)
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions3([1.0] * 20, [1.0] * 20, base_oos, "OVERLAP", [3.0] * 30, [], win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert r["best_window_selval_n"] == 0 and "cannot confirm" in r["reason"]
+
+
+def test_selval_gate_baseline_no_selval_falls_back():
+    # G1: window has enough positive SELVAL but the 24/5 baseline has NONE -> cannot validate
+    # against the baseline -> conservative baseline fall-back (never certify against an absent
+    # comparison). Unreachable in the driver (win_selval subset of base_selval) but the pure
+    # function must fail-safe on arbitrary inputs.
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions3([1.0] * 40, [], base_oos, "OVERLAP", [3.0] * 20, [3.0] * 20, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert "no SELECT-VALIDATION data" in r["reason"]
+
+
+def test_integration_three_way_real_edge_fns_certifies_with_passing_selval():
+    ci, edge = _real_fns()
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions3([1.0] * 30, [1.0] * 30, base_oos, "OVERLAP", [3.0] * 30, [3.0] * 30, win_oos)
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=edge,
+                                   min_insample_trades=20, min_windowed_oos_trades=50,
+                                   min_baseline_oos_trades=50, expectancy_bound_frac=0.5,
+                                   validation_enabled=True, min_selval_trades=20)
+    assert r["scored"] is True and r["best_session"] == "OVERLAP", r["reason"]
+
+
+def test_split_trades_three_way_consistency_with_two_way():
+    """Driver: train+selval (multiset) MUST equal the 2-way in-sample, and oos MUST be
+    identical — the three-way carve only PARTITIONS the in-sample, never changes OOS or the
+    in-sample membership. validation_frac=0 must reproduce the 2-way exactly. pandas/engine
+    coupled -> skips depless Mac, runs on dora's real venv."""
+    try:
+        import pandas as pd  # noqa: F401
+    except ImportError:
+        print("    (skip: no pandas)")
+        return
+    import edge_validate as ev
+    from collections import Counter
+    # 40 daily ET entries across two months; a date-granular midnight discovery boundary mid-span.
+    ets = pd.to_datetime([f"2026-{1 if d <= 20 else 2}-{((d - 1) % 20) + 1:02d}T17:00:00Z"
+                          for d in range(1, 41)])
+    trades_df = pd.DataFrame({"EntryTime": ets, "Profit": [float(i % 5) - 1.0 for i in range(40)]})
+    boundary = pd.Timestamp("2026-02-01 00:00")   # date-granular midnight
+    oos2way, full_insample, _ = ev.split_oos_insample(trades_df, boundary)
+
+    # frac=0 -> pure 2-way: GLOBEX (full set) train == in-sample, selval empty, no val boundary.
+    s0, bad0, vb0 = sgs._split_trades_by_session(trades_df, boundary, validation_frac=0.0)
+    assert bad0 is False and vb0 is None
+    assert Counter(s0["GLOBEX"]["train"]) == Counter(full_insample)
+    assert s0["GLOBEX"]["selval"] == []
+    assert Counter(s0["GLOBEX"]["oos"]) == Counter(oos2way)
+
+    # frac=0.3 -> for EVERY window (filtered + GLOBEX), train+selval multiset == that window's
+    # 2-way in-sample (== s0[name]["train"]) and oos is identical. This proves the multiset-subset
+    # partition holds on FILTERED windows, not just GLOBEX (pr-test G3).
+    s3, bad3, vb3 = sgs._split_trades_by_session(trades_df, boundary, validation_frac=0.3)
+    assert bad3 is False and vb3 is not None
+    for name in s3:
+        two_way_insample = s0[name]["train"]           # frac=0 -> train == full in-sample
+        assert Counter(s3[name]["train"]) + Counter(s3[name]["selval"]) == Counter(two_way_insample), \
+            f"{name}: train+selval must partition its in-sample exactly"
+        assert Counter(s3[name]["oos"]) == Counter(s0[name]["oos"]), f"{name}: OOS must be unchanged"
+    assert len(s3["GLOBEX"]["selval"]) > 0, "frac>0 on a multi-day in-sample must yield selval"
+    assert len(s3["RTH"]["selval"]) > 0, "the filtered RTH window must also get a non-empty selval"
+
+    # tz-AWARE discovery boundary (the Forge MED-1 shape) must not crash and must still partition.
+    b_tz = pd.Timestamp("2026-02-01 00:00", tz="America/New_York")
+    _, full_in_tz, _ = ev.split_oos_insample(trades_df, b_tz)
+    s_tz, bad_tz, _ = sgs._split_trades_by_session(trades_df, b_tz, validation_frac=0.3)
+    assert bad_tz is False
+    assert Counter(s_tz["GLOBEX"]["train"]) + Counter(s_tz["GLOBEX"]["selval"]) == Counter(full_in_tz)
+
+
+def test_split_oos_insample_exact_vs_date_granular_at_midnight():
+    """Forge HIGH (primitive): an EXACT-midnight boundary must split exactly when
+    date_granular_boundary=False (the session-grid val-boundary contract) — only the 00:00
+    trade is in-sample; the same-day 14:00 trade is OOS. The default (True) keeps the whole
+    calendar day in-sample (the discovery_data_end contract). Asserts row MEMBERSHIP, not totals."""
+    try:
+        import pandas as pd  # noqa: F401
+    except ImportError:
+        print("    (skip: no pandas)")
+        return
+    import edge_validate as ev
+    ets = pd.to_datetime(["2026-05-01T00:00:00Z",   # exactly midnight UTC
+                          "2026-05-01T14:00:00Z",   # SAME day, later
+                          "2026-05-02T09:00:00Z"])  # next day
+    df = pd.DataFrame({"EntryTime": ets, "Profit": [1.0, 2.0, 3.0]})
+    bnd = pd.Timestamp("2026-05-01 00:00")          # midnight
+    oos_g, ins_g, _ = ev.split_oos_insample(df, bnd)                              # default True
+    assert sorted(ins_g) == [1.0, 2.0] and oos_g == [3.0], "date-granular keeps whole day in-sample"
+    oos_e, ins_e, _ = ev.split_oos_insample(df, bnd, date_granular_boundary=False)  # exact
+    assert ins_e == [1.0] and sorted(oos_e) == [2.0, 3.0], "exact instant splits at midnight"
+
+
+def test_split_trades_val_boundary_at_midnight_keeps_same_day_in_selval():
+    """Forge HIGH (driver, end-to-end): craft an in-sample whose (1-frac) quantile lands EXACTLY
+    on a midnight EntryTime, with a tagged same-day-later trade. That trade MUST land in
+    SELECT-VALIDATION (membership), not TRAIN — proving the scorer passes the exact-instant flag."""
+    try:
+        import pandas as pd  # noqa: F401
+    except ImportError:
+        print("    (skip: no pandas)")
+        return
+    # 7 midnight entries (Jan 1..7) + a tagged Jan-7 14:00 entry (profit 99.0) + Jan 8,9,10
+    # midnights = 11 in-sample trades. n=11, frac=0.3 -> idx=floor(0.7*11)-1=6 -> val_boundary =
+    # the 7th midnight (Jan 7 00:00). Exact split -> Jan-7 14:00 (>) is SELVAL.
+    times = [f"2026-01-0{d}T00:00:00Z" for d in range(1, 8)]          # Jan1..Jan7 midnight
+    times += ["2026-01-07T14:00:00Z", "2026-01-08T00:00:00Z",
+              "2026-01-09T00:00:00Z", "2026-01-10T00:00:00Z"]
+    profits = [1.0] * 7 + [99.0, 8.0, 9.0, 10.0]
+    df = pd.DataFrame({"EntryTime": pd.to_datetime(times), "Profit": profits})
+    boundary = pd.Timestamp("2026-02-01 00:00")                       # all 11 are in-sample
+    s, bad, vb = sgs._split_trades_by_session(df, boundary, validation_frac=0.3)
+    assert bad is False and vb is not None
+    g = s["GLOBEX"]
+    assert 99.0 in g["selval"] and 99.0 not in g["train"], \
+        "the same-day 14:00 trade must be SELECT-VALIDATION, not TRAIN (exact midnight split)"
+    assert len(g["train"]) == 7, "TRAIN = the 7 entries at/<= the midnight val boundary"
+
+
+def test_split_trades_uncarvable_holdout_returns_none_val_boundary():
+    """Forge LOW: validation requested but <2 in-sample trades -> val_boundary None (the signal
+    compute_session_score turns into a benign DEFER rather than scoring a baseline under a
+    methodology it could not run)."""
+    try:
+        import pandas as pd  # noqa: F401
+    except ImportError:
+        print("    (skip: no pandas)")
+        return
+    df = pd.DataFrame({"EntryTime": pd.to_datetime(["2026-01-01T00:00:00Z"]), "Profit": [1.0]})
+    _, bad, vb = sgs._split_trades_by_session(df, pd.Timestamp("2026-02-01 00:00"),
+                                              validation_frac=0.3)
+    assert bad is False and vb is None
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0
