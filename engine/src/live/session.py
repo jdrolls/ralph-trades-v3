@@ -241,3 +241,40 @@ def et_in_window(et: datetime, start_t: time, end_t: time) -> bool:
     if start_t <= end_t:
         return start_t <= t < end_t
     return t >= start_t or t < end_t  # overnight wrap (ASIA: start > end)
+
+
+# Session slippage multipliers (#598 sub-task 3). Conservative time-of-day eta
+# multipliers for the BACKTEST slippage model: thinner sessions get a HIGHER eta
+# multiplier so a window whose uplift only exists under single-eta fantasy fills is
+# demoted by the session-grid scorer. RE-RANK / RESEARCH ONLY — applied ONLY when a
+# caller opts in (the scorer); edge_validate/execution_verify/discovery stay byte-
+# identical. CONSERVATIVE STATIC DEFAULTS pending measured cross-broker slippage (#599).
+# A non-overlapping 24h ET partition (NOT the overlapping SESSION_GRID); higher = thinner.
+SESSION_SLIPPAGE_BANDS: tuple[tuple[time, time, float], ...] = (
+    (time(9, 30), time(16, 0), 1.0),   # RTH US cash — most liquid (baseline)
+    (time(16, 0), time(18, 0), 1.5),   # post-cash into the Globex maintenance break
+    (time(18, 0), time(3, 0),  2.5),   # overnight Asia — thinnest (wraps midnight)
+    (time(3, 0),  time(9, 30), 1.5),   # London into US pre-open
+)
+
+# Per-instrument override SEAM (empty pending #599 measured data — base bands apply to all).
+SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES: dict[str, tuple[tuple[time, time, float], ...]] = {}
+
+# Bump alongside SESSION_GRID_VERSION when the bands change.
+SESSION_SLIPPAGE_VERSION: int = 1
+
+
+def session_slippage_multiplier(et: datetime, instrument: Optional[str] = None) -> float:
+    """Conservative time-of-day slippage eta multiplier for an ET datetime.
+
+    `et` must already be in America/New_York. Returns the multiplier of the FIRST
+    non-overlapping band whose [start,end) window (wrap-aware) contains the bar's ET
+    time-of-day. The bands cover 24h, so a match always exists; falls back to 1.0
+    defensively. `instrument` consults SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES (empty
+    today → base bands for every instrument). Higher = thinner = more adverse slippage.
+    """
+    bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get(instrument, SESSION_SLIPPAGE_BANDS) if instrument else SESSION_SLIPPAGE_BANDS
+    for start_t, end_t, mult in bands:
+        if et_in_window(et, start_t, end_t):
+            return float(mult)
+    return 1.0

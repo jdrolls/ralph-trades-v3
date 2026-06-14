@@ -1,0 +1,167 @@
+"""Regression tests for #598 time-of-day slippage multipliers.
+
+These tests need numpy/pandas/numba and are intended for the real engine venv.
+They call the numba kernel directly so expected fill arithmetic is exact.
+
+Pollution-immune: several sibling engine tests stub ``sys.modules["pandas"]`` /
+``["numpy"]`` with MagicMocks at import time. Drop any such stub (numpy before
+pandas) before importing the module under test.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _drop_if_mocked(mod: str) -> None:
+    cur = sys.modules.get(mod)
+    if cur is not None and type(cur).__name__ == "MagicMock":
+        for key in [k for k in list(sys.modules) if k == mod or k.startswith(mod + ".")]:
+            sys.modules.pop(key, None)
+
+
+for _m in ("numpy", "pandas"):
+    _drop_if_mocked(_m)
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
+
+from src.backtest.vectorized import (  # noqa: E402
+    EASTERN_TZ,
+    EXIT_TP,
+    run_backtest_numba,
+)
+from src.live.session import (  # noqa: E402
+    SESSION_SLIPPAGE_BANDS,
+    SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
+    session_slippage_multiplier,
+)
+
+
+ETA = 0.1
+VOL = 0.01
+POINT_VALUE = 20.0
+FEE = 4.0
+TP_DIST = 10.0
+SL_DIST = 5.0
+
+
+def _arrays(n: int):
+    opens = np.full(n, 100.0, dtype=np.float64)
+    highs = np.full(n, 100.0, dtype=np.float64)
+    lows = np.full(n, 100.0, dtype=np.float64)
+    closes = np.full(n, 100.0, dtype=np.float64)
+    entry_long = np.zeros(n, dtype=np.bool_)
+    entry_short = np.zeros(n, dtype=np.bool_)
+    is_session_close = np.zeros(n, dtype=np.bool_)
+    volatility = np.full(n, VOL, dtype=np.float64)
+    return opens, highs, lows, closes, entry_long, entry_short, is_session_close, volatility
+
+
+def _run_long_tp(eta_mult):
+    n = len(eta_mult)
+    (
+        opens,
+        highs,
+        lows,
+        closes,
+        entry_long,
+        entry_short,
+        is_session_close,
+        volatility,
+    ) = _arrays(n)
+    entry_long[0] = True
+    highs[1] = 200.0
+    lows[1] = 99.0
+    signal_indices = np.where(entry_long | entry_short)[0].astype(np.int64)
+    return run_backtest_numba(
+        opens,
+        highs,
+        lows,
+        closes,
+        entry_long,
+        entry_short,
+        is_session_close,
+        volatility,
+        signal_indices,
+        TP_DIST,
+        SL_DIST,
+        POINT_VALUE,
+        FEE,
+        ETA,
+        np.asarray(eta_mult, dtype=np.float64),
+        True,
+    )
+
+
+def test_eta_mult_ones_is_byte_identical_for_direct_kernel_call():
+    first = _run_long_tp(np.ones(4, dtype=np.float64))
+    second = _run_long_tp(np.full(4, 1.0, dtype=np.float64))
+
+    assert first[8] == second[8] == 1
+    assert first[5][0] == second[5][0] == EXIT_TP
+    assert first[3][0] == second[3][0]
+    assert first[4][0] == second[4][0]
+    assert first[6][0] == second[6][0]
+    assert first[7][0] == second[7][0]
+
+    entry = 100.0 * (1.0 + ETA * 1.0 * VOL)
+    target = entry + TP_DIST
+    assert first[3][0] == pytest.approx(entry, rel=0, abs=1e-9)
+    assert first[4][0] == pytest.approx(target * (1.0 - ETA * 1.0 * VOL), rel=0, abs=1e-9)
+
+
+def test_eta_mult_doubles_conservative_long_tp_exit_slippage():
+    ones = _run_long_tp(np.ones(4, dtype=np.float64))
+    doubled_exit = _run_long_tp(np.array([1.0, 2.0, 1.0, 1.0], dtype=np.float64))
+
+    assert ones[8] == doubled_exit[8] == 1
+    assert ones[5][0] == doubled_exit[5][0] == EXIT_TP
+    assert ones[3][0] == doubled_exit[3][0]
+
+    entry = 100.0 * (1.0 + ETA * 1.0 * VOL)
+    target = entry + TP_DIST
+    assert ones[4][0] == pytest.approx(target * (1.0 - ETA * 1.0 * VOL), rel=0, abs=1e-9)
+    assert doubled_exit[4][0] == pytest.approx(
+        target * (1.0 - ETA * 2.0 * VOL), rel=0, abs=1e-9
+    )
+
+
+def test_vectorized_band_assignment_matches_scalar_helper():
+    times_et = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-06-01 10:00", tz="America/New_York"),
+            pd.Timestamp("2026-06-01 16:30", tz="America/New_York"),
+            pd.Timestamp("2026-06-01 20:00", tz="America/New_York"),
+            pd.Timestamp("2026-06-02 02:00", tz="America/New_York"),
+            pd.Timestamp("2026-06-02 04:00", tz="America/New_York"),
+        ]
+    )
+    times_idx = pd.DatetimeIndex(times_et)
+    if times_idx.tzinfo is None:
+        times_et2 = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+    else:
+        times_et2 = times_idx.tz_convert(EASTERN_TZ)
+    mod = times_et2.hour.values.astype(np.int64) * 60 + times_et2.minute.values.astype(np.int64)
+    bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get("ES", SESSION_SLIPPAGE_BANDS)
+    eta_mult = np.ones(len(times_et2), dtype=np.float64)
+    for start_t, end_t, mult in bands:
+        s = start_t.hour * 60 + start_t.minute
+        e = end_t.hour * 60 + end_t.minute
+        if s <= e:
+            band_mask = (mod >= s) & (mod < e)
+        else:
+            band_mask = (mod >= s) | (mod < e)
+        eta_mult[band_mask] = float(mult)
+    eta_mult = eta_mult.astype(np.float64)
+
+    scalar = np.asarray(
+        [session_slippage_multiplier(ts.to_pydatetime(), "ES") for ts in times_et2],
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(eta_mult, scalar)
