@@ -439,6 +439,29 @@ export default function LeaderboardPage() {
       ),
     },
     {
+      // #596: honest live-RTH-realizable net, shown NEXT TO the 24/5 figures (not replacing them).
+      key: 'rth_realizable_net',
+      label: 'RTH Net (live)',
+      align: 'right',
+      render: (value, row) => {
+        const v = value as number | null | undefined;
+        const ratio = (row.rth_net_ratio ?? null) as number | null;
+        if (v == null) return <span className="font-mono text-ralph-muted/40">-</span>;
+        return (
+          <div className="flex flex-col items-end leading-tight">
+            <span className={`font-mono ${v >= 0 ? 'text-ralph-success' : 'text-ralph-error'}`}>
+              ${Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+            </span>
+            {ratio != null && (
+              <span className="font-mono text-[10px] text-ralph-muted">
+                {(Number(ratio) * 100).toFixed(0)}% of 24/5
+              </span>
+            )}
+          </div>
+        );
+      },
+    },
+    {
       key: 'refinement_status',
       label: 'Status',
       align: 'center',

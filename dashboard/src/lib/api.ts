@@ -174,6 +174,14 @@ export interface Winner {
   fresh_win_rate?: number | null;
   fresh_profit_factor?: number | null;
   fresh_max_drawdown?: number | null;
+
+  // #596 RTH-realizable scoring (display-only; written by refresh_winner_scores, read by leaderboard)
+  rth_realizable_net?: number | null;
+  rth_fresh_score?: number | null;
+  rth_forward_score?: number | null;
+  rth_total_trades?: number | null;
+  rth_net_ratio?: number | null;
+  rth_scored_at?: string | null;
 }
 
 export interface LeaderboardEntry extends Winner {

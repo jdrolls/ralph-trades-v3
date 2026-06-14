@@ -831,6 +831,12 @@ winners|robustness_completed_at|timestamp without time zone
 winners|robustness_queued_at|timestamp without time zone
 winners|robustness_score|double precision
 winners|robustness_validated|boolean
+winners|rth_forward_score|real
+winners|rth_fresh_score|real
+winners|rth_net_ratio|real
+winners|rth_realizable_net|real
+winners|rth_scored_at|timestamp without time zone
+winners|rth_total_trades|integer
 winners|rule_version|character varying
 winners|run_id|uuid
 winners|sensitivity_scores|jsonb
