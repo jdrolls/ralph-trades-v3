@@ -179,6 +179,11 @@ SESSION_GRID: dict[str, Optional[tuple[time, time]]] = {
 # scripts/migrate_2026-06-13_winners_session_columns.sql.
 SESSION_GRID_NAMES: tuple[str, ...] = tuple(SESSION_GRID.keys())
 
+# Grid vintage marker (#598). Bump whenever SESSION_GRID's windows change so the
+# session-grid scorer can stamp winners.session_grid_version and a future vintage-aware
+# picker can treat an older-vintage (or NULL) winner as ineligible-for-session-rank.
+SESSION_GRID_VERSION: int = 1
+
 _DEFAULT_TRADING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
 
@@ -216,3 +221,23 @@ def session_name_to_config(
         end_time=end_t,
         trading_days=list(trading_days) if trading_days else list(_DEFAULT_TRADING_DAYS),
     )
+
+
+def et_in_window(et: datetime, start_t: time, end_t: time) -> bool:
+    """ET time-of-day membership in [start, end), wrap-aware. Canonical shared home.
+
+    PURE window check — NO day-of-week filter and NO close cutoff. Those belong to the
+    live executor (SessionConfig.can_enter); they must NOT be applied when comparing one
+    grid WINDOW against another (e.g. the session-grid scorer's window-vs-24/5 baseline).
+    Using can_enter here would add a Mon-Fri trading-day filter + a 5-min close cutoff that
+    carry terms correlated with the session dimension being measured (the futures week opens
+    Sunday evening ET, so an overnight window's population would be silently asymmetric to
+    the 24/5 baseline) — a confound, not a detail (#598 adversarial-review / Forge MED-1).
+
+    `et` must already be in America/New_York. Both operands compare by wall-clock time only,
+    so the result is DST-correct as long as `et` was tz-converted to ET first.
+    """
+    t = et.time()
+    if start_t <= end_t:
+        return start_t <= t < end_t
+    return t >= start_t or t < end_t  # overnight wrap (ASIA: start > end)
