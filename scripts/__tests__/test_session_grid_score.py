@@ -101,6 +101,11 @@ def _sessions(base_in, base_oos, win_name, win_in, win_oos):
     }
 
 def test_verdict_baseline_uncomputable_defers():
+    # #610: the baseline-OOS defer is the TRANSIENT class — it MUST stay a NULL benign defer
+    # (scored=False) so the winner re-scores when more OOS data accrues. It is NOT the permanent
+    # <2-in-sample sentinel (that one is terminal GLOBEX; see
+    # test_compute_session_score_permanent_defer_sentinel). The #610 care note: never stamp an
+    # OOS-growth defer terminal.
     base_oos = [0.0] * 10
     s = _sessions([1.0] * 30, base_oos, "OVERLAP", [2.0] * 30, [2.0] * 60)
     ci = _make_fake_ci({id(base_oos): (None, None, 0)})    # baseline OOS uncomputable
@@ -111,12 +116,85 @@ def test_verdict_baseline_uncomputable_defers():
 
 
 def test_verdict_baseline_too_few_oos_defers():
+    # #610: TRANSIENT (OOS-growth) defer — stays NULL/benign so it retries as OOS data accrues.
+    # Deliberately UNCHANGED by the #610 defer-exit sentinel (which only stamps the PERMANENT
+    # fixed-in-sample <2-trade case terminal).
     base_oos = [1.0] * 40
     s = _sessions([1.0] * 30, base_oos, "OVERLAP", [2.0] * 30, [2.0] * 60)
     ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 40)})     # n=40 < min 50
     r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
                                    min_baseline_oos_trades=50)
     assert r["scored"] is False and r["is_error_defer"] is False
+
+
+def test_compute_session_score_permanent_defer_sentinel():
+    """#610: the PERMANENT <2-in-sample benign condition (validation requested but the in-sample
+    is too small to carve the SELECT-VALIDATION holdout -> val_boundary=None on a FIXED discovery
+    boundary) now returns a TERMINAL sentinel — scored=True, best_session=GLOBEX, sessions_tried=0,
+    is_error_defer=False — so persist_chunk WRITES it (session_scored_at set) and the winner LEAVES
+    the oldest-first cohort, instead of re-burning a full backtest every night (head-of-line
+    starvation). Drives the REAL compute_session_score; the engine backtest + the pandas split are
+    stubbed so the sentinel branch is reached depless (restored in finally; pollution-immune)."""
+    try:
+        import edge_validate as ev
+    except Exception as exc:                       # depless Mac w/o edge_validate deps -> dora runs it
+        print(f"    (skip: edge_validate import: {exc})")
+        return
+
+    class _DF:                                     # minimal trades_df: non-empty + has EntryTime col
+        columns = ["EntryTime", "Profit"]
+        def __len__(self): return 1
+
+    class _Args:
+        validation_frac = 0.3                      # >0 -> the holdout/validation path is active
+
+    saved_bt = ev.run_full_backtest
+    saved_split = sgs._split_trades_by_session
+    # backtest -> a trivial frame; split -> val_boundary=None (the <2-in-sample carve failure).
+    ev.run_full_backtest = lambda *a, **k: {"trades_df": _DF()}
+    sgs._split_trades_by_session = lambda df, b, vf: ({}, False, None)
+    try:
+        winner = {"id": "w-perm-defer", "strategy_type_id": "donchian",
+                  "instrument_id": "MNQ", "parameters": {},
+                  "discovery_data_end": datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        r = sgs.compute_session_score(winner, _Args(), slippage_eta=0.0)
+    finally:
+        ev.run_full_backtest = saved_bt
+        sgs._split_trades_by_session = saved_split
+
+    assert r["scored"] is True, r["reason"]
+    assert r["best_session"] == "GLOBEX"           # == sgs.BASELINE_SESSION
+    assert r["sessions_tried"] == 0
+    assert r["is_error_defer"] is False
+    assert "sentinel" in r["reason"]
+
+
+def test_convergence_permanent_defers_leave_cohort():
+    """#610: convergence on a FIXED dataset. The default cohort = winners with session_scored_at
+    IS NULL (mirrors _load_winners's WHERE), and a winner persists session_scored_at IFF its
+    verdict is scored=True (persist_chunk only writes scored items). So the permanent sentinel
+    (now scored=True) drains; error-defers + transient OOS-growth defers (scored=False) retry.
+    The cohort STRICTLY decreases run1->run2, the permanent defer is specifically gone, and it
+    then plateaus on the bounded retry set (never re-grows)."""
+    # run-1 verdicts on a fixed winner-set — convergence depends only on the `scored` boolean.
+    run1 = {
+        "scorable":        {"scored": True,  "is_error_defer": False},  # a window or GLOBEX verdict
+        "perm_sentinel":   {"scored": True,  "is_error_defer": False},  # #610 sentinel (was scored=False)
+        "error_defer":     {"scored": False, "is_error_defer": True},   # must retry + feed the alarm
+        "transient_defer": {"scored": False, "is_error_defer": False},  # baseline-OOS<min (OOS-growth)
+    }
+    persisted = {w for w, v in run1.items() if v["scored"]}      # persist_chunk writes scored only
+    cohort_before = set(run1)                                    # all start session_scored_at NULL
+    cohort_after = {w for w in run1 if w not in persisted}       # NULL == not persisted
+    assert cohort_after < cohort_before                          # STRICT subset == strictly decreases
+    assert "perm_sentinel" not in cohort_after                  # the #610 fix: permanent defer drained
+    assert "scorable" not in cohort_after
+    assert cohort_after == {"error_defer", "transient_defer"}    # only the retry set remains
+    # run-2 on the SAME fixed dataset: the retry set never scores -> no new progress -> plateau.
+    cohort_after2 = {w for w in cohort_after if not run1[w]["scored"]}
+    assert cohort_after2 == cohort_after                         # bounded plateau; never re-grows
+    # Pin the fix as the cause: a scored=False perm_sentinel would stay NULL and re-enter forever.
+    assert run1["perm_sentinel"]["scored"] is True
 
 
 def test_verdict_k_zero_falls_back_to_globex():

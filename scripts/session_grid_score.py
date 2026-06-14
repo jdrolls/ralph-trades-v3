@@ -550,13 +550,23 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
         return _err_defer("defer: non-finite Profit / NaT EntryTime — fail-safe, never score")
 
     # Validation requested but the in-sample is too small to carve the SELECT-VALIDATION holdout
-    # (<2 in-sample trades). DEFER (benign) rather than score a GLOBEX baseline under a
-    # methodology we could not actually run — re-scores when more in-sample data exists. Distinct
-    # from is_error_defer (no systemic break; the winner is simply too thin). (Forge LOW.)
+    # (<2 in-sample trades). #610: this is a PERMANENT benign condition — the in-sample slice is
+    # bounded ABOVE by the FIXED discovery boundary, so <2 in-sample trades can NEVER grow on this
+    # winner (unlike the OOS-growth defer in decide_session_verdict, which DOES resolve as more
+    # OOS data accrues). Left a NULL defer it re-enters the oldest-first cohort every night and
+    # re-burns a full backtest forever (head-of-line starvation; no progress cursor). Persist a
+    # TERMINAL sentinel instead: best_session=GLOBEX is the safe "no discovered session → trade
+    # 24/5" verdict (= current live behavior; research-only column), sessions_tried=0 (no window
+    # was ever a candidate). scored=True routes it through persist_chunk → session_scored_at is
+    # set → the winner LEAVES the cohort and the backlog STRICTLY drains. is_error_defer stays
+    # False (no systemic break — never trips the alarm and never retries). DISTINCT from the
+    # TRANSIENT baseline-OOS<min defer, which is intentionally kept a NULL benign defer so it
+    # re-scores when OOS data accrues (#610 care note: never stamp an OOS-growth defer terminal).
     if validation_frac > 0 and val_boundary is None:
-        return {**base, "scored": False, "best_session": None, "sessions_tried": None,
-                "reason": "defer: validation requested but <2 in-sample trades — cannot carve "
-                          "the SELECT-VALIDATION holdout", "is_error_defer": False}
+        return {**base, "scored": True, "best_session": BASELINE_SESSION, "sessions_tried": 0,
+                "reason": "sentinel: validation requested but <2 in-sample trades — cannot carve "
+                          "the SELECT-VALIDATION holdout on a fixed discovery boundary (permanent) "
+                          "-> terminal GLOBEX", "is_error_defer": False}
 
     # Defense-in-depth: selection slice must be OOS-clean (split_oos_insample guarantees it).
     # insample_et covers the FULL pre-discovery slice (TRAIN + SELECT-VALIDATION), so this
