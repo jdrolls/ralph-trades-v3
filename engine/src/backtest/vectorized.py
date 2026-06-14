@@ -337,6 +337,50 @@ def run_backtest_numba(
     )
 
 
+def build_eta_mult(times, symbol: str = None) -> np.ndarray:
+    """Build the per-bar time-of-day slippage eta-multiplier array (#598 sub-task 3, #607).
+
+    Single source of truth for the VECTORIZED (numpy) band assignment. Mirrors the scalar
+    ``src.live.session.session_slippage_multiplier`` exactly — same band edges, same wrap-
+    aware [start,end) windows, same per-instrument override seam, same last-write-wins on
+    overlap — but vectorized over a whole index. ``session.py`` stays stdlib-only (the
+    depless Mac test imports it without numpy/pandas), so the numpy build lives HERE and is
+    shared by ``VectorizedBacktester.run`` AND the drift-guard test instead of being copied.
+
+    Args:
+        times: a pandas DatetimeIndex (or DatetimeIndex-coercible). Naive indexes are read
+            as UTC and converted to ET — the production shape (#590); tz-aware indexes are
+            converted to ET. Behavior is byte-identical to the prior inline build.
+        symbol: instrument symbol; consults ``SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES``
+            (empty today → base bands for every symbol). ``None`` → base bands.
+
+    Returns:
+        ``np.ndarray`` of float64, one multiplier per bar (1.0 = baseline). Higher = thinner
+        session = more adverse slippage.
+    """
+    from src.live.session import (
+        SESSION_SLIPPAGE_BANDS, SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
+    )
+
+    times_idx = pd.DatetimeIndex(times)
+    if times_idx.tzinfo is None:
+        times_et = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+    else:
+        times_et = times_idx.tz_convert(EASTERN_TZ)
+    mod = times_et.hour.values.astype(np.int64) * 60 + times_et.minute.values.astype(np.int64)
+    bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get(symbol, SESSION_SLIPPAGE_BANDS) if symbol else SESSION_SLIPPAGE_BANDS
+    eta_mult = np.ones(len(times_idx), dtype=np.float64)
+    for start_t, end_t, mult in bands:
+        s = start_t.hour * 60 + start_t.minute
+        e = end_t.hour * 60 + end_t.minute
+        if s <= e:
+            band_mask = (mod >= s) & (mod < e)
+        else:  # wrap past midnight
+            band_mask = (mod >= s) | (mod < e)
+        eta_mult[band_mask] = float(mult)
+    return eta_mult.astype(np.float64)
+
+
 class VectorizedBacktester:
     """
     Fast vectorized backtester for strategy discovery.
@@ -466,26 +510,8 @@ class VectorizedBacktester:
         if not self.tod_slippage:
             eta_mult = np.ones(len(opens), dtype=np.float64)
         else:
-            from src.live.session import (
-                SESSION_SLIPPAGE_BANDS, SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
-            )
-            times_idx = pd.DatetimeIndex(times)
-            if times_idx.tzinfo is None:
-                times_et2 = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
-            else:
-                times_et2 = times_idx.tz_convert(EASTERN_TZ)
-            mod = times_et2.hour.values.astype(np.int64) * 60 + times_et2.minute.values.astype(np.int64)
-            bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get(self.symbol, SESSION_SLIPPAGE_BANDS) if self.symbol else SESSION_SLIPPAGE_BANDS
-            eta_mult = np.ones(len(opens), dtype=np.float64)
-            for start_t, end_t, mult in bands:
-                s = start_t.hour * 60 + start_t.minute
-                e = end_t.hour * 60 + end_t.minute
-                if s <= e:
-                    band_mask = (mod >= s) & (mod < e)
-                else:  # wrap past midnight
-                    band_mask = (mod >= s) | (mod < e)
-                eta_mult[band_mask] = float(mult)
-            eta_mult = eta_mult.astype(np.float64)
+            # #607: single source of truth for the vectorized band assignment.
+            eta_mult = build_eta_mult(times, self.symbol)
 
         # V3.9: Call Numba JIT-compiled backtest core
         (

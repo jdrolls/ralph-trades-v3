@@ -38,13 +38,11 @@ import pandas as pd  # noqa: E402
 import pytest  # noqa: E402
 
 from src.backtest.vectorized import (  # noqa: E402
-    EASTERN_TZ,
     EXIT_TP,
+    build_eta_mult,
     run_backtest_numba,
 )
 from src.live.session import (  # noqa: E402
-    SESSION_SLIPPAGE_BANDS,
-    SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
     session_slippage_multiplier,
 )
 
@@ -139,6 +137,10 @@ def test_eta_mult_doubles_conservative_long_tp_exit_slippage():
 
 
 def test_vectorized_band_assignment_matches_scalar_helper():
+    """The numpy ``build_eta_mult`` helper (#607 — the single source of truth used by
+    production ``run()``) agrees with the scalar ``session_slippage_multiplier`` across one
+    bar in each band. Consumes the SHARED helper instead of re-implementing the loop, so it
+    can no longer drift from production silently."""
     times_et = pd.DatetimeIndex(
         [
             pd.Timestamp("2026-06-01 10:00", tz="America/New_York"),
@@ -148,29 +150,44 @@ def test_vectorized_band_assignment_matches_scalar_helper():
             pd.Timestamp("2026-06-02 04:00", tz="America/New_York"),
         ]
     )
-    times_idx = pd.DatetimeIndex(times_et)
-    if times_idx.tzinfo is None:
-        times_et2 = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
-    else:
-        times_et2 = times_idx.tz_convert(EASTERN_TZ)
-    mod = times_et2.hour.values.astype(np.int64) * 60 + times_et2.minute.values.astype(np.int64)
-    bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get("ES", SESSION_SLIPPAGE_BANDS)
-    eta_mult = np.ones(len(times_et2), dtype=np.float64)
-    for start_t, end_t, mult in bands:
-        s = start_t.hour * 60 + start_t.minute
-        e = end_t.hour * 60 + end_t.minute
-        if s <= e:
-            band_mask = (mod >= s) & (mod < e)
-        else:
-            band_mask = (mod >= s) | (mod < e)
-        eta_mult[band_mask] = float(mult)
-    eta_mult = eta_mult.astype(np.float64)
+
+    eta_mult = build_eta_mult(times_et, "ES")
 
     scalar = np.asarray(
-        [session_slippage_multiplier(ts.to_pydatetime(), "ES") for ts in times_et2],
+        [session_slippage_multiplier(ts.to_pydatetime(), "ES") for ts in times_et],
         dtype=np.float64,
     )
     np.testing.assert_array_equal(eta_mult, scalar)
+
+
+def test_build_eta_mult_agrees_with_scalar_at_every_band_boundary():
+    """The shared ``build_eta_mult`` helper and the scalar ``session_slippage_multiplier``
+    must agree at EVERY band edge — both [start,end) start-inclusive end-exclusive, both
+    wrap-aware. Exercises each band's open/close minute plus the wrap minute (00:00). A
+    boundary-handling drift between the two implementations would show up here even if the
+    band-spanning sweep above passes."""
+    # Edge minutes: each band's inclusive start and the exclusive end (= next band's start),
+    # plus midnight which sits inside the wrap band.
+    edge_times = pd.DatetimeIndex(
+        [
+            pd.Timestamp("2026-06-01 09:30", tz="America/New_York"),  # RTH start (incl)
+            pd.Timestamp("2026-06-01 15:59", tz="America/New_York"),  # last RTH minute
+            pd.Timestamp("2026-06-01 16:00", tz="America/New_York"),  # post-cash start (incl)
+            pd.Timestamp("2026-06-01 17:59", tz="America/New_York"),  # last post-cash minute
+            pd.Timestamp("2026-06-01 18:00", tz="America/New_York"),  # overnight start (incl)
+            pd.Timestamp("2026-06-02 00:00", tz="America/New_York"),  # midnight, inside wrap
+            pd.Timestamp("2026-06-02 02:59", tz="America/New_York"),  # last overnight minute
+            pd.Timestamp("2026-06-02 03:00", tz="America/New_York"),  # London start (incl)
+            pd.Timestamp("2026-06-02 09:29", tz="America/New_York"),  # last London minute
+        ]
+    )
+
+    vec = build_eta_mult(edge_times)  # no symbol -> base bands
+    scalar = np.asarray(
+        [session_slippage_multiplier(ts.to_pydatetime()) for ts in edge_times],
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(vec, scalar)
 
 
 def test_production_run_applies_tod_multiplier_end_to_end():
