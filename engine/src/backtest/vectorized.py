@@ -98,6 +98,7 @@ def run_backtest_numba(
     point_value: float,
     fee: float,
     eta: float,
+    eta_mult: np.ndarray,
     conservative_tp_fill: bool,
 ) -> Tuple[
     np.ndarray,  # entry_indices
@@ -125,6 +126,7 @@ def run_backtest_numba(
         signal_indices: Pre-filtered indices where signals exist (optimization!)
         tp_dist, sl_dist: Take profit / stop loss in price terms
         point_value, fee, eta: Instrument config
+        eta_mult: Per-bar eta multiplier. All-ones preserves prior slippage exactly.
         conservative_tp_fill: When True, apply adverse volatility slippage to
             take-profit exits (worst-case fill) — long TP fills at
             target*(1 - eta*vol), short TP at target*(1 + eta*vol). When False
@@ -189,7 +191,7 @@ def run_backtest_numba(
             if entry_long[i]:
                 position = 1
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 entry_price = opens[i + 1] * (1.0 + impact)
                 entry_idx = i + 1
                 i += 1
@@ -197,7 +199,7 @@ def run_backtest_numba(
             elif entry_short[i]:
                 position = -1
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 entry_price = opens[i + 1] * (1.0 - impact)
                 entry_idx = i + 1
                 i += 1
@@ -221,14 +223,14 @@ def run_backtest_numba(
 
             if current_low <= stop_price:
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 exit_price = stop_price * (1.0 - impact)
                 exit_reason = EXIT_SL
                 mae = sl_dist
             elif current_high >= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
-                    impact = eta * vol
+                    impact = eta * eta_mult[i] * vol
                     exit_price = target_price * (1.0 - impact)
                 else:
                     exit_price = target_price
@@ -236,7 +238,7 @@ def run_backtest_numba(
                 mae = max(0.0, entry_price - current_low)
             elif is_session_close:
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 exit_price = current_close * (1.0 - impact)
                 exit_reason = EXIT_SESSION_CLOSE
                 mae = max(0.0, entry_price - current_low)
@@ -247,14 +249,14 @@ def run_backtest_numba(
 
             if current_high >= stop_price:
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 exit_price = stop_price * (1.0 + impact)
                 exit_reason = EXIT_SL
                 mae = sl_dist
             elif current_low <= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
-                    impact = eta * vol
+                    impact = eta * eta_mult[i] * vol
                     exit_price = target_price * (1.0 + impact)
                 else:
                     exit_price = target_price
@@ -262,7 +264,7 @@ def run_backtest_numba(
                 mae = max(0.0, current_high - entry_price)
             elif is_session_close:
                 vol = volatility[i]
-                impact = eta * vol
+                impact = eta * eta_mult[i] * vol
                 exit_price = current_close * (1.0 + impact)
                 exit_reason = EXIT_SESSION_CLOSE
                 mae = max(0.0, current_high - entry_price)
@@ -298,7 +300,7 @@ def run_backtest_numba(
         i = n - 1
         current_close = closes[i]
         vol = volatility[i]
-        impact = eta * vol
+        impact = eta * eta_mult[i] * vol
 
         if position == 1:
             exit_price = current_close * (1.0 - impact)
@@ -361,6 +363,8 @@ class VectorizedBacktester:
         self.conservative_tp_fill = bool(
             instrument_config.get("conservative_tp_fill", False)
         )
+        self.tod_slippage = bool(instrument_config.get("tod_slippage", False))
+        self.symbol = instrument_config.get("symbol")
 
         # V3.9: Performance timing (optional debug)
         self._last_timing = {}
@@ -459,6 +463,30 @@ class VectorizedBacktester:
 
         t_filter = time.perf_counter()
 
+        if not self.tod_slippage:
+            eta_mult = np.ones(len(opens), dtype=np.float64)
+        else:
+            from src.live.session import (
+                SESSION_SLIPPAGE_BANDS, SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES,
+            )
+            times_idx = pd.DatetimeIndex(times)
+            if times_idx.tzinfo is None:
+                times_et2 = times_idx.tz_localize("UTC").tz_convert(EASTERN_TZ)
+            else:
+                times_et2 = times_idx.tz_convert(EASTERN_TZ)
+            mod = times_et2.hour.values.astype(np.int64) * 60 + times_et2.minute.values.astype(np.int64)
+            bands = SESSION_SLIPPAGE_INSTRUMENT_OVERRIDES.get(self.symbol, SESSION_SLIPPAGE_BANDS) if self.symbol else SESSION_SLIPPAGE_BANDS
+            eta_mult = np.ones(len(opens), dtype=np.float64)
+            for start_t, end_t, mult in bands:
+                s = start_t.hour * 60 + start_t.minute
+                e = end_t.hour * 60 + end_t.minute
+                if s <= e:
+                    band_mask = (mod >= s) & (mod < e)
+                else:  # wrap past midnight
+                    band_mask = (mod >= s) | (mod < e)
+                eta_mult[band_mask] = float(mult)
+            eta_mult = eta_mult.astype(np.float64)
+
         # V3.9: Call Numba JIT-compiled backtest core
         (
             entry_indices,
@@ -485,6 +513,7 @@ class VectorizedBacktester:
             float(self.point_value),
             float(self.fee),
             float(self.eta),
+            eta_mult,
             bool(self.conservative_tp_fill),
         )
 
@@ -575,6 +604,7 @@ class VectorizedBacktesterLegacy:
         self.conservative_tp_fill = bool(
             instrument_config.get("conservative_tp_fill", False)
         )
+        # #598: tod_slippage is primary-path-only; legacy Python fallback does not apply it.
 
     def run(
         self, data: pd.DataFrame, signals: pd.DataFrame, tp_ticks: int, sl_ticks: int

@@ -247,12 +247,16 @@ def _conservative_slippage_eta() -> float:
 
 
 def _get_instrument_config(
-    symbol: str, slippage_eta: float, conservative_tp_fill: bool = False
+    symbol: str,
+    slippage_eta: float,
+    conservative_tp_fill: bool = False,
+    tod_slippage: bool = False,
 ) -> Optional[dict]:
     """Backtester instrument config (mirrors refresh_winner_scores.py) with the conservative eta.
 
     conservative_tp_fill defaults False so the shared caller execution_verify.py
-    (which doesn't pass it) stays byte-identical (#494 S8).
+    (which doesn't pass it) stays byte-identical (#494 S8). tod_slippage also
+    defaults OFF for byte-identical existing callers (#598).
     """
     from src.core.apex import ApexPhaseSimulator  # type: ignore
 
@@ -261,11 +265,13 @@ def _get_instrument_config(
     if not apex_cfg:
         return None
     return {
+        "symbol": base,
         "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
         "point_value": apex_cfg["point_value"],
         "fee": apex_cfg["fee"],
         "slippage_eta": slippage_eta,
         "conservative_tp_fill": conservative_tp_fill,
+        "tod_slippage": tod_slippage,
     }
 
 
@@ -275,6 +281,7 @@ def run_full_backtest(
     params: dict,
     slippage_eta: float,
     conservative_tp_fill: bool = False,
+    tod_slippage: bool = False,
 ) -> dict:
     """Run ONE full-history backtest with conservative fill.
 
@@ -283,7 +290,8 @@ def run_full_backtest(
 
     conservative_tp_fill defaults False so the shared caller execution_verify.py
     stays byte-identical; edge_validate's own verdict path passes True for the
-    worst-case (adverse-TP) fill (#494 S8).
+    worst-case (adverse-TP) fill (#494 S8). tod_slippage defaults OFF for
+    byte-identical existing callers (#598).
     """
     import pandas as pd  # type: ignore
     from src.data.loader import DataLoader  # type: ignore
@@ -291,7 +299,9 @@ def run_full_backtest(
     from src.backtest.vectorized import VectorizedBacktester  # type: ignore
 
     symbol = instrument_id.split(".")[0]
-    inst_config = _get_instrument_config(symbol, slippage_eta, conservative_tp_fill)
+    inst_config = _get_instrument_config(
+        symbol, slippage_eta, conservative_tp_fill, tod_slippage
+    )
     if not inst_config:
         return {"error": f"No instrument config for {symbol}"}
 

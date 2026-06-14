@@ -33,11 +33,9 @@ RE-RANK / RESEARCH ONLY. Standalone script; NOT cron-wired; NO picker / leaderbo
 auto_bump / promotion / executor path reads these columns; nothing deployed; additive only.
 Zero live-trading behavior change.
 
+IMPLEMENTED (sub-task 3): per-bar time-of-day eta multiplier (src.live.session.SESSION_SLIPPAGE_BANDS), default-OFF elsewhere.
+
 DEFERRED (filed as follow-ups, NOT in this increment):
-  * Time-of-day slippage multiplier (sub-task 3, Jonathan's separate slice). This scorer
-    uses the SAME conservative slippage eta across ALL windows, which UNDER-charges thin
-    overnight bars — so RANKINGS FOR OVERNIGHT WINDOWS (ASIA / parts of LONDON) ARE
-    PROVISIONAL until sub-task 3 lands. `_get_instrument_config`'s eta is the seam.
   * BH-FDR (q=0.05) across the full candidate block (a batch-level correction; needs the
     full re-score run to exist). Per-winner Šidák-by-K is applied now.
   * A THIRD never-touched holdout (train / select-validation / final-OOS). This increment is
@@ -400,7 +398,7 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
 
     bt = ev.run_full_backtest(
         winner["strategy_type_id"], winner["instrument_id"], winner.get("parameters") or {},
-        slippage_eta, conservative_tp_fill=True,
+        slippage_eta, conservative_tp_fill=True, tod_slippage=True,
     )
     if "error" in bt:
         return _err_defer(f"defer: {bt['error']}")
@@ -572,8 +570,9 @@ def main() -> int:
     if not args.json:
         print("=" * 80)
         print(f"#598 SESSION-GRID SCORER — grid_version={SESSION_GRID_VERSION}, "
-              f"eta={slippage_eta} (SAME across windows — overnight rankings PROVISIONAL "
-              f"until sub-task 3), min_insample={args.min_insample_trades}, "
+              f"eta={slippage_eta} ×time-of-day multiplier "
+              f"(SESSION_SLIPPAGE_BANDS — overnight bars charged more), "
+              f"min_insample={args.min_insample_trades}, "
               f"min_win_oos={args.min_windowed_oos_trades}, ci={args.ci_confidence}, "
               f"bound_frac={args.expectancy_bound_frac}{'  [DRY-RUN]' if args.dry_run else ''}")
         print("RE-RANK RESEARCH ONLY — nothing deployed; no picker/executor reads these columns.")
