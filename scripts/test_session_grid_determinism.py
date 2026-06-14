@@ -367,3 +367,88 @@ def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
     assert sgs.main() == 0
     assert db2.commit_count == 3
     assert [p["wid"] for _s, p in db2.calls] == [w["id"] for w in main_winners()]
+
+
+# --------------------------------------------------------------------------- #
+# #614 — null the executor after a break; cap inline-fallback retries.
+# --------------------------------------------------------------------------- #
+
+class CountingBrokenPoolExecutor:
+    """Breaks at submit (real dead-pool behavior) and counts how many chunks reached it.
+    Once main() nulls it after the first break, NO later chunk should call submit again —
+    so submit_chunks stays 1 across a multi-chunk run (#614 fix 1)."""
+    instances: list = []
+
+    def __init__(self, *a, **k):
+        self._in_chunk = False
+        self.submit_chunks = 0
+        self.shutdown_calls = 0
+        CountingBrokenPoolExecutor.instances.append(self)
+
+    def submit(self, fn, *args):
+        if not self._in_chunk:
+            self._in_chunk = True
+            self.submit_chunks += 1
+        raise BrokenProcessPool("counting worker death")
+
+    def shutdown(self, *a, **k):
+        self.shutdown_calls += 1
+
+
+def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
+    """#614 fix 1: when the pool breaks on the FIRST chunk, main() nulls the (dead) executor so
+    EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
+    once, and the break WARNING appears exactly once (no per-chunk re-warn). All winners still
+    score (inline recompute == serial), so persist still commits per chunk."""
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "_load_winners", lambda db, args, gv: main_winners())
+    monkeypatch.setattr(sgs, "compute_session_score", fake_main_score)
+    CountingBrokenPoolExecutor.instances = []
+    monkeypatch.setattr(sgs, "ProcessPoolExecutor", CountingBrokenPoolExecutor)
+
+    db = RecordingDb()
+    install_recording_get_db(monkeypatch, db)
+    # 5 winners / chunk-size 2 -> 3 chunks. Without nulling, the dead pool is hit 3×.
+    monkeypatch.setattr(sys, "argv", ["session_grid_score.py", "--chunk-size", "2", "--workers", "2"])
+    assert sgs.main() == 0
+
+    assert len(CountingBrokenPoolExecutor.instances) == 1
+    ex = CountingBrokenPoolExecutor.instances[0]
+    assert ex.submit_chunks == 1, "dead executor was reused for later chunks (#614 regression)"
+    assert ex.shutdown_calls == 1, "dead executor not shut down on null"
+
+    out = capsys.readouterr().out
+    assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
+    assert "degraded to serial" in out
+
+    # No winner dropped: inline recompute reproduces the serial verdicts; all 3 chunks commit.
+    assert db.commit_count == 3
+    assert [p["wid"] for _s, p in db.calls] == [w["id"] for w in main_winners()]
+
+
+def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
+    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
+    crash/OOM on that winner), the winner is error-deferred (is_error_defer=True), NOT propagated.
+    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+    sgs = import_sgs_module()
+    calls: dict = {}
+
+    def boom_on_004(winner, args, slippage_eta):
+        if winner["id"] == "winner-004":
+            calls[winner["id"]] = calls.get(winner["id"], 0) + 1
+            raise RuntimeError("deterministic native crash")
+        return fake_session_score(winner, args, slippage_eta)
+
+    monkeypatch.setattr(sgs, "compute_session_score", boom_on_004)
+    # SubmitRaises -> every slot None -> whole chunk inline-recomputed; winner-004 re-raises inline.
+    results = sgs._compute_chunk(synthetic_winners(), args(), 0.10, SubmitRaisesBrokenPoolExecutor())
+    by_id = {r["winner_id"]: r for r in results}
+
+    assert by_id["winner-004"]["is_error_defer"] is True
+    assert by_id["winner-004"]["scored"] is False
+    assert "inline-fallback:" in by_id["winner-004"]["reason"]
+    # ONE inline retry only — not retried in a loop.
+    assert calls["winner-004"] == 1
+    # every other winner still scored normally; no winner dropped.
+    assert all(r is not None for r in results) and len(results) == 5
+    assert by_id["winner-001"]["reason"] == "synthetic window verdict 1"
