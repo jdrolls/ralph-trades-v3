@@ -179,10 +179,15 @@ SESSION_GRID: dict[str, Optional[tuple[time, time]]] = {
 # scripts/migrate_2026-06-13_winners_session_columns.sql.
 SESSION_GRID_NAMES: tuple[str, ...] = tuple(SESSION_GRID.keys())
 
-# Grid vintage marker (#598). Bump whenever SESSION_GRID's windows change so the
-# session-grid scorer can stamp winners.session_grid_version and a future vintage-aware
-# picker can treat an older-vintage (or NULL) winner as ineligible-for-session-rank.
-SESSION_GRID_VERSION: int = 1
+# Grid vintage marker (#598). Bump whenever SESSION_GRID's windows change OR the session-grid
+# scoring METHODOLOGY changes, so the session-grid scorer can stamp winners.session_grid_version
+# and a future vintage-aware picker can treat an older-vintage (or NULL) winner as
+# ineligible-for-session-rank. A vintage bump forces those winners to be re-scored under the new
+# gate (the scorer's default loader re-scores any winner whose session_grid_version != this).
+#   v1 — initial grid + selection-aware 2-way OOS gate (#605).
+#   v2 — third never-touched holdout: TRAIN selects / SELECT-VALIDATION confirms / FINAL-OOS
+#        certifies (#598 sub-task). Default scoring differs from v1, so the vintage bumps.
+SESSION_GRID_VERSION: int = 2
 
 _DEFAULT_TRADING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 

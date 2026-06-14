@@ -367,7 +367,7 @@ def _coerce_boundary_for_index(boundary, entry_series):
     return ts
 
 
-def split_oos_insample(trades_df, boundary):
+def split_oos_insample(trades_df, boundary, date_granular_boundary: bool = True):
     """Split per-trade Profit by EntryTime at the discovery boundary.
 
     Returns (oos_profits: list[float], insample_profits: list[float], bad_mark: bool).
@@ -376,6 +376,12 @@ def split_oos_insample(trades_df, boundary):
     DATE::timestamp backfill produces), the ENTIRE training-end calendar day is in-sample and
     OOS starts the next day — otherwise same-training-day intraday trades leak into OOS and can
     inflate the verdict to a false edge_validated (Forge C1). A sub-day boundary splits exactly.
+
+    date_granular_boundary (default True) keeps that calendar-day rule for a `discovery_data_end`
+    cutoff. Pass FALSE when the boundary is a precise INSTANT (e.g. the #598 session-grid
+    train/select-validation quantile, which is an actual EntryTime): an exact-midnight instant
+    must then split EXACTLY (`EntryTime <= boundary`), NOT pull the whole day in-sample — else
+    same-day-after-midnight trades wrongly land on the train side of a nested holdout (Forge HIGH).
 
     bad_mark is True if ANY trade (either window) has a non-finite Profit OR a NaT EntryTime —
     such a trade cannot be trusted or placed relative to the boundary, so the whole split is
@@ -401,11 +407,13 @@ def split_oos_insample(trades_df, boundary):
     bound_ts = _coerce_boundary_for_index(boundary, entry)
     nat_mask = entry.isna()
 
-    if bound_ts == bound_ts.normalize():
+    if date_granular_boundary and bound_ts == bound_ts.normalize():
         # Date-granular boundary → whole training-end calendar day is in-sample.
         oos_mask = (~nat_mask) & (entry.dt.normalize() > bound_ts.normalize())
         insample_mask = (~nat_mask) & (entry.dt.normalize() <= bound_ts.normalize())
     else:
+        # Exact instant: split strictly at the boundary (used for the session-grid val boundary,
+        # where a midnight EntryTime must NOT pull its whole day to the in-sample/train side).
         oos_mask = (~nat_mask) & (entry > bound_ts)
         insample_mask = (~nat_mask) & (entry <= bound_ts)
 

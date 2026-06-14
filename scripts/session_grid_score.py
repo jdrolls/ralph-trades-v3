@@ -13,8 +13,21 @@ shared SESSION_GRID (RTH / NY_EXT / LONDON / OVERLAP / ASIA + the GLOBEX 24/5 ba
   * compute per-trade expectancy + CI (NEVER sharpe*40 — windowing changes n /
     annualization / trades_per_day, so a v5-style score is not comparable across windows).
 
+THIRD NEVER-TOUCHED HOLDOUT (#598 sub-task — three-way nested split). The pre-discovery
+in-sample slice is carved into TRAIN (earlier) + SELECT-VALIDATION (later) at ONE shared
+time boundary (the `--validation-frac` quantile of the 24/5 baseline's in-sample entry times
+— shared across ALL windows so the carve is NOT a per-window population-asymmetry confound,
+#598 / Forge #604). The window is SELECTED on TRAIN only, must then CONFIRM on the
+SELECT-VALIDATION slice (positive AND beats the 24/5 baseline there — catches a TRAIN-lucky
+pick before any OOS data is spent), and is finally CERTIFIED on FINAL-OOS (post-discovery —
+never touched by selection NOR validation). `--validation-frac 0.0` disables the holdout and
+reverts EXACTLY to the prior 2-way split (TRAIN = full in-sample, SELECT-VALIDATION empty,
+the confirm gate inactive). FINAL-OOS being untouched by both selection and validation is the
+rigor the third holdout adds: it removes the in-sample↔OOS correlation that lets a
+selected-on-in-sample window look slightly lucky on the same-era OOS.
+
 SELECTION-AWARE OOS GATE (the statistical crux, sub-task 2). The best window is selected
-on the IN-SAMPLE slice only (OOS never touches selection), then certified OOS with:
+on the TRAIN slice only (OOS never touches selection), then certified FINAL-OOS with:
   (e) the windowed backtest independently reaches `edge_validated` (its OWN in-sample
       anchor, CI>0, >= --min-windowed-oos-trades, default 50), AND
   (a) its OOS CI is Šidák-widened by K = number of windows tried (multiple-comparison
@@ -34,15 +47,12 @@ auto_bump / promotion / executor path reads these columns; nothing deployed; add
 Zero live-trading behavior change.
 
 IMPLEMENTED (sub-task 3): per-bar time-of-day eta multiplier (src.live.session.SESSION_SLIPPAGE_BANDS), default-OFF elsewhere.
+IMPLEMENTED (this increment): the THIRD never-touched holdout (TRAIN / SELECT-VALIDATION /
+  FINAL-OOS three-way split), default-ON at --validation-frac 0.3, --validation-frac 0.0 reverts.
 
 DEFERRED (filed as follow-ups, NOT in this increment):
   * BH-FDR (q=0.05) across the full candidate block (a batch-level correction; needs the
     full re-score run to exist). Per-winner Šidák-by-K is applied now.
-  * A THIRD never-touched holdout (train / select-validation / final-OOS). This increment is
-    a 2-way split: selection is IN-SAMPLE-ONLY so the OOS certification is already
-    out-of-sample; the third holdout is additional rigor (it removes the in-sample↔OOS
-    correlation that lets the in-sample winner look slightly lucky OOS). Šidák + the
-    beat-baseline delta gate are the current mitigations.
   * ASIA cross-midnight BT↔live PAIRING keying (`session_date`, sub-task 4b). NOT needed
     here: this scorer filters a single continuous backtest frame by ET time-of-day
     (et_in_window handles the wrap correctly); the keying issue is execution_verify's
@@ -78,8 +88,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 
 
 # Defaults (tunable on the CLI).
-DEFAULT_MIN_INSAMPLE_TRADES = 20      # a window needs >= this many in-sample trades to be a
-                                      # selection candidate (a meaningful in-sample mean).
+DEFAULT_MIN_INSAMPLE_TRADES = 20      # a window needs >= this many TRAIN trades to be a
+                                      # selection candidate (a meaningful train mean).
+DEFAULT_VALIDATION_FRAC = 0.3         # fraction of the pre-discovery in-sample (by the 24/5
+                                      # baseline's entry-time quantile) reserved as the
+                                      # SELECT-VALIDATION holdout. 0.0 -> no third holdout
+                                      # (TRAIN = full in-sample, pure 2-way split).
+DEFAULT_MIN_SELVAL_TRADES = 20        # a window needs >= this many SELECT-VALIDATION trades for
+                                      # the confirm gate to apply; fewer -> cannot validate ->
+                                      # conservative fall-back to the 24/5 baseline.
 DEFAULT_MIN_WINDOWED_OOS_TRADES = 50  # window OOS certification floor (issue sub-task 3: >=50).
 DEFAULT_MIN_BASELINE_OOS_TRADES = 50  # the 24/5 baseline needs this many OOS trades to anchor.
 DEFAULT_CI_CONFIDENCE = 0.95
@@ -143,6 +160,26 @@ def select_best_window(
     return (best_name, k)
 
 
+def _session_slices(s: dict) -> tuple:
+    """Normalize one session's dict to (train, selval, insample, oos) supporting BOTH shapes:
+      * three-way: {"train": [...], "selval": [...], "oos": [...]}  (the third-holdout driver)
+      * two-way:   {"insample": [...], "oos": [...]}                 (legacy / --validation-frac 0)
+    `insample` is always TRAIN + SELECT-VALIDATION (the full pre-discovery slice) — the anchor
+    the baseline floor and the window's edge_validate in-sample bound are computed on, so the
+    OOS-certification semantics are byte-identical to the 2-way when selval is empty."""
+    s = s or {}
+    if "train" in s or "selval" in s:
+        train = s.get("train") or []
+        selval = s.get("selval") or []
+    else:
+        train = s.get("insample") or []
+        selval = []
+    # train / selval / oos are returned by REFERENCE (do NOT copy) so an injected ci_fn that
+    # keys on object identity sees the SAME list the caller passed; `insample` is a fresh
+    # train+selval concat used only for _mean anchors (never identity-keyed).
+    return (train, selval, train + selval, s.get("oos") or [])
+
+
 def decide_session_verdict(
     sessions: dict,
     *,
@@ -152,13 +189,22 @@ def decide_session_verdict(
     min_baseline_oos_trades: int = DEFAULT_MIN_BASELINE_OOS_TRADES,
     base_ci_confidence: float = DEFAULT_CI_CONFIDENCE,
     expectancy_bound_frac: float = DEFAULT_EXPECTANCY_BOUND_FRAC,
+    validation_enabled: bool = False,
+    min_selval_trades: int = DEFAULT_MIN_SELVAL_TRADES,
     ci_fn: Callable = None,
     edge_verdict_fn: Callable = None,
 ) -> dict:
-    """The selection-aware session verdict. PURE — all engine/stat deps injected.
+    """The selection-aware, three-way-holdout session verdict. PURE — all engine/stat deps injected.
 
-    sessions = {name: {"insample": list[float], "oos": list[float]}} for every grid name
-    (incl. baseline_name = GLOBEX = the 24/5 unfiltered set).
+    sessions = {name: {"train": list, "selval": list, "oos": list}} for every grid name
+    (incl. baseline_name = GLOBEX = the 24/5 unfiltered set). The legacy 2-way shape
+    {name: {"insample": list, "oos": list}} is also accepted (treated as train=insample,
+    selval=[], validation gate inactive) so existing callers/tests are unchanged.
+
+    Three-way holdout (when validation_enabled): SELECT the best window on TRAIN; the selected
+    window must then CONFIRM on SELECT-VALIDATION (positive expectancy AND beats the 24/5
+    baseline on the same slice, with >= min_selval_trades; too few -> conservative baseline
+    fall-back); only then is it CERTIFIED on FINAL-OOS (never touched by selection/validation).
 
     ci_fn(profits, confidence) -> (exp, ci_low, n)   [inject edge_validate.compute_expectancy_ci]
     edge_verdict_fn(oos_exp, oos_ci_low, oos_n, insample_exp, min_oos, bound_frac)
@@ -170,15 +216,17 @@ def decide_session_verdict(
       sessions_tried: int|None
       reason: str
       is_error_defer: bool  — (always False here; ERROR defers are raised by the caller).
-      + diagnostics (baseline_oos_exp/_n, best_window, best_window_oos_exp/_n, sidak_conf).
+      + diagnostics (baseline_oos_exp/_n, best_window, best_window_oos_exp/_n, sidak_conf,
+        best_window_selval_exp/_n).
     """
     def _defer(reason: str) -> dict:
         return {"scored": False, "best_session": None, "sessions_tried": None,
                 "reason": reason, "is_error_defer": False}
 
-    base = sessions.get(baseline_name) or {"insample": [], "oos": []}
-    base_in = base.get("insample") or []
-    base_oos = base.get("oos") or []
+    # Normalize every session to (train, selval, insample, oos) up front.
+    slices = {name: _session_slices(s) for name, s in sessions.items()}
+    base_train, base_selval, base_in, base_oos = slices.get(
+        baseline_name, ([], [], [], []))
     base_in_exp = _mean(base_in)
     base_oos_exp, base_oos_ci, base_oos_n = ci_fn(base_oos, base_ci_confidence)
 
@@ -189,15 +237,17 @@ def decide_session_verdict(
         return _defer(f"defer: 24/5 baseline OOS uncomputable / {n_str} < min "
                       f"{min_baseline_oos_trades} — too few OOS trades to anchor")
 
+    # SELECT on the TRAIN slice only (never selval, never OOS).
     best_name, k = select_best_window(
-        {n: s.get("insample") or [] for n, s in sessions.items()},
+        {n: sl[0] for n, sl in slices.items()},   # sl[0] = train
         baseline_name, min_insample_trades,
     )
 
     diag = {"scored": True, "sessions_tried": k, "is_error_defer": False,
             "baseline_oos_exp": base_oos_exp, "baseline_oos_n": base_oos_n,
             "best_window": best_name, "best_window_oos_exp": None,
-            "best_window_oos_n": None, "sidak_conf": None}
+            "best_window_oos_n": None, "sidak_conf": None,
+            "best_window_selval_exp": None, "best_window_selval_n": None}
 
     # No windowed candidate had enough in-sample data to select on -> baseline stands.
     if best_name is None:
@@ -215,10 +265,53 @@ def decide_session_verdict(
                            "cannot anchor a window -> baseline")
         return diag
 
-    win = sessions.get(best_name) or {"insample": [], "oos": []}
-    win_in = win.get("insample") or []
-    win_oos = win.get("oos") or []
+    win_train, win_selval, win_in, win_oos = slices.get(best_name, ([], [], [], []))
+    # win_in is TRAIN+SELVAL (the full discovery-era slice). DELIBERATE: the FINAL-OOS edge gate
+    # anchors to all pre-discovery data, so SELVAL informs BOTH the confirm gate (above) and the
+    # discovery anchor (below). This is NOT a FINAL-OOS leak — OOS is never touched by selection
+    # or validation — just a richer in-sample anchor; at validation_frac=0 it equals the 2-way
+    # in-sample, preserving byte-identical revert (Forge LOW/doc).
     win_in_exp = _mean(win_in)
+
+    # (b) SELECT-VALIDATION confirm gate (the third never-touched holdout). The window was
+    #     SELECTED on TRAIN; before spending any OOS, it must still hold on the SELECT-VALIDATION
+    #     slice — positive expectancy AND beating the 24/5 baseline there. This catches a
+    #     TRAIN-lucky pick that does not generalize even WITHIN the discovery era, removing the
+    #     selection↔OOS correlation that a 2-way split leaves. Inactive when validation is off.
+    if validation_enabled:
+        win_selval_exp = _mean(win_selval)
+        base_selval_exp = _mean(base_selval)
+        diag.update(best_window_selval_exp=win_selval_exp, best_window_selval_n=len(win_selval))
+        if len(win_selval) < min_selval_trades or win_selval_exp is None \
+                or not math.isfinite(win_selval_exp):
+            diag.update(best_session=baseline_name,
+                        reason=f"scored: best window {best_name} has "
+                               f"{len(win_selval)} < {min_selval_trades} SELECT-VALIDATION "
+                               f"trades — cannot confirm -> 24/5 baseline")
+            return diag
+        if win_selval_exp <= 0:
+            diag.update(best_session=baseline_name,
+                        reason=f"scored: best window {best_name} SELECT-VALIDATION expectancy "
+                               f"{win_selval_exp:.4f} <= 0 (TRAIN-lucky) -> 24/5 baseline")
+            return diag
+        # The baseline SELECT-VALIDATION expectancy MUST be computable to run the beat-baseline
+        # check; if it is not (no baseline selval), we cannot validate the window against the
+        # baseline on this slice -> conservative baseline fall-back (never certify against an
+        # absent comparison). In the driver this is unreachable — a window's selval is a strict
+        # subset of the full-set (GLOBEX) baseline selval, so base_selval_n >= win_selval_n >=
+        # min_selval_trades whenever the length gate passes — but decide_session_verdict is a
+        # pure function callable with arbitrary inputs, so it fail-safes here too.
+        if base_selval_exp is None or not math.isfinite(base_selval_exp):
+            diag.update(best_session=baseline_name,
+                        reason=f"scored: best window {best_name} — 24/5 baseline has no "
+                               f"SELECT-VALIDATION data to validate against -> 24/5 baseline")
+            return diag
+        if win_selval_exp <= base_selval_exp:
+            diag.update(best_session=baseline_name,
+                        reason=f"scored: best window {best_name} SELECT-VALIDATION "
+                               f"{win_selval_exp:.4f} does not beat 24/5 baseline "
+                               f"{base_selval_exp:.4f} there -> 24/5 baseline")
+            return diag
 
     # (a) Šidák-widen the window's OOS CI by K before certifying.
     sidak_conf = sidak_confidence(base_ci_confidence, k)
@@ -311,26 +404,55 @@ def assert_no_oos_leak(insample_entry_times: list, boundary) -> None:
 # on a depless Mac.
 # --------------------------------------------------------------------------- #
 
-def _split_trades_by_session(trades_df, boundary):
-    """For each SESSION_GRID name, filter the trade set to the window by PURE ET window
-    and split OOS/in-sample at the boundary (reusing edge_validate.split_oos_insample).
+def _val_boundary_from(insample_entry_times: list, validation_frac: float):
+    """The SHARED train/select-validation time boundary: the (1 - validation_frac) quantile of
+    the 24/5 baseline's in-sample entry times, so the EARLIEST (1 - frac) fraction is TRAIN and
+    the latest `frac` is SELECT-VALIDATION. Computed ONCE on the full (GLOBEX) in-sample set so
+    EVERY window is carved at the SAME calendar time — a per-window count-quantile would make
+    each window's holdout a different time span (a population-asymmetry confound, #598 / #604).
 
-    Returns (sessions, bad_mark) where
-      sessions = {name: {"insample": list[float], "oos": list[float], "insample_et": list}}
+    Returns the last-TRAIN entry datetime (entries <= it are TRAIN), or None when validation is
+    off / there is too little in-sample data to carve. Pure (stdlib) -> unit-testable depless."""
+    if validation_frac is None or validation_frac <= 0:
+        return None
+    xs = sorted(t for t in (insample_entry_times or []) if t is not None)
+    n = len(xs)
+    if n < 2:                      # need >= 1 train AND >= 1 selval to define a holdout
+        return None
+    idx = int(math.floor((1.0 - validation_frac) * n)) - 1   # index of the last TRAIN entry
+    idx = max(0, min(idx, n - 2))  # guarantee >= 1 train and (modulo ties) >= 1 selval
+    return xs[idx]
+
+
+def _split_trades_by_session(trades_df, boundary, validation_frac: float = 0.0):
+    """For each SESSION_GRID name, filter the trade set to the window by PURE ET window and
+    produce the THREE-WAY holdout (TRAIN / SELECT-VALIDATION / FINAL-OOS), reusing
+    edge_validate.split_oos_insample for BOTH the discovery boundary and the shared
+    train/select-validation boundary (so the boundary-day rule is never re-implemented).
+
+    Returns (sessions, bad_mark, val_boundary) where
+      sessions = {name: {"train": list, "selval": list, "oos": list, "insample_et": list}}
       bad_mark = True if ANY trade has a non-finite Profit or NaT EntryTime (fail-safe DEFER).
-    """
+      val_boundary = the shared train/selval cut (None when validation off / too little to carve).
+    When validation_frac <= 0: train = full in-sample, selval = [] (the prior 2-way behavior)."""
     import pandas as pd  # type: ignore
     import edge_validate as ev  # type: ignore
+    from collections import Counter
     from src.live.session import SESSION_GRID, SESSION_GRID_NAMES, et_in_window  # type: ignore
 
     # One full-frame split first to surface a poisoned mark (NaT/non-finite) ONCE.
     _, _, bad_mark = ev.split_oos_insample(trades_df, boundary)
     if bad_mark:
-        return ({}, True)
+        return ({}, True, None)
 
     # ET entry-time series (tz-aware, America/New_York) for the window filter.
     et = pd.to_datetime(trades_df["EntryTime"], errors="coerce", utc=True)
     et_ny = et.dt.tz_convert("America/New_York")
+
+    # SHARED train/select-validation boundary from the FULL (24/5) in-sample entry set — one
+    # calendar time applied to every window. None when validation is off / too little data.
+    full_ins_et = _insample_et(et_ny, boundary)
+    val_boundary = _val_boundary_from(full_ins_et, validation_frac)
 
     sessions = {}
     for name in SESSION_GRID_NAMES:
@@ -347,11 +469,22 @@ def _split_trades_by_session(trades_df, boundary):
             sub = trades_df.loc[mask.values]
             sub_et = et_ny[mask.values]
         oos, insample, _ = ev.split_oos_insample(sub, boundary)
+        if val_boundary is None:
+            train, selval = insample, []
+        else:
+            # TRAIN = entries <= the shared val boundary, split as an EXACT instant
+            # (date_granular_boundary=False): val_boundary is an actual EntryTime, so an
+            # exact-midnight one must NOT pull its whole calendar day into TRAIN (Forge HIGH).
+            # SELECT-VALIDATION = in-sample \ train as a profit MULTISET — exact because
+            # {<= val_boundary} is a strict subset of {<= discovery boundary} (val precedes
+            # discovery), so count_insample(v) >= count_train(v) for every profit value v.
+            _, train, _ = ev.split_oos_insample(sub, val_boundary, date_granular_boundary=False)
+            selval = list((Counter(insample) - Counter(train)).elements())
         # in-sample ET entry times (for the OOS-leak assertion) — boundary-day rule mirrors
         # split_oos_insample: naive-UTC compare, with the whole boundary calendar day in-sample.
         ins_et = _insample_et(sub_et, boundary)
-        sessions[name] = {"insample": insample, "oos": oos, "insample_et": ins_et}
-    return (sessions, False)
+        sessions[name] = {"train": train, "selval": selval, "oos": oos, "insample_et": ins_et}
+    return (sessions, False, val_boundary)
 
 
 def _insample_et(et_ny_series, boundary):
@@ -407,14 +540,27 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
     if trades_df is None or len(trades_df) == 0 or "EntryTime" not in getattr(trades_df, "columns", []):
         return _err_defer("defer: no trades / unexpected backtest shape")
 
+    validation_frac = getattr(args, "validation_frac", 0.0)
     try:
-        sessions, bad_mark = _split_trades_by_session(trades_df, boundary)
+        sessions, bad_mark, val_boundary = _split_trades_by_session(
+            trades_df, boundary, validation_frac)
     except Exception as e:
         return _err_defer(f"defer: session split error: {e}")
     if bad_mark:
         return _err_defer("defer: non-finite Profit / NaT EntryTime — fail-safe, never score")
 
+    # Validation requested but the in-sample is too small to carve the SELECT-VALIDATION holdout
+    # (<2 in-sample trades). DEFER (benign) rather than score a GLOBEX baseline under a
+    # methodology we could not actually run — re-scores when more in-sample data exists. Distinct
+    # from is_error_defer (no systemic break; the winner is simply too thin). (Forge LOW.)
+    if validation_frac > 0 and val_boundary is None:
+        return {**base, "scored": False, "best_session": None, "sessions_tried": None,
+                "reason": "defer: validation requested but <2 in-sample trades — cannot carve "
+                          "the SELECT-VALIDATION holdout", "is_error_defer": False}
+
     # Defense-in-depth: selection slice must be OOS-clean (split_oos_insample guarantees it).
+    # insample_et covers the FULL pre-discovery slice (TRAIN + SELECT-VALIDATION), so this
+    # equally guards both selection (TRAIN) and the validation holdout against OOS leak.
     try:
         for name, s in sessions.items():
             assert_no_oos_leak(s.get("insample_et") or [], boundary)
@@ -422,13 +568,16 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
         return _err_defer(f"defer: {e}")
 
     verdict = decide_session_verdict(
-        {n: {"insample": s["insample"], "oos": s["oos"]} for n, s in sessions.items()},
+        {n: {"train": s["train"], "selval": s["selval"], "oos": s["oos"]}
+         for n, s in sessions.items()},
         baseline_name=BASELINE_SESSION,
         min_insample_trades=args.min_insample_trades,
         min_windowed_oos_trades=args.min_windowed_oos_trades,
         min_baseline_oos_trades=args.min_baseline_oos_trades,
         base_ci_confidence=args.ci_confidence,
         expectancy_bound_frac=args.expectancy_bound_frac,
+        validation_enabled=(validation_frac > 0),
+        min_selval_trades=args.min_selval_trades,
         ci_fn=lambda profits, confidence: ev.compute_expectancy_ci(
             profits, confidence=confidence, n_boot=args.ci_bootstrap, seed=args.ci_seed),
         edge_verdict_fn=ev.decide_edge_verdict,
@@ -549,6 +698,12 @@ def main() -> int:
     ap.add_argument("--rescore", action="store_true",
                     help="Re-score ALL eligible winners (default: only NULL / older-vintage)")
     ap.add_argument("--min-insample-trades", type=int, default=DEFAULT_MIN_INSAMPLE_TRADES)
+    ap.add_argument("--validation-frac", type=float, default=DEFAULT_VALIDATION_FRAC,
+                    help="Fraction of pre-discovery in-sample reserved as the SELECT-VALIDATION "
+                         "holdout (the third never-touched-OOS holdout's middle slice). "
+                         "0.0 disables it (pure 2-way split). Default %(default)s.")
+    ap.add_argument("--min-selval-trades", type=int, default=DEFAULT_MIN_SELVAL_TRADES,
+                    help="Min SELECT-VALIDATION trades for the confirm gate; fewer -> baseline.")
     ap.add_argument("--min-windowed-oos-trades", type=int, default=DEFAULT_MIN_WINDOWED_OOS_TRADES)
     ap.add_argument("--min-baseline-oos-trades", type=int, default=DEFAULT_MIN_BASELINE_OOS_TRADES)
     ap.add_argument("--ci-confidence", type=float, default=DEFAULT_CI_CONFIDENCE)
@@ -561,6 +716,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.chunk_size < 1:
         ap.error("--chunk-size must be >= 1")
+    if not (0.0 <= args.validation_frac < 1.0):
+        ap.error("--validation-frac must be in [0.0, 1.0)")
 
     import edge_validate as ev  # type: ignore
     from src.live.session import SESSION_GRID_VERSION  # type: ignore
@@ -573,6 +730,9 @@ def main() -> int:
               f"eta={slippage_eta} ×time-of-day multiplier "
               f"(SESSION_SLIPPAGE_BANDS — overnight bars charged more), "
               f"min_insample={args.min_insample_trades}, "
+              f"val_frac={args.validation_frac} "
+              f"({'3-way TRAIN/SELVAL/FINAL-OOS holdout' if args.validation_frac > 0 else '2-way (holdout OFF)'}), "
+              f"min_selval={args.min_selval_trades}, "
               f"min_win_oos={args.min_windowed_oos_trades}, ci={args.ci_confidence}, "
               f"bound_frac={args.expectancy_bound_frac}{'  [DRY-RUN]' if args.dry_run else ''}")
         print("RE-RANK RESEARCH ONLY — nothing deployed; no picker/executor reads these columns.")
