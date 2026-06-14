@@ -365,10 +365,14 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
         rth_fresh_score = fresh.get("rth_score")
         rth_total_trades = fresh.get("rth_total_trades")
         rth_forward_score = forward.get("rth_score") if "error" not in forward else None
+        # Fraction of the 24/5 net that the live RTH session captures. Only meaningful when the
+        # 24/5 net is POSITIVE: a negative denominator flips the sign (e.g. +50 / -200 = -0.25,
+        # rendering "-25% of 24/5" beside a genuinely positive RTH net — silent-failure-hunter F1).
+        # NULL otherwise; the dashboard hides nulls and the dollar figure beside it is always exact.
         _fnp = fresh.get("net_profit")
         rth_net_ratio = (
             float(rth_realizable_net / _fnp)
-            if (rth_realizable_net is not None and _fnp not in (None, 0))
+            if (rth_realizable_net is not None and _fnp is not None and _fnp > 0)
             else None
         )
 
