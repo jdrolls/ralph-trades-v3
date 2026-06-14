@@ -153,3 +153,66 @@ def get_session_config(
         end_time=session_end or time(16, 0),
         trading_days=(trading_days or "Mon,Tue,Wed,Thu,Fri").split(","),
     )
+
+
+# ---------------------------------------------------------------------------
+# Session grid (EPIC #595 / #598): the discovered-session parameter's candidate
+# windows. ONE shared name->SessionConfig translation so discovery, validation,
+# firm-scoring, the shortlist spike, and the live executor all agree on what a
+# session name means. Times are ET (America/New_York); both the live can_enter()
+# gate and the backtest filter convert entry timestamps to ET before comparing,
+# so a SessionConfig's wall-clock window is DST-correct automatically.
+# ---------------------------------------------------------------------------
+
+# Window (start, end) in ET. ASIA wraps (start > end -> overnight). GLOBEX is the
+# unfiltered 24/5 baseline and has NO window (session_name_to_config -> None).
+SESSION_GRID: dict[str, Optional[tuple[time, time]]] = {
+    "RTH":     (time(9, 30), time(16, 0)),   # US cash
+    "NY_EXT":  (time(7, 0),  time(17, 0)),
+    "LONDON":  (time(3, 0),  time(11, 30)),   # 03:00 is thin pre-cash
+    "OVERLAP": (time(8, 0),  time(11, 30)),   # London/NY overlap — most probe edge, liquid
+    "ASIA":    (time(19, 0), time(4, 0)),     # start > end -> overnight wrap
+    "GLOBEX":  None,                          # 24/5 — no session filter (the baseline)
+}
+
+# Canonical grid names. Keep IN SYNC with the winners_best_session_chk CHECK in
+# scripts/migrate_2026-06-13_winners_session_columns.sql.
+SESSION_GRID_NAMES: tuple[str, ...] = tuple(SESSION_GRID.keys())
+
+_DEFAULT_TRADING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
+
+
+def session_name_to_config(
+    name: str,
+    trading_days: Optional[list[str]] = None,
+) -> Optional[SessionConfig]:
+    """Translate a session-grid NAME into a SessionConfig.
+
+    Returns:
+      * a SessionConfig for the five windowed sessions
+        (RTH / NY_EXT / LONDON / OVERLAP / ASIA), or
+      * None for GLOBEX — the 24/5 baseline has no window, so callers apply NO
+        session filter (use the full trade set).
+
+    Raises ValueError on any name outside the grid: a typo must NEVER silently
+    fall through to RTH (adversarial-review #18). Match is case-insensitive; the
+    canonical UPPERCASE form is what the CHECK constraint stores.
+    """
+    if name is None:
+        raise ValueError(
+            "session name is None; expected one of " + ", ".join(SESSION_GRID_NAMES)
+        )
+    key = name.strip().upper()
+    if key not in SESSION_GRID:
+        raise ValueError(
+            f"unknown session name {name!r}; expected one of {', '.join(SESSION_GRID_NAMES)}"
+        )
+    window = SESSION_GRID[key]
+    if window is None:  # GLOBEX -> no filter
+        return None
+    start_t, end_t = window
+    return SessionConfig(
+        start_time=start_t,
+        end_time=end_t,
+        trading_days=list(trading_days) if trading_days else list(_DEFAULT_TRADING_DAYS),
+    )
