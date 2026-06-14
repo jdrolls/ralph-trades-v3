@@ -415,3 +415,110 @@ def test_broken_process_pool_falls_back_gap_free(monkeypatch):
     assert len(broken) == len(winners)
     assert all(result is not None for result in broken)
     assert broken == sequential
+
+
+# --------------------------------------------------------------------------- #
+# #614 — null the executor after a break; cap inline-fallback retries.
+# --------------------------------------------------------------------------- #
+
+class SubmitRaisesBrokenPoolExecutor:
+    """A real dead pool rejects new work at SUBMIT (not at result). submit() raises
+    BrokenProcessPool, so the submit-loop breaks and the chunk is fully inline-recomputed."""
+    def __init__(self, *a, **k):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        raise BrokenProcessPool("submit-time worker death")
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class CountingBrokenPoolExecutor:
+    """Breaks at submit and counts how many CHUNKS reached it. Once main() nulls it after the
+    first break, no later chunk should call submit again — submit_chunks stays 1 (#614 fix 1)."""
+    instances: list = []
+
+    def __init__(self, *a, **k):
+        self._in_chunk = False
+        self.submit_chunks = 0
+        self.shutdown_calls = 0
+        CountingBrokenPoolExecutor.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        if not self._in_chunk:
+            self._in_chunk = True
+            self.submit_chunks += 1
+        raise BrokenProcessPool("counting worker death")
+
+    def shutdown(self, *a, **k):
+        self.shutdown_calls += 1
+
+
+def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
+    """#614 fix 1: when the pool breaks on the FIRST chunk, main() nulls the (dead) executor so
+    EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
+    once, and the break WARNING appears exactly once (no per-chunk re-warn)."""
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "_load_winners", lambda db, args: main_winners())
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_main_winner_verdict)
+    monkeypatch.setattr(edge_validate, "_prepare_for_fork", lambda winners: None)
+    monkeypatch.setattr(edge_validate, "_conservative_slippage_eta", lambda: 0.10)
+    CountingBrokenPoolExecutor.instances = []
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", CountingBrokenPoolExecutor)
+
+    db = RecordingDb()
+    install_recording_get_db(monkeypatch, db)
+    # 5 winners / chunk-size 2 -> 3 chunks. Without nulling, the dead pool is hit 3×.
+    monkeypatch.setattr(sys, "argv", ["edge_validate.py", "--chunk-size", "2", "--workers", "2"])
+    edge_validate.main()
+
+    assert len(CountingBrokenPoolExecutor.instances) == 1
+    ex = CountingBrokenPoolExecutor.instances[0]
+    assert ex.submit_chunks == 1, "dead executor was reused for later chunks (#614 regression)"
+    assert ex.shutdown_calls == 1, "dead executor not shut down on null"
+
+    out = capsys.readouterr().out
+    assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
+    assert "degraded to serial" in out
+    # No winner dropped: inline recompute reproduces verdicts; all 3 chunks commit.
+    assert db.commit_count == 3
+
+
+def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
+    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
+    crash/OOM on that winner), the winner is error-deferred (is_error_defer=True), NOT propagated.
+    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+    edge_validate = import_edge_validate_module()
+    calls: dict = {}
+
+    def boom_on_004(winner, args, slippage_eta):
+        if winner["id"] == "winner-004":
+            calls[winner["id"]] = calls.get(winner["id"], 0) + 1
+            raise RuntimeError("deterministic native crash")
+        return fake_winner_verdict(winner, args, slippage_eta)
+
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", boom_on_004)
+    monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", SubmitRaisesBrokenPoolExecutor)
+    results = edge_validate.compute_all_winner_verdicts(synthetic_winners(), args(), 0.10, 4)
+    by_id = {r["winner_id"]: r for r in results}
+
+    assert by_id["winner-004"]["is_error_defer"] is True
+    assert by_id["winner-004"]["edge_status"] == "discovered"
+    assert "inline-fallback:" in by_id["winner-004"]["reason"]
+    # ONE inline retry only.
+    assert calls["winner-004"] == 1
+    assert all(r is not None for r in results) and len(results) == 5
+    assert by_id["winner-001"]["reason"] == "synthetic verdict 1"

@@ -326,3 +326,150 @@ def test_broken_process_pool_falls_back_gap_free(monkeypatch):
     assert len(broken) == len(seats)
     assert all(result is not None for result in broken)
     assert broken == sequential
+
+
+# --------------------------------------------------------------------------- #
+# #614 — null the executor after a break; cap inline-fallback retries.
+# --------------------------------------------------------------------------- #
+
+class SubmitRaisesBrokenPoolExecutor:
+    """A real dead pool rejects new work at SUBMIT (not at result). submit() raises
+    BrokenProcessPool, so the submit-loop breaks and the chunk is fully inline-recomputed."""
+    def __init__(self, *a, **k):
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        raise BrokenProcessPool("submit-time worker death")
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class CountingBrokenPoolExecutor:
+    """Breaks at submit and counts how many CHUNKS reached it. Once main() nulls it after the
+    first break, no later chunk should call submit again — submit_chunks stays 1 (#614 fix 1)."""
+    instances: list = []
+
+    def __init__(self, *a, **k):
+        self._in_chunk = False
+        self.submit_chunks = 0
+        self.shutdown_calls = 0
+        CountingBrokenPoolExecutor.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        if not self._in_chunk:
+            self._in_chunk = True
+            self.submit_chunks += 1
+        raise BrokenProcessPool("counting worker death")
+
+    def shutdown(self, *a, **k):
+        self.shutdown_calls += 1
+
+
+class MainFakeDb:
+    """Per-seat commit model of execution_verify.main()'s persist loop (own SyncSessionLocal)."""
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.commit_count = 0
+        self.rollback_count = 0
+        self.rowcount = 1
+
+    def execute(self, sql, params=None):
+        self.calls.append((str(sql), copy.deepcopy(params or {})))
+        return self
+
+    def commit(self):
+        self.commit_count += 1
+
+    def rollback(self):
+        self.rollback_count += 1
+
+    def close(self):
+        return None
+
+
+def _install_main_shims(monkeypatch, execution_verify, persist_db, compute_fn):
+    """Wire execution_verify.main() to run against in-memory fakes (no DB, no engine)."""
+    seats = synthetic_seats()
+    monkeypatch.setattr(execution_verify, "_load_seats", lambda db, args: list(seats))
+    monkeypatch.setattr(execution_verify, "_seat_to_dict",
+                        lambda seat, db, ws, td: seat)
+    monkeypatch.setattr(execution_verify, "_prepare_for_fork", lambda seats: None)
+    monkeypatch.setattr(execution_verify, "compute_seat_verdict", compute_fn)
+    monkeypatch.setattr(execution_verify, "persist_seat_result",
+                        lambda db, result, args: db.execute("UPSERT", {"sid": result["id"]}))
+    monkeypatch.setattr(execution_verify, "_import_edge_validate",
+                        lambda: SimpleNamespace(_conservative_slippage_eta=lambda: 0.10))
+    # The owned session: main() opens one SyncSessionLocal for the READ, then a fresh one per
+    # persist chunk. Hand the same recording db every time so we observe the whole run.
+    conn = types.ModuleType("src.database.connection")
+    conn.SyncSessionLocal = lambda: persist_db
+    monkeypatch.setitem(sys.modules, "src.database.connection", conn)
+    return seats
+
+
+def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
+    """#614 fix 1: when the pool breaks on the FIRST chunk, main() nulls the (dead) executor so
+    EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
+    once, and the ALARM appears exactly once (no per-chunk re-warn). No seat is dropped: every
+    seat still persists (inline recompute == serial)."""
+    execution_verify = import_execution_verify_module()
+    db = MainFakeDb()
+    seats = _install_main_shims(monkeypatch, execution_verify, db, fake_seat_verdict)
+    CountingBrokenPoolExecutor.instances = []
+    monkeypatch.setattr(execution_verify, "ProcessPoolExecutor", CountingBrokenPoolExecutor)
+
+    # 5 seats / chunk-size 2 -> 3 chunks. Without nulling, the dead pool is hit 3×.
+    execution_verify.main(["--chunk-size", "2", "--workers", "2"])
+
+    assert len(CountingBrokenPoolExecutor.instances) == 1
+    ex = CountingBrokenPoolExecutor.instances[0]
+    assert ex.submit_chunks == 1, "dead executor was reused for later chunks (#614 regression)"
+    assert ex.shutdown_calls == 1, "dead executor not shut down on null"
+
+    out = capsys.readouterr().out
+    assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
+    assert "degraded to serial" in out
+    # Every seat persisted in input order (inline recompute reproduces verdicts).
+    assert [p["sid"] for _s, p in db.calls] == [seat["id"] for seat in seats]
+
+
+def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
+    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
+    crash/OOM on that seat), the seat is error-deferred (is_error_defer=True), NOT propagated.
+    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+    execution_verify = import_execution_verify_module()
+    calls: dict = {}
+
+    def boom_on_104(seat, args, slippage_eta):
+        if seat["id"] == 104:
+            calls[seat["id"]] = calls.get(seat["id"], 0) + 1
+            raise RuntimeError("deterministic native crash")
+        return fake_seat_verdict(seat, args, slippage_eta)
+
+    monkeypatch.setattr(execution_verify, "compute_seat_verdict", boom_on_104)
+    # SubmitRaises -> every slot None -> whole chunk inline-recomputed; seat 104 re-raises inline.
+    results = execution_verify._compute_all_seat_verdicts_with_executor(
+        synthetic_seats(), args(), 0.10, SubmitRaisesBrokenPoolExecutor()
+    )
+    by_id = {r["id"]: r for r in results}
+
+    assert by_id[104]["is_error_defer"] is True
+    assert by_id[104]["status"] == "verifying"
+    assert "inline-fallback:" in by_id[104]["reason"]
+    # ONE inline retry only.
+    assert calls[104] == 1
+    assert all(r is not None for r in results) and len(results) == 5
+    assert by_id[101]["reason"] == "synthetic verdict 101"

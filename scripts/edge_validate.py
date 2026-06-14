@@ -628,8 +628,16 @@ def _prepare_for_fork(winners: list[dict]) -> None:
 
 
 def _compute_all_winner_verdicts_with_executor(
-    winners: list[dict], args, slippage_eta: float, executor
+    winners: list[dict], args, slippage_eta: float, executor, *, broke_out=None
 ) -> list[dict]:
+    """Compute one chunk across the worker pool, placing each result at its INPUT index.
+
+    If the pool dies (``BrokenProcessPool``), every unfilled slot is recomputed INLINE
+    in the parent — exactly ONE inline retry per winner, then the winner is error-deferred
+    (``is_error_defer=True``) rather than allowed to re-crash the run (#614 fix 2). When a
+    break is observed and ``broke_out`` is provided, ``True`` is appended to it so ``main()``
+    can null the (dead) executor and route subsequent chunks down the clean serial path —
+    one "degraded to serial" signal, no per-chunk re-warn (#614 fix 1)."""
     n = len(winners)
     results: list = [None] * n
     compute_one = partial(compute_winner_verdict, args=args, slippage_eta=slippage_eta)
@@ -657,14 +665,18 @@ def _compute_all_winner_verdicts_with_executor(
     except BrokenProcessPool:
         pool_broke = True
 
-    # No silent drop: any winner the pool did not finish is recomputed inline.
+    # No silent drop: any winner the pool did not finish is recomputed inline (ONE retry).
     if pool_broke:
         print("🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners inline; later chunks degrade to single-process")
+        if broke_out is not None:
+            broke_out.append(True)
     for i, w in enumerate(winners):
         if results[i] is None:
             try:
                 results[i] = compute_winner_verdict(w, args, slippage_eta)
             except Exception as e:
+                # ONE inline retry only: a deterministic native crash/OOM must NOT be allowed
+                # to propagate and take down the whole run — error-defer it (#614 fix 2).
                 results[i] = _compute_error_defer(w, f"inline-fallback: {e}")
 
     assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
@@ -768,9 +780,21 @@ def main():
             if executor is None:
                 chunk_results = compute_all_winner_verdicts(chunk, args, slippage_eta, 1)
             else:
+                broke: list = []
                 chunk_results = _compute_all_winner_verdicts_with_executor(
-                    chunk, args, slippage_eta, executor
+                    chunk, args, slippage_eta, executor, broke_out=broke
                 )
+                if broke:
+                    # Pool died mid-run: null the (dead) executor so EVERY later chunk takes
+                    # the clean serial path. Without this the dead pool is reused and each
+                    # chunk's submit re-raises BrokenProcessPool → re-warns → silently degrades
+                    # with no single signal (#614 fix 1). One "degraded to serial" line, then quiet.
+                    print("⚠️ worker pool degraded to serial — remaining chunks run single-process")
+                    try:
+                        executor.shutdown()  # release the dead pool's management thread/queues
+                    except Exception:
+                        pass
+                    executor = None
 
             # Chunk boundaries depend only on input order + chunk size. Compute completes
             # before this chunk's persist session opens (#533), so a timeout preserves all

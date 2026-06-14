@@ -1269,7 +1269,17 @@ def _prepare_for_fork(seats: list[dict]) -> None:
     preload_bars(seats)
 
 
-def _compute_all_seat_verdicts_with_executor(seats: list[dict], args, slippage_eta, executor) -> list[dict]:
+def _compute_all_seat_verdicts_with_executor(
+    seats: list[dict], args, slippage_eta, executor, *, broke_out=None
+) -> list[dict]:
+    """Compute one chunk across the worker pool, placing each result at its INPUT index.
+
+    If the pool dies (``BrokenProcessPool``), every unfilled slot is recomputed INLINE
+    in the parent — exactly ONE inline retry per seat, then the seat is error-deferred
+    (``is_error_defer=True``) rather than allowed to re-crash the run (#614 fix 2). When a
+    break is observed and ``broke_out`` is provided, ``True`` is appended to it so ``main()``
+    can null the (dead) executor and route subsequent chunks down the clean serial path —
+    one "degraded to serial" signal, no per-chunk re-warn (#614 fix 1)."""
     results: list = [None] * len(seats)
     compute_one = partial(compute_seat_verdict, args=args, slippage_eta=slippage_eta)
     pool_broke = False
@@ -1295,13 +1305,18 @@ def _compute_all_seat_verdicts_with_executor(seats: list[dict], args, slippage_e
     except BrokenProcessPool:
         pool_broke = True
 
+    # No silent drop: any seat the pool did not finish is recomputed inline (ONE retry).
     if pool_broke:
         print("ALARM: systemic execution verification worker pool broke (BrokenProcessPool) — affected seats recomputed inline")
+        if broke_out is not None:
+            broke_out.append(True)
     for i, seat in enumerate(seats):
         if results[i] is None:
             try:
                 results[i] = compute_seat_verdict(seat, args, slippage_eta)
             except Exception as e:
+                # ONE inline retry only: a deterministic native crash/OOM must NOT be allowed
+                # to propagate and take down the whole run — error-defer it (#614 fix 2).
                 results[i] = _seat_error_defer(seat, f"inline-fallback: {e}")
 
     assert all(r is not None for r in results), "compute_all_seat_verdicts: result gap"
@@ -1436,9 +1451,21 @@ def main(argv=None):
             if executor is None:
                 chunk_results = compute_all_seat_verdicts(chunk, args, slippage_eta, 1)
             else:
+                broke: list = []
                 chunk_results = _compute_all_seat_verdicts_with_executor(
-                    chunk, args, slippage_eta, executor
+                    chunk, args, slippage_eta, executor, broke_out=broke
                 )
+                if broke:
+                    # Pool died mid-run: null the (dead) executor so EVERY later chunk takes
+                    # the clean serial path. Without this the dead pool is reused and each
+                    # chunk's submit re-raises BrokenProcessPool → re-warns → silently degrades
+                    # with no single signal (#614 fix 1). One "degraded to serial" line, then quiet.
+                    print("⚠️ worker pool degraded to serial — remaining chunks run single-process")
+                    try:
+                        executor.shutdown()  # release the dead pool's management thread/queues
+                    except Exception:
+                        pass
+                    executor = None
 
             # Compute is complete before this chunk's fresh persist session opens (#533).
             # Per-seat commits inside the chunk preserve prior verdicts on timeout/crash.
