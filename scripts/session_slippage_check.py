@@ -29,6 +29,23 @@ READ-ONLY: issues SELECTs only, never writes. Intended to run on dora (where the
 DB lives). It is a MEASUREMENT instrument — it changes no live seat. Identifying
 *which* seat prefers OVERLAP is a separate concern (winners.best_session, #598).
 
+LIMITATIONS (cross-vendor review, Forge — read before relying on a PASS):
+  * No round-trip linkage. Precise entry-vs-exit separation would pair fills by
+    nt_executions.matched_position_id, but VERIFIED on prod: the ENTRY fills this
+    gate compares (sim 'matched_order', follower 'mirror') carry matched_position_id
+    = 0 — only the sim EXIT class 'matched_position' has it. So entry-fill round-trip
+    linkage is INFEASIBLE here; time+side proximity is the only available method.
+  * Residual imprecision is CONSERVATIVE (fail-safe). The follower side ('mirror')
+    is not entry/exit-split, so a coincident follower exit can fall in a sim entry's
+    ±gap window, and dense-window assignment is approximate. BUT pairing keeps the
+    MOST ADVERSE candidate, so a good-priced coincident exit is never selected to
+    LOWER the measured slip — pollution/mis-assignment can only push the verdict
+    toward FALSE FAIL (over-conservative, safe), never a FALSE PASS. The dangerous
+    cross-instrument false-PASS path is closed by the per-root filter.
+  * Therefore this is a CONSERVATIVE DIRECTIONAL pre-screen. A clean PASS is a strong
+    signal; before a FUNDED non-RTH deploy, cross-check the worst pairs against
+    execution_verify's round-trip data or a manual fill review (runbook gate E).
+
 Usage:
   python scripts/session_slippage_check.py --strategy-id 243 \
       --session-start 08:00 --session-end 09:30 --days 30
@@ -381,13 +398,19 @@ def fetch_window_entries(db, seat: SeatSpec, days: int, start_t: time, end_t: ti
 
 
 def run_check(strategy_id: int, start_t: time, end_t: time, days: int,
-              min_pairs: int, sl_ticks_override: Optional[int]) -> tuple[SlippageVerdict, SeatSpec]:
+              min_pairs: int, sl_ticks_override: Optional[int],
+              root_override: Optional[str] = None) -> tuple[SlippageVerdict, SeatSpec]:
     """Wire DB resolve + fetch + pure floors. Raises on DB/resolve failure (caller
     maps to an ERROR verdict so the gate fails closed)."""
     from src.database.connection import get_db  # lazy
 
     with get_db() as db:
         seat = resolve_seat(db, strategy_id)
+        # A full->micro mapped seat trades a different root than the winner's
+        # canonical instrument_id; without this the root filter would strand it on
+        # a permanent fail-closed INSUFFICIENT_DATA (Forge MED).
+        if root_override:
+            seat.root = root_override.strip().upper()
         entries = fetch_window_entries(db, seat, days, start_t, end_t)
 
     # Resolve the seat's authoritative tick once for the single-root cohort; the
@@ -414,6 +437,8 @@ def main() -> int:
     ap.add_argument("--days", type=int, default=30, help="calendar-day lookback window (default 30)")
     ap.add_argument("--min-pairs", type=int, default=20, help="min paired fills to certify (default 20)")
     ap.add_argument("--sl-ticks", type=int, default=None, help="override winner sl_ticks for Floor 1")
+    ap.add_argument("--root", default=None,
+                    help="override the traded root (e.g. MNQ) for a full->micro mapped seat")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of a human report")
     args = ap.parse_args()
 
@@ -425,7 +450,8 @@ def main() -> int:
         return 1
 
     try:
-        verdict, seat = run_check(args.strategy_id, start_t, end_t, args.days, args.min_pairs, args.sl_ticks)
+        verdict, seat = run_check(args.strategy_id, start_t, end_t, args.days, args.min_pairs,
+                                  args.sl_ticks, root_override=args.root)
     except Exception as e:  # fail-CLOSED: any resolve/query failure cannot clear the gate.
         err = SlippageVerdict(verdict="ERROR", n_pairs=0, median_ticks=None, p95_ticks=None,
                               notes=[f"resolve/query failure (fail-closed): {e!r}"])

@@ -87,11 +87,20 @@ this PR; pair it with the actual pilot flip under operator supervision.
 cd ~/live/ralph-trades-v3
 engine/.venv/bin/python scripts/session_slippage_check.py \
     --strategy-id <SEAT_ID> --session-start 08:00 --session-end 09:30 --days 30
-# exit 0 + VERDICT: PASS  -> gate clears
+# exit 0 + VERDICT: PASS  -> gate clears (but see "directional" note below)
 # exit 1 + INSUFFICIENT_DATA -> not enough paired fills; collect more first (sim-collect)
 # exit 1 + FAIL           -> a docs/12 floor is violated; seat stays sim-only for this window
+# --root MNQ              -> for a full->micro mapped seat whose traded root != winner root
 ```
-Pure-core unit tests: `python3 scripts/__tests__/test_session_slippage_check.py` (12 cases).
+Pure-core unit tests: `python3 scripts/__tests__/test_session_slippage_check.py` (16 cases).
+
+**This is a CONSERVATIVE DIRECTIONAL pre-screen, not the sole authority.** Round-trip
+entry-fill linkage is infeasible (the entry fills carry no `matched_position_id`;
+verified on prod), so it pairs by time+side and keeps the MOST ADVERSE candidate.
+That makes its imprecision fail-safe (it can over-report → false FAIL, never under-
+report → false PASS). A clean PASS is a strong signal; **before a FUNDED non-RTH
+deploy, additionally cross-check the worst pairs against `execution_verify`'s
+round-trip data or a manual fill review.**
 
 ## 7. The flip (only after A–E all ✅)
 ```sql
