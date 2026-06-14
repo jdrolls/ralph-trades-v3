@@ -678,10 +678,16 @@ def _load_winners(db, args, grid_version: int):
         if not args.rescore:
             where += (" AND (session_scored_at IS NULL "
                       "OR session_grid_version IS DISTINCT FROM :gv)")
+        # OLDEST-first FIFO drain (Forge #598 MED): the cron-wired nightly run is
+        # budget-bounded, and only SCORED winners persist session_scored_at, so a
+        # newest-first order (edge_validated_at DESC) re-touches the freshest winners
+        # every night and the older backlog tail NEVER drains — it does not converge.
+        # COALESCE(edge_validated_at, validated_at) ASC drains front-to-back so the
+        # bounded nightly chunk advances deterministically through the ~16k backlog.
         rows = db.execute(text(f"""
             SELECT {sel} FROM winners
             {where}
-            ORDER BY edge_validated_at DESC NULLS LAST, validated_at DESC NULLS LAST, id
+            ORDER BY COALESCE(edge_validated_at, validated_at) ASC NULLS LAST, id
         """), ({"gv": grid_version} if not args.rescore else {})).fetchall()
 
     winners = [dict(zip(cols, r)) for r in rows]

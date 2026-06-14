@@ -95,11 +95,14 @@ SYSTEMCTL="${NIGHTLY_BATCH_SYSTEMCTL:-systemctl --user}"
 # Jobs whose per-job TIMEOUT (rc=124) is an EXPECTED partial-progress outcome, NOT a
 # batch failure. edge-validate drains a large OOS-rescore backlog and banks chunked
 # progress each night (#544); it is DESIGNED to run to the cap until the backlog
-# clears. A clean 124 here must NOT mark the batch FAILED — that fired a nightly
-# false-alarm Telegram AND blocked Phase 6's "proven session" count (#535). A
-# NON-124 failure (a real crash) from these jobs is STILL a failure. Space-separated;
-# override via NIGHTLY_BATCH_PARTIAL_OK_JOBS.
-PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate}"
+# clears. session-grid (#598) is the same shape: it drains the multi-day session-grid
+# re-score backlog (~16k winners), banking per-winner SAVEPOINT chunks, and is resumable
+# (its default cohort = winners never scored OR scored under an older grid vintage), so a
+# clean 124 is partial progress that resumes the next night. A clean 124 here must NOT
+# mark the batch FAILED — that fired a nightly false-alarm Telegram AND blocked Phase 6's
+# "proven session" count (#535). A NON-124 failure (a real crash) from these jobs is
+# STILL a failure. Space-separated; override via NIGHTLY_BATCH_PARTIAL_OK_JOBS.
+PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate session-grid}"
 
 # Grace between SIGTERM and SIGKILL when reaping a timed-out job's process group (#548)
 # and when `timeout --kill-after` escalates on its own direct child.
@@ -277,7 +280,7 @@ pause_engine() {
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh post-market-audit"
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh session-grid post-market-audit"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {
@@ -287,6 +290,7 @@ job_label() {
         exec-verify)      echo "Execution-verify P2 (T0/T1/T2 verdicts)";;
         archetype-verify) echo "Archetype shadow fidelity";;
         edge-validate)    echo "Edge-validate P1 (OOS rescore)";;
+        session-grid)     echo "Session-grid score (#598 re-rank research)";;
         winner-refresh)   echo "Winner-score refresh";;
         post-market-audit) echo "Post-market audit (deterministic)";;
         *)                echo "$1";;
@@ -314,6 +318,13 @@ job_timeout() {
         exec-verify)      echo 3900;;
         archetype-verify) echo 600;;
         edge-validate)    echo 3900;;
+        # Bounded incremental nightly drain of the #598 session-grid re-score backlog
+        # (multi-day, ~16k winners). OUTER cap 1800 = inner SESSION_GRID_TIMEOUT (1500,
+        # set in job_command) + ~300s grace, so the wrapper's inner `timeout` self-times-
+        # out CLEANLY first → a clean 124 the batch classifies PARTIAL (banks committed
+        # SAVEPOINT chunks, resumes next night). Modest vs edge-validate's 3900 — keeps the
+        # research re-rank from dominating the batch envelope. The process-group reap backs it.
+        session-grid)     echo 1800;;
         winner-refresh)   echo 5400;;
         post-market-audit) echo 1800;;
         *)                echo 1800;;
@@ -343,6 +354,15 @@ job_command() {
         # live executor is mostly idle). refresh_winner_scores caps eff at os.cpu_count
         # and --workers 1 stays byte-identical. Override via WINNER_REFRESH_WORKERS.
         winner-refresh)   echo "$VENV_PY $SCRIPT_DIR/refresh_winner_scores.py --live --trigger weekly --workers ${WINNER_REFRESH_WORKERS:-8}";;
+        # #598 session-grid scorer — RE-RANK RESEARCH ONLY (writes additive winners.best_session
+        # columns no picker/executor reads). WRAPPED (not inlined) because the scorer prints
+        # "🚨 ALARM"/"🚨 persist anomaly" but ALWAYS exits 0 — the wrapper greps for 🚨 and pages
+        # even at exit 0 (silent-failure shield, same role as edge-validate-wrapper). Inner
+        # SESSION_GRID_TIMEOUT (1500) < the OUTER job_timeout (1800) so the inner self-times-out
+        # cleanly → a clean 124 the batch classifies PARTIAL (banks SAVEPOINT chunks, resumes next
+        # night). Scorer is single-threaded (no ProcessPool to orphan). No --rescore: the default
+        # cohort is the un-scored / stale-vintage fleet, drained oldest-first + resumably.
+        session-grid)     echo "SESSION_GRID_TIMEOUT=${SESSION_GRID_TIMEOUT:-1500} SESSION_GRID_CHUNK_SIZE=${SESSION_GRID_CHUNK_SIZE:-25} bash $SCRIPT_DIR/session-grid-score-wrapper.sh";;
         post-market-audit) echo "bash $SCRIPT_DIR/post-market-audit-wrapper.sh";;
         *)                echo "";;
     esac

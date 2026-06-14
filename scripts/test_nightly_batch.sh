@@ -124,7 +124,7 @@ EOF
     chmod +x "$T/bin/curl"
 
     for j in daily-ibkr-backfill link-roundtrip-wrapper execution-verify-wrapper \
-             archetype-verify-wrapper edge-validate-wrapper; do
+             archetype-verify-wrapper edge-validate-wrapper session-grid-score-wrapper; do
         cat >"$T/scripts/$j.sh" <<EOF
 #!/bin/bash
 echo "ran:$j" >> "$T/jobs.log"
@@ -335,7 +335,7 @@ rm -rf "$T"
 
 # S12 — post-market-audit is the final default job and dispatches last
 echo "S12: post-market-audit default ordering"
-grep -q '^JOBS_DEFAULT=".* winner-refresh post-market-audit"$' "$SRC" && ok "JOBS_DEFAULT ends with post-market-audit" || bad "JOBS_DEFAULT does not end with post-market-audit"
+grep -q '^JOBS_DEFAULT=".* post-market-audit"$' "$SRC" && ok "JOBS_DEFAULT ends with post-market-audit (audit last)" || bad "JOBS_DEFAULT does not end with post-market-audit"
 make_sandbox
 rc=0; ( run_batch ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == "0" ]] && ok "default batch with post-market-audit exits 0" || bad "expected exit 0, got $rc"
@@ -482,6 +482,59 @@ grep -q "FINISHED with 1 failure" "$REC_TG" && ok "FINISHED telegram (1 failure,
 grep -q "PARTIAL" "$REC_TG" && ok "partial still surfaced alongside failure" || bad "partial not surfaced"
 grep -q "FAILED (rc=1)" "$REC_TG" && ok "real failure surfaced" || bad "failure not surfaced"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored on mixed partial+failure" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# ─── #598 session-grid wiring ────────────────────────────────────────────────
+# S25 — session-grid is a recognized job, RUNS via its wrapper, batch clean.
+echo "S25: session-grid job runs (wrapper)"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="session-grid winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "session-grid clean run → exit 0" || bad "expected exit 0, got $rc"
+grep -q "ran:session-grid-score-wrapper" "$T/jobs.log" && ok "session-grid wrapper invoked" || bad "session-grid wrapper NOT invoked"
+grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued past session-grid" || bad "batch did not continue past session-grid"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored once after session-grid" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S26 — session-grid TIMEOUT (rc 124) is a PARTIAL, not a failure (#598, mirrors S20):
+# it banks chunk progress and resumes next night, so a clean 124 must NOT fail the batch.
+echo "S26: session-grid timeout = PARTIAL (clean batch)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="session-grid-score-wrapper" NIGHTLY_BATCH_JOBS="session-grid winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "session-grid timeout → exit 0 (clean)" || bad "expected exit 0, got $rc"
+grep -q "PARTIAL" "$REC_TG" && ok "PARTIAL line in summary" || bad "no PARTIAL summary line"
+grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued past partial session-grid" || bad "batch aborted after partial"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored on partial session-grid" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S27 — a NON-124 crash of session-grid is STILL a failure (partial-OK forgives ONLY
+# a clean timeout; a real scorer crash must NOT be masked — mirrors S21).
+echo "S27: session-grid non-124 crash → failure (not masked)"
+make_sandbox
+rc=0; ( FAIL_JOB="session-grid-score-wrapper" NIGHTLY_BATCH_JOBS="session-grid winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "session-grid rc=1 → exit 1 (not masked)" || bad "expected exit 1, got $rc"
+grep -q "PARTIAL" "$REC_TG" && bad "non-124 crash wrongly classed PARTIAL" || ok "crash not classed PARTIAL"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after session-grid crash" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S28 — static wiring: session-grid is in JOBS_DEFAULT (after winner-refresh, before the
+# audit which stays last — Forge #3: research drain never delays the money-path refresh)
+# and in the partial-OK set.
+echo "S28: session-grid wired into JOBS_DEFAULT + partial-OK"
+grep -q '^JOBS_DEFAULT=".*edge-validate winner-refresh session-grid post-market-audit"$' "$SRC" \
+  && ok "session-grid after winner-refresh, before audit-last" || bad "session-grid placement wrong in JOBS_DEFAULT"
+grep -q '^PARTIAL_OK_ON_TIMEOUT=.*session-grid' "$SRC" && ok "session-grid in PARTIAL_OK_ON_TIMEOUT default" || bad "session-grid not partial-OK"
+
+# S29 — TWO partial-OK jobs (edge-validate + session-grid) both time out in ONE run
+# (#598 / pr-test LOW): the shared partials counter must forgive BOTH (exit 0, "2 partial",
+# no false FAILED) and the batch must continue to the must-complete winner-refresh.
+echo "S29: two partial-OK jobs both timeout → exit 0, 2 partial"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="-wrapper.sh" NIGHTLY_BATCH_JOBS="edge-validate session-grid winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "both partials forgiven → exit 0" || bad "expected exit 0, got $rc"
+grep -q "2 partial" "$REC_TG" && ok "COMPLETE telegram reports 2 partial" || bad "partial count != 2"
+grep -q "FAILED" "$REC_TG" && bad "two partials wrongly produced a FAILED" || ok "no false FAILED on double-partial"
+grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued to must-complete winner-refresh" || bad "batch aborted before winner-refresh"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored once on double-partial" || bad "engine restored $(count_engine_starts)x"
 rm -rf "$T"
 
 echo "═══════════════════════════════"
