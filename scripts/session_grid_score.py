@@ -292,7 +292,8 @@ def assert_no_oos_leak(insample_entry_times: list, boundary) -> None:
         raise ValueError("no discovery boundary -> cannot define an in-sample slice")
     b = _coerce_bound_naive(boundary)
     # Date-granular iff the boundary is exactly midnight (== split's `bound == bound.normalize()`).
-    date_granular = (b.hour == 0 and b.minute == 0 and b.second == 0 and b.microsecond == 0)
+    date_granular = (b.hour == 0 and b.minute == 0 and b.second == 0 and b.microsecond == 0
+                     and getattr(b, "nanosecond", 0) == 0)  # exact == split's bound==normalize()
     bad = []
     for t in insample_entry_times:
         if t is None:
