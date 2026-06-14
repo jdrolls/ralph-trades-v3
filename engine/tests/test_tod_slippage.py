@@ -171,3 +171,67 @@ def test_vectorized_band_assignment_matches_scalar_helper():
         dtype=np.float64,
     )
     np.testing.assert_array_equal(eta_mult, scalar)
+
+
+def test_production_run_applies_tod_multiplier_end_to_end():
+    """Drive the REAL VectorizedBacktester.run (NOT a re-implementation): an RTH entry
+    (mult 1.0) is byte-identical ON vs OFF, and an ASIA overnight entry (mult 2.5) gets
+    exactly session_slippage_multiplier()-x more adverse entry slippage. Pins the
+    production eta_mult BUILD — including the naive-UTC→ET branch that runs in prod (#590)
+    and the `symbol` plumbing — to the scalar source of truth. Closes the "production
+    build never exercised end-to-end" gap the #606 verifier stack flagged (the inline
+    drift-guard test re-implements the loop and cannot catch a `vectorized.py` drift)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src.backtest.vectorized import VectorizedBacktester
+
+    # naive-UTC index = the production shape (#590). June = EDT (UTC-4):
+    #   14:00 UTC -> 10:00 ET  (RTH band, 1.0x)
+    #   06:00 UTC -> 02:00 ET  (ASIA band, 2.5x; in 00:00-02:59 ET so is_session_close is
+    #                           False and the entry is NOT skipped by the 16:59 flatten).
+    idx = pd.DatetimeIndex(
+        [
+            "2026-06-01 14:00", "2026-06-01 14:01",   # RTH trade: signal bar, fill bar
+            "2026-06-02 06:00", "2026-06-02 06:01",   # ASIA trade: signal bar, fill bar
+        ]
+    )
+    data = pd.DataFrame(
+        {
+            "Open":  [100.0, 100.0, 100.0, 100.0],
+            "High":  [101.0, 200.0, 101.0, 200.0],   # signal bars: H-L range -> nonzero vol; fill bars hit TP
+            "Low":   [99.0, 99.0, 99.0, 99.0],
+            "Close": [100.0, 100.0, 100.0, 100.0],
+        },
+        index=idx,
+    )
+    signals = pd.DataFrame(
+        {
+            "entry_long":  [True, False, True, False],
+            "entry_short": [False, False, False, False],
+        },
+        index=idx,
+    )
+    cfg = {"tick_size": 0.25, "point_value": POINT_VALUE, "fee": FEE,
+           "slippage_eta": ETA, "conservative_tp_fill": True, "symbol": "NQ"}
+
+    off = VectorizedBacktester({**cfg}).run(data, signals, tp_ticks=4, sl_ticks=8)
+    on = VectorizedBacktester({**cfg, "tod_slippage": True}).run(data, signals, tp_ticks=4, sl_ticks=8)
+
+    off = off.sort_values("EntryTime").reset_index(drop=True)
+    on = on.sort_values("EntryTime").reset_index(drop=True)
+    assert len(off) == len(on) == 2
+
+    # RTH entry (mult 1.0): the production ON path is byte-identical to OFF.
+    assert on.loc[0, "EntryPrice"] == off.loc[0, "EntryPrice"]
+
+    # ASIA entry (mult 2.5): long entry = open*(1 + eta*mult*vol), so (entry-open) scales
+    # linearly with mult; the ON/OFF ratio equals the scalar helper's multiplier, exactly.
+    open_px = 100.0
+    impact_off = off.loc[1, "EntryPrice"] - open_px
+    impact_on = on.loc[1, "EntryPrice"] - open_px
+    assert impact_off > 0.0
+    asia_et = datetime(2026, 6, 2, 2, 0, tzinfo=ZoneInfo("America/New_York"))
+    expected_mult = session_slippage_multiplier(asia_et)  # 2.5
+    assert expected_mult == 2.5
+    assert impact_on / impact_off == pytest.approx(expected_mult, rel=1e-9)

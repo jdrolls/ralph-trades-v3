@@ -46,3 +46,25 @@ def test_session_slippage_multiplier_boundaries_are_start_inclusive():
 
 def test_session_slippage_multiplier_dst_wall_clock():
     assert session_slippage_multiplier(_et(10, 0, month=3, day=8)) == 1.0
+
+
+def test_bands_are_a_gapless_nonoverlapping_24h_partition():
+    """Every ET minute-of-day maps to EXACTLY one band (no gap -> a real bar would
+    silently take the 1.0 fallback and under-charge slippage; no overlap -> ambiguous
+    last-write-wins). Guards future SESSION_SLIPPAGE_BANDS edits — the verifier stack on
+    #606 flagged that this 24h-coverage invariant was prose-only. Also asserts every
+    multiplier is >= 1.0 (conservative: a window is never made LESS adverse than RTH)."""
+    from datetime import time
+
+    from src.live.session import SESSION_SLIPPAGE_BANDS
+
+    def _in(minute: int, start_t: time, end_t: time) -> bool:
+        s = start_t.hour * 60 + start_t.minute
+        e = end_t.hour * 60 + end_t.minute
+        return (s <= minute < e) if s <= e else (minute >= s or minute < e)
+
+    for minute in range(24 * 60):
+        hits = sum(1 for st, en, _m in SESSION_SLIPPAGE_BANDS if _in(minute, st, en))
+        assert hits == 1, f"ET minute {minute} maps to {hits} bands (want exactly 1)"
+
+    assert all(m >= 1.0 for _s, _e, m in SESSION_SLIPPAGE_BANDS)
