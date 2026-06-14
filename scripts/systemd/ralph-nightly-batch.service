@@ -17,15 +17,16 @@ ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/nightly-bat
 # Cap must EXCEED the sum of the per-job timeouts (the sequential worst case), or
 # systemd SIGTERMs the batch mid-run before the last jobs get their full budget.
 # Envelope = backfill 1800 + link 900 + exec-verify 3900 + archetype 600 +
-# edge-validate 3900 + winner-refresh 5400 + audit 1800 = 18300 s (~5.08 h).
-# 19800 s (5.5 h) clears it with margin (Forge MED — the old 14400/4 h cap was
-# UNDER the envelope, so a legitimately-long night could be cut short). In practice
-# the batch runs ~80 min (only edge-validate hits its cap); this is the safety net.
+# edge-validate 3900 + session-grid 1800 (#598) + winner-refresh 5400 + audit 1800
+# = 20100 s (~5.58 h). 21600 s (6 h) clears it with margin (Forge MED — the old
+# 14400/4 h cap was UNDER the envelope, so a legitimately-long night could be cut
+# short). In practice the batch runs ~80 min + the session-grid drain (only
+# edge-validate and session-grid hit their caps); this is the safety net.
 # On hitting it systemd SIGTERMs the main process → the wrapper runs jobs in the
 # BACKGROUND with an interruptible `wait`, so its TERM trap fires PROMPTLY (kills the
 # in-flight job group, restores the engine) — it does NOT defer behind a long
 # foreground job and get SIGKILLed first. Phase 2 parallelization drops this to ~15–20 min.
-TimeoutStartSec=19800
+TimeoutStartSec=21600
 # KillMode=mixed sends SIGTERM to the main bash first (the trap), then SIGKILL to the
 # whole cgroup after TimeoutStopSec. 180 s gives the trap ample room to kill the job +
 # restore the engine (a few systemctl calls, ~seconds) before the cgroup SIGKILL.
