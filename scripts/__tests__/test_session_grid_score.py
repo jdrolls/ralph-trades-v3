@@ -277,6 +277,127 @@ def test_grid_version_present():
     assert isinstance(SESSION_GRID_VERSION, int) and SESSION_GRID_VERSION >= 1
 
 
+# --------------------------------------------------------------------------- #
+# Persist path — the rowcount==1 guard + per-winner-SAVEPOINT resilience.
+# Fake db so the money-shaped write guard has real coverage (dry-run skips persist).
+# sqlalchemy is stubbed only if absent (Mac); on dora the real module is used. Either way
+# the fake db.execute ignores the statement and keys rowcount off params["wid"].
+# --------------------------------------------------------------------------- #
+
+def _ensure_sqlalchemy_stub():
+    try:
+        import sqlalchemy  # noqa: F401
+    except ImportError:
+        import types
+        m = types.ModuleType("sqlalchemy")
+        m.text = lambda s: s
+        sys.modules["sqlalchemy"] = m
+
+
+class _FakeNested:
+    def __enter__(self): return self
+    def __exit__(self, exc_type, exc, tb): return False   # propagate (real SAVEPOINT rolls back)
+
+
+class _FakeRowResult:
+    def __init__(self, rowcount): self.rowcount = rowcount
+
+
+class _FakeDB:
+    def __init__(self, rowcounts):
+        self.rowcounts = rowcounts   # wid -> rowcount (default 1)
+        self.committed = False
+        self.executed = []
+    def begin_nested(self): return _FakeNested()
+    def execute(self, stmt, params):
+        self.executed.append(params)
+        return _FakeRowResult(self.rowcounts.get(params["wid"], 1))
+    def commit(self): self.committed = True
+
+
+class _FakeDBCtx:
+    def __init__(self, db): self.db = db
+    def __enter__(self): return self.db
+    def __exit__(self, *a): return False
+
+
+def _fake_get_db(db):
+    return lambda: _FakeDBCtx(db)
+
+
+def test_persist_session_rowcount_guard():
+    _ensure_sqlalchemy_stub()
+    # rc==1 -> writes, no raise; the 4 columns are in the params.
+    db1 = _FakeDB({"w1": 1})
+    sgs._persist_session(db1, "w1", "OVERLAP", 3, 1, dry_run=False)
+    p = db1.executed[0]
+    assert p["bs"] == "OVERLAP" and p["k"] == 3 and p["gv"] == 1 and p["wid"] == "w1"
+    # rc!=1 -> RuntimeError (mass-write / vanished-winner guard).
+    try:
+        sgs._persist_session(_FakeDB({"w2": 0}), "w2", "RTH", 2, 1, dry_run=False)
+        assert False, "rc!=1 must raise"
+    except RuntimeError:
+        pass
+    # rc is None (driver can't report) -> warn, NO raise.
+    sgs._persist_session(_FakeDB({"w3": None}), "w3", "RTH", 1, 1, dry_run=False)
+    # dry_run / db None -> true no-op (no execute).
+    db_dry = _FakeDB({"w4": 5})
+    sgs._persist_session(db_dry, "w4", "RTH", 1, 1, dry_run=True)
+    assert db_dry.executed == []
+    sgs._persist_session(None, "w5", "RTH", 1, 1, dry_run=False)   # no raise
+
+
+def test_persist_chunk_isolates_failure_and_still_commits():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"good1": 1, "bad": 0, "good2": 1})
+    computed = [
+        {"winner_id": "good1", "scored": True, "best_session": "RTH", "sessions_tried": 1},
+        {"winner_id": "bad",   "scored": True, "best_session": "OVERLAP", "sessions_tried": 2},
+        {"winner_id": "good2", "scored": True, "best_session": "GLOBEX", "sessions_tried": 0},
+        {"winner_id": "deferred", "scored": False, "best_session": None, "sessions_tried": None},
+    ]
+    persisted, failures = sgs.persist_chunk(_fake_get_db(db), computed, 1)
+    assert persisted == 2 and failures == 1          # bad isolated; good1/good2 survive
+    assert db.committed is True                       # batch NOT aborted; chunk still commits
+    wids = [e["wid"] for e in db.executed]
+    assert "deferred" not in wids and set(wids) == {"good1", "bad", "good2"}
+
+
+def test_persist_chunk_no_scored_items_is_noop():
+    db = _FakeDB({})
+    computed = [{"winner_id": "d", "scored": False, "best_session": None, "sessions_tried": None}]
+    persisted, failures = sgs.persist_chunk(_fake_get_db(db), computed, 1)
+    assert persisted == 0 and failures == 0 and db.committed is False and db.executed == []
+
+
+def test_insample_et_agrees_with_split_oos_insample():
+    """MED-1 (Forge): _insample_et must produce the SAME in-sample set as split_oos_insample
+    on naive AND tz-aware AND sub-day boundaries. pandas/engine-coupled -> skips on a depless
+    Mac, runs on dora's real venv where it pins the consistency the fix restores."""
+    try:
+        import pandas as pd  # noqa: F401
+    except ImportError:
+        print("    (skip: no pandas)")
+        return
+    import edge_validate as ev
+    ets_utc = pd.to_datetime([
+        "2026-05-01T03:00:00Z",   # ET 2026-04-30 23:00 (boundary-day, wall-clock)
+        "2026-05-01T14:00:00Z",   # ET 2026-05-01 10:00 (boundary day)
+        "2026-05-02T14:00:00Z",   # ET 2026-05-02 10:00 (OOS)
+    ])
+    trades_df = pd.DataFrame({"EntryTime": ets_utc, "Profit": [1.0, 1.0, 1.0]})
+    et_ny_series = pd.Series(ets_utc.tz_convert("America/New_York"))
+    for boundary in (
+        pd.Timestamp("2026-05-01 00:00"),                          # naive (production shape)
+        pd.Timestamp("2026-05-01 00:00", tz="America/New_York"),   # tz-aware (the MED-1 case)
+        pd.Timestamp("2026-05-01 12:00"),                          # naive sub-day
+    ):
+        _, insample, _ = ev.split_oos_insample(trades_df, boundary)
+        derived = sgs._insample_et(et_ny_series, boundary)
+        assert len(derived) == len(insample), (
+            f"boundary {boundary}: _insample_et {len(derived)} != split insample {len(insample)}")
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0

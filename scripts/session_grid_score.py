@@ -70,7 +70,7 @@ import json
 import math
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 # scripts/ on path so `import edge_validate` (sibling) reuses its exact OOS primitives;
@@ -264,30 +264,33 @@ def decide_session_verdict(
     return diag
 
 
+def _coerce_bound_naive(dt):
+    """Drop tz keeping WALL-CLOCK if aware (== pandas tz_localize(None) ==
+    edge_validate._coerce_boundary_for_index against a naive entry series); naive -> as-is.
+    Pure (no pandas) so assert_no_oos_leak stays depless-importable. Using wall-clock-drop
+    (NOT a UTC-convert) is what keeps this check CONSISTENT with split_oos_insample on a
+    tz-aware boundary (Forge MED-1)."""
+    if dt is None:
+        return None
+    if getattr(dt, "tzinfo", None) is not None:
+        return dt.replace(tzinfo=None)
+    return dt
+
+
 def assert_no_oos_leak(insample_entry_times: list, boundary) -> None:
     """Defense-in-depth: the in-sample slice the scorer selects on must contain NO trade
-    strictly after the discovery boundary. By construction split_oos_insample enforces this;
-    this assertion makes the property explicit (and catches a future refactor that breaks it).
-    Both operands normalized to naive-UTC so a tz-naive boundary vs tz-aware times can't raise.
-    """
+    strictly after the discovery boundary. _insample_et derives the slice with the IDENTICAL
+    boundary coercion split_oos_insample uses, so this assertion is a true consistency check
+    (it catches a future refactor that lets the two derivations drift), not a tautology.
+    Boundary coerced the SAME way (wall-clock-drop) the derivation + split use."""
     if boundary is None:
         raise ValueError("no discovery boundary -> cannot define an in-sample slice")
-    b = _to_naive_utc(boundary)
-    bad = [t for t in insample_entry_times if t is not None and _to_naive_utc(t) > b]
+    b = _coerce_bound_naive(boundary)
+    bad = [t for t in insample_entry_times if t is not None and _coerce_bound_naive(t) > b]
     if bad:
         raise AssertionError(
             f"OOS leak in selection slice: {len(bad)} in-sample trades have EntryTime > {boundary}"
         )
-
-
-def _to_naive_utc(dt):
-    """Normalize a datetime to naive-UTC (aware -> UTC then drop tz; naive -> assume UTC)."""
-    from datetime import timezone
-    if dt is None:
-        return None
-    if getattr(dt, "tzinfo", None) is not None:
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt
 
 
 # --------------------------------------------------------------------------- #
@@ -339,26 +342,24 @@ def _split_trades_by_session(trades_df, boundary):
 
 
 def _insample_et(et_ny_series, boundary):
-    """List of ET entry datetimes that fall in the in-sample slice (EntryTime <= boundary,
-    boundary-day-inclusive), for the no-leak assertion. Robust to tz/NaT."""
-    import pandas as pd  # type: ignore
+    """Naive-UTC entry datetimes in the in-sample slice (EntryTime <= boundary,
+    boundary-day-inclusive), for the no-leak assertion. Uses the IDENTICAL entry
+    representation (naive-UTC) + boundary coercion (edge_validate._coerce_boundary_for_index)
+    + boundary-day branch as split_oos_insample, so the leak check verifies the SAME slice
+    split actually used. A hand-rolled UTC-convert here disagreed with split's tz_localize
+    wall-clock-drop on a tz-aware boundary and could check only a subset (Forge MED-1).
+    Robust to tz/NaT."""
+    import edge_validate as ev  # type: ignore
     if et_ny_series is None or len(et_ny_series) == 0:
         return []
     naive_utc = et_ny_series.dt.tz_convert("UTC").dt.tz_localize(None)
-    bound = pd.Timestamp(boundary)
-    if bound.tz is not None:
-        bound = bound.tz_convert("UTC").tz_localize(None)
+    bound = ev._coerce_boundary_for_index(boundary, naive_utc)  # the SAME helper split uses
     if bound == bound.normalize():
         mask = naive_utc.dt.normalize() <= bound.normalize()
     else:
         mask = naive_utc <= bound
-    out = []
-    for ts in et_ny_series[mask.values & naive_utc.notna().values]:
-        try:
-            out.append(ts.to_pydatetime())
-        except Exception:
-            pass
-    return out
+    valid = mask.values & naive_utc.notna().values
+    return [t.to_pydatetime() for t in naive_utc[valid]]
 
 
 def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
@@ -432,7 +433,10 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
         return
     from sqlalchemy import text  # type: ignore
 
-    scored_at = datetime.now().replace(tzinfo=None)
+    # UTC-naive stamp (the column is TIMESTAMP WITHOUT TIME ZONE) — consistent with the rest
+    # of the fleet + the project's UTC-in-DB convention; a naive *local* stamp would mislead a
+    # future consumer comparing against CURRENT_DATE / UTC (the documented TZ-cast trap).
+    scored_at = datetime.now(timezone.utc).replace(tzinfo=None)
     res = db.execute(text("""
         UPDATE winners SET
             best_session         = :bs,
@@ -449,6 +453,42 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
     elif rc != 1:
         raise RuntimeError(
             f"session_grid_score: scoped UPDATE on winner {wid} touched {rc} rows (expected 1)")
+
+
+def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
+    """Persist the SCORED winners of one chunk, mirroring edge_validate's proven chunk
+    persist: a SAVEPOINT (db.begin_nested) per winner so a single winner's DB error
+    (e.g. the rowcount!=1 RuntimeError on a vanished/archived winner) rolls back ONLY that
+    winner and the rest still commit — one anomaly never discards a whole chunk or aborts
+    the batch (code-reviewer HIGH / silent-failure-hunter MED). A commit failure is loud +
+    re-raises (the chunk is lost, never silently dropped). Returns (persisted, failures).
+
+    Extracted as a seam so it is unit-testable with a fake db (the rowcount==1 guard
+    otherwise has zero coverage — dry-run skips persist entirely).
+    """
+    scored_items = [r for r in computed if r.get("scored")]
+    if not scored_items:
+        return (0, 0)
+    persisted = failures = 0
+    with get_db_fn() as db:
+        for r in scored_items:
+            try:
+                with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
+                    _persist_session(db, r["winner_id"], r["best_session"],
+                                     r["sessions_tried"], grid_version, dry_run=False)
+                persisted += 1
+            except Exception as e:
+                failures += 1
+                print(f"  🚨 session_grid_score: persist anomaly winner "
+                      f"{str(r['winner_id'])[:8]}: {e}", flush=True)
+                continue
+        try:
+            db.commit()
+        except Exception as e:
+            print(f"  🚨 CRITICAL: session_grid_score commit FAILED — {len(scored_items)} "
+                  f"verdicts in current chunk NOT persisted: {e}", flush=True)
+            raise
+    return (persisted, failures)
 
 
 def _load_winners(db, args, grid_version: int):
@@ -536,6 +576,7 @@ def main() -> int:
 
     results = []
     scored = error_defers = benign_defers = 0
+    persisted = persist_failures = 0
     best_dist: dict = {}
 
     # Compute + persist in input-order chunks so a long run banks durable progress.
@@ -568,16 +609,16 @@ def main() -> int:
                       flush=True)
 
         if not args.dry_run:
-            with _get_db() as db:
-                for r in computed:
-                    if r["scored"]:
-                        _persist_session(db, r["winner_id"], r["best_session"],
-                                         r["sessions_tried"], SESSION_GRID_VERSION, dry_run=False)
+            p, f = persist_chunk(_get_db, computed, SESSION_GRID_VERSION)
+            persisted += p
+            persist_failures += f
 
     processed = len(results)
     summary = {
         "winners_processed": processed,
-        "scored": scored,
+        "scored": scored,                 # verdicts computed (a SCORED result)
+        "persisted": persisted,           # durably committed (0 under --dry-run)
+        "persist_failures": persist_failures,
         "error_defers": error_defers,
         "benign_defers": benign_defers,
         "best_session_distribution": best_dist,
@@ -593,11 +634,20 @@ def main() -> int:
         summary["alarm"] = msg
         print(msg)
 
+    # Persist anomalies are isolated per-winner (the chunk still commits), but surface loudly:
+    # a scored verdict that did NOT durably persist is simply re-scored on the next run.
+    if persist_failures:
+        pmsg = (f"🚨 session_grid_score: {persist_failures} persist anomaly/anomalies — "
+                f"those winners were NOT written (will be re-scored next run)")
+        summary["persist_alarm"] = pmsg
+        print(pmsg)
+
     if args.json:
         print(json.dumps({"summary": summary, "results": results}, default=str))
     else:
         print("-" * 80)
         print(f"  SUMMARY: processed={processed} scored={scored} "
+              f"persisted={persisted} persist_failures={persist_failures} "
               f"error_defers={error_defers} benign_defers={benign_defers}")
         print(f"  best_session distribution: {best_dist}")
     return 0
