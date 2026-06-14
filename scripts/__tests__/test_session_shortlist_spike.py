@@ -51,6 +51,27 @@ def test_covered_hours():
     assert sp.covered_hours(19, 0, 4, 0) == {19, 20, 21, 22, 23, 0, 1, 2, 3}  # ASIA wrap
 
 
+def test_et_in_window():
+    from datetime import time
+    et = lambda y, mo, d, h, mi=0: datetime(y, mo, d, h, mi, tzinfo=timezone.utc)
+    # Normal window [09:30, 16:00): 09:30 in, 16:00 out, 09:00 out.
+    assert sp.et_in_window(et(2026, 6, 15, 9, 30), time(9, 30), time(16, 0)) is True
+    assert sp.et_in_window(et(2026, 6, 15, 16, 0), time(9, 30), time(16, 0)) is False
+    assert sp.et_in_window(et(2026, 6, 15, 9, 0), time(9, 30), time(16, 0)) is False
+    # Half-hour edge: OVERLAP [08:00, 11:30): 11:29 in, 11:30 out (cheap hour-coarseness
+    # cannot express this — the legitimate divergence the spike measures).
+    assert sp.et_in_window(et(2026, 6, 15, 11, 29), time(8, 0), time(11, 30)) is True
+    assert sp.et_in_window(et(2026, 6, 15, 11, 30), time(8, 0), time(11, 30)) is False
+    # Overnight wrap (ASIA [19:00, 04:00)): 19:00 in, 03:59 in, 12:00 out.
+    assert sp.et_in_window(et(2026, 6, 15, 19, 0), time(19, 0), time(4, 0)) is True
+    assert sp.et_in_window(et(2026, 6, 15, 3, 59), time(19, 0), time(4, 0)) is True
+    assert sp.et_in_window(et(2026, 6, 15, 12, 0), time(19, 0), time(4, 0)) is False
+    # Forge MED-1: NO day-of-week filter. A Sunday 19:00 ET trade IS in the ASIA window
+    # (the futures week opens Sunday evening) — can_enter would have wrongly rejected it.
+    sun = datetime(2026, 6, 14, 19, 0)  # 2026-06-14 is a Sunday (wall-clock ET)
+    assert sp.et_in_window(sun, time(19, 0), time(4, 0)) is True
+
+
 def test_cheap_shortlist_best():
     hmap = {"A": {9, 10}, "B": {14, 15}}
     trades = [(9, 10.0), (10, 10.0), (14, -5.0), (15, -5.0)]

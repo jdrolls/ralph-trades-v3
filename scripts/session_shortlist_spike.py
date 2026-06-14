@@ -122,6 +122,20 @@ def recovery_rate(pairs: list) -> Optional[float]:
     return agree / len(usable)
 
 
+def et_in_window(et: datetime, start_t, end_t) -> bool:
+    """ET time-of-day membership in [start, end), wrap-aware. PURE window check — NO
+    day-of-week filter and NO close-cutoff (those belong to the live executor, not the
+    nomination). The spike compares coarse-hour vs exact-WINDOW, so `full` must be the
+    pure window: using SessionConfig.can_enter here would add a Mon-Fri trading-day
+    filter + a 5-min close cutoff the cheap hour path cannot express, biasing
+    recovery_rate in a session-correlated way — worst on overnight windows where the
+    futures week opens Sunday evening ET (Forge MED-1)."""
+    t = et.time()
+    if start_t <= end_t:
+        return start_t <= t < end_t
+    return t >= start_t or t < end_t  # overnight wrap (ASIA)
+
+
 def covered_hours(start_hour: int, start_min: int, end_hour: int, end_min: int) -> set:
     """Coarse integer-hour set a window [start, end) covers, handling the wrap. An hour
     is 'covered' if any minute of it lies in the window; the trailing hour is included
@@ -144,9 +158,13 @@ def covered_hours(start_hour: int, start_min: int, end_hour: int, end_min: int) 
 # --------------------------------------------------------------------------- #
 
 def _build_session_helpers():
-    """Return (grid_names, hour_window_map, session_filter) from the shared
-    session.py translation — the single source of truth for what a window means."""
-    from src.live.session import SESSION_GRID, SESSION_GRID_NAMES, session_name_to_config
+    """Return (grid_names, hour_window_map, session_filter) from the shared SESSION_GRID
+    — the single source of truth for what a window means. BOTH nominators derive from
+    SESSION_GRID: cheap = coarse integer-hour coverage, full = exact ET window
+    membership (et_in_window). They differ ONLY in time granularity (hour vs minute +
+    half-hour edges) — which is exactly the imprecision the spike measures. Neither
+    applies the live executor's day-of-week / close-cutoff (Forge MED-1)."""
+    from src.live.session import SESSION_GRID, SESSION_GRID_NAMES
 
     hour_window_map = {}
     for name, window in SESSION_GRID.items():
@@ -156,15 +174,11 @@ def _build_session_helpers():
             s, e = window
             hour_window_map[name] = covered_hours(s.hour, s.minute, e.hour, e.minute)
 
-    _cfg_cache = {}
-
     def session_filter(name: str, et: datetime) -> bool:
-        if name not in _cfg_cache:
-            _cfg_cache[name] = session_name_to_config(name)
-        cfg = _cfg_cache[name]
-        if cfg is None:  # GLOBEX -> admit all
+        window = SESSION_GRID[name]
+        if window is None:  # GLOBEX -> admit all (no filter)
             return True
-        return cfg.can_enter(et)
+        return et_in_window(et, window[0], window[1])
 
     return list(SESSION_GRID_NAMES), hour_window_map, session_filter
 
@@ -182,6 +196,9 @@ def _instrument_config(symbol: str):
         from src.config import SLIPPAGE_TIERS
         eta = SLIPPAGE_TIERS.get("standard", 0.1)
     except Exception:
+        # SLIPPAGE_TIERS unavailable -> standard default. Benign for the spike: eta only
+        # scales backtest slippage, identically across all windows, so it cannot change
+        # WHICH window a winner nominates (the only thing the spike compares).
         eta = 0.1
     return {
         "tick_size": apex_cfg["tick_value"] / apex_cfg["point_value"],
@@ -260,7 +277,11 @@ def _winner_in_sample_trades(winner: dict):
     bound_ts = pd.Timestamp(boundary)
     if bound_ts.tz is not None:
         bound_ts = bound_ts.tz_convert("UTC").tz_localize(None)
-    # IN-SAMPLE mask (mirror edge_validate.split_oos_insample boundary): naive-UTC compare.
+    # IN-SAMPLE mask: keep EntryTime <= discovery_data_end (naive-UTC compare). This is
+    # the EXACT-instant variant; edge_validate.split_oos_insample additionally carries a
+    # date-granular (whole-boundary-day) branch, so this is slightly STRICTER at a
+    # midnight boundary (it excludes boundary-day intraday trades). Conservative for the
+    # spike: it can only shrink the in-sample set, never admit an OOS trade into selection.
     et_naive = pd.to_datetime(trades_df["EntryTime"])
     if getattr(et_naive.dt, "tz", None) is not None:
         et_naive = et_naive.dt.tz_convert("UTC").dt.tz_localize(None)
@@ -320,13 +341,27 @@ def main() -> int:
                         "agree": (full is not None and cheap == full)})
 
     rate = recovery_rate(pairs)
+    sampled = len(winners)
+    compared = len(pairs)
+    skipped = sampled - compared
+    # A recovery_rate over only a sliver of the sample is NOT a confident verdict — a
+    # recurring backtest/data error could drop most winners and still print a clean
+    # ADOPT/RUN verdict (silent-failure MED). Require enough winners to actually compare.
+    min_compared = max(3, (sampled + 1) // 2) if sampled else 0
+    if rate is None or compared < min_compared:
+        verdict = "INSUFFICIENT_SAMPLE"
+    elif rate >= 0.90:
+        verdict = "ADOPT_SHORTLIST"
+    else:
+        verdict = "RUN_FULL_GRID"
     summary = {
-        "winners_sampled": len(winners),
-        "winners_compared": len(pairs),
+        "winners_sampled": sampled,
+        "winners_compared": compared,
+        "winners_skipped": skipped,
+        "min_compared_for_verdict": min_compared,
         "recovery_rate": rate,
-        "adopt_shortlist": (rate is not None and rate >= 0.90),
-        "verdict": ("ADOPT_SHORTLIST" if (rate is not None and rate >= 0.90)
-                    else "RUN_FULL_GRID" if rate is not None else "INSUFFICIENT_SAMPLE"),
+        "adopt_shortlist": (verdict == "ADOPT_SHORTLIST"),
+        "verdict": verdict,
     }
     if args.json:
         print(json.dumps({"summary": summary, "results": results}, default=str))

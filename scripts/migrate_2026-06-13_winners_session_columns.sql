@@ -42,6 +42,9 @@ ALTER TABLE winners ADD COLUMN IF NOT EXISTS session_grid_version INTEGER;
 
 -- CHECK constraint (idempotent via pg_constraint guard — Postgres has no
 -- ADD CONSTRAINT IF NOT EXISTS). NULL is explicitly allowed (un-scored winners).
+-- Guard is name-only (not definition-aware): safe here because the column is brand
+-- new in this same migration, so no prior constraint of this name with a different
+-- definition can exist (Forge LOW-2).
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -68,6 +71,7 @@ BEGIN
    WHERE NOT EXISTS (
      SELECT 1 FROM information_schema.columns
       WHERE table_name = 'winners' AND column_name = c
+        AND table_schema = current_schema()   -- scope to this schema (Forge LOW-1)
    );
   IF missing IS NOT NULL THEN
     RAISE EXCEPTION 'winners session columns missing after migration: %', missing;
