@@ -57,6 +57,7 @@ from src.data.loader import DataLoader
 from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
 from src.core.apex import ApexPhaseSimulator
+from src.live.session import get_session_config
 
 # Telegram
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -117,6 +118,51 @@ def compute_proxy_score(net_profit: float, max_drawdown: float, total_trades: in
         return 100.0 if net_profit > 0 else 0.0
     ratio = net_profit / max_drawdown
     return float(max(0.0, min(100.0, ratio * 20)))
+
+
+def _entry_to_et(ts):
+    """Convert a backtest EntryTime to tz-aware US/Eastern.
+
+    Backtest EntryTimes are naive-UTC (VectorizedBacktester emits pd.Timestamp from the bar
+    index). Mirrors scripts/execution_verify.py #590 (lines 914-926): naive frames are treated
+    as UTC, then converted to ET -- no invented offset. Returns None for NaT/None.
+    """
+    if ts is None or pd.isna(ts):
+        return None
+    ts = pd.Timestamp(ts)
+    if ts.tz is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    return ts.tz_convert("America/New_York").to_pydatetime()
+
+
+def compute_rth_aggregates(trades_df, session) -> dict:
+    """Recompute net P&L + proxy score on the slice of trades whose ENTRY falls inside the live
+    session's entry window (session.can_enter) -- mirroring the live executor's gate.
+
+    PURE: no DB, no backtest, no I/O. There is NO live-vs-backtest pairing here (we re-score a
+    winner's OWN backtest on the RTH slice), so a simple per-entry pre-filter is correct -- the
+    #590 'filter the count after pairing' concern does NOT apply. Returns
+    {"rth_net_profit", "rth_total_trades", "rth_score"}; net/score are None when nothing to compute.
+    """
+    if trades_df is None or trades_df.empty or "EntryTime" not in trades_df.columns:
+        return {"rth_net_profit": None, "rth_total_trades": 0, "rth_score": None}
+    mask = trades_df["EntryTime"].apply(
+        lambda ts: ((_et := _entry_to_et(ts)) is not None) and session.can_enter(_et)
+    )
+    rth = trades_df[mask]
+    total = int(len(rth))
+    if total == 0:
+        return {"rth_net_profit": 0.0, "rth_total_trades": 0, "rth_score": 0.0}
+    net = float(rth["Profit"].sum())
+    # Same max-drawdown formula as fresh_score (run_backtest_on_window):
+    cumsum = rth["Profit"].cumsum()
+    running_max = cumsum.cummax()
+    drawdown_series = running_max - cumsum
+    max_dd = float(drawdown_series.max()) if not drawdown_series.empty else 0.0
+    score = compute_proxy_score(net, max_dd, total)
+    return {"rth_net_profit": net, "rth_total_trades": total, "rth_score": score}
 
 
 def run_backtest_on_window(
@@ -222,6 +268,9 @@ def run_backtest_on_window(
             "profit_factor": 0.0,
             "max_drawdown": 0.0,
             "avg_trade": 0.0,
+            "rth_net_profit": None,
+            "rth_total_trades": 0,
+            "rth_score": None,
             "data_start": df_1m_filtered.index[0] if not df_1m_filtered.empty else None,
             "data_end": df_1m_filtered.index[-1] if not df_1m_filtered.empty else None,
             "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days if not df_1m_filtered.empty else 0,
@@ -243,6 +292,8 @@ def run_backtest_on_window(
     drawdown_series = running_max - cumsum
     max_drawdown = float(drawdown_series.max()) if not drawdown_series.empty else 0.0
 
+    rth = compute_rth_aggregates(trades_df, get_session_config())
+
     return {
         "total_trades": total_trades,
         "net_profit": net_profit,
@@ -250,6 +301,9 @@ def run_backtest_on_window(
         "profit_factor": profit_factor if profit_factor != float('inf') else 999.0,
         "max_drawdown": max_drawdown,
         "avg_trade": avg_trade,
+        "rth_net_profit": rth["rth_net_profit"],
+        "rth_total_trades": rth["rth_total_trades"],
+        "rth_score": rth["rth_score"],
         "data_start": df_1m_filtered.index[0],
         "data_end": df_1m_filtered.index[-1],
         "data_days": (df_1m_filtered.index[-1] - df_1m_filtered.index[0]).days,
@@ -307,6 +361,17 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
                 recent["net_profit"], recent["max_drawdown"], recent["total_trades"]
             )
 
+        rth_realizable_net = fresh.get("rth_net_profit")
+        rth_fresh_score = fresh.get("rth_score")
+        rth_total_trades = fresh.get("rth_total_trades")
+        rth_forward_score = forward.get("rth_score") if "error" not in forward else None
+        _fnp = fresh.get("net_profit")
+        rth_net_ratio = (
+            float(rth_realizable_net / _fnp)
+            if (rth_realizable_net is not None and _fnp not in (None, 0))
+            else None
+        )
+
         result.update({
             "fresh_score": fresh_score,
             "fresh_data_end": fresh["data_end"],
@@ -320,6 +385,11 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
             "fresh_data_days": fresh["data_days"],
             "forward_score": forward_score,
             "recent_score": recent_score,
+            "rth_realizable_net": rth_realizable_net,
+            "rth_fresh_score": rth_fresh_score,
+            "rth_forward_score": rth_forward_score,
+            "rth_total_trades": rth_total_trades,
+            "rth_net_ratio": rth_net_ratio,
         })
         return result
     except Exception as e:
@@ -346,7 +416,13 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
             forward_score = :forward_score,
             forward_score_at = :now,
             recent_score = :recent_score,
-            recent_score_at = :now
+            recent_score_at = :now,
+            rth_realizable_net = :rth_realizable_net,
+            rth_fresh_score = :rth_fresh_score,
+            rth_forward_score = :rth_forward_score,
+            rth_total_trades = :rth_total_trades,
+            rth_net_ratio = :rth_net_ratio,
+            rth_scored_at = :now
         WHERE id = :wid
     """), {
         "wid": wid,
@@ -360,6 +436,11 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
         "fresh_max_drawdown": computed["fresh_max_drawdown"],
         "forward_score": computed["forward_score"],
         "recent_score": computed["recent_score"],
+        "rth_realizable_net": computed.get("rth_realizable_net"),
+        "rth_fresh_score": computed.get("rth_fresh_score"),
+        "rth_forward_score": computed.get("rth_forward_score"),
+        "rth_total_trades": computed.get("rth_total_trades"),
+        "rth_net_ratio": computed.get("rth_net_ratio"),
     })
 
     # Append to history
