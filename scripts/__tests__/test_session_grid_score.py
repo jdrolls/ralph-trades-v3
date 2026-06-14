@@ -370,6 +370,33 @@ def test_persist_chunk_no_scored_items_is_noop():
     assert persisted == 0 and failures == 0 and db.committed is False and db.executed == []
 
 
+def test_assert_no_oos_leak_boundary_day_inclusive():
+    """Forge HIGH re-verify: a midnight (date-granular) boundary makes the WHOLE boundary day
+    in-sample, so a boundary-day trade (e.g. 14:00) must NOT be flagged as a leak; only a
+    next-day trade leaks. A sub-day boundary splits exactly. Mirrors split_oos_insample."""
+    from datetime import datetime as _dt
+    b_mid = _dt(2026, 5, 1, 0, 0, 0)                     # date-granular midnight
+    sgs.assert_no_oos_leak([_dt(2026, 5, 1, 14, 0),      # boundary-day -> in-sample, NO raise
+                            _dt(2026, 4, 30, 23, 0)], b_mid)
+    try:
+        sgs.assert_no_oos_leak([_dt(2026, 5, 2, 0, 1)], b_mid)   # next day -> leak
+        assert False, "next-day trade past a midnight boundary must raise"
+    except AssertionError:
+        pass
+    b_sub = _dt(2026, 5, 1, 12, 0)                       # sub-day -> exact split
+    sgs.assert_no_oos_leak([_dt(2026, 5, 1, 11, 59)], b_sub)     # before -> NO raise
+    try:
+        sgs.assert_no_oos_leak([_dt(2026, 5, 1, 12, 1)], b_sub)  # after -> leak
+        assert False, "post-boundary sub-day trade must raise"
+    except AssertionError:
+        pass
+    try:
+        sgs.assert_no_oos_leak([], None)                # None boundary -> ValueError
+        assert False, "None boundary must raise ValueError"
+    except ValueError:
+        pass
+
+
 def test_insample_et_agrees_with_split_oos_insample():
     """MED-1 (Forge): _insample_et must produce the SAME in-sample set as split_oos_insample
     on naive AND tz-aware AND sub-day boundaries. pandas/engine-coupled -> skips on a depless

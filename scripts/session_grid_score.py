@@ -279,17 +279,31 @@ def _coerce_bound_naive(dt):
 
 def assert_no_oos_leak(insample_entry_times: list, boundary) -> None:
     """Defense-in-depth: the in-sample slice the scorer selects on must contain NO trade
-    strictly after the discovery boundary. _insample_et derives the slice with the IDENTICAL
-    boundary coercion split_oos_insample uses, so this assertion is a true consistency check
-    (it catches a future refactor that lets the two derivations drift), not a tautology.
+    past the discovery boundary. Mirrors split_oos_insample's boundary-day rule EXACTLY so it
+    checks the SAME slice _insample_et derives (not a stricter one): a date-granular (midnight)
+    boundary makes the WHOLE boundary calendar day in-sample (leak iff entry's DATE is after
+    the boundary's date); a sub-day boundary splits exactly (leak iff entry > boundary).
+
+    Without the boundary-day branch a legit boundary-day in-sample trade (e.g. 14:00 on a
+    midnight `discovery_data_end`) is falsely flagged -> AssertionError -> error-defer -> the
+    winner never scores (Forge HIGH re-verify). Pure (no pandas) — stays depless-importable.
     Boundary coerced the SAME way (wall-clock-drop) the derivation + split use."""
     if boundary is None:
         raise ValueError("no discovery boundary -> cannot define an in-sample slice")
     b = _coerce_bound_naive(boundary)
-    bad = [t for t in insample_entry_times if t is not None and _coerce_bound_naive(t) > b]
+    # Date-granular iff the boundary is exactly midnight (== split's `bound == bound.normalize()`).
+    date_granular = (b.hour == 0 and b.minute == 0 and b.second == 0 and b.microsecond == 0)
+    bad = []
+    for t in insample_entry_times:
+        if t is None:
+            continue
+        tt = _coerce_bound_naive(t)
+        leaked = (tt.date() > b.date()) if date_granular else (tt > b)
+        if leaked:
+            bad.append(t)
     if bad:
         raise AssertionError(
-            f"OOS leak in selection slice: {len(bad)} in-sample trades have EntryTime > {boundary}"
+            f"OOS leak in selection slice: {len(bad)} in-sample trades past boundary {boundary}"
         )
 
 
