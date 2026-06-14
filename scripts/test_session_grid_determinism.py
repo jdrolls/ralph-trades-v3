@@ -114,12 +114,48 @@ class InlineExecutor:
 
 
 class BrokenPoolExecutor:
+    """result-time break: submit() returns a Future already carrying BrokenProcessPool."""
     def __init__(self, *a, **k):
         return None
 
     def submit(self, fn, *args):
         future: Future = Future()
         future.set_exception(BrokenProcessPool("simulated worker death"))
+        return future
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class SubmitRaisesBrokenPoolExecutor:
+    """submit-time break: submit() ITSELF raises BrokenProcessPool (a real dead pool rejects
+    new work at submit, not at result) — exercises the submit-loop `break` + full inline recompute."""
+    def __init__(self, *a, **k):
+        return None
+
+    def submit(self, fn, *args):
+        raise BrokenProcessPool("submit-time worker death")
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class PartialBreakExecutor:
+    """The first `ok` submits succeed (synchronously), then submit() raises BrokenProcessPool —
+    a mid-chunk break: some slots filled from the pool, the rest reconciled by inline recompute."""
+    def __init__(self, ok):
+        self._ok = ok
+        self._n = 0
+
+    def submit(self, fn, *args):
+        if self._n >= self._ok:
+            raise BrokenProcessPool("partial worker death")
+        self._n += 1
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            future.set_exception(exc)
         return future
 
     def shutdown(self, *a, **k):
@@ -178,6 +214,31 @@ def test_broken_process_pool_falls_back_gap_free(monkeypatch):
     assert len(broken) == len(winners)
     assert all(r is not None for r in broken)
     assert broken == serial          # inline recompute reproduces the serial verdicts exactly
+
+
+def test_submit_time_broken_pool_recomputes_inline(monkeypatch):
+    """pr-test gap (1): a real dead pool raises BrokenProcessPool at SUBMIT (not result). The
+    submit-loop `break` must leave every slot None, then inline-recompute the whole chunk == serial."""
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    winners = synthetic_winners()
+    serial = sgs._compute_chunk(winners, args(), 0.10, None)
+    broken = sgs._compute_chunk(winners, args(), 0.10, SubmitRaisesBrokenPoolExecutor())
+    assert len(broken) == len(winners) and all(r is not None for r in broken)
+    assert broken == serial
+
+
+def test_partial_pool_break_fills_gap_in_order(monkeypatch):
+    """pr-test gap (2): a MID-CHUNK break — the first 2 winners come back from the pool, then
+    submit() dies; slots 2..4 must be inline-recomputed and the merged result == serial, IN ORDER
+    (the no-drop reconciliation between pool-filled and inline-filled slots)."""
+    sgs = import_sgs_module()
+    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    winners = synthetic_winners()
+    serial = sgs._compute_chunk(winners, args(), 0.10, None)
+    partial = sgs._compute_chunk(winners, args(), 0.10, PartialBreakExecutor(ok=2))
+    assert partial == serial
+    assert [r["winner_id"] for r in partial] == [w["id"] for w in winners]
 
 
 def test_worker_exception_error_defers_one_winner(monkeypatch):

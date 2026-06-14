@@ -807,7 +807,8 @@ def main() -> int:
     ap.add_argument("--chunk-size", type=int, default=50, help="Winners per persist chunk")
     ap.add_argument("--workers", type=int, default=1,
                     help="Backtest compute worker processes (fork pool; 1 = serial, byte-identical). "
-                         "Caps at os.cpu_count(). Safe only when ralph-engine is paused (free cores).")
+                         "Caps at os.cpu_count() (fail-safe to 1 if undetectable). "
+                         "Safe only when ralph-engine is paused (free cores).")
     ap.add_argument("--dry-run", action="store_true", help="Compute but do NOT write the DB")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
