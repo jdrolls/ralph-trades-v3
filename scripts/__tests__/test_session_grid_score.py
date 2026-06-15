@@ -983,6 +983,35 @@ def test_load_winners_single_winner_no_cooldown():
     assert "make_interval" not in sql and params == {"wid": "w9"}
 
 
+def test_load_winners_binds_match_real_sqlalchemy():
+    """VERIFIER FIDELITY (Forge cross-vendor HIGH, #612): the stub `text` never parses bind names,
+    so a `:name::cast` that SQLAlchemy mis-parses (its bind regex collides with the `::` operator,
+    dropping the trailing char before `::`) passes every stubbed test yet raises StatementError at
+    real execute. Parse the ACTUAL generated SQL with the REAL sqlalchemy.text and assert every
+    required bind is supplied. Skips on a depless host (no real sqlalchemy to parse with)."""
+    try:
+        import sqlalchemy
+        from sqlalchemy import text as real_text
+    except ImportError:
+        print("    (skip: no sqlalchemy)")
+        return
+    # Detect the identity stub (_ensure_sqlalchemy_stub installs it only when real is ABSENT, so on
+    # a capable host this is the real module — but guard anyway: a stub can't parse _bindparams).
+    if getattr(sqlalchemy, "__file__", None) is None:
+        print("    (skip: stubbed sqlalchemy)")
+        return
+    db = _FakeLoadDB()
+    sgs._load_winners(db, _load_args(), grid_version=2)
+    sql, params = db.calls[0]
+    required = set(real_text(sql)._bindparams.keys())
+    missing = required - set(params.keys())
+    assert not missing, (
+        f"SQL needs binds {sorted(required)} but params supply {sorted(params)} -> "
+        f"missing {sorted(missing)} (the :name::cast bind-parse trap)")
+    # And the cooldown binds must really be present (not silently dropped by a cast collision).
+    assert {"backoff_base_days", "backoff_cap_days", "gv"} <= required
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0

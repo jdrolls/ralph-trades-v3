@@ -128,7 +128,12 @@ INSERT INTO winners(id, status, discovery_data_end, parameters,
   -- defer_count=10; 1 day ago -> still inside the 64-day cap -> NOT eligible (perma backed off)
   ('w6-perma',      'active', now(), '{}'::jsonb, 10,   now() - interval '1 day',    NULL, NULL),
   -- already scored at the current vintage -> NOT eligible regardless of backoff
-  ('w7-scored',     'active', now(), '{}'::jsonb, 0,    NULL,                        now(), 2);
+  ('w7-scored',     'active', now(), '{}'::jsonb, 0,    NULL,                        now(), 2),
+  -- count=0 WITH a stale last_attempt_at -> first OR clause (count=0) wins -> eligible
+  ('w8-zerostale',  'active', now(), '{}'::jsonb, 0,    now() - interval '1 day',    NULL, NULL),
+  -- count=40 -> exponent LEAST(30,39)=30 -> power(2,30)≈1.07e9 *1, capped to 64; proves the clamp
+  -- prevents overflow on ::int cast AND the row (1 day ago < 64) is NOT eligible
+  ('w9-bigcount',   'active', now(), '{}'::jsonb, 40,   now() - interval '1 day',    NULL, NULL);
 SQL
 
 # The EXACT full WHERE from session_grid_score._load_winners (gv=2, base=1, cap=64).
@@ -140,12 +145,12 @@ WHERE discovery_data_end IS NOT NULL AND parameters IS NOT NULL AND status != 'a
    OR session_last_attempt_at IS NULL
    OR session_last_attempt_at < (now() AT TIME ZONE 'UTC')
         - make_interval(days => LEAST(
-            64::numeric,
-            1::numeric * power(2::numeric, LEAST(30, COALESCE(session_defer_count, 0) - 1))
+            CAST(64 AS numeric),
+            CAST(1 AS numeric) * power(2::numeric, LEAST(30, COALESCE(session_defer_count, 0) - 1))
           )::int));
 SQL
 )
-EXPECT="w1-fresh,w3-cooled,w5-saturated"
+EXPECT="w1-fresh,w3-cooled,w5-saturated,w8-zerostale"
 [ "$ELIGIBLE" = "$EXPECT" ] || die "AC5 — cooldown eligibility wrong. got [$ELIGIBLE] expected [$EXPECT]"
 ok "AC5 — cohort cooldown SQL correct on PG16 (eligible: $ELIGIBLE)"
 

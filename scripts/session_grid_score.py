@@ -821,13 +821,19 @@ def _load_winners(db, args, grid_version: int):
             # (days param is int). --rescore bypasses this (forces all). NB the third OR operand may
             # be evaluated for count=0 rows (no guaranteed SQL short-circuit) — harmless: exponent -1
             # -> power(2,-1)=0.5 -> 0 days, and those rows match the count=0 / NULL-attempt clauses.
+            # NB: use CAST(:x AS numeric), NOT :x::numeric — SQLAlchemy's text() bind regex
+            # collides with the `::` cast operator and mis-parses `:backoff_cap_days::numeric` as a
+            # bind named `backoff_cap_day` (drops the trailing 's' before `::`), so the supplied
+            # `backoff_cap_days` param matches no bind and execute() raises StatementError → the
+            # whole non-rescore cohort load fails (Forge cross-vendor HIGH, #612). CAST(...) is
+            # unambiguous. (`power(2::numeric, ...)` is a literal cast — no bind — so it's fine.)
             where += (
                 " AND (COALESCE(session_defer_count, 0) = 0"
                 " OR session_last_attempt_at IS NULL"
                 " OR session_last_attempt_at < (now() AT TIME ZONE 'UTC')"
                 "      - make_interval(days => LEAST("
-                "          :backoff_cap_days::numeric,"
-                "          :backoff_base_days::numeric"
+                "          CAST(:backoff_cap_days AS numeric),"
+                "          CAST(:backoff_base_days AS numeric)"
                 "            * power(2::numeric, LEAST(30, COALESCE(session_defer_count, 0) - 1))"
                 "        )::int))")
             params["backoff_base_days"] = args.defer_backoff_base_days
