@@ -8448,7 +8448,26 @@ class StrategyExecutor:
                                     )
                                     continue
                                 self._watchdog_resubscribe_last_at[instrument_id] = _now_mono
-                                _ok = await self.md_feed.resubscribe_instrument(instrument_id)
+                                # Bound the per-instrument resubscribe — IB Gateway can
+                                # hang on a half-open socket, and this await runs inside
+                                # the heartbeat coroutine (_watchdog_loop). An UNBOUNDED
+                                # await here stalls the heartbeat and lets the issue #203
+                                # safety-net watchdog SIGTERM the whole executor (observed
+                                # 2026-06-15: 3 restarts in ~40 min on a book-wide stale
+                                # feed). 15s mirrors the dark-instrument resubscribe
+                                # sibling (PR #474). The cooldown ledger is written above
+                                # BEFORE the await, so a timeout still defers the retry.
+                                try:
+                                    _ok = await asyncio.wait_for(
+                                        self.md_feed.resubscribe_instrument(instrument_id),
+                                        timeout=15,
+                                    )
+                                except asyncio.TimeoutError:
+                                    log.error(
+                                        "ibkr_watchdog_resubscribe_timeout: instrument=%s timeout=15s",
+                                        instrument_id,
+                                    )
+                                    _ok = False
                                 if _ok:
                                     log.info(
                                         "ibkr_watchdog_resubscribed: instrument=%s stale_age>=300s",
