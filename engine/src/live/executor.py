@@ -198,6 +198,12 @@ _FWD_TEST_PREFIX = "simralph"
 # ≈ 15+ min of failed self-heal.
 _DARK_RECOVERY_ESCALATE_AFTER = 3
 
+# PR #623: how long _feed_recovery_loop may go without completing a cycle before
+# _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
+# at the top of each cycle; a hung/crashed recovery task stops stamping and the
+# heartbeat loop logs+pages recovery_loop_stalled once it exceeds this age.
+_RECOVERY_STALL_WARN_SECONDS = 600
+
 # Issue #352: lower-bound grace for the NT-execution recovery entry search.
 #
 # Both `_try_nt_execution_recovery` and `_try_nt_entry_only_recovery` search
@@ -512,7 +518,8 @@ class StrategyExecutor:
         # surfaces (log only, non-fatal) a recovery loop that has itself hung,
         # since a stuck recovery loop no longer restarts the executor.
         self._last_recovery_iteration: float = 0.0
-        self._recovery_stall_warn_seconds: int = 600
+        # Throttles the recovery_loop_stalled log+page (see _heartbeat_loop).
+        self._recovery_stall_last_alert: float = 0.0
 
         # V4.1.4: Independent watchdog — tracks main loop liveness.
         # If main loop hasn't completed an iteration in WATCHDOG_STALL_SECONDS,
@@ -3339,6 +3346,140 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_dark_recovery_failing_failed: %s", str(e))
+
+    async def _recover_stale_instrument(self, instrument_id: str) -> bool:
+        """PR #623: bounded resubscribe + escalation for a stale-bar instrument.
+        Sibling of _recover_dark_instrument, extracted from _feed_recovery_loop so
+        it is unit-testable. Writes the shared cooldown ledger BEFORE the await,
+        bounds the resubscribe at 15s (so one hung half-open IB socket can't stall
+        recovery for the OTHER stale instruments), and escalates via
+        _notify_stale_recovery_failing after _DARK_RECOVERY_ESCALATE_AFTER
+        consecutive failures — a half-open gateway reads isConnected()=True so the
+        ibkr_feed_stuck check never catches it, and the bounded await no longer
+        SIGTERM-loops the executor, so this escalation is the only remaining alarm.
+        Returns True on a successful resubscribe.
+        """
+        if not hasattr(self, "_watchdog_resubscribe_last_at"):
+            self._watchdog_resubscribe_last_at: dict[str, float] = {}
+        if not hasattr(self, "_stale_resubscribe_failures"):
+            self._stale_resubscribe_failures: dict[str, int] = {}
+        # Ledger BEFORE the await so a slow/looping resubscribe can't re-enter
+        # within the cooldown window (mirrors _recover_dark_instrument).
+        self._watchdog_resubscribe_last_at[instrument_id] = _time_mod.monotonic()
+        _ok = False
+        try:
+            _ok = await asyncio.wait_for(
+                self.md_feed.resubscribe_instrument(instrument_id),
+                timeout=15,
+            )
+        except asyncio.TimeoutError:
+            log.error(
+                "ibkr_watchdog_resubscribe_timeout: instrument=%s timeout=15s",
+                instrument_id,
+            )
+        except Exception as _re:
+            # Per-instrument guard so one odd resubscribe error doesn't abort
+            # recovery for the rest of the stale batch (mirrors the dark path).
+            log.error(
+                "ibkr_watchdog_resubscribe_error: instrument=%s error=%s",
+                instrument_id, str(_re),
+            )
+        if _ok:
+            self._stale_resubscribe_failures.pop(instrument_id, None)
+            log.info(
+                "ibkr_watchdog_resubscribed: instrument=%s stale_age>=300s",
+                instrument_id,
+            )
+            return True
+        _fails = self._stale_resubscribe_failures.get(instrument_id, 0) + 1
+        self._stale_resubscribe_failures[instrument_id] = _fails
+        log.error(
+            "ibkr_watchdog_resubscribe_failed: instrument=%s consecutive=%d",
+            instrument_id, _fails,
+        )
+        if _fails >= _DARK_RECOVERY_ESCALATE_AFTER:
+            await self._notify_stale_recovery_failing(instrument_id, _fails)
+        return False
+
+    def _on_critical_task_done(self, name: str, task: "asyncio.Task") -> None:
+        """PR #623: done-callback for the heartbeat / feed-recovery tasks. A task
+        ending UNEXPECTEDLY (an exception escaping its while/try, NOT a cancel
+        during stop() and NOT a clean return on self.running=False) means a core
+        safety loop is gone for the process lifetime. Surface it loudly — CRITICAL
+        log + a non-blocking Telegram page — rather than letting it vanish (the
+        implicit coupling that used to expose this died with the loop split).
+        Sync (asyncio requires the callback be sync); the page is scheduled via
+        ensure_future so it cannot block the event loop.
+        """
+        if task.cancelled():
+            return  # expected during stop()
+        exc = task.exception()
+        if exc is None:
+            return  # clean exit (self.running went False)
+        log.critical(
+            "critical_task_exited: task=%s error=%r — safety loop is DOWN",
+            name, exc,
+        )
+        try:
+            asyncio.ensure_future(self._notify_critical_task_down(name, repr(exc)))
+        except Exception as e:
+            log.error(
+                "critical_task_down_notify_schedule_failed: task=%s error=%s",
+                name, str(e),
+            )
+
+    async def _notify_critical_task_down(self, name: str, error: str) -> None:
+        """PR #623: deduped page when a heartbeat/feed-recovery task has died."""
+        from src.live._alert_dedup import should_fire
+        if not await should_fire("critical_task_down", name, window_minutes=60):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            "🚨 <b>Ralph executor safety loop DOWN</b>\n\n"
+            f"The <b>{name}</b> task exited unexpectedly and is not running.\n"
+            f"error: {error}\n"
+            f"Restart ralph-live — feed recovery / liveness is degraded."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_critical_task_down_failed: %s", str(e))
+
+    async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
+        """PR #623: deduped page when _feed_recovery_loop has stopped completing
+        cycles (hung await) for longer than _RECOVERY_STALL_WARN_SECONDS. The
+        heartbeat stays alive (so #203 won't restart), but feed recovery is
+        paused — surface it so a wedged recovery loop isn't a log-only event."""
+        from src.live._alert_dedup import should_fire
+        if not await should_fire("recovery_loop_stalled", "feed_recovery", window_minutes=60):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            "🛠️ <b>Ralph feed-recovery loop STALLED</b>\n\n"
+            f"No recovery cycle completed in {age_seconds:.0f}s.\n"
+            f"Liveness heartbeat is unaffected, but stale/dark-bar recovery is paused.\n"
+            f"Check IBKR Gateway; consider restarting ralph-live."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_recovery_loop_stalled_failed: %s", str(e))
 
     async def _notify_stale_recovery_failing(self, instrument: str, consecutive: int) -> None:
         """PR #623: escalation Telegram when the V4.1.5 stale-bar resubscribe has
@@ -7566,6 +7707,16 @@ class StrategyExecutor:
         self._last_recovery_iteration = _time_mod.monotonic()
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         self._feed_recovery_task = asyncio.create_task(self._feed_recovery_loop())
+        # PR #623: splitting the loops removed the implicit coupling that used to
+        # surface a dead task, so attach explicit done-callbacks — a heartbeat or
+        # feed-recovery loop ending UNEXPECTEDLY means a core safety loop is gone
+        # for the process lifetime and must page, not vanish silently.
+        self._heartbeat_task.add_done_callback(
+            lambda t: self._on_critical_task_done("heartbeat", t)
+        )
+        self._feed_recovery_task.add_done_callback(
+            lambda t: self._on_critical_task_done("feed_recovery", t)
+        )
 
         last_daily_reset = datetime.now(ET).date()
         self._last_reload_check = _time_mod.monotonic()
@@ -8468,12 +8619,21 @@ class StrategyExecutor:
                 # that could itself hang.
                 if self._last_recovery_iteration:
                     _rec_age = _time_mod.monotonic() - self._last_recovery_iteration
-                    if _rec_age > self._recovery_stall_warn_seconds:
-                        log.error(
-                            "recovery_loop_stalled: age=%.0fs (>%ds) — feed "
-                            "recovery paused; heartbeat unaffected",
-                            _rec_age, self._recovery_stall_warn_seconds,
-                        )
+                    if _rec_age > _RECOVERY_STALL_WARN_SECONDS:
+                        # Throttle to once per warn-interval so a real recovery
+                        # outage doesn't relog/repage every 30s.
+                        _now_m = _time_mod.monotonic()
+                        if _now_m - self._recovery_stall_last_alert >= _RECOVERY_STALL_WARN_SECONDS:
+                            self._recovery_stall_last_alert = _now_m
+                            log.error(
+                                "recovery_loop_stalled: age=%.0fs (>%ds) — feed "
+                                "recovery paused; heartbeat unaffected",
+                                _rec_age, _RECOVERY_STALL_WARN_SECONDS,
+                            )
+                            # Page WITHOUT awaiting — keep this loop hang-proof.
+                            asyncio.ensure_future(
+                                self._notify_recovery_loop_stalled(_rec_age)
+                            )
 
                 # Watchdog: detect main loop stall
                 if stall_seconds > self._watchdog_stall_limit:
@@ -8540,8 +8700,6 @@ class StrategyExecutor:
                             ))
                             if not hasattr(self, "_watchdog_resubscribe_last_at"):
                                 self._watchdog_resubscribe_last_at: dict[str, float] = {}
-                            if not hasattr(self, "_stale_resubscribe_failures"):
-                                self._stale_resubscribe_failures: dict[str, int] = {}
                             _now_mono = _time_mod.monotonic()
                             log.warning(
                                 "ibkr_stale_bars_detected: instruments=%s — resubscribing",
@@ -8556,57 +8714,7 @@ class StrategyExecutor:
                                         instrument_id, _cooldown - _age,
                                     )
                                     continue
-                                self._watchdog_resubscribe_last_at[instrument_id] = _now_mono
-                                # Bound the per-instrument resubscribe — IB Gateway can
-                                # hang on a half-open socket. Even though this now runs
-                                # in the recovery loop (a hang no longer freezes the
-                                # heartbeat — PR #623), an UNBOUNDED await here would
-                                # stall recovery for every OTHER stale instrument behind
-                                # it and block the stuck/dark passes below. 15s mirrors
-                                # the dark-instrument resubscribe sibling (PR #474). The
-                                # cooldown ledger is written above BEFORE the await, so a
-                                # timeout still defers the retry.
-                                _ok = False
-                                try:
-                                    _ok = await asyncio.wait_for(
-                                        self.md_feed.resubscribe_instrument(instrument_id),
-                                        timeout=15,
-                                    )
-                                except asyncio.TimeoutError:
-                                    log.error(
-                                        "ibkr_watchdog_resubscribe_timeout: instrument=%s timeout=15s",
-                                        instrument_id,
-                                    )
-                                except Exception as _re:
-                                    # Per-instrument guard so one odd resubscribe error
-                                    # doesn't abort recovery for the rest of `stale`
-                                    # (mirrors the dark-path sibling at ~3268).
-                                    log.error(
-                                        "ibkr_watchdog_resubscribe_error: instrument=%s error=%s",
-                                        instrument_id, str(_re),
-                                    )
-                                if _ok:
-                                    self._stale_resubscribe_failures.pop(instrument_id, None)
-                                    log.info(
-                                        "ibkr_watchdog_resubscribed: instrument=%s stale_age>=300s",
-                                        instrument_id,
-                                    )
-                                else:
-                                    # Escalate on persistent failure. A half-open gateway
-                                    # reads as isConnected()=True, so the ibkr_feed_stuck
-                                    # check below never fires; and now that the await no
-                                    # longer SIGTERM-loops the executor, without this the
-                                    # feed would silently rot behind a log.error
-                                    # (silent-failure-hunter + Forge, PR #623). Counter
-                                    # clears on a successful resubscribe (above).
-                                    _fails = self._stale_resubscribe_failures.get(instrument_id, 0) + 1
-                                    self._stale_resubscribe_failures[instrument_id] = _fails
-                                    log.error(
-                                        "ibkr_watchdog_resubscribe_failed: instrument=%s consecutive=%d",
-                                        instrument_id, _fails,
-                                    )
-                                    if _fails >= _DARK_RECOVERY_ESCALATE_AFTER:
-                                        await self._notify_stale_recovery_failing(instrument_id, _fails)
+                                await self._recover_stale_instrument(instrument_id)
                 except Exception as e:
                     log.error("ibkr_staleness_check_error: %s", str(e))
 
