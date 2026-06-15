@@ -178,6 +178,50 @@ async def test_recovery_loop_stalled_detection(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
+async def test_critical_task_done_pages_on_crash_only():
+    """_on_critical_task_done pages on a real crash but NOT on cancel (stop())
+    or clean return (running=False) — it is the sole alarm for a dead safety
+    loop, so a false page or a missed crash both matter."""
+    ex = _bare_executor()
+    ex._notify_critical_task_down = AsyncMock()
+
+    # 1. crashed task -> page
+    async def _boom():
+        raise RuntimeError("kaboom")
+
+    t = asyncio.create_task(_boom())
+    with pytest.raises(RuntimeError):
+        await t
+    ex._on_critical_task_done("feed_recovery", t)
+    await asyncio.sleep(0)  # let the ensure_future'd page run
+    ex._notify_critical_task_down.assert_awaited_once()
+
+    # 2. cancelled task (stop()) -> no page
+    ex._notify_critical_task_down.reset_mock()
+
+    async def _idle():
+        await asyncio.Event().wait()
+
+    t2 = asyncio.create_task(_idle())
+    t2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t2
+    ex._on_critical_task_done("heartbeat", t2)
+    await asyncio.sleep(0)
+    ex._notify_critical_task_down.assert_not_awaited()
+
+    # 3. clean return (running=False) -> no page
+    async def _clean():
+        return None
+
+    t3 = asyncio.create_task(_clean())
+    await t3
+    ex._on_critical_task_done("heartbeat", t3)
+    await asyncio.sleep(0)
+    ex._notify_critical_task_down.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_stop_cancels_both_tasks():
     """stop() must cancel BOTH the heartbeat and feed-recovery tasks (a
     half-rename leaving one un-cancelled would orphan a loop on shutdown)."""
