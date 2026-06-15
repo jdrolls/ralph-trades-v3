@@ -385,10 +385,12 @@ class _FakeDB:
     def __init__(self, rowcounts):
         self.rowcounts = rowcounts   # wid -> rowcount (default 1)
         self.committed = False
-        self.executed = []
+        self.executed = []           # list of params dicts
+        self.statements = []         # list of SQL strings (sqlalchemy.text is stubbed -> str)
     def begin_nested(self): return _FakeNested()
     def execute(self, stmt, params):
         self.executed.append(params)
+        self.statements.append(str(stmt))
         return _FakeRowResult(self.rowcounts.get(params["wid"], 1))
     def commit(self): self.committed = True
 
@@ -482,12 +484,14 @@ def test_sentinel_persists_globex_end_to_end():
         sgs._split_trades_by_session = saved_split
 
     assert r["scored"] is True and r["best_session"] == "GLOBEX", r["reason"]
+    assert r["verdict_kind"] == "sentinel"   # #612 part 2 — distinct from a real GLOBEX verdict
     db = _FakeDB({"w-e2e": 1})
     persisted, failures = sgs.persist_chunk(_fake_get_db(db), [r], 7)      # REAL persist
     assert persisted == 1 and failures == 0 and db.committed is True
     wrote = db.executed[0]                                                 # the actual row write
     assert wrote["bs"] == "GLOBEX" and wrote["gv"] == 7 and wrote["wid"] == "w-e2e"
     assert wrote["k"] == 0        # sessions_tried=0 persisted -> distinct from a window verdict
+    assert wrote["vk"] == "sentinel"   # #612 part 2 — the sentinel kind reaches the row write
 
 
 def test_cohort_order_is_oldest_first_for_resumable_drain():
@@ -821,6 +825,162 @@ def test_split_trades_uncarvable_holdout_returns_none_val_boundary():
     _, bad, vb = sgs._split_trades_by_session(df, pd.Timestamp("2026-02-01 00:00"),
                                               validation_frac=0.3)
     assert bad is False and vb is None
+
+
+# --------------------------------------------------------------------------- #
+# #612 part 2 — verdict_kind on decide_session_verdict (discovered|baseline) + the
+# 'sentinel' literal flows through persist. The sentinel itself is set in
+# compute_session_score (backtest-coupled); covered here at the persist boundary.
+# --------------------------------------------------------------------------- #
+
+def test_verdict_kind_discovered_when_window_wins():
+    base_oos = [1.0] * 60
+    win_oos = [3.0] * 60
+    s = _sessions([1.0] * 30, base_oos, "OVERLAP", [3.0] * 30, win_oos)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60), id(win_oos): (3.0, 2.5, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50,
+                                   expectancy_bound_frac=0.5)
+    assert r["best_session"] == "OVERLAP" and r["verdict_kind"] == "discovered"
+
+
+def test_verdict_kind_baseline_when_globex_stands():
+    # K=0 fallback -> GLOBEX won, but the grid WAS evaluated -> 'baseline', NOT 'sentinel'.
+    base_oos = [1.0] * 60
+    s = _sessions([1.0] * 30, base_oos, "OVERLAP", [9.0] * 5, [9.0] * 60)  # window too few in-sample
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 60)})
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_insample_trades=20, min_baseline_oos_trades=50)
+    assert r["scored"] is True and r["best_session"] == "GLOBEX"
+    assert r["verdict_kind"] == "baseline"   # distinct from #610 sentinel (also GLOBEX,K=0)
+
+
+def test_verdict_kind_none_on_defer():
+    base_oos = [1.0] * 40
+    s = _sessions([1.0] * 30, base_oos, "OVERLAP", [2.0] * 30, [2.0] * 60)
+    ci = _make_fake_ci({id(base_oos): (1.0, 0.9, 40)})   # n=40 < 50 -> baseline-OOS<min defer
+    r = sgs.decide_session_verdict(s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(),
+                                   min_baseline_oos_trades=50)
+    assert r["scored"] is False and r["verdict_kind"] is None
+
+
+def test_persist_session_writes_verdict_kind_and_resets_backoff():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"w1": 1})
+    sgs._persist_session(db, "w1", "OVERLAP", 3, 2, dry_run=False, verdict_kind="discovered")
+    p, stmt = db.executed[0], db.statements[0]
+    assert p["vk"] == "discovered" and p["bs"] == "OVERLAP" and p["gv"] == 2
+    # SCORED persist resets the defer-backoff state (the winner leaves the cohort).
+    assert "session_verdict_kind" in stmt
+    assert "session_defer_count     = 0" in stmt
+    assert "session_last_attempt_at = NULL" in stmt
+    # The #610 sentinel verdict_kind flows through unchanged.
+    db2 = _FakeDB({"s1": 1})
+    sgs._persist_session(db2, "s1", "GLOBEX", 0, 2, dry_run=False, verdict_kind="sentinel")
+    assert db2.executed[0]["vk"] == "sentinel"
+
+
+# --------------------------------------------------------------------------- #
+# #612 part 1 — defer-backoff persist (_persist_defer_backoff + persist_defer_backoff).
+# --------------------------------------------------------------------------- #
+
+def test_persist_defer_backoff_increments_and_guards():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"w1": 1})
+    sgs._persist_defer_backoff(db, "w1", dry_run=False)
+    p, stmt = db.executed[0], db.statements[0]
+    assert p["wid"] == "w1" and "now" in p
+    # bump (not set) + stamp; never touches session_scored_at (winner stays unscored/re-eligible).
+    assert "session_defer_count     = COALESCE(session_defer_count, 0) + 1" in stmt
+    assert "session_last_attempt_at = :now" in stmt
+    assert "session_scored_at" not in stmt
+    # rc!=1 -> RuntimeError (mass-write / vanished-winner guard).
+    try:
+        sgs._persist_defer_backoff(_FakeDB({"w2": 0}), "w2", dry_run=False)
+        assert False, "rc!=1 must raise"
+    except RuntimeError:
+        pass
+    # rc None -> warn, no raise; dry_run / None db -> true no-op.
+    sgs._persist_defer_backoff(_FakeDB({"w3": None}), "w3", dry_run=False)
+    db_dry = _FakeDB({"w4": 5})
+    sgs._persist_defer_backoff(db_dry, "w4", dry_run=True)
+    assert db_dry.executed == []
+    sgs._persist_defer_backoff(None, "w5", dry_run=False)
+
+
+def test_persist_defer_backoff_selects_only_benign_defers():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"benign1": 1, "benignbad": 0, "benign2": 1})
+    computed = [
+        {"winner_id": "scored", "scored": True, "best_session": "RTH",
+         "sessions_tried": 1, "is_error_defer": False},          # excluded (scored)
+        {"winner_id": "errdef", "scored": False, "is_error_defer": True},  # excluded (error)
+        {"winner_id": "benign1", "scored": False, "is_error_defer": False},
+        {"winner_id": "benignbad", "scored": False, "is_error_defer": False},  # rc=0 -> isolated
+        {"winner_id": "benign2", "scored": False, "is_error_defer": False},
+    ]
+    persisted, failures = sgs.persist_defer_backoff(_fake_get_db(db), computed)
+    assert persisted == 2 and failures == 1
+    assert db.committed is True                                  # chunk still commits
+    wids = [e["wid"] for e in db.executed]
+    assert set(wids) == {"benign1", "benignbad", "benign2"}      # scored + error NOT touched
+
+
+def test_persist_defer_backoff_no_benign_is_noop():
+    db = _FakeDB({})
+    computed = [
+        {"winner_id": "a", "scored": True, "best_session": "GLOBEX",
+         "sessions_tried": 0, "is_error_defer": False},
+        {"winner_id": "b", "scored": False, "is_error_defer": True},
+    ]
+    persisted, failures = sgs.persist_defer_backoff(_fake_get_db(db), computed)
+    assert persisted == 0 and failures == 0 and db.committed is False and db.executed == []
+
+
+# --------------------------------------------------------------------------- #
+# #612 part 1 — cohort cooldown query construction (_load_winners).
+# --------------------------------------------------------------------------- #
+
+class _FakeLoadResult:
+    def fetchall(self): return []
+
+class _FakeLoadDB:
+    def __init__(self): self.calls = []   # list of (sql, params)
+    def execute(self, stmt, params):
+        self.calls.append((str(stmt), params))
+        return _FakeLoadResult()
+
+def _load_args(**over):
+    import types
+    base = dict(winner_id=None, strategy_id=None, rescore=False, limit=None,
+                defer_backoff_base_days=1.0, defer_backoff_cap_days=64.0)
+    base.update(over)
+    return types.SimpleNamespace(**base)
+
+def test_load_winners_default_branch_has_cooldown_clause():
+    _ensure_sqlalchemy_stub()
+    db = _FakeLoadDB()
+    sgs._load_winners(db, _load_args(), grid_version=2)
+    sql, params = db.calls[0]
+    assert "session_defer_count" in sql and "make_interval" in sql
+    assert "session_last_attempt_at <" in sql
+    assert params.get("backoff_base_days") == 1.0 and params.get("backoff_cap_days") == 64.0
+    assert params.get("gv") == 2
+
+def test_load_winners_rescore_bypasses_cooldown():
+    _ensure_sqlalchemy_stub()
+    db = _FakeLoadDB()
+    sgs._load_winners(db, _load_args(rescore=True), grid_version=2)
+    sql, params = db.calls[0]
+    assert "make_interval" not in sql and "session_scored_at" not in sql
+    assert "backoff_base_days" not in params and "gv" not in params
+
+def test_load_winners_single_winner_no_cooldown():
+    _ensure_sqlalchemy_stub()
+    db = _FakeLoadDB()
+    sgs._load_winners(db, _load_args(winner_id="w9"), grid_version=2)
+    sql, params = db.calls[0]
+    assert "make_interval" not in sql and params == {"wid": "w9"}
 
 
 def _run_all():
