@@ -39,7 +39,15 @@ on the TRAIN slice only (OOS never touches selection), then certified FINAL-OOS 
       must actually help vs just trading everything).
 If all hold → best_session = that window; else best_session = 'GLOBEX' (the 24/5 baseline
 stands — no window beats it under the gate). Writes best_session / session_scored_at /
-sessions_tried (K) / session_grid_version.
+sessions_tried (K) / session_grid_version / session_verdict_kind.
+
+#612: (part 2) session_verdict_kind ∈ {discovered, baseline, sentinel} distinguishes a real
+verdict (the grid was evaluated; a window won = 'discovered', or the 24/5 baseline won =
+'baseline') from the #610 permanent <2-in-sample 'sentinel' (best_session=GLOBEX written WITHOUT
+evaluating the grid). (part 1) a genuinely low-frequency winner that perma-defers at
+baseline-OOS<min is backed off via session_defer_count / session_last_attempt_at + an exponential
+cohort cooldown, so it stops re-burning the oldest-first head every night (head-of-line starvation
+the #610 sentinel could not touch — that defer is transient/OOS-growth).
 
 SCOPE — this is a FOCUSED FIRST INCREMENT of the multi-day P1 (Jonathan, 2026-06-14):
 RE-RANK / RESEARCH ONLY. Standalone script; NOT cron-wired; NO picker / leaderboard /
@@ -110,6 +118,18 @@ DEFAULT_CI_SEED = 486
 DEFAULT_EXPECTANCY_BOUND_FRAC = 0.5
 
 BASELINE_SESSION = "GLOBEX"           # the 24/5 no-filter baseline (and the safe fallback).
+
+# #612 part 1 — defer-backoff cooldown. A benign baseline-OOS<min defer (decide_session_verdict
+# :246) leaves the winner UNSCORED (session_scored_at NULL) and re-eligible. For a genuinely
+# low-frequency winner whose total OOS will NEVER reach min_baseline_oos_trades, that defer is
+# permanent: it re-enters the oldest-first cohort head every night and re-burns a full backtest
+# (head-of-line starvation #610 could not touch). The cohort query backs such a winner off via an
+# EXPONENTIAL cooldown keyed on session_defer_count: cooldown_days = min(cap, base * 2^(count-1)).
+# A still-growing winner is delayed by at most the current cooldown, then retries (and scores once
+# its OOS crosses the floor); a perma-deferrer's cooldown saturates at the cap (~once/cap-days),
+# so the bounded nightly head stops re-burning it and the real backlog strictly drains.
+DEFAULT_DEFER_BACKOFF_BASE_DAYS = 1.0  # cooldown after the 1st defer (count=1 -> 2^0 = 1 day).
+DEFAULT_DEFER_BACKOFF_CAP_DAYS = 64.0  # max cooldown (count>=7 saturates: 2^6 = 64 days).
 
 # >this fraction of processed winners ERROR-deferring (not benign "no OOS data yet") signals
 # a systemic break (config/loader/data). Standalone script -> loud stdout alarm (not Telegram).
@@ -231,8 +251,11 @@ def decide_session_verdict(
         best_window_selval_exp/_n).
     """
     def _defer(reason: str) -> dict:
+        # verdict_kind=None: a DEFER is not a verdict (the winner is left unscored / re-eligible).
+        # The only scored=False, is_error_defer=False defer here is baseline-OOS<min (:246), which
+        # #612 part 1 backs off via session_defer_count rather than persisting a verdict_kind.
         return {"scored": False, "best_session": None, "sessions_tried": None,
-                "reason": reason, "is_error_defer": False}
+                "reason": reason, "is_error_defer": False, "verdict_kind": None}
 
     # Normalize every session to (train, selval, insample, oos) up front.
     slices = {name: _session_slices(s) for name, s in sessions.items()}
@@ -254,7 +277,13 @@ def decide_session_verdict(
         baseline_name, min_insample_trades,
     )
 
+    # verdict_kind defaults to 'baseline' (#612 part 2): EVERY scored return below except the
+    # final discovered one sets best_session=baseline_name (the grid WAS evaluated and the 24/5
+    # GLOBEX baseline stood — a REAL verdict). The final return overrides to 'discovered'. This is
+    # a real evaluation either way, distinct from the #610 'sentinel' (set in compute_session_score
+    # when the grid could NOT be evaluated). decide_session_verdict NEVER produces 'sentinel'.
     diag = {"scored": True, "sessions_tried": k, "is_error_defer": False,
+            "verdict_kind": "baseline",
             "baseline_oos_exp": base_oos_exp, "baseline_oos_n": base_oos_n,
             "best_window": best_name, "best_window_oos_exp": None,
             "best_window_oos_n": None, "sidak_conf": None,
@@ -359,7 +388,7 @@ def decide_session_verdict(
                            f"24/5 baseline OOS {base_oos_exp} -> baseline")
         return diag
 
-    diag.update(best_session=best_name,
+    diag.update(best_session=best_name, verdict_kind="discovered",
                 reason=f"scored: {best_name} edge_validated (Šidák conf={sidak_conf:.4f}, K={k}), "
                        f"OOS {win_oos_exp:.4f} > baseline OOS {base_oos_exp:.4f} and "
                        f">= floor {floor:.4f}")
@@ -534,7 +563,7 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
 
     def _err_defer(reason: str) -> dict:
         return {**base, "scored": False, "best_session": None, "sessions_tried": None,
-                "reason": reason, "is_error_defer": True}
+                "reason": reason, "is_error_defer": True, "verdict_kind": None}
 
     boundary = winner.get("discovery_data_end")
     if boundary is None:
@@ -574,7 +603,12 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
     # TRANSIENT baseline-OOS<min defer, which is intentionally kept a NULL benign defer so it
     # re-scores when OOS data accrues (#610 care note: never stamp an OOS-growth defer terminal).
     if validation_frac > 0 and val_boundary is None:
+        # #612 part 2: verdict_kind='sentinel' makes this #610 terminal-GLOBEX DISTINGUISHABLE from
+        # a real K=0 GLOBEX-fallback (decide_session_verdict -> 'baseline'). Both write
+        # best_session=GLOBEX, sessions_tried=0; only verdict_kind tells the vintage-gated picker
+        # "could NOT evaluate the grid, defaulted to GLOBEX" from "evaluated, baseline won".
         return {**base, "scored": True, "best_session": BASELINE_SESSION, "sessions_tried": 0,
+                "verdict_kind": "sentinel",
                 "reason": "sentinel: validation requested but <2 in-sample trades — cannot carve "
                           "the SELECT-VALIDATION holdout on a fixed discovery boundary (permanent) "
                           "-> terminal GLOBEX", "is_error_defer": False}
@@ -606,11 +640,18 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
     return {**base, **verdict}
 
 
-def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_run: bool):
-    """Scoped single-row write of the 4 session columns. No-op under dry_run.
+def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_run: bool,
+                     *, verdict_kind=None):
+    """Scoped single-row write of the session columns. No-op under dry_run.
 
     Mirrors edge_validate._persist's rowcount==1 guard: a PK-scoped UPDATE must touch
     exactly one row; rc!=1 raises (mass-write / vanished-winner guard), unknown rc warns.
+
+    #612 part 2: also writes session_verdict_kind (discovered|baseline|sentinel) so a consumer
+    can distinguish a real verdict from the #610 sentinel-GLOBEX.
+    #612 part 1: a SCORED winner leaves the cohort (session_scored_at set), so its defer-backoff
+    state is reset (session_defer_count=0, session_last_attempt_at cleared) — this gives a clean
+    retry budget if a later grid-version bump re-enters the winner into the cohort.
     """
     if dry_run or db is None:
         return
@@ -622,13 +663,16 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
     scored_at = datetime.now(timezone.utc).replace(tzinfo=None)
     res = db.execute(text("""
         UPDATE winners SET
-            best_session         = :bs,
-            session_scored_at    = :sa,
-            sessions_tried       = :k,
-            session_grid_version = :gv
+            best_session            = :bs,
+            session_scored_at       = :sa,
+            sessions_tried          = :k,
+            session_grid_version    = :gv,
+            session_verdict_kind    = :vk,
+            session_defer_count     = 0,
+            session_last_attempt_at = NULL
         WHERE id = :wid
     """), {"bs": best_session, "sa": scored_at, "k": sessions_tried,
-           "gv": grid_version, "wid": wid})
+           "gv": grid_version, "vk": verdict_kind, "wid": wid})
     rc = getattr(res, "rowcount", None)
     if rc is None:
         print(f"⚠ session_grid_score: UPDATE on winner {wid} returned unknown rowcount — "
@@ -636,6 +680,35 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
     elif rc != 1:
         raise RuntimeError(
             f"session_grid_score: scoped UPDATE on winner {wid} touched {rc} rows (expected 1)")
+
+
+def _persist_defer_backoff(db, wid, dry_run: bool):
+    """#612 part 1 — record one benign baseline-OOS<min defer: bump session_defer_count and stamp
+    session_last_attempt_at. Does NOT touch session_scored_at, so the winner stays UNSCORED and
+    re-eligible — but the cohort query now skips it until its exponential cooldown elapses, so a
+    perma-deferring low-frequency winner stops re-burning the oldest-first head every night.
+
+    Same rowcount==1 guard as _persist_session (mass-write / vanished-winner). No-op under dry_run.
+    """
+    if dry_run or db is None:
+        return
+    from sqlalchemy import text  # type: ignore
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)   # UTC-naive (the column has no tz)
+    res = db.execute(text("""
+        UPDATE winners SET
+            session_defer_count     = COALESCE(session_defer_count, 0) + 1,
+            session_last_attempt_at = :now
+        WHERE id = :wid
+    """), {"now": now, "wid": wid})
+    rc = getattr(res, "rowcount", None)
+    if rc is None:
+        print(f"⚠ session_grid_score: defer-backoff UPDATE on winner {wid} returned unknown "
+              f"rowcount — cannot verify single-row write")
+    elif rc != 1:
+        raise RuntimeError(
+            f"session_grid_score: defer-backoff UPDATE on winner {wid} touched {rc} rows "
+            f"(expected 1)")
 
 
 def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
@@ -658,7 +731,8 @@ def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
             try:
                 with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
                     _persist_session(db, r["winner_id"], r["best_session"],
-                                     r["sessions_tried"], grid_version, dry_run=False)
+                                     r["sessions_tried"], grid_version, dry_run=False,
+                                     verdict_kind=r.get("verdict_kind"))
                 persisted += 1
             except Exception as e:
                 failures += 1
@@ -670,6 +744,43 @@ def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
         except Exception as e:
             print(f"  🚨 CRITICAL: session_grid_score commit FAILED — {len(scored_items)} "
                   f"verdicts in current chunk NOT persisted: {e}", flush=True)
+            raise
+    return (persisted, failures)
+
+
+def persist_defer_backoff(get_db_fn, computed: list) -> tuple:
+    """#612 part 1 — record the benign baseline-OOS<min defers of one chunk (bump the backoff
+    counter so the cohort query can cool them down). ONLY scored=False AND is_error_defer=False
+    items qualify (the single benign defer at decide_session_verdict :246): a SCORED winner left
+    the cohort already, and an ERROR defer must keep retrying + alarming (never backed off).
+
+    Mirrors persist_chunk's per-winner SAVEPOINT + loud-and-reraise commit so one winner's DB
+    error never discards the chunk. Kept SEPARATE from persist_chunk (which counts SCORED verdicts)
+    so the summary's `persisted` stays "verdicts durably committed". Returns (backoff_persisted,
+    backoff_failures).
+    """
+    backoff_items = [r for r in computed
+                     if not r.get("scored") and not r.get("is_error_defer")]
+    if not backoff_items:
+        return (0, 0)
+    persisted = failures = 0
+    with get_db_fn() as db:
+        for r in backoff_items:
+            try:
+                with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
+                    _persist_defer_backoff(db, r["winner_id"], dry_run=False)
+                persisted += 1
+            except Exception as e:
+                failures += 1
+                print(f"  🚨 session_grid_score: defer-backoff anomaly winner "
+                      f"{str(r['winner_id'])[:8]}: {e}", flush=True)
+                continue
+        try:
+            db.commit()
+        except Exception as e:
+            print(f"  🚨 CRITICAL: session_grid_score defer-backoff commit FAILED — "
+                  f"{len(backoff_items)} backoff bumps in current chunk NOT persisted: {e}",
+                  flush=True)
             raise
     return (persisted, failures)
 
@@ -696,9 +807,37 @@ def _load_winners(db, args, grid_version: int):
         # the per-winner chunk commits below).
         where = ("WHERE discovery_data_end IS NOT NULL AND parameters IS NOT NULL "
                  "AND status != 'archived'")
+        params: dict = {}
         if not args.rescore:
             where += (" AND (session_scored_at IS NULL "
                       "OR session_grid_version IS DISTINCT FROM :gv)")
+            params["gv"] = grid_version
+            # #612 part 1 — defer-backoff cooldown: skip a winner still inside its cooldown after a
+            # benign baseline-OOS<min defer. Eligible iff never deferred (count 0 / no attempt) OR
+            # the exponential cooldown days = min(cap, base * 2^(count-1)) have elapsed since the
+            # last attempt. session_last_attempt_at is UTC-naive, so compare against the UTC-naive
+            # now() (`now() AT TIME ZONE 'UTC'`). LEAST(30,...) clamps the exponent so the days
+            # numeric can never overflow on cast; the cap LEAST clamps the result before make_interval
+            # (days param is int). --rescore bypasses this (forces all). NB the third OR operand may
+            # be evaluated for count=0 rows (no guaranteed SQL short-circuit) — harmless: exponent -1
+            # -> power(2,-1)=0.5 -> 0 days, and those rows match the count=0 / NULL-attempt clauses.
+            # NB: use CAST(:x AS numeric), NOT :x::numeric — SQLAlchemy's text() bind regex
+            # collides with the `::` cast operator and mis-parses `:backoff_cap_days::numeric` as a
+            # bind named `backoff_cap_day` (drops the trailing 's' before `::`), so the supplied
+            # `backoff_cap_days` param matches no bind and execute() raises StatementError → the
+            # whole non-rescore cohort load fails (Forge cross-vendor HIGH, #612). CAST(...) is
+            # unambiguous. (`power(2::numeric, ...)` is a literal cast — no bind — so it's fine.)
+            where += (
+                " AND (COALESCE(session_defer_count, 0) = 0"
+                " OR session_last_attempt_at IS NULL"
+                " OR session_last_attempt_at < (now() AT TIME ZONE 'UTC')"
+                "      - make_interval(days => LEAST("
+                "          CAST(:backoff_cap_days AS numeric),"
+                "          CAST(:backoff_base_days AS numeric)"
+                "            * power(2::numeric, LEAST(30, COALESCE(session_defer_count, 0) - 1))"
+                "        )::int))")
+            params["backoff_base_days"] = args.defer_backoff_base_days
+            params["backoff_cap_days"] = args.defer_backoff_cap_days
         # OLDEST-first FIFO drain (Forge #598 MED): the cron-wired nightly run is
         # budget-bounded, and only SCORED winners persist session_scored_at, so a
         # newest-first order (edge_validated_at DESC) re-touches the freshest winners
@@ -709,7 +848,7 @@ def _load_winners(db, args, grid_version: int):
             SELECT {sel} FROM winners
             {where}
             ORDER BY COALESCE(edge_validated_at, validated_at) ASC NULLS LAST, id
-        """), ({"gv": grid_version} if not args.rescore else {})).fetchall()
+        """), params).fetchall()
 
     winners = [dict(zip(cols, r)) for r in rows]
     if args.limit:
@@ -725,7 +864,8 @@ def _compute_error_defer(w: dict, error) -> dict:
     return {"winner_id": str(w["id"]), "instrument": w.get("instrument_id"),
             "strategy_type": w.get("strategy_type_id"),
             "scored": False, "best_session": None, "sessions_tried": None,
-            "reason": f"defer: compute exception: {error}", "is_error_defer": True}
+            "reason": f"defer: compute exception: {error}", "is_error_defer": True,
+            "verdict_kind": None}
 
 
 def _compute_chunk(winners: list, args, slippage_eta: float, executor, *, broke_out=None) -> list:
@@ -808,6 +948,13 @@ def main() -> int:
                     help="Min SELECT-VALIDATION trades for the confirm gate; fewer -> baseline.")
     ap.add_argument("--min-windowed-oos-trades", type=int, default=DEFAULT_MIN_WINDOWED_OOS_TRADES)
     ap.add_argument("--min-baseline-oos-trades", type=int, default=DEFAULT_MIN_BASELINE_OOS_TRADES)
+    ap.add_argument("--defer-backoff-base-days", type=float,
+                    default=DEFAULT_DEFER_BACKOFF_BASE_DAYS,
+                    help="#612: cooldown days after the 1st benign baseline-OOS<min defer "
+                         "(exponential base*2^(count-1), capped). Default %(default)s.")
+    ap.add_argument("--defer-backoff-cap-days", type=float,
+                    default=DEFAULT_DEFER_BACKOFF_CAP_DAYS,
+                    help="#612: max defer-backoff cooldown days. Default %(default)s.")
     ap.add_argument("--ci-confidence", type=float, default=DEFAULT_CI_CONFIDENCE)
     ap.add_argument("--ci-bootstrap", type=int, default=DEFAULT_CI_BOOTSTRAP)
     ap.add_argument("--ci-seed", type=int, default=DEFAULT_CI_SEED)
@@ -826,6 +973,10 @@ def main() -> int:
         ap.error("--workers must be >= 1")
     if not (0.0 <= args.validation_frac < 1.0):
         ap.error("--validation-frac must be in [0.0, 1.0)")
+    if args.defer_backoff_base_days < 0 or args.defer_backoff_cap_days < 0:
+        ap.error("--defer-backoff-*-days must be >= 0")
+    if args.defer_backoff_cap_days < args.defer_backoff_base_days:
+        ap.error("--defer-backoff-cap-days must be >= --defer-backoff-base-days")
 
     import edge_validate as ev  # type: ignore
     from src.live.session import SESSION_GRID_VERSION  # type: ignore
@@ -859,6 +1010,7 @@ def main() -> int:
     results = []
     scored = error_defers = benign_defers = 0
     persisted = persist_failures = 0
+    backoff_persisted = backoff_failures = 0   # #612 part 1 — benign-defer cooldown bumps
     best_dist: dict = {}
 
     # Optional fork pool (#613): the winners-query session is CLOSED, so dispose the DB engine and
@@ -917,6 +1069,11 @@ def main() -> int:
                 p, f = persist_chunk(_get_db, computed, SESSION_GRID_VERSION)
                 persisted += p
                 persist_failures += f
+                # #612 part 1 — record benign baseline-OOS<min defers so the cohort can cool them
+                # down (separate session/commit from the scored verdicts; SCORED + ERROR excluded).
+                bp, bf = persist_defer_backoff(_get_db, computed)
+                backoff_persisted += bp
+                backoff_failures += bf
     finally:
         if executor is not None:
             executor.shutdown()
@@ -929,6 +1086,8 @@ def main() -> int:
         "persist_failures": persist_failures,
         "error_defers": error_defers,
         "benign_defers": benign_defers,
+        "backoff_persisted": backoff_persisted,   # #612: benign defers cooled-down this run
+        "backoff_failures": backoff_failures,
         "best_session_distribution": best_dist,
         "grid_version": SESSION_GRID_VERSION,
         "dry_run": bool(args.dry_run),
@@ -950,13 +1109,22 @@ def main() -> int:
         summary["persist_alarm"] = pmsg
         print(pmsg)
 
+    # #612 part 1 — a backoff-persist failure means a benign defer was NOT cooled down, so the
+    # winner re-enters the oldest-first head next run (the starvation this fixes). Surface loudly.
+    if backoff_failures:
+        bmsg = (f"🚨 session_grid_score: {backoff_failures} defer-backoff anomaly/anomalies — "
+                f"those winners were NOT cooled down (may re-burn the cohort head next run)")
+        summary["backoff_alarm"] = bmsg
+        print(bmsg)
+
     if args.json:
         print(json.dumps({"summary": summary, "results": results}, default=str))
     else:
         print("-" * 80)
         print(f"  SUMMARY: processed={processed} scored={scored} "
               f"persisted={persisted} persist_failures={persist_failures} "
-              f"error_defers={error_defers} benign_defers={benign_defers}")
+              f"error_defers={error_defers} benign_defers={benign_defers} "
+              f"backoff_persisted={backoff_persisted} backoff_failures={backoff_failures}")
         print(f"  best_session distribution: {best_dist}")
     return 0
 
