@@ -5,10 +5,13 @@ unverified, or missing inputs block with explicit reasons instead of allowing
 by default. GLOBEX is non-RTH: it is the 24/5 baseline with full overnight
 exposure and must pass firm legality checks before deployment.
 
-Gate C (slippage record producer), Gate D, and Gate E are deferred. In
+Gate C (slippage record producer), Gate D (tight-stop floor), and Gate E
+(max-adverse-gap kill-test for held/overnight windows) are all present. In
 practice, every non-RTH deploy currently blocks at the slippage-record check
-unless a caller supplies a passing record; that is intentional fail-closed
-behavior.
+unless a caller supplies a passing record (and every OVERNIGHT window blocks at
+Gate A legality under the current 2-field firm model); that is intentional
+fail-closed behavior. Gate E is wired-but-dormant until the P3 cutover (#600)
+admits a legal overnight window.
 """
 from __future__ import annotations
 
@@ -39,6 +42,10 @@ DeployReason = Literal[
     "no_tight_stop_stats",
     "tight_stop_below_floor",
     "tight_stop_ok",
+    # Gate E (#637) — max-adverse-gap kill-test for HELD overnight windows.
+    "no_gap_history",
+    "gap_breaches_floor",
+    "gap_within_floor",
     # legality reasons propagate through the deploy gate verbatim
     "unknown_firm",
     "unknown_session",
@@ -53,6 +60,13 @@ DeployReason = Literal[
 # the stop must clear at least 2x the adverse-execution proxy. Clamped up at call time so a
 # misconfigured caller can never WEAKEN the gate below the K>=2 safety floor.
 DEFAULT_TIGHT_STOP_K = 2.0
+
+# Gate E (#637) default gap-safety multiplier. A held overnight position is filled at the
+# GAPPED price, not the stop (a gap jumps past the resting stop), so the realized loss is the
+# full gap. K=1 is the literal "a single max-adverse gap could breach the floor" test; it is
+# clamped UP at call time so a misconfigured caller can never WEAKEN the kill-test below the
+# break-even gap (a future caller may pass K>1 to demand explicit overnight headroom).
+DEFAULT_GAP_SAFETY_K = 1.0
 
 # Gate C measures cross-broker ENTRY slip (`p95_ticks`) but does NOT measure bid-ask spread
 # (verified against scripts/session_slippage_record.py + session_slippage_check.py — there is
@@ -116,6 +130,35 @@ def is_rth_only(best_session: Optional[str]) -> bool:
     if best_session is None:
         return True
     return best_session.strip().upper() in RTH_BASELINE_SESSIONS
+
+
+def is_overnight_window(best_session: Optional[str]) -> bool:
+    """Return True when deploying `best_session` HOLDS a position across a session
+    boundary / overnight — the only case Gate E's gap kill-test applies to.
+
+    Determined purely from `SESSION_GRID` (no firm config): a window is held/overnight
+    iff it is GLOBEX (24/5, `None` window — full overnight exposure) OR it WRAPS past
+    midnight ET (`end < start`, e.g. ASIA 19:00→04:00). Bounded same-day windows
+    (RTH/OVERLAP/NY_EXT/LONDON) flatten within the session and carry no overnight-gap
+    risk, so the gap test does not fire for them.
+
+    Fail-closed leaning: RTH / NULL are never overnight (the safe baseline), but an
+    UNKNOWN / unparseable session name returns True so the gap kill-test runs and
+    fail-closes rather than silently skipping. (In `evaluate_nonrth_deploy_gate` an
+    unknown session is already blocked at legality first; this is defense-in-depth.)
+    """
+    if is_rth_only(best_session):
+        return False
+
+    from src.live.session import SESSION_GRID
+
+    window = SESSION_GRID.get(best_session.strip().upper(), "__unknown__")
+    if window == "__unknown__":
+        return True  # unknown session -> treat as overnight (fail-closed)
+    if window is None:
+        return True  # GLOBEX 24/5 -> held overnight
+    start_et, end_et = window
+    return end_et < start_et  # wrapping window (ASIA) -> held overnight
 
 
 def _default_firm_config_lookup(firm_name: str) -> Optional[Any]:
@@ -296,6 +339,56 @@ def evaluate_tight_stop_floor(
     return DeployGateResult(True, "tight_stop_ok")
 
 
+def evaluate_gap_kill_test(
+    max_adverse_gap_ticks: Optional[float],
+    drawdown_floor_ticks: Optional[float],
+    *,
+    gap_safety_k: float = DEFAULT_GAP_SAFETY_K,
+) -> DeployGateResult:
+    """Gate E (#637) — max-adverse-gap kill-test for HELD overnight windows.
+
+    Intra-fill slippage (Gate C/D) says nothing about a price GAPPING a position held
+    across a session boundary / overnight (session-open gap, Sunday CME reopen, mid-session
+    halt). A held position is filled at the GAPPED price, not the resting stop (the gap
+    jumps past it), so the realized loss is the full gap. This gate BLOCKS a held/overnight
+    deploy when a single worst historical adverse gap could breach the firm drawdown floor:
+
+        reject when  K * max_adverse_gap_ticks >= drawdown_floor_ticks      K >= 1
+
+    `max_adverse_gap_ticks` is the producer's worst historical adverse boundary gap
+    (`engine/src/backtest/vectorized.py::max_adverse_session_gap_ticks`), direction-agnostic
+    (long gaps down / short gaps up — the conservative worst case). `drawdown_floor_ticks`
+    is the seat's available drawdown room expressed in ticks (firm DLL / maxDD room
+    ÷ tick_value ÷ contract_size). K defaults to 1 (the literal "a single gap could breach
+    the floor" test) and is clamped UP so a misconfigured caller can never weaken it.
+
+    Fail-closed (`no_gap_history`) on any input that cannot back the comparison: a
+    missing/non-finite gap or floor, a NEGATIVE gap (an adverse magnitude is >= 0; a
+    negative value is malformed), or a NON-POSITIVE floor (no measured drawdown room —
+    a NaN would otherwise slip past `>=` and a <=0 floor would falsely pass). A gap of
+    exactly 0 with real history is legitimately safe (the producer returns None, not 0,
+    when it has no history to measure). Pass -> `gap_within_floor`.
+    """
+    # K >= 1 is a hard floor; a smaller/NaN caller value is clamped UP, never honored.
+    k = max(DEFAULT_GAP_SAFETY_K, _finite_or(gap_safety_k, DEFAULT_GAP_SAFETY_K))
+
+    gap = _coerce_finite(max_adverse_gap_ticks)
+    floor = _coerce_finite(drawdown_floor_ticks)
+    if gap is None or floor is None:
+        # No gap history / uncomputable floor -> fail-closed (the issue's invariant).
+        return DeployGateResult(False, "no_gap_history")
+    if gap < 0.0:
+        # An adverse-gap magnitude is non-negative; a negative value is malformed.
+        return DeployGateResult(False, "no_gap_history")
+    if floor <= 0.0:
+        # No measured drawdown room (or malformed) -> cannot certify gap headroom.
+        return DeployGateResult(False, "no_gap_history")
+
+    if k * gap >= floor:
+        return DeployGateResult(False, "gap_breaches_floor")
+    return DeployGateResult(True, "gap_within_floor")
+
+
 def evaluate_nonrth_deploy_gate(
     best_session: Optional[str],
     firm_name: str,
@@ -305,15 +398,29 @@ def evaluate_nonrth_deploy_gate(
     sl_ticks: Optional[float] = None,
     tight_stop_k: float = DEFAULT_TIGHT_STOP_K,
     default_spread_ticks: float = DEFAULT_SPREAD_TICKS,
+    max_adverse_gap_ticks: Optional[float] = None,
+    drawdown_floor_ticks: Optional[float] = None,
+    gap_safety_k: float = DEFAULT_GAP_SAFETY_K,
     firm_config_lookup: Optional[Callable[[str], Optional[Any]]] = None,
 ) -> DeployGateResult:
     """Evaluate all currently available non-RTH deploy gates.
 
     Gate order (each fail-closed): RTH short-circuit -> session edge-validated ->
-    legality (firm rules) -> slippage record passing (Gate C) -> tight-stop floor
-    (Gate D, #636). `all_gates_pass` now also requires a stop that clears the window's
-    tight-stop floor, so a non-RTH caller MUST supply `sl_ticks` and a record carrying
-    `p95_ticks`; omitting them fail-closes at Gate D (`no_tight_stop_stats`).
+    legality (firm rules, Gate A) -> slippage record passing (Gate C) -> tight-stop floor
+    (Gate D, #636) -> gap kill-test for HELD overnight windows (Gate E, #637).
+    `all_gates_pass` requires a stop that clears the window's tight-stop floor AND, for a
+    held/overnight window (GLOBEX/ASIA), a max-adverse gap within the drawdown floor — so a
+    non-RTH caller MUST supply `sl_ticks` + a record carrying `p95_ticks`, and an OVERNIGHT
+    caller MUST additionally supply `max_adverse_gap_ticks` + `drawdown_floor_ticks` (omitting
+    them fail-closes at Gate E, `no_gap_history`).
+
+    Gate E fires ONLY for held/overnight windows (`is_overnight_window`); RTH and bounded
+    same-day non-RTH windows (OVERLAP/NY_EXT/LONDON) are unaffected. NB: under the current
+    2-field firm legality model EVERY overnight window (GLOBEX/ASIA) already fail-closes at
+    Gate A, so Gate E is wired-but-dormant in the integrated flow today — it enforces the gap
+    floor once the P3 cutover (#600) adds the firm signal that lets an overnight window pass
+    legality. Its reachability in that target case is proven by the integration test that
+    stubs a passing legality (see test_session_deploy_gate.py).
     """
     if is_rth_only(best_session):
         return DeployGateResult(True, "rth_only")
@@ -340,5 +447,14 @@ def evaluate_nonrth_deploy_gate(
     )
     if not tight_stop.allowed:
         return DeployGateResult(False, tight_stop.reason)
+
+    if is_overnight_window(best_session):
+        gap = evaluate_gap_kill_test(
+            max_adverse_gap_ticks,
+            drawdown_floor_ticks,
+            gap_safety_k=gap_safety_k,
+        )
+        if not gap.allowed:
+            return DeployGateResult(False, gap.reason)
 
     return DeployGateResult(True, "all_gates_pass")
