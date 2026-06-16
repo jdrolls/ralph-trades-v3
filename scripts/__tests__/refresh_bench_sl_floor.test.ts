@@ -1,0 +1,91 @@
+/**
+ * refresh_bench_sl_floor.test.ts — Issue #653 (Component 1): per-instrument minimum
+ * stop-loss floor deploy gate.
+ *
+ * Pure unit tests (no postgres fixture) for the fail-closed sl-floor decision seam plus
+ * grep-proofs that the guard is wired into BOTH authoritative deploy paths:
+ *   * slFloorVerdict — the pure predicate: ok ONLY when sl_ticks >= floor and both finite;
+ *     fail-CLOSED on unknown floor, non-number sl_ticks, and sub-floor.
+ *   * Wiring: checkSlFloor is called in tryEnrollOne (enroll choke point) AND
+ *     promoteVerifiedBenchRows (promote), and --allow-sub-floor is parsed.
+ *   * Floor math contract: the migration computes GREATEST(4, ceil(2*(pess+1))).
+ *
+ *   bun test scripts/__tests__/refresh_bench_sl_floor.test.ts
+ */
+
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { slFloorVerdict } from '../refresh_bench.ts';
+
+describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
+  test('in-floor (sl >= floor) passes', () => {
+    expect(slFloorVerdict(6, 6)).toEqual({ ok: true });
+    expect(slFloorVerdict(10, 8)).toEqual({ ok: true });
+  });
+
+  test('sub-floor (sl < floor) blocks with sub_sl_floor', () => {
+    // RTY 5-tick vs floor 10, YM 5-tick vs floor 8 — the named #653 offenders.
+    expect(slFloorVerdict(5, 10)).toEqual({ ok: false, reason: 'sub_sl_floor' });
+    expect(slFloorVerdict(5, 8)).toEqual({ ok: false, reason: 'sub_sl_floor' });
+    expect(slFloorVerdict(0, 4)).toEqual({ ok: false, reason: 'sub_sl_floor' });
+  });
+
+  test('unknown floor fails CLOSED (not allowed)', () => {
+    expect(slFloorVerdict(20, null)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
+    expect(slFloorVerdict(20, NaN)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
+  });
+
+  test('non-number sl_ticks fails CLOSED (floor known but sl unknown)', () => {
+    expect(slFloorVerdict(null, 10)).toEqual({ ok: false, reason: 'sl_ticks_unknown' });
+    expect(slFloorVerdict(NaN, 10)).toEqual({ ok: false, reason: 'sl_ticks_unknown' });
+  });
+
+  test('floor-unknown takes precedence over sl-unknown (both missing -> floor reason)', () => {
+    expect(slFloorVerdict(null, null)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
+  });
+});
+
+describe('wiring — the floor guard is enforced on both deploy paths', () => {
+  const src = readFileSync(join(import.meta.dir, '..', 'refresh_bench.ts'), 'utf8');
+
+  test('tryEnrollOne (enroll choke point) calls checkSlFloor', () => {
+    const idx = src.indexOf('async function tryEnrollOne');
+    expect(idx).toBeGreaterThan(-1);
+    const body = src.slice(idx, idx + 4000);
+    expect(body).toContain('checkSlFloor(sql, cand.winner_id)');
+  });
+
+  test('promoteVerifiedBenchRows withholds sub-floor rows', () => {
+    const idx = src.indexOf('export async function promoteVerifiedBenchRows');
+    expect(idx).toBeGreaterThan(-1);
+    const body = src.slice(idx, idx + 6000);
+    expect(body).toContain('checkSlFloor(sql, row.winner_id)');
+    expect(body).toContain('WITHHELD sub-floor');
+  });
+
+  test('--allow-sub-floor override flag is parsed and defaults false', () => {
+    expect(src).toContain("case '--allow-sub-floor':");
+    expect(src).toContain('opts.allowSubFloor = true;');
+    expect(src).toContain('allowSubFloor: false,');
+  });
+
+  test('checkSlFloor reads the instrument_sl_floor view via a fresh winner read', () => {
+    expect(src).toContain('instrument_sl_floor');
+    expect(src).toContain("jsonb_typeof(w.parameters->'sl_ticks') = 'number'");
+  });
+});
+
+describe('floor math contract — migration computes GREATEST(4, ceil(2*(pess+1)))', () => {
+  const mig = readFileSync(
+    join(import.meta.dir, '..', 'migrate_2026-06-16_instrument_sl_floor.sql'),
+    'utf8',
+  );
+  test('view derivation present', () => {
+    expect(mig).toContain('CREATE OR REPLACE VIEW instrument_sl_floor');
+    expect(mig).toContain('GREATEST(');
+    expect(mig).toContain('CEIL(2.0 * (i.slippage_pessimistic_ticks + 1))::int');
+    // fail-closed: NULL-pess instruments are excluded so consumers block on missing floor.
+    expect(mig).toContain('WHERE i.slippage_pessimistic_ticks IS NOT NULL');
+  });
+});
