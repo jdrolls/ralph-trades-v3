@@ -55,13 +55,20 @@ Either way the seat still promotes as a standard RTH seat (the executor only tra
 the non-RTH session is **withheld** until the P3 cutover (#600), which also applies
 legality + edge gates. The table is fail-SAFE to absent → all candidates stay held.
 
-### Canary — runtime hard block (reads Gate C record, #635)
-`scripts/live-trading-check.sh` **Gate 13** fail-closed-blocks (CRITICAL, exit 2) any
+### Canary — runtime hard block (stays fail-closed)
+`scripts/live-trading-check.sh` **Gate 13** fail-closed-blocks (CRITICAL, exit 2) **every**
 enabled `role != 'bench'` live seat carrying a non-RTH session window
-(`session_start`/`session_end` set and not 09:30–16:00) **with NO passing
-`session_slippage_records` row for its EXACT window** (`NOT EXISTS` join on
-`strategy_id` + window times). A seat WITH a passing window-exact record is ALLOWED.
-Bench seats are excluded — forward-test is where a non-RTH window is sim-deployed first.
+(`session_start`/`session_end` set and not 09:30–16:00). Bench seats are excluded —
+forward-test is where a non-RTH window is sim-deployed first.
+
+A passing Gate-C slippage record is **necessary-but-not-sufficient**: the canary does NOT
+soften on the slippage leg alone, because legality (Gate A), tight-stop/gap (D/E), and the
+overnight-chain proof are deferred. Allowing a slippage-passing-but-illegal seat at the
+runtime canary would be a fail-open (cross-vendor review, Forge CRITICAL). The slippage
+record IS consumed at the **deploy-decision** layer (`refresh_bench` held_rth_only +
+`evaluate_nonrth_deploy_gate`, which also enforce legality + edge). **Follow-up:** once
+Gates D/E + the #600 cutover land, wire the canary to a single all-gates attestation so a
+fully-certified non-RTH seat can be allowed here.
 
 ## Gate C — survivorship-aware per-session slippage (#635, this PR)
 

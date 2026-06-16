@@ -35,8 +35,13 @@ def test_et_hour_dst() -> None:
 def test_survivorship_rate() -> None:
     assert m.survivorship_rate(0, 0, 0) is None
     assert m.survivorship_rate(8, 2, 0) == 0.2
-    assert m.survivorship_rate(5, 3, 2) == 0.5
     assert m.survivorship_rate(10, 0, 0) == 0.0
+    # DISJOINT universe: instant-stops are a SUBSET of n_pairs, counted once as adverse.
+    # (5,3,2): clean=max(0,5-2)=3, total=3+3+2=8, adverse=5 -> 5/8.
+    assert m.survivorship_rate(5, 3, 2) == 0.625
+    # Forge CRITICAL-1 example: 24 normal + 7 instant-stop all have entry fills -> n_pairs=31.
+    # clean=24, total=24+0+7=31, adverse=7 -> 7/31 (NOT the buggy 7/38=0.184).
+    assert abs(m.survivorship_rate(31, 0, 7) - 7 / 31) < 1e-9
 
 
 def test_slips_by_hour_grouping() -> None:
@@ -90,7 +95,8 @@ def test_high_survivorship_fails_even_when_survivors_clean() -> None:
 
 
 def test_instant_stops_counted_toward_survivorship() -> None:
-    # 25 clean + 5 unfilled + 6 instant-stop -> 11/36 = 0.306 > 0.20 -> FAIL.
+    # 25 entry-fill pairs (6 of which instant-stopped) + 5 unfilled. Disjoint universe:
+    # clean=max(0,25-6)=19, n_total=19+5+6=30, adverse=11 -> 11/30=0.367 > 0.20 -> FAIL.
     rec = m.evaluate_session_record(
         slips_by_hour={8: [1.0] * 25}, unfilled_by_hour={8: 5}, instant_stop_by_hour={8: 6},
         **_PASS_FLOORS,
@@ -98,7 +104,65 @@ def test_instant_stops_counted_toward_survivorship() -> None:
     assert rec.verdict == "FAIL"
     assert rec.n_unfilled == 5
     assert rec.n_instant_stop == 6
-    assert rec.n_total == 36
+    assert rec.n_total == 30  # deduped: clean(19) + unfilled(5) + instant(6)
+
+
+def test_dedup_prevents_false_pass_from_instant_stop_double_count() -> None:
+    # Forge CRITICAL-1 regression: 31 entry-fill pairs, 7 of which instant-stopped.
+    # Disjoint: clean=24, total=31, survivorship=7/31=0.226 > 0.20 -> FAIL. The buggy
+    # additive denominator gave 7/38=0.184 -> a FALSE PASS on an unsafe window.
+    rec = m.evaluate_session_record(
+        slips_by_hour={8: [1.0] * 31}, unfilled_by_hour={}, instant_stop_by_hour={8: 7},
+        **_PASS_FLOORS,
+    )
+    assert rec.verdict == "FAIL"
+    assert rec.passing is False
+    assert abs(rec.survivorship_rate - 7 / 31) < 1e-9
+    assert rec.n_total == 31  # clean(24) + instant(7)
+
+
+def test_per_hour_survivorship_breach_fails_window_when_pooled_passes() -> None:
+    # pr-test HIGH-1: pooled survivorship is fine but ONE ET hour breaches the cap.
+    # hour 8: 50 clean, no adverse. hour 9: 4 clean + 4 unfilled -> hsurv=4/8=0.5 > 0.20.
+    # Pooled: clean=54, unfilled=4 -> 4/58=0.069 <= 0.20 (overall fine, floors fine). The
+    # per-ET-hour survivorship leg must still fail the whole window on hour 9.
+    rec = m.evaluate_session_record(
+        slips_by_hour={8: [1.0] * 50, 9: [1.0] * 4},
+        unfilled_by_hour={9: 4}, instant_stop_by_hour={},
+        **_PASS_FLOORS,
+    )
+    assert rec.verdict == "FAIL"
+    assert [hr.hour for hr in rec.per_hour if not hr.passed] == [9]
+    assert any("ET hour" in n for n in rec.notes)
+
+
+def test_sparse_dirty_hour_fails_floor_not_skipped() -> None:
+    # Forge HIGH-3: a thin hour (<min_hour_pairs clean fills) with TERRIBLE slippage must
+    # FAIL its floor, not skip it. hour 8: 40 good fills; hour 9: 2 fills at 200 ticks, no
+    # adverse. Pooled floors pass (2 outliers diluted), but hour 9's floor (median 200,
+    # sl 10 < 2*200) must fail the window. Pre-fix this hour was floor_ok=True -> PASS.
+    rec = m.evaluate_session_record(
+        slips_by_hour={8: [1.0] * 40, 9: [200.0] * 2},
+        unfilled_by_hour={}, instant_stop_by_hour={},
+        **_PASS_FLOORS,
+    )
+    assert rec.verdict == "FAIL"
+    assert 9 in [hr.hour for hr in rec.per_hour if not hr.passed]
+
+
+def test_survivorship_boundary_inclusive_at_cap() -> None:
+    # The 0.20 cap is INCLUSIVE (<=): exactly 0.20 PASSes, just over FAILs.
+    at_cap = m.evaluate_session_record(  # 40 clean + 10 unfilled -> 10/50 = 0.20
+        slips_by_hour={8: [1.0] * 40}, unfilled_by_hour={8: 10}, instant_stop_by_hour={},
+        **_PASS_FLOORS,
+    )
+    assert at_cap.verdict == "PASS"
+    assert at_cap.survivorship_rate == 0.20
+    over_cap = m.evaluate_session_record(  # 40 clean + 11 unfilled -> 11/51 > 0.20
+        slips_by_hour={8: [1.0] * 40}, unfilled_by_hour={8: 11}, instant_stop_by_hour={},
+        **_PASS_FLOORS,
+    )
+    assert over_cap.verdict == "FAIL"
 
 
 def test_per_et_hour_floor_fails_window_even_when_pooled_passes() -> None:

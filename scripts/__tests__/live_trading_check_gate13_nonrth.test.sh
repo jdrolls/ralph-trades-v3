@@ -4,13 +4,12 @@
 # live-trading-check.sh.
 #
 # Gate 13 fail-closed-blocks any enabled non-bench (role!='bench') live seat that
-# carries a NON-RTH session window UNLESS it has a passing per-session slippage
-# record for its exact window. Gate C (#635) is now that record source: the query
-# joins `session_slippage_records` via NOT EXISTS, so a CERTIFIED seat is excluded
-# at the SQL layer and never reaches this classifier (it appears as an absent row
-# -> the "0 rows -> OK" path). This harness reproduces the EXACT post-psql
-# classification + tiering + fail-closed logic against synthetic psql payloads (the
-# SQL-level NOT EXISTS filtering is verified separately against a real DB). KEEP IN
+# carries a NON-RTH session window. The Gate C slippage record (#635) is consumed at
+# the DEPLOY-DECISION layer (refresh_bench + evaluate_nonrth_deploy_gate), NOT by this
+# runtime canary: per the hard invariant a slippage record alone is not sufficient
+# (legality/tight-stop/gap + overnight-chain are deferred), so the canary stays a HARD
+# CRITICAL on every non-RTH funded seat. This harness reproduces the EXACT post-psql
+# classification + tiering + fail-closed logic against synthetic psql payloads. KEEP IN
 # SYNC with the Gate 13 block in live-trading-check.sh.
 #
 # Run: bash scripts/__tests__/live_trading_check_gate13_nonrth.test.sh
@@ -104,19 +103,6 @@ R=$(classify_gate13 "243|SimCT-Apex-3|live|19:00:00|04:00:00
 250|SimCT-Bulenox-1|test|08:00:00|11:30:00" 0)
 assert_eq "two rows -> CRITICAL" "CRITICAL" "$(echo "$R" | sed -n '1p')"
 assert_contains "count is 2" "2 non-bench" "$(echo "$R" | sed -n '2p')"
-
-# ---------------------------------------------------------------------------
-# Test 6 — Gate C (#635): a CERTIFIED non-RTH seat is excluded by the query's
-# NOT EXISTS join, so it never reaches the classifier — modeled as an absent row.
-# An UNcertified non-RTH seat in the same fleet still CRITICALs. (The SQL-level
-# filtering itself is verified against a real DB, not in this stub harness.)
-# ---------------------------------------------------------------------------
-printf '\nTest 6 — certified seat excluded upstream; only the uncertified one flags\n'
-# 243 has a passing record -> filtered out by SQL -> only 250 reaches the classifier.
-R=$(classify_gate13 "250|SimCT-Bulenox-1|live|08:00:00|11:30:00" 0)
-assert_eq "uncertified seat -> CRITICAL" "CRITICAL" "$(echo "$R" | sed -n '1p')"
-assert_contains "count is 1 (certified 243 excluded)" "1 non-bench" "$(echo "$R" | sed -n '2p')"
-assert_contains "only the uncertified seat shown" "ls.id=250" "$(echo "$R" | sed -n '2p')"
 
 echo
 echo "----------------------------------------"

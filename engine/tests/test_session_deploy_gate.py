@@ -268,3 +268,21 @@ def test_validate_mandatory_flat_time_raises_on_malformed() -> None:
             assert False, f"{bad!r} should have raised"
         except ValueError:
             pass
+
+
+def test_firmconfig_post_init_validates_flat_time() -> None:
+    # The validator is wired into FirmConfig.__post_init__: a typo'd per-firm value raises
+    # at construction. Skips on the depless Mac venv (firm_configs pulls heavy deps);
+    # exercised on dora's real engine venv.
+    import dataclasses
+
+    import pytest
+
+    firm_configs = pytest.importorskip("src.core.firm_configs")
+    # FirmConfig has many required fields; clone a real config (replace re-runs
+    # __init__ + __post_init__) rather than constructing one from scratch.
+    base = next(iter(next(iter(firm_configs.ALL_FIRM_CONFIGS.values())).values()))
+    dataclasses.replace(base, mandatory_flat_time="16:00")  # well-formed -> ok
+    dataclasses.replace(base, mandatory_flat_time=None)      # None -> ok
+    with pytest.raises(ValueError):
+        dataclasses.replace(base, mandatory_flat_time="25:00")  # malformed -> raises

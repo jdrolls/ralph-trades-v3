@@ -53,7 +53,8 @@ CREATE TABLE IF NOT EXISTS session_slippage_records (
     passing           BOOLEAN NOT NULL,
     confidence        TEXT NOT NULL,
     -- Per-ET-hour floor + survivorship breakdown (the silver-killer thin-hour guard).
-    per_hour          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    -- The producer always writes a JSON ARRAY of hour objects; default matches that shape.
+    per_hour          JSONB NOT NULL DEFAULT '[]'::jsonb,
     days_lookback     INTEGER NOT NULL,
     measured_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     notes             TEXT,

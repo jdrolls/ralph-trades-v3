@@ -38,8 +38,10 @@ cap fails the whole window. Verdict carries sample size + confidence; n<30 or mi
 READ-mostly: SELECTs to measure, one UPSERT to persist (skip with --dry-run). Intended to run
 on dora. It is a MEASUREMENT instrument — it changes no live seat and ENABLES no deployment;
 it only records whether a window's slippage is safe to deploy. The actual cutover is gated
-elsewhere (#600). Exit code 0 on a clean PASS-or-write, 1 on FAIL/INSUFFICIENT/ERROR so a CI
-wrapper treats anything but a clean measurement-write as "did not certify".
+elsewhere (#600). Exit code 0 ONLY on a clean PASS (or a --dry-run); a measured FAIL still
+persists its record but exits 1, as do INSUFFICIENT_DATA/ERROR, so a CI wrapper gating on
+exit status treats anything but a PASS as "did not certify". (Consumers read the DB
+`passing` column, never the exit code — `passing` is CHECK-tied to `verdict='PASS'`.)
 
 Usage:
   python scripts/session_slippage_record.py --strategy-id 243 --session-name OVERLAP \\
@@ -96,8 +98,18 @@ def et_hour(dt_utc: datetime) -> int:
 
 
 def survivorship_rate(n_pairs: int, n_unfilled: int, n_instant_stop: int) -> Optional[float]:
-    """(unfilled + instant_stop) / total. None when there is no sample at all."""
-    total = n_pairs + n_unfilled + n_instant_stop
+    """Adverse fraction over a DISJOINT signal universe.
+
+    A fill-then-instant-stop trade ALSO produced an entry fill, so it is ALREADY inside
+    `n_pairs` (`nt_executions` entry fills) — counting it AGAIN additively in the
+    denominator understates the rate and can certify an unsafe window (CRITICAL, Forge).
+    Treat instant-stops as a SUBSET of the filled pairs: clean survivors =
+    max(0, n_pairs - n_instant_stop); the universe = clean + unfilled + instant_stop, and
+    each adverse class is counted ONCE. Conservative: if some instant-stops never paired,
+    clean is under-counted -> rate OVER-stated (fail-closed), never under-stated.
+    """
+    n_clean = max(0, n_pairs - n_instant_stop)
+    total = n_clean + n_unfilled + n_instant_stop
     if total <= 0:
         return None
     return (n_unfilled + n_instant_stop) / total
@@ -112,7 +124,7 @@ class HourResult:
     survivorship: Optional[float]
     median_ticks: Optional[float]
     p95_ticks: Optional[float]
-    floor_ok: bool        # floors PASS (or too few clean pairs to floor-check)
+    floor_ok: bool        # floors PASS on the observed clean fills (or hour had no fills)
     survivorship_ok: bool  # survivorship within cap (or no adverse signals)
     passed: bool
     detail: str
@@ -156,15 +168,20 @@ def evaluate_session_record(
 ) -> SessionSlippageRecord:
     """Fail-closed, survivorship-aware, per-ET-hour verdict.
 
-    PASS requires ALL of: n_total >= min_total, overall survivorship <= cap, the pooled
-    clean-pair floors PASS, AND every populated ET hour passes (its floors hold where it
-    has enough clean pairs, and its survivorship is within cap). Any shortfall fails closed.
+    PASS requires ALL of: n_total >= min_total (over a DISJOINT signal universe — a
+    fill-then-instant-stop is counted once as adverse, not also as a clean survivor),
+    overall survivorship <= cap, the pooled clean-pair floors PASS, AND every populated ET
+    hour passes (its floors hold on the fills observed there AND its survivorship is within
+    cap). Any shortfall fails closed.
     """
     hours = sorted(set(slips_by_hour) | set(unfilled_by_hour) | set(instant_stop_by_hour))
     n_pairs = sum(len(v) for v in slips_by_hour.values())
     n_unfilled = sum(unfilled_by_hour.values())
     n_instant = sum(instant_stop_by_hour.values())
-    n_total = n_pairs + n_unfilled + n_instant
+    # DISJOINT universe (CRITICAL fix): instant-stops are a subset of n_pairs (each has
+    # an entry fill), so clean survivors exclude them and n_total counts each signal once.
+    n_clean = max(0, n_pairs - n_instant)
+    n_total = n_clean + n_unfilled + n_instant
     overall_surv = survivorship_rate(n_pairs, n_unfilled, n_instant)
     all_slips = [s for v in slips_by_hour.values() for s in v]
     overall_median = percentile_cont(all_slips, 0.5)
@@ -186,19 +203,23 @@ def evaluate_session_record(
         hsurv = survivorship_rate(len(slips), u, s)
         hmed = percentile_cont(slips, 0.5)
         hp95 = percentile_cont(slips, 0.95)
-        # Floor-check this hour only when it has enough clean pairs to measure.
-        if len(slips) >= min_hour_pairs:
+        # Floor-check EVERY hour that has >=1 clean fill — its median/p95 ARE measured, so
+        # a thin hour with 1-4 TERRIBLE fills must not skip the floor and PASS (HIGH, Forge:
+        # a safety gate fails-closed on "I can't tell", not passes). min_pairs=1 here: the
+        # sample-size adequacy lives in the overall n_total>=min_total gate + the per-hour
+        # survivorship leg, NOT in waiving the floor on the fills we DID observe.
+        if len(slips) >= 1:
             hfloor = evaluate_floors(
                 n_pairs=len(slips), median_ticks=hmed, p95_ticks=hp95,
                 sl_ticks_val=sl_ticks_val, tick_value=tick_value,
                 contract_size=contract_size, daily_loss_limit=daily_loss_limit,
-                min_pairs=min_hour_pairs,
+                min_pairs=1,
             )
             floor_ok = hfloor.verdict == "PASS"
             floor_detail = hfloor.verdict
         else:
-            floor_ok = True  # too few clean pairs to floor-check; survivorship still bites
-            floor_detail = "too_few_pairs"
+            floor_ok = True  # no clean fills at all; the survivorship leg governs this hour
+            floor_detail = "no_clean_fills"
         # An hour with adverse signals must stay within the survivorship cap; an hour
         # with none (rate 0 or None) is fine.
         surv_ok = hsurv is None or hsurv <= max_survivorship
@@ -226,10 +247,10 @@ def evaluate_session_record(
     if not floor_inputs_present:
         rec.notes.append("missing floor inputs (sl_ticks / tick_value / contract_size / DLL) — fail-closed.")
         return rec  # INSUFFICIENT_DATA
-    if n_pairs < min_hour_pairs:
+    if n_clean < min_hour_pairs:
         rec.notes.append(
-            f"only {n_pairs} clean paired fills (< {min_hour_pairs}) despite n_total={n_total} — "
-            f"too few survivors to measure slippage; high survivorship. Fail-closed."
+            f"only {n_clean} clean (non-instant-stop) survivors (< {min_hour_pairs}) despite "
+            f"n_total={n_total} — too few survivors to measure slippage; high survivorship. Fail-closed."
         )
         # This is a genuine FAIL (enough total signals, but almost none filled cleanly).
         rec.verdict = "FAIL"
@@ -282,6 +303,11 @@ def fetch_unfilled_by_hour(db, seat: SeatSpec, days: int, start_t: time, end_t: 
         SELECT detected_at, instrument
           FROM nt_rejection_events
          WHERE strategy_id = :sid
+           -- 'entry_rejection' is the UNFILLED-signal class (the follower could not fill
+           -- the entry order). Other event_types (position_mismatch, follower_divergence,
+           -- *_fill_*_divergence, auto_flatten_attempt) are divergences/flattens of
+           -- trades that DID fill — counting them would over-state survivorship (code-reviewer).
+           AND event_type = 'entry_rejection'
            AND detected_at >= NOW() - make_interval(days => :days)
            AND split_part(split_part(instrument, ' ', 1), '.', 1) = :root
     """), {"sid": seat.strategy_id, "days": days, "root": seat.root}).fetchall()
@@ -308,6 +334,7 @@ def fetch_instant_stops_by_hour(
          WHERE live_strategy_id = :sid
            AND opened_at IS NOT NULL AND closed_at IS NOT NULL
            AND opened_at >= NOW() - make_interval(days => :days)
+           AND closed_at >= opened_at  -- guard: a negative duration is not an instant-stop
            AND EXTRACT(EPOCH FROM (closed_at - opened_at)) <= :secs
            AND realized_pnl < 0
     """), {"sid": seat.strategy_id, "days": days, "secs": instant_secs}).fetchall()
@@ -489,8 +516,10 @@ def main() -> int:
         print(f"   VERDICT: {rec.verdict}  passing={rec.passing}  "
               f"{'(record written)' if wrote else '(NO record — blocked)' if not args.dry_run else '(dry-run)'}")
 
-    # Exit 0 only when we durably certified or recorded a terminal verdict.
-    return 0 if (args.dry_run or wrote) else 1
+    # Exit 0 ONLY on a clean PASS (or any dry-run, which writes nothing). A measured FAIL
+    # writes its record but exits non-zero so a CI/cron wrapper gating on exit status can
+    # never read a measured-UNSAFE window as a clean certify (Forge MED / silent-failure).
+    return 0 if (args.dry_run or rec.verdict == "PASS") else 1
 
 
 if __name__ == "__main__":
