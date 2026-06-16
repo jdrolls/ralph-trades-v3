@@ -12,6 +12,7 @@ behavior.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import time
 from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
@@ -214,6 +215,28 @@ def evaluate_legality(
     return LegalityResult(True, "legal")
 
 
+def _coerce_finite(value: Optional[float]) -> Optional[float]:
+    """Return `value` as a FINITE float, else None (absent / non-numeric / NaN / inf).
+
+    A safety gate must never let a NaN/inf flow into a `<=` comparison — `nan <= x` is
+    False, which would silently ALLOW a malformed input (HIGH, both verifiers). Anything
+    not coercible to a finite float is treated as "no usable value" -> fail-closed.
+    """
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _finite_or(value: float, fallback: float) -> float:
+    """Coerce a config scalar to a finite float, falling back when NaN/inf/non-numeric."""
+    f = _coerce_finite(value)
+    return f if f is not None else fallback
+
+
 def evaluate_tight_stop_floor(
     slippage_record: Optional[SlippageRecord],
     sl_ticks: Optional[float],
@@ -236,22 +259,39 @@ def evaluate_tight_stop_floor(
     read from the record when a future Gate C measures it, else a conservative 1-tick
     structural-minimum constant (Gate C measures no spread series today).
 
-    Fail-closed: a missing stop width OR missing in-window P95 slip -> blocked
-    (`no_tight_stop_stats`). Pass -> `tight_stop_ok`.
+    Fail-closed (`no_tight_stop_stats`) on any input that cannot back a positive,
+    measurement-grounded floor: a missing/non-finite stop width, a missing/non-finite
+    in-window P95 slip, OR a P95 slip <= 0 (no positive measured adverse signal — the
+    floor would rest on the assumed spread constant, not Gate C's measurement, and a
+    negative value would SHRINK it). Pass -> `tight_stop_ok`.
     """
-    # K >= 2 is a hard safety floor; a smaller caller value is clamped UP, never honored.
-    k = max(DEFAULT_TIGHT_STOP_K, float(tight_stop_k))
+    # K >= 2 is a hard safety floor; a smaller/NaN caller value is clamped UP, never honored.
+    k = max(DEFAULT_TIGHT_STOP_K, _finite_or(tight_stop_k, DEFAULT_TIGHT_STOP_K))
 
     p95_slip = getattr(slippage_record, "p95_ticks", None)
     if sl_ticks is None or p95_slip is None:
         # Fail-closed: cannot certify a tight stop without the window's own P95 slip.
         return DeployGateResult(False, "no_tight_stop_stats")
 
-    measured_spread = getattr(slippage_record, "spread_ticks", None)
-    spread = float(measured_spread) if measured_spread is not None else float(default_spread_ticks)
+    sl = _coerce_finite(sl_ticks)
+    p95 = _coerce_finite(p95_slip)
+    if sl is None or p95 is None:
+        # Non-finite (NaN/inf) stop or slip — fail-closed (a NaN would slip past `<=`).
+        return DeployGateResult(False, "no_tight_stop_stats")
+    if p95 <= 0.0:
+        # A measured P95 slip of <= 0 is not a positive adverse signal; the floor must be
+        # backed by a measured adverse magnitude, never collapse to the spread constant.
+        return DeployGateResult(False, "no_tight_stop_stats")
 
-    floor = k * (float(p95_slip) + spread)
-    if float(sl_ticks) <= floor:
+    # Spread structural minimum (1 tick) is load-bearing: the default is clamped UP so a
+    # caller cannot pass a sub-tick default, and a record-published spread can only ADD
+    # (max), never shrink, the floor. A non-finite measured spread is ignored.
+    spread_floor = max(DEFAULT_SPREAD_TICKS, _finite_or(default_spread_ticks, DEFAULT_SPREAD_TICKS))
+    measured_spread = _coerce_finite(getattr(slippage_record, "spread_ticks", None))
+    spread = spread_floor if measured_spread is None else max(spread_floor, measured_spread)
+
+    floor = k * (p95 + spread)
+    if sl <= floor:
         return DeployGateResult(False, "tight_stop_below_floor")
     return DeployGateResult(True, "tight_stop_ok")
 

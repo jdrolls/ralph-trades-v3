@@ -349,6 +349,102 @@ def test_tight_stop_floor_boundary_is_inclusive_reject() -> None:
     assert result.reason == "tight_stop_below_floor"
 
 
+def test_tight_stop_floor_just_above_floor_passes() -> None:
+    # The adjacent pass side of the '<=' boundary: p95=2, spread=1, K=2 -> floor=6;
+    # sl_ticks=6.5 (just above) must PASS, pinning '<=' (not '<').
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=2.0),
+        6.5,
+    )
+    assert result.allowed is True
+    assert result.reason == "tight_stop_ok"
+
+
+# --- Gate D fail-closed hardening (silent-failure-hunter + Forge HIGH/MED) ------
+
+def test_tight_stop_floor_failcloses_on_nonpositive_p95() -> None:
+    # A measured P95 slip of 0 or negative is not a positive adverse signal; it must NOT
+    # collapse/negate the floor and let an arbitrarily tight stop through.
+    zero = evaluate_tight_stop_floor(SimpleNamespace(passing=True, p95_ticks=0.0), 3.0)
+    assert zero.allowed is False
+    assert zero.reason == "no_tight_stop_stats"
+    neg = evaluate_tight_stop_floor(SimpleNamespace(passing=True, p95_ticks=-100.0), 4.0)
+    assert neg.allowed is False
+    assert neg.reason == "no_tight_stop_stats"
+
+
+def test_tight_stop_floor_failcloses_on_nonfinite_inputs() -> None:
+    # NaN/inf must fail-closed, never slip past the `<=` comparison (nan <= x is False).
+    nan = float("nan")
+    inf = float("inf")
+    assert evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=nan), 4.0).reason == "no_tight_stop_stats"
+    assert evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0), nan).reason == "no_tight_stop_stats"
+    assert evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=inf), 4.0).reason == "no_tight_stop_stats"
+    # A non-finite MEASURED spread is ignored (falls back to the structural minimum), so
+    # the floor still evaluates: p95=3, spread->1, K=2 -> floor=8; sl=4 rejected.
+    bad_spread = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0, spread_ticks=nan), 4.0)
+    assert bad_spread.allowed is False
+    assert bad_spread.reason == "tight_stop_below_floor"
+
+
+def test_tight_stop_floor_negative_measured_spread_cannot_shrink_floor() -> None:
+    # A bad/negative published spread must not shrink the floor below K*(p95 + 1-tick min).
+    # p95=3, spread clamps to 1, K=2 -> floor=8; sl=4 still rejected, NOT allowed.
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0, spread_ticks=-100.0),
+        4.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
+def test_tight_stop_floor_caller_cannot_weaken_spread_or_k() -> None:
+    # A caller passing default_spread_ticks=0 and K=1 cannot weaken the gate below the
+    # structural floor: spread clamps to 1, K clamps to 2 -> floor = 2*(3+1) = 8.
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0),
+        7.0,
+        tight_stop_k=1.0,
+        default_spread_ticks=0.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
+def test_tight_stop_floor_honors_legitimate_k_above_two() -> None:
+    # A legitimate K>2 is honored (clamp is UP-only). p95=3, spread=1, K=3 -> floor=12;
+    # a 10-tick stop that would PASS at K=2 (floor=8) is rejected at K=3.
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0),
+        10.0,
+        tight_stop_k=3.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
+def test_nonrth_deploy_gate_threads_tight_stop_kwargs() -> None:
+    # Integration: tight_stop_k / default_spread_ticks pass through evaluate_nonrth_deploy_gate
+    # into the inner floor. K=3, spread=2 -> floor = 3*(3+2) = 15; sl=12 rejected here even
+    # though it would pass under the K=2/spread=1 default (floor=8).
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=3.0),
+        sl_ticks=12.0,
+        tight_stop_k=3.0,
+        default_spread_ticks=2.0,
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
 # --- Gate C (#635) type-design carry-overs -------------------------------------
 
 def test_slippage_record_protocol_is_runtime_checkable() -> None:
