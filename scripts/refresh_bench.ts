@@ -128,7 +128,7 @@ const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
 // #664 — SESSION_GRID time windows for bench enrollment. Maps winners.best_session
 // to [session_start, session_end] strings written into live_strategies. GLOBEX maps to
 // null (24/5, no window filter). Must stay in sync with engine/src/live/session.py SESSION_GRID.
-const SESSION_GRID_TIMES: Readonly<Record<string, readonly [string, string] | null>> = {
+export const SESSION_GRID_TIMES: Readonly<Record<string, readonly [string, string] | null>> = {
   RTH:     ['09:30:00', '16:00:00'],
   NY_EXT:  ['07:00:00', '17:00:00'],
   LONDON:  ['03:00:00', '11:30:00'],
