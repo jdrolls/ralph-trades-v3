@@ -15,19 +15,27 @@ The bracket-atomicity probe is also covered:
   5. No exit fill within 10 s   — debug-only no_exit_fill log, no error.
   6. Pending already resolved    — fast-poll exits silently.
 
-All tests patch asyncio.sleep to a no-op so they run instantly.
+All tests use ExitStack to nest patches and a real-asyncio-sleep wrapper to avoid
+the recursive-mock trap.
 """
 
 import asyncio
 import logging
-from contextlib import AsyncExitStack
+from contextlib import ExitStack
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
-
 from src.live.executor import StrategyExecutor
+
+# Capture the real asyncio.sleep ONCE at import time so our wrapper can call
+# it without re-entering the patch (which would cause infinite recursion).
+_real_asyncio_sleep = asyncio.sleep
+
+
+async def _instant_sleep(_delay):
+    """Yield once to the event loop without real delay."""
+    await _real_asyncio_sleep(0)
 
 
 # ---------------------------------------------------------------------------
@@ -35,7 +43,6 @@ from src.live.executor import StrategyExecutor
 # ---------------------------------------------------------------------------
 
 def _executor():
-    """Bare StrategyExecutor without __init__ wiring."""
     ex = StrategyExecutor.__new__(StrategyExecutor)
     ex._pending_orders = []
     ex._consecutive_failures = {}
@@ -65,27 +72,26 @@ def _pending(strategy, instrument="ES.v.0", action="Buy", placed_at=None):
     }
 
 
-def _settings(event_driven=True):
+def _settings_with(event_driven=True):
     s = MagicMock()
     s.ralph_event_driven_fills = event_driven
     return s
 
 
-# Reusable no-op patches for post-fill side effects.
-def _noop_post_fill_patches():
-    return [
-        patch.object(StrategyExecutor, "_update_order_fill"),
-        patch.object(StrategyExecutor, "_record_fill"),
-        patch.object(StrategyExecutor, "_create_position"),
-        patch.object(StrategyExecutor, "_try_save_bracket_order_ids", new_callable=AsyncMock),
-        patch.object(StrategyExecutor, "_measure_bracket_atomicity", new_callable=AsyncMock),
-        patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value=""),
-    ]
-
-
-async def _instant_sleep(delay):
-    """asyncio.sleep replacement — yields once without real delay."""
-    await asyncio.sleep(0)
+def _apply_noop_post_fill(stack: ExitStack):
+    """Enter all post-fill side-effect no-ops into the given ExitStack."""
+    stack.enter_context(patch.object(StrategyExecutor, "_update_order_fill"))
+    stack.enter_context(patch.object(StrategyExecutor, "_record_fill"))
+    stack.enter_context(patch.object(StrategyExecutor, "_create_position"))
+    stack.enter_context(
+        patch.object(StrategyExecutor, "_try_save_bracket_order_ids", new_callable=AsyncMock)
+    )
+    stack.enter_context(
+        patch.object(StrategyExecutor, "_measure_bracket_atomicity", new_callable=AsyncMock)
+    )
+    stack.enter_context(
+        patch.object(StrategyExecutor, "_lookup_broker_fill_time", return_value="")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -100,15 +106,18 @@ def test_db_path_wins_ct_rest_never_called():
     ex._pending_orders.append(p)
     ex._consecutive_failures[strategy.id] = 0
 
-    ct_mock = AsyncMock(return_value=[])  # must NOT be called when DB wins
+    ct_mock = AsyncMock(return_value=[])
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=True)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25),
-        patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker")),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        *_noop_post_fill_patches(),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker"))
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        _apply_noop_post_fill(stack)
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
@@ -125,14 +134,17 @@ def test_db_path_logs_detect_method_db(caplog):
     ex._pending_orders.append(p)
     ex._consecutive_failures[strategy.id] = 0
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=True)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25),
-        patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker")),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        *_noop_post_fill_patches(),
-        caplog.at_level(logging.INFO, logger="src.live.executor"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker"))
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        _apply_noop_post_fill(stack)
+        stack.enter_context(caplog.at_level(logging.INFO, logger="src.live.executor"))
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = AsyncMock(return_value=[])
         asyncio.run(ex._fast_poll_after_send(p))
@@ -156,13 +168,16 @@ def test_ct_rest_wins_when_db_always_empty():
     ct_pos = SimpleNamespace(instrument="ES 06-26", avg_price=21050.25)
     ct_mock = AsyncMock(return_value=[ct_pos])
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=True)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0),
-        patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct")),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        *_noop_post_fill_patches(),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        _apply_noop_post_fill(stack)
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
@@ -181,14 +196,17 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
 
     ct_pos = SimpleNamespace(instrument="ES 06-26", avg_price=21050.25)
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=True)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0),
-        patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct")),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        *_noop_post_fill_patches(),
-        caplog.at_level(logging.INFO, logger="src.live.executor"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        _apply_noop_post_fill(stack)
+        stack.enter_context(caplog.at_level(logging.INFO, logger="src.live.executor"))
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = AsyncMock(return_value=[ct_pos])
         asyncio.run(ex._fast_poll_after_send(p))
@@ -197,7 +215,6 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
         (r for r in caplog.records if "detect_method=ct_rest" in r.message), None
     )
     assert ct_log is not None, "Expected detect_method=ct_rest log line"
-    # db_poll_count must be ≥ 1 (at least one 200ms DB poll fired before CT REST)
     count_token = next(t for t in ct_log.message.split() if t.startswith("db_poll_count="))
     assert int(count_token.split("=")[1]) >= 1
 
@@ -218,18 +235,20 @@ def test_db_disabled_skips_db_lookup_entirely():
     ct_mock = AsyncMock(return_value=[ct_pos])
     db_lookup = MagicMock(return_value=0.0)
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=False)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup),
-        patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct")),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        *_noop_post_fill_patches(),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(False)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup)
+        )
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        _apply_noop_post_fill(stack)
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
 
-    # DB entry-fill lookup must NOT have been called at all.
     db_lookup.assert_not_called()
     ct_mock.assert_called()
     assert p not in ex._pending_orders
@@ -265,11 +284,10 @@ def test_measure_bracket_atomicity_logs_gap_ms_for_fast_exit(caplog):
 
         return _Conn()
 
-    with (
-        patch("src.live.executor.get_db", side_effect=_db_factory),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        caplog.at_level(logging.INFO, logger="src.live.executor"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.live.executor.get_db", side_effect=_db_factory))
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        stack.enter_context(caplog.at_level(logging.INFO, logger="src.live.executor"))
         asyncio.run(ex._measure_bracket_atomicity(
             "SimRalph-1", "ES", datetime(2026, 6, 16, 14, 0, 0)
         ))
@@ -305,11 +323,10 @@ def test_measure_bracket_atomicity_no_exit_fill_is_debug_only(caplog):
 
         return _Conn()
 
-    with (
-        patch("src.live.executor.get_db", side_effect=_db_factory),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-        caplog.at_level(logging.DEBUG, logger="src.live.executor"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.live.executor.get_db", side_effect=_db_factory))
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
+        stack.enter_context(caplog.at_level(logging.DEBUG, logger="src.live.executor"))
         asyncio.run(ex._measure_bracket_atomicity(
             "SimRalph-1", "ES", datetime(2026, 6, 16, 14, 0, 0)
         ))
@@ -331,14 +348,15 @@ def test_fast_poll_exits_silently_when_pending_already_resolved():
     # Intentionally NOT adding p to ex._pending_orders.
     ex._consecutive_failures[strategy.id] = 0
 
-    ct_mock  = AsyncMock(return_value=[])
+    ct_mock   = AsyncMock(return_value=[])
     db_lookup = MagicMock(return_value=0.0)
 
-    with (
-        patch("src.config.get_settings", return_value=_settings(event_driven=True)),
-        patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup),
-        patch("asyncio.sleep", side_effect=_instant_sleep),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        stack.enter_context(
+            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup)
+        )
+        stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
         ex.ct_trader = MagicMock()
         ex.ct_trader.get_positions = ct_mock
         asyncio.run(ex._fast_poll_after_send(p))
