@@ -144,3 +144,15 @@ def test_just_outside_fomc_window_lower_bound(
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     just_before = datetime(2026, 5, 6, 14, 14, 59, tzinfo=ET).astimezone(UTC)
     assert executor._check_firm_news_lockout(strategy, just_before) is None
+
+
+def test_news_backstop_mirror_matches_registry() -> None:
+    """#599 (Cato re-verify): the except-path backstop mirror MUST equal the live
+    news-enforced registry, or a second enrolled firm would silently fail-OPEN on
+    a calendar-import fault. Pins the invariant so the two cannot drift."""
+    from src.core import firm_news_calendar
+    from src.live import executor as executor_module
+
+    assert set(executor_module._KNOWN_NEWS_ENFORCED_FIRMS) == set(
+        firm_news_calendar.news_enforced_firms()
+    )

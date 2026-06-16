@@ -53,6 +53,13 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 MT = ZoneInfo("America/Denver")  # Jonathan's local time for Telegram notifications
 
+# #599: backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS, consulted by
+# _check_firm_news_lockout ONLY on the except path (when the calendar registry
+# itself failed to import, so news_enforced_firms() is unreadable). MUST stay in
+# sync with the live registry — test_news_backstop_mirror_matches_registry pins
+# this invariant so a second enrolled firm can't silently fail-open on a fault.
+_KNOWN_NEWS_ENFORCED_FIRMS: set[str] = {"bulenox"}
+
 
 def _ensure_tz_naive_utc(ts: pd.Timestamp) -> pd.Timestamp:
     """Normalize a Timestamp to tz-naive UTC for safe comparison with IBKR bars."""
@@ -2286,16 +2293,16 @@ class StrategyExecutor:
             # Fail-CLOSED, but scope the blast radius: only suppress when a
             # KNOWN news-enforced firm is a follower. If the calendar registry
             # itself could not load we cannot read news_enforced_firms(), so we
-            # consult this backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS
-            # (except-path only; the happy path uses the live registry above).
-            # This keeps an apex/tradeify/mffu/lucid-only strategy trading on a
-            # calendar fault instead of being suppressed by an unrelated error.
-            _KNOWN_NEWS_FIRMS = {"bulenox"}
+            # consult the module-level backstop mirror of
+            # firm_news_calendar._NEWS_ENFORCED_FIRMS (except-path only; the happy
+            # path uses the live registry above). This keeps an
+            # apex/tradeify/mffu/lucid-only strategy trading on a calendar fault
+            # instead of being suppressed by an unrelated error.
             log.error(
                 "firm_news_lockout_gate_internal_error strategy_id=%d err=%s",
                 getattr(strategy, "id", -1), repr(e), exc_info=True,
             )
-            if any(f in _KNOWN_NEWS_FIRMS for f in strategy.follower_firms):
+            if any(f in _KNOWN_NEWS_ENFORCED_FIRMS for f in strategy.follower_firms):
                 return "unknown_calendar_error"
             return None
 
