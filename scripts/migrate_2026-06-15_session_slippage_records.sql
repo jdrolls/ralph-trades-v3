@@ -11,10 +11,14 @@
 -- non-RTH seat until a PASS row lands here, which requires a sim/bench-measured
 -- ≥30 in-window sample first — the chicken-and-egg sequencing in the issue).
 --
--- Record SHAPE contract (read by 3 consumers):
+-- Record SHAPE contract — consumed at the DEPLOY-DECISION layer:
 --   * engine/src/core/session_deploy_gate.py  — SlippageRecord Protocol {.passing}
 --   * scripts/refresh_bench.ts                 — match (winner_id, session_name)
---   * scripts/live-trading-check.sh  Gate 13   — match (strategy_id, window times)
+-- NOT read by the live-trading-check.sh Gate 13 runtime canary: that canary stays
+-- fail-closed on EVERY non-RTH funded seat (a slippage record alone is necessary but
+-- not sufficient — legality/tight-stop/gap + overnight chain are deferred). The
+-- strategy_id + window columns exist so a future unified all-gates attestation can
+-- wire the canary once those legs land.
 --
 -- Self-verify is STRUCTURAL (catalog probes + RAISE), never a row-write probe, so
 -- the apply can never abort on an unrelated NOT NULL / trigger side-effect.
