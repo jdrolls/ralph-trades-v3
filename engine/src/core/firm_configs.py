@@ -81,6 +81,14 @@ class FirmConfig(ApexAccountConfig):
     overnight_holds_allowed: bool = False
     mandatory_flat_time: Optional[str] = None  # "HH:MM" ET; None = unverified
 
+    def __post_init__(self) -> None:
+        # #635 carry-over: validate mandatory_flat_time at CONSTRUCTION so a typo when
+        # per-firm values are populated raises loudly here instead of silently degrading
+        # to a fail-closed deploy-gate block. None stays permitted (unverified). Lazy
+        # import keeps the deploy-gate module out of firm_configs' import-time graph.
+        from src.core.session_deploy_gate import validate_mandatory_flat_time
+        validate_mandatory_flat_time(self.mandatory_flat_time)
+
 
 # ==============================================================================
 # Firm Configurations — April 2026 rules

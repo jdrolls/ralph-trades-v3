@@ -14,9 +14,50 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 
 RTH_BASELINE_SESSIONS = frozenset({"RTH"})
+
+# Published reason vocabularies (#599 type-design carry-over: Optional[Any]/str -> Literal).
+LegalityReason = Literal[
+    "rth_baseline",
+    "legal",
+    "unknown_firm",
+    "unknown_session",
+    "globex_overnight_prohibited",
+    "overnight_hold_prohibited",
+    "firm_flat_time_unknown",
+    "window_crosses_flat_deadline",
+]
+DeployReason = Literal[
+    "rth_only",
+    "all_gates_pass",
+    "no_session_edge_validated",
+    "no_session_slippage_record",
+    # legality reasons propagate through the deploy gate verbatim
+    "unknown_firm",
+    "unknown_session",
+    "globex_overnight_prohibited",
+    "overnight_hold_prohibited",
+    "firm_flat_time_unknown",
+    "window_crosses_flat_deadline",
+]
+
+
+@runtime_checkable
+class SlippageRecord(Protocol):
+    """The Gate C (#635) record contract the deploy gate consumes.
+
+    The producer (`scripts/session_slippage_record.py`) measures survivorship-aware,
+    ET-hour-stratified per-session slippage and persists a `session_slippage_records`
+    row. The ONLY field the gate requires is `passing`; a record exists for a (seat,
+    window) only once a terminal PASS/FAIL verdict with >=30 in-window samples is
+    measured (n<30 / no data -> no record -> the gate stays fail-closed). The extra
+    fields are published so consumers can surface why a record passed/failed.
+    """
+
+    @property
+    def passing(self) -> bool: ...
 
 
 @dataclass(frozen=True)
@@ -24,6 +65,8 @@ class LegalityResult:
     """Firm legality result for a candidate deployment session."""
 
     ok: bool
+    # NOTE: unknown_firm / unknown_session carry a ':<value>' suffix at runtime; the
+    # Literal names the stable prefix vocabulary, not the formatted string.
     reason: str
 
 
@@ -53,14 +96,32 @@ def _default_firm_config_lookup(firm_name: str) -> Optional[Any]:
     return next(iter(accounts.values()))
 
 
-def _parse_flat_time(value: Optional[str]) -> Optional[time]:
-    """Parse a mandatory flat time in HH:MM ET form."""
+def validate_mandatory_flat_time(value: Optional[str]) -> Optional[time]:
+    """Validate a firm's mandatory_flat_time at CONSTRUCTION time (#599 carry-over).
+
+    None is permitted (firm flat time not yet populated -> the gate fail-closes on it).
+    A non-None value MUST be well-formed 'HH:MM' (24h) ET — a typo when per-firm values
+    are populated raises loudly here instead of silently degrading to a fail-closed
+    block at deploy time. FirmConfig construction calls this so a bad literal can't ship.
+    """
     if value is None:
         return None
     try:
         hour_text, minute_text = value.split(":")
-        return time(int(hour_text), int(minute_text))
-    except (TypeError, ValueError):
+        hour, minute = int(hour_text), int(minute_text)
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError(f"mandatory_flat_time must be 'HH:MM' (24h) ET, got {value!r}")
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"mandatory_flat_time out of range: {value!r}")
+    return time(hour, minute)
+
+
+def _parse_flat_time(value: Optional[str]) -> Optional[time]:
+    """Lenient gate-time parse: malformed -> None (fail-closed). Strict validation is
+    `validate_mandatory_flat_time`, called when per-firm values are populated."""
+    try:
+        return validate_mandatory_flat_time(value)
+    except ValueError:
         return None
 
 
@@ -126,7 +187,7 @@ def evaluate_nonrth_deploy_gate(
     firm_name: str,
     *,
     session_edge_validated: bool,
-    slippage_record: Optional[Any] = None,
+    slippage_record: Optional[SlippageRecord] = None,
     firm_config_lookup: Optional[Callable[[str], Optional[Any]]] = None,
 ) -> DeployGateResult:
     """Evaluate all currently available non-RTH deploy gates."""

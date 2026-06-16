@@ -1033,14 +1033,21 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # ========== End Gate 12 ==========
 
     # ========== Gate 13: Non-RTH live-seat canary (issue #599 — EPIC #595 P2) ==========
-    # FT-pipeline P2 deployment safety. A funded (role != 'bench') live seat may
-    # run a NON-RTH session only after it clears per-session slippage + per-firm
-    # legality + tight-stop + gap gates (Gates A-E). The slippage/legality RECORD
-    # producer is Gate C (a follow-up PR) — it does not exist yet — so there is
-    # currently NO source from which a non-RTH live seat could be certified.
-    # Therefore any non-bench live seat carrying a non-RTH session window is, by
-    # the fail-closed invariant ("missing data = blocked, never assumed-safe"), a
-    # HARD CRITICAL: it is trading a session that has never been deploy-gated.
+    # FT-pipeline P2 deployment safety. A funded (role != 'bench') live seat may run a
+    # NON-RTH session only after it clears the FULL deploy-gate set: per-session slippage
+    # (Gate C, #635) + per-firm legality (Gate A) + tight-stop (D) + gap (E) + the
+    # overnight chain proven through a CME cycle. Gate C (the slippage RECORD producer,
+    # scripts/session_slippage_record.py) now exists, but the OTHER legs are deferred
+    # (D/E -> #636/#637; the overnight-chain proof is not yet done). Per the hard
+    # invariant, a slippage record alone is NECESSARY-BUT-NOT-SUFFICIENT, so the runtime
+    # canary stays FAIL-CLOSED: ANY enabled non-bench live seat carrying a non-RTH session
+    # window is a HARD CRITICAL until a unified all-gates certification exists. The
+    # slippage record IS consumed at the DEPLOY-DECISION layer (refresh_bench held_rth_only
+    # + evaluate_nonrth_deploy_gate, which also enforce legality + edge), NOT here — the
+    # canary deliberately does not soften on the slippage leg alone (Forge CRITICAL: an
+    # illegal-overnight-but-slippage-passing seat must not be allowed by the canary).
+    # FOLLOW-UP: once Gates D/E + the #600 cutover land, wire this canary to a single
+    # all-gates attestation so a fully-certified non-RTH seat can be allowed here.
     #
     # This gate catches an EXPLICIT non-RTH window written to live_strategies
     # (session_start NOT NULL and != 09:30-16:00): OVERLAP, NY_EXT, LONDON, ASIA,
@@ -1089,7 +1096,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                 printf "ls.id=%s on %s role=%s window=%s-%s; ", $1, $2, $3, $4, $5
             }' | sed 's/; $//')
             log_critical "GATE_13" \
-                "${GATE13_COUNT} enabled non-bench live seat(s) run a NON-RTH session with NO passing per-session slippage+legality record (#599 P2 Gates A-E): ${GATE13_DETAIL}. Fail-closed: a non-RTH funded session must clear deploy gates first. Recovery: hold the seat RTH-only (clear session_start/session_end, or set 09:30-16:00), or sim/bench-deploy the window to accumulate gated slippage data before funded cutover."
+                "${GATE13_COUNT} enabled non-bench live seat(s) run a NON-RTH session before the full deploy-gate set is satisfied (#599 P2; Gate C slippage record exists but legality/tight-stop/gap + overnight-chain proof are deferred): ${GATE13_DETAIL}. Fail-closed: a non-RTH funded session must clear ALL deploy gates first. Recovery: hold the seat RTH-only (clear session_start/session_end, or set 09:30-16:00). To prepare a window: sim/bench-deploy it and run scripts/session_slippage_record.py to accumulate a passing slippage record (the slippage leg), but the canary stays blocked until the unified all-gates certification lands."
         fi
     fi
     # ========== End Gate 13 ==========

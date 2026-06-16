@@ -19,6 +19,8 @@ _SPEC.loader.exec_module(GATE)
 evaluate_legality = GATE.evaluate_legality
 evaluate_nonrth_deploy_gate = GATE.evaluate_nonrth_deploy_gate
 is_rth_only = GATE.is_rth_only
+SlippageRecord = GATE.SlippageRecord
+validate_mandatory_flat_time = GATE.validate_mandatory_flat_time
 
 
 def _cfg(
@@ -238,3 +240,49 @@ def test_nonrth_deploy_gate_allows_when_all_gates_pass() -> None:
     )
     assert result.allowed is True
     assert result.reason == "all_gates_pass"
+
+
+# --- Gate C (#635) type-design carry-overs -------------------------------------
+
+def test_slippage_record_protocol_is_runtime_checkable() -> None:
+    # The Gate-C producer's record (any object exposing `.passing`) structurally
+    # satisfies the published Protocol; an object lacking it does not.
+    assert isinstance(SimpleNamespace(passing=True), SlippageRecord)
+    assert isinstance(SimpleNamespace(passing=False), SlippageRecord)
+    assert not isinstance(SimpleNamespace(verdict="PASS"), SlippageRecord)
+
+
+def test_validate_mandatory_flat_time_accepts_none_and_wellformed() -> None:
+    from datetime import time as _t
+    assert validate_mandatory_flat_time(None) is None
+    assert validate_mandatory_flat_time("16:00") == _t(16, 0)
+    assert validate_mandatory_flat_time("09:30") == _t(9, 30)
+
+
+def test_validate_mandatory_flat_time_raises_on_malformed() -> None:
+    # Construction-time validation: a bad literal raises loudly instead of silently
+    # degrading to a fail-closed block at deploy time.
+    for bad in ("bad", "25:00", "16:61", "1600", "16:00:00"):
+        try:
+            validate_mandatory_flat_time(bad)
+            assert False, f"{bad!r} should have raised"
+        except ValueError:
+            pass
+
+
+def test_firmconfig_post_init_validates_flat_time() -> None:
+    # The validator is wired into FirmConfig.__post_init__: a typo'd per-firm value raises
+    # at construction. Skips on the depless Mac venv (firm_configs pulls heavy deps);
+    # exercised on dora's real engine venv.
+    import dataclasses
+
+    import pytest
+
+    firm_configs = pytest.importorskip("src.core.firm_configs")
+    # FirmConfig has many required fields; clone a real config (replace re-runs
+    # __init__ + __post_init__) rather than constructing one from scratch.
+    base = next(iter(next(iter(firm_configs.ALL_FIRM_CONFIGS.values())).values()))
+    dataclasses.replace(base, mandatory_flat_time="16:00")  # well-formed -> ok
+    dataclasses.replace(base, mandatory_flat_time=None)      # None -> ok
+    with pytest.raises(ValueError):
+        dataclasses.replace(base, mandatory_flat_time="25:00")  # malformed -> raises

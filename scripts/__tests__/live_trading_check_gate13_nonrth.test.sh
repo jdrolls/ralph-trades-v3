@@ -4,11 +4,13 @@
 # live-trading-check.sh.
 #
 # Gate 13 fail-closed-blocks any enabled non-bench (role!='bench') live seat that
-# carries a NON-RTH session window, because no per-session slippage+legality
-# RECORD source exists yet (Gate C is a follow-up PR). This harness reproduces
-# the EXACT post-psql classification + tiering + fail-closed logic and exercises
-# it against synthetic psql payloads. KEEP IN SYNC with the Gate 13 block in
-# live-trading-check.sh.
+# carries a NON-RTH session window. The Gate C slippage record (#635) is consumed at
+# the DEPLOY-DECISION layer (refresh_bench + evaluate_nonrth_deploy_gate), NOT by this
+# runtime canary: per the hard invariant a slippage record alone is not sufficient
+# (legality/tight-stop/gap + overnight-chain are deferred), so the canary stays a HARD
+# CRITICAL on every non-RTH funded seat. This harness reproduces the EXACT post-psql
+# classification + tiering + fail-closed logic against synthetic psql payloads. KEEP IN
+# SYNC with the Gate 13 block in live-trading-check.sh.
 #
 # Run: bash scripts/__tests__/live_trading_check_gate13_nonrth.test.sh
 # Exit 0 on pass, 1 on any assertion failure.
