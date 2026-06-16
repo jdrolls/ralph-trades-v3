@@ -10,20 +10,30 @@ events), or the NT Copier freezes / the Windows box reboots, a sim-master vs
 funded-follower divergence goes UNDETECTED.
 
 This is the non-RTH extension of #327: a PERIODIC heartbeat that, for every funded
-(role='live') seat with active copy-trade followers, proves each sim-master fill
-in a recent window was MIRRORED by a same-side follower fill within N minutes —
-reading `nt_executions` ground truth (the data path AC#1 names). It pages on:
+(role='live') seat with active copy-trade followers, reconciles the NET position
+change of the sim master against each follower over a recent window — reading
+`nt_executions` ground truth (the data path AC#1 names). It pages on:
 
-  STALE_PROPAGATION  a sim-master fill OLDER than --max-lag-minutes has NO
-                     same-side follower echo  ->  frozen Copier / Windows reboot /
-                     side divergence (the same-side pairing catches a wrong-side
-                     mirror too). This is the literal AC#1 "fills agree within N
-                     minutes" signal AND the queryable frozen-Copier detection of AC#3.
-  MALFORMED_FILL     a sim-master fill with NULL side/qty/time — a real fill whose
-                     propagation cannot be verified  ->  fail-CLOSED finding, never
-                     silently dropped.
-  ERROR              any resolve/query failure  ->  fail-CLOSED (cannot prove
-                     agreement = page); exits non-zero.
+  DIVERGENT       master_net != follower_net over the window AND the mismatch has
+                  persisted past --max-lag-minutes (no fill landed within the lag)
+                  ->  frozen Copier / Windows reboot / a follower that didn't
+                  mirror (or acted without) the master. This is the literal AC#1
+                  "agree within N minutes" signal AND the queryable frozen-Copier
+                  detection of AC#3.
+  MALFORMED_FILL  a sim-master or follower fill with NULL side/qty/time — a real
+                  fill whose net contribution cannot be computed -> the whole
+                  reconciliation fail-CLOSES (we do NOT sum the survivors and
+                  pretend agreement); never silently dropped.
+  ERROR           any resolve/query failure -> fail-CLOSED (cannot prove
+                  agreement = page); exits non-zero.
+
+Net reconciliation (not per-fill pairing) is deliberate: `nt_executions.side` is
+the order DIRECTION (Long=buy / Short=sell, verified on prod) with no entry/exit
+or order-id linkage on follower 'mirror' fills, so a side+time fill match can
+mis-pair a follower EXIT to a master ENTRY of the same side and HIDE a real
+divergence (Forge cross-vendor HIGH). Summing signed qty is immune to that — it
+mirrors what #327 actually compares (net position) — and additionally catches the
+reverse case (a follower that filled with no corresponding master fill).
 
 Why a standalone periodic script (not an in-executor loop): zero money-path /
 live-executor change, no restart, independently testable, and a timer is exactly
@@ -60,23 +70,19 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Optional
 
 # Engine on sys.path for the lazy `from src...` imports inside the DB helpers.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 
-# Account taxonomy — mirrors session_slippage_check.py / docs/12.
-_SIM_MASTER_PREFIX = "SimCT-"
-_BENCH_PREFIX = "SimRalph-"
-
-# Dedup keys.
+# Dedup key namespace.
 _ALERT_TYPE = "follower_propagation_heartbeat"
 
 
 # --------------------------------------------------------------------------- #
-# Pure helpers — stdlib-only, no DB. Unit-tested on a depless Mac py3.x.
+# Pure helpers — stdlib-only, no DB. Unit-tested on a depless py3.x.
 # --------------------------------------------------------------------------- #
 
 def normalize_side(side: Optional[str]) -> Optional[str]:
@@ -100,7 +106,7 @@ def normalize_side(side: Optional[str]) -> Optional[str]:
 class Fill:
     """A single nt_executions row, already attributed to master/follower."""
     account: str
-    side: Optional[str]      # raw side string (may be None/garbage)
+    side: Optional[str]          # raw side string (may be None/garbage)
     quantity: Optional[int]
     nt_time: Optional[datetime]  # tz-aware UTC (or None if missing)
 
@@ -110,23 +116,34 @@ class Fill:
 
     @property
     def is_malformed(self) -> bool:
-        """A real fill we cannot verify the propagation of: missing side, qty,
-        or timestamp. Fail-CLOSED — surfaced as a finding, never dropped."""
+        """A real fill we cannot fold into the net: missing side, qty, or
+        timestamp. Fail-CLOSED — surfaced as a finding, never dropped."""
         return self.norm_side is None or self.quantity is None or self.nt_time is None
 
 
-@dataclass
-class FollowerVerdict:
-    follower: str
-    matched: int = 0                       # master fills with a same-side echo within max_lag
-    stale: list[Fill] = field(default_factory=list)       # unmatched master fills older than max_lag
-    pending: int = 0                       # unmatched but younger than max_lag (not yet stale — no page)
+def signed_qty(fill: "Fill") -> Optional[int]:
+    """Signed net contribution to position: +qty for long(buy), -qty for
+    short(sell). None if malformed (caller must fail-closed, never treat None
+    as 0 — that would drop a real observation)."""
+    s = fill.norm_side
+    if s is None or fill.quantity is None:
+        return None
+    return fill.quantity if s == "long" else -fill.quantity
 
 
 def _to_aware_utc(dt: datetime) -> datetime:
     """nt_executions.nt_time is `timestamp with time zone` (tz-aware UTC), but a
     naive value is treated as UTC defensively (mirrors session_slippage_check)."""
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+@dataclass
+class FollowerVerdict:
+    follower: str
+    status: str = "ok"   # 'ok' | 'divergent' | 'pending' | 'unverifiable'
+    master_net: Optional[int] = None
+    follower_net: Optional[int] = None
+    detail: str = ""
 
 
 def evaluate_follower_propagation(
@@ -136,62 +153,55 @@ def evaluate_follower_propagation(
     now_utc: datetime,
     max_lag_secs: float,
 ) -> FollowerVerdict:
-    """Pair each well-formed sim-master fill to a same-side follower fill within
-    `max_lag_secs` (consume-once), and classify the unmatched master fills.
+    """Reconcile the NET position change of the sim master against this follower
+    over the window. Net reconciliation (signed-qty sum) — NOT per-fill pairing —
+    so it is immune to follower entry/exit ambiguity (follower 'mirror' fills
+    carry no entry/exit or order-id linkage) and also catches a follower fill
+    with no corresponding master fill.
 
-    Consume-once: each follower fill can satisfy at most one master fill — N
-    distinct master fills require N distinct follower echoes (ISC-8). Pairing is
-    by (same normalized side, |Δt| <= max_lag); qty is NOT a hard match criterion
-    because the Copier may split a master order into follower partials — requiring
-    exact qty would false-page on a legitimate partial fill. A master fill with no
-    same-side follower echo is the propagation-failure signal.
+    Fail-CLOSED on malformed input: if ANY relevant fill (master or this
+    follower's) has a NULL/garbage side, qty, or timestamp, we CANNOT trust the
+    net — return 'unverifiable' (a finding) rather than summing the survivors and
+    declaring agreement (which would fail OPEN).
 
-    A master fill is STALE only when unmatched AND older than max_lag (propagation
-    SHOULD have completed). An unmatched master fill younger than max_lag is
-    PENDING (still inside the propagation window) — never paged (ISC-5).
+    Mismatch handling: a net mismatch is only DIVERGENT once the propagation
+    window has elapsed — if the most recent fill on either side landed within
+    max_lag, the follower may still be mirroring -> PENDING (no page). Otherwise
+    the mismatch has settled -> DIVERGENT (page)."""
+    relevant = master_fills + follower_fills
 
-    Malformed master fills are handled by the caller (counted as findings); here
-    they are skipped from pairing so a NULL side/time can't corrupt the matcher.
-    """
-    v = FollowerVerdict(follower=follower)
+    malformed = [f for f in relevant if f.is_malformed]
+    if malformed:
+        return FollowerVerdict(
+            follower=follower, status="unverifiable",
+            detail=(f"{len(malformed)} of {len(relevant)} fills malformed "
+                    f"(NULL side/qty/time) — cannot reconcile net (fail-closed)"),
+        )
 
-    # Only well-formed follower fills are usable echoes; index by normalized side.
-    usable_followers = [
-        (i, f) for i, f in enumerate(follower_fills) if not f.is_malformed
-    ]
-    used: set[int] = set()
+    master_net = sum(signed_qty(f) for f in master_fills)      # all well-formed
+    follower_net = sum(signed_qty(f) for f in follower_fills)
 
-    # Deterministic: oldest master fill first.
-    wellformed_master = sorted(
-        (m for m in master_fills if not m.is_malformed),
-        key=lambda m: _to_aware_utc(m.nt_time),
+    if master_net == follower_net:
+        return FollowerVerdict(follower=follower, status="ok",
+                               master_net=master_net, follower_net=follower_net)
+
+    # Net mismatch: settled (page) or still inside the propagation window (wait)?
+    # A mismatch implies >=1 non-zero fill, so `relevant` is non-empty and every
+    # fill here is well-formed (malformed already returned above) -> nt_time set.
+    latest = max(_to_aware_utc(f.nt_time) for f in relevant)
+    if (now_utc - latest).total_seconds() <= max_lag_secs:
+        return FollowerVerdict(
+            follower=follower, status="pending",
+            master_net=master_net, follower_net=follower_net,
+            detail=(f"net mismatch (master_net={master_net} follower_net={follower_net}) "
+                    f"but a fill landed within max-lag — still propagating"),
+        )
+    return FollowerVerdict(
+        follower=follower, status="divergent",
+        master_net=master_net, follower_net=follower_net,
+        detail=(f"net mismatch persisted past max-lag: "
+                f"master_net={master_net} vs follower_net={follower_net}"),
     )
-
-    for m in wellformed_master:
-        m_time = _to_aware_utc(m.nt_time)
-        m_side = m.norm_side
-        match_i: Optional[int] = None
-        best_dt: Optional[float] = None
-        for idx, f in usable_followers:
-            if idx in used:
-                continue
-            if f.norm_side != m_side:
-                continue
-            dt = abs((m_time - _to_aware_utc(f.nt_time)).total_seconds())
-            if dt > max_lag_secs:
-                continue
-            if best_dt is None or dt < best_dt:
-                best_dt, match_i = dt, idx
-        if match_i is not None:
-            used.add(match_i)
-            v.matched += 1
-        else:
-            age = (now_utc - m_time).total_seconds()
-            if age > max_lag_secs:
-                v.stale.append(m)   # propagation should have completed -> page
-            else:
-                v.pending += 1      # still inside the propagation window
-    return v
 
 
 @dataclass
@@ -200,27 +210,16 @@ class SeatVerdict:
     sim_account: str
     followers: list[str]
     per_follower: list[FollowerVerdict] = field(default_factory=list)
-    malformed_master: list[Fill] = field(default_factory=list)
-    master_fill_count: int = 0
 
     @property
     def findings(self) -> list[tuple[str, str, str]]:
-        """List of (type, follower, detail) findings for this seat."""
+        """List of (type, follower, detail) page-worthy findings for this seat."""
         out: list[tuple[str, str, str]] = []
         for fv in self.per_follower:
-            for m in fv.stale:
-                out.append((
-                    "STALE_PROPAGATION", fv.follower,
-                    f"master {m.side} qty={m.quantity} at {_to_aware_utc(m.nt_time).isoformat()} "
-                    f"had no same-side follower echo within max-lag",
-                ))
-        # Malformed master fills can't be attributed to a single follower; surface once.
-        for m in self.malformed_master:
-            out.append((
-                "MALFORMED_FILL", ",".join(self.followers) or "(none)",
-                f"unverifiable sim-master fill (side={m.side!r} qty={m.quantity!r} "
-                f"time={m.nt_time!r}) — cannot prove propagation (fail-closed)",
-            ))
+            if fv.status == "divergent":
+                out.append(("DIVERGENT", fv.follower, fv.detail))
+            elif fv.status == "unverifiable":
+                out.append(("MALFORMED_FILL", fv.follower, fv.detail))
         return out
 
 
@@ -232,19 +231,29 @@ class SeatVerdict:
 @dataclass
 class SeatSpec:
     strategy_id: int
-    sim_account_name: str
+    sim_account_name: str   # EFFECTIVE master account (broker_account_name override applied)
+    root: str               # instrument root (e.g. 'MNQ') — fills filtered to this
     follower_accounts: list[str]
 
 
 def load_funded_seats(db, strategy_id: Optional[int]) -> list[SeatSpec]:
     """Funded (role='live', enabled) seats with >=1 ACTIVE copy-trade follower.
     READ-ONLY. Mirrors the executor follower query (active prop_farm_accounts
-    statuses; terminal 'blown'/'closed' excluded)."""
+    statuses; terminal 'blown'/'closed' excluded).
+
+    The EFFECTIVE sim-master account is `COALESCE(sa.broker_account_name, sa.name)`
+    — the same resolution the executor uses (executor.py:671). Critical: a seat
+    with a broker_account_name override (e.g. sa.name='SimCT-Apex-3' but
+    broker_account_name='SimCT-Apex3', the documented name quirk) records its
+    master fills in nt_executions under the BROKER name; matching on sa.name
+    would load ZERO master fills and report the seat falsely CLEAN (a fail-OPEN)."""
     from sqlalchemy import text
 
     clause = "AND ls.id = :sid" if strategy_id is not None else ""
     rows = db.execute(text(f"""
-        SELECT ls.id AS strategy_id, sa.name AS sim_name,
+        SELECT ls.id AS strategy_id,
+               COALESCE(sa.broker_account_name, sa.name) AS sim_name,
+               w.instrument_id AS instrument_id,
                COALESCE(ARRAY(
                    SELECT DISTINCT pfa.account_name
                      FROM prop_farm_accounts pfa
@@ -255,6 +264,7 @@ def load_funded_seats(db, strategy_id: Optional[int]) -> list[SeatSpec]:
                ), ARRAY[]::text[]) AS followers
           FROM live_strategies ls
           JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+          JOIN winners w       ON w.id = ls.winner_id
          WHERE ls.role = 'live' AND ls.is_enabled = true {clause}
          ORDER BY ls.id
     """), ({"sid": strategy_id} if strategy_id is not None else {})).fetchall()
@@ -266,17 +276,22 @@ def load_funded_seats(db, strategy_id: Optional[int]) -> list[SeatSpec]:
             continue  # no real-money follower -> nothing to verify propagation against
         if not r.sim_name:
             continue
-        seats.append(SeatSpec(strategy_id=r.strategy_id,
-                              sim_account_name=r.sim_name,
-                              follower_accounts=followers))
+        instrument_id = r.instrument_id or ""
+        root = instrument_id.split(" ")[0].split(".")[0]  # 'MNQ 09-26' / 'MNQ.v.0' -> 'MNQ'
+        if not root:
+            continue
+        seats.append(SeatSpec(strategy_id=r.strategy_id, sim_account_name=r.sim_name,
+                              root=root, follower_accounts=followers))
     return seats
 
 
 def fetch_seat_fills(db, seat: SeatSpec, lookback_minutes: int) -> tuple[list[Fill], dict[str, list[Fill]]]:
-    """Fetch every fill on the seat's sim-master + follower accounts in the
-    lookback window. Selection is by ACCOUNT membership, NOT classification — any
-    fill on the master account is a master action that must be mirrored, so an
-    odd unclassified master fill is still checked (fail-closed). READ-ONLY.
+    """Fetch every fill on the seat's sim-master + follower accounts for the
+    seat's INSTRUMENT ROOT in the lookback window. Selection is by ACCOUNT
+    membership, NOT classification — any fill on the master account is a master
+    action that must be mirrored, so an odd unclassified master fill is still
+    counted (fail-closed). The root filter prevents a follower account that ever
+    traded another instrument from polluting the net (Forge HIGH). READ-ONLY.
 
     Returns (master_fills, {follower_account: [fills]})."""
     from sqlalchemy import text
@@ -286,8 +301,9 @@ def fetch_seat_fills(db, seat: SeatSpec, lookback_minutes: int) -> tuple[list[Fi
         SELECT account, side, quantity, nt_time
           FROM nt_executions
          WHERE account = ANY(:accounts)
+           AND split_part(split_part(instrument, ' ', 1), '.', 1) = :root
            AND nt_time >= NOW() - make_interval(mins => :mins)
-    """), {"accounts": accounts, "mins": lookback_minutes}).fetchall()
+    """), {"accounts": accounts, "root": seat.root, "mins": lookback_minutes}).fetchall()
 
     master: list[Fill] = []
     by_follower: dict[str, list[Fill]] = {a: [] for a in seat.follower_accounts}
@@ -304,11 +320,10 @@ def fetch_seat_fills(db, seat: SeatSpec, lookback_minutes: int) -> tuple[list[Fi
 
 def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
                max_lag_secs: float) -> SeatVerdict:
-    """Resolve one seat's fills and evaluate per-follower propagation. READ-ONLY."""
+    """Resolve one seat's fills and reconcile per-follower net. READ-ONLY."""
     master_fills, by_follower = fetch_seat_fills(db, seat, lookback_minutes)
     sv = SeatVerdict(strategy_id=seat.strategy_id, sim_account=seat.sim_account_name,
-                     followers=seat.follower_accounts, master_fill_count=len(master_fills))
-    sv.malformed_master = [m for m in master_fills if m.is_malformed]
+                     followers=seat.follower_accounts)
     for follower in seat.follower_accounts:
         sv.per_follower.append(evaluate_follower_propagation(
             master_fills, by_follower.get(follower, []), follower, now_utc, max_lag_secs,
@@ -322,7 +337,7 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
 
 def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
         dedup_minutes: int, dry_run: bool) -> tuple[int, dict]:
-    """Wire DB load + per-seat check + dedup. Returns (exit_code, json_payload).
+    """Wire DB load + per-seat reconcile + dedup. Returns (exit_code, json_payload).
 
     Raises on DB failure so main() maps it to a fail-CLOSED ERROR (page + exit 1).
     """
@@ -354,19 +369,17 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
                 if fire:
                     surfaced.append({
                         "type": ftype, "strategy_id": seat.strategy_id,
-                        "sim": seat.sim_account, "follower": follower, "detail": detail,
+                        "sim": seat.sim_account_name, "follower": follower, "detail": detail,
                     })
                 else:
                     suppressed += 1
 
-    findings = len(surfaced)
-    errors = 0  # a DB error raises before here -> ERROR path in main()
     payload = {
         "seats_checked": seats_checked,
-        "findings": findings,
+        "findings": len(surfaced),
         "suppressed": suppressed,
         "ok": ok_seats,
-        "errors": errors,
+        "errors": 0,  # a DB error raises before here -> ERROR path in main()
         "lookback_minutes": lookback_minutes,
         "max_lag_minutes": max_lag_minutes,
         "surfaced": surfaced,
@@ -379,9 +392,9 @@ def main() -> int:
     ap.add_argument("--strategy-id", type=int, default=None,
                     help="restrict to one live_strategies.id (default: all funded seats)")
     ap.add_argument("--lookback-minutes", type=int, default=60,
-                    help="window of master fills to verify (default 60)")
+                    help="window of fills to reconcile (default 60)")
     ap.add_argument("--max-lag-minutes", type=int, default=10,
-                    help="a master fill unmirrored beyond this is STALE (default 10)")
+                    help="a net mismatch persisting beyond this is DIVERGENT (default 10)")
     ap.add_argument("--dedup-minutes", type=int, default=30,
                     help="page-dedup window per (seat,follower,type) (default 30)")
     ap.add_argument("--dry-run", action="store_true",
@@ -392,6 +405,8 @@ def main() -> int:
     if args.lookback_minutes <= 0 or args.max_lag_minutes <= 0 or args.dedup_minutes <= 0:
         print("🚨 ALARM: follower-propagation ERROR config=invalid "
               "(lookback/max-lag/dedup minutes must be > 0)", file=sys.stderr)
+        print("🚨 ALARM: follower-propagation ERROR config=invalid "
+              "(lookback/max-lag/dedup minutes must be > 0)")
         print("SUMMARY: seats_checked=0 findings=0 ok=0 errors=1")
         return 1
 

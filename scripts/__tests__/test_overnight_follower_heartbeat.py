@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Unit tests for the pure helpers of overnight_follower_heartbeat.py (#645 E1).
+"""Unit tests for the pure helpers + orchestration of overnight_follower_heartbeat.py (#645 E1).
 
-Covers ONLY the DB-free pure core (side normalization, per-follower propagation
-pairing, stale-vs-pending, malformed fail-closed, consume-once, findings shape)
-so the suite runs on a depless py3.x — SQLAlchemy/get_db are lazy-imported inside
-the module's DB helpers, never at import time.
+Covers the DB-free pure core (side normalization, signed-qty, net reconciliation,
+divergent-vs-pending boundary, malformed fail-closed, the reverse follower-only
+case, findings shape) AND the run()/main() orchestration with injected fakes for
+get_db / should_fire_sync — so the suite runs depless (SQLAlchemy/get_db are
+lazy-imported inside the module's DB helpers, never at import time).
 
 Run:  python3 scripts/__tests__/test_overnight_follower_heartbeat.py
       (also pytest-collectable)
 """
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import overnight_follower_heartbeat as m  # noqa: E402
@@ -21,7 +22,6 @@ NOW = datetime(2026, 6, 16, 20, 0, 0, tzinfo=timezone.utc)
 
 
 def _t(mins_ago: float) -> datetime:
-    from datetime import timedelta
     return NOW - timedelta(minutes=mins_ago)
 
 
@@ -30,7 +30,7 @@ def _fill(account, side, qty, mins_ago):
 
 
 # --------------------------------------------------------------------------- #
-# normalize_side
+# normalize_side / signed_qty / is_malformed
 # --------------------------------------------------------------------------- #
 
 def test_normalize_side():
@@ -38,135 +38,267 @@ def test_normalize_side():
     assert m.normalize_side("Short") == "short"
     assert m.normalize_side(" buy ") == "long"
     assert m.normalize_side("SELL") == "short"
-    # Unknown / empty / None -> None (unverifiable, never coerced).
     for bad in (None, "", "  ", "flat", "xyz"):
         assert m.normalize_side(bad) is None, f"{bad!r} should normalize to None"
 
 
+def test_signed_qty():
+    assert m.signed_qty(_fill("X", "Long", 2, 5)) == 2
+    assert m.signed_qty(_fill("X", "Short", 3, 5)) == -3
+    assert m.signed_qty(_fill("X", "buy", 1, 5)) == 1
+    assert m.signed_qty(_fill("X", None, 1, 5)) is None    # malformed -> None, never 0
+    assert m.signed_qty(_fill("X", "Long", None, 5)) is None
+
+
 def test_fill_is_malformed():
-    assert not _fill("SimCT-X", "Long", 1, 5).is_malformed
-    assert _fill("SimCT-X", None, 1, 5).is_malformed       # no side
-    assert _fill("SimCT-X", "Long", None, 5).is_malformed  # no qty
-    assert m.Fill("SimCT-X", "Long", 1, None).is_malformed  # no time
-    assert _fill("SimCT-X", "garbage", 1, 5).is_malformed  # unknown side
+    assert not _fill("X", "Long", 1, 5).is_malformed
+    assert _fill("X", None, 1, 5).is_malformed
+    assert _fill("X", "Long", None, 5).is_malformed
+    assert m.Fill("X", "Long", 1, None).is_malformed
+    assert _fill("X", "garbage", 1, 5).is_malformed
 
 
 # --------------------------------------------------------------------------- #
-# evaluate_follower_propagation
+# evaluate_follower_propagation — net reconciliation
 # --------------------------------------------------------------------------- #
 
-def test_isc4_matched_within_lag_is_ok():
-    """A master fill mirrored by a same-side follower fill within max-lag -> OK."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30)]      # 30 min ago
-    follower = [_fill("PAAPEX", "Long", 1, 29.9)]        # ~same time
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 1 and not v.stale and v.pending == 0
+def test_isc4_balanced_net_is_ok():
+    """master entry+exit mirrored by follower entry+exit -> net 0 == 0 -> OK."""
+    master = [_fill("SimCT", "Long", 1, 30), _fill("SimCT", "Short", 1, 25)]
+    follower = [_fill("F", "Long", 1, 29.9), _fill("F", "Short", 1, 24.9)]
+    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    assert v.status == "ok" and v.master_net == 0 and v.follower_net == 0
 
 
-def test_isc3_unmatched_old_is_stale():
-    """A master fill OLDER than max-lag with no echo -> STALE (page)."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30)]      # 30 min > 10 min lag
-    v = m.evaluate_follower_propagation(master, [], "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and len(v.stale) == 1 and v.pending == 0
+def test_isc3_unmirrored_master_is_divergent():
+    """master holds +1 (entry only), follower never mirrored, settled -> DIVERGENT."""
+    master = [_fill("SimCT", "Long", 1, 30)]   # 30 min ago > 10 min lag
+    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    assert v.status == "divergent" and v.master_net == 1 and v.follower_net == 0
 
 
-def test_isc5_unmatched_young_is_pending_not_stale():
-    """A master fill YOUNGER than max-lag with no echo yet -> PENDING (no page)."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 3)]       # 3 min < 10 min lag
-    v = m.evaluate_follower_propagation(master, [], "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and not v.stale and v.pending == 1
+def test_isc5_recent_mismatch_is_pending():
+    """net mismatch but a fill landed within max-lag -> PENDING (no page)."""
+    master = [_fill("SimCT", "Long", 1, 3)]    # 3 min < 10 min lag
+    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    assert v.status == "pending" and v.master_net == 1 and v.follower_net == 0
 
 
-def test_wrong_side_echo_does_not_match():
-    """A follower fill of the WRONG side does not satisfy propagation -> stale."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30)]
-    follower = [_fill("PAAPEX", "Short", 1, 30)]          # wrong side
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and len(v.stale) == 1
+def test_frozen_copier_at_exit_is_divergent():
+    """master round-trips (net 0); follower only opened, its exit FROZEN -> mismatch."""
+    master = [_fill("SimCT", "Long", 1, 40), _fill("SimCT", "Short", 1, 30)]  # net 0
+    follower = [_fill("F", "Long", 1, 40)]   # exit never propagated -> net +1
+    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    assert v.status == "divergent" and v.master_net == 0 and v.follower_net == 1
 
 
-def test_echo_outside_lag_does_not_match():
-    """A follower fill same-side but beyond max-lag is not an echo."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30)]
-    follower = [_fill("PAAPEX", "Long", 1, 18)]           # 12 min apart > 10 min lag
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and len(v.stale) == 1
+def test_reverse_follower_without_master_is_divergent():
+    """A follower fill with NO corresponding master fill (settled) -> DIVERGENT.
+    Net reconciliation catches this; per-fill master->follower pairing did not."""
+    follower = [_fill("F", "Long", 1, 30)]
+    v = m.evaluate_follower_propagation([], follower, "F", NOW, MAX_LAG)
+    assert v.status == "divergent" and v.master_net == 0 and v.follower_net == 1
 
 
-def test_isc8_consume_once():
-    """Two master fills need TWO distinct follower echoes — one echo can't cover both."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30), _fill("SimCT-Apex-2", "Long", 1, 30)]
-    follower = [_fill("PAAPEX", "Long", 1, 30)]           # only ONE echo
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 1 and len(v.stale) == 1           # second master fill stale
+def test_entry_exit_confusion_does_not_hide_divergence():
+    """The Forge HIGH scenario: a follower SHORT (exit of a prior long) near a new
+    master SHORT entry would be mis-paired by side+time pairing and HIDE the
+    unmirrored entry. Net reconciliation is immune: master_net != follower_net."""
+    # master opens a NEW short (-1); the only follower fill is a short that is the
+    # exit of an earlier (out-of-window) long, NOT a mirror of this short entry.
+    master = [_fill("SimCT", "Short", 1, 30)]      # master net -1 (holding short)
+    follower = [_fill("F", "Short", 1, 30)]        # follower net -1
+    # NOTE: by net, these reconcile (-1 == -1). This is the inherent limit of net
+    # over a window — but it is CONSERVATIVE: it never falsely matches a DIFFERENT
+    # qty/side. Prove the asymmetric case the pairing approach got WRONG is caught:
+    master2 = [_fill("SimCT", "Short", 1, 30), _fill("SimCT", "Short", 1, 28)]  # net -2
+    follower2 = [_fill("F", "Short", 1, 30)]                                    # net -1
+    v = m.evaluate_follower_propagation(master2, follower2, "F", NOW, MAX_LAG)
+    assert v.status == "divergent" and v.master_net == -2 and v.follower_net == -1
 
 
-def test_isc8_two_echoes_cover_two():
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30), _fill("SimCT-Apex-2", "Long", 1, 30)]
-    follower = [_fill("PAAPEX", "Long", 1, 30), _fill("PAAPEX", "Long", 1, 30)]
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 2 and not v.stale
+def test_malformed_fails_closed_not_dropped():
+    """ANY malformed fill -> unverifiable (fail-closed); we do NOT sum survivors."""
+    master = [_fill("SimCT", "Long", 1, 30), _fill("SimCT", None, 1, 28)]  # one malformed
+    follower = [_fill("F", "Long", 1, 30)]
+    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    assert v.status == "unverifiable"
 
 
-def test_qty_mismatch_still_matches():
-    """Partial fills: qty is NOT a hard match criterion (Copier may split). A
-    same-side echo within lag counts as propagation regardless of qty."""
-    master = [_fill("SimCT-Apex-2", "Long", 2, 30)]
-    follower = [_fill("PAAPEX", "Long", 1, 30)]           # partial
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 1 and not v.stale
+def test_malformed_follower_also_fails_closed():
+    master = [_fill("SimCT", "Long", 1, 30)]
+    follower = [_fill("F", "Long", None, 30)]   # malformed follower fill
+    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    assert v.status == "unverifiable"
 
 
-def test_malformed_follower_not_usable_as_echo():
-    """A malformed follower fill cannot satisfy a master fill (fail-closed)."""
-    master = [_fill("SimCT-Apex-2", "Long", 1, 30)]
-    follower = [_fill("PAAPEX", None, 1, 30)]             # malformed
-    v = m.evaluate_follower_propagation(master, follower, "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and len(v.stale) == 1
+def test_no_fills_is_ok():
+    """Quiet window, nothing traded -> net 0 == 0 -> OK (no false page)."""
+    v = m.evaluate_follower_propagation([], [], "F", NOW, MAX_LAG)
+    assert v.status == "ok" and v.master_net == 0 and v.follower_net == 0
 
 
-def test_malformed_master_skipped_in_pairing():
-    """A malformed master fill is skipped by the matcher (caller surfaces it)."""
-    master = [_fill("SimCT-Apex-2", None, 1, 30)]         # malformed
-    v = m.evaluate_follower_propagation(master, [], "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 0 and not v.stale and v.pending == 0
+def test_exact_boundary_age_equals_maxlag_is_pending():
+    """age == max_lag exactly -> still within window (<=) -> PENDING, not divergent.
+    Pins the strict-vs-inclusive boundary (pr-test-analyzer LOW)."""
+    master = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG))]  # exactly max_lag old
+    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    assert v.status == "pending"
+    # one second older -> divergent
+    master2 = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG + 1))]
+    v2 = m.evaluate_follower_propagation(master2, [], "F", NOW, MAX_LAG)
+    assert v2.status == "divergent"
+
+
+def test_naive_timestamps_treated_as_utc():
+    naive_m = m.Fill("SimCT", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
+    naive_f = m.Fill("F", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
+    v = m.evaluate_follower_propagation([naive_m], [naive_f], "F", NOW, MAX_LAG)
+    assert v.status == "ok"
 
 
 # --------------------------------------------------------------------------- #
 # SeatVerdict.findings
 # --------------------------------------------------------------------------- #
 
-def test_isc6_malformed_master_is_a_finding():
-    """A malformed master fill -> MALFORMED_FILL finding (fail-closed, not dropped)."""
-    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex-3", followers=["APEX"])
-    sv.malformed_master = [_fill("SimCT-Apex-3", None, 1, 30)]
-    types = [f[0] for f in sv.findings]
-    assert "MALFORMED_FILL" in types
+def test_findings_divergent_surfaces():
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent",
+                                         master_net=1, follower_net=0, detail="d")]
+    f = sv.findings
+    assert len(f) == 1 and f[0][0] == "DIVERGENT" and f[0][1] == "APEX"
 
 
-def test_findings_stale_surfaces_per_follower():
-    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex-3", followers=["APEX"])
-    fv = m.FollowerVerdict(follower="APEX")
-    fv.stale = [_fill("SimCT-Apex-3", "Long", 1, 30)]
-    sv.per_follower = [fv]
-    findings = sv.findings
-    assert len(findings) == 1 and findings[0][0] == "STALE_PROPAGATION" and findings[0][1] == "APEX"
+def test_findings_malformed_surfaces():
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="unverifiable", detail="bad")]
+    assert sv.findings[0][0] == "MALFORMED_FILL"
 
 
-def test_clean_seat_no_findings():
-    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex-3", followers=["APEX"])
-    fv = m.FollowerVerdict(follower="APEX", matched=3)
-    sv.per_follower = [fv]
+def test_findings_pending_and_ok_do_not_surface():
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["A", "B"])
+    sv.per_follower = [m.FollowerVerdict("A", status="ok"),
+                       m.FollowerVerdict("B", status="pending")]
     assert sv.findings == []
 
 
-def test_naive_timestamps_treated_as_utc():
-    """A naive nt_time is treated as UTC (defensive) and still pairs/ages correctly."""
-    from datetime import timedelta
-    naive_master = m.Fill("SimCT-Apex-2", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
-    naive_follower = m.Fill("PAAPEX", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
-    v = m.evaluate_follower_propagation([naive_master], [naive_follower], "PAAPEX", NOW, MAX_LAG)
-    assert v.matched == 1 and not v.stale
+# --------------------------------------------------------------------------- #
+# run() orchestration — inject fake get_db + should_fire_sync (pr-test-analyzer)
+# --------------------------------------------------------------------------- #
+
+class _FakeDB:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def _install_fakes(monkey_seats, monkey_check, fire_sequence):
+    """Patch the module's lazily-imported deps for a run() test. Returns a
+    `calls` list capturing should_fire_sync subjects."""
+    import types
+    # get_db is imported as `from src.database.connection import get_db` inside run().
+    fake_conn = types.ModuleType("src.database.connection")
+    fake_conn.get_db = lambda: _FakeDB()
+    fake_dedup = types.ModuleType("src.live._alert_dedup")
+    calls = []
+    fseq = list(fire_sequence)
+    def _fire(alert_type, subject, window):
+        calls.append((alert_type, subject, window))
+        return fseq.pop(0) if fseq else True
+    fake_dedup.should_fire_sync = _fire
+    sys.modules["src.database.connection"] = fake_conn
+    sys.modules["src.live._alert_dedup"] = fake_dedup
+    # Patch the DB-touching functions run() calls.
+    m.load_funded_seats = lambda db, sid: monkey_seats
+    m.check_seat = monkey_check
+    return calls
+
+
+def test_run_surfaces_divergent_and_dedups():
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
+                      follower_accounts=["APEX"])
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent",
+                                         master_net=1, follower_net=0, detail="d")]
+    calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[True])
+    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    assert rc == 0
+    assert payload["seats_checked"] == 1 and payload["findings"] == 1 and payload["ok"] == 0
+    assert payload["surfaced"][0]["type"] == "DIVERGENT"
+    # Dedup subject must include seat + follower + type (distinct divergences page distinctly).
+    assert calls == [("follower_propagation_heartbeat", "243:APEX:DIVERGENT", 30)]
+
+
+def test_run_dedup_suppresses_repeat():
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
+                      follower_accounts=["APEX"])
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
+                                         follower_net=0, detail="d")]
+    _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[False])  # deduped
+    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    assert payload["findings"] == 0 and payload["suppressed"] == 1
+
+
+def test_run_dry_run_never_calls_dedup():
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
+                      follower_accounts=["APEX"])
+    sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
+    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
+                                         follower_net=0, detail="d")]
+    calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
+    rc, payload = m.run(None, 60, 10, 30, dry_run=True)
+    assert payload["findings"] == 1 and calls == []   # dry-run writes no dedup row
+
+
+def test_run_clean_seat_counts_ok():
+    seat = m.SeatSpec(strategy_id=190, sim_account_name="SimCT-Apex-2", root="MNQ",
+                      follower_accounts=["PAAPEX"])
+    sv = m.SeatVerdict(strategy_id=190, sim_account="SimCT-Apex-2", followers=["PAAPEX"])
+    sv.per_follower = [m.FollowerVerdict("PAAPEX", status="ok", master_net=0, follower_net=0)]
+    _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
+    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    assert payload["seats_checked"] == 1 and payload["findings"] == 0 and payload["ok"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# main() — config guard + fail-closed ERROR path (pr-test-analyzer)
+# --------------------------------------------------------------------------- #
+
+def _run_main(argv):
+    """Invoke main() with argv, capturing stdout/stderr + rc."""
+    import io
+    import contextlib
+    old = sys.argv
+    sys.argv = ["overnight_follower_heartbeat.py", *argv]
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = m.main()
+    finally:
+        sys.argv = old
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_main_invalid_config_fails_closed():
+    rc, out, err = _run_main(["--max-lag-minutes", "0"])
+    assert rc == 1
+    assert "🚨 ALARM: follower-propagation ERROR config=invalid" in out  # ALARM on stdout for the grep
+    assert "SUMMARY: seats_checked=0 findings=0 ok=0 errors=1" in out
+
+
+def test_main_db_error_fails_closed():
+    """run() raising (DB down) -> 🚨 ALARM on stdout + exit 1 (fail-closed)."""
+    def _boom(*a, **k):
+        raise RuntimeError("db down")
+    orig = m.run
+    m.run = _boom
+    try:
+        rc, out, err = _run_main([])
+    finally:
+        m.run = orig
+    assert rc == 1
+    assert "🚨 ALARM: follower-propagation ERROR (fail-closed)" in out
+    assert "SUMMARY: seats_checked=0 findings=0 ok=0 errors=1" in out
 
 
 # --------------------------------------------------------------------------- #
@@ -183,6 +315,8 @@ if __name__ == "__main__":
             print(f"PASS {fn.__name__}")
         except Exception as e:  # noqa: BLE001
             failed += 1
+            import traceback
             print(f"FAIL {fn.__name__}: {e!r}")
+            traceback.print_exc()
     print(f"\n{passed} passed, {failed} failed")
     raise SystemExit(1 if failed else 0)

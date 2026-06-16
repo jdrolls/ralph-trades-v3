@@ -76,18 +76,27 @@ Fix the venv and re-run: <code>scripts/overnight-follower-heartbeat-wrapper.sh</
     exit 1
 fi
 
+RUN_OUT="$(mktemp)"
+# RAN flips to 1 only after the heartbeat actually executes. If `set -e` aborts
+# between here and there — a partial venv (`source .venv/bin/activate` fails), a
+# bad `cd`, etc. — the EXIT trap pages ABORTED. Without this, because the wrapper
+# is deliberately quiet on the start (no STARTING page every 10 min), such an
+# abort would be INVISIBLE — losing exactly the heartbeat this exists to provide
+# (silent-failure-hunter). The trap re-checks $? so a clean exit never pages.
+RAN=0
+trap 'rc=$?; rm -f "$RUN_OUT"; if [ "$RAN" -eq 0 ] && [ "$rc" -ne 0 ]; then send_telegram "❌ <b>Follower-Heartbeat (P3-E): ABORTED before run</b>
+Wrapper aborted (rc=${rc}) before the heartbeat executed — suspect venv activate / cd / mktemp. Host: $(hostname)"; fi' EXIT
+
 cd "$ENGINE_DIR"
 # shellcheck disable=SC1091
 source .venv/bin/activate
-
-RUN_OUT="$(mktemp)"
-trap 'rm -f "$RUN_OUT"' EXIT
 
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/overnight_follower_heartbeat.py" \
     --lookback-minutes "${FOLLOWER_HEARTBEAT_LOOKBACK:-60}" \
     --max-lag-minutes "${FOLLOWER_HEARTBEAT_MAX_LAG:-10}" \
     > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+RAN=1  # heartbeat executed (whatever its exit) — the result branches below own paging
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
 # result Telegram fires — losing the page is the exact failure this exists to prevent.
 cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true
@@ -113,6 +122,13 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     # Quiet on a clean run (every 10 min — no COMPLETED spam); only ALARM pages.
 else
     echo "$END_TS Follower-heartbeat FAILED with exit code $EXIT_CODE" >> "$LOG_FILE"
+    # Mirror execution-verify-wrapper.sh: dump to stderr/journal too so journalctl
+    # is self-sufficient even if Telegram is down.
+    {
+        echo "ralph-overnight-follower-heartbeat FAILED exit=$EXIT_CODE at $END_TS (started $START_TS)"
+        echo "--- last 20 lines of run output ---"
+        tail -n 20 "$RUN_OUT" 2>/dev/null || echo "(unable to read run output)"
+    } >&2
     LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
     if [ "$EXIT_CODE" -eq 124 ]; then
         send_telegram "❌ <b>Follower-Heartbeat (P3-E): TIMED OUT</b>
