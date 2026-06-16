@@ -4534,6 +4534,127 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
 }
 
 // ============================================================================
+// WALL-CLOCK WATCHDOG (issue #619)
+// ============================================================================
+// A one-shot refresh_bench invocation should finish in seconds-to-minutes. On
+// 2026-06-15 an `enroll --firm test-single-pass --first-run --confirm` process
+// was found pegging a full core at ~100% CPU for 7d10h (issue #619) — a busy
+// loop, NOT blocked on the DB (pg_stat_activity showed no active query).
+//
+// INVESTIGATION (issue ask #2): a full static trace of the `enroll` command path
+// found NO unbounded loop. Every loop in this file is a bounded `for…of` over a
+// finite array/Map (runEnroll → runCoverageEnrollment / planCoverageEnrollment /
+// pickDiversifiedCandidates / enrollFirm / tryEnrollOne / findFreeBenchSeat are
+// all bounded); the ONLY `while` is the arg parser (`while (i < argv.length)`),
+// which advances `i` on every branch and exits on unknown flags. `--first-run`
+// is a DEAD no-op flag — parsed into opts.firstRun but never read by any logic.
+// So the busy-loop source is not statically locatable in our enroll code (a
+// runtime/library spin — e.g. a driver reconnect loop — or pathological data is
+// the likely cause). This watchdog is therefore the catch-all the issue's
+// primary ask requests: it bounds total wall-clock for ANY hang, whatever its
+// source, and fails loud + exits non-zero.
+//
+// CRITICAL DESIGN: the watchdog runs in a SEPARATE OS PROCESS, never an in-thread
+// `setTimeout`. A `setTimeout` callback can NEVER fire while the main thread is
+// CPU-pinned (the exact 100%-CPU failure mode here) — the event loop is starved.
+// The child sleeps on its own thread, then fails loud on stderr and SIGKILLs the
+// parent PID (SIGKILL → parent exits 137, i.e. non-zero). The child also exits
+// harmlessly the instant the parent dies for any other reason (its stdin pipe
+// from the parent hits EOF), which both prevents a lingering orphan and closes
+// the PID-reuse window — it only ever kills a parent that is provably still alive.
+
+const WATCHDOG_DEFAULT_SEC = 1800; // 30 min — far above the legitimate worst case
+                                   // (seconds-to-minutes), far below the 7-day
+                                   // runaway it exists to catch.
+const WATCHDOG_MAX_SEC = 86400;    // 24h hard ceiling. The child arms
+                                   // setTimeout(sec*1000); a value above the ~2^31ms
+                                   // (~2147483s) 32-bit timer limit OVERFLOWS to a
+                                   // ~1ms timeout in Bun → would SIGKILL the parent
+                                   // almost immediately (false-kill). Clamping any
+                                   // oversized value DOWN to 24h (never up to ~1ms)
+                                   // keeps the cap meaningful instead of degenerate.
+
+/**
+ * Resolve the watchdog timeout from REFRESH_BENCH_MAX_RUNTIME_SEC. Fail-SAFE: any
+ * missing / empty / non-numeric / < 1 value falls back to the default rather than
+ * disabling the guard (a bad env value must never silently uncap the runtime).
+ * Oversized values are CLAMPED to WATCHDOG_MAX_SEC (never let a 32-bit setTimeout
+ * overflow flip a huge timeout into a ~1ms instant kill).
+ */
+export function resolveWatchdogSec(raw: string | undefined): number {
+  if (raw === undefined) return WATCHDOG_DEFAULT_SEC;
+  const trimmed = raw.trim();
+  // Strict digits-only: Number.parseInt would truncate '1e9' / '1_800' / '1abc'
+  // to 1 (a premature-kill papercut). Reject any non-digit input → default.
+  if (!/^\d+$/.test(trimmed)) return WATCHDOG_DEFAULT_SEC;
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(n) || n < 1) return WATCHDOG_DEFAULT_SEC;
+  return Math.min(n, WATCHDOG_MAX_SEC);
+}
+
+// Inline child script (run via `bun -e`). argv: <parentPid> <timeoutSec>. Runs on
+// its own OS process so it fires even when the parent's main thread busy-loops.
+// On parent death (any cause) the inherited stdin pipe EOFs → exit(0), no kill.
+const WATCHDOG_CHILD_SRC =
+  'const ppid=+process.argv[1],s=+process.argv[2];' +
+  "const bail=()=>process.exit(0);" +
+  "process.stdin.on('end',bail);process.stdin.on('close',bail);" +
+  "try{process.stdin.resume();}catch{}" +
+  'setTimeout(()=>{' +
+    'try{process.stderr.write("\\uD83D\\uDEA8 refresh_bench WATCHDOG: exceeded "+s+"s wall-clock — SIGKILL pid "+ppid+" (issue #619; set REFRESH_BENCH_MAX_RUNTIME_SEC=<sec> to adjust)\\n");}catch{}' +
+    'try{process.kill(ppid,"SIGKILL");}catch{}' +
+    'process.exit(1);' +
+  '},s*1000);';
+
+interface Watchdog {
+  clear: () => void;
+  // armed=false ⇒ the watchdog could NOT be started. The entrypoint fail-CLOSES
+  // on this (exits non-zero) rather than running uncapped — a refresh that can't
+  // arm its runtime cap must not silently re-create the #619 wedge.
+  armed: boolean;
+}
+
+/**
+ * Spawn the separate-process wall-clock watchdog and return a handle. On a spawn
+ * failure (e.g. `bun` not on PATH under a cron/systemd launch, ENOENT/EAGAIN/
+ * EMFILE) it fails LOUD (🚨 stderr) and returns armed=false so the caller can
+ * fail-closed — a watchdog that can't start must NOT leave the run uncapped
+ * (SFH + Forge HIGH). `spawnFn` is injectable purely so the failure path is
+ * testable; production always uses Bun.spawn.
+ */
+export function installWatchdog(
+  timeoutSec: number,
+  spawnFn: typeof Bun.spawn = Bun.spawn,
+): Watchdog {
+  let child: ReturnType<typeof Bun.spawn> | null = null;
+  try {
+    child = spawnFn(['bun', '-e', WATCHDOG_CHILD_SRC, String(process.pid), String(timeoutSec)], {
+      // stdin: 'pipe' — the parent holds the write end; when the parent process
+      // exits (clean OR crash OR external kill) the OS closes it → child EOFs →
+      // child exits without killing. stderr inherited so the 🚨 line lands in the
+      // same log/terminal the operator/cron wrapper watches.
+      stdin: 'pipe',
+      stdout: 'ignore',
+      stderr: 'inherit',
+    });
+  } catch (e) {
+    process.stderr.write(`🚨 refresh_bench WATCHDOG: could not arm (${(e as Error).message}) — refusing to run uncapped (issue #619)\n`);
+    return { clear: () => {}, armed: false };
+  }
+  let cleared = false;
+  return {
+    armed: true,
+    clear: () => {
+      if (cleared) return;
+      cleared = true;
+      // Close the pipe (→ child EOFs → clean exit) then hard-kill as a backstop.
+      try { child?.stdin?.end?.(); } catch { /* already gone */ }
+      try { child?.kill(); } catch { /* already gone */ }
+    },
+  };
+}
+
+// ============================================================================
 // MAIN
 // ============================================================================
 
@@ -4625,7 +4746,22 @@ async function main(): Promise<number> {
 // module without triggering CLI execution (issue #374 — pure unit tests for
 // pickDiversifiedCandidates).
 if (import.meta.main) {
-  main().then((code) => process.exit(code)).catch((e) => {
+  // Arm the separate-process wall-clock watchdog (issue #619) around the ENTIRE
+  // run — including parseCli and the --re-enroll early-return path — and clear it
+  // on every exit path so a clean run never lingers or false-kills.
+  const watchdog = installWatchdog(resolveWatchdogSec(process.env.REFRESH_BENCH_MAX_RUNTIME_SEC));
+  if (!watchdog.armed) {
+    // Fail-CLOSED (issue #619, SFH/Forge HIGH): a refresh that cannot arm its
+    // runtime cap must NOT run uncapped. The 🚨 line from installWatchdog plus
+    // this non-zero exit page the (exit-code-driven) cron wrapper instead of
+    // silently re-wedging. No lock acquired yet (acquireLock runs inside main).
+    process.exit(1);
+  }
+  main().then((code) => {
+    watchdog.clear();
+    process.exit(code);
+  }).catch((e) => {
+    watchdog.clear();
     process.stderr.write(`refresh_bench: unhandled rejection: ${(e as Error).message}\n`);
     releaseLock();
     process.exit(1);
