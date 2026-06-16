@@ -1228,6 +1228,115 @@ def test_fdr_sql_binds_match_real_sqlalchemy():
     assert {"pv", "sw"} <= req_s and req_s == set(dbs.executed[0].keys())
 
 
+def test_bh_fdr_ties():
+    # Tied p's: rank-2 threshold qualifies, so BOTH tied .03's reject (step-up covers them).
+    assert sgs.bh_fdr_significant([0.03, 0.03, 0.5], 0.05) == [True, True, False]
+
+
+def test_oos_pvalue_edges():
+    # n==2 minimum-computable: finite p in [0,1].
+    p2 = sgs.oos_pvalue([1.0, 2.0])
+    assert p2 is not None and 0.0 <= p2 <= 1.0
+    # Large separation / large n -> fp underflow clamps to exactly 0.0.
+    assert sgs.oos_pvalue([100.0] * 50 + [101.0] * 50) == 0.0
+
+
+def test_fdr_family_includes_baselines_and_is_stricter():
+    # Forge HIGH #625: BH must run over the a-priori family (all scored K>=1 winners), NOT just the
+    # discovered survivors. A marginal discovery (p=.018) survives BH ALONE but is correctly demoted
+    # once the baseline winners that also tested a window are counted in m.
+    cands = [
+        {"id": "a", "pvalue": 0.001, "selected_window": "RTH",  "best_session": "RTH",  "verdict_kind": "discovered"},
+        {"id": "b", "pvalue": 0.018, "selected_window": "ASIA", "best_session": "ASIA", "verdict_kind": "discovered"},
+    ]
+    _, trunc = sgs.compute_fdr_demotions(cands, 0.05)
+    assert trunc["kept_discovered"] == 2                      # truncated family -> both survive
+    baselines = [{"id": f"base{i}", "pvalue": None, "selected_window": None,
+                  "best_session": "GLOBEX", "verdict_kind": "baseline"} for i in range(8)]
+    updates, stats = sgs.compute_fdr_demotions(cands + baselines, 0.05)
+    assert stats["family_size"] == 10 and stats["candidates"] == 2
+    assert stats["kept_discovered"] == 1 and stats["demoted_fdr_rejected"] == 1   # .018 now demoted
+    chg = {u["id"]: (u["target_best_session"], u["target_verdict_kind"]) for u in updates}
+    assert chg == {"b": ("GLOBEX", "fdr_rejected")}          # baselines never written
+
+
+def test_fdr_discovered_null_pvalue_fails_closed():
+    # Forge MED #625: a 'discovered' winner whose OOS p is uncomputable (NULL — degenerate variance)
+    # must be DEMOTED (fail closed), not silently keep its window by being filtered out.
+    block = [{"id": "x", "pvalue": None, "selected_window": "RTH",
+              "best_session": "RTH", "verdict_kind": "discovered"}]
+    updates, stats = sgs.compute_fdr_demotions(block, 0.05)
+    assert stats["candidates"] == 1 and stats["kept_discovered"] == 0
+    assert stats["demoted_fdr_rejected"] == 1
+    assert updates[0]["id"] == "x" and updates[0]["target_best_session"] == "GLOBEX" \
+        and updates[0]["target_verdict_kind"] == "fdr_rejected"
+
+
+def test_persist_fdr_result_rowcount_guard():
+    _ensure_sqlalchemy_stub()
+    db1 = _FakeDB({"w1": 1})
+    sgs._persist_fdr_result(db1, "w1", "GLOBEX", "fdr_rejected", dry_run=False)
+    p = db1.executed[0]
+    assert p["bs"] == "GLOBEX" and p["vk"] == "fdr_rejected" and p["wid"] == "w1"
+    try:                                                      # rc!=1 -> mass-write guard raises
+        sgs._persist_fdr_result(_FakeDB({"w2": 5}), "w2", "GLOBEX", "fdr_rejected", dry_run=False)
+        assert False, "rc!=1 must raise"
+    except RuntimeError:
+        pass
+    sgs._persist_fdr_result(_FakeDB({"w3": None}), "w3", "GLOBEX", "fdr_rejected", dry_run=False)  # rc None -> warn
+    dbd = _FakeDB({"w4": 9})
+    sgs._persist_fdr_result(dbd, "w4", "GLOBEX", "fdr_rejected", dry_run=True)
+    assert dbd.executed == []                                 # dry_run no-op
+    sgs._persist_fdr_result(None, "w5", "GLOBEX", "fdr_rejected", dry_run=False)  # None db no-op
+
+
+def _all_discovered_rows():
+    return [("a", 0.001, "RTH", "RTH", "discovered"),
+            ("b", 0.008, "ASIA", "ASIA", "discovered"),
+            ("c", 0.039, "LONDON", "LONDON", "discovered"),
+            ("d", 0.041, "OVERLAP", "OVERLAP", "discovered"),
+            ("e", 0.900, "NY_EXT", "NY_EXT", "discovered")]
+
+
+class _FakeFdrDBCommitFails(_FakeFdrDB):
+    def commit(self): raise RuntimeError("commit boom")
+
+
+def test_run_bh_fdr_pass_persist_anomaly_isolated_returns_1():
+    _ensure_sqlalchemy_stub()
+    # c/d/e are the demotions; make c's UPDATE touch 5 rows -> RuntimeError, isolated by SAVEPOINT.
+    db = _FakeFdrDB(_all_discovered_rows(), rowcounts={"c": 5})
+    rc = sgs.run_bh_fdr_pass(_fake_get_db(db), grid_version=3, q=0.05, dry_run=False, json_out=True)
+    assert rc == 1                                            # a persist anomaly -> non-zero exit
+    written = {u["wid"] for u in db.updates}
+    assert "d" in written and "e" in written                 # other demotions still attempted/persist
+    assert db.committed is True                               # batch still commits the survivors
+
+
+def test_run_bh_fdr_pass_commit_failure_reraises():
+    _ensure_sqlalchemy_stub()
+    db = _FakeFdrDBCommitFails([("c", 0.9, "LONDON", "LONDON", "discovered")])   # 1 demotion -> commit
+    try:
+        sgs.run_bh_fdr_pass(_fake_get_db(db), grid_version=3, q=0.05, dry_run=False, json_out=True)
+        assert False, "commit failure must re-raise"
+    except RuntimeError:
+        pass
+
+
+def test_run_bh_fdr_pass_idempotent_on_post_fdr_state():
+    _ensure_sqlalchemy_stub()
+    # Rows ALREADY in post-FDR state (a/b kept; c/d/e demoted but window preserved) -> re-run writes
+    # nothing. Proves driver-layer idempotency, not just the pure fn (pr-test MED).
+    rows = [("a", 0.001, "RTH", "RTH", "discovered"),
+            ("b", 0.008, "ASIA", "ASIA", "discovered"),
+            ("c", 0.039, "LONDON", "GLOBEX", "fdr_rejected"),
+            ("d", 0.041, "OVERLAP", "GLOBEX", "fdr_rejected"),
+            ("e", 0.900, "NY_EXT", "GLOBEX", "fdr_rejected")]
+    db = _FakeFdrDB(rows)
+    rc = sgs.run_bh_fdr_pass(_fake_get_db(db), grid_version=3, q=0.05, dry_run=False, json_out=True)
+    assert rc == 0 and db.updates == [] and db.committed is False
+
+
 def test_grid_version_is_v3():
     # #625 bumped the vintage so the nightly scorer re-drains the fleet to populate p-values.
     assert SESSION_GRID_VERSION == 3

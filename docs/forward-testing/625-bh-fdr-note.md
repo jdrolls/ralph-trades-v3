@@ -17,12 +17,19 @@ block-level control:
    the p-value. The pre-FDR picked window is preserved in `session_selected_window`.
 
 2. **Block BH-FDR finalizer (Phase 2, the new `--bh-fdr` mode).** A separate pass reads the
-   whole candidate block at the current grid version (`session_verdict_kind IN
-   ('discovered','fdr_rejected')` with a stored p-value + window), applies Benjamini–Hochberg at
-   `--fdr-q` (default **0.05**), and **demotes** the discoveries that do not survive the block
-   FDR to `best_session = GLOBEX`, `session_verdict_kind = 'fdr_rejected'`. Because the picked
-   window is preserved, the pass is **idempotent and reversible** — re-running writes nothing
-   when nothing changes, and a future re-score can restore a window.
+   **a-priori family** at the current grid version — *every* scored K≥1 winner where a window
+   hypothesis was actually tested (`sessions_tried ≥ 1`, `verdict_kind IN
+   ('discovered','baseline','fdr_rejected')`; the #610 `sentinel` is excluded). BH's FDR
+   guarantee requires the family be defined a priori, **not** the selection-conditioned set of
+   small-p survivors — so the `baseline` winners (a window was selected but didn't beat the
+   baseline → H0 not rejected) are counted toward *m* with `p = 1` (never written), and only
+   winners that picked a non-GLOBEX window are keep/demote candidates. A winner whose p is
+   **uncomputable** (NULL — e.g. degenerate variance) is treated as non-significant and **demoted
+   (fail-closed)**, never silently kept. BH at `--fdr-q` (default **0.05**) then **demotes** the
+   discoveries that don't survive to `best_session = GLOBEX`, `session_verdict_kind =
+   'fdr_rejected'`. Because the picked window is preserved in `session_selected_window`, the pass
+   is **idempotent and reversible** — re-running writes nothing when nothing changes, and a future
+   re-score can restore a window.
 
 AC #1 (Šidák-by-K) and AC #3 (windowed-OOS floor ≥ 50) were **already present** in the scorer
 (`sidak_confidence` applied at the CI gate; `DEFAULT_MIN_WINDOWED_OOS_TRADES = 50`) — confirmed,

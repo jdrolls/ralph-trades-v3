@@ -58,9 +58,11 @@ IMPLEMENTED (sub-task 3): per-bar time-of-day eta multiplier (src.live.session.S
 IMPLEMENTED (this increment): the THIRD never-touched holdout (TRAIN / SELECT-VALIDATION /
   FINAL-OOS three-way split), default-ON at --validation-frac 0.3, --validation-frac 0.0 reverts.
 
+IMPLEMENTED (#625): block-level BH-FDR (q=0.05) across the a-priori candidate family (every
+  scored K>=1 winner) via the separate `--bh-fdr` finalizer — composes WITH the per-winner
+  Šidák-by-K (which is applied at scoring time). Run after a full re-score completes.
+
 DEFERRED (filed as follow-ups, NOT in this increment):
-  * BH-FDR (q=0.05) across the full candidate block (a batch-level correction; needs the
-    full re-score run to exist). Per-winner Šidák-by-K is applied now.
   * ASIA cross-midnight BT↔live PAIRING keying (`session_date`, sub-task 4b). NOT needed
     here: this scorer filters a single continuous backtest frame by ET time-of-day
     (et_in_window handles the wrap correctly); the keying issue is execution_verify's
@@ -223,7 +225,10 @@ def bh_fdr_significant(pvalues: list, q: float) -> list:
         qq = 1.0
     clean = []
     for p in pvalues:
-        if p is None or not isinstance(p, (int, float)) or not math.isfinite(p):
+        # bool is an int subclass — exclude it so a stray True/False hits the non-significant
+        # sentinel (1.0) rather than coercing to 0.0/1.0 numerically.
+        if p is None or isinstance(p, bool) or not isinstance(p, (int, float)) \
+                or not math.isfinite(p):
             clean.append(1.0)
         else:
             clean.append(min(1.0, max(0.0, float(p))))
@@ -903,19 +908,30 @@ FDR_REJECTED_KIND = "fdr_rejected"
 
 
 def _load_fdr_block(db, grid_version: int) -> list:
-    """The candidate block = every winner scored at THIS grid version that picked a window
-    (verdict_kind IN ('discovered','fdr_rejected')) with a stored p-value + selected window.
-    Including the already-'fdr_rejected' rows keeps the family STABLE across re-runs, so BH is a
-    pure function of (the scored block, q) and the pass is idempotent. Returns list of dicts."""
+    """The BH FAMILY = EVERY winner at this grid version for which a window hypothesis was actually
+    tested: `sessions_tried >= 1` AND a real verdict (verdict_kind IN ('discovered','baseline',
+    'fdr_rejected')); the #610 'sentinel' (grid NOT evaluated, K=0) is excluded.
+
+    BH's FDR guarantee requires the family be defined A PRIORI — NOT the selection-conditioned set
+    of small-p survivors. Loading only 'discovered'/'fdr_rejected' rows would run BH over a
+    truncated set of winners that already passed the per-winner OOS edge gate, which does NOT
+    deliver the stated q bound (Forge cross-vendor HIGH, #625). So the family ALSO includes the
+    'baseline' rows where a window WAS selected (sessions_tried>=1) but did NOT beat the baseline
+    (H0 not rejected): they carry NULL p-value / NULL selected_window, COUNT toward m, and are
+    NEVER written — only winners that actually picked a window (selected_window NOT NULL) are
+    keep/demote candidates. A NULL p (a baseline, or a degenerate-variance 'discovered' row whose
+    oos_pvalue was uncomputable) is carried through and treated as non-significant (1.0) by the BH
+    step, so an uncomputable-p discovered winner FAILS CLOSED (gets demoted) rather than silently
+    keeping its window (Forge MED, #625). Including the already-'fdr_rejected' rows keeps the
+    family STABLE across re-runs (idempotent). Returns list of dicts."""
     from sqlalchemy import text  # type: ignore
     rows = db.execute(text("""
         SELECT id, session_oos_pvalue, session_selected_window,
                best_session, session_verdict_kind
           FROM winners
          WHERE session_grid_version = :gv
-           AND session_verdict_kind IN ('discovered', :rej)
-           AND session_oos_pvalue IS NOT NULL
-           AND session_selected_window IS NOT NULL
+           AND session_verdict_kind IN ('discovered', 'baseline', :rej)
+           AND COALESCE(sessions_tried, 0) >= 1
          ORDER BY id
     """), {"gv": grid_version, "rej": FDR_REJECTED_KIND}).fetchall()
     cols = ["id", "pvalue", "selected_window", "best_session", "verdict_kind"]
@@ -942,33 +958,49 @@ def _persist_fdr_result(db, wid, best_session, verdict_kind, dry_run: bool):
 
 
 def compute_fdr_demotions(block: list, q: float) -> tuple:
-    """PURE: apply BH at q to the candidate block and return (updates, stats).
+    """PURE: apply BH at q to the a-priori FAMILY and return (updates, stats).
 
-    `updates` = ONLY the rows whose (best_session, verdict_kind) CHANGES, each annotated with
-    target_best_session / target_verdict_kind — so a re-run with no change writes nothing
-    (idempotent). A BH-significant winner KEEPS its window (verdict_kind='discovered',
-    best_session=selected_window); a non-significant one is DEMOTED (best_session=GLOBEX,
-    verdict_kind='fdr_rejected'). `stats` carries before/after non-GLOBEX counts for the AC."""
-    sig = bh_fdr_significant([r["pvalue"] for r in block], q)
+    The family (block) is EVERY scored K>=1 winner: discovered + fdr_rejected (each picked a
+    window -> selected_window set, p stored) AND baseline (window tested, H0 not rejected ->
+    selected_window None, p None). BH runs over the WHOLE family's p-values so the q bound holds
+    over the set of hypotheses actually tested (Forge HIGH, #625); a NULL p is treated as
+    non-significant (1.0) by bh_fdr_significant, so a degenerate-variance 'discovered' row whose
+    p was uncomputable FAILS CLOSED and is demoted, never silently kept (Forge MED, #625). Only
+    winners that actually picked a NON-GLOBEX window are keep/demote candidates; baseline rows
+    (and a defensive selected_window==GLOBEX) only enlarge m and are never written.
+
+    `updates` = ONLY rows whose (best_session, verdict_kind) CHANGES (idempotent re-run -> []).
+    A BH-significant candidate KEEPS its window ('discovered', best_session=selected_window); a
+    non-significant one is DEMOTED ('fdr_rejected', best_session=GLOBEX). `stats` carries the
+    family size + before/after non-GLOBEX counts for the AC."""
+    sig = bh_fdr_significant([r["pvalue"] for r in block], q)   # None/NaN -> 1.0 (non-significant)
     updates = []
-    kept = demoted = 0
+    kept = demoted = candidates = 0
     for r, is_sig in zip(block, sig):
+        sw = r["selected_window"]
+        # Baseline family member (no window) OR a defensive GLOBEX-window (can't be a real
+        # discovery — discovered always picks non-GLOBEX): counts toward m, never written.
+        if sw is None or sw == BASELINE_SESSION:
+            continue
+        candidates += 1
         if is_sig:
             kept += 1
-            tgt_bs, tgt_vk = r["selected_window"], "discovered"
+            tgt_bs, tgt_vk = sw, "discovered"
         else:
             demoted += 1
             tgt_bs, tgt_vk = BASELINE_SESSION, FDR_REJECTED_KIND
         if r["best_session"] != tgt_bs or r["verdict_kind"] != tgt_vk:
             updates.append({**r, "target_best_session": tgt_bs, "target_verdict_kind": tgt_vk})
     stats = {
-        "block_size": len(block),
+        "family_size": len(block),          # m — the a-priori family BH controls FDR over
+        "candidates": candidates,           # winners that picked a window (eligible to keep/demote)
         "kept_discovered": kept,
         "demoted_fdr_rejected": demoted,
         "rows_changed": len(updates),
-        # non-GLOBEX = a discovered window currently stands. before reads the block's CURRENT
-        # best_session; after == kept (only BH survivors keep a window). The drop is the AC metric.
-        "non_globex_before": sum(1 for r in block if r["best_session"] != BASELINE_SESSION),
+        # non-GLOBEX = a candidate's window currently stands. after == kept (only BH survivors
+        # keep a window). The drop before->after is the AC metric.
+        "non_globex_before": sum(1 for r in block if r["selected_window"] not in (None, BASELINE_SESSION)
+                                 and r["best_session"] != BASELINE_SESSION),
         "non_globex_after": kept,
     }
     return (updates, stats)
@@ -1023,7 +1055,8 @@ def run_bh_fdr_pass(get_db_fn, grid_version: int, q: float, *, dry_run: bool,
               f"{'  [DRY-RUN]' if dry_run else ''}")
         print("  (run only AFTER a full re-score under this grid version completes — BH needs "
               "the COMPLETE candidate family.)")
-        print(f"  candidate block: {stats['block_size']} winners (discovered + fdr_rejected)")
+        print(f"  family: {stats['family_size']} scored winners (a-priori; incl. baselines) | "
+              f"candidates (picked a window): {stats['candidates']}")
         print(f"  BH kept (discovered): {stats['kept_discovered']}  "
               f"demoted (fdr_rejected): {stats['demoted_fdr_rejected']}")
         print(f"  non-GLOBEX before: {stats['non_globex_before']}  ->  "
