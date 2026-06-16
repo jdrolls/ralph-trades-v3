@@ -1039,9 +1039,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # #629: ASIA-wrap parity — key live AND backtest legs (and the regime bars below) by the
         # session-START trading date via the ONE shared helper so a cross-midnight session's legs
         # land in the SAME _map_bt_to_live bucket and pair. Byte-identical to the prior naive .date()
-        # keying for NON-WRAP sessions / a None (resolve-failure) session. NB: the seat must have
-        # session_start/session_end populated for the ASIA wrap to be detected — best_session='ASIA'
-        # alone is insufficient (the executor's own session gate has the same dependency).
+        # keying for NON-WRAP sessions / a None (resolve-failure) session.
+        # #664: session_name_to_config(best_session) now supplies the wrap-aware SessionConfig
+        # directly, so the ASIA wrap IS detected via best_session='ASIA' alone — session_start/
+        # session_end no longer need to be populated for keying to work (though #664 enrollment
+        # populates them anyway for executor parity).
         # session.py is pure stdlib; lazy import mirrors _resolve_live_session and keeps load depless.
         from src.live.session import session_date as _session_date_key
 

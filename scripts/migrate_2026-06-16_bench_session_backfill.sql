@@ -1,3 +1,4 @@
+\set ON_ERROR_STOP on
 -- Migration: backfill session_start/session_end for bench live_strategies rows (#664)
 --
 -- Root cause: refresh_bench.ts never wrote session_start/session_end at enrollment, so

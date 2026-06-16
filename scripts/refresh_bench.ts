@@ -2911,7 +2911,10 @@ async function tryEnrollOne(
     // ON CONFLICT makes this idempotent if the row already exists (double-deploy guard).
     // #664: populate session_start/session_end from winners.best_session so execution_verify
     // filters backtest counterfactual entries to the live session window (GLOBEX stays NULL = no filter).
-    const sessionTimes664a = cand.best_session != null ? (SESSION_GRID_TIMES[cand.best_session] ?? null) : null;
+    const sessionTimes664a = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
+    if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
+      process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${cand.winner_id} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
+    }
     const sessionStart664a = sessionTimes664a ? sessionTimes664a[0] : null;
     const sessionEnd664a = sessionTimes664a ? sessionTimes664a[1] : null;
     await tx`
@@ -3152,7 +3155,10 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
 
         // #664: map best_session to session_start/session_end so execution_verify
         // uses the correct live session window (GLOBEX stays NULL = 24/5 no filter).
-        const sessionTimes664b = cand.best_session != null ? (SESSION_GRID_TIMES[cand.best_session] ?? null) : null;
+        const sessionTimes664b = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
+        if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
+          process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${winnerId} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
+        }
         const sessionStart664b = sessionTimes664b ? sessionTimes664b[0] : null;
         const sessionEnd664b = sessionTimes664b ? sessionTimes664b[1] : null;
         const liveRows = await tx<{ id: number }[]>`
