@@ -58,9 +58,11 @@ IMPLEMENTED (sub-task 3): per-bar time-of-day eta multiplier (src.live.session.S
 IMPLEMENTED (this increment): the THIRD never-touched holdout (TRAIN / SELECT-VALIDATION /
   FINAL-OOS three-way split), default-ON at --validation-frac 0.3, --validation-frac 0.0 reverts.
 
+IMPLEMENTED (#625): block-level BH-FDR (q=0.05) across the a-priori candidate family (every
+  scored K>=1 winner) via the separate `--bh-fdr` finalizer — composes WITH the per-winner
+  Šidák-by-K (which is applied at scoring time). Run after a full re-score completes.
+
 DEFERRED (filed as follow-ups, NOT in this increment):
-  * BH-FDR (q=0.05) across the full candidate block (a batch-level correction; needs the
-    full re-score run to exist). Per-winner Šidák-by-K is applied now.
   * ASIA cross-midnight BT↔live PAIRING keying (`session_date`, sub-task 4b). NOT needed
     here: this scorer filters a single continuous backtest frame by ET time-of-day
     (et_in_window handles the wrap correctly); the keying issue is execution_verify's
@@ -156,6 +158,90 @@ def sidak_confidence(base_confidence: float, k: int) -> float:
     """
     k_eff = max(1, int(k))
     return float(base_confidence) ** (1.0 / k_eff)
+
+
+def oos_pvalue(profits: list) -> Optional[float]:
+    """One-sided p-value for H0: mean(profits) <= 0 (the selected window's OOS edge is
+    spurious), via the CLT normal approximation of the sample mean: p = P(Z >= t) = Φ(-t)
+    with t = mean / (sd/sqrt(n)), sd = sample stdev (ddof=1).
+
+    Returns None when uncomputable (n < 2, degenerate/zero variance, non-finite) — the caller
+    leaves session_oos_pvalue NULL and that winner is excluded from the BH block. The normal
+    approximation is justified by the >= min_windowed_oos_trades (default 50) OOS floor every
+    'discovered' window must clear, so n is firmly in the CLT regime; a t survival-fn would
+    shift p < 1% at n>=50 and needs scipy/an approximation — not worth the dependency for a
+    research-only re-rank. Pure stdlib (math.erfc) -> deterministic, depless, NO bootstrap seed
+    (unlike compute_expectancy_ci's CI). The CI gate and this p-value test the SAME H0 from two
+    angles; BH only needs a valid, well-ordered p across the block."""
+    xs = [x for x in (profits or []) if x is not None]
+    n = len(xs)
+    if n < 2:
+        return None
+    mu = sum(xs) / n
+    var = sum((x - mu) ** 2 for x in xs) / (n - 1)   # sample variance (ddof=1)
+    if not math.isfinite(mu) or not math.isfinite(var) or var <= 0.0:
+        return None
+    se = math.sqrt(var / n)
+    if not math.isfinite(se) or se <= 0.0:
+        return None
+    t = mu / se
+    p = 0.5 * math.erfc(t / math.sqrt(2.0))          # upper-tail normal p for H0: mean <= 0
+    return min(1.0, max(0.0, p))                       # guard fp underflow at large |t|
+
+
+def sidak_adjust_pvalue(p: Optional[float], k: int) -> Optional[float]:
+    """Šidák-correct ONE p-value for having selected the best of K windows:
+    p_adj = 1 - (1 - p)^K. This composes the WITHIN-winner best-of-K correction INTO the
+    p-value so the block-level BH-FDR then operates on already-K-corrected p-values (Šidák
+    handles best-of-K per winner; BH handles the family across winners — the two compose,
+    they do not double-count). K floored at 1 (a single comparison -> no correction). Returns
+    None when p is None; clamped to [0,1]."""
+    if p is None:
+        return None
+    k_eff = max(1, int(k))
+    pa = 1.0 - (1.0 - float(p)) ** k_eff
+    return min(1.0, max(0.0, pa))
+
+
+def bh_fdr_significant(pvalues: list, q: float) -> list:
+    """Benjamini–Hochberg FDR control at level q across a family of p-values.
+
+    Returns a bool mask aligned to `pvalues`: True = REJECT H0 (discovery confirmed -> KEEP the
+    discovered window); False = fail to reject (possibly spurious -> the caller DEMOTES
+    best_session to GLOBEX / verdict_kind 'fdr_rejected'). FDR among the True set is bounded by q.
+
+    Procedure: sort p ascending p_(1)..p_(m); find the largest rank i with p_(i) <= (i/m)*q;
+    reject every hypothesis with rank <= i (the BH step-up). Deterministic (stable sort; the
+    rank threshold handles ties). Empty input -> []. q clamped to (0,1] (q<=0 -> nothing
+    significant). A None / non-finite p is treated as 1.0 (never significant) so a degenerate
+    row can never be falsely kept."""
+    m = len(pvalues)
+    if m == 0:
+        return []
+    qq = float(q)
+    if qq <= 0.0:
+        return [False] * m
+    if qq > 1.0:
+        qq = 1.0
+    clean = []
+    for p in pvalues:
+        # bool is an int subclass — exclude it so a stray True/False hits the non-significant
+        # sentinel (1.0) rather than coercing to 0.0/1.0 numerically.
+        if p is None or isinstance(p, bool) or not isinstance(p, (int, float)) \
+                or not math.isfinite(p):
+            clean.append(1.0)
+        else:
+            clean.append(min(1.0, max(0.0, float(p))))
+    order = sorted(range(m), key=lambda i: clean[i])     # ascending p; stable
+    max_rank = 0
+    for rank, idx in enumerate(order, start=1):
+        if clean[idx] <= (rank / m) * qq:
+            max_rank = rank
+    sig = [False] * m
+    for rank, idx in enumerate(order, start=1):
+        if rank <= max_rank:
+            sig[idx] = True
+    return sig
 
 
 def _mean(xs: list) -> Optional[float]:
@@ -287,7 +373,10 @@ def decide_session_verdict(
             "baseline_oos_exp": base_oos_exp, "baseline_oos_n": base_oos_n,
             "best_window": best_name, "best_window_oos_exp": None,
             "best_window_oos_n": None, "sidak_conf": None,
-            "best_window_selval_exp": None, "best_window_selval_n": None}
+            "best_window_selval_exp": None, "best_window_selval_n": None,
+            # oos_pvalue: the selected window's one-sided OOS p-value, Šidák-adjusted by K.
+            # ONLY set on a 'discovered' verdict (the BH-FDR block reads it); NULL otherwise.
+            "oos_pvalue": None}
 
     # No windowed candidate had enough in-sample data to select on -> baseline stands.
     if best_name is None:
@@ -388,8 +477,14 @@ def decide_session_verdict(
                            f"24/5 baseline OOS {base_oos_exp} -> baseline")
         return diag
 
-    diag.update(best_session=best_name, verdict_kind="discovered",
-                reason=f"scored: {best_name} edge_validated (Šidák conf={sidak_conf:.4f}, K={k}), "
+    # Record the selected window's one-sided OOS p-value, Šidák-adjusted by K, for the
+    # block-level BH-FDR finalizer (#625). Computed here (not at the CI gate) on win_oos so it
+    # exists only for an actual 'discovered' verdict; None -> the caller persists NULL and the
+    # winner is excluded from the FDR block (cannot be a false discovery if it has no p-value).
+    win_oos_p = sidak_adjust_pvalue(oos_pvalue(win_oos), k)
+    diag.update(best_session=best_name, verdict_kind="discovered", oos_pvalue=win_oos_p,
+                reason=f"scored: {best_name} edge_validated (Šidák conf={sidak_conf:.4f}, K={k}, "
+                       f"p={'NA' if win_oos_p is None else f'{win_oos_p:.4g}'}), "
                        f"OOS {win_oos_exp:.4f} > baseline OOS {base_oos_exp:.4f} and "
                        f">= floor {floor:.4f}")
     return diag
@@ -641,7 +736,7 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
 
 
 def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_run: bool,
-                     *, verdict_kind=None):
+                     *, verdict_kind=None, oos_pvalue=None, selected_window=None):
     """Scoped single-row write of the session columns. No-op under dry_run.
 
     Mirrors edge_validate._persist's rowcount==1 guard: a PK-scoped UPDATE must touch
@@ -652,6 +747,10 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
     #612 part 1: a SCORED winner leaves the cohort (session_scored_at set), so its defer-backoff
     state is reset (session_defer_count=0, session_last_attempt_at cleared) — this gives a clean
     retry budget if a later grid-version bump re-enters the winner into the cohort.
+    #625: also writes session_oos_pvalue (the selected window's Šidák-adjusted one-sided OOS
+    p-value; NULL except on a 'discovered' verdict) and session_selected_window (the PRE-FDR
+    picked window, preserved so the --bh-fdr finalizer can demote/restore best_session
+    idempotently — it overwrites best_session=GLOBEX on FDR failure without losing the window).
     """
     if dry_run or db is None:
         return
@@ -668,11 +767,14 @@ def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_ru
             sessions_tried          = :k,
             session_grid_version    = :gv,
             session_verdict_kind    = :vk,
+            session_oos_pvalue      = :pv,
+            session_selected_window = :sw,
             session_defer_count     = 0,
             session_last_attempt_at = NULL
         WHERE id = :wid
     """), {"bs": best_session, "sa": scored_at, "k": sessions_tried,
-           "gv": grid_version, "vk": verdict_kind, "wid": wid})
+           "gv": grid_version, "vk": verdict_kind, "pv": oos_pvalue,
+           "sw": selected_window, "wid": wid})
     rc = getattr(res, "rowcount", None)
     if rc is None:
         print(f"⚠ session_grid_score: UPDATE on winner {wid} returned unknown rowcount — "
@@ -730,9 +832,13 @@ def persist_chunk(get_db_fn, computed: list, grid_version: int) -> tuple:
         for r in scored_items:
             try:
                 with db.begin_nested():  # SAVEPOINT — isolate one winner's failure
+                    # selected_window = the PRE-FDR pick: only a 'discovered' verdict picked a
+                    # window (best_session==the window here); baseline/sentinel have none -> NULL.
+                    sw = (r["best_session"] if r.get("verdict_kind") == "discovered" else None)
                     _persist_session(db, r["winner_id"], r["best_session"],
                                      r["sessions_tried"], grid_version, dry_run=False,
-                                     verdict_kind=r.get("verdict_kind"))
+                                     verdict_kind=r.get("verdict_kind"),
+                                     oos_pvalue=r.get("oos_pvalue"), selected_window=sw)
                 persisted += 1
             except Exception as e:
                 failures += 1
@@ -783,6 +889,183 @@ def persist_defer_backoff(get_db_fn, computed: list) -> tuple:
                   flush=True)
             raise
     return (persisted, failures)
+
+
+# --------------------------------------------------------------------------- #
+# #625 — block-level Benjamini–Hochberg FDR finalizer.
+# A SEPARATE `--bh-fdr` pass run AFTER a full re-score: the per-winner scorer records each
+# 'discovered' winner's Šidák-by-K-adjusted one-sided OOS p-value (session_oos_pvalue) + its
+# picked window (session_selected_window). This pass reads the WHOLE candidate block at the
+# current grid version and applies BH at q (default 0.05); a winner whose discovery does NOT
+# survive the block FDR is demoted to best_session=GLOBEX / verdict_kind='fdr_rejected' (the
+# picked window is preserved in session_selected_window, so the pass is idempotent + reversible
+# across re-runs — only rows whose outcome CHANGES are written). NOT cron-wired: BH needs a
+# COMPLETE family, so it is a manual finalizer, never an incremental nightly chunk step.
+# RE-RANK RESEARCH ONLY — no live path reads best_session / session_verdict_kind.
+# --------------------------------------------------------------------------- #
+
+FDR_REJECTED_KIND = "fdr_rejected"
+
+
+def _load_fdr_block(db, grid_version: int) -> list:
+    """The BH FAMILY = EVERY winner at this grid version for which a window hypothesis was actually
+    tested: `sessions_tried >= 1` AND a real verdict (verdict_kind IN ('discovered','baseline',
+    'fdr_rejected')); the #610 'sentinel' (grid NOT evaluated, K=0) is excluded.
+
+    BH's FDR guarantee requires the family be defined A PRIORI — NOT the selection-conditioned set
+    of small-p survivors. Loading only 'discovered'/'fdr_rejected' rows would run BH over a
+    truncated set of winners that already passed the per-winner OOS edge gate, which does NOT
+    deliver the stated q bound (Forge cross-vendor HIGH, #625). So the family ALSO includes the
+    'baseline' rows where a window WAS selected (sessions_tried>=1) but did NOT beat the baseline
+    (H0 not rejected): they carry NULL p-value / NULL selected_window, COUNT toward m, and are
+    NEVER written — only winners that actually picked a window (selected_window NOT NULL) are
+    keep/demote candidates. A NULL p (a baseline, or a degenerate-variance 'discovered' row whose
+    oos_pvalue was uncomputable) is carried through and treated as non-significant (1.0) by the BH
+    step, so an uncomputable-p discovered winner FAILS CLOSED (gets demoted) rather than silently
+    keeping its window (Forge MED, #625). Including the already-'fdr_rejected' rows keeps the
+    family STABLE across re-runs (idempotent). Returns list of dicts."""
+    from sqlalchemy import text  # type: ignore
+    rows = db.execute(text("""
+        SELECT id, session_oos_pvalue, session_selected_window,
+               best_session, session_verdict_kind
+          FROM winners
+         WHERE session_grid_version = :gv
+           AND session_verdict_kind IN ('discovered', 'baseline', :rej)
+           AND COALESCE(sessions_tried, 0) >= 1
+         ORDER BY id
+    """), {"gv": grid_version, "rej": FDR_REJECTED_KIND}).fetchall()
+    cols = ["id", "pvalue", "selected_window", "best_session", "verdict_kind"]
+    return [dict(zip(cols, r)) for r in rows]
+
+
+def _persist_fdr_result(db, wid, best_session, verdict_kind, dry_run: bool):
+    """Scoped single-row write of the FDR outcome (best_session + verdict_kind only — the
+    p-value and selected_window are PRESERVED). Same rowcount==1 mass-write/vanished-winner
+    guard as _persist_session. No-op under dry_run."""
+    if dry_run or db is None:
+        return
+    from sqlalchemy import text  # type: ignore
+    res = db.execute(text(
+        "UPDATE winners SET best_session = :bs, session_verdict_kind = :vk WHERE id = :wid"
+    ), {"bs": best_session, "vk": verdict_kind, "wid": wid})
+    rc = getattr(res, "rowcount", None)
+    if rc is None:
+        print(f"⚠ session_grid_score bh-fdr: UPDATE on winner {wid} returned unknown rowcount")
+    elif rc != 1:
+        raise RuntimeError(
+            f"session_grid_score bh-fdr: scoped UPDATE on winner {wid} touched {rc} rows "
+            f"(expected 1)")
+
+
+def compute_fdr_demotions(block: list, q: float) -> tuple:
+    """PURE: apply BH at q to the a-priori FAMILY and return (updates, stats).
+
+    The family (block) is EVERY scored K>=1 winner: discovered + fdr_rejected (each picked a
+    window -> selected_window set, p stored) AND baseline (window tested, H0 not rejected ->
+    selected_window None, p None). BH runs over the WHOLE family's p-values so the q bound holds
+    over the set of hypotheses actually tested (Forge HIGH, #625); a NULL p is treated as
+    non-significant (1.0) by bh_fdr_significant, so a degenerate-variance 'discovered' row whose
+    p was uncomputable FAILS CLOSED and is demoted, never silently kept (Forge MED, #625). Only
+    winners that actually picked a NON-GLOBEX window are keep/demote candidates; baseline rows
+    (and a defensive selected_window==GLOBEX) only enlarge m and are never written.
+
+    `updates` = ONLY rows whose (best_session, verdict_kind) CHANGES (idempotent re-run -> []).
+    A BH-significant candidate KEEPS its window ('discovered', best_session=selected_window); a
+    non-significant one is DEMOTED ('fdr_rejected', best_session=GLOBEX). `stats` carries the
+    family size + before/after non-GLOBEX counts for the AC."""
+    sig = bh_fdr_significant([r["pvalue"] for r in block], q)   # None/NaN -> 1.0 (non-significant)
+    updates = []
+    kept = demoted = candidates = 0
+    for r, is_sig in zip(block, sig):
+        sw = r["selected_window"]
+        # Baseline family member (no window) OR a defensive GLOBEX-window (can't be a real
+        # discovery — discovered always picks non-GLOBEX): counts toward m, never written.
+        if sw is None or sw == BASELINE_SESSION:
+            continue
+        candidates += 1
+        if is_sig:
+            kept += 1
+            tgt_bs, tgt_vk = sw, "discovered"
+        else:
+            demoted += 1
+            tgt_bs, tgt_vk = BASELINE_SESSION, FDR_REJECTED_KIND
+        if r["best_session"] != tgt_bs or r["verdict_kind"] != tgt_vk:
+            updates.append({**r, "target_best_session": tgt_bs, "target_verdict_kind": tgt_vk})
+    stats = {
+        "family_size": len(block),          # m — the a-priori family BH controls FDR over
+        "candidates": candidates,           # winners that picked a window (eligible to keep/demote)
+        "kept_discovered": kept,
+        "demoted_fdr_rejected": demoted,
+        "rows_changed": len(updates),
+        # non-GLOBEX = a candidate's window currently stands. after == kept (only BH survivors
+        # keep a window). The drop before->after is the AC metric.
+        "non_globex_before": sum(1 for r in block if r["selected_window"] not in (None, BASELINE_SESSION)
+                                 and r["best_session"] != BASELINE_SESSION),
+        "non_globex_after": kept,
+    }
+    return (updates, stats)
+
+
+def run_bh_fdr_pass(get_db_fn, grid_version: int, q: float, *, dry_run: bool,
+                    json_out: bool) -> int:
+    """Driver for the --bh-fdr finalizer. Loads the block, computes BH demotions (pure), and
+    persists ONLY changed rows (per-winner SAVEPOINT + loud-and-reraise commit, mirroring
+    persist_chunk). Returns an exit code (1 if any persist anomaly, else 0)."""
+    with get_db_fn() as db:
+        block = _load_fdr_block(db, grid_version)
+    if not block:
+        if json_out:
+            print(json.dumps({"summary": {"block_size": 0, "grid_version": grid_version}}))
+        else:
+            print(f"#625 BH-FDR: no candidate block at grid_version={grid_version} (no winner "
+                  f"has verdict_kind discovered/fdr_rejected with a stored p-value). Run a full "
+                  f"re-score under this grid version FIRST, then re-run --bh-fdr.")
+        return 0
+
+    updates, stats = compute_fdr_demotions(block, q)
+    stats.update(grid_version=grid_version, q=q, dry_run=bool(dry_run))
+
+    persisted = failures = 0
+    if not dry_run and updates:
+        with get_db_fn() as db:
+            for u in updates:
+                try:
+                    with db.begin_nested():   # SAVEPOINT — isolate one winner's failure
+                        _persist_fdr_result(db, u["id"], u["target_best_session"],
+                                            u["target_verdict_kind"], dry_run=False)
+                    persisted += 1
+                except Exception as e:
+                    failures += 1
+                    print(f"  🚨 bh-fdr persist anomaly winner {str(u['id'])[:8]}: {e}", flush=True)
+                    continue
+            try:
+                db.commit()
+            except Exception as e:
+                print(f"  🚨 CRITICAL: bh-fdr commit FAILED — {len(updates)} demotions in this "
+                      f"pass NOT persisted: {e}", flush=True)
+                raise
+    stats["persisted"] = persisted
+    stats["persist_failures"] = failures
+
+    if json_out:
+        print(json.dumps({"summary": stats}, default=str))
+    else:
+        print("=" * 80)
+        print(f"#625 BH-FDR finalizer — grid_version={grid_version}, q={q}"
+              f"{'  [DRY-RUN]' if dry_run else ''}")
+        print("  (run only AFTER a full re-score under this grid version completes — BH needs "
+              "the COMPLETE candidate family.)")
+        print(f"  family: {stats['family_size']} scored winners (a-priori; incl. baselines) | "
+              f"candidates (picked a window): {stats['candidates']}")
+        print(f"  BH kept (discovered): {stats['kept_discovered']}  "
+              f"demoted (fdr_rejected): {stats['demoted_fdr_rejected']}")
+        print(f"  non-GLOBEX before: {stats['non_globex_before']}  ->  "
+              f"after: {stats['non_globex_after']}")
+        print(f"  rows changed: {stats['rows_changed']}  persisted: {persisted}  "
+              f"persist_failures: {failures}")
+        print("RE-RANK RESEARCH ONLY — best_session/verdict_kind are not read by any live path.")
+        print("=" * 80)
+    return 1 if failures else 0
 
 
 def _load_winners(db, args, grid_version: int):
@@ -966,6 +1249,13 @@ def main() -> int:
                          "Safe only when ralph-engine is paused (free cores).")
     ap.add_argument("--dry-run", action="store_true", help="Compute but do NOT write the DB")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--bh-fdr", action="store_true",
+                    help="#625 finalizer: apply block-level Benjamini–Hochberg FDR at --fdr-q "
+                         "across the WHOLE candidate block (run AFTER a full re-score completes), "
+                         "demoting FDR-rejected discoveries to GLOBEX/fdr_rejected. Idempotent; "
+                         "ignores --winner-id / --strategy-id / --rescore.")
+    ap.add_argument("--fdr-q", type=float, default=0.05,
+                    help="BH-FDR target false-discovery rate for --bh-fdr. Default %(default)s.")
     args = ap.parse_args()
     if args.chunk_size < 1:
         ap.error("--chunk-size must be >= 1")
@@ -977,9 +1267,18 @@ def main() -> int:
         ap.error("--defer-backoff-*-days must be >= 0")
     if args.defer_backoff_cap_days < args.defer_backoff_base_days:
         ap.error("--defer-backoff-cap-days must be >= --defer-backoff-base-days")
+    if args.bh_fdr and not (0.0 < args.fdr_q <= 1.0):
+        ap.error("--fdr-q must be in (0.0, 1.0]")
 
     import edge_validate as ev  # type: ignore
     from src.live.session import SESSION_GRID_VERSION  # type: ignore
+
+    # #625 — the BH-FDR finalizer is a self-contained block pass (no backtests). Branch BEFORE
+    # the scoring setup so it never loads bars / forks workers.
+    if args.bh_fdr:
+        from src.database.connection import get_db as _get_db_bh  # type: ignore
+        return run_bh_fdr_pass(_get_db_bh, SESSION_GRID_VERSION, args.fdr_q,
+                               dry_run=args.dry_run, json_out=args.json)
 
     slippage_eta = ev._conservative_slippage_eta()
 
