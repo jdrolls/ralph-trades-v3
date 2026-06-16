@@ -1132,11 +1132,16 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
          JOIN sim_accounts sa ON sa.id = ls.sim_account_id
          LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
          WHERE ls.is_enabled = true
-           AND (
-                 jsonb_typeof(w.parameters->'sl_ticks') <> 'number'
-              OR f.min_sl_ticks IS NULL
-              OR (w.parameters->>'sl_ticks')::numeric < f.min_sl_ticks
-               )
+           AND CASE
+                 -- IS DISTINCT FROM (not <>) so a MISSING sl_ticks key (jsonb_typeof
+                 -- of SQL NULL is NULL, and NULL <> 'number' is NULL → row would slip
+                 -- through, a fail-OPEN) is flagged just like a non-number. The numeric
+                 -- cast lives only in the ELSE, reached only for a confirmed number, so
+                 -- a bad value can never throw and drop the whole gate.
+                 WHEN jsonb_typeof(w.parameters->'sl_ticks') IS DISTINCT FROM 'number' THEN true
+                 WHEN f.min_sl_ticks IS NULL THEN true
+                 ELSE (w.parameters->>'sl_ticks')::numeric < f.min_sl_ticks
+               END
          ORDER BY ls.id" 2>&1) || GATE14_PSQL_RC=$?
 
     if (( GATE14_PSQL_RC != 0 )); then

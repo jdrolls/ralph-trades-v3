@@ -330,6 +330,29 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
 
   const instrumentId = winner[0].instrument_id;
 
+  // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). This route
+  // enables a winner onto a (sim/live) seat directly, bypassing refresh_bench. A
+  // sub-floor stop on a fast instrument gets rejected by the broker as
+  // stop-through-market, leaving a naked position (#574), so block it here too.
+  // Fail-CLOSED: missing floor (instrument absent / pess NULL), a non-number sl_ticks,
+  // or sl_ticks < floor all refuse the enable. The CASE guards the numeric cast.
+  const floorRows = await sql<{ sl_ticks: number | null; floor: number | null }[]>`
+    SELECT (CASE WHEN jsonb_typeof(w.parameters->'sl_ticks') = 'number'
+                 THEN (w.parameters->>'sl_ticks')::numeric ELSE NULL END) AS sl_ticks,
+           f.min_sl_ticks AS floor
+    FROM winners w
+    LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
+    WHERE w.id = ${winnerId}
+  `;
+  const slTicks = floorRows[0]?.sl_ticks == null ? null : Number(floorRows[0].sl_ticks);
+  const slFloor = floorRows[0]?.floor == null ? null : Number(floorRows[0].floor);
+  if (slFloor === null || slTicks === null || slTicks < slFloor) {
+    const reason = slFloor === null ? 'unknown floor' : slTicks === null ? 'unknown sl_ticks' : 'below floor';
+    return c.json({
+      error: `Refused (#653): ${instrumentId} stop-loss ${slTicks ?? 'NULL'} ticks is sub-floor (${reason}; instrument floor ${slFloor ?? 'UNKNOWN'} ticks). A sub-floor stop risks broker stop-through-market rejection -> naked position. Re-parametrize the stop to >= the floor.`,
+    }, 422);
+  }
+
   // V4.0.4: Validate contract_size against instrument type
   if (contract_size < 1.0 && !HAS_MINI_INSTRUMENTS.has(instrumentId)) {
     return c.json({

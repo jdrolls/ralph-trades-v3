@@ -50,19 +50,47 @@ This shares the floor *math* with Gate D, not the *predicate* (#599/#636): Gate 
 window-scoped non-RTH gate reading per-session measured p95; this is the always-on RTH
 gate reading the per-instrument pessimistic slip.
 
-## Enforcement (three layers, all fail-closed)
+## Enforcement (every write path, all fail-closed)
 
-1. **`refresh_bench.ts` enroll** — `tryEnrollOne` (the authoritative choke point every
-   automated new-enrollment path routes through) does a fresh winner read + floor lookup
-   and withholds a sub-floor / unknown-floor winner (`sub_sl_floor` / `sl_floor_unknown` /
-   `sl_ticks_unknown`).
-2. **`refresh_bench.ts` promote** — `promoteVerifiedBenchRows` withholds a sub-floor
-   eligible row before calling `promote_live_strategy`, logged and recorded in the digest.
-3. **`live-trading-check.sh` Gate 14** — runtime canary CRITICALs any *enabled* seat (live
-   **or** bench) below its instrument floor; fail-closed on psql error.
+Every code path that puts a strategy onto the bench or live is gated. Fail-closed means an
+unknown floor (instrument absent / pess NULL), a non-number `sl_ticks`, or `sl_ticks <
+floor` all block (`sl_floor_unknown` / `sl_ticks_unknown` / `sub_sl_floor`).
 
-`--allow-sub-floor` is the explicit, loudly-logged operator override on the picker for a
-deliberate sub-floor deploy.
+**Bench-enroll paths (overridable with `--allow-sub-floor` — bench/sim is where a tight
+strategy may legitimately be forward-tested):**
+1. `refresh_bench.ts` `tryEnrollOne` — the authoritative choke point every *automated*
+   new-enrollment path (picker, coverage, rotate, auto-bump) routes through. Fresh winner
+   read, bypass-proof.
+2. `refresh_bench.ts` `enroll-verification-cohort` — manual cohort enroll.
+3. `refresh_bench.ts` `--re-enroll` (`reEnrollOne`) — manual retired-winner re-enroll.
+
+**Live paths (UNCONDITIONAL — a sub-floor stop on a *live* seat is the #574 hazard, never a
+casual override):**
+4. `refresh_bench.ts` `promoteVerifiedBenchRows` — withholds a sub-floor eligible row
+   before `promote_live_strategy`, recorded in the digest.
+5. `api/src/routes/live.ts` `POST /api/live/strategies/:winnerId/enable` — the manual /
+   FindStrategy deploy path; returns `422` on a sub-floor enable.
+
+**Runtime backstop:**
+6. `live-trading-check.sh` **Gate 14** — pre-market canary CRITICALs (exit 2, blocks the
+   trading day) any *enabled* seat (live **or** bench) below its instrument floor;
+   fail-closed on psql error. Uses `IS DISTINCT FROM 'number'` so a **missing** `sl_ticks`
+   key is flagged (not silently dropped), with the numeric cast in a CASE `ELSE` so a bad
+   value can never throw and drop the whole gate.
+
+### Why `promote_live_strategy()` (the DB function) is not itself gated
+
+The sl-floor predicate lives at the function's *authoritative caller* (`promoteVerifiedBenchRows`,
+the only production caller) and at the other live-writer (the API route), not inside the
+`promote_live_strategy()` PL/pgSQL body. Reasons: (a) the function is consumed by
+`integration_promote_autobump.test.ts` via the dora schema dump with `parameters='{}'`
+winners — an in-function gate would couple the function to the `instrument_sl_floor` view
+and break that test on the next fixture refresh; (b) the codebase's existing posture
+(`promote_source_contract.test`) is that **raw DML / direct function calls are explicit
+operator-superuser actions outside the automated gates**, with Gate 14 as the runtime
+backstop that CRITICALs any sub-floor seat however it was enabled. A future hardening could
+move enforcement into a single `live_strategies` trigger (the verification-guard pattern),
+but that is a larger blast-radius change for its own PR.
 
 ## Cohort audit (2026-06-16, read-only against prod)
 

@@ -31,6 +31,11 @@ describe('slFloorVerdict — fail-closed sl-floor predicate', () => {
     expect(slFloorVerdict(0, 4)).toEqual({ ok: false, reason: 'sub_sl_floor' });
   });
 
+  test('boundary: sl == floor passes, sl == floor-1 blocks (off-by-one witness)', () => {
+    expect(slFloorVerdict(10, 10)).toEqual({ ok: true });
+    expect(slFloorVerdict(9, 10)).toEqual({ ok: false, reason: 'sub_sl_floor' });
+  });
+
   test('unknown floor fails CLOSED (not allowed)', () => {
     expect(slFloorVerdict(20, null)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
     expect(slFloorVerdict(20, NaN)).toEqual({ ok: false, reason: 'sl_floor_unknown' });
@@ -64,6 +69,23 @@ describe('wiring — the floor guard is enforced on both deploy paths', () => {
     expect(body).toContain('WITHHELD sub-floor');
   });
 
+  test('enroll-verification-cohort and re-enroll (the manual enroll paths) are also gated', () => {
+    const cohort = src.slice(src.indexOf('async function runEnrollVerificationCohort'));
+    expect(cohort.slice(0, 6000)).toContain('checkSlFloor(sql, winnerId)');
+    const reEnroll = src.slice(src.indexOf('async function reEnrollOne'));
+    expect(reEnroll.slice(0, 2500)).toContain('checkSlFloor(sql, winnerId)');
+    // reEnrollOne receives the override flag.
+    expect(src).toContain('opts.allowRollTest, opts.allowSubFloor)');
+  });
+
+  test('promote withhold is UNCONDITIONAL (no --allow-sub-floor override on the live path)', () => {
+    const idx = src.indexOf('export async function promoteVerifiedBenchRows');
+    const body = src.slice(idx, idx + 6000);
+    // The promote withhold must NOT branch on allowSubFloor (sub-floor live is never casual).
+    const withheldBlock = body.slice(body.indexOf('checkSlFloor(sql, row.winner_id)'), body.indexOf('#599/#635 deploy-gate'));
+    expect(withheldBlock).not.toContain('opts.allowSubFloor');
+  });
+
   test('--allow-sub-floor override flag is parsed and defaults false', () => {
     expect(src).toContain("case '--allow-sub-floor':");
     expect(src).toContain('opts.allowSubFloor = true;');
@@ -73,6 +95,19 @@ describe('wiring — the floor guard is enforced on both deploy paths', () => {
   test('checkSlFloor reads the instrument_sl_floor view via a fresh winner read', () => {
     expect(src).toContain('instrument_sl_floor');
     expect(src).toContain("jsonb_typeof(w.parameters->'sl_ticks') = 'number'");
+  });
+
+  test('API enable route (live.ts) enforces the same fail-closed floor before INSERT', () => {
+    const api = readFileSync(join(import.meta.dir, '..', '..', 'api', 'src', 'routes', 'live.ts'), 'utf8');
+    const enableIdx = api.indexOf("/api/live/strategies/:winnerId/enable");
+    const body = api.slice(enableIdx, enableIdx + 8000);
+    expect(body).toContain('instrument_sl_floor');
+    expect(body).toContain('422');
+    // the floor check must sit BEFORE the INSERT INTO live_strategies
+    const floorAt = body.indexOf('instrument_sl_floor');
+    const insertAt = body.indexOf('INSERT INTO live_strategies');
+    expect(insertAt).toBeGreaterThan(-1);
+    expect(floorAt).toBeLessThan(insertAt);
   });
 });
 

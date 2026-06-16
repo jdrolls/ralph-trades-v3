@@ -2730,14 +2730,12 @@ async function tryEnrollOne(
   // sub-floor / unknown-floor winner would place a stop the broker rejects as
   // stop-through-market (#653/#574) — withhold unless the operator passes
   // --allow-sub-floor (logged loudly).
-  if (!opts.allowSubFloor) {
+  {
     const fl = await checkSlFloor(sql, cand.winner_id);
     if (!fl.ok) {
-      return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
-    }
-  } else {
-    const fl = await checkSlFloor(sql, cand.winner_id);
-    if (!fl.ok) {
+      if (!opts.allowSubFloor) {
+        return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
+      }
       console.warn(
         `⚠️  [#653] --allow-sub-floor OVERRIDE: enrolling winner ${cand.winner_id} on ${cand.instrument_id} ` +
         `despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
@@ -3031,6 +3029,21 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         summary.enrollments.push(res);
         process.stdout.write(`verification-cohort skip winner=${winnerId} reason=blown_within_30d\n`);
         continue;
+      }
+      // Issue #653 — per-instrument stop-loss floor (fail-closed). This manual cohort
+      // path INSERTs a bench seat without routing through tryEnrollOne, so the floor
+      // check is enforced here too. Overridable via --allow-sub-floor (bench/sim only).
+      {
+        const fl = await checkSlFloor(sql, winnerId);
+        if (!fl.ok) {
+          if (!opts.allowSubFloor) {
+            const res: EnrollmentResult = { firm, phase: 'eval', winner_id: winnerId, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: fl.reason };
+            summary.enrollments.push(res);
+            process.stdout.write(`verification-cohort skip winner=${winnerId} reason=${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'})\n`);
+            continue;
+          }
+          console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: verification-cohort enrolling winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+        }
       }
 
       const seat = seats[nextSeatIndex] ?? null;
@@ -3610,7 +3623,7 @@ export function pickDiversifiedCandidates(
  * Returns process exit code: 0 success, 3 refused (non-retired row exists or guards failed),
  * 5 internal error.
  */
-async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean): Promise<number> {
+async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRollTest: boolean, allowSubFloor: boolean): Promise<number> {
   // Step 1: refuse if a non-retired row exists for this winner_id.
   const live = await sql<{ id: number; status: string }[]>`
     SELECT id, status FROM forward_test_bench
@@ -3659,6 +3672,20 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
     return 3;
   }
   const instrumentId = wRow[0].instrument_id;
+
+  // Issue #653 — per-instrument stop-loss floor (fail-closed). --re-enroll INSERTs a
+  // bench seat without routing through tryEnrollOne, so the floor check is enforced
+  // here too. Overridable via --allow-sub-floor (bench/sim only).
+  {
+    const fl = await checkSlFloor(sql, winnerId);
+    if (!fl.ok) {
+      if (!allowSubFloor) {
+        process.stderr.write(`refresh_bench: --re-enroll refused — winner ${winnerId} ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}); re-parametrize the stop to >= the floor or pass --allow-sub-floor\n`);
+        return 3;
+      }
+      console.warn(`⚠️  [#653] --allow-sub-floor OVERRIDE: --re-enroll winner=${winnerId} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}).`);
+    }
+  }
 
   // Step 3: re-run guards.
   try {
@@ -4241,29 +4268,24 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
       // Issue #653 — per-instrument minimum stop-loss floor (fail-closed). A bench row
       // that edge-validated + execution-verified can still carry a sub-floor stop the
       // broker would reject as stop-through-market on a fast instrument (#653/#574).
-      // WITHHOLD promotion fail-closed (sub-floor / unknown-floor) unless the operator
-      // passes --allow-sub-floor (logged loudly). Fresh DB read, bypass-proof.
+      // WITHHOLD promotion UNCONDITIONALLY on sub-floor / unknown-floor — putting a
+      // sub-floor stop on a LIVE seat is never a casual override (the --allow-sub-floor
+      // escape hatch is enroll-only, i.e. bench/sim, never promote-to-live). Fresh DB
+      // read, bypass-proof.
       const fl = await checkSlFloor(sql, row.winner_id);
       if (!fl.ok) {
-        if (!opts.allowSubFloor) {
-          console.warn(
-            `[promote] WITHHELD sub-floor live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
-              `on ${row.instrument_id}: ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-              `Stop-through-market reject risk (#653). Re-parametrize the stop or pass --allow-sub-floor.`,
-          );
-          summary.promotions.push({
-            live_strategy_id: row.id,
-            winner_id: row.winner_id,
-            promoted: false,
-            reason: fl.reason ?? 'sub_sl_floor',
-          });
-          continue;
-        }
         console.warn(
-          `⚠️  [#653] --allow-sub-floor OVERRIDE: promoting live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
-            `on ${row.instrument_id} despite ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
-            `Stop-through-market reject risk accepted by operator.`,
+          `[promote] WITHHELD sub-floor live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
+            `on ${row.instrument_id}: ${fl.reason} (sl_ticks=${fl.slTicks ?? 'NULL'} floor=${fl.floor ?? 'UNKNOWN'}). ` +
+            `Stop-through-market reject risk (#653). Re-parametrize the stop to >= the floor before promoting.`,
         );
+        summary.promotions.push({
+          live_strategy_id: row.id,
+          winner_id: row.winner_id,
+          promoted: false,
+          reason: fl.reason ?? 'sub_sl_floor',
+        });
+        continue;
       }
       // #599/#635 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY unless a
       // passing Gate-C slippage record clears the slippage leg. The seat still promotes
@@ -5223,7 +5245,7 @@ async function main(): Promise<number> {
   if (opts.reEnrollWinnerId) {
     const sql = await makeClient();
     try {
-      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest);
+      const exitCode = await reEnrollOne(sql, opts.reEnrollWinnerId, opts.dryRun, opts.allowRollTest, opts.allowSubFloor);
       return exitCode;
     } finally {
       try { await sql.end({ timeout: 5 }); } catch { /* ignore */ }
