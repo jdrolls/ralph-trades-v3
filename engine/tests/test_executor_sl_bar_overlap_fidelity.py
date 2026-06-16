@@ -54,7 +54,7 @@ def _make_executor_for_overlap() -> StrategyExecutor:
     ex._execute_tradovate = AsyncMock(
         return_value=SimpleNamespace(status="Filled", error=None, order_id=0)
     )
-    ex._check_bulenox_news_lockout = MagicMock(return_value=None)
+    ex._check_firm_news_lockout = MagicMock(return_value=None)
     ex._save_strategy_state = MagicMock(return_value=None)
     ex._record_order = MagicMock(return_value=0)
     ex._fast_poll_after_send = AsyncMock(return_value=None)

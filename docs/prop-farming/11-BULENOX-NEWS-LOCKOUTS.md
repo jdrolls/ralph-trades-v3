@@ -1,5 +1,10 @@
 # Bulenox News Lockout — Calendar, Policy, and Operations
 
+> **Generalized (#599):** the calendar and executor gate are now firm-keyed
+> (`firm_news_calendar._NEWS_ENFORCED_FIRMS`, `executor._check_firm_news_lockout`).
+> Only `bulenox` is enrolled today (behavior unchanged); see
+> [14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md) Gate B.
+
 **Status:** ACTIVE as of V4.1.33 (2026-05-06).
 **Owner:** algorithmic-execution.
 **Issue:** [#186](https://github.com/jdrolls/ralph-trades-v3/issues/186).

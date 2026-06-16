@@ -52,21 +52,21 @@ def test_no_followers_returns_none(executor: StrategyExecutor) -> None:
     """Sim-only strategy must not be suppressed even inside lockout window."""
     strategy = _strat(follower_firms=(), follower_accounts=())
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, inside) is None
+    assert executor._check_firm_news_lockout(strategy, inside) is None
 
 
 def test_non_bulenox_follower_returns_none(executor: StrategyExecutor) -> None:
     """Follower on a non-Bulenox firm must NOT trigger suppression (ISC-10 anti)."""
     strategy = _strat(follower_firms=("apex",), follower_accounts=("APEX-1",))
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, inside) is None
+    assert executor._check_firm_news_lockout(strategy, inside) is None
 
 
 def test_tradeify_follower_returns_none(executor: StrategyExecutor) -> None:
     """Tradeify follower in lockout window must NOT be suppressed."""
     strategy = _strat(follower_firms=("tradeify",), follower_accounts=("TDFY-1",))
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, inside) is None
+    assert executor._check_firm_news_lockout(strategy, inside) is None
 
 
 def test_bulenox_follower_outside_window_returns_none(
@@ -75,7 +75,7 @@ def test_bulenox_follower_outside_window_returns_none(
     """Bulenox follower OUTSIDE lockout window must not be suppressed."""
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     outside = datetime(2026, 5, 6, 16, 0, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, outside) is None
+    assert executor._check_firm_news_lockout(strategy, outside) is None
 
 
 def test_bulenox_follower_inside_fomc_returns_event_name(
@@ -84,7 +84,7 @@ def test_bulenox_follower_inside_fomc_returns_event_name(
     """Bulenox follower inside FOMC window — gate returns FOMC event name."""
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    reason = executor._check_bulenox_news_lockout(strategy, inside)
+    reason = executor._check_firm_news_lockout(strategy, inside)
     assert reason is not None
     assert "FOMC" in reason
 
@@ -93,7 +93,7 @@ def test_bulenox_inside_cpi_returns_event_name(executor: StrategyExecutor) -> No
     """Bulenox follower inside CPI window — gate returns CPI event name."""
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     inside = datetime(2026, 5, 14, 8, 32, tzinfo=ET).astimezone(UTC)
-    reason = executor._check_bulenox_news_lockout(strategy, inside)
+    reason = executor._check_firm_news_lockout(strategy, inside)
     assert reason is not None
     assert "CPI" in reason
 
@@ -102,7 +102,7 @@ def test_bulenox_inside_nfp_returns_event_name(executor: StrategyExecutor) -> No
     """Bulenox follower inside NFP window — gate returns NFP event name."""
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     inside = datetime(2026, 5, 1, 8, 30, tzinfo=ET).astimezone(UTC)
-    reason = executor._check_bulenox_news_lockout(strategy, inside)
+    reason = executor._check_firm_news_lockout(strategy, inside)
     assert reason is not None
     assert "NFP" in reason
 
@@ -115,7 +115,7 @@ def test_naive_datetime_handled_as_utc(executor: StrategyExecutor) -> None:
         .astimezone(UTC)
         .replace(tzinfo=None)
     )
-    reason = executor._check_bulenox_news_lockout(strategy, inside_utc_naive)
+    reason = executor._check_firm_news_lockout(strategy, inside_utc_naive)
     assert reason is not None
 
 
@@ -126,7 +126,7 @@ def test_mixed_firms_with_bulenox_suppresses(executor: StrategyExecutor) -> None
         follower_accounts=("APEX-1", "BX-1", "TDFY-1"),
     )
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    reason = executor._check_bulenox_news_lockout(strategy, inside)
+    reason = executor._check_firm_news_lockout(strategy, inside)
     assert reason is not None
 
 
@@ -134,7 +134,7 @@ def test_apex_only_not_suppressed_during_fomc(executor: StrategyExecutor) -> Non
     """ISC-21 anti: pure-Apex strategy is unaffected by Bulenox calendar."""
     strategy = _strat(follower_firms=("apex",), follower_accounts=("APEX-1",))
     inside = datetime(2026, 5, 6, 14, 30, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, inside) is None
+    assert executor._check_firm_news_lockout(strategy, inside) is None
 
 
 def test_just_outside_fomc_window_lower_bound(
@@ -143,4 +143,4 @@ def test_just_outside_fomc_window_lower_bound(
     """1 sec before lockout_start must NOT suppress — fence-post check."""
     strategy = _strat(follower_firms=("bulenox",), follower_accounts=("BX-1",))
     just_before = datetime(2026, 5, 6, 14, 14, 59, tzinfo=ET).astimezone(UTC)
-    assert executor._check_bulenox_news_lockout(strategy, just_before) is None
+    assert executor._check_firm_news_lockout(strategy, just_before) is None

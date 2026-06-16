@@ -1,5 +1,10 @@
 # Firm Risk Gate — Design Doc (REAL MONEY GATE)
 
+> **Related (#599):** non-RTH funded deployment adds per-firm overnight-legality
+> + EOD-trail flat-deadline rules (`FirmConfig.overnight_holds_allowed` /
+> `mandatory_flat_time`) on top of this risk gate. See
+> [14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md) Gate A.
+
 **Issue:** [#247](https://github.com/jdrolls/ralph-trades-v3/issues/247) (spun off from [#240 Part C](https://github.com/jdrolls/ralph-trades-v3/issues/240), deferred from PR [#244](https://github.com/jdrolls/ralph-trades-v3/pull/244))
 **Date:** 2026-05-14
 **Status:** DESIGN — awaiting explicit user approval before any engine code lands.

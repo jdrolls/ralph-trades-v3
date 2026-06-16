@@ -412,7 +412,7 @@ class LiveStrategy:
     # V4.1.33 (issue #186): Distinct prop-firm names attached to follower
     # accounts (e.g., ['bulenox', 'mffu']). Empty list means sim-only
     # strategy with no real-money follower. Used by the news-lockout gate
-    # in _check_bulenox_news_lockout to decide whether to suppress entries.
+    # in _check_firm_news_lockout to decide whether to suppress entries.
     follower_firms: list[str] = field(default_factory=list)
 
     # V4.1.44 (issue #313): Per-strategy entry-timing A/B flag.
@@ -2103,17 +2103,16 @@ class StrategyExecutor:
                 )
                 # V4.1.43: no return — control falls through to broker dispatch below.
 
-        # V4.1.33 (issue #186): Bulenox news-lockout pre-trade gate.
-        # Bulenox firm-side admin auto-locks eval/PA accounts during high-impact
-        # news (FOMC, CPI, NFP, ECB, Treasury refunding) and silently rejects
-        # orders. Suppress BEFORE the broker call when any follower is on
-        # Bulenox AND now() is in a known lockout window. Fail-CLOSED.
+        # V4.1.33 / #599: Firm news-lockout pre-trade gate.
+        # Enrolled firm-side admin lockouts can silently reject orders during
+        # high-impact news. Suppress BEFORE the broker call when any follower's
+        # firm has an active known lockout window. Fail-CLOSED.
         from datetime import timezone as _timezone
         _now_utc = datetime.now(_timezone.utc)
-        suppression_event = self._check_bulenox_news_lockout(strategy, _now_utc)
+        suppression_event = self._check_firm_news_lockout(strategy, _now_utc)
         if suppression_event is not None:
             log.warning(
-                "bulenox_news_lockout_suppressed strategy_id=%d follower=%s window=%s",
+                "firm_news_lockout_suppressed strategy_id=%d follower=%s window=%s",
                 strategy.id,
                 ",".join(strategy.follower_accounts) or "<unknown>",
                 suppression_event,
@@ -2233,20 +2232,19 @@ class StrategyExecutor:
             sent_time=sent_time, entry_price=entry_price,
         )
 
-    def _check_bulenox_news_lockout(
+    def _check_firm_news_lockout(
         self, strategy: "LiveStrategy", now_utc: datetime,
     ) -> Optional[str]:
-        """V4.1.33 (issue #186): Pre-trade Bulenox news-lockout gate.
+        """V4.1.33 / #599: Pre-trade per-firm news-lockout gate.
 
-        Returns the event name string if the trade should be suppressed
-        because:
-          - the strategy has a Bulenox follower, AND
-          - now_utc falls inside a known Bulenox news-lockout window.
-        Otherwise returns None and the caller proceeds to the broker.
+        Returns "firm:event_name" if the trade should be suppressed because
+        a follower firm has an active configured news-lockout window. The
+        first matching follower firm wins. Otherwise returns None and the
+        caller proceeds to the broker.
 
-        Anti-criteria (ISC-10):
-          - Never suppress when there is no Bulenox follower (sim-only).
-          - Never suppress non-Bulenox strategies.
+        Anti-criteria:
+          - Never suppress when there is no real-money follower.
+          - Never suppress a firm with no registered calendar windows.
 
         Naive datetimes are treated as UTC for caller convenience; the
         underlying calendar requires tz-aware UTC for the comparison.
@@ -2254,17 +2252,11 @@ class StrategyExecutor:
         Fail-CLOSED contract: any unexpected exception inside the gate
         (calendar import failure, tz library oddity, follower_firms parse
         error) returns the sentinel string ``"unknown_calendar_error"`` so
-        the caller suppresses the trade rather than placing it. The gate
-        is unit-tested for the happy path; this guard is the production
-        backstop for paths the tests can't anticipate.
+        the caller suppresses the trade rather than placing it. The gate is
+        unit-tested for the happy path; this guard is the production backstop
+        for paths the tests can't anticipate.
         """
-        # Anti-criterion guard: non-Bulenox strategies must NOT be affected
-        # by calendar import or lookup failures. These early-returns run
-        # BEFORE the import so an unrelated calendar issue cannot stop
-        # Apex/Tradeify/MFFU/Lucid sims from trading.
         if not strategy.follower_firms:
-            return None
-        if "bulenox" not in strategy.follower_firms:
             return None
 
         try:
@@ -2272,18 +2264,18 @@ class StrategyExecutor:
 
             if now_utc.tzinfo is None:
                 now_utc = now_utc.replace(tzinfo=ZoneInfo("UTC"))
-            window = get_active_window("bulenox", now_utc)
-            if window is None:
-                return None
-            return window.event_name
+            for firm in strategy.follower_firms:
+                window = get_active_window(firm, now_utc)
+                if window is not None:
+                    return f"{firm}:{window.event_name}"
+            return None
         except Exception as e:
-            # Fail-CLOSED for Bulenox followers only — never let an internal
-            # error allow a Bulenox trade through during what might be a
-            # real lockout window. The caller logs and records this as a
-            # suppression with event_name = "unknown_calendar_error" so
-            # the operator can diagnose post-hoc.
+            # Fail-CLOSED for follower strategies — never let an internal
+            # error allow a real-money trade through during what might be a
+            # lockout window. The caller records event_name =
+            # "unknown_calendar_error" so the operator can diagnose post-hoc.
             log.error(
-                "bulenox_news_lockout_gate_internal_error strategy_id=%d err=%s",
+                "firm_news_lockout_gate_internal_error strategy_id=%d err=%s",
                 getattr(strategy, "id", -1), repr(e), exc_info=True,
             )
             return "unknown_calendar_error"
