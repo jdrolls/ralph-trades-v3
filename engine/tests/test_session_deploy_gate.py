@@ -18,6 +18,7 @@ sys.modules[_SPEC.name] = GATE
 _SPEC.loader.exec_module(GATE)
 evaluate_legality = GATE.evaluate_legality
 evaluate_nonrth_deploy_gate = GATE.evaluate_nonrth_deploy_gate
+evaluate_tight_stop_floor = GATE.evaluate_tight_stop_floor
 is_rth_only = GATE.is_rth_only
 SlippageRecord = GATE.SlippageRecord
 validate_mandatory_flat_time = GATE.validate_mandatory_flat_time
@@ -231,15 +232,121 @@ def test_nonrth_deploy_gate_blocks_failing_slippage_record() -> None:
 
 
 def test_nonrth_deploy_gate_allows_when_all_gates_pass() -> None:
+    # `all_gates_pass` now also requires Gate D inputs: a stop comfortably above the
+    # tight-stop floor (K=2, p95=2, spread=1 -> floor=6; sl_ticks=20 clears it).
     result = evaluate_nonrth_deploy_gate(
         "OVERLAP",
         "firm",
         session_edge_validated=True,
-        slippage_record=SimpleNamespace(passing=True),
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=2.0),
+        sl_ticks=20.0,
         firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
     )
     assert result.allowed is True
     assert result.reason == "all_gates_pass"
+
+
+# --- Gate D (#636) — window-scoped tight-stop floor ----------------------------
+
+def test_nonrth_deploy_gate_blocks_tight_stop_in_thin_window() -> None:
+    # A 4-tick stop in a thin window whose P95 entry slip is 3 ticks: floor =
+    # 2 * (3 + 1 spread) = 8; sl_ticks=4 <= 8 -> rejected, even though every prior
+    # gate (legality + passing slippage record) is satisfied.
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=3.0),
+        sl_ticks=4.0,
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
+def test_nonrth_deploy_gate_allows_stop_comfortably_above_floor() -> None:
+    # Same thin window (P95=3, spread=1, floor=8) but a 30-tick stop clears it.
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=3.0),
+        sl_ticks=30.0,
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is True
+    assert result.reason == "all_gates_pass"
+
+
+def test_nonrth_deploy_gate_failcloses_when_sl_ticks_missing() -> None:
+    # No stop width supplied -> cannot floor-check -> fail-closed at Gate D.
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=3.0),
+        sl_ticks=None,
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is False
+    assert result.reason == "no_tight_stop_stats"
+
+
+def test_nonrth_deploy_gate_failcloses_when_p95_slip_missing() -> None:
+    # A passing record with no in-window P95 slip stat -> fail-closed at Gate D
+    # (a passing Gate C record always carries p95, but the gate must not assume it).
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True),  # no p95_ticks
+        sl_ticks=20.0,
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is False
+    assert result.reason == "no_tight_stop_stats"
+
+
+def test_tight_stop_floor_clamps_k_to_at_least_two() -> None:
+    # A misconfigured K<2 must NOT weaken the floor below the K=2 safety floor.
+    # p95=3, spread=1 -> the K>=2 floor is 8; a 7-tick stop must still be rejected
+    # even though caller passed K=1 (which would give floor=4, a false pass).
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0),
+        7.0,
+        tight_stop_k=1.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+
+
+def test_tight_stop_floor_reads_measured_spread_when_present() -> None:
+    # If a future Gate C publishes spread_ticks, the gate uses it instead of the
+    # 1-tick default. p95=3, spread=5, K=2 -> floor=16; a 12-tick stop is rejected.
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0, spread_ticks=5.0),
+        12.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
+    # Same stop passes under the default 1-tick spread (floor=8).
+    passes = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=3.0),
+        12.0,
+    )
+    assert passes.allowed is True
+    assert passes.reason == "tight_stop_ok"
+
+
+def test_tight_stop_floor_boundary_is_inclusive_reject() -> None:
+    # sl_ticks exactly equal to the floor is rejected (issue: reject when sl <= K*...).
+    # p95=2, spread=1, K=2 -> floor=6; sl_ticks=6 -> rejected.
+    result = evaluate_tight_stop_floor(
+        SimpleNamespace(passing=True, p95_ticks=2.0),
+        6.0,
+    )
+    assert result.allowed is False
+    assert result.reason == "tight_stop_below_floor"
 
 
 # --- Gate C (#635) type-design carry-overs -------------------------------------

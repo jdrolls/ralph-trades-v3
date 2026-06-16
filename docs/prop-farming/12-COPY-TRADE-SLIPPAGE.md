@@ -147,6 +147,14 @@ Note: the issue named a `signal_emit` table; none exists (journalctl marker only
 these durable rejection/instant-stop sources stand in. See
 [14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md) → "Gate C".
 
+**Tight-stop floor (Gate D, #636).** Floor 1 above (`sl_ticks ≥ 2 × median`) is calibrated
+to silver's ~35-tick median and is too loose for the 4–8-tick stops common in thin non-RTH
+hours. For NON-RTH deploys a stricter, window-scoped tight-stop floor applies on top:
+`sl_ticks > K × (in-window **P95** entry slip + spread)`, K ≥ 2, using Gate C's per-window
+`p95_ticks` (NOT the all-hours floor). Spread is not a measured series, so a conservative
+1-tick structural minimum stands in. See
+[14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md) → "Gate D".
+
 ## Related
 
 - Issue [#196](https://github.com/jdrolls/ralph-trades-v3/issues/196) — original report

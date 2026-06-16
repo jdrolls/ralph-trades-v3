@@ -34,6 +34,10 @@ DeployReason = Literal[
     "all_gates_pass",
     "no_session_edge_validated",
     "no_session_slippage_record",
+    # Gate D (#636) — window-scoped tight-stop floor.
+    "no_tight_stop_stats",
+    "tight_stop_below_floor",
+    "tight_stop_ok",
     # legality reasons propagate through the deploy gate verbatim
     "unknown_firm",
     "unknown_session",
@@ -43,6 +47,20 @@ DeployReason = Literal[
     "window_crosses_flat_deadline",
 ]
 
+# Gate D default tight-stop multiplier. The issue (#636, adversarial #13) requires K >= 2:
+# a single adverse tick on a 4-8-tick thin-hour stop is ~25% premature-stop probability, so
+# the stop must clear at least 2x the adverse-execution proxy. Clamped up at call time so a
+# misconfigured caller can never WEAKEN the gate below the K>=2 safety floor.
+DEFAULT_TIGHT_STOP_K = 2.0
+
+# Gate C measures cross-broker ENTRY slip (`p95_ticks`) but does NOT measure bid-ask spread
+# (verified against scripts/session_slippage_record.py + session_slippage_check.py — there is
+# no spread series anywhere). The issue's "+ spread ticks" term is honored with a conservative
+# constant: 1 tick is the STRUCTURAL MINIMUM spread (no market is tighter than one tick), so it
+# can only ADD to the floor (fail-closed-leaning). If a future Gate C measures per-window spread
+# and publishes `spread_ticks` on the record, the gate reads it automatically (getattr below).
+DEFAULT_SPREAD_TICKS = 1.0
+
 
 @runtime_checkable
 class SlippageRecord(Protocol):
@@ -50,10 +68,24 @@ class SlippageRecord(Protocol):
 
     The producer (`scripts/session_slippage_record.py`) measures survivorship-aware,
     ET-hour-stratified per-session slippage and persists a `session_slippage_records`
-    row. The ONLY field the gate requires is `passing`; a record exists for a (seat,
-    window) only once a terminal PASS/FAIL verdict with >=30 in-window samples is
-    measured (n<30 / no data -> no record -> the gate stays fail-closed). The extra
-    fields are published so consumers can surface why a record passed/failed.
+    row. `passing` is the legality/slippage-record gate's only requirement; a record
+    exists for a (seat, window) only once a terminal PASS/FAIL verdict with >=30
+    in-window samples is measured (n<30 / no data -> no record -> the gate stays
+    fail-closed).
+
+    `passing` is the ONLY structural member (kept minimal so `runtime_checkable`
+    isinstance stays a pure `passing` check). Gate D (#636) additionally reads, via
+    defensive getattr (never widening the Protocol):
+
+      * `p95_ticks`   — in-window P95 cross-broker ENTRY slip (ticks); the
+        adverse-execution proxy Gate D floors a tight stop against. The Gate C
+        `SessionSlippageRecord` already publishes it; a passing record always carries
+        a non-None value (a PASS needs >=30 pairs, so a P95 exists). Gate D
+        fail-closes when it is absent/None.
+      * `spread_ticks` — NOT measured by Gate C today (no spread series exists), so it
+        is absent on current records; Gate D substitutes a conservative constant. Read
+        defensively so a future Gate C spread measurement is consumed without a
+        contract change.
     """
 
     @property
@@ -182,15 +214,67 @@ def evaluate_legality(
     return LegalityResult(True, "legal")
 
 
+def evaluate_tight_stop_floor(
+    slippage_record: Optional[SlippageRecord],
+    sl_ticks: Optional[float],
+    *,
+    tight_stop_k: float = DEFAULT_TIGHT_STOP_K,
+    default_spread_ticks: float = DEFAULT_SPREAD_TICKS,
+) -> DeployGateResult:
+    """Gate D (#636) — window-scoped tight-stop floor.
+
+    Doc-12 slippage floors were calibrated to silver's ~35-tick median, NOT the 4-8-tick
+    stops common in thin non-RTH hours where one adverse tick is ~25% premature-stop
+    probability. This gate rejects a non-RTH deploy whose stop is too tight to survive the
+    window's OWN measured adverse execution:
+
+        reject when  sl_ticks <= K * (in_window_p95_entry_slip + spread_ticks)
+
+    with K >= 2 (clamped up, so a misconfigured caller can never weaken it below the
+    safety floor). The P95 entry-slip input is Gate C's per-session, ET-hour-stratified
+    measurement (`record.p95_ticks`) — NOT the all-hours silver floor. `spread_ticks` is
+    read from the record when a future Gate C measures it, else a conservative 1-tick
+    structural-minimum constant (Gate C measures no spread series today).
+
+    Fail-closed: a missing stop width OR missing in-window P95 slip -> blocked
+    (`no_tight_stop_stats`). Pass -> `tight_stop_ok`.
+    """
+    # K >= 2 is a hard safety floor; a smaller caller value is clamped UP, never honored.
+    k = max(DEFAULT_TIGHT_STOP_K, float(tight_stop_k))
+
+    p95_slip = getattr(slippage_record, "p95_ticks", None)
+    if sl_ticks is None or p95_slip is None:
+        # Fail-closed: cannot certify a tight stop without the window's own P95 slip.
+        return DeployGateResult(False, "no_tight_stop_stats")
+
+    measured_spread = getattr(slippage_record, "spread_ticks", None)
+    spread = float(measured_spread) if measured_spread is not None else float(default_spread_ticks)
+
+    floor = k * (float(p95_slip) + spread)
+    if float(sl_ticks) <= floor:
+        return DeployGateResult(False, "tight_stop_below_floor")
+    return DeployGateResult(True, "tight_stop_ok")
+
+
 def evaluate_nonrth_deploy_gate(
     best_session: Optional[str],
     firm_name: str,
     *,
     session_edge_validated: bool,
     slippage_record: Optional[SlippageRecord] = None,
+    sl_ticks: Optional[float] = None,
+    tight_stop_k: float = DEFAULT_TIGHT_STOP_K,
+    default_spread_ticks: float = DEFAULT_SPREAD_TICKS,
     firm_config_lookup: Optional[Callable[[str], Optional[Any]]] = None,
 ) -> DeployGateResult:
-    """Evaluate all currently available non-RTH deploy gates."""
+    """Evaluate all currently available non-RTH deploy gates.
+
+    Gate order (each fail-closed): RTH short-circuit -> session edge-validated ->
+    legality (firm rules) -> slippage record passing (Gate C) -> tight-stop floor
+    (Gate D, #636). `all_gates_pass` now also requires a stop that clears the window's
+    tight-stop floor, so a non-RTH caller MUST supply `sl_ticks` and a record carrying
+    `p95_ticks`; omitting them fail-closes at Gate D (`no_tight_stop_stats`).
+    """
     if is_rth_only(best_session):
         return DeployGateResult(True, "rth_only")
 
@@ -207,5 +291,14 @@ def evaluate_nonrth_deploy_gate(
 
     if slippage_record is None or not getattr(slippage_record, "passing", False):
         return DeployGateResult(False, "no_session_slippage_record")
+
+    tight_stop = evaluate_tight_stop_floor(
+        slippage_record,
+        sl_ticks,
+        tight_stop_k=tight_stop_k,
+        default_spread_ticks=default_spread_ticks,
+    )
+    if not tight_stop.allowed:
+        return DeployGateResult(False, tight_stop.reason)
 
     return DeployGateResult(True, "all_gates_pass")
