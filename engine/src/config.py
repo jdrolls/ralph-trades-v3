@@ -264,6 +264,16 @@ class Settings(BaseSettings):
     # dispatch path (preserved verbatim) if a regression is suspected.
     ralph_live_concurrent_dispatch: bool = Field(default=True)
 
+    # #654: event-driven fill detection — poll nt_executions (DB) at 200ms
+    # intervals WITHIN the CT REST delay windows so the executor can detect fills
+    # in ~200ms (via the NT→dora:8900→nt_executions push path) instead of waiting
+    # for the T+1/T+3/T+5s CrossTrade REST poll. When DB finds the fill first,
+    # the CT REST call for that window is skipped (saving rate budget). CT REST
+    # remains the fallback if DB doesn't see the fill within the window.
+    # Default True — the DB path is additive and fail-safe (never blocks a fill).
+    # Set False to revert to CT-REST-only polling (legacy behaviour).
+    ralph_event_driven_fills: bool = Field(default=True)
+
     # V4.1.28 (issue #102): Auto-flatten copy-trade follower when sim is flat
     # but follower still holds a position (= no protective order). Default OFF
     # — first deploy ships alert-only; flip after one observed real divergence

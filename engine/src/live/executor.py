@@ -5774,36 +5774,133 @@ class StrategyExecutor:
             strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
-        """V4.1.15: Aggressive post-send polling for CrossTrade fill detection.
+        """V4.1.15 + #654: Dual-path fill detection after a CrossTrade bracket send.
 
-        The regular _check_fills_crosstrade loop runs every 5s. A tight-SL trade
-        can open and close entirely inside that window (e.g., 2026-04-21 s54
-        Tradeify-1: entry and SL-out in 5 seconds, both events missed). This
-        task fires at T+1.0, T+2.5, T+4.0 after bracket_order_sent for a SINGLE
-        pending order. First match claims the entry and records the fill.
+        **Path 1 — event-driven DB (NEW, #654):** polls `nt_executions` every
+        200 ms WITHIN each CT REST delay window. The NT→dora:8900→nt_executions
+        push pipeline (RalphFillsExporter.cs + nt-webhook/server.py) delivers
+        fills in ~ms of actual NT execution, so DB detection typically fires at
+        T+200 ms vs T+1000 ms for the first CrossTrade REST check. When DB wins,
+        the CT REST call for that window is skipped entirely (saves rate budget —
+        gotcha #91). Enabled by `ralph_event_driven_fills=True` (default).
 
-        The main poll's exit-detection path will subsequently see
-        current_position != 0 and close the position once CT shows flat.
+        **Path 2 — CT REST fallback (existing):** fires at T+1, T+3, T+5 s via
+        `ct_trader.get_positions()`. Always runs when DB doesn't detect within the
+        window (e.g. nt-webhook is lagged / no NT fill yet).
+
+        Both paths produce `fast_poll_entry_fill_detected` log lines with:
+          detect_method=db|ct_rest  — which path won
+          detect_lag_s              — seconds from placed_at to detection
+          db_poll_count             — how many 200 ms DB checks were made
+        This quantifies the detection-lag delta (#654 AC-3).
+
+        The regular `_check_fills_crosstrade` loop runs every 5 s. A tight-SL
+        trade can open and close entirely inside that window (e.g., 2026-04-21
+        s54 Tradeify-1: entry and SL-out in 5 seconds, both events missed).
+        First match claims the entry and records the fill.
         """
         strategy = pending.get("strategy")
         if not strategy:
             return
         instrument = pending.get("instrument", strategy.instrument_id)
         base_symbol = instrument.replace(".v.0", "")
-        # #409: instrument fill-detection lag. `filled_at` is stamped at the
-        # moment THIS poll detects the fill (NOW()), so the gap between the
-        # order's placed_at and detection is poll-detection lag, NOT broker
-        # execution time. Logging it makes the ~3.5s round-trip decomposable in
-        # production: how much is "Ralph didn't look yet" vs real execution.
+        account = strategy.broker_account_name
+        action = pending.get("action", "")
+
+        # #409: detection lag — cuttable component of the round-trip.
         _fp_start = _time_mod.monotonic()
         _fp_tick = 0
+        _db_poll_count = 0
+
+        # #654: load flag once, fail-safe to True (DB path is additive / never blocks).
+        try:
+            from src.config import get_settings as _gs
+            _use_db_poll = _gs().ralph_event_driven_fills
+        except Exception:  # noqa: BLE001
+            _use_db_poll = True
+
+        _DB_POLL_INTERVAL_S = 0.2  # 200 ms — cheap local query, zero CT rate-budget cost
+
         for delay in (1.0, 2.0, 2.0):  # V4.1.18: T+1, T+3, T+5 (was T+1, T+2.5, T+4)
-            await asyncio.sleep(delay)
+            # ------------------------------------------------------------------
+            # #654 DB POLL PHASE — interleave 200 ms DB checks within each delay
+            # ------------------------------------------------------------------
+            if _use_db_poll:
+                _db_elapsed = 0.0
+                while _db_elapsed < delay:
+                    if pending not in self._pending_orders:
+                        return  # resolved elsewhere
+                    _sleep_for = min(_DB_POLL_INTERVAL_S, delay - _db_elapsed)
+                    await asyncio.sleep(_sleep_for)
+                    _db_elapsed += _sleep_for
+                    _db_poll_count += 1
+
+                    # Reuse the existing price lookup — same query, same window.
+                    db_fill_price = self._lookup_broker_entry_fill_price(
+                        account, base_symbol, action, pending["placed_at"]
+                    )
+                    if db_fill_price <= 0:
+                        continue
+
+                    # DB detected the fill — claim + book immediately.
+                    book_price, fill_source = self._resolve_entry_fill_price(
+                        strategy, db_fill_price, instrument, account, action, pending["placed_at"],
+                    )
+                    try:
+                        self._pending_orders.remove(pending)
+                    except ValueError:
+                        return  # claimed by a concurrent path
+                    _detect_elapsed = _time_mod.monotonic() - _fp_start
+                    try:
+                        _lag_from_placed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
+                    except Exception:  # noqa: BLE001
+                        _lag_from_placed = -1.0
+                    log.info(
+                        "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
+                        "detect_lag_s=%.3f poll_tick=%d lag_from_placed_s=%.2f source=%s "
+                        "detect_method=db db_poll_count=%d",
+                        strategy.id, instrument, book_price,
+                        _detect_elapsed, _fp_tick + 1, _lag_from_placed, fill_source,
+                        _db_poll_count,
+                    )
+                    try:
+                        _bft = self._lookup_broker_fill_time(
+                            account, base_symbol, action, pending["placed_at"],
+                        )
+                        self._update_order_fill(
+                            pending["order_db_id"], fill_price=book_price,
+                            quantity=pending["quantity"], fill_timestamp=_bft,
+                        )
+                        self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
+                        self._create_position(strategy, pending, book_price)
+                        await self._try_save_bracket_order_ids(strategy, account)
+                        self._consecutive_failures[strategy.id] = 0
+                        if fill_source == "ct_suspect":
+                            await self._notify_suspect_fill_booked(strategy, instrument, book_price)
+                        # #654: bracket-atomicity probe — fire-and-forget.
+                        asyncio.create_task(
+                            self._measure_bracket_atomicity(account, base_symbol, pending["placed_at"])
+                        )
+                    except Exception as e:
+                        log.error(
+                            "fast_poll_record_error: strategy_id=%d error=%s",
+                            strategy.id, str(e), exc_info=True,
+                        )
+                    if strategy.follower_accounts:
+                        asyncio.create_task(self._post_bracket_follower_check(strategy))
+                    return
+            else:
+                # DB polling disabled — sleep the full CT REST delay unchanged.
+                await asyncio.sleep(delay)
+
+            # ------------------------------------------------------------------
+            # CT REST FALLBACK — fires if DB didn't detect within the delay window
+            # ------------------------------------------------------------------
             _fp_tick += 1
             if pending not in self._pending_orders:
                 return  # resolved by regular poll or earlier fast-poll tick
             try:
-                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+                ct_positions = await self.ct_trader.get_positions(account)
             except Exception as e:
                 log.debug("fast_poll_positions_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
@@ -5816,20 +5913,15 @@ class StrategyExecutor:
                         break
             if fill_price <= 0:
                 continue
-            # #461: resolve the price to BOOK — prefer the real traded-contract
-            # fill over CT avg_price / .v.0 mark. Never leaves the order pending
-            # (a detected CT fill is a REAL position and must be exit-managed).
+            # #461: resolve to BOOK — prefer the real traded-contract fill price.
             book_price, fill_source = self._resolve_entry_fill_price(
-                strategy, fill_price, instrument, strategy.broker_account_name,
-                pending.get("action", ""), pending["placed_at"],
+                strategy, fill_price, instrument, account, action, pending["placed_at"],
             )
-            # Claim the pending before DB writes so regular poll skips it
+            # Claim before DB writes so the regular poll skips it.
             try:
                 self._pending_orders.remove(pending)
             except ValueError:
                 return
-            # #409: detection lag = poll tick that caught it + seconds since the
-            # order was placed. This is the cuttable component of the round-trip.
             _detect_elapsed = _time_mod.monotonic() - _fp_start
             try:
                 _lag_from_placed = (datetime.utcnow() - pending["placed_at"]).total_seconds()
@@ -5837,14 +5929,15 @@ class StrategyExecutor:
                 _lag_from_placed = -1.0
             log.info(
                 "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
-                "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f source=%s",
+                "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f source=%s "
+                "detect_method=ct_rest db_poll_count=%d",
                 strategy.id, instrument, book_price,
                 _detect_elapsed, _fp_tick, _lag_from_placed, fill_source,
+                _db_poll_count,
             )
             try:
                 _bft = self._lookup_broker_fill_time(
-                    strategy.broker_account_name, base_symbol,
-                    pending.get("action", ""), pending["placed_at"],
+                    account, base_symbol, action, pending["placed_at"],
                 )
                 self._update_order_fill(
                     pending["order_db_id"], fill_price=book_price, quantity=pending["quantity"],
@@ -5853,31 +5946,117 @@ class StrategyExecutor:
                 self._record_fill(pending["order_db_id"], book_price, pending["quantity"])
                 self._create_position(strategy, pending, book_price)
                 # V4.1.19: Best-effort bracket order ID capture (issue #100 RC2)
-                await self._try_save_bracket_order_ids(strategy, strategy.broker_account_name)
+                await self._try_save_bracket_order_ids(strategy, account)
                 self._consecutive_failures[strategy.id] = 0
-                # #461: book-at-fill booked a suspect (uncorroborated) price — page the
-                # operator so a possibly-bad CT fill is reconciled (audit row already written).
+                # #461: suspect price — page operator so fill is reconciled.
                 if fill_source == "ct_suspect":
                     await self._notify_suspect_fill_booked(strategy, instrument, book_price)
             except Exception as e:
-                # V4.1.30 (issue #155): exc_info=True so the next failure of any kind
-                # in the bracket-fill record path (int() casts, SQL bind errors, etc.)
-                # carries a full traceback to journalctl. The 2026-04-30 episode that
-                # triggered V4.1.25 cost ~hours to localize because this handler logged
-                # only str(e) — the actual int(o_id) callsite was opaque from the log.
+                # V4.1.30 (issue #155): exc_info so the callsite is visible in journalctl.
                 log.error(
                     "fast_poll_record_error: strategy_id=%d error=%s",
                     strategy.id, str(e), exc_info=True,
                 )
             # V4.1.28 (issue #102): post-bracket follower divergence check.
-            # Schedule a separate task so the fast-poll fill detection can
-            # return immediately. The divergence helper has its own anti-flap
-            # 3s sleep + dedup, so firing twice (T+5s and T+15s) is safe.
             if strategy.follower_accounts:
-                asyncio.create_task(
-                    self._post_bracket_follower_check(strategy)
-                )
+                asyncio.create_task(self._post_bracket_follower_check(strategy))
             return
+
+    async def _measure_bracket_atomicity(
+        self, account: str, base_symbol: str, placed_at
+    ) -> None:
+        """#654 AC-2: probe whether one bracket webhook → atomic OCO at NT.
+
+        After detecting an entry fill we wait 5 s then query `nt_executions`
+        for any SAME-instrument fill on the SAME account with `nt_time` within
+        a 10 s window of the entry fill.  An exit fill within < 1 s of entry
+        suggests the bracket submitted the stop/TP atomically; a gap of 1–5 s
+        suggests sequential placement (stop submitted after entry fill confirmed),
+        meaning there is a window where the position is unprotected.
+
+        Results are logged only — no action taken.  The log line is:
+          bracket_atomicity_probe: account=... instr=... entry_nt_time=...
+            exit_nt_time=... gap_ms=... or no_exit_fill
+
+        NOTE: this only fires when the trade closes within 10 s of entry (fast
+        TP/SL triggers). Long-running trades are not measured here.  A separate
+        NT order-log analysis (follow-up #659) is needed to measure the
+        stop-PLACEMENT gap (vs stop-EXECUTION gap) for slower trades.
+        """
+        await asyncio.sleep(5.0)
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                # Step 1: find the entry fill nt_time for this order.
+                entry_row = db.execute(
+                    text("""
+                        SELECT nt_time, price, side
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "start_t": placed_at - timedelta(seconds=120),
+                        "end_t": placed_at + timedelta(seconds=120),
+                    },
+                ).fetchone()
+
+            if not entry_row or entry_row.nt_time is None:
+                return  # no entry fill in nt_executions yet — skip probe
+
+            entry_nt_time = entry_row.nt_time
+            entry_side = entry_row.side  # "Long" or "Short"
+            exit_side = "Short" if entry_side == "Long" else "Long"
+
+            # Step 2: look for an exit fill within 10 s of the entry.
+            with get_db() as db:
+                exit_row = db.execute(
+                    text("""
+                        SELECT nt_time, price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :exit_side
+                          AND nt_time > :entry_t
+                          AND nt_time <= :window_end
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "exit_side": exit_side,
+                        "entry_t": entry_nt_time,
+                        "window_end": entry_nt_time + timedelta(seconds=10),
+                    },
+                ).fetchone()
+
+            if exit_row and exit_row.nt_time is not None:
+                gap_ms = (exit_row.nt_time - entry_nt_time).total_seconds() * 1000
+                log.info(
+                    "bracket_atomicity_probe: account=%s instrument=%s "
+                    "entry_nt_time=%s exit_nt_time=%s gap_ms=%.0f "
+                    "entry_price=%.4f exit_price=%.4f",
+                    account, base_symbol,
+                    entry_nt_time.isoformat(), exit_row.nt_time.isoformat(),
+                    gap_ms, entry_row.price, exit_row.price,
+                )
+            else:
+                log.debug(
+                    "bracket_atomicity_probe: account=%s instrument=%s "
+                    "entry_nt_time=%s no_exit_fill_within_10s",
+                    account, base_symbol, entry_nt_time.isoformat(),
+                )
+        except Exception:  # noqa: BLE001 — measurement probe never breaks the executor
+            log.debug("bracket_atomicity_probe_error: account=%s instr=%s", account, base_symbol)
 
     async def _post_bracket_follower_check(self, strategy: "LiveStrategy") -> None:
         """V4.1.28 (issue #102): Two-shot follower divergence check after a sim
