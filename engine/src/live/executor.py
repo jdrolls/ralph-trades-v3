@@ -8021,7 +8021,20 @@ class StrategyExecutor:
                 for _hb in list(self.strategies):
                     if _hb.current_position == 0 or _hb.id in self._flatten_pending:
                         continue
-                    if not self._is_heartbeat_time_exit_due(_hb, now_utc=_now_utc_hb):
+                    # Gate call wrapped: a gate bug (e.g. AttributeError) must not
+                    # propagate to the outer loop try and starve the rest of the
+                    # tick body (deferred-entry dispatch, signal eval). Skip this
+                    # seat on gate error; the protective stop + session-close
+                    # flatten still cap the position.
+                    try:
+                        _hb_due = self._is_heartbeat_time_exit_due(_hb, now_utc=_now_utc_hb)
+                    except Exception as _hb_gate_e:  # noqa: BLE001
+                        log.error(
+                            "heartbeat_time_exit_gate_error: strategy_id=%d error=%s",
+                            _hb.id, str(_hb_gate_e),
+                        )
+                        continue
+                    if not _hb_due:
                         continue
                     log.info(
                         "heartbeat_time_exit_flattening: strategy_id=%d held>=max_hold_minutes",
@@ -8047,6 +8060,13 @@ class StrategyExecutor:
                             )
                             if _hb_exit > 0:
                                 self._close_position(_hb, _hb_exit)
+                            else:
+                                log.warning(
+                                    "heartbeat_time_exit_no_exit_price: strategy_id=%d flattened at "
+                                    "broker but no bar to book the close — live_positions row left "
+                                    "open (no phantom/zero-price close booked)",
+                                    _hb.id,
+                                )
                             _hb.current_position = 0
                             _hb._last_entry_bar_time = None
                             self._save_strategy_state(_hb)
