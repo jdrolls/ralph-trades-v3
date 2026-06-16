@@ -2620,7 +2620,7 @@ class StrategyExecutor:
             )
             ok = await self._flatten_with_verify(strategy, instrument)
             if ok:
-                log.warning(
+                log.error(
                     "sl_reject_flatten_success: strategy_id=%d instrument=%s",
                     strategy.id, instrument,
                 )
@@ -2630,9 +2630,7 @@ class StrategyExecutor:
                     " — reconcile loop will catch as orphan",
                     strategy.id, instrument,
                 )
-            asyncio.ensure_future(
-                self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
-            )
+            await self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
         except Exception as e:
             log.error(
                 "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s",

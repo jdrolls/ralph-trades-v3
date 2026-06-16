@@ -1,7 +1,9 @@
-# Per-instrument minimum stop-loss floor (issue #653, Component 1)
+# Per-instrument minimum stop-loss floor (issue #653, Components 1–3)
 
-**Status:** deploy gate + canary shipped. Discovery hard-block (#653 Component 2) and the
-execution-side reject→flatten net (#653 Component 3) are deferred follow-ups.
+**Status:** All three components shipped.
+- Component 1 (deploy gate + canary): PR #655
+- Component 2 (discovery hard-block): PR #653
+- Component 3 (reject→flatten safety net): PR #659 (issue #658)
 
 ## Problem
 

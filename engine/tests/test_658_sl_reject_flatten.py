@@ -110,40 +110,31 @@ def executor():
 
 
 @pytest.mark.asyncio
-async def test_buy_stop_below_triggers_flatten(caplog):
+async def test_buy_stop_below_triggers_flatten():
     """BuyStopBelow rejection fires _sl_reject_emergency_flatten."""
-    flatten_calls = []
-
-    async def fake_flatten(strategy, instrument, error_msg):
-        flatten_calls.append((strategy.id, instrument, error_msg))
-
-    from src.live import executor as exec_mod
+    from src.live.executor import _is_stop_through_market_error, StrategyExecutor
 
     strategy = _make_strategy()
+    instrument = strategy.live_instrument_id
     error_msg = "Buy stop or buy stop limit orders can't be placed below the market. BuyToCover 1 StopMarket @ 2974.9"
 
-    futures = []
+    flatten_called_with = []
 
-    def capture_ensure_future(coro):
-        fut = asyncio.ensure_future(coro)
-        futures.append(fut)
-        return fut
+    async def fake_flatten_with_verify(s, instr):
+        flatten_called_with.append((s.id, instr))
+        return True
 
-    with (
-        patch.object(exec_mod, "_is_stop_through_market_error", wraps=exec_mod._is_stop_through_market_error),
-        patch("asyncio.ensure_future", side_effect=capture_ensure_future),
-    ):
-        # Simulate the rejection handler branch directly
-        if exec_mod._is_stop_through_market_error(error_msg):
-            asyncio.ensure_future(fake_flatten(strategy, strategy.live_instrument_id, error_msg))
+    stub = MagicMock()
+    stub._strategy_names = {1: "test_strategy"}
+    stub._flatten_with_verify = fake_flatten_with_verify
+    stub._notify_sl_reject_flatten = AsyncMock()
 
-        # Run the spawned task
-        await asyncio.gather(*futures)
+    assert _is_stop_through_market_error(error_msg)
+    await StrategyExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
 
-    assert len(flatten_calls) == 1
-    assert flatten_calls[0][0] == strategy.id
-    assert flatten_calls[0][1] == "NQ SEP25"
-    assert "below the market" in flatten_calls[0][2]
+    assert len(flatten_called_with) == 1
+    assert flatten_called_with[0][0] == strategy.id
+    assert flatten_called_with[0][1] == instrument
 
 
 @pytest.mark.asyncio
@@ -167,20 +158,11 @@ async def test_unrelated_rejection_no_flatten():
 @pytest.mark.asyncio
 async def test_sl_reject_emergency_flatten_success(caplog):
     """_sl_reject_emergency_flatten logs success when _flatten_with_verify returns True."""
-    from src.live.executor import LiveExecutor
+    from src.live.executor import StrategyExecutor
 
     strategy = _make_strategy()
     instrument = "NQ SEP25"
     error_msg = "Buy stop or buy stop limit orders can't be placed below the market."
-
-    # We can't instantiate LiveExecutor easily, so we patch _flatten_with_verify
-    # on the class and invoke the method via a partial application.
-    async def run_method(self_stub):
-        from src.live.executor import LiveExecutor
-        # Bind the method to the stub directly
-        return await LiveExecutor._sl_reject_emergency_flatten(
-            self_stub, strategy, instrument, error_msg
-        )
 
     stub = MagicMock()
     stub._strategy_names = {1: "test_strategy"}
@@ -188,7 +170,7 @@ async def test_sl_reject_emergency_flatten_success(caplog):
     stub._notify_sl_reject_flatten = AsyncMock()
 
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
-        await run_method(stub)
+        await StrategyExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
 
     assert any("sl_reject_flatten_triggered" in r.message for r in caplog.records)
     assert any("sl_reject_flatten_success" in r.message for r in caplog.records)
@@ -207,9 +189,9 @@ async def test_sl_reject_emergency_flatten_failure(caplog):
     stub._flatten_with_verify = AsyncMock(return_value=False)
     stub._notify_sl_reject_flatten = AsyncMock()
 
-    from src.live.executor import LiveExecutor
+    from src.live.executor import StrategyExecutor
     with caplog.at_level(logging.ERROR, logger="src.live.executor"):
-        await LiveExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
+        await StrategyExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
 
     assert any("sl_reject_flatten_triggered" in r.message for r in caplog.records)
     assert any("sl_reject_flatten_failed" in r.message for r in caplog.records)
@@ -228,6 +210,6 @@ async def test_sl_reject_emergency_flatten_exception_does_not_propagate():
     stub._flatten_with_verify = AsyncMock(side_effect=RuntimeError("CT connection lost"))
     stub._notify_sl_reject_flatten = AsyncMock()
 
-    from src.live.executor import LiveExecutor
+    from src.live.executor import StrategyExecutor
     # Must not raise
-    await LiveExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
+    await StrategyExecutor._sl_reject_emergency_flatten(stub, strategy, instrument, error_msg)
