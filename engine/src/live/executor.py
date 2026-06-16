@@ -607,6 +607,9 @@ class StrategyExecutor:
 
         # V4.1.3: Track strategies being session-flattened to prevent _check_fills race
         self._flatten_pending: set[int] = set()
+        # Issue #658: strong references to in-flight emergency flatten tasks so
+        # asyncio.create_task results are not GC'd mid-execution.
+        self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
         # #516: strategies for which the real-time eval-take has already fired
         # this process. Blocks re-flatten / double-mark on the next tick before
         # the 60s hot-reload drops the now-disabled row.
@@ -2246,14 +2249,29 @@ class StrategyExecutor:
             # through the stop price during the ~3.5s round-trip, NT rejects the
             # SL leg and the position sits naked. Fire an async flatten task now
             # rather than waiting ~60s for the reconcile orphan detector to catch it.
+            #
+            # Scope: detects synchronous rejections only. If CrossTrade returns
+            # status="Sent" but NT rejects the SL leg asynchronously, this path
+            # does not fire — the reconcile loop remains the fallback for that case.
+            #
+            # Note: _consecutive_failures was already incremented above, so 3
+            # consecutive stop-throughs trigger the 30-min pause even if the
+            # emergency flatten succeeds. This is intentional (fast market → pause),
+            # but the strategy remains paused for 30 min post-flatten.
             if self.broker == "crosstrade" and _is_stop_through_market_error(
                 getattr(result, "error", "") or ""
             ):
-                asyncio.ensure_future(
+                # Use create_task + strong-ref set so the task is not GC'd
+                # mid-execution (asyncio GC footgun: unreferenced tasks can
+                # be collected before they complete). The done-callback
+                # removes the task from the set once it finishes.
+                _task = asyncio.create_task(
                     self._sl_reject_emergency_flatten(
-                        strategy, instrument, getattr(result, "error", "")
+                        strategy, instrument, getattr(result, "error", "") or ""
                     )
                 )
+                self._sl_reject_tasks.add(_task)
+                _task.add_done_callback(self._sl_reject_tasks.discard)
             try:
                 # v5.2.3 / issue #320: pass the entry_timing_mode the order was
                 # dispatched under (the parameter `mode`), NOT the current live
@@ -2613,6 +2631,10 @@ class StrategyExecutor:
         close the naked position immediately rather than waiting for the reconcile
         loop (~60s) to catch it as an orphan.
         """
+        ok = False
+        # Guard concurrent reconcile/session-sweep flattens on the same strategy
+        # (matches _flatten_with_verify call sites at lines 4160, 8269, 8359).
+        self._flatten_pending.add(strategy.id)
         try:
             log.error(
                 "sl_reject_flatten_triggered: strategy_id=%d instrument=%s error=%s",
@@ -2630,10 +2652,21 @@ class StrategyExecutor:
                     " — reconcile loop will catch as orphan",
                     strategy.id, instrument,
                 )
-            await self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
         except Exception as e:
             log.error(
                 "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+        finally:
+            self._flatten_pending.discard(strategy.id)
+
+        # Telegram notify is outside the flatten try/except so a notify failure
+        # cannot mask the flatten outcome in the journal.
+        try:
+            await self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
+        except Exception as e:
+            log.warning(
+                "sl_reject_flatten_notify_failed: strategy_id=%d instrument=%s error=%s",
                 strategy.id, instrument, str(e),
             )
 
