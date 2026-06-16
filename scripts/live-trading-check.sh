@@ -1032,6 +1032,68 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 12 ==========
 
+    # ========== Gate 13: Non-RTH live-seat canary (issue #599 — EPIC #595 P2) ==========
+    # FT-pipeline P2 deployment safety. A funded (role != 'bench') live seat may
+    # run a NON-RTH session only after it clears per-session slippage + per-firm
+    # legality + tight-stop + gap gates (Gates A-E). The slippage/legality RECORD
+    # producer is Gate C (a follow-up PR) — it does not exist yet — so there is
+    # currently NO source from which a non-RTH live seat could be certified.
+    # Therefore any non-bench live seat carrying a non-RTH session window is, by
+    # the fail-closed invariant ("missing data = blocked, never assumed-safe"), a
+    # HARD CRITICAL: it is trading a session that has never been deploy-gated.
+    #
+    # This gate catches an EXPLICIT non-RTH window written to live_strategies
+    # (session_start NOT NULL and != 09:30-16:00): OVERLAP, NY_EXT, LONDON, ASIA,
+    # or any partial/odd window. NULL session_start/end is the safe RTH baseline
+    # and is NOT flagged — verified safe: the executor resolves NULL -> RTH
+    # 09:30/16:00 (executor.py load_strategies default), and promote_live_strategy
+    # never writes the session columns, so a GLOBEX 24/5 "no-filter" deploy is not
+    # reachable on a live seat via the promotion path. (Do NOT "fix" this query to
+    # flag NULLs — that would false-CRITICAL every normal RTH seat.) Bench seats
+    # are EXCLUDED by design — forward-test is exactly where a non-RTH window is
+    # meant to be sim-deployed first (Gate C sequencing), so a non-RTH bench seat
+    # is expected and never blocks.
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gates 7-9, 11, 12).
+    # The distinctive `session_start IS NOT NULL` substring lets the stub harness
+    # route this query independently.
+    GATE13_PSQL_RC=0
+    GATE13_NONRTH_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id,
+                COALESCE(sa.name,'?') AS sim_leader,
+                ls.role,
+                COALESCE(ls.session_start::text,'NULL') AS sess_start,
+                COALESCE(ls.session_end::text,'NULL')   AS sess_end
+         FROM live_strategies ls
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         WHERE ls.role <> 'bench'
+           AND ls.is_enabled = true
+           AND ls.session_start IS NOT NULL
+           AND (ls.session_start <> TIME '09:30'
+                OR ls.session_end IS DISTINCT FROM TIME '16:00')
+         ORDER BY ls.id" 2>&1) || GATE13_PSQL_RC=$?
+
+    if (( GATE13_PSQL_RC != 0 )); then
+        log_critical "GATE_13" \
+            "psql query for non-RTH live seats failed (rc=$GATE13_PSQL_RC). Cannot verify session-deploy state — refusing to pass."
+    else
+        # Pipe-delimited rows: id|sim_leader|role|sess_start|sess_end. Require a
+        # pipe to count a real row (filters the bare "0" sentinel from test stubs).
+        GATE13_NONRTH=$(echo "$GATE13_NONRTH_RAW" | grep -v '^$' | grep '|' || true)
+        if [[ -z "$GATE13_NONRTH" ]]; then
+            echo "Gate 13 OK: 0 enabled non-bench live seats running a non-RTH session"
+        else
+            GATE13_COUNT=$(echo "$GATE13_NONRTH" | wc -l | tr -d ' ')
+            # Format: "ls.id=243 on SimCT-Apex-3 role=live window=19:00:00-04:00:00; ..."
+            GATE13_DETAIL=$(echo "$GATE13_NONRTH" | awk -F'|' '{
+                printf "ls.id=%s on %s role=%s window=%s-%s; ", $1, $2, $3, $4, $5
+            }' | sed 's/; $//')
+            log_critical "GATE_13" \
+                "${GATE13_COUNT} enabled non-bench live seat(s) run a NON-RTH session with NO passing per-session slippage+legality record (#599 P2 Gates A-E): ${GATE13_DETAIL}. Fail-closed: a non-RTH funded session must clear deploy gates first. Recovery: hold the seat RTH-only (clear session_start/session_end, or set 09:30-16:00), or sim/bench-deploy the window to accumulate gated slippage data before funded cutover."
+        fi
+    fi
+    # ========== End Gate 13 ==========
+
 fi  # end pre-market gates
 
 

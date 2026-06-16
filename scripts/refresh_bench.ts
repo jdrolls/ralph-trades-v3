@@ -3997,6 +3997,24 @@ interface PromotionCandidateRow {
   winner_id: string;
   instrument_id: string;
   strategy_type_id: string;
+  best_session: string | null;
+}
+
+// #599 (EPIC #595 P2 — non-RTH deployment safety gates). A winner whose
+// session-grid `best_session` is non-RTH must NOT be deployed WITH that session
+// until per-session slippage + per-firm legality + tight-stop + gap gates pass
+// (Gates C/D/E — follow-up PRs; the slippage-record producer does not exist yet).
+// Until then such a candidate is HELD RTH-ONLY: promotion still proceeds as a
+// standard RTH seat (the live executor only trades RTH; the winner's 24/5
+// `edge_validated` status covers the RTH subset), but its non-RTH session is
+// withheld and the decision is logged. The hard runtime block lives in the
+// `live-trading-check.sh` canary, which fail-closed-blocks any live seat that
+// actually carries a non-RTH session window. GLOBEX (24/5, full overnight) is
+// non-RTH; NULL / "RTH" are the safe RTH baseline.
+export function isNonRthBestSession(bestSession: string | null | undefined): boolean {
+  if (bestSession == null) return false;
+  const s = bestSession.trim().toUpperCase();
+  return s !== '' && s !== 'RTH';
 }
 
 interface LiveCohortRow {
@@ -4066,7 +4084,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
   // #488 / PRD §8.3: firm is carried by forward_test_bench, not by live_strategies/winners,
   // so the promotion eligibility read remains global and diversity-capped at the live cohort.
   const eligible = await sql<PromotionCandidateRow[]>`
-    SELECT ls.id, ls.winner_id, w.instrument_id, w.strategy_type_id
+    SELECT ls.id, ls.winner_id, w.instrument_id, w.strategy_type_id, w.best_session
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
     WHERE ls.execution_status = 'execution_verified'
@@ -4087,6 +4105,21 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
 
   for (const row of eligible) {
     try {
+      // #599 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY (see
+      // isNonRthBestSession). The seat still promotes (RTH); the non-RTH session
+      // is withheld pending P2 gates. Logged + annotated so the held decision is
+      // operator-visible and the canary/follow-up PRs can act on it.
+      const heldRthOnly = isNonRthBestSession(row.best_session);
+      const heldNote = heldRthOnly
+        ? `; held_rth_only(best_session=${row.best_session})`
+        : '';
+      if (heldRthOnly) {
+        console.warn(
+          `[promote] held_rth_only live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
+            `best_session=${row.best_session} — non-RTH session withheld pending #599 P2 gates ` +
+            `(slippage/legality/tight-stop/gap); seat deploys RTH-only.`,
+        );
+      }
       const instrumentAtCap = (instrumentCount.get(row.instrument_id) ?? 0) >= instrumentCap;
       const strategyTypeAtCap = (strategyTypeCount.get(row.strategy_type_id) ?? 0) >= strategyTypeCap;
       if (instrumentAtCap || strategyTypeAtCap) {
@@ -4105,12 +4138,14 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           winner_id: row.winner_id,
           p_max_rows: 1,
           actor: 'refresh_bench:promote',
+          best_session: row.best_session,
+          held_rth_only: heldRthOnly,
         });
         summary.promotions.push({
           live_strategy_id: row.id,
           winner_id: row.winner_id,
           promoted: false,
-          reason: 'dry-run',
+          reason: `dry-run${heldNote}`,
         });
         continue;
       }
@@ -4123,7 +4158,7 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           live_strategy_id: promotedRow.id,
           winner_id: row.winner_id,
           promoted: promotedRow.promoted,
-          reason: promotedRow.reason,
+          reason: `${promotedRow.reason}${heldNote}`,
         });
         if (promotedRow.promoted) {
           incrementCount(instrumentCount, row.instrument_id);

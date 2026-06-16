@@ -18,7 +18,8 @@ Sources cited per event group:
     https://home.treasury.gov/policy-issues/financing-the-government/quarterly-refunding
 
 This module only populates Bulenox windows in this PR. Other firms remain
-empty by design.
+empty by design. To enforce news lockout for another firm, add it to
+_NEWS_ENFORCED_FIRMS (deploy-gate #599).
 """
 from __future__ import annotations
 
@@ -291,8 +292,8 @@ def _make_powell_pressers() -> list[NewsWindow]:
     return []
 
 
-def _build_bulenox_windows() -> list[NewsWindow]:
-    """Build and sort Bulenox windows once at module load."""
+def _build_macro_windows() -> list[NewsWindow]:
+    """Build and sort macro lockout windows once at module load."""
     windows = (
         _make_fomc_pressers()
         + _make_cpi()
@@ -325,23 +326,25 @@ def _validate_sorted_non_overlapping(
                 )
 
 
-BULENOX_LOCKOUT_WINDOWS: list[NewsWindow] = _build_bulenox_windows()
-_validate_sorted_non_overlapping("bulenox", BULENOX_LOCKOUT_WINDOWS)
+_NEWS_ENFORCED_FIRMS: tuple[str, ...] = ("bulenox",)
+_MACRO_WINDOWS: list[NewsWindow] = _build_macro_windows()
+BULENOX_LOCKOUT_WINDOWS: list[NewsWindow] = _MACRO_WINDOWS
 
-_BULENOX_EVENT_TIMES: list[datetime] = [
-    window.event_time_utc for window in BULENOX_LOCKOUT_WINDOWS
-]
+for _firm in _NEWS_ENFORCED_FIRMS:
+    _validate_sorted_non_overlapping(_firm, _MACRO_WINDOWS)
 
 _FIRM_WINDOWS: dict[str, list[NewsWindow]] = {
-    "bulenox": BULENOX_LOCKOUT_WINDOWS,
+    firm: _MACRO_WINDOWS for firm in _NEWS_ENFORCED_FIRMS
 }
 _FIRM_EVENT_TIMES: dict[str, list[datetime]] = {
-    "bulenox": _BULENOX_EVENT_TIMES,
+    firm: [window.event_time_utc for window in windows]
+    for firm, windows in _FIRM_WINDOWS.items()
 }
 
 log.info(
-    "firm_news_calendar_loaded: firm=bulenox windows=%d",
-    len(BULENOX_LOCKOUT_WINDOWS),
+    "firm_news_calendar_loaded: firms=%s windows=%d",
+    ",".join(_NEWS_ENFORCED_FIRMS),
+    len(_MACRO_WINDOWS),
 )
 
 
@@ -355,6 +358,11 @@ def _validate_tz_aware_utc(ts: datetime, label: str = "ts") -> datetime:
 def all_windows_for(firm: str) -> list[NewsWindow]:
     """Return all configured news windows for `firm`, or an empty list."""
     return list(_FIRM_WINDOWS.get(firm.lower(), ()))
+
+
+def news_enforced_firms() -> tuple[str, ...]:
+    """Return firms currently enrolled in the news lockout calendar."""
+    return _NEWS_ENFORCED_FIRMS
 
 
 def get_active_window(firm: str, ts: datetime) -> Optional[NewsWindow]:

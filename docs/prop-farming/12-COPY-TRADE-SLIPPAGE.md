@@ -1,5 +1,11 @@
 # Copy-Trade Cross-Broker Slippage — Pre-Deployment Gate
 
+> **Per-session extension (#599 Gate C, deferred):** for a NON-RTH deploy the
+> floors must be measured per-session and ET-hour-stratified (not the all-hours
+> silver-calibrated floors below), counting unfilled + fill-then-instant-stop
+> signals (survivorship). `n<30` = fail-closed. See
+> [14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md).
+
 **Issue:** [#196](https://github.com/jdrolls/ralph-trades-v3/issues/196)
 **Date:** 2026-05-07
 **Status:** Active rule — applies to all future prop deployments.

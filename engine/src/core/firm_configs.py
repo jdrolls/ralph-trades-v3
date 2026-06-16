@@ -74,6 +74,12 @@ class FirmConfig(ApexAccountConfig):
     near_expiry_buffer_days: int = 3          # Firm rejects contracts within N days of expiry
     requires_tradovate_live_data: bool = False  # Account needs Tradovate live-data agreement
     known_rejection_errors: tuple = field(default_factory=tuple)  # Exact NT error fragments to alert on
+    # Deploy-gate (#599) config only; these are not simulation inputs.
+    # Defaults are conservative/fail-closed. Per-firm verified values must be
+    # populated later before any real non-RTH deploy. CURRENT_SCORE_VERSION is
+    # deliberately not bumped because these do not affect simulation scoring.
+    overnight_holds_allowed: bool = False
+    mandatory_flat_time: Optional[str] = None  # "HH:MM" ET; None = unverified
 
 
 # ==============================================================================
