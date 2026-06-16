@@ -85,7 +85,7 @@ new_winner AS (
         gen_random_uuid(),
         NULL,                                  -- synthetic: not born from a discovery run.
         'heartbeat_safety',                    -- FK -> strategy_types.id (created above).
-        'MNQ',                                 -- FK -> instruments.id (micro Nasdaq).
+        'MNQ.v.0',                             -- instruments.id (micro Nasdaq, CANONICAL .v.0 — executor INNER-JOINs instruments, plain 'MNQ' silently drops the seat).
         'Heartbeat Safety MNQ',
         jsonb_build_object(
             'entry_time_et', '09:35',          -- ET clock minute of the deterministic entry.
