@@ -1377,7 +1377,8 @@ class RalphEngine:
         if raw_sl_ticks is not None:
             # Issue #657 Component 2: hard-block sub-floor stops at discovery time.
             # Reuses instrument_sl_floor view (Component 1) — shared floor derivation.
-            # Unknown floor (no view row) or DB error → allow (do not block discovery).
+            # Unknown floor (no view row) → fail-CLOSED (block), per Component 1 contract.
+            # Transient DB error → fail-open (allow); programming errors propagate.
             is_sub_floor, floor_min = check_sl_floor(instrument["id"], int(raw_sl_ticks))
             if is_sub_floor:
                 log.info(

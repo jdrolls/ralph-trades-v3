@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 import pandas as pd
 import structlog
 from sqlalchemy import text
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from src.data.loader import DataLoader, resample_to_timeframe
@@ -71,8 +72,10 @@ def check_sl_floor(
     Returns:
         (True,  min_sl_ticks) — sub-floor: winner should not be emitted.
         (False, min_sl_ticks) — in-floor: safe to emit.
-        (False, None)         — floor unknown (no view row) or DB error; allows
-                                so discovery is not blocked for unmeasured instruments.
+        (True,  None)         — floor unknown (no view row): fail-CLOSED per
+                                Component 1 contract ("absent row => fail-closed").
+        (False, None)         — transient DB error only; logged via log.exception.
+                                Programming errors (bad SQL, wrong types) propagate.
     """
     try:
         with get_db() as db:
@@ -83,7 +86,10 @@ def check_sl_floor(
                 ),
                 {"id": instrument_id},
             ).fetchone()
-    except Exception as exc:
+    except (OperationalError, InterfaceError) as exc:
+        # Transient DB failures (connection refused, timeout) — don't halt discovery.
+        # ProgrammingError (view missing) and other errors propagate; they indicate
+        # a deployment bug (missing migration) and should be loud, not silently allowed.
         log.exception(
             "sl_floor_check_failed",
             instrument_id=instrument_id,
@@ -93,12 +99,14 @@ def check_sl_floor(
         return False, None
 
     if row is None:
-        log.debug(
-            "sl_floor_unknown",
+        # No entry in instrument_sl_floor (slippage_pessimistic_ticks IS NULL).
+        # Component 1 contract: "absent row => floor unknown => fail-CLOSED."
+        log.info(
+            "sl_floor_unknown_fail_closed",
             instrument_id=instrument_id,
             sl_ticks=sl_ticks,
         )
-        return False, None
+        return True, None
 
     min_sl = int(row[0])
     return sl_ticks < min_sl, min_sl

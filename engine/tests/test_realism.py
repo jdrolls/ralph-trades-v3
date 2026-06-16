@@ -367,18 +367,20 @@ def test_sl_floor_above_floor_returns_false(mock_get_db):
 
 
 @patch("src.learning.realism.get_db")
-def test_sl_floor_unknown_instrument_allows(mock_get_db):
-    """No row in instrument_sl_floor → (False, None): floor unknown, allow."""
+def test_sl_floor_unknown_instrument_blocks(mock_get_db):
+    """No row in instrument_sl_floor → (True, None): fail-CLOSED per Component 1 contract."""
     mock_get_db.return_value = _make_floor_db_context(fetchone_result=None)
     is_sub_floor, min_sl = check_sl_floor("UNKNOWN.v.0", sl_ticks=3)
-    assert is_sub_floor is False
+    assert is_sub_floor is True  # fail-CLOSED: unknown floor = block
     assert min_sl is None
 
 
 @patch("src.learning.realism.get_db")
-def test_sl_floor_db_error_allows(mock_get_db):
-    """DB exception → (False, None): don't block discovery on transient errors."""
-    mock_get_db.side_effect = RuntimeError("connection refused")
+def test_sl_floor_transient_db_error_allows(mock_get_db):
+    """OperationalError (transient) → (False, None): don't block on connection failures."""
+    from sqlalchemy.exc import OperationalError
+
+    mock_get_db.side_effect = OperationalError("connection refused", None, None)
     is_sub_floor, min_sl = check_sl_floor("ES.v.0", sl_ticks=5)
     assert is_sub_floor is False
     assert min_sl is None
