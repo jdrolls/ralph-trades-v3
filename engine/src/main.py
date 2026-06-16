@@ -42,7 +42,7 @@ from src.learning import (
     RefinementOptimizer,
     RefinementResult,
 )
-from src.learning.realism import compute_bar_range_realism_score  # Issue #314
+from src.learning.realism import check_sl_floor, compute_bar_range_realism_score  # Issues #314, #657
 from src.core.apex import (
     evaluate_strategy_for_apex,
     evaluate_strategy_for_apex_v310,
@@ -1366,15 +1366,30 @@ class RalphEngine:
             strategy_type["id"], instrument["symbol"], clean_params, winner_id
         )
 
-        # Issue #314: Discovery-side SL realism check.
-        # Computed BEFORE the get_db() block to avoid nested sessions
-        # (compute_bar_range_realism_score opens its own session).
+        # Issue #314 / #657: Discovery-side SL checks.
+        # Both run BEFORE the get_db() block to avoid nested sessions
+        # (each check opens its own session).
         # Strategies without sl_ticks (e.g. ATR-based stops) get None/None
-        # and are not derated.
+        # and are not affected.
         settings = get_settings()
         base_timeframe_for_realism = result.get("base_timeframe", "1m")
         raw_sl_ticks = clean_params.get("sl_ticks")
         if raw_sl_ticks is not None:
+            # Issue #657 Component 2: hard-block sub-floor stops at discovery time.
+            # Reuses instrument_sl_floor view (Component 1) — shared floor derivation.
+            # Unknown floor (no view row) → fail-CLOSED (block), per Component 1 contract.
+            # Transient DB error → fail-open (allow); programming errors propagate.
+            is_sub_floor, floor_min = check_sl_floor(instrument["id"], int(raw_sl_ticks))
+            if is_sub_floor:
+                log.info(
+                    "discovery_sl_floor_blocked",
+                    instrument_id=instrument["id"],
+                    sl_ticks=int(raw_sl_ticks),
+                    min_sl_ticks=floor_min,
+                    strategy_type=strategy_type["id"],
+                )
+                return
+
             try:
                 realism_score, realism_penalty = compute_bar_range_realism_score(
                     instrument_id=instrument["id"],

@@ -15,6 +15,8 @@ from typing import Optional, Tuple
 
 import pandas as pd
 import structlog
+from sqlalchemy import text
+from sqlalchemy.exc import InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 
 from src.data.loader import DataLoader, resample_to_timeframe
@@ -56,6 +58,58 @@ def _resolve_tick_size(db: Session, instrument_id: str) -> Optional[float]:
         return float(instrument.tick_size)
 
     return None
+
+
+def check_sl_floor(
+    instrument_id: str,
+    sl_ticks: int,
+) -> Tuple[bool, Optional[int]]:
+    """Check whether sl_ticks falls below the per-instrument minimum floor.
+
+    Queries the instrument_sl_floor view (Issue #653 Component 1 migration).
+    The floor = GREATEST(4, ceil(2*(slippage_pessimistic_ticks+1))).
+
+    Returns:
+        (True,  min_sl_ticks) — sub-floor: winner should not be emitted.
+        (False, min_sl_ticks) — in-floor: safe to emit.
+        (True,  None)         — floor unknown (no view row): fail-CLOSED per
+                                Component 1 contract ("absent row => fail-closed").
+        (False, None)         — transient DB error only; logged via log.exception.
+                                Programming errors (bad SQL, wrong types) propagate.
+    """
+    try:
+        with get_db() as db:
+            row = db.execute(
+                text(
+                    "SELECT min_sl_ticks FROM instrument_sl_floor"
+                    " WHERE instrument_id = :id"
+                ),
+                {"id": instrument_id},
+            ).fetchone()
+    except (OperationalError, InterfaceError) as exc:
+        # Transient DB failures (connection refused, timeout) — don't halt discovery.
+        # ProgrammingError (view missing) and other errors propagate; they indicate
+        # a deployment bug (missing migration) and should be loud, not silently allowed.
+        log.exception(
+            "sl_floor_check_failed",
+            instrument_id=instrument_id,
+            sl_ticks=sl_ticks,
+            error_code=f"error:{exc.__class__.__name__}",
+        )
+        return False, None
+
+    if row is None:
+        # No entry in instrument_sl_floor (slippage_pessimistic_ticks IS NULL).
+        # Component 1 contract: "absent row => floor unknown => fail-CLOSED."
+        log.info(
+            "sl_floor_unknown_fail_closed",
+            instrument_id=instrument_id,
+            sl_ticks=sl_ticks,
+        )
+        return True, None
+
+    min_sl = int(row[0])
+    return sl_ticks < min_sl, min_sl
 
 
 def compute_bar_range_realism_score(
