@@ -27,6 +27,13 @@ describe('resolveWatchdogSec', () => {
     expect(resolveWatchdogSec('abc')).toBe(DEFAULT);
     expect(resolveWatchdogSec('NaN')).toBe(DEFAULT);
   });
+  test('numeric-prefixed garbage → default, NOT truncated to a tiny value', () => {
+    // parseInt would yield 1 (premature kill). Strict digits-only → default.
+    expect(resolveWatchdogSec('1e9')).toBe(DEFAULT);
+    expect(resolveWatchdogSec('1_800')).toBe(DEFAULT);
+    expect(resolveWatchdogSec('1abc')).toBe(DEFAULT);
+    expect(resolveWatchdogSec('60s')).toBe(DEFAULT);
+  });
   test('zero / negative → default (fail-safe, never uncapped)', () => {
     expect(resolveWatchdogSec('0')).toBe(DEFAULT);
     expect(resolveWatchdogSec('-5')).toBe(DEFAULT);

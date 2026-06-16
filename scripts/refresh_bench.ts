@@ -4582,8 +4582,12 @@ const WATCHDOG_MAX_SEC = 86400;    // 24h hard ceiling. The child arms
  * overflow flip a huge timeout into a ~1ms instant kill).
  */
 export function resolveWatchdogSec(raw: string | undefined): number {
-  if (raw === undefined || raw.trim() === '') return WATCHDOG_DEFAULT_SEC;
-  const n = Number.parseInt(raw, 10);
+  if (raw === undefined) return WATCHDOG_DEFAULT_SEC;
+  const trimmed = raw.trim();
+  // Strict digits-only: Number.parseInt would truncate '1e9' / '1_800' / '1abc'
+  // to 1 (a premature-kill papercut). Reject any non-digit input → default.
+  if (!/^\d+$/.test(trimmed)) return WATCHDOG_DEFAULT_SEC;
+  const n = Number.parseInt(trimmed, 10);
   if (!Number.isFinite(n) || n < 1) return WATCHDOG_DEFAULT_SEC;
   return Math.min(n, WATCHDOG_MAX_SEC);
 }
