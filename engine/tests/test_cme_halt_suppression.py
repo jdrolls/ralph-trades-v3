@@ -1,0 +1,174 @@
+"""Tests for the CME daily maintenance-halt entry suppression (#644, EPIC #595 P3-D).
+
+`SessionConfig.can_enter` must return False during the ~16:55–18:05 ET maintenance-halt
+buffer for every instrument/session, ahead of the is_active/cutoff logic — fail-closed so an
+overnight window can't fire an entry into the halt (no live market → stale/illiquid fill).
+
+Pollution-immune: a sibling test (test_bar_export_alert.py) stubs
+``sys.modules["src.live.session"] = MagicMock()`` at import time so executor can import
+without a live DB. Under suite collection that would make THIS module import a mock instead of
+the real session module (every assert would then compare against a MagicMock). Drop that stub
+(if present) before importing the module under test — same defense as test_session_close.
+
+Boundary instants are asserted in BOTH EDT (summer) and EST (winter) to prove the window is
+ET-anchored and DST-correct, not a fixed UTC band.
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
+
+
+def _drop_if_mocked(mod: str) -> None:
+    cur = sys.modules.get(mod)
+    if cur is not None and type(cur).__name__ == "MagicMock":
+        for key in [k for k in list(sys.modules) if k == mod or k.startswith(mod + ".")]:
+            sys.modules.pop(key, None)
+
+
+_drop_if_mocked("src.live.session")  # a sibling stubs this very module
+
+from src.live.session import (  # noqa: E402
+    CME_MAINTENANCE_HALT_END,
+    CME_MAINTENANCE_HALT_START,
+    GLOBEX_24,
+    RTH,
+    SessionConfig,
+    in_cme_maintenance_halt,
+    session_name_to_config,
+)
+
+ET = ZoneInfo("America/New_York")
+
+# A summer (EDT, UTC-4) and a winter (EST, UTC-5) date — same ET wall-clock window, different
+# UTC offsets. Asserting both proves DST handling.
+EDT_DAY = (2026, 7, 15)  # Wed, EDT
+EST_DAY = (2026, 1, 14)  # Wed, EST
+
+
+def _et(y, mo, d, h, mi, s=0) -> datetime:
+    return datetime(y, mo, d, h, mi, s, tzinfo=ET)
+
+
+# --------------------------------------------------------------------------------------
+# Pure helper: in_cme_maintenance_halt on the halt-boundary instants (EDT + EST)
+# --------------------------------------------------------------------------------------
+
+def test_halt_window_constants():
+    assert CME_MAINTENANCE_HALT_START == time(16, 55)
+    assert CME_MAINTENANCE_HALT_END == time(18, 5)
+
+
+def test_in_halt_boundaries_edt():
+    y, mo, d = EDT_DAY
+    # just-before -> not in halt
+    assert in_cme_maintenance_halt(_et(y, mo, d, 16, 54, 59)) is False
+    # start inclusive
+    assert in_cme_maintenance_halt(_et(y, mo, d, 16, 55, 0)) is True
+    # squarely inside
+    assert in_cme_maintenance_halt(_et(y, mo, d, 17, 30, 0)) is True
+    # last instant inside
+    assert in_cme_maintenance_halt(_et(y, mo, d, 18, 4, 59)) is True
+    # end exclusive -> just-after, not in halt
+    assert in_cme_maintenance_halt(_et(y, mo, d, 18, 5, 0)) is False
+
+
+def test_in_halt_boundaries_est():
+    y, mo, d = EST_DAY
+    assert in_cme_maintenance_halt(_et(y, mo, d, 16, 54, 59)) is False
+    assert in_cme_maintenance_halt(_et(y, mo, d, 16, 55, 0)) is True
+    assert in_cme_maintenance_halt(_et(y, mo, d, 17, 30, 0)) is True
+    assert in_cme_maintenance_halt(_et(y, mo, d, 18, 4, 59)) is True
+    assert in_cme_maintenance_halt(_et(y, mo, d, 18, 5, 0)) is False
+
+
+def test_dst_anchored_not_utc_band():
+    # 17:30 ET is 21:30Z in summer (EDT) and 22:30Z in winter (EST). Both are suppressed,
+    # which a hardcoded UTC band could not do for both — proves ET-anchoring.
+    edt = _et(*EDT_DAY, 17, 30)
+    est = _et(*EST_DAY, 17, 30)
+    assert edt.utctimetuple().tm_hour == 21
+    assert est.utctimetuple().tm_hour == 22
+    assert in_cme_maintenance_halt(edt) is True
+    assert in_cme_maintenance_halt(est) is True
+
+
+# --------------------------------------------------------------------------------------
+# can_enter: suppressed during halt for an overnight/wrap session (GLOBEX 24/5)
+# --------------------------------------------------------------------------------------
+
+def test_globex_can_enter_suppressed_in_halt():
+    y, mo, d = EDT_DAY
+    # GLOBEX_24 is is_active at 16:55–17:00 and 18:00–18:05 (wrap session); without the halt
+    # gate can_enter would return True there. The halt gate must suppress those slivers.
+    assert GLOBEX_24.is_active(_et(y, mo, d, 16, 56)) is True
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 16, 56)) is False  # 16:55–17:00 sliver
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 18, 2)) is False   # 18:00–18:05 sliver
+    # just-after the halt, still inside Globex -> entries resume
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 18, 6)) is True
+    # well before the halt, normal overnight -> entries allowed
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 12, 0)) is True
+
+
+def test_globex_can_enter_suppressed_in_halt_est():
+    y, mo, d = EST_DAY
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 16, 56)) is False
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 18, 2)) is False
+    assert GLOBEX_24.can_enter(_et(y, mo, d, 18, 6)) is True
+
+
+def test_can_enter_naive_dt_treated_as_session_tz():
+    # A naive dt is treated as the session timezone (ET for the grid), same convention as
+    # is_active — so a naive 17:30 must still be suppressed.
+    naive = datetime(*EDT_DAY, 17, 30)
+    assert GLOBEX_24.can_enter(naive) is False
+
+
+# --------------------------------------------------------------------------------------
+# RTH byte-identical: the halt never overlaps RTH (09:30–16:00 ET)
+# --------------------------------------------------------------------------------------
+
+def test_rth_can_enter_byte_identical():
+    y, mo, d = EDT_DAY
+    # Normal RTH entry window unchanged.
+    assert RTH.can_enter(_et(y, mo, d, 10, 0)) is True
+    assert RTH.can_enter(_et(y, mo, d, 15, 50)) is True
+    # Within the last no_new_entries minutes -> still False via the existing cutoff.
+    assert RTH.can_enter(_et(y, mo, d, 15, 56)) is False
+    # RTH is already inactive during the halt; result is False either way (unchanged).
+    assert RTH.is_active(_et(y, mo, d, 17, 30)) is False
+    assert RTH.can_enter(_et(y, mo, d, 17, 30)) is False
+
+
+def test_rth_unaffected_by_halt_logic_across_session():
+    # Sweep every RTH minute boundary the halt could conceivably touch — none do, so RTH
+    # can_enter equals the pre-#644 expectation (active & before the 5-min cutoff).
+    y, mo, d = EDT_DAY
+    for h, mi, expected in [
+        (9, 30, True), (9, 31, True), (12, 0, True),
+        (15, 54, True), (15, 55, False), (15, 59, False), (16, 0, False),
+    ]:
+        assert RTH.can_enter(_et(y, mo, d, h, mi)) is expected, f"{h}:{mi}"
+
+
+# --------------------------------------------------------------------------------------
+# ASIA remains excluded — the halt change does not enable ASIA, and ASIA's own window
+# (19:00–04:00 ET) does not overlap the halt buffer.
+# --------------------------------------------------------------------------------------
+
+def test_asia_unchanged_by_halt():
+    asia = session_name_to_config("ASIA")
+    assert asia is not None
+    y, mo, d = EDT_DAY
+    # ASIA's window starts at 19:00 ET, after the 18:05 halt end — no overlap. A normal ASIA
+    # entry time is gated only by ASIA's own rules (allowed), proving no side-effect.
+    assert asia.is_active(_et(y, mo, d, 17, 30)) is False  # halt hour: ASIA not even active
+    assert asia.can_enter(_et(y, mo, d, 20, 0)) is True    # ASIA window: unaffected by halt
+
+
+def test_globex_name_maps_to_no_session():
+    # GLOBEX baseline has no SessionConfig (None) -> executor never calls can_enter on it;
+    # the halt gate is scoped to windowed sessions, by design (out-of-scope None seats are
+    # gated by the separate P3 deploy gates #599/#600).
+    assert session_name_to_config("GLOBEX") is None
