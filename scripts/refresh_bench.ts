@@ -72,6 +72,18 @@ interface CliOptions {
   // Issue #558 — archetype coverage picker controls
   coverageDisabled: boolean;
   coverageQuorum: number;
+  // Issue #630 — vintage-gated, session-aware enrollment (first consumer of
+  // winners.best_session). MASTER toggle: when false the picker behaves exactly as
+  // before (no session columns gate enrollment) — AC4 "default reversible". When true,
+  // only winners fully re-scored at the CURRENT session_grid_version are eligible for
+  // NEW enrollment, and ASIA-best winners may be excluded (see excludeAsia).
+  sessionAware: boolean;
+  // Issue #630 / #629 — when sessionAware, skip best_session='ASIA' winners for new
+  // enrollment. Default OFF: #629 (ASIA cross-midnight keying) has merged and the grid
+  // scorer's ASIA best_session was always sound (et_in_window on a single backtest
+  // frame; #629 fixed only execution_verify's BT/live pairing). The flag + its test
+  // remain so the conservative exclusion is one toggle away.
+  excludeAsia: boolean;
   // Issue #375 — explicit gate for any wholesale live_strategies disable.
   wipeBench: boolean;
   // Issue #488 / PRD §9.6 — auto-bump evictions are opt-in; free-seat fills remain allowed.
@@ -107,6 +119,79 @@ export const DIVERSITY_CANDIDATE_POOL_SIZE = 100;         // top-N candidates fe
 export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 floor 20-30 for execution verification
 export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
 const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
+
+// ============================================================================
+// ISSUE #630 — VINTAGE-GATED, SESSION-AWARE ENROLLMENT
+//
+// First behavioral consumer of winners.best_session. The session-grid research
+// (#595/#598/#610/#612/#625/#629) populated, FDR-gated, and version-stamped a
+// per-winner discovered trading session. This gate is where the picker finally
+// ACTS on it — restricting NEW bench enrollment to winners that were fully
+// re-scored at the CURRENT session_grid_version (so a mixed-vintage / partially
+// re-scored fleet can never silently drive a pick). It changes BENCH (forward-test)
+// enrollment only — NOT live-money trading (the executor still gates live entries
+// to RTH; that is the cutover, #600). The whole behavior is OFF by default
+// (--session-aware) so the change is reversible (AC4).
+//
+// RANKING NOTE: there is no comparable cross-window "windowed score" magnitude on
+// winners (the scorer's own docstring: a v5-style score is not comparable across
+// windows — only best_session + a one-sided OOS p-value are stored). So the picker
+// continues to RANK on the existing comparable score (apex_potential_score); the
+// session grid drives ELIGIBILITY (current-vintage + best_session known, ASIA
+// handling), not a new sort magnitude. Within the eligible set every compared score
+// is the same kind, so no cross-vintage / cross-window score comparison occurs.
+// ============================================================================
+
+export interface SessionGate {
+  // MAX(session_grid_version) across all session-scored winners, computed ONCE per
+  // run. The single source of "current vintage". null = NO winner is session-scored
+  // yet (empty/never-run grid) → the gate fails CLOSED (every winner ineligible).
+  currentVintage: number | null;
+  // When true, ASIA-best winners are ineligible for new enrollment (#629 toggle).
+  excludeAsia: boolean;
+}
+
+// The session-grid columns the vintage gate reads off a winner. All optional so a
+// Candidate / DB row that predates the columns (or never scored them) is handled as
+// "unscored" (fail-closed) rather than throwing.
+export interface SessionVintageFields {
+  best_session?: string | null;
+  session_scored_at?: string | Date | null;
+  session_grid_version?: number | null;
+}
+
+/**
+ * #630 vintage gate — the SINGLE predicate that decides session eligibility for NEW
+ * enrollment. Returns `null` when the winner is eligible, else a stable skip-reason.
+ *
+ * It is a strict PER-WINNER predicate: it compares the winner against the scalar
+ * `currentVintage` only — it NEVER compares two winners — so no code path can compare
+ * scores/vintages ACROSS winners to produce a pick (AC3). It is the source of truth
+ * shared by the pure picker pre-filter AND the authoritative tryEnrollOne DB re-check;
+ * the SQL pool filter mirrors it for pool completeness.
+ *
+ * Fail-CLOSED in every ambiguous case (AC4): a winner with no fleet vintage at all,
+ * an unscored winner (any of the three columns NULL/absent), a stale-vintage winner,
+ * or (when excludeAsia) an ASIA winner is INELIGIBLE. A fdr_rejected winner carries
+ * best_session='GLOBEX' (the #625 BH-FDR reset), so it is treated as a normal GLOBEX
+ * winner — eligible if current-vintage — which is correct (the 24/5 baseline stood).
+ */
+export function sessionEnrollIneligibleReason(
+  w: SessionVintageFields,
+  gate: SessionGate,
+): string | null {
+  if (gate.currentVintage === null) return 'session_no_fleet_vintage';
+  if (
+    w.session_grid_version == null ||
+    w.session_scored_at == null ||
+    w.best_session == null
+  ) {
+    return 'session_unscored';
+  }
+  if (w.session_grid_version !== gate.currentVintage) return 'session_stale_vintage';
+  if (gate.excludeAsia && w.best_session === 'ASIA') return 'session_asia_excluded';
+  return null;
+}
 
 interface ConfigRow {
   firm: string;
@@ -161,6 +246,13 @@ interface Candidate {
   strategy_type_id: string;
   // Derived bookkeeping
   score: number;
+  // Issue #630 — session-grid vintage fields (first consumer of best_session). OPTIONAL
+  // so existing Candidate constructors/tests that predate the session gate keep compiling;
+  // the vintage predicate treats absent/undefined as null (= unscored, fail-closed when
+  // sessionAware). NULL/absent best_session = winner not yet session-grid-scored.
+  best_session?: string | null;
+  session_scored_at?: string | null;
+  session_grid_version?: number | null;
 }
 
 export interface ArchetypeTarget {
@@ -529,6 +621,12 @@ Options:
   --no-coverage                Issue #558 — skip the archetype coverage-floor primary enrollment pass
   --coverage-quorum <N>        Issue #558 — distinct edge_validated winners required per archetype
                                before legacy diversified fill runs (default: ${DEFAULT_COVERAGE_QUORUM})
+  --session-aware              Issue #630 — vintage-gate NEW enrollment on winners.best_session:
+                               only winners fully re-scored at the CURRENT session_grid_version are
+                               eligible (stale/unscored excluded; fails closed if the fleet is
+                               unscored). OFF by default (today's behavior; reversible).
+  --exclude-asia               Issue #630/#629 — with --session-aware, skip best_session='ASIA'
+                               winners for new enrollment. OFF by default (#629 ASIA keying merged).
   --emit-telegram              Emit Telegram digest (cron path uses this; manual path does not)
   --wipe-bench                 Issue #375 — REQUIRED to disable more than ${MASS_DISABLE_THRESHOLD} live_strategies
                                rows in one run. Without it, any disable path may only disable rows it is
@@ -577,6 +675,8 @@ function parseCli(argv: string[]): CliOptions {
     diversificationStrict: false,
     coverageDisabled: false,
     coverageQuorum: DEFAULT_COVERAGE_QUORUM,
+    sessionAware: false,
+    excludeAsia: false,
     wipeBench: false,
     autoBumpEvict: false,
     verificationCohortWinners: [],
@@ -678,6 +778,17 @@ function parseCli(argv: string[]): CliOptions {
       }
       case '--diversification-strict':
         opts.diversificationStrict = true;
+        i += 1;
+        break;
+      case '--session-aware':
+        // Issue #630 — engage the vintage gate (first consumer of best_session).
+        opts.sessionAware = true;
+        i += 1;
+        break;
+      case '--exclude-asia':
+        // Issue #630/#629 — skip ASIA-best winners for new enrollment (only meaningful
+        // with --session-aware). Default behavior is to INCLUDE ASIA (#629 merged).
+        opts.excludeAsia = true;
         i += 1;
         break;
       case '--no-coverage':
@@ -1958,13 +2069,16 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   // When --firm scopes the run to a single firm we still seed from ALL firms so a
   // single-firm refresh won't re-enroll a winner already live on another firm's bench.
   const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
+  // Issue #630 — resolve the session vintage gate ONCE per run (single source of
+  // "current vintage"). null when --session-aware is off → all session checks no-op.
+  const sessionGate = await resolveSessionGate(sql, opts);
   // Issue #558 Phase 2 — COVERAGE pass runs FIRST: seat edge_validated winners into
   // below-quorum archetypes (discovery-volume order) so the bench validates execution
   // paths the #524 inheritance flywheel can reuse. The legacy diversified per-firm
   // pass then fills remaining headroom. Coverage shares the same cross-firm ledger.
   if (!opts.coverageDisabled) {
     try {
-      await runCoverageEnrollment(sql, opts, summary, cfgs, crossFirmEnrolledWinnerIds);
+      await runCoverageEnrollment(sql, opts, summary, cfgs, crossFirmEnrolledWinnerIds, sessionGate);
     } catch (e) {
       // Visible but non-fatal: a broken coverage pass must not kill the legacy fill,
       // and pushRowError keeps safety-guard trips (mass-disable / real-account) FATAL.
@@ -1973,8 +2087,27 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   }
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
-    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds);
+    await enrollFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate);
   }
+}
+
+/**
+ * Issue #630 — compute the session vintage gate for a run. Returns null when
+ * --session-aware is off (every downstream session check then no-ops → pre-#630
+ * behavior). When on, currentVintage = MAX(session_grid_version) across all
+ * session-scored winners; if NO winner is scored yet it is null, and the gate fails
+ * CLOSED (sessionEnrollIneligibleReason → 'session_no_fleet_vintage' for every winner)
+ * so a never-run / wiped grid cannot silently enroll on stale data.
+ */
+async function resolveSessionGate(sql: Sql, opts: CliOptions): Promise<SessionGate | null> {
+  if (!opts.sessionAware) return null;
+  const rows = await sql<{ max: number | null }[]>`
+    SELECT MAX(session_grid_version) AS max
+      FROM winners
+     WHERE session_grid_version IS NOT NULL
+  `;
+  const currentVintage = rows[0]?.max ?? null;
+  return { currentVintage: currentVintage === null ? null : Number(currentVintage), excludeAsia: opts.excludeAsia };
 }
 
 /**
@@ -1997,6 +2130,7 @@ async function runCoverageEnrollment(
   summary: RefreshSummary,
   cfgs: ConfigRow[],
   crossFirmEnrolledWinnerIds: Set<string>,
+  sessionGate: SessionGate | null = null,
 ): Promise<void> {
   // (1) Discovery volume per archetype — raw fields out, akey derived in TS.
   const volumeRows = await sql<{
@@ -2083,6 +2217,9 @@ async function runCoverageEnrollment(
     expected_weekly_trades: string | number | null;
     score: string | number | null;
     next_roll_date: Date | null;
+    best_session: string | null;
+    session_scored_at: Date | null;
+    session_grid_version: number | null;
   }[]>`
     SELECT
       w.id                                                        AS winner_id,
@@ -2100,7 +2237,10 @@ async function runCoverageEnrollment(
       r.backtest_end                                              AS backtest_training_end_date,
       COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
       w.apex_potential_score                                      AS score,
-      roll.roll_date                                              AS next_roll_date
+      roll.roll_date                                              AS next_roll_date,
+      w.best_session                                              AS best_session,
+      w.session_scored_at                                         AS session_scored_at,
+      w.session_grid_version                                      AS session_grid_version
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     JOIN instruments i ON i.id = w.instrument_id
@@ -2118,6 +2258,13 @@ async function runCoverageEnrollment(
      AND w.apex_potential_score IS NOT NULL
      AND r.backtest_end IS NOT NULL
      AND i.active = true
+     -- Issue #630 vintage gate (pool shaping; mirrors sessionEnrollIneligibleReason).
+     -- null gate: bound TRUE short-circuits, giving the identical pre-#630 pool.
+     AND (${sessionGate === null}
+          OR (w.session_scored_at IS NOT NULL
+              AND w.best_session IS NOT NULL
+              AND w.session_grid_version = ${sessionGate?.currentVintage ?? null}
+              AND (${!(sessionGate?.excludeAsia ?? false)} OR w.best_session <> 'ASIA')))
      AND NOT EXISTS (
            SELECT 1 FROM forward_test_bench b
             WHERE b.winner_id = w.id
@@ -2145,6 +2292,14 @@ async function runCoverageEnrollment(
     ));
   const validatedCandidates: CoverageCandidate[] = plannableRows
     .filter((r) => !crossFirmEnrolledWinnerIds.has(r.winner_id))
+    // Issue #630 — pure vintage pre-filter (defense in depth: the SQL already gated
+    // the pool, but mirroring the predicate here keeps the coverage path symmetric
+    // with the legacy picker and immune to a future SQL-filter refactor). tryEnrollOne
+    // re-checks authoritatively regardless.
+    .filter((r) => !sessionGate || sessionEnrollIneligibleReason(
+      { best_session: r.best_session, session_scored_at: r.session_scored_at, session_grid_version: r.session_grid_version },
+      sessionGate,
+    ) === null)
     .map((r) => ({
       winner_id: r.winner_id,
       firm: '',
@@ -2157,6 +2312,9 @@ async function runCoverageEnrollment(
       instrument_id: r.instrument_id,
       strategy_type_id: r.strategy_type_id,
       score: r.score === null ? 0 : Number(r.score),
+      best_session: r.best_session,
+      session_scored_at: r.session_scored_at === null ? null : r.session_scored_at.toISOString(),
+      session_grid_version: r.session_grid_version,
       akey: deriveArchetypeKey(r.instrument_id, r.contract_size, r.strategy_type_id, r.sl_ticks),
     }));
 
@@ -2287,7 +2445,8 @@ async function enrollFirm(
   opts: CliOptions,
   summary: RefreshSummary,
   cfg: ConfigRow,
-  crossFirmEnrolledWinnerIds?: Set<string>
+  crossFirmEnrolledWinnerIds?: Set<string>,
+  sessionGate?: SessionGate | null,
 ): Promise<void> {
   const targetTotal = opts.maxBenchPerFirm ?? cfg.target_bench_size;
   if (opts.maxBenchPerFirm && opts.maxBenchPerFirm > cfg.target_bench_size && !opts.force) {
@@ -2328,7 +2487,7 @@ async function enrollFirm(
   // Phase passed to fetchTopCandidates is firm-agnostic + phase-agnostic per the
   // Phantom-4 hot-fix comment block at the function site; we pass 'eval' as the
   // canonical default here purely for the (currently void) parameter.
-  const candidates = await fetchTopCandidates(sql, cfg.firm, 'eval');
+  const candidates = await fetchTopCandidates(sql, cfg.firm, 'eval', sessionGate ?? null);
 
   // Issue #374 — diversified picker. Pull the firm's current bench composition,
   // then walk score-ranked candidates filtering by per-instrument + per-strategy-type
@@ -2344,7 +2503,8 @@ async function enrollFirm(
     diversitySnap,
     overallOpen,
     targetTotal,
-    crossFirmEnrolledWinnerIds
+    crossFirmEnrolledWinnerIds,
+    sessionGate ?? null,
   );
 
   // Dry-run preview: emit the planned bench delta so the operator can verify.
@@ -2428,6 +2588,32 @@ async function tryEnrollOne(
   }
   if (!cand.backtest_training_end_date) {
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
+  }
+
+  // Issue #630 — AUTHORITATIVE vintage gate. tryEnrollOne is the sole path every
+  // enrollment routes through (legacy picker, coverage, rotate, auto-bump, re-enroll),
+  // so re-checking HERE — against a FRESH DB read of the winner's session columns and a
+  // FRESH MAX(session_grid_version), NOT the candidate's carried fields — makes the
+  // vintage guard impossible to bypass from any caller. Only engages with --session-aware.
+  if (opts.sessionAware) {
+    const sv = await sql<{ best_session: string | null; session_scored_at: Date | null; session_grid_version: number | null; cur: number | null }[]>`
+      SELECT w.best_session                                              AS best_session,
+             w.session_scored_at                                         AS session_scored_at,
+             w.session_grid_version                                      AS session_grid_version,
+             (SELECT MAX(session_grid_version) FROM winners WHERE session_grid_version IS NOT NULL) AS cur
+        FROM winners w
+       WHERE w.id = ${cand.winner_id}
+    `;
+    const row = sv[0];
+    const reason = row
+      ? sessionEnrollIneligibleReason(
+          { best_session: row.best_session, session_scored_at: row.session_scored_at, session_grid_version: row.session_grid_version },
+          { currentVintage: row.cur === null ? null : Number(row.cur), excludeAsia: opts.excludeAsia },
+        )
+      : 'session_winner_missing';
+    if (reason) {
+      return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason };
+    }
   }
 
   // Already-enrolled-for-firm check. Partial unique idx_bench_unique_active covers
@@ -2944,7 +3130,7 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
   };
 }
 
-async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise<Candidate[]> {
+async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: SessionGate | null = null): Promise<Candidate[]> {
   // SCHEMA-REALITY (2026-05-15, issue #259 Phantom-4 close-out + 2026-05-15 hot-fix):
   //
   // 1. Dropped HTTP path to https://ralph.rhds.dev/api/categories/firm/{firm}?phase=... entirely.
@@ -2971,6 +3157,9 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
     backtest_training_end_date: Date | null;
     expected_weekly_trades: string | number | null;
     score: string | number | null;
+    best_session: string | null;
+    session_scored_at: Date | null;
+    session_grid_version: number | null;
   }[]>`
     SELECT
       w.id                                                        AS winner_id,
@@ -2983,7 +3172,10 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
       w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
       r.backtest_end                                              AS backtest_training_end_date,
       COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
-      w.apex_potential_score                                      AS score
+      w.apex_potential_score                                      AS score,
+      w.best_session                                              AS best_session,
+      w.session_scored_at                                         AS session_scored_at,
+      w.session_grid_version                                      AS session_grid_version
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.status IN ('validated','deployed')
@@ -2991,6 +3183,16 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
       AND w.trials_at_discovery > 0
       AND w.apex_potential_score IS NOT NULL
       AND r.backtest_end IS NOT NULL
+      -- Issue #630 vintage gate (pool shaping; mirrors sessionEnrollIneligibleReason).
+      -- When gate is null the bound TRUE short-circuits the whole clause (no filter),
+      -- so non-session-aware runs draw the identical pool as before. When gate is set,
+      -- only winners scored at the CURRENT vintage survive into the top-N pool (so the
+      -- LIMIT is not starved by stale/unscored winners ranked above eligible ones).
+      AND (${gate === null}
+           OR (w.session_scored_at IS NOT NULL
+               AND w.best_session IS NOT NULL
+               AND w.session_grid_version = ${gate?.currentVintage ?? null}
+               AND (${!(gate?.excludeAsia ?? false)} OR w.best_session <> 'ASIA')))
     ORDER BY w.apex_potential_score DESC NULLS LAST
     LIMIT ${DIVERSITY_CANDIDATE_POOL_SIZE}
   `;
@@ -3006,6 +3208,9 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase): Promise
     instrument_id: r.instrument_id,
     strategy_type_id: r.strategy_type_id,
     score: r.score === null ? 0 : Number(r.score),
+    best_session: r.best_session,
+    session_scored_at: r.session_scored_at === null ? null : r.session_scored_at.toISOString(),
+    session_grid_version: r.session_grid_version,
   }));
 }
 
@@ -3043,7 +3248,17 @@ interface DiversityRejection {
   // 'duplicate_winner'            → already enrolled on THIS firm's bench (per-firm dedup, issue #374).
   // 'cross_firm_duplicate_winner' → already enrolled on ANOTHER firm's bench, or already picked for an
   //                                 earlier firm in this same refresh run (cross-firm dedup, issue #406).
-  reason: 'duplicate_winner' | 'cross_firm_duplicate_winner' | 'instrument_cap' | 'strategy_type_cap';
+  // 'session_no_fleet_vintage' / 'session_unscored' / 'session_stale_vintage' /
+  // 'session_asia_excluded'       → issue #630 vintage gate (only when a sessionGate is passed).
+  reason:
+    | 'duplicate_winner'
+    | 'cross_firm_duplicate_winner'
+    | 'instrument_cap'
+    | 'strategy_type_cap'
+    | 'session_no_fleet_vintage'
+    | 'session_unscored'
+    | 'session_stale_vintage'
+    | 'session_asia_excluded';
 }
 
 interface DiversityPickResult {
@@ -3111,7 +3326,11 @@ export function pickDiversifiedCandidates(
   snap: DiversitySnapshot,
   slotsToFill: number,
   targetBenchSize: number,
-  crossFirmEnrolledWinnerIds?: Set<string>
+  crossFirmEnrolledWinnerIds?: Set<string>,
+  // Issue #630 — when present, a winner that is not current-vintage (or ASIA when
+  // excluded) is rejected BEFORE the diversity caps so a stale/unscored winner can
+  // never consume a seat. Absent → no session gate (default, pre-#630 behavior).
+  sessionGate?: SessionGate | null,
 ): DiversityPickResult {
   const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * targetBenchSize));
   const strategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * targetBenchSize));
@@ -3129,6 +3348,24 @@ export function pickDiversifiedCandidates(
 
   for (const c of candidates) {
     if (picked.length >= slotsToFill) break;
+    // Issue #630 vintage gate (FIRST check — a stale/unscored/ASIA winner is never a
+    // valid pick regardless of diversity headroom). Per-winner predicate, so this never
+    // compares two candidates' vintages (AC3). Mirrors the SQL pool filter + the
+    // tryEnrollOne authoritative re-check; sessionEnrollIneligibleReason is the one
+    // shared source of truth for all three.
+    if (sessionGate) {
+      const ineligible = sessionEnrollIneligibleReason(c, sessionGate);
+      if (ineligible) {
+        rejected.push({
+          winner_id: c.winner_id,
+          instrument_id: c.instrument_id,
+          strategy_type_id: c.strategy_type_id,
+          score: c.score,
+          reason: ineligible as DiversityRejection['reason'],
+        });
+        continue;
+      }
+    }
     if (enrolledIds.has(c.winner_id)) {
       rejected.push({
         winner_id: c.winner_id,
@@ -3283,7 +3520,7 @@ async function reEnrollOne(sql: Sql, winnerId: string, dryRun: boolean, allowRol
 
   if (dryRun) {
     // 're_enroll' is not in the Command union; use 'enroll' for the dry-run emitter scaffolding.
-    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, coverageDisabled: false, coverageQuorum: DEFAULT_COVERAGE_QUORUM, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
+    emitDrySql({ command: 'enroll', firm: null, dryRun: true, json: false, confirm: false, allowRollTest, force: false, reEnrollWinnerId: winnerId, maxBenchPerFirm: null, emitTelegram: false, firstRun: false, help: false, targetBenchSize: null, diversificationStrict: false, coverageDisabled: false, coverageQuorum: DEFAULT_COVERAGE_QUORUM, sessionAware: false, excludeAsia: false, wipeBench: false, autoBumpEvict: false, verificationCohortWinners: [], verificationCohortAccountPattern: null, verificationCohortContractSize: null, verificationCohortDll: null, verificationCohortMaxdd: null }, 'RE_ENROLL bench row + bench live_strategy', { firm: r.firm, winner_id: winnerId, sim_account_id: seat });
     return 0;
   }
 
