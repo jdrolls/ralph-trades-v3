@@ -284,6 +284,31 @@ def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     return not name.startswith(_FWD_TEST_PREFIX)
 
 
+# Issue #658 (Component 3 of #653): NT stop-through-market SL rejection.
+# When the market moves through the intended stop price during the ~3.5s
+# entry round-trip, NT rejects the SL leg with one of these two messages.
+_STOP_THROUGH_MARKET_PATTERNS = (
+    "can't be placed below the market",
+    "can't be placed above the market",
+)
+
+
+def _is_stop_through_market_error(error_msg: str) -> bool:
+    """Return True when a bracket rejection is a stop-through-market SL leg failure.
+
+    NT error classes:
+      "Buy stop or buy stop limit orders can't be placed below the market."
+      "Sell stop or sell stop limit orders can't be placed above the market."
+
+    The entry fills before NT tries to attach the SL stop; the position is
+    then naked. The caller should immediately fire an emergency flatten.
+    """
+    if not error_msg:
+        return False
+    lower = error_msg.lower()
+    return any(p in lower for p in _STOP_THROUGH_MARKET_PATTERNS)
+
+
 # #564: fallback for the stale-fill move multiple when config can't be read.
 # MUST mirror config.Settings.ralph_stale_fill_move_mult's default. 2.5 catches
 # the high-value live-funded 243 phantom (45.5pt move vs a 13.9pt bracket = 3.3x)
@@ -2215,6 +2240,20 @@ class StrategyExecutor:
             self._daily_rejections[strategy.id] = daily_count
             if daily_count == 1:
                 asyncio.ensure_future(self._notify_rejection_alert(strategy, instrument, daily_count))
+            # Issue #658: stop-through-market SL rejection → immediate emergency flatten.
+            # CrossTrade sends entry+TP+SL as one bracket webhook. NT fills the
+            # market entry first, then attaches the stop — if the market moved
+            # through the stop price during the ~3.5s round-trip, NT rejects the
+            # SL leg and the position sits naked. Fire an async flatten task now
+            # rather than waiting ~60s for the reconcile orphan detector to catch it.
+            if self.broker == "crosstrade" and _is_stop_through_market_error(
+                getattr(result, "error", "") or ""
+            ):
+                asyncio.ensure_future(
+                    self._sl_reject_emergency_flatten(
+                        strategy, instrument, getattr(result, "error", "")
+                    )
+                )
             try:
                 # v5.2.3 / issue #320: pass the entry_timing_mode the order was
                 # dispatched under (the parameter `mode`), NOT the current live
@@ -2562,6 +2601,83 @@ class StrategyExecutor:
             instrument=instrument,
             reason=f"daily_rejection_count={count}",
         )
+
+    async def _sl_reject_emergency_flatten(
+        self, strategy: LiveStrategy, instrument: str, error_msg: str,
+    ) -> None:
+        """Issue #658: emergency flatten after a stop-through-market SL rejection.
+
+        Runs in its own asyncio task via ensure_future — never blocks the caller.
+        The entry leg filled but the SL stop was rejected (stop landed on the wrong
+        side of market during the ~3.5s round-trip). Calls _flatten_with_verify to
+        close the naked position immediately rather than waiting for the reconcile
+        loop (~60s) to catch it as an orphan.
+        """
+        try:
+            log.error(
+                "sl_reject_flatten_triggered: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, error_msg,
+            )
+            ok = await self._flatten_with_verify(strategy, instrument)
+            if ok:
+                log.warning(
+                    "sl_reject_flatten_success: strategy_id=%d instrument=%s",
+                    strategy.id, instrument,
+                )
+            else:
+                log.error(
+                    "sl_reject_flatten_failed: strategy_id=%d instrument=%s"
+                    " — reconcile loop will catch as orphan",
+                    strategy.id, instrument,
+                )
+            asyncio.ensure_future(
+                self._notify_sl_reject_flatten(strategy, instrument, error_msg, ok)
+            )
+        except Exception as e:
+            log.error(
+                "sl_reject_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+
+    async def _notify_sl_reject_flatten(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        error_msg: str,
+        flatten_ok: bool,
+    ) -> None:
+        """Issue #658: Telegram alert for stop-through-market SL rejection + emergency flatten."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=sl_reject_flatten strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        status_label = "SENT (verify in NT)" if flatten_ok else "FAILED — manual flatten required"
+        msg = (
+            "\U0001f6a8 <b>Ralph SL Rejected → Emergency Flatten</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Instrument: {instrument}\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"NT error: {error_msg}\n"
+            f"Emergency flatten: <b>{status_label}</b>\n\n"
+            "Entry filled but SL leg rejected (stop-through-market). "
+            "Verify position is flat in NinjaTrader."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
 
     async def _notify_reconcile_mismatch(
         self,
