@@ -1035,12 +1035,15 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # ========== Gate 13: Non-RTH live-seat canary (issue #599 — EPIC #595 P2) ==========
     # FT-pipeline P2 deployment safety. A funded (role != 'bench') live seat may
     # run a NON-RTH session only after it clears per-session slippage + per-firm
-    # legality + tight-stop + gap gates (Gates A-E). The slippage/legality RECORD
-    # producer is Gate C (a follow-up PR) — it does not exist yet — so there is
-    # currently NO source from which a non-RTH live seat could be certified.
-    # Therefore any non-bench live seat carrying a non-RTH session window is, by
-    # the fail-closed invariant ("missing data = blocked, never assumed-safe"), a
-    # HARD CRITICAL: it is trading a session that has never been deploy-gated.
+    # legality + tight-stop + gap gates (Gates A-E). Gate C (#635) is now the
+    # slippage RECORD producer: scripts/session_slippage_record.py writes a
+    # `session_slippage_records` row (passing=true) once a window's survivorship-
+    # aware, ET-hour-stratified slippage is measured + passing. THIS query reads
+    # that source — a non-RTH live seat with a passing record MATCHING ITS EXACT
+    # WINDOW is ALLOWED; one without (no record, FAIL record, or a record for a
+    # different window) is still a HARD CRITICAL (fail-closed: "missing data =
+    # blocked, never assumed-safe"). The window-exact match means a record only
+    # certifies the window it actually measured.
     #
     # This gate catches an EXPLICIT non-RTH window written to live_strategies
     # (session_start NOT NULL and != 09:30-16:00): OVERLAP, NY_EXT, LONDON, ASIA,
@@ -1071,6 +1074,14 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
            AND ls.session_start IS NOT NULL
            AND (ls.session_start <> TIME '09:30'
                 OR ls.session_end IS DISTINCT FROM TIME '16:00')
+           -- Gate C (#635): ALLOW a seat that has a passing slippage record for its
+           -- EXACT traded window; only flag seats with NO such certification.
+           AND NOT EXISTS (
+                 SELECT 1 FROM session_slippage_records ssr
+                  WHERE ssr.strategy_id = ls.id
+                    AND ssr.passing = true
+                    AND ssr.session_start_et = ls.session_start
+                    AND ssr.session_end_et   = ls.session_end)
          ORDER BY ls.id" 2>&1) || GATE13_PSQL_RC=$?
 
     if (( GATE13_PSQL_RC != 0 )); then
@@ -1089,7 +1100,7 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
                 printf "ls.id=%s on %s role=%s window=%s-%s; ", $1, $2, $3, $4, $5
             }' | sed 's/; $//')
             log_critical "GATE_13" \
-                "${GATE13_COUNT} enabled non-bench live seat(s) run a NON-RTH session with NO passing per-session slippage+legality record (#599 P2 Gates A-E): ${GATE13_DETAIL}. Fail-closed: a non-RTH funded session must clear deploy gates first. Recovery: hold the seat RTH-only (clear session_start/session_end, or set 09:30-16:00), or sim/bench-deploy the window to accumulate gated slippage data before funded cutover."
+                "${GATE13_COUNT} enabled non-bench live seat(s) run a NON-RTH session with NO passing per-session slippage record for that exact window (#599 P2 / Gate C #635): ${GATE13_DETAIL}. Fail-closed: a non-RTH funded session must clear deploy gates first. Recovery: hold the seat RTH-only (clear session_start/session_end, or set 09:30-16:00), or sim/bench-deploy the window and run scripts/session_slippage_record.py to accumulate a passing slippage record before funded cutover."
         fi
     fi
     # ========== End Gate 13 ==========

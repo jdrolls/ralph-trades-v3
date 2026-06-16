@@ -130,6 +130,23 @@ Re-evaluation requires a fresh 30-day cross-broker slippage measurement on the c
 
 ---
 
+## Per-session, survivorship-aware variant (Gate C, #635)
+
+For NON-RTH session deployment (EPIC #595 P2), the two floors above are applied
+**per ET hour** (not all-hours) and against a **survivorship-aware** sample, because
+the silver-calibrated all-hours floor does NOT transfer to thin overnight hours.
+
+`scripts/session_slippage_record.py` measures one sim/bench seat's candidate window and
+persists a `session_slippage_records` row. Beyond the both-filled-within-5s pairs that
+`session_slippage_check.py` (#597) measures, it counts the adverse signals naive pairing
+hides — **unfilled** (`nt_rejection_events`) and **fill-then-instant-stop**
+(`live_positions` opened+closed within seconds at a loss) — as `survivorship_rate`. A
+window over the survivorship cap fails even when the surviving pairs look clean (the
+2026-05-07 silver killer). `n<30` in-window samples = fail-closed (no record → blocked).
+Note: the issue named a `signal_emit` table; none exists (journalctl marker only), so
+these durable rejection/instant-stop sources stand in. See
+[14-NONRTH-DEPLOY-GATES.md](14-NONRTH-DEPLOY-GATES.md) → "Gate C".
+
 ## Related
 
 - Issue [#196](https://github.com/jdrolls/ralph-trades-v3/issues/196) — original report

@@ -4017,6 +4017,49 @@ export function isNonRthBestSession(bestSession: string | null | undefined): boo
   return s !== '' && s !== 'RTH';
 }
 
+// Gate C (#635). Stable key for a passing per-(winner, session) slippage record.
+export function slippageRecordKey(winnerId: string, session: string | null | undefined): string {
+  return `${winnerId}|${(session ?? '').trim().toUpperCase()}`;
+}
+
+// Pure held-decision predicate (DB-path integration tested). A non-RTH candidate is
+// HELD RTH-only UNLESS a passing slippage record exists for its (winner, session) — the
+// Gate C slippage leg. `slippageCleared` clearing the hold does NOT by itself authorize a
+// funded non-RTH deploy: legality (Gate A), session-edge-validation, and the P3 cutover
+// (#600) still govern, and the live executor trades RTH until that cutover writes the
+// session columns. The hard runtime enforcer is the live-trading-check.sh Gate 13 canary.
+export function resolveHeldRthOnly(
+  bestSession: string | null | undefined,
+  winnerId: string,
+  passingSlippage: ReadonlySet<string>,
+): { heldRthOnly: boolean; slippageCleared: boolean } {
+  if (!isNonRthBestSession(bestSession)) {
+    return { heldRthOnly: false, slippageCleared: false };
+  }
+  const slippageCleared = passingSlippage.has(slippageRecordKey(winnerId, bestSession));
+  return { heldRthOnly: !slippageCleared, slippageCleared };
+}
+
+// Load the set of (winner_id, session_name) that have a PASSING Gate-C slippage record.
+// The table may not exist on an un-migrated DB — fail-SAFE to an empty set (every non-RTH
+// candidate stays held, the correct fail-closed posture) rather than throwing.
+export async function loadPassingSlippageRecords(sql: Sql): Promise<Set<string>> {
+  try {
+    const rows = await sql<{ winner_id: string | null; session_name: string }[]>`
+      SELECT DISTINCT winner_id, session_name
+      FROM session_slippage_records
+      WHERE passing = TRUE AND winner_id IS NOT NULL
+    `;
+    return new Set(rows.filter((r) => r.winner_id).map((r) => slippageRecordKey(r.winner_id as string, r.session_name)));
+  } catch (e) {
+    console.warn(
+      `[promote] session_slippage_records unreadable (${(e as Error).message}) — ` +
+        `treating all non-RTH candidates as held_rth_only (fail-closed).`,
+    );
+    return new Set();
+  }
+}
+
 interface LiveCohortRow {
   instrument_id: string;
   strategy_type_id: string;
@@ -4081,6 +4124,11 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
     incrementCount(strategyTypeCount, row.strategy_type_id);
   }
 
+  // Gate C (#635): pre-load passing per-(winner, session) slippage records so the
+  // held_rth_only decision reads a real certification source instead of categorically
+  // holding every non-RTH candidate.
+  const passingSlippage = await loadPassingSlippageRecords(sql);
+
   // #488 / PRD §8.3: firm is carried by forward_test_bench, not by live_strategies/winners,
   // so the promotion eligibility read remains global and diversity-capped at the live cohort.
   const eligible = await sql<PromotionCandidateRow[]>`
@@ -4105,19 +4153,31 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
 
   for (const row of eligible) {
     try {
-      // #599 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY (see
-      // isNonRthBestSession). The seat still promotes (RTH); the non-RTH session
-      // is withheld pending P2 gates. Logged + annotated so the held decision is
-      // operator-visible and the canary/follow-up PRs can act on it.
-      const heldRthOnly = isNonRthBestSession(row.best_session);
+      // #599/#635 deploy-gate verdict: non-RTH best_session is HELD RTH-ONLY unless a
+      // passing Gate-C slippage record clears the slippage leg. The seat still promotes
+      // (RTH); the non-RTH session stays withheld until the P3 cutover (#600), which
+      // also applies legality + edge gates. Logged so the held decision is operator-visible.
+      const { heldRthOnly, slippageCleared } = resolveHeldRthOnly(
+        row.best_session,
+        row.winner_id,
+        passingSlippage,
+      );
       const heldNote = heldRthOnly
         ? `; held_rth_only(best_session=${row.best_session})`
-        : '';
+        : slippageCleared
+          ? `; slippage_cleared(best_session=${row.best_session})`
+          : '';
       if (heldRthOnly) {
         console.warn(
           `[promote] held_rth_only live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
-            `best_session=${row.best_session} — non-RTH session withheld pending #599 P2 gates ` +
-            `(slippage/legality/tight-stop/gap); seat deploys RTH-only.`,
+            `best_session=${row.best_session} — non-RTH session withheld: no passing Gate-C ` +
+            `slippage record (#635); seat deploys RTH-only.`,
+        );
+      } else if (slippageCleared) {
+        console.warn(
+          `[promote] slippage_cleared live_strategy_id=${row.id} winner_id=${row.winner_id} ` +
+            `best_session=${row.best_session} — Gate-C slippage leg PASSED; non-RTH deploy still ` +
+            `gated by legality/edge + P3 cutover (#600). Seat deploys RTH-only until then.`,
         );
       }
       const instrumentAtCap = (instrumentCount.get(row.instrument_id) ?? 0) >= instrumentCap;

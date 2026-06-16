@@ -46,32 +46,63 @@ gate. The executor method generalized from `_check_bulenox_news_lockout` to
 firm. To enforce news lockout for another firm, add it to `_NEWS_ENFORCED_FIRMS`.
 See [11-BULENOX-NEWS-LOCKOUTS.md](11-BULENOX-NEWS-LOCKOUTS.md).
 
-### Promotion predicate — held RTH-only
-`scripts/refresh_bench.ts` `promoteVerifiedBenchRows` reads `winners.best_session`.
-A non-RTH candidate is logged + annotated `held_rth_only` (`isNonRthBestSession`): the
-seat still promotes as a standard RTH seat (the executor only trades RTH); its non-RTH
-session is **withheld** pending P2 gates.
+### Promotion predicate — held RTH-only (reads Gate C record, #635)
+`scripts/refresh_bench.ts` `promoteVerifiedBenchRows` reads `winners.best_session` and
+the Gate-C slippage records (`loadPassingSlippageRecords`). A non-RTH candidate is
+`held_rth_only` UNLESS a passing per-`(winner_id, session)` slippage record clears the
+slippage leg (`resolveHeldRthOnly`); when cleared it is annotated `slippage_cleared`.
+Either way the seat still promotes as a standard RTH seat (the executor only trades RTH);
+the non-RTH session is **withheld** until the P3 cutover (#600), which also applies
+legality + edge gates. The table is fail-SAFE to absent → all candidates stay held.
 
-### Canary — runtime hard block
+### Canary — runtime hard block (reads Gate C record, #635)
 `scripts/live-trading-check.sh` **Gate 13** fail-closed-blocks (CRITICAL, exit 2) any
 enabled `role != 'bench'` live seat carrying a non-RTH session window
-(`session_start`/`session_end` set and not 09:30–16:00). Bench seats are excluded —
-forward-test is exactly where a non-RTH window is meant to be sim-deployed first. Since
-no slippage+legality record source exists yet, ANY non-RTH live seat is blocked until a
-follow-up PR (Gate C) supplies a verified record.
+(`session_start`/`session_end` set and not 09:30–16:00) **with NO passing
+`session_slippage_records` row for its EXACT window** (`NOT EXISTS` join on
+`strategy_id` + window times). A seat WITH a passing window-exact record is ALLOWED.
+Bench seats are excluded — forward-test is where a non-RTH window is sim-deployed first.
+
+## Gate C — survivorship-aware per-session slippage (#635, this PR)
+
+**Producer:** `scripts/session_slippage_record.py` measures one sim/bench seat's
+candidate window and UPSERTs a `session_slippage_records` row. It reuses the #597
+cross-broker pairing/floors and ADDS:
+- **Survivorship** — beyond both-filled-within-5s pairs, it counts the adverse signals
+  the naive pairing hides: **unfilled** (`nt_rejection_events`) + **fill-then-instant-stop**
+  (`live_positions` opened+closed within `--instant-stop-secs` at a loss).
+  `survivorship_rate = (unfilled + instant_stop) / n_total`; `> --max-survivorship`
+  (default 0.20) fails the window even when the survivors look clean (the 2026-05-07
+  silver killer). **Premise correction:** the issue named a `signal_emit` table — none
+  exists (it is a journalctl marker); these are the durable survivorship sources.
+- **Per-ET-hour stratification** — floors + survivorship applied per ET hour; any
+  populated hour that violates fails the whole window (thin-hour floors differ from the
+  silver-calibrated ~35t all-hours floor — docs/12).
+- **Fail-closed** — `n_total < 30`, missing floor inputs, or any error → INSUFFICIENT/
+  ERROR → **no record written** → consumers stay blocked. Only terminal PASS/FAIL with
+  `n≥30` persist; `passing` is CHECK-tied to `verdict = 'PASS'`.
+
+**Record shape** (`session_slippage_records`, migration
+`migrate_2026-06-15_session_slippage_records.sql`): `strategy_id` (FK), `winner_id`,
+`session_name`, `session_start_et`/`session_end_et`, sample counts, `survivorship_rate`,
+`verdict`, `passing`, `confidence` (medium|high), `per_hour` JSONB. Unique on
+`(strategy_id, session_start_et, session_end_et)` — latest measurement wins.
+
+**Contract** — `engine/src/core/session_deploy_gate.py` publishes the `SlippageRecord`
+Protocol (`.passing`); `evaluate_nonrth_deploy_gate` returns `all_gates_pass` only when
+the record is present + passing AND legality (Gate A) ok AND session-edge-validated.
+
+**Chicken-and-egg:** no non-RTH live fills exist yet, so the candidate window must be
+sim/bench-deployed first to accrue ≥30 in-window samples before this gate can pass.
 
 ## Deferred (follow-up PRs)
 
-- **Gate C** — survivorship-aware per-session slippage measurement (count unfilled +
-  fill-then-instant-stop signals; ET-hour-stratified floors; `n<30` = fail-closed).
-  Chicken-and-egg: no non-RTH live fills exist yet, so the candidate window must be
-  sim/bench-deployed first to accrue ≥30 in-window paired fills.
-  See [12-COPY-TRADE-SLIPPAGE.md](12-COPY-TRADE-SLIPPAGE.md).
 - **Gate D** — window-scoped tight-stop floor (`sl_ticks > K×(in-window P95 entry slip +
   spread)`, K≥2).
 - **Gate E** — max-adverse-gap kill-test for HELD overnight windows; ASIA `start>end`
   handling in `scripts/execution_verify.py` (ASIA keying landed in #629).
 
-When Gate C ships the record source, the promotion predicate and the Gate 13 canary
-read it and ALLOW a non-RTH seat only on a passing record — until then both stay
-fail-closed.
+## Hard invariant
+No funded non-RTH deploy until per-session slippage is measured + passing (Gate C) AND
+the overnight chain is proven through a CME cycle AND per-firm legality (Gate A) is
+verified. Gate C satisfies the slippage leg only.
