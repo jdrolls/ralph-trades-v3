@@ -23,7 +23,12 @@ import pandas as pd
 from src.database.connection import get_db
 from src.database.models import Winner, Instrument
 from src.live.risk import RiskManager, RiskLimits
-from src.live.session import SessionConfig, get_session_config
+from src.live.session import (
+    ET as _SESSION_ET,
+    SessionConfig,
+    get_session_config,
+    in_cme_maintenance_halt,
+)
 from src.config import MINI_INSTRUMENT_MAP
 from src.tradovate.ibkr_feed import IBKRFeed
 
@@ -2020,6 +2025,19 @@ class StrategyExecutor:
                         strategy_id, str(e),
                     )
 
+    def _in_cme_maintenance_halt(self, now: Optional[datetime] = None) -> bool:
+        """Session-independent CME maintenance-halt check for the entry chokepoint (#644).
+
+        Pure decision seam consumed by _send_order_now so the halt suppression covers the
+        deferred next_bar_open path and GLOBEX/None-session seats that bypass
+        SessionConfig.can_enter(). `now` defaults to wall-clock; a naive value is treated as
+        ET. ET-anchored via the shared in_cme_maintenance_halt helper (DST-correct).
+        """
+        now = now or datetime.now(_SESSION_ET)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=_SESSION_ET)
+        return in_cme_maintenance_halt(now.astimezone(_SESSION_ET))
+
     async def _send_order_now(
         self,
         strategy: "LiveStrategy",
@@ -2039,6 +2057,23 @@ class StrategyExecutor:
         the entry-bar is the bar AFTER the signal bar, so the overlap concept
         is undefined for that mode — the log block is gated off.
         """
+        # CME maintenance-halt suppression (#644, EPIC #595 P3-D) — session-INDEPENDENT
+        # entry gate at the single broker-dispatch chokepoint. SessionConfig.can_enter()
+        # already suppresses windowed sessions, but this is the only entry path that ALSO
+        # covers (a) the next_bar_open deferred dispatch (fires from
+        # _process_pending_next_bar_entries AFTER can_enter passed on the prior bar) and
+        # (b) GLOBEX / None-session seats (session=None -> the executor's
+        # `if strategy.session and not can_enter()` guard never calls can_enter). Fail-closed:
+        # no entry into the daily Globex maintenance halt (no live market -> stale/illiquid
+        # fill). Entry-only — exits and session-close flattening use separate paths, so this
+        # never blocks a flatten.
+        if self._in_cme_maintenance_halt():
+            log.info(
+                "cme_maintenance_halt_entry_suppressed: strategy_id=%d mode=%s action=%s",
+                strategy.id, mode, signal.get("action", "<unknown>"),
+            )
+            return
+
         action = signal["action"]
 
         # V4.0.4: Use translated quantity if available (fractional → mini)

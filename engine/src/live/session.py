@@ -18,6 +18,16 @@ log = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
 
+# CME daily maintenance halt (#644, EPIC #595 P3-D). The Globex maintenance break is
+# ~17:00–18:00 ET for index futures (the executor already skips bar-delivery/resubscribe
+# in that hour). For ENTRY suppression we use a slightly WIDER 16:55–18:05 ET buffer so an
+# overnight window can't fire an entry into — or at the ragged edges of — the halt, where
+# there is no live market and a fill would land at a stale/illiquid price. Fail-closed: the
+# buffer is intentionally conservative (suppress on uncertainty). ET-anchored, so it is
+# DST-correct automatically via et_in_window (which compares wall-clock ET only).
+CME_MAINTENANCE_HALT_START = time(16, 55)
+CME_MAINTENANCE_HALT_END = time(18, 5)
+
 
 @dataclass
 class SessionConfig:
@@ -73,7 +83,24 @@ class SessionConfig:
         return False
 
     def can_enter(self, dt: Optional[datetime] = None) -> bool:
-        """Check if new entries are allowed (not too close to session end)."""
+        """Check if new entries are allowed.
+
+        Two gates: (1) the daily CME maintenance-halt suppression (#644) and
+        (2) the existing not-too-close-to-session-end cutoff.
+
+        The halt gate applies to EVERY instrument and session ahead of the
+        is_active/cutoff logic. RTH (09:30–16:00 ET) never overlaps the
+        16:55–18:05 ET halt buffer, so RTH seats stay byte-identical; only
+        overnight/wrap sessions get the boundary slivers (16:55–17:00 and
+        18:00–18:05 ET) suppressed. Fail-closed (suppress on uncertainty).
+        """
+        # CME maintenance-halt suppression (#644) — ET-anchored, DST-correct.
+        halt_dt = dt or datetime.now(ZoneInfo(self.timezone))
+        if halt_dt.tzinfo is None:
+            halt_dt = halt_dt.replace(tzinfo=ZoneInfo(self.timezone))
+        if in_cme_maintenance_halt(halt_dt.astimezone(ET)):
+            return False
+
         if not self.is_active(dt):
             return False
 
@@ -250,6 +277,18 @@ def et_in_window(et: datetime, start_t: time, end_t: time) -> bool:
     if start_t <= end_t:
         return start_t <= t < end_t
     return t >= start_t or t < end_t  # overnight wrap (ASIA: start > end)
+
+
+def in_cme_maintenance_halt(et: datetime) -> bool:
+    """True if an ET datetime falls inside the daily CME maintenance-halt buffer (#644).
+
+    `et` must already be in America/New_York (the caller converts). The buffer is a
+    non-wrap window 16:55 <= t < 18:05 ET, evaluated via the canonical et_in_window
+    helper, so it is DST-correct as long as `et` was tz-converted to ET first. Reuse
+    this single helper everywhere — do NOT hardcode a parallel UTC band that drifts
+    under DST (#644 OBSERVE caveat).
+    """
+    return et_in_window(et, CME_MAINTENANCE_HALT_START, CME_MAINTENANCE_HALT_END)
 
 
 def session_date(instant: Optional[datetime], session: Optional["SessionConfig"]) -> Optional[date]:
