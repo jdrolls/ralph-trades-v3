@@ -93,7 +93,7 @@ source .venv/bin/activate
 
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/overnight_follower_heartbeat.py" \
-    --lookback-minutes "${FOLLOWER_HEARTBEAT_LOOKBACK:-60}" \
+    --lookback-minutes "${FOLLOWER_HEARTBEAT_LOOKBACK:-2880}" \
     --max-lag-minutes "${FOLLOWER_HEARTBEAT_MAX_LAG:-10}" \
     > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 RAN=1  # heartbeat executed (whatever its exit) — the result branches below own paging

@@ -25,8 +25,16 @@ def _t(mins_ago: float) -> datetime:
     return NOW - timedelta(minutes=mins_ago)
 
 
-def _fill(account, side, qty, mins_ago):
-    return m.Fill(account=account, side=side, quantity=qty, nt_time=_t(mins_ago))
+def _fill(account, side, qty, mins_ago, root="MNQ"):
+    return m.Fill(account=account, side=side, quantity=qty, nt_time=_t(mins_ago), root=root)
+
+
+def _one(master, follower, name="F", now=NOW, lag=MAX_LAG):
+    """evaluate_follower_propagation now returns a list (per-root). These tests use
+    a single root, so collapse to the one verdict."""
+    vs = getattr(m, "evaluate_follower_propagation")(master, follower, name, now, lag)
+    assert len(vs) == 1, f"expected 1 root verdict, got {len(vs)}"
+    return vs[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -66,21 +74,21 @@ def test_isc4_balanced_net_is_ok():
     """master entry+exit mirrored by follower entry+exit -> net 0 == 0 -> OK."""
     master = [_fill("SimCT", "Long", 1, 30), _fill("SimCT", "Short", 1, 25)]
     follower = [_fill("F", "Long", 1, 29.9), _fill("F", "Short", 1, 24.9)]
-    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    v = _one(master, follower, "F", NOW, MAX_LAG)
     assert v.status == "ok" and v.master_net == 0 and v.follower_net == 0
 
 
 def test_isc3_unmirrored_master_is_divergent():
     """master holds +1 (entry only), follower never mirrored, settled -> DIVERGENT."""
     master = [_fill("SimCT", "Long", 1, 30)]   # 30 min ago > 10 min lag
-    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    v = _one(master, [], "F", NOW, MAX_LAG)
     assert v.status == "divergent" and v.master_net == 1 and v.follower_net == 0
 
 
 def test_isc5_recent_mismatch_is_pending():
     """net mismatch but a fill landed within max-lag -> PENDING (no page)."""
     master = [_fill("SimCT", "Long", 1, 3)]    # 3 min < 10 min lag
-    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    v = _one(master, [], "F", NOW, MAX_LAG)
     assert v.status == "pending" and v.master_net == 1 and v.follower_net == 0
 
 
@@ -88,7 +96,7 @@ def test_frozen_copier_at_exit_is_divergent():
     """master round-trips (net 0); follower only opened, its exit FROZEN -> mismatch."""
     master = [_fill("SimCT", "Long", 1, 40), _fill("SimCT", "Short", 1, 30)]  # net 0
     follower = [_fill("F", "Long", 1, 40)]   # exit never propagated -> net +1
-    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    v = _one(master, follower, "F", NOW, MAX_LAG)
     assert v.status == "divergent" and v.master_net == 0 and v.follower_net == 1
 
 
@@ -96,7 +104,7 @@ def test_reverse_follower_without_master_is_divergent():
     """A follower fill with NO corresponding master fill (settled) -> DIVERGENT.
     Net reconciliation catches this; per-fill master->follower pairing did not."""
     follower = [_fill("F", "Long", 1, 30)]
-    v = m.evaluate_follower_propagation([], follower, "F", NOW, MAX_LAG)
+    v = _one([], follower, "F", NOW, MAX_LAG)
     assert v.status == "divergent" and v.master_net == 0 and v.follower_net == 1
 
 
@@ -113,7 +121,7 @@ def test_entry_exit_confusion_does_not_hide_divergence():
     # qty/side. Prove the asymmetric case the pairing approach got WRONG is caught:
     master2 = [_fill("SimCT", "Short", 1, 30), _fill("SimCT", "Short", 1, 28)]  # net -2
     follower2 = [_fill("F", "Short", 1, 30)]                                    # net -1
-    v = m.evaluate_follower_propagation(master2, follower2, "F", NOW, MAX_LAG)
+    v = _one(master2, follower2, "F", NOW, MAX_LAG)
     assert v.status == "divergent" and v.master_net == -2 and v.follower_net == -1
 
 
@@ -121,20 +129,20 @@ def test_malformed_fails_closed_not_dropped():
     """ANY malformed fill -> unverifiable (fail-closed); we do NOT sum survivors."""
     master = [_fill("SimCT", "Long", 1, 30), _fill("SimCT", None, 1, 28)]  # one malformed
     follower = [_fill("F", "Long", 1, 30)]
-    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    v = _one(master, follower, "F", NOW, MAX_LAG)
     assert v.status == "unverifiable"
 
 
 def test_malformed_follower_also_fails_closed():
     master = [_fill("SimCT", "Long", 1, 30)]
     follower = [_fill("F", "Long", None, 30)]   # malformed follower fill
-    v = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    v = _one(master, follower, "F", NOW, MAX_LAG)
     assert v.status == "unverifiable"
 
 
 def test_no_fills_is_ok():
     """Quiet window, nothing traded -> net 0 == 0 -> OK (no false page)."""
-    v = m.evaluate_follower_propagation([], [], "F", NOW, MAX_LAG)
+    v = _one([], [], "F", NOW, MAX_LAG)
     assert v.status == "ok" and v.master_net == 0 and v.follower_net == 0
 
 
@@ -142,18 +150,33 @@ def test_exact_boundary_age_equals_maxlag_is_pending():
     """age == max_lag exactly -> still within window (<=) -> PENDING, not divergent.
     Pins the strict-vs-inclusive boundary (pr-test-analyzer LOW)."""
     master = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG))]  # exactly max_lag old
-    v = m.evaluate_follower_propagation(master, [], "F", NOW, MAX_LAG)
+    v = _one(master, [], "F", NOW, MAX_LAG)
     assert v.status == "pending"
     # one second older -> divergent
     master2 = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG + 1))]
-    v2 = m.evaluate_follower_propagation(master2, [], "F", NOW, MAX_LAG)
+    v2 = _one(master2, [], "F", NOW, MAX_LAG)
     assert v2.status == "divergent"
+
+
+def test_per_root_reconciliation():
+    """Fills are grouped by ACTUAL traded root: a balanced root and a divergent
+    root on the same follower yield one verdict each, divergence isolated to its
+    root. Closes the mini-map CRITICAL (reconcile the root that traded, not the
+    winner root)."""
+    master = [_fill("SimCT", "Long", 1, 30, root="MNQ"),       # MNQ balanced
+              _fill("SimCT", "Long", 1, 30, root="MES")]        # MES master holds +1
+    follower = [_fill("F", "Long", 1, 30, root="MNQ")]          # MNQ mirrored; MES NOT
+    vs = m.evaluate_follower_propagation(master, follower, "F", NOW, MAX_LAG)
+    by_root = {v.root: v for v in vs}
+    assert by_root["MNQ"].status == "ok"
+    assert by_root["MES"].status == "divergent" and by_root["MES"].master_net == 1 \
+        and by_root["MES"].follower_net == 0
 
 
 def test_naive_timestamps_treated_as_utc():
     naive_m = m.Fill("SimCT", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
     naive_f = m.Fill("F", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
-    v = m.evaluate_follower_propagation([naive_m], [naive_f], "F", NOW, MAX_LAG)
+    v = _one([naive_m], [naive_f], "F", NOW, MAX_LAG)
     assert v.status == "ok"
 
 
@@ -214,23 +237,21 @@ def _install_fakes(monkey_seats, monkey_check, fire_sequence):
 
 
 def test_run_surfaces_divergent_and_dedups():
-    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
-                      follower_accounts=["APEX"])
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
-    sv.per_follower = [m.FollowerVerdict("APEX", status="divergent",
+    sv.per_follower = [m.FollowerVerdict("APEX", root="MNQ", status="divergent",
                                          master_net=1, follower_net=0, detail="d")]
     calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[True])
     rc, payload = m.run(None, 60, 10, 30, dry_run=False)
     assert rc == 0
     assert payload["seats_checked"] == 1 and payload["findings"] == 1 and payload["ok"] == 0
-    assert payload["surfaced"][0]["type"] == "DIVERGENT"
-    # Dedup subject must include seat + follower + type (distinct divergences page distinctly).
-    assert calls == [("follower_propagation_heartbeat", "243:APEX:DIVERGENT", 30)]
+    assert payload["surfaced"][0]["type"] == "DIVERGENT" and payload["surfaced"][0]["root"] == "MNQ"
+    # Dedup subject must include seat + follower + ROOT + type (distinct divergences page distinctly).
+    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT", 30)]
 
 
 def test_run_dedup_suppresses_repeat():
-    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
-                      follower_accounts=["APEX"])
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
@@ -240,8 +261,7 @@ def test_run_dedup_suppresses_repeat():
 
 
 def test_run_dry_run_never_calls_dedup():
-    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", root="MGC",
-                      follower_accounts=["APEX"])
+    seat = m.SeatSpec(strategy_id=243, sim_account_name="SimCT-Apex3", follower_accounts=["APEX"])
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
@@ -251,8 +271,7 @@ def test_run_dry_run_never_calls_dedup():
 
 
 def test_run_clean_seat_counts_ok():
-    seat = m.SeatSpec(strategy_id=190, sim_account_name="SimCT-Apex-2", root="MNQ",
-                      follower_accounts=["PAAPEX"])
+    seat = m.SeatSpec(strategy_id=190, sim_account_name="SimCT-Apex-2", follower_accounts=["PAAPEX"])
     sv = m.SeatVerdict(strategy_id=190, sim_account="SimCT-Apex-2", followers=["PAAPEX"])
     sv.per_follower = [m.FollowerVerdict("PAAPEX", status="ok", master_net=0, follower_net=0)]
     _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
