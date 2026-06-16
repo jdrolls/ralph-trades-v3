@@ -11,24 +11,43 @@
 #      to the journal as `executor_heartbeat: ...`) is older than 5 min,
 #      meaning the in-process watchdog itself has stalled.
 #
-# Restarts are SCOPED to market sessions (12:00–20:00 UTC Mon–Fri) — outside
-# those hours we alert via Telegram but do NOT auto-restart, since the engine
-# may be intentionally stopped over weekends/holidays.
+# Restarts are SCOPED to CME futures trading hours — outside them we alert via
+# Telegram but do NOT auto-restart, since the engine may be intentionally
+# stopped over the weekend / daily maintenance break and a restart would fight
+# the operator.
 #
-# Window start widened 13:30→12:00 UTC for the OVERLAP-window pilot (#597 /
-# EPIC #595·P0.5): OVERLAP seats enter from 08:00 ET (= 12:00 UTC under EDT),
-# BEFORE RTH's 09:30 ET open, so a pre-open executor failure must be auto-
-# recovered, not merely alerted. This widens BOTH recovery paths below — a
-# down/failed service AND an active-but-stale heartbeat — into the 08:00–09:30
-# ET band. Pre-pilot, no seat trades before RTH, so a restart in that band has
-# no open position to disrupt. ONCE OVERLAP seats are live, a stale-heartbeat
-# restart during 08:00–09:30 ET CAN interrupt a live OVERLAP position — an
-# accepted tradeoff: the executor reloads open positions on restart, so
-# auto-recovering a wedged executor beats leaving it wedged through the window.
-# (The UTC bounds assume EDT, matching this script's existing convention; under
-# EST 12:00 UTC = 07:00 ET, which only over-covers the pre-market hour and is
-# harmless. A DST-correct ET gate — and the pre-existing 20:00-UTC end bound
-# that drops the final RTH hour under EST — are out of scope for #597.)
+# Window widened to the FULL CME Globex envelope (issue #643 / EPIC #595·P3-C),
+# replacing the prior OVERLAP-pilot band (12:00–20:00 UTC, #597). Rationale: a
+# strategy cannot promote to a session window the watchdog won't recover, so
+# this is the HARD pre-deploy gate for any non-RTH (overnight) seat. The CME
+# Globex envelope is the UNION of every session a deployed seat could use —
+# GLOBEX ⊇ RTH / OVERLAP / ASIA / LONDON / NY_EXT (see engine session windows)
+# — so the watchdog covers whatever session a seat promotes into WITHOUT any
+# per-deploy retuning. We chose this superset over a DB-derived "union of the
+# currently-deployed seats' sessions" because querying the DB from a 2-min
+# watchdog adds a fail-open dependency (DB down → no window → no recovery),
+# whereas the CME envelope is computable from `date` alone and permanently
+# covers every session.
+#
+# In-session (auto-restart) iff CME Globex is OPEN, computed in the exchange's
+# home timezone (America/Chicago, DST-correct — strictly better than the prior
+# EDT-assumed UTC bounds):
+#   * Sun:      open from 17:00 CT (Globex weekly open)
+#   * Mon–Thu:  open 24h EXCEPT the 16:00–17:00 CT daily maintenance break
+#   * Fri:      open until 16:00 CT (Globex weekly close)
+#   * Sat:      closed all day
+# During the daily maintenance break and the weekend gap CME is not trading, so
+# no seat can have a fillable open position — alert-only there is correct.
+# Holiday over-cover is harmless and intentionally NOT calendared: on a CME
+# holiday the market is closed, so an auto-restart merely reloads an idle
+# executor with no open position (same "harmless over-cover" convention the
+# prior pre-market band used). The load-bearing non-trading exclusions are the
+# weekend gap and the daily maintenance break, both handled above.
+#
+# Once overnight (non-RTH) seats are live, a stale-heartbeat restart inside the
+# overnight session CAN interrupt a live position — an accepted tradeoff: the
+# executor reloads open positions on restart, so auto-recovering a wedged
+# executor beats leaving it wedged through the session.
 #
 # Boot grace (BOOT_GRACE_SEC=900, i.e. 15 min) — the executor's cold-start
 # sequence runs IBKR contract qualification + bar loading sequentially across
@@ -87,25 +106,40 @@ log() {
     fi
 }
 
-# In-market check: 12:00–20:00 UTC Mon–Fri (widened from 13:30 for #597, see header).
-# DOW: 1=Mon ... 5=Fri ... 7=Sun
-# Session bounds in UTC (widened start; see header). Plain constants — NOT env-
-# overridable, so production can't silently shift the watchdog's auto-restart window.
-MARKET_SESSION_START_UTC=1200
-MARKET_SESSION_END_UTC=2000
+# In-market check: full CME Globex trading envelope (issue #643, see header).
+# Computed in the exchange's home timezone (America/Chicago) so DST is handled
+# correctly. Plain constants in CT — NOT env-overridable, and TZ is hardcoded
+# inline below, so production can't silently shift the auto-restart window.
+# DOW (America/Chicago): 1=Mon ... 5=Fri 6=Sat 7=Sun.
+CME_DAILY_REOPEN_HHMM_CT=1700   # Sun weekly open & Mon–Thu daily reopen (5:00 PM CT)
+CME_DAILY_CLOSE_HHMM_CT=1600    # Fri weekly close & Mon–Thu maintenance start (4:00 PM CT)
 in_market_session() {
-    local dow
-    dow=$(date -u +%u)
-    if [[ "$dow" -gt 5 ]]; then
-        return 1
-    fi
-    local hhmm
-    hhmm=$(date -u +%H%M)
-    # Bash arithmetic on hhmm: START ≤ hhmm < END (default 1200 ≤ hhmm < 2000).
-    if [[ "$hhmm" -ge "$MARKET_SESSION_START_UTC" && "$hhmm" -lt "$MARKET_SESSION_END_UTC" ]]; then
-        return 0
-    fi
-    return 1
+    local dow hhmm hhmm_n
+    # Hardcode TZ inline (cannot be silently overridden by the service env).
+    dow=$(TZ="America/Chicago" date +%u 2>/dev/null) || return 1
+    hhmm=$(TZ="America/Chicago" date +%H%M 2>/dev/null) || return 1
+    # Fail-safe: a broken/empty `date` → treat as OUT (alert-only, no auto-
+    # restart) — the conservative default, matching prior behavior.
+    [[ "$dow" =~ ^[1-7]$ ]] || return 1
+    [[ "$hhmm" =~ ^[0-9]{4}$ ]] || return 1
+    # Force base-10: a leading-zero hour (e.g. "0830","0930") is invalid octal
+    # and would otherwise error under bash arithmetic. 10# parses as decimal.
+    hhmm_n=$((10#$hhmm))
+    case "$dow" in
+        6)  # Saturday — CME closed all day.
+            return 1 ;;
+        7)  # Sunday — open from the weekly Globex open (17:00 CT).
+            [[ "$hhmm_n" -ge "$CME_DAILY_REOPEN_HHMM_CT" ]] && return 0
+            return 1 ;;
+        5)  # Friday — open until the weekly close (16:00 CT).
+            [[ "$hhmm_n" -lt "$CME_DAILY_CLOSE_HHMM_CT" ]] && return 0
+            return 1 ;;
+        *)  # Mon–Thu — open 24h EXCEPT the 16:00–17:00 CT daily maintenance break.
+            if [[ "$hhmm_n" -ge "$CME_DAILY_CLOSE_HHMM_CT" && "$hhmm_n" -lt "$CME_DAILY_REOPEN_HHMM_CT" ]]; then
+                return 1
+            fi
+            return 0 ;;
+    esac
 }
 
 # Service state
