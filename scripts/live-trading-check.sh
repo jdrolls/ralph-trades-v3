@@ -1101,6 +1101,70 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     fi
     # ========== End Gate 13 ==========
 
+    # ========== Gate 14: Sub-floor stop-loss canary (issue #653 — Component 1) ==========
+    # A too-tight stop on a fast instrument (e.g. a 5-tick RTY/YM ORB) + the ~3.5s order
+    # round-trip latency means the market can move more than the stop distance adverse
+    # between the entry fill and the protective-stop acceptance, so the resolved stop
+    # lands on the WRONG side of the market and NinjaTrader rejects it as
+    # stop-through-market — leaving the position naked until reconcile (root cause of
+    # #574). The refresh_bench enroll/promote guards (#653) prevent NEW sub-floor deploys;
+    # this runtime canary CRITICALs any ENABLED seat (live OR bench — the issue is explicit
+    # that a sub-floor bench seat is a real placement bug, not churn) whose winner sl_ticks
+    # is below its per-instrument floor (instrument_sl_floor view).
+    #
+    # FAIL-CLOSED on every uncertainty so the canary can never under-report: a winner whose
+    # sl_ticks is not a JSON number, OR an instrument with NO floor row (missing from the
+    # view / pess NULL), is flagged just like a true sub-floor seat. Distinct from Gate 13
+    # (session window) — this is the tightness-vs-latency placement gate.
+    #
+    # Fail-closed on psql error (same anti-pattern guard as Gates 7-9, 11, 12, 13). The
+    # distinctive `instrument_sl_floor` substring lets the stub harness route this query.
+    GATE14_PSQL_RC=0
+    GATE14_SUBFLOOR_RAW=$(psql $DB_ARGS -F'|' -c \
+        "SELECT ls.id,
+                COALESCE(sa.name,'?') AS sim_leader,
+                ls.role,
+                w.instrument_id,
+                COALESCE((w.parameters->>'sl_ticks'),'NULL') AS sl_ticks,
+                COALESCE(f.min_sl_ticks::text,'NULL')        AS min_sl_ticks
+         FROM live_strategies ls
+         JOIN winners w      ON w.id  = ls.winner_id
+         JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+         LEFT JOIN instrument_sl_floor f ON f.instrument_id = w.instrument_id
+         WHERE ls.is_enabled = true
+           AND CASE
+                 -- IS DISTINCT FROM (not <>) so a MISSING sl_ticks key (jsonb_typeof
+                 -- of SQL NULL is NULL, and NULL <> 'number' is NULL → row would slip
+                 -- through, a fail-OPEN) is flagged just like a non-number. The numeric
+                 -- cast lives only in the ELSE, reached only for a confirmed number, so
+                 -- a bad value can never throw and drop the whole gate.
+                 WHEN jsonb_typeof(w.parameters->'sl_ticks') IS DISTINCT FROM 'number' THEN true
+                 WHEN f.min_sl_ticks IS NULL THEN true
+                 ELSE (w.parameters->>'sl_ticks')::numeric < f.min_sl_ticks
+               END
+         ORDER BY ls.id" 2>&1) || GATE14_PSQL_RC=$?
+
+    if (( GATE14_PSQL_RC != 0 )); then
+        log_critical "GATE_14" \
+            "psql query for sub-floor stop-loss seats failed (rc=$GATE14_PSQL_RC). Cannot verify per-instrument stop-loss floor — refusing to pass."
+    else
+        # Pipe-delimited rows: id|sim_leader|role|instrument|sl_ticks|min_sl_ticks.
+        # Require a pipe to count a real row (filters the bare "0" sentinel from stubs).
+        GATE14_SUBFLOOR=$(echo "$GATE14_SUBFLOOR_RAW" | grep -v '^$' | grep '|' || true)
+        if [[ -z "$GATE14_SUBFLOOR" ]]; then
+            echo "Gate 14 OK: 0 enabled seats below their per-instrument stop-loss floor"
+        else
+            GATE14_COUNT=$(echo "$GATE14_SUBFLOOR" | wc -l | tr -d ' ')
+            # Format: "ls.id=303 on RTY.v.0 role=bench sl=5 floor=10; ..."
+            GATE14_DETAIL=$(echo "$GATE14_SUBFLOOR" | awk -F'|' '{
+                printf "ls.id=%s on %s role=%s sl=%s floor=%s; ", $1, $4, $3, $5, $6
+            }' | sed 's/; $//')
+            log_critical "GATE_14" \
+                "${GATE14_COUNT} enabled seat(s) below their per-instrument stop-loss floor (#653): ${GATE14_DETAIL}. A sub-floor stop risks broker stop-through-market rejection -> naked position (#574). Recovery: retire or re-parametrize the stop to >= the instrument floor (instrument_sl_floor), or accept the risk via refresh_bench --allow-sub-floor."
+        fi
+    fi
+    # ========== End Gate 14 ==========
+
 fi  # end pre-market gates
 
 
