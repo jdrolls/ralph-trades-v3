@@ -21,6 +21,8 @@ import { join } from 'node:path';
 import {
   pickDiversifiedCandidates,
   sessionEnrollIneligibleReason,
+  tryEnrollSessionReason,
+  sessionGateFromMaxRow,
   type SessionGate,
 } from '../refresh_bench.ts';
 
@@ -193,6 +195,68 @@ describe('#630 vintage picker — pickDiversifiedCandidates', () => {
     const res = pickDiversifiedCandidates(cands, emptySnap(), 10, 30 /* no gate arg */);
     expect(res.picked.map((c) => c.winner_id).sort()).toEqual(['ASIA', 'NULLW', 'STALE']);
     expect(res.rejected.some((r) => String(r.reason).startsWith('session_'))).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Authoritative tryEnrollOne re-check seam — tryEnrollSessionReason
+// (the bypass-proof layer; pure seam so its wiring is testable without a DB)
+// ---------------------------------------------------------------------------
+
+describe('#630 authoritative re-check — tryEnrollSessionReason', () => {
+  const row = (over: Partial<{ best_session: string | null; session_scored_at: string | null; session_grid_version: number | null; currentVintage: number | null }> = {}) => ({
+    best_session: over.best_session === undefined ? 'RTH' : over.best_session,
+    session_scored_at: over.session_scored_at === undefined ? '2026-06-15T00:00:00Z' : over.session_scored_at,
+    session_grid_version: over.session_grid_version === undefined ? CUR : over.session_grid_version,
+    currentVintage: over.currentVintage === undefined ? CUR : over.currentVintage,
+  });
+
+  test('sessionAware off → null (no-op) even on a stale/missing row', () => {
+    expect(tryEnrollSessionReason({ sessionAware: false, excludeAsia: false }, undefined)).toBeNull();
+    expect(tryEnrollSessionReason({ sessionAware: false, excludeAsia: false }, row({ session_grid_version: 1 }))).toBeNull();
+  });
+
+  test('winner row missing on the FRESH read → fail closed (session_winner_missing)', () => {
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: false }, undefined)).toBe('session_winner_missing');
+  });
+
+  test('current-vintage winner → eligible (null)', () => {
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: false }, row())).toBeNull();
+  });
+
+  test('stale-vintage winner → session_stale_vintage', () => {
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: false }, row({ session_grid_version: CUR - 1 }))).toBe('session_stale_vintage');
+  });
+
+  test('fresh read with currentVintage null (fleet unscored) → fail closed', () => {
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: false }, row({ currentVintage: null }))).toBe('session_no_fleet_vintage');
+  });
+
+  test('ASIA respected per excludeAsia flag on the authoritative path', () => {
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: false }, row({ best_session: 'ASIA' }))).toBeNull();
+    expect(tryEnrollSessionReason({ sessionAware: true, excludeAsia: true }, row({ best_session: 'ASIA' }))).toBe('session_asia_excluded');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Gate resolution seam — sessionGateFromMaxRow (fail-closed null vintage)
+// ---------------------------------------------------------------------------
+
+describe('#630 gate resolution — sessionGateFromMaxRow', () => {
+  test('undefined row (no query result) → currentVintage null (fail closed)', () => {
+    expect(sessionGateFromMaxRow(undefined, false)).toEqual({ currentVintage: null, excludeAsia: false });
+  });
+
+  test('{max: null} (no winner scored) → currentVintage null (fail closed)', () => {
+    expect(sessionGateFromMaxRow({ max: null }, false)).toEqual({ currentVintage: null, excludeAsia: false });
+  });
+
+  test('{max: N} → currentVintage N, with excludeAsia threaded through', () => {
+    expect(sessionGateFromMaxRow({ max: CUR }, true)).toEqual({ currentVintage: CUR, excludeAsia: true });
+  });
+
+  test('numeric coercion: string max (postgres bigint) → number', () => {
+    expect(sessionGateFromMaxRow({ max: '3' as unknown as number }, false)).toEqual({ currentVintage: 3, excludeAsia: false });
   });
 });
 

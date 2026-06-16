@@ -160,6 +160,16 @@ export interface SessionVintageFields {
   session_grid_version?: number | null;
 }
 
+// The closed set of vintage-gate skip reasons. Named so it can be (a) the predicate's
+// return type and (b) a member of DiversityRejection['reason'] — adding a new
+// 'session_*' return without updating this union becomes a COMPILE error, not a silent
+// cast bypass (type-design review). Keep in sync with DiversityRejection['reason'].
+export type SessionIneligibleReason =
+  | 'session_no_fleet_vintage'
+  | 'session_unscored'
+  | 'session_stale_vintage'
+  | 'session_asia_excluded';
+
 /**
  * #630 vintage gate — the SINGLE predicate that decides session eligibility for NEW
  * enrollment. Returns `null` when the winner is eligible, else a stable skip-reason.
@@ -179,7 +189,7 @@ export interface SessionVintageFields {
 export function sessionEnrollIneligibleReason(
   w: SessionVintageFields,
   gate: SessionGate,
-): string | null {
+): SessionIneligibleReason | null {
   if (gate.currentVintage === null) return 'session_no_fleet_vintage';
   if (
     w.session_grid_version == null ||
@@ -191,6 +201,24 @@ export function sessionEnrollIneligibleReason(
   if (w.session_grid_version !== gate.currentVintage) return 'session_stale_vintage';
   if (gate.excludeAsia && w.best_session === 'ASIA') return 'session_asia_excluded';
   return null;
+}
+
+/**
+ * #630 — pure seam for the AUTHORITATIVE tryEnrollOne DB re-check, extracted so the
+ * bypass-proof wiring (missing-winner handling, fail-closed null vintage, sessionAware
+ * no-op) is unit-testable without a database. When `sessionAware` is false the gate is a
+ * no-op → eligible (pre-#630 behavior). `row` is the FRESH DB read of the winner's
+ * session columns + the run's current vintage (`currentVintage` resolved per-call from a
+ * fresh MAX, NOT carried on the candidate); `undefined` means the winner row was not
+ * found on the fresh read → fail closed ('session_winner_missing').
+ */
+export function tryEnrollSessionReason(
+  opts: { sessionAware: boolean; excludeAsia: boolean },
+  row: (SessionVintageFields & { currentVintage: number | null }) | undefined,
+): SessionIneligibleReason | 'session_winner_missing' | null {
+  if (!opts.sessionAware) return null;
+  if (!row) return 'session_winner_missing';
+  return sessionEnrollIneligibleReason(row, { currentVintage: row.currentVintage, excludeAsia: opts.excludeAsia });
 }
 
 interface ConfigRow {
@@ -2091,23 +2119,66 @@ async function runEnroll(sql: Sql, opts: CliOptions, summary: RefreshSummary): P
   }
 }
 
+// Issue #630 — warn (don't fail) when the CURRENT vintage covers less than this share
+// of session-scored winners. A SESSION_GRID_VERSION bump + incremental re-score makes
+// MAX(session_grid_version) jump the moment the FIRST new-version winner lands, which
+// (correctly, per AC3) excludes the complete prior-version fleet — but that starvation
+// must be VISIBLE, not silent (Forge HIGH-2). The operator should enable --session-aware
+// only AFTER a full re-score completes; this warning tells them when it has not.
+export const SESSION_VINTAGE_COVERAGE_WARN_PCT = 80;
+
+/**
+ * Issue #630 — pure null-coercion seam for resolveSessionGate, extracted so the
+ * fail-closed (empty MAX → null vintage) mapping is unit-testable without a DB.
+ */
+export function sessionGateFromMaxRow(
+  row: { max: number | null } | undefined,
+  excludeAsia: boolean,
+): SessionGate {
+  const max = row?.max;
+  return { currentVintage: max === null || max === undefined ? null : Number(max), excludeAsia };
+}
+
 /**
  * Issue #630 — compute the session vintage gate for a run. Returns null when
  * --session-aware is off (every downstream session check then no-ops → pre-#630
  * behavior). When on, currentVintage = MAX(session_grid_version) across all
  * session-scored winners; if NO winner is scored yet it is null, and the gate fails
  * CLOSED (sessionEnrollIneligibleReason → 'session_no_fleet_vintage' for every winner)
- * so a never-run / wiped grid cannot silently enroll on stale data.
+ * so a never-run / wiped grid cannot silently enroll on stale data. Emits a coverage
+ * line (and a LOUD warning on low coverage) so a partial re-score never starves the
+ * bench SILENTLY (Forge HIGH-2).
  */
 async function resolveSessionGate(sql: Sql, opts: CliOptions): Promise<SessionGate | null> {
   if (!opts.sessionAware) return null;
-  const rows = await sql<{ max: number | null }[]>`
-    SELECT MAX(session_grid_version) AS max
-      FROM winners
-     WHERE session_grid_version IS NOT NULL
+  const rows = await sql<{ max: number | null; scored: number | null; at_max: number | null }[]>`
+    WITH m AS (
+      SELECT MAX(session_grid_version) AS v FROM winners WHERE session_grid_version IS NOT NULL
+    )
+    SELECT m.v                                                                       AS max,
+           (SELECT COUNT(*) FROM winners WHERE session_grid_version IS NOT NULL)     AS scored,
+           (SELECT COUNT(*) FROM winners w, m WHERE w.session_grid_version = m.v)    AS at_max
+      FROM m
   `;
-  const currentVintage = rows[0]?.max ?? null;
-  return { currentVintage: currentVintage === null ? null : Number(currentVintage), excludeAsia: opts.excludeAsia };
+  const gate = sessionGateFromMaxRow(rows[0], opts.excludeAsia);
+  const scored = Number(rows[0]?.scored ?? 0);
+  const atMax = Number(rows[0]?.at_max ?? 0);
+  if (gate.currentVintage === null) {
+    process.stderr.write(
+      `refresh_bench #630: --session-aware ON but NO winner is session-grid-scored — vintage gate FAILS CLOSED (no winner eligible for NEW enrollment). Run the session-grid scorer first.\n`,
+    );
+  } else {
+    const pct = scored > 0 ? Math.round((atMax / scored) * 100) : 0;
+    const base = `refresh_bench #630: --session-aware ON — current vintage v${gate.currentVintage} covers ${atMax}/${scored} session-scored winners (${pct}%)${opts.excludeAsia ? ', ASIA excluded' : ''}.`;
+    if (pct < SESSION_VINTAGE_COVERAGE_WARN_PCT) {
+      process.stderr.write(
+        `⚠️  ${base} LOW current-vintage coverage — a re-score to v${gate.currentVintage} is likely in progress; the bench will be heavily restricted until it drains. Enable --session-aware only AFTER a full re-score completes.\n`,
+      );
+    } else {
+      process.stderr.write(`${base}\n`);
+    }
+  }
+  return gate;
 }
 
 /**
@@ -2259,7 +2330,7 @@ async function runCoverageEnrollment(
      AND r.backtest_end IS NOT NULL
      AND i.active = true
      -- Issue #630 vintage gate (pool shaping; mirrors sessionEnrollIneligibleReason).
-     -- null gate: bound TRUE short-circuits, giving the identical pre-#630 pool.
+     -- null gate: bound literal makes this a boolean no-op (TRUE OR x ≡ TRUE) → identical pre-#630 pool.
      AND (${sessionGate === null}
           OR (w.session_scored_at IS NOT NULL
               AND w.best_session IS NOT NULL
@@ -2590,11 +2661,17 @@ async function tryEnrollOne(
     return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason: 'missing_training_end_date' };
   }
 
-  // Issue #630 — AUTHORITATIVE vintage gate. tryEnrollOne is the sole path every
-  // enrollment routes through (legacy picker, coverage, rotate, auto-bump, re-enroll),
-  // so re-checking HERE — against a FRESH DB read of the winner's session columns and a
-  // FRESH MAX(session_grid_version), NOT the candidate's carried fields — makes the
-  // vintage guard impossible to bypass from any caller. Only engages with --session-aware.
+  // Issue #630 — AUTHORITATIVE vintage gate. tryEnrollOne is the choke point every
+  // AUTOMATED NEW-enrollment path routes through (legacy diversified picker, archetype
+  // coverage, rotate, auto-bump), so re-checking HERE — against a FRESH DB read of the
+  // winner's session columns and a FRESH MAX(session_grid_version), NOT the candidate's
+  // carried fields — makes the vintage guard impossible to bypass from those callers.
+  // (The MANUAL operator overrides `--re-enroll` (reEnrollOne) and
+  // `enroll-verification-cohort` deliberately do NOT route through here: each re-enrolls
+  // a SPECIFIC operator-named winner — a retired-but-vetted seat / a deliberately-pinned
+  // verification cohort the picker must IGNORE — which is outside the automated
+  // NEW-enrollment scope this gate governs. They are intentional, not bypasses.)
+  // Only engages with --session-aware.
   if (opts.sessionAware) {
     const sv = await sql<{ best_session: string | null; session_scored_at: Date | null; session_grid_version: number | null; cur: number | null }[]>`
       SELECT w.best_session                                              AS best_session,
@@ -2605,12 +2682,17 @@ async function tryEnrollOne(
        WHERE w.id = ${cand.winner_id}
     `;
     const row = sv[0];
-    const reason = row
-      ? sessionEnrollIneligibleReason(
-          { best_session: row.best_session, session_scored_at: row.session_scored_at, session_grid_version: row.session_grid_version },
-          { currentVintage: row.cur === null ? null : Number(row.cur), excludeAsia: opts.excludeAsia },
-        )
-      : 'session_winner_missing';
+    const reason = tryEnrollSessionReason(
+      { sessionAware: opts.sessionAware, excludeAsia: opts.excludeAsia },
+      row
+        ? {
+            best_session: row.best_session,
+            session_scored_at: row.session_scored_at,
+            session_grid_version: row.session_grid_version,
+            currentVintage: row.cur === null ? null : Number(row.cur),
+          }
+        : undefined,
+    );
     if (reason) {
       return { firm, phase, winner_id: cand.winner_id, sim_account_id: -1, bench_row_id: -1, status: 'skipped', reason };
     }
@@ -3184,7 +3266,7 @@ async function fetchTopCandidates(sql: Sql, firm: string, phase: Phase, gate: Se
       AND w.apex_potential_score IS NOT NULL
       AND r.backtest_end IS NOT NULL
       -- Issue #630 vintage gate (pool shaping; mirrors sessionEnrollIneligibleReason).
-      -- When gate is null the bound TRUE short-circuits the whole clause (no filter),
+      -- When gate is null the bound literal makes this a boolean no-op (TRUE OR x ≡ TRUE),
       -- so non-session-aware runs draw the identical pool as before. When gate is set,
       -- only winners scored at the CURRENT vintage survive into the top-N pool (so the
       -- LIMIT is not starved by stale/unscored winners ranked above eligible ones).
@@ -3248,17 +3330,14 @@ interface DiversityRejection {
   // 'duplicate_winner'            → already enrolled on THIS firm's bench (per-firm dedup, issue #374).
   // 'cross_firm_duplicate_winner' → already enrolled on ANOTHER firm's bench, or already picked for an
   //                                 earlier firm in this same refresh run (cross-firm dedup, issue #406).
-  // 'session_no_fleet_vintage' / 'session_unscored' / 'session_stale_vintage' /
-  // 'session_asia_excluded'       → issue #630 vintage gate (only when a sessionGate is passed).
+  // SessionIneligibleReason members → issue #630 vintage gate (only when a sessionGate is
+  // passed). Listed explicitly here AND named as SessionIneligibleReason; keep in sync.
   reason:
     | 'duplicate_winner'
     | 'cross_firm_duplicate_winner'
     | 'instrument_cap'
     | 'strategy_type_cap'
-    | 'session_no_fleet_vintage'
-    | 'session_unscored'
-    | 'session_stale_vintage'
-    | 'session_asia_excluded';
+    | SessionIneligibleReason;
 }
 
 interface DiversityPickResult {
@@ -3361,7 +3440,7 @@ export function pickDiversifiedCandidates(
           instrument_id: c.instrument_id,
           strategy_type_id: c.strategy_type_id,
           score: c.score,
-          reason: ineligible as DiversityRejection['reason'],
+          reason: ineligible, // SessionIneligibleReason ⊆ DiversityRejection['reason'] — no cast needed.
         });
         continue;
       }
@@ -3435,6 +3514,13 @@ export function pickDiversifiedCandidates(
  * backtest_expectancy_per_trade, etc.) so the re-enrollment carries the same
  * provenance. Re-runs all enroll-time guards EXCEPT snapshot-freshness — we
  * explicitly want to keep the original snapshot.
+ *
+ * Issue #630 NOTE: this is a MANUAL operator override of one explicitly-named,
+ * already-vetted retired winner — it does NOT route through tryEnrollOne and is
+ * INTENTIONALLY NOT subject to the --session-aware vintage gate (which governs the
+ * AUTOMATED picker's NEW-enrollment decisions, not a deliberate operator re-enroll of a
+ * specific winner). Same posture as `enroll-verification-cohort`. Do not "fix" this by
+ * adding the gate — it would block a legitimate operator action.
  *
  * Returns process exit code: 0 success, 3 refused (non-retired row exists or guards failed),
  * 5 internal error.
@@ -3658,10 +3744,14 @@ async function findFreeBenchSeat(sql: Sql): Promise<number | null> {
 async function runRotate(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
   const cfgs = await loadConfig(sql, opts.firm);
   const crossFirmEnrolledWinnerIds = await loadCrossFirmEnrolledWinnerIds(sql);
+  // Issue #630 — gate the rotation candidate pool too, so under --session-aware a stale
+  // top pick can't pass the spread check and cause rotate to retire an incumbent and then
+  // fail tryEnrollOne's re-check (bench shrinks). null when --session-aware is off.
+  const sessionGate = await resolveSessionGate(sql, opts);
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
     try {
-      await rotateFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds);
+      await rotateFirm(sql, opts, summary, cfg, crossFirmEnrolledWinnerIds, sessionGate);
     } catch (e) {
       pushRowError(summary, `rotate(${cfg.firm})`, e);
     }
@@ -3687,6 +3777,7 @@ async function rotateFirm(
   summary: RefreshSummary,
   cfg: ConfigRow,
   crossFirmEnrolledWinnerIds: Set<string>,
+  sessionGate: SessionGate | null = null,
 ): Promise<void> {
   // Only rotate when the firm bench is at capacity (no room to enroll).
   const active = await sql<{ n: number }[]>`
@@ -3713,7 +3804,7 @@ async function rotateFirm(
 
   // Pull top PA candidate. Filter before the spread comparison so a rotation
   // never retires a row and then discovers the replacement is already benched.
-  const cands = await fetchTopCandidates(sql, cfg.firm, 'pa');
+  const cands = await fetchTopCandidates(sql, cfg.firm, 'pa', sessionGate);
   const filtered = filterRotateCandidates(cands, crossFirmEnrolledWinnerIds, w.winner_id);
   const top = filtered[0];
   if (!top) {
@@ -4046,6 +4137,10 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
 }
 
 async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  // Issue #630 — gate the auto-bump candidate pool too, so under --session-aware stale/
+  // unscored winners don't consume diversity-cap accounting before tryEnrollOne rejects
+  // them (which would starve eligible winners). null when --session-aware is off.
+  const sessionGate = await resolveSessionGate(sql, opts);
   const occupants = await loadAutoBumpOccupants(sql, opts);
   const waiting = await loadAutoBumpWaiting(sql);
   const freeSeatRows = await sql<{ n: number }[]>`
@@ -4086,7 +4181,7 @@ async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary):
   // free seats actually fill (the pre-slice left them empty). enrollAutoBumpCandidates caps
   // the count at the budget, so it never overfills.
   const freeEnrollCount = Math.min(Math.max(0, freeSeats), waiting.length);
-  await enrollAutoBumpCandidates(sql, opts, summary, waiting, freeEnrollCount);
+  await enrollAutoBumpCandidates(sql, opts, summary, waiting, freeEnrollCount, sessionGate);
 
   if (plan.evict.length > 0 && !opts.autoBumpEvict) {
     for (const benchRowId of plan.evict) {
@@ -4103,7 +4198,7 @@ async function runAutoBump(sql: Sql, opts: CliOptions, summary: RefreshSummary):
     // the now-retired rows, so cap room opened by eviction is honored and already-enrolled
     // winners are skipped by tryEnrollOne's guard (status!='enrolled' → no budget spent).
     const freed = summary.retirements.length - retiredBefore;
-    await enrollAutoBumpCandidates(sql, opts, summary, waiting, freed);
+    await enrollAutoBumpCandidates(sql, opts, summary, waiting, freed, sessionGate);
   }
 }
 
@@ -4183,9 +4278,10 @@ export async function enrollAutoBumpCandidates(
   summary: RefreshSummary,
   waiting: WaitingCandidate[],
   maxEnroll: number,
+  sessionGate: SessionGate | null = null,
 ): Promise<void> {
   if (waiting.length === 0 || maxEnroll <= 0) return;
-  const candidatePool = await loadAutoBumpCandidatePool(sql, opts);
+  const candidatePool = await loadAutoBumpCandidatePool(sql, opts, sessionGate);
 
   // Issue #498 — auto-bump enroll must honor the SAME per-firm diversity caps that
   // enrollFirm enforces via pickDiversifiedCandidates, or the flywheel can re-collapse a
@@ -4258,12 +4354,12 @@ export async function enrollAutoBumpCandidates(
   }
 }
 
-async function loadAutoBumpCandidatePool(sql: Sql, opts: CliOptions): Promise<Map<string, Candidate>> {
+async function loadAutoBumpCandidatePool(sql: Sql, opts: CliOptions, sessionGate: SessionGate | null = null): Promise<Map<string, Candidate>> {
   const cfgs = await loadConfig(sql, opts.firm);
   const pool = new Map<string, Candidate>();
   for (const cfg of cfgs) {
     if (!cfg.enabled) continue;
-    const cands = await fetchTopCandidates(sql, cfg.firm, 'eval');
+    const cands = await fetchTopCandidates(sql, cfg.firm, 'eval', sessionGate);
     for (const cand of cands) {
       if (!pool.has(cand.winner_id)) pool.set(cand.winner_id, cand);
     }
