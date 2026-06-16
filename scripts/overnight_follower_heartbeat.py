@@ -34,11 +34,22 @@ CURRENT-POSITION reconciliation (not windowed fill deltas, not per-fill pairing)
     linkage, so a side+time match could mis-pair a follower EXIT to a same-side
     master ENTRY and hide a divergence; net is immune). It also catches the reverse
     case (a follower fill with no corresponding master fill).
-  * The reconciliation window is ANCHORED back to the master's OLDEST still-open
-    live_positions row, so a position held open for hours/overnight never "ages
-    out" of the window and self-clears (Forge cross-vendor CRITICAL). The
+  * The reconciliation window is ANCHORED back to the MASTER's OLDEST still-open
+    live_positions row, so a MASTER-held position open for hours/overnight never
+    "ages out" of the window and self-clears (Forge cross-vendor CRITICAL). The
     --lookback-minutes baseline (default 48h) is the floor; the anchor only ever
     extends it further back.
+
+    KNOWN BOUNDARY (handed to the E3 direct-Copier-liveness follow-up): the anchor
+    extends for MASTER open positions only — followers have no live_positions row.
+    A FOLLOWER holding a stale position with NO master position whose opening fill
+    predates the 48h baseline (and with no recent follower fills) fetches no fills
+    and reconciles as flat. This is detected WHEN IT OCCURS (the divergence is in
+    the window at that time -> pages every run) and only ages out if left
+    unresolved for >48h. Proving a follower's CURRENT position independent of fills
+    needs a live CrossTrade /positions read — the E3 increment. The bounded-fill
+    model here is correct for the master-held SPOF this issue targets ("while a
+    funded position is open").
   * Fills are grouped by their ACTUAL traded root (parsed from nt_executions.
     instrument), NOT the winner's instrument_id. A contract_size<1 seat is
     translated by the executor to the mini (NQ->MNQ, GC->MGC via MINI_INSTRUMENT_MAP)
@@ -137,9 +148,12 @@ class Fill:
 
     @property
     def is_malformed(self) -> bool:
-        """A real fill we cannot fold into the net: missing side, qty, or
-        timestamp. Fail-CLOSED — surfaced as a finding, never dropped."""
-        return self.norm_side is None or self.quantity is None or self.nt_time is None
+        """A real fill we cannot fold into the per-root net: missing side, qty,
+        timestamp, OR an empty root (NULL/blank instrument — can't be attributed
+        to an instrument, so two unknown-root nets must NOT silently reconcile).
+        Fail-CLOSED — surfaced as a finding, never dropped."""
+        return (self.norm_side is None or self.quantity is None
+                or self.nt_time is None or not self.root)
 
 
 def signed_qty(fill: "Fill") -> Optional[int]:

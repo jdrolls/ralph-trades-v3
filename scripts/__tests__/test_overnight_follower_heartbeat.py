@@ -149,13 +149,24 @@ def test_no_fills_is_ok():
 def test_exact_boundary_age_equals_maxlag_is_pending():
     """age == max_lag exactly -> still within window (<=) -> PENDING, not divergent.
     Pins the strict-vs-inclusive boundary (pr-test-analyzer LOW)."""
-    master = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG))]  # exactly max_lag old
+    master = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG), root="MNQ")]  # exactly max_lag old
     v = _one(master, [], "F", NOW, MAX_LAG)
     assert v.status == "pending"
     # one second older -> divergent
-    master2 = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG + 1))]
+    master2 = [m.Fill("SimCT", "Long", 1, NOW - timedelta(seconds=MAX_LAG + 1), root="MNQ")]
     v2 = _one(master2, [], "F", NOW, MAX_LAG)
     assert v2.status == "divergent"
+
+
+def test_empty_root_fails_closed():
+    """A NULL/blank instrument (root='') is unverifiable -> MALFORMED_FILL, never
+    silently reconciled as a valid bucket (Forge round-3 HIGH)."""
+    assert m.Fill("SimCT", "Long", 1, NOW, root="").is_malformed
+    assert m.root_of(None) == "" and m.root_of("") == ""
+    master = [m.Fill("SimCT", "Long", 1, NOW - timedelta(minutes=30), root="")]
+    follower = [m.Fill("F", "Long", 1, NOW - timedelta(minutes=30), root="")]
+    v = _one(master, follower, "F", NOW, MAX_LAG)
+    assert v.status == "unverifiable"   # NOT ok, despite nets being equal
 
 
 def test_per_root_reconciliation():
@@ -174,8 +185,8 @@ def test_per_root_reconciliation():
 
 
 def test_naive_timestamps_treated_as_utc():
-    naive_m = m.Fill("SimCT", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
-    naive_f = m.Fill("F", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None))
+    naive_m = m.Fill("SimCT", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None), root="MNQ")
+    naive_f = m.Fill("F", "Long", 1, (NOW - timedelta(minutes=30)).replace(tzinfo=None), root="MNQ")
     v = _one([naive_m], [naive_f], "F", NOW, MAX_LAG)
     assert v.status == "ok"
 
