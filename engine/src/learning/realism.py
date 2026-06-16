@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 
 import pandas as pd
 import structlog
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.data.loader import DataLoader, resample_to_timeframe
@@ -56,6 +57,51 @@ def _resolve_tick_size(db: Session, instrument_id: str) -> Optional[float]:
         return float(instrument.tick_size)
 
     return None
+
+
+def check_sl_floor(
+    instrument_id: str,
+    sl_ticks: int,
+) -> Tuple[bool, Optional[int]]:
+    """Check whether sl_ticks falls below the per-instrument minimum floor.
+
+    Queries the instrument_sl_floor view (Issue #653 Component 1 migration).
+    The floor = GREATEST(4, ceil(2*(slippage_pessimistic_ticks+1))).
+
+    Returns:
+        (True,  min_sl_ticks) — sub-floor: winner should not be emitted.
+        (False, min_sl_ticks) — in-floor: safe to emit.
+        (False, None)         — floor unknown (no view row) or DB error; allows
+                                so discovery is not blocked for unmeasured instruments.
+    """
+    try:
+        with get_db() as db:
+            row = db.execute(
+                text(
+                    "SELECT min_sl_ticks FROM instrument_sl_floor"
+                    " WHERE instrument_id = :id"
+                ),
+                {"id": instrument_id},
+            ).fetchone()
+    except Exception as exc:
+        log.exception(
+            "sl_floor_check_failed",
+            instrument_id=instrument_id,
+            sl_ticks=sl_ticks,
+            error_code=f"error:{exc.__class__.__name__}",
+        )
+        return False, None
+
+    if row is None:
+        log.debug(
+            "sl_floor_unknown",
+            instrument_id=instrument_id,
+            sl_ticks=sl_ticks,
+        )
+        return False, None
+
+    min_sl = int(row[0])
+    return sl_ticks < min_sl, min_sl
 
 
 def compute_bar_range_realism_score(

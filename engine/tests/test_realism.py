@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
-from src.learning.realism import compute_bar_range_realism_score
+from src.learning.realism import check_sl_floor, compute_bar_range_realism_score
 
 
 def _make_db_context(session: MagicMock) -> MagicMock:
@@ -320,3 +320,74 @@ def test_raw_sl_ticks_none_skips_realism():
     assert apex2 == 75.0
     assert penalty2 is None
     assert score2 is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #657 Component 2: check_sl_floor — discovery hard-block
+# ---------------------------------------------------------------------------
+
+
+def _make_floor_db_context(fetchone_result) -> MagicMock:
+    """Build a get_db() context manager whose execute().fetchone() returns the given value."""
+    execute_result = MagicMock()
+    execute_result.fetchone.return_value = fetchone_result
+    session = MagicMock()
+    session.execute.return_value = execute_result
+    ctx = MagicMock()
+    ctx.__enter__.return_value = session
+    ctx.__exit__.return_value = False
+    return ctx
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_sub_floor_returns_true(mock_get_db):
+    """sl_ticks < min_sl_ticks → (True, min_sl_ticks): discovery blocks."""
+    mock_get_db.return_value = _make_floor_db_context(fetchone_result=(10,))
+    is_sub_floor, min_sl = check_sl_floor("RTY.v.0", sl_ticks=8)
+    assert is_sub_floor is True
+    assert min_sl == 10
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_in_floor_returns_false(mock_get_db):
+    """sl_ticks >= min_sl_ticks → (False, min_sl_ticks): discovery allows."""
+    mock_get_db.return_value = _make_floor_db_context(fetchone_result=(10,))
+    is_sub_floor, min_sl = check_sl_floor("RTY.v.0", sl_ticks=10)
+    assert is_sub_floor is False
+    assert min_sl == 10
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_above_floor_returns_false(mock_get_db):
+    """sl_ticks > min_sl_ticks → (False, min_sl_ticks): discovery allows."""
+    mock_get_db.return_value = _make_floor_db_context(fetchone_result=(10,))
+    is_sub_floor, min_sl = check_sl_floor("RTY.v.0", sl_ticks=15)
+    assert is_sub_floor is False
+    assert min_sl == 10
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_unknown_instrument_allows(mock_get_db):
+    """No row in instrument_sl_floor → (False, None): floor unknown, allow."""
+    mock_get_db.return_value = _make_floor_db_context(fetchone_result=None)
+    is_sub_floor, min_sl = check_sl_floor("UNKNOWN.v.0", sl_ticks=3)
+    assert is_sub_floor is False
+    assert min_sl is None
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_db_error_allows(mock_get_db):
+    """DB exception → (False, None): don't block discovery on transient errors."""
+    mock_get_db.side_effect = RuntimeError("connection refused")
+    is_sub_floor, min_sl = check_sl_floor("ES.v.0", sl_ticks=5)
+    assert is_sub_floor is False
+    assert min_sl is None
+
+
+@patch("src.learning.realism.get_db")
+def test_sl_floor_boundary_exactly_at_floor_allows(mock_get_db):
+    """sl_ticks == min_sl_ticks (boundary) → (False, min): strictly < blocks, = allows."""
+    mock_get_db.return_value = _make_floor_db_context(fetchone_result=(6,))
+    is_sub_floor, min_sl = check_sl_floor("YM.v.0", sl_ticks=6)
+    assert is_sub_floor is False
+    assert min_sl == 6
