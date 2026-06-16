@@ -4566,17 +4566,26 @@ export function freshSummary(opts: CliOptions): RefreshSummary {
 const WATCHDOG_DEFAULT_SEC = 1800; // 30 min — far above the legitimate worst case
                                    // (seconds-to-minutes), far below the 7-day
                                    // runaway it exists to catch.
+const WATCHDOG_MAX_SEC = 86400;    // 24h hard ceiling. The child arms
+                                   // setTimeout(sec*1000); a value above the ~2^31ms
+                                   // (~2147483s) 32-bit timer limit OVERFLOWS to a
+                                   // ~1ms timeout in Bun → would SIGKILL the parent
+                                   // almost immediately (false-kill). Clamping any
+                                   // oversized value DOWN to 24h (never up to ~1ms)
+                                   // keeps the cap meaningful instead of degenerate.
 
 /**
  * Resolve the watchdog timeout from REFRESH_BENCH_MAX_RUNTIME_SEC. Fail-SAFE: any
  * missing / empty / non-numeric / < 1 value falls back to the default rather than
  * disabling the guard (a bad env value must never silently uncap the runtime).
+ * Oversized values are CLAMPED to WATCHDOG_MAX_SEC (never let a 32-bit setTimeout
+ * overflow flip a huge timeout into a ~1ms instant kill).
  */
 export function resolveWatchdogSec(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === '') return WATCHDOG_DEFAULT_SEC;
   const n = Number.parseInt(raw, 10);
   if (!Number.isFinite(n) || n < 1) return WATCHDOG_DEFAULT_SEC;
-  return n;
+  return Math.min(n, WATCHDOG_MAX_SEC);
 }
 
 // Inline child script (run via `bun -e`). argv: <parentPid> <timeoutSec>. Runs on
@@ -4593,17 +4602,29 @@ const WATCHDOG_CHILD_SRC =
     'process.exit(1);' +
   '},s*1000);';
 
-interface Watchdog { clear: () => void; }
+interface Watchdog {
+  clear: () => void;
+  // armed=false ⇒ the watchdog could NOT be started. The entrypoint fail-CLOSES
+  // on this (exits non-zero) rather than running uncapped — a refresh that can't
+  // arm its runtime cap must not silently re-create the #619 wedge.
+  armed: boolean;
+}
 
 /**
- * Spawn the separate-process wall-clock watchdog and return a handle whose
- * clear() tears it down on normal completion. No-ops gracefully if spawn fails
- * (a watchdog that can't start must not crash the real run).
+ * Spawn the separate-process wall-clock watchdog and return a handle. On a spawn
+ * failure (e.g. `bun` not on PATH under a cron/systemd launch, ENOENT/EAGAIN/
+ * EMFILE) it fails LOUD (🚨 stderr) and returns armed=false so the caller can
+ * fail-closed — a watchdog that can't start must NOT leave the run uncapped
+ * (SFH + Forge HIGH). `spawnFn` is injectable purely so the failure path is
+ * testable; production always uses Bun.spawn.
  */
-export function installWatchdog(timeoutSec: number): Watchdog {
+export function installWatchdog(
+  timeoutSec: number,
+  spawnFn: typeof Bun.spawn = Bun.spawn,
+): Watchdog {
   let child: ReturnType<typeof Bun.spawn> | null = null;
   try {
-    child = Bun.spawn(['bun', '-e', WATCHDOG_CHILD_SRC, String(process.pid), String(timeoutSec)], {
+    child = spawnFn(['bun', '-e', WATCHDOG_CHILD_SRC, String(process.pid), String(timeoutSec)], {
       // stdin: 'pipe' — the parent holds the write end; when the parent process
       // exits (clean OR crash OR external kill) the OS closes it → child EOFs →
       // child exits without killing. stderr inherited so the 🚨 line lands in the
@@ -4613,11 +4634,12 @@ export function installWatchdog(timeoutSec: number): Watchdog {
       stderr: 'inherit',
     });
   } catch (e) {
-    process.stderr.write(`refresh_bench: WARNING could not start watchdog (${(e as Error).message}); proceeding without runtime cap\n`);
-    return { clear: () => {} };
+    process.stderr.write(`🚨 refresh_bench WATCHDOG: could not arm (${(e as Error).message}) — refusing to run uncapped (issue #619)\n`);
+    return { clear: () => {}, armed: false };
   }
   let cleared = false;
   return {
+    armed: true,
     clear: () => {
       if (cleared) return;
       cleared = true;
@@ -4724,6 +4746,13 @@ if (import.meta.main) {
   // run — including parseCli and the --re-enroll early-return path — and clear it
   // on every exit path so a clean run never lingers or false-kills.
   const watchdog = installWatchdog(resolveWatchdogSec(process.env.REFRESH_BENCH_MAX_RUNTIME_SEC));
+  if (!watchdog.armed) {
+    // Fail-CLOSED (issue #619, SFH/Forge HIGH): a refresh that cannot arm its
+    // runtime cap must NOT run uncapped. The 🚨 line from installWatchdog plus
+    // this non-zero exit page the (exit-code-driven) cron wrapper instead of
+    // silently re-wedging. No lock acquired yet (acquireLock runs inside main).
+    process.exit(1);
+  }
   main().then((code) => {
     watchdog.clear();
     process.exit(code);

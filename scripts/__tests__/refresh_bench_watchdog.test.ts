@@ -2,7 +2,7 @@ import { describe, expect, test, afterEach } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveWatchdogSec } from '../refresh_bench.ts';
+import { resolveWatchdogSec, installWatchdog } from '../refresh_bench.ts';
 
 // ---------------------------------------------------------------------------
 // Unit: resolveWatchdogSec — fail-SAFE env parsing (issue #619 ISC-3).
@@ -30,6 +30,46 @@ describe('resolveWatchdogSec', () => {
   test('zero / negative → default (fail-safe, never uncapped)', () => {
     expect(resolveWatchdogSec('0')).toBe(DEFAULT);
     expect(resolveWatchdogSec('-5')).toBe(DEFAULT);
+  });
+  test('oversized → clamped to max, NOT overflowed to ~1ms (Forge MED)', () => {
+    // setTimeout(sec*1000) overflows the 32-bit timer above ~2147483s → ~1ms kill.
+    // A huge value must clamp DOWN to the 24h ceiling, never flip to an instant kill.
+    expect(resolveWatchdogSec('999999999')).toBe(86400);
+    expect(resolveWatchdogSec('86401')).toBe(86400);
+    expect(resolveWatchdogSec('86400')).toBe(86400);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Unit: installWatchdog fail-CLOSED on spawn failure (issue #619, SFH/Forge HIGH).
+// A watchdog that cannot start must surface armed=false (→ entrypoint exits
+// non-zero) and a loud 🚨 line — NEVER a silent no-op that runs uncapped.
+// ---------------------------------------------------------------------------
+describe('installWatchdog — fail-closed on spawn failure', () => {
+  test('spawn throw → armed=false, loud 🚨 stderr, clear() is a safe no-op', () => {
+    const orig = process.stderr.write.bind(process.stderr);
+    let captured = '';
+    // @ts-expect-error narrow stub of stderr.write for the assertion window
+    process.stderr.write = (s: string) => { captured += s; return true; };
+    try {
+      const throwingSpawn = (() => { throw new Error('ENOENT bun'); }) as unknown as typeof Bun.spawn;
+      const wd = installWatchdog(1, throwingSpawn);
+      expect(wd.armed).toBe(false);
+      expect(() => wd.clear()).not.toThrow();
+    } finally {
+      process.stderr.write = orig;
+    }
+    expect(captured).toContain('🚨');
+    expect(captured).toContain('refusing to run uncapped');
+  });
+
+  test('successful spawn → armed=true (cleared immediately, no lingering child)', () => {
+    const wd = installWatchdog(60); // real child; tear it down at once
+    try {
+      expect(wd.armed).toBe(true);
+    } finally {
+      wd.clear();
+    }
   });
 });
 
@@ -104,5 +144,65 @@ describe('installWatchdog — separate-process kill of a CPU-pinned hang', () =>
     // Promptly: nowhere near the 30s cap (proves clear() tore the child down and
     // the watchdog did not keep the parent's loop alive).
     expect(elapsedMs).toBeLessThan(15_000);
+  }, 20_000);
+
+  test('env override drives the kill end-to-end (REFRESH_BENCH_MAX_RUNTIME_SEC)', async () => {
+    // Exercises the exact production wiring — installWatchdog(resolveWatchdogSec(
+    // process.env.REFRESH_BENCH_MAX_RUNTIME_SEC)) → spawned child — so a break
+    // between env-read and the kill would be caught (pr-test MED-2).
+    dir = mkdtempSync(join(tmpdir(), 'wd-env-'));
+    const scratch = join(dir, 'envbusy.ts');
+    writeFileSync(scratch, [
+      `import { installWatchdog, resolveWatchdogSec } from ${JSON.stringify(modulePath)};`,
+      `installWatchdog(resolveWatchdogSec(process.env.REFRESH_BENCH_MAX_RUNTIME_SEC));`,
+      `let x = 0;`,
+      `while (true) { x = (x + 1) % 2147483647; }`,
+      `void x;`,
+    ].join('\n'));
+
+    const proc = Bun.spawn(['bun', 'run', scratch], {
+      stdin: 'ignore', stdout: 'ignore', stderr: 'pipe',
+      env: { ...process.env, REFRESH_BENCH_MAX_RUNTIME_SEC: '1' },
+    });
+    const timer = setTimeout(() => { try { proc.kill('SIGTERM'); } catch { /* */ } }, 12_000);
+    const exitCode = await proc.exited;
+    clearTimeout(timer);
+    const stderr = await new Response(proc.stderr).text();
+
+    const killedByWatchdog = proc.signalCode === 'SIGKILL' || exitCode === 137;
+    expect(killedByWatchdog).toBe(true);
+    expect(proc.signalCode).not.toBe('SIGTERM');
+    expect(stderr).toContain('WATCHDOG');
+  }, 20_000);
+
+  test('child EOF-bails (no orphan) when the parent exits WITHOUT clear()', async () => {
+    // The design's central no-orphan claim: on parent death the child's stdin pipe
+    // EOFs → child exits, even though the parent never called clear() (pr-test MED-1).
+    dir = mkdtempSync(join(tmpdir(), 'wd-orphan-'));
+    const scratch = join(dir, 'noclear.ts');
+    // Arm a 60s watchdog, print our pid, exit 0 WITHOUT clearing.
+    writeFileSync(scratch, [
+      `import { installWatchdog } from ${JSON.stringify(modulePath)};`,
+      `installWatchdog(60);`,
+      `process.stdout.write(String(process.pid));`,
+      `process.exit(0);`,
+    ].join('\n'));
+
+    const proc = Bun.spawn(['bun', 'run', scratch], { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore' });
+    const parentPid = (await new Response(proc.stdout).text()).trim();
+    await proc.exited; // parent gone
+
+    // The watchdog child's argv ends with "<parentPid> 60"; poll for it to vanish.
+    const marker = ` ${parentPid} 60`;
+    let lingering = true;
+    for (let i = 0; i < 10; i++) {
+      const ps = Bun.spawn(['ps', '-Aww', '-o', 'command='], { stdout: 'pipe', stderr: 'ignore' });
+      await ps.exited;
+      const out = await new Response(ps.stdout).text();
+      lingering = out.split('\n').some((l) => l.includes('-e') && l.includes(marker));
+      if (!lingering) break;
+      await Bun.sleep(400);
+    }
+    expect(lingering).toBe(false);
   }, 20_000);
 });
