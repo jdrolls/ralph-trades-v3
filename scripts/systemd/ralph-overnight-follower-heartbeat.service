@@ -1,0 +1,16 @@
+[Unit]
+Description=Ralph FT-pipeline P3-E — overnight follower-propagation heartbeat (#645, read-only pager)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/overnight-follower-heartbeat-wrapper.sh
+# 120s outer cap; the wrapper's own `timeout` (FOLLOWER_HEARTBEAT_TIMEOUT,
+# default 120s) yields a clean 124 first. The heartbeat is one bounded SELECT
+# per funded seat over a small fleet; the cap is a hung-DB backstop, not a budget.
+TimeoutStartSec=180
+
+[Install]
+WantedBy=default.target
