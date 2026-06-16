@@ -1466,7 +1466,9 @@ BEGIN
     END IF;
   END;
   IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered seat left grandfathered with a session re-point'; END IF;
-  IF (SELECT trading_days FROM live_strategies WHERE sim_account_id=64101) <> 'Mon,Tue,Wed,Thu,Fri'
+  -- mint_gf leaves trading_days NULL in the fixture, so assert it did NOT take the attempted value
+  -- ('Sun,Mon,Tue,Wed,Thu') — IS NOT DISTINCT FROM is NULL-safe (a `<>` here would be NULL→never fire).
+  IF (SELECT trading_days FROM live_strategies WHERE sim_account_id=64101) IS NOT DISTINCT FROM 'Sun,Mon,Tue,Wed,Thu'
      OR (SELECT execution_status FROM live_strategies WHERE sim_account_id=64101) <> 'grandfathered' THEN
     RAISE EXCEPTION '#641-2: row was mutated despite rejection';
   END IF;
@@ -1545,6 +1547,11 @@ BEGIN
     IF SQLERRM LIKE '%session-aware #641%' THEN n_caught := n_caught + 1; ELSE RAISE EXCEPTION 'trading_days wrong err: %', SQLERRM; END IF;
   END;
   IF n_caught <> 2 THEN RAISE EXCEPTION '#641-5: expected BOTH session_end and trading_days to gate (got % of 2)', n_caught; END IF;
+  -- not partially applied: both rejected writes left their session columns at the pre-update NULL
+  IF (SELECT session_end FROM live_strategies WHERE id=a) IS NOT NULL
+     OR (SELECT trading_days FROM live_strategies WHERE id=b) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-5: a session column was mutated despite rejection';
+  END IF;
 END $$;
 SQL
 ok "#641-5 — session_end AND trading_days each independently gate a verified seat (all three session cols in the a-priori identity)"
@@ -1643,5 +1650,54 @@ BEGIN
 END $$;
 SQL
 ok "#641-9 — NULL->non-NULL session_start change on a verified seat is rejected (IS DISTINCT FROM NULL-safety witness)"
+
+# ── #641-10 (value->NULL session CLEAR): clearing a verified seat's session is REJECTED ──
+# The symmetric direction of #641-9 — locks the IS DISTINCT FROM symmetry. A value->NULL change is
+# an identity change too: a verdict earned on a specific window must not survive reverting the seat
+# to the default/24-5 window silently. A naive `<>` would miss value->NULL (value <> NULL = NULL/false).
+psql_db >/dev/null <<'SQL' || die "#641-10 — value->NULL session clear"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,session_start)
+   VALUES ('11111111-1111-1111-1111-111111111111',64110,'bench',false,'pending','09:30:00') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET session_start=NULL WHERE id=rid;  -- value->NULL clear, stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%session-aware #641%' THEN
+      RAISE EXCEPTION 'wrong error (expected #641 value->NULL session pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: value->NULL session clear slipped past the pin (IS DISTINCT FROM symmetry broken?)'; END IF;
+  IF (SELECT session_start FROM live_strategies WHERE id=rid) IS DISTINCT FROM '09:30:00'::time THEN
+    RAISE EXCEPTION '#641-10: session_start was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#641-10 — value->NULL session clear on a verified seat is rejected (IS DISTINCT FROM symmetry witness)"
+
+# ── #641-11 (INSERT-path): a fresh row carrying a non-default session is NOT gated and NOT epoch-stamped ──
+# v_identity_changed is UPDATE-only (OLD is NULL on INSERT), so a brand-new bench seat may carry any
+# session window — it is a new candidate, not a re-point of an existing verdict. Correct by design;
+# this witnesses that the guard does not over-fire on the INSERT path.
+psql_db >/dev/null <<'SQL' || die "#641-11 — INSERT-path non-default session"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,session_start,session_end,trading_days)
+   VALUES ('11111111-1111-1111-1111-111111111111',64111,'bench',false,'pending','08:00:00','17:00:00','Sun,Mon,Tue,Wed,Thu') RETURNING id INTO rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-11: a fresh INSERT with a non-default session wrongly stamped the epoch';
+  END IF;
+  IF (SELECT session_start FROM live_strategies WHERE id=rid) <> '08:00:00'
+     OR (SELECT trading_days FROM live_strategies WHERE id=rid) <> 'Sun,Mon,Tue,Wed,Thu' THEN
+    RAISE EXCEPTION '#641-11: a fresh INSERT with a non-default session was gated/mutated';
+  END IF;
+END $$;
+SQL
+ok "#641-11 — a fresh INSERT carrying a non-default session is not gated and not epoch-stamped (new candidate, not a re-point)"
 
 echo "═══ ALL $PASS CHECKS PASSED ═══"
