@@ -1,0 +1,23 @@
+[Unit]
+Description=Ralph FT-pipeline P3-E overnight follower-propagation heartbeat (#645)
+
+[Timer]
+# Every 10 minutes, all week. The heartbeat proves each sim-master fill was
+# mirrored by a funded-follower fill within --max-lag-minutes (default 10), so a
+# divergence / frozen NT Copier / Windows reboot pages within ~10-20 min — the
+# non-RTH extension of #327's event-driven, RTH-only check.
+#
+# All-week cadence (not Mon..Fri close-aligned): CME futures trade Sun-evening
+# through Fri-afternoon, the SPOF is unattended OVERNIGHT, and the script no-ops
+# cheaply when no funded seat traded in the lookback window (a single bounded
+# SELECT). RandomizedDelaySec spreads load off other :00/:10 timers.
+#
+# SAFETY: overnight_follower_heartbeat.py is READ-ONLY + page-only — never
+# flattens or writes a live seat. Persistent=false: a missed tick is irrelevant
+# (the next tick re-checks the same rolling window).
+OnCalendar=*-*-* *:00/10:00
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
