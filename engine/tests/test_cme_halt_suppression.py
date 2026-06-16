@@ -29,11 +29,14 @@ def _drop_if_mocked(mod: str) -> None:
 
 _drop_if_mocked("src.live.session")  # a sibling stubs this very module
 
+import pytest  # noqa: E402
+
 from src.live.session import (  # noqa: E402
     CME_MAINTENANCE_HALT_END,
     CME_MAINTENANCE_HALT_START,
     GLOBEX_24,
     RTH,
+    SESSION_GRID_NAMES,
     SessionConfig,
     in_cme_maintenance_halt,
     session_name_to_config,
@@ -168,7 +171,20 @@ def test_asia_unchanged_by_halt():
 
 
 def test_globex_name_maps_to_no_session():
-    # GLOBEX baseline has no SessionConfig (None) -> executor never calls can_enter on it;
-    # the halt gate is scoped to windowed sessions, by design (out-of-scope None seats are
-    # gated by the separate P3 deploy gates #599/#600).
+    # GLOBEX baseline has no SessionConfig (None) -> SessionConfig.can_enter is never called
+    # on it; the executor's session-INDEPENDENT _send_order_now halt gate (#644) covers that
+    # path instead (tested in test_cme_halt_executor_gate.py).
     assert session_name_to_config("GLOBEX") is None
+
+
+@pytest.mark.parametrize("name", [n for n in SESSION_GRID_NAMES if n != "GLOBEX"])
+def test_can_enter_suppressed_in_halt_for_every_windowed_grid_session(name):
+    # AC#1 literally: for EVERY windowed grid session, can_enter at an in-halt instant is
+    # False. For RTH/NY_EXT/LONDON/OVERLAP this is currently a no-op of is_active (they end
+    # <= 17:00 ET), but pinning it means a FUTURE grid window extending into the halt can't
+    # silently rely on is_active without this test catching the regression.
+    cfg = session_name_to_config(name)
+    assert cfg is not None
+    # 17:30 ET is squarely inside the 16:55-18:05 halt buffer, both DST regimes.
+    assert cfg.can_enter(_et(*EDT_DAY, 17, 30)) is False, name
+    assert cfg.can_enter(_et(*EST_DAY, 17, 30)) is False, name
