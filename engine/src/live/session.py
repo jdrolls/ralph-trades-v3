@@ -276,8 +276,10 @@ def session_date(instant: Optional[datetime], session: Optional["SessionConfig"]
     if instant is None or not hasattr(instant, "date"):
         return None
     # Non-wrap (or no session resolved): preserve the EXACT prior naive-date keying. This makes
-    # every existing non-ASIA seat byte-identical and a resolve-failure (session=None) fail-safe
-    # back to the pre-#629 behavior rather than crash.
+    # every NON-WRAP session (start <= end) byte-identical and a resolve-failure (session=None)
+    # fail-safe back to the pre-#629 behavior rather than crash. Any wrap session (start > end —
+    # ASIA today, or a future custom overnight window) correctly takes the session-START shift
+    # below; the byte-identical guarantee is scoped to non-wrap, NOT to "non-ASIA".
     if session is None or session.start_time <= session.end_time:
         return instant.date()
     # Cross-midnight wrap: key by the session-START ET calendar date.

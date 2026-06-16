@@ -822,14 +822,21 @@ def _normalize_time_series(series):
         return converted
 
 
-def _load_session_closes(instrument_id, session_dates):
+def _load_session_closes(instrument_id, session_dates, keying_session=None):
     """Map each wanted session_date -> list of 1m Close prices for regime classification (#507).
 
     Was previously hardcoded to [] in verify_seat, so classify_session_regime always returned
     low_vol and regimes was always 1 (execution_verified unreachable). Uses the backtest's own
     bar source (src.data.loader.DataLoader) so the recorded regime reflects the same market data
-    the counterfactual saw. The index is normalized to naive-UTC dates to match
-    _normalize_time_series (the basis bt session_date is keyed on).
+    the counterfactual saw.
+
+    #629: bars MUST be keyed by the SAME shared src.live.session.session_date used for the live and
+    backtest legs, or the regime bars and the re-keyed sessions live in different key-spaces. For a
+    cross-midnight (ASIA) session the post-UTC-midnight tail bars file under the NEXT UTC date, so a
+    naive `idx.date` key would drop them from the session-START bucket -> truncated/empty closes ->
+    regime silently degrades to low_vol (or trips the all-sessions-blackout error-defer). For a
+    non-wrap session (or keying_session=None) this stays the exact naive-UTC `idx.date` keying — the
+    helper returns instant.date() there — so behavior is byte-identical.
 
     Fail-safe by contract: any import/load/slice failure returns {} so callers fall back to []
     (degenerate low_vol) — it never raises and never fabricates bars (NaN closes are dropped).
@@ -855,8 +862,25 @@ def _load_session_closes(instrument_id, session_dates):
                 idx = idx.tz_convert("UTC").tz_localize(None)
         except (TypeError, AttributeError):
             pass
+        import pandas as pd
         sub = df.copy()
-        sub["_session_date"] = idx.date
+        sub["_utc_date"] = idx.date
+        wrap = keying_session is not None and keying_session.start_time > keying_session.end_time
+        if wrap:
+            # #629: ASIA wrap — a session-START date D draws bars from UTC date D (evening) AND D+1
+            # (post-midnight tail). Pre-slice to those UTC dates (bounds the per-bar pass to the
+            # relevant sessions, never the full multi-year frame), then key each bar by the SAME
+            # scalar session_date helper the legs use -> zero key-space drift, DST-safe (the helper
+            # does pure calendar-day arithmetic, not a 24h datetime subtraction).
+            from src.live.session import session_date as _session_date_key
+            candidate_utc = set(wanted) | {d + timedelta(days=1) for d in wanted}
+            sub = sub[sub["_utc_date"].isin(candidate_utc)]
+            sub["_session_date"] = [
+                _session_date_key(ts, keying_session)
+                for ts in pd.DatetimeIndex(sub.index).to_pydatetime()
+            ]
+        else:
+            sub["_session_date"] = sub["_utc_date"]
         sub = sub[sub["_session_date"].isin(wanted)]
         for session_date, grp in sub.groupby("_session_date"):
             closes = [float(c) for c in grp["Close"].to_numpy() if c == c]
@@ -988,11 +1012,13 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # #629: resolve the seat's live session ONCE. It drives BOTH the session_date keying
         # (always — independent of --no-session-filter) and the #590 off-session exclusion below.
         keying_session = _resolve_live_session(seat)
-        # #629: ASIA-wrap parity — key live AND backtest legs by the session-START trading date via
-        # the ONE shared helper so a cross-midnight session's legs land in the SAME _map_bt_to_live
-        # bucket and pair. Byte-identical to the prior naive .date() keying for non-wrap sessions /
-        # a None (resolve-failure) session. session.py is pure stdlib; lazy import mirrors the
-        # _resolve_live_session pattern and keeps module-load depless.
+        # #629: ASIA-wrap parity — key live AND backtest legs (and the regime bars below) by the
+        # session-START trading date via the ONE shared helper so a cross-midnight session's legs
+        # land in the SAME _map_bt_to_live bucket and pair. Byte-identical to the prior naive .date()
+        # keying for NON-WRAP sessions / a None (resolve-failure) session. NB: the seat must have
+        # session_start/session_end populated for the ASIA wrap to be detected — best_session='ASIA'
+        # alone is insufficient (the executor's own session gate has the same dependency).
+        # session.py is pure stdlib; lazy import mirrors _resolve_live_session and keeps load depless.
         from src.live.session import session_date as _session_date_key
 
         live_by_day = {}
@@ -1049,7 +1075,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         session_dates = sorted(set(bt_by_day.keys()) | set(live_by_day.keys()))
         # issue #507: load real 1m closes per session so classify_session_regime is truthful
         # (was hardcoded [] -> always low_vol -> regimes always 1). Fail-safe: {} on any failure.
-        regime_closes_by_day = _load_session_closes(instrument_id, session_dates)
+        regime_closes_by_day = _load_session_closes(instrument_id, session_dates, keying_session)
         sessions = []
         for session_date in session_dates:
             bt_entries_day = bt_by_day.get(session_date, [])
