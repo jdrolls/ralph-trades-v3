@@ -268,6 +268,7 @@ forward_test_bench|sim_session_count|integer
 forward_test_bench|sim_trade_count|integer
 forward_test_bench|status|character varying
 forward_test_bench|upstream_demoted_at|timestamp without time zone
+forward_test_bench|verification_pin|boolean
 forward_test_bench|winner_id|uuid
 forward_test_config|created_at|timestamp without time zone
 forward_test_config|enabled|boolean
@@ -373,6 +374,7 @@ live_positions|avg_entry_price|numeric
 live_positions|closed_at|timestamp without time zone
 live_positions|contract_symbol|character varying
 live_positions|current_price|numeric
+live_positions|entry_suspect|boolean
 live_positions|entry_v0_mark|double precision
 live_positions|id|integer
 live_positions|live_strategy_id|integer
@@ -413,6 +415,7 @@ live_strategies|t2_count|integer
 live_strategies|total_pnl|numeric
 live_strategies|trading_days|character varying
 live_strategies|updated_at|timestamp without time zone
+live_strategies|verification_pin|boolean
 live_strategies|winner_id|uuid
 live_strategies_audit|after_state|jsonb
 live_strategies_audit|application_name|text
@@ -784,6 +787,7 @@ winners|apex_phase|integer
 winners|apex_potential_score|double precision
 winners|bar_range_realism_score|double precision
 winners|base_timeframe|character varying
+winners|best_session|character varying
 winners|contract_size|real
 winners|created_at|timestamp without time zone
 winners|critical_params|ARRAY
@@ -840,6 +844,12 @@ winners|rth_total_trades|integer
 winners|rule_version|character varying
 winners|run_id|uuid
 winners|sensitivity_scores|jsonb
+winners|session_defer_count|integer
+winners|session_grid_version|integer
+winners|session_last_attempt_at|timestamp without time zone
+winners|session_scored_at|timestamp without time zone
+winners|session_verdict_kind|character varying
+winners|sessions_tried|integer
 winners|sharpe_ratio|real
 winners|sheets_row_id|text
 winners|status|text
