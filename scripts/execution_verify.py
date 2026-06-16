@@ -708,6 +708,9 @@ def _load_live_roundtrips(db, sid, window_start_date):
         entry_price = _weighted(action)
         exit_price = _weighted(exit_side)
         uncomputable = entry_price is None or exit_price is None
+        # Naive-UTC date is the non-wrap default; compute_seat_verdict RE-KEYS this (and the BT
+        # side) via the shared session-aware src.live.session.session_date so a cross-midnight
+        # (ASIA) session's legs pair (#629). Byte-identical for non-wrap sessions.
         session_date = opened_at.date() if hasattr(opened_at, "date") else None
         trades.append({
             "opened_at": opened_at,
@@ -982,9 +985,28 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             return _defer_result_dict(seat, "defer: missing instrument tick_size", True)
         tick_size = float(cfg["tick_size"])
 
+        # #629: resolve the seat's live session ONCE. It drives BOTH the session_date keying
+        # (always — independent of --no-session-filter) and the #590 off-session exclusion below.
+        keying_session = _resolve_live_session(seat)
+        # #629: ASIA-wrap parity — key live AND backtest legs by the session-START trading date via
+        # the ONE shared helper so a cross-midnight session's legs land in the SAME _map_bt_to_live
+        # bucket and pair. Byte-identical to the prior naive .date() keying for non-wrap sessions /
+        # a None (resolve-failure) session. session.py is pure stdlib; lazy import mirrors the
+        # _resolve_live_session pattern and keeps module-load depless.
+        from src.live.session import session_date as _session_date_key
+
         live_by_day = {}
         for trade in live:
-            live_by_day.setdefault(trade.get("session_date"), []).append(trade)
+            sd = _session_date_key(trade.get("opened_at"), keying_session)
+            if sd is None:
+                # opened_at is NOT NULL in prod (lp.opened_at); a None here is only synthetic.
+                # Fall back to the load-time stored key rather than bucketing under None (which
+                # would also poison the sorted(session_dates) merge below with a TypeError).
+                sd = trade.get("session_date")
+            # Re-key in place so every downstream consumer (accumulate_window span_start /
+            # sessions_seen, regime-close lookups) uses the same session-aware key.
+            trade["session_date"] = sd
+            live_by_day.setdefault(sd, []).append(trade)
 
         # #590: the VectorizedBacktester has no session-OPEN gate; the live executor gates every
         # entry on session.can_enter() (default RTH 09:30-16:00 ET). Off-session backtest signals
@@ -997,14 +1019,15 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # HIGH). Instead: pair on ALL entries (boundary pairs stay tier-classified), then exclude
         # only the OFF-SESSION *unmatched* entries from the coverage gap below. Default ON;
         # `--no-session-filter` reverts. session=None (resolve failure) -> pre-#590 no-filter path.
-        session = None if getattr(args, "no_session_filter", False) else _resolve_live_session(seat)
+        session = None if getattr(args, "no_session_filter", False) else keying_session
         out_of_session = 0
 
         bt_by_day = {}
         bt_rows_by_day = {}
         for _, row in df.iterrows():
             entry_time = row.get("EntryTime_norm")
-            session_date = entry_time.date() if hasattr(entry_time, "date") else None
+            # #629: same shared session-START keying as the live side (byte-identical for non-wrap).
+            session_date = _session_date_key(entry_time, keying_session)
             if session_date is None:
                 return _defer_result_dict(seat, "defer: backtest EntryTime could not be normalized", True)
             action = "Buy" if row.get("Direction") == "Long" else "Sell"

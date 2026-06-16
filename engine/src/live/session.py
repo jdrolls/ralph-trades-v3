@@ -10,7 +10,7 @@ Manages trading session windows per strategy:
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -250,6 +250,44 @@ def et_in_window(et: datetime, start_t: time, end_t: time) -> bool:
     if start_t <= end_t:
         return start_t <= t < end_t
     return t >= start_t or t < end_t  # overnight wrap (ASIA: start > end)
+
+
+def session_date(instant: Optional[datetime], session: Optional["SessionConfig"]) -> Optional[date]:
+    """Session-START trading date for a fill — the ONE shared BT+live keying path (#629).
+
+    `execution_verify._map_bt_to_live` buckets the backtest and live legs by `session_date`
+    and pairs mutual-nearest WITHIN a bucket. For a cross-midnight (wrap) session
+    (``start_time > end_time``, e.g. ASIA 19:00->04:00 ET), a fill in the post-midnight tail
+    (ET time-of-day < end) belongs to the session that STARTED the prior evening, so its
+    ``session_date`` is the previous ET calendar day. Without that shift a 19:58-ET backtest
+    leg and a 20:02-ET live leg of the SAME ASIA session split across two calendar dates
+    (under EDT the window straddles UTC-midnight at 20:00 ET) and never pair.
+
+    For non-wrap sessions (RTH / NY_EXT / LONDON / OVERLAP) and the GLOBEX / ``None`` baseline
+    this is BYTE-IDENTICAL to the prior naive ``instant.date()`` keying: those windows sit
+    entirely within one ET (and one UTC) calendar day, so no shift applies and the raw
+    ``.date()`` is returned unchanged. Computed IDENTICALLY on both sides → the same fill keys
+    to the same date BT and live.
+
+    ``instant`` may be tz-aware or tz-naive; a naive instant is treated as UTC (the DB stores
+    ``live_positions.opened_at`` and the backtest ``EntryTime`` as naive-UTC). Reuses the module
+    ET zone — no second tz path. Returns ``None`` for a missing/dateless instant (caller defers).
+    """
+    if instant is None or not hasattr(instant, "date"):
+        return None
+    # Non-wrap (or no session resolved): preserve the EXACT prior naive-date keying. This makes
+    # every existing non-ASIA seat byte-identical and a resolve-failure (session=None) fail-safe
+    # back to the pre-#629 behavior rather than crash.
+    if session is None or session.start_time <= session.end_time:
+        return instant.date()
+    # Cross-midnight wrap: key by the session-START ET calendar date.
+    aware = instant if instant.tzinfo is not None else instant.replace(tzinfo=timezone.utc)
+    et = aware.astimezone(ET)
+    d = et.date()
+    if et.time() < session.end_time:
+        # post-midnight tail -> belongs to the session that started the PRIOR evening.
+        d = d - timedelta(days=1)
+    return d
 
 
 # Session slippage multipliers (#598 sub-task 3). Conservative time-of-day eta
