@@ -102,14 +102,48 @@ the record is present + passing AND legality (Gate A) ok AND session-edge-valida
 **Chicken-and-egg:** no non-RTH live fills exist yet, so the candidate window must be
 sim/bench-deployed first to accrue ≥30 in-window samples before this gate can pass.
 
+## Gate D — window-scoped tight-stop floor (#636, this PR)
+
+Doc-12 slippage floors were calibrated to silver's ~35-tick median, NOT the 4–8-tick
+stops common in thin non-RTH hours where **one adverse tick ≈ 25% premature-stop
+probability**. Gate D rejects a non-RTH deploy whose stop is too tight to survive the
+window's OWN measured adverse execution:
+
+```
+reject when  sl_ticks <= K × (in-window P95 entry slip + spread_ticks)     K ≥ 2
+```
+
+- **P95 entry slip** is Gate C's per-session, ET-hour-stratified measurement
+  (`session_slippage_records.p95_ticks` / `SlippageRecord.p95_ticks`) — **not** the
+  all-hours silver floor in doc-12.
+- **K** defaults to 2 and is **clamped up** (a misconfigured caller can never weaken it
+  below the K≥2 safety floor).
+- **spread_ticks** — Gate C measures cross-broker **entry slip only**; there is no
+  spread series anywhere in the engine (verified against `session_slippage_record.py` +
+  `session_slippage_check.py`). The issue's "+ spread" term is honored with a
+  conservative **1-tick structural-minimum constant** (no market is tighter than one
+  tick, so it can only ADD to the floor). The gate reads a record-published
+  `spread_ticks` automatically if a future Gate C measures one — no contract change.
+- **Fail-closed:** a missing stop width (`sl_ticks` None) OR a missing in-window P95
+  slip (`p95_ticks` None) → `no_tight_stop_stats` (blocked).
+
+Wired into `evaluate_nonrth_deploy_gate` (`engine/src/core/session_deploy_gate.py`)
+**after** the legality (Gate A) and slippage-record (Gate C) checks; `all_gates_pass`
+now also requires a stop that clears the tight-stop floor.
+
+> NB: the issue listed `scripts/execution_verify.py` as a Gate-D file "(reads Gate C
+> stats)", but `execution_verify.py` does not read `session_slippage_records` — the
+> deploy decision lives in the pure `evaluate_nonrth_deploy_gate` predicate, which is
+> where Gate D belongs. Caller wiring (refresh_bench promotion / Gate-13 canary) reads
+> the persisted `passing` column and remains the cutover scope (#600).
+
 ## Deferred (follow-up PRs)
 
-- **Gate D** — window-scoped tight-stop floor (`sl_ticks > K×(in-window P95 entry slip +
-  spread)`, K≥2).
 - **Gate E** — max-adverse-gap kill-test for HELD overnight windows; ASIA `start>end`
   handling in `scripts/execution_verify.py` (ASIA keying landed in #629).
 
 ## Hard invariant
 No funded non-RTH deploy until per-session slippage is measured + passing (Gate C) AND
-the overnight chain is proven through a CME cycle AND per-firm legality (Gate A) is
-verified. Gate C satisfies the slippage leg only.
+the window's stop clears the tight-stop floor (Gate D) AND the overnight chain is proven
+through a CME cycle AND per-firm legality (Gate A) is verified. Gates C + D satisfy the
+slippage + tight-stop legs only.
