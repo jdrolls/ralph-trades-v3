@@ -5261,6 +5261,62 @@ class StrategyExecutor:
             )
         return 0.0
 
+    def _lookup_broker_fill_price_since(
+        self, account: str, base_symbol: str, action: str, since_ts,
+    ) -> float:
+        """#654 detection helper: forward-only variant of ``_lookup_broker_entry_fill_price``.
+
+        The existing helper uses a ±120 s window so it can match fills from
+        *before* ``since_ts`` — correct when refining price from an already-
+        confirmed CT REST position, but a false-positive source when used as a
+        detection trigger.  A fast-close/fast-reopen cycle within 120 s would
+        return the *prior* entry fill, phantom-detecting a fill before the
+        broker executes the new order.
+
+        This variant starts the window at ``since_ts`` (no backward extension),
+        ensuring only fills AFTER order placement can trigger detection.
+
+        Called via ``asyncio.to_thread`` from ``_fast_poll_after_send`` so the
+        sync ``get_db()`` call does not block the event loop.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account or not action:
+            return 0.0
+        entry_side = "Long" if action == "Buy" else "Short"
+        try:
+            end_t = since_ts + timedelta(seconds=120)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :since_ts
+                          AND nt_time <= :end_t
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "side": entry_side,
+                        "since_ts": since_ts,
+                        "end_t": end_t,
+                    },
+                ).fetchone()
+            if row and row.price is not None:
+                return float(row.price)
+        except Exception as e:  # noqa: BLE001 — detection helper must never break fill handling
+            log.debug(
+                "broker_fill_price_since_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+        return 0.0
+
     def _resolve_entry_fill_price(
         self, strategy: "LiveStrategy", ct_price: float, instrument: str,
         account: str, action: str, placed_at,
@@ -5816,7 +5872,10 @@ class StrategyExecutor:
         try:
             from src.config import get_settings as _gs
             _use_db_poll = _gs().ralph_event_driven_fills
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "event_driven_fills_settings_error: %s — defaulting to True", e, exc_info=True
+            )
             _use_db_poll = True
 
         _DB_POLL_INTERVAL_S = 0.2  # 200 ms — cheap local query, zero CT rate-budget cost
@@ -5835,9 +5894,14 @@ class StrategyExecutor:
                     _db_elapsed += _sleep_for
                     _db_poll_count += 1
 
-                    # Reuse the existing price lookup — same query, same window.
-                    db_fill_price = self._lookup_broker_entry_fill_price(
-                        account, base_symbol, action, pending["placed_at"]
+                    # Forward-only detection: only fills AFTER placed_at avoid
+                    # the stale-fill trap (_lookup_broker_entry_fill_price's
+                    # −120 s backward window matches a prior closed trade on
+                    # fast-close/fast-reopen cycles).  Run in a thread so the
+                    # sync SQLAlchemy get_db() call does not block the event loop.
+                    db_fill_price = await asyncio.to_thread(
+                        self._lookup_broker_fill_price_since,
+                        account, base_symbol, action, pending["placed_at"],
                     )
                     if db_fill_price <= 0:
                         continue
@@ -5883,9 +5947,14 @@ class StrategyExecutor:
                         )
                     except Exception as e:
                         log.error(
-                            "fast_poll_record_error: strategy_id=%d error=%s",
+                            "fast_poll_record_error: strategy_id=%d error=%s — "
+                            "booking failed; re-adding to pending for _check_fills_crosstrade retry",
                             strategy.id, str(e), exc_info=True,
                         )
+                        # Un-claim so the regular 5 s loop can retry booking.
+                        if pending not in self._pending_orders:
+                            self._pending_orders.append(pending)
+                        return
                     if strategy.follower_accounts:
                         asyncio.create_task(self._post_bracket_follower_check(strategy))
                     return
@@ -5980,8 +6049,8 @@ class StrategyExecutor:
 
         NOTE: this only fires when the trade closes within 10 s of entry (fast
         TP/SL triggers). Long-running trades are not measured here.  A separate
-        NT order-log analysis (follow-up #659) is needed to measure the
-        stop-PLACEMENT gap (vs stop-EXECUTION gap) for slower trades.
+        NT order-log analysis (follow-up: AC-5 in #654) is needed to measure
+        the stop-PLACEMENT gap (vs stop-EXECUTION gap) for slower trades.
         """
         await asyncio.sleep(5.0)
         from datetime import timedelta
@@ -6055,8 +6124,11 @@ class StrategyExecutor:
                     "entry_nt_time=%s no_exit_fill_within_10s",
                     account, base_symbol, entry_nt_time.isoformat(),
                 )
-        except Exception:  # noqa: BLE001 — measurement probe never breaks the executor
-            log.debug("bracket_atomicity_probe_error: account=%s instr=%s", account, base_symbol)
+        except Exception as e:  # noqa: BLE001 — measurement probe never breaks the executor
+            log.warning(
+                "bracket_atomicity_probe_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e), exc_info=True,
+            )
 
     async def _post_bracket_follower_check(self, strategy: "LiveStrategy") -> None:
         """V4.1.28 (issue #102): Two-shot follower divergence check after a sim

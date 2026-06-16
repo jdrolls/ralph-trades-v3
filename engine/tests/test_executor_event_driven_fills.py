@@ -2,8 +2,10 @@
 
 Tests cover the three detection paths inside _fast_poll_after_send:
 
-  1. DB path wins  — _lookup_broker_entry_fill_price returns a price within the
-     first delay window (200 ms intervals); CT REST is never called for that window.
+  1. DB path wins  — _lookup_broker_fill_price_since (forward-only) returns a price
+     within the first delay window (200 ms intervals, via asyncio.to_thread); CT REST
+     is never called for that window.  The forward-only helper prevents stale-fill
+     phantom detection on fast-close/fast-reopen cycles (code-reviewer HIGH, Forge HIGH).
   2. CT REST wins  — DB never finds a fill; the legacy get_positions() path detects
      the fill as before; detect_method=ct_rest is logged.
   3. DB disabled   — ralph_event_driven_fills=False; only the full-delay CT REST
@@ -110,8 +112,9 @@ def test_db_path_wins_ct_rest_never_called():
 
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
+        # New forward-only detection helper (not the backward-window _lookup_broker_entry_fill_price).
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", return_value=21050.25)
         )
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker"))
@@ -137,7 +140,7 @@ def test_db_path_logs_detect_method_db(caplog):
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=21050.25)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", return_value=21050.25)
         )
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "broker"))
@@ -171,7 +174,7 @@ def test_ct_rest_wins_when_db_always_empty():
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", return_value=0.0)
         )
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
@@ -199,7 +202,7 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", return_value=0.0)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", return_value=0.0)
         )
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
@@ -224,7 +227,7 @@ def test_ct_rest_wins_logs_detect_method_ct_rest_with_poll_count(caplog):
 # ---------------------------------------------------------------------------
 
 def test_db_disabled_skips_db_lookup_entirely():
-    """When ralph_event_driven_fills=False, _lookup_broker_entry_fill_price not called."""
+    """When ralph_event_driven_fills=False, _lookup_broker_fill_price_since not called."""
     ex = _executor()
     strategy = _strategy()
     p = _pending(strategy)
@@ -238,7 +241,7 @@ def test_db_disabled_skips_db_lookup_entirely():
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(False)))
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", db_lookup)
         )
         stack.enter_context(
             patch.object(StrategyExecutor, "_resolve_entry_fill_price", return_value=(21050.25, "ct"))
@@ -354,7 +357,7 @@ def test_fast_poll_exits_silently_when_pending_already_resolved():
     with ExitStack() as stack:
         stack.enter_context(patch("src.config.get_settings", return_value=_settings_with(True)))
         stack.enter_context(
-            patch.object(StrategyExecutor, "_lookup_broker_entry_fill_price", db_lookup)
+            patch.object(StrategyExecutor, "_lookup_broker_fill_price_since", db_lookup)
         )
         stack.enter_context(patch("asyncio.sleep", side_effect=_instant_sleep))
         ex.ct_trader = MagicMock()
