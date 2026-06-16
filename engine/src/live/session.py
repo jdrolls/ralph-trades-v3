@@ -187,7 +187,11 @@ SESSION_GRID_NAMES: tuple[str, ...] = tuple(SESSION_GRID.keys())
 #   v1 — initial grid + selection-aware 2-way OOS gate (#605).
 #   v2 — third never-touched holdout: TRAIN selects / SELECT-VALIDATION confirms / FINAL-OOS
 #        certifies (#598 sub-task). Default scoring differs from v1, so the vintage bumps.
-SESSION_GRID_VERSION: int = 2
+#   v3 — per-winner one-sided OOS p-value recorded + block-level Benjamini–Hochberg FDR gate
+#        (#625): a 'discovered' verdict now ALSO needs to survive a q=0.05 FDR correction across
+#        the whole candidate block (a separate --bh-fdr finalizer pass). The per-winner verdict
+#        records session_oos_pvalue, so the vintage bumps to force a re-score that populates it.
+SESSION_GRID_VERSION: int = 3
 
 _DEFAULT_TRADING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 

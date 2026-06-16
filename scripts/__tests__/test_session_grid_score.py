@@ -1012,6 +1012,227 @@ def test_load_winners_binds_match_real_sqlalchemy():
     assert {"backoff_base_days", "backoff_cap_days", "gv"} <= required
 
 
+# --------------------------------------------------------------------------- #
+# #625 — pure-core stats: oos_pvalue / sidak_adjust_pvalue / bh_fdr_significant
+# --------------------------------------------------------------------------- #
+
+def test_oos_pvalue():
+    # strongly positive, non-degenerate variance -> tiny one-sided p.
+    p_pos = sgs.oos_pvalue([2.0] * 30 + [1.5] * 30)
+    assert p_pos is not None and 0.0 <= p_pos < 0.01
+    # symmetric zero-mean -> p ≈ 0.5.
+    p_zero = sgs.oos_pvalue([1.0, -1.0] * 50)
+    assert p_zero is not None and abs(p_zero - 0.5) < 0.05
+    # negative mean -> p > 0.5 (won't reject H0: mean<=0).
+    p_neg = sgs.oos_pvalue([-1.0] * 30 + [-0.5] * 30)
+    assert p_neg is not None and p_neg > 0.99
+    # uncomputable -> None: n<2, empty, zero variance, NaN poison.
+    assert sgs.oos_pvalue([1.0]) is None
+    assert sgs.oos_pvalue([]) is None
+    assert sgs.oos_pvalue([2.0, 2.0, 2.0]) is None
+    assert sgs.oos_pvalue([1.0, float("nan"), 2.0]) is None
+
+
+def test_sidak_adjust_pvalue():
+    assert abs(sgs.sidak_adjust_pvalue(0.04, 1) - 0.04) < 1e-12      # K=1 -> no change
+    assert abs(sgs.sidak_adjust_pvalue(0.04, 0) - 0.04) < 1e-12      # K floored to 1
+    a5 = sgs.sidak_adjust_pvalue(0.04, 5)
+    assert abs(a5 - (1.0 - (1.0 - 0.04) ** 5)) < 1e-12 and a5 > 0.04  # K>1 -> larger (stricter)
+    assert sgs.sidak_adjust_pvalue(None, 5) is None
+    assert sgs.sidak_adjust_pvalue(0.0, 5) == 0.0
+    assert sgs.sidak_adjust_pvalue(1.0, 5) == 1.0
+
+
+def test_bh_fdr_significant():
+    # Classic BH step-up: m=5, q=0.05 -> thresholds i/m*q = .01,.02,.03,.04,.05.
+    # p_(1)=.001<=.01, p_(2)=.008<=.02, p_(3)=.039>.03 -> max rank 2 -> reject the 2 smallest.
+    ps = [0.9, 0.001, 0.041, 0.008, 0.039]
+    assert sgs.bh_fdr_significant(ps, 0.05) == [False, True, False, True, False]
+    assert sgs.bh_fdr_significant([], 0.05) == []
+    assert sgs.bh_fdr_significant([0.0001, 0.0002, 0.0003], 0.05) == [True, True, True]
+    assert sgs.bh_fdr_significant([0.5, 0.6, 0.9], 0.05) == [False, False, False]
+    assert sgs.bh_fdr_significant([0.0001], 0.0) == [False]          # q<=0 -> none significant
+    # None / NaN treated as p=1.0 (never significant), ordering intact.
+    sig = sgs.bh_fdr_significant([0.001, None, float("nan")], 0.05)
+    assert sig[0] is True and sig[1] is False and sig[2] is False
+
+
+# --------------------------------------------------------------------------- #
+# #625 — verdict records the Šidák-adjusted OOS p-value on a 'discovered' verdict only
+# --------------------------------------------------------------------------- #
+
+def test_verdict_records_oos_pvalue_on_discovered():
+    base_in, base_oos = [1.0] * 60, [0.5] * 60
+    win_in, win_oos = [2.0] * 60, [2.0] * 30 + [1.5] * 30   # positive, non-degenerate -> small p
+    s = _sessions(base_in, base_oos, "OVERLAP", win_in, win_oos)
+    ci = _make_fake_ci({id(base_oos): (0.5, 0.4, 60), id(win_oos): (2.0, 1.8, 60)})
+    r = sgs.decide_session_verdict(
+        s, ci_fn=ci, edge_verdict_fn=_make_fake_edge(("edge_validated", "ok")),
+        min_baseline_oos_trades=50, min_windowed_oos_trades=50)
+    assert r["verdict_kind"] == "discovered" and r["best_session"] == "OVERLAP"
+    assert r["oos_pvalue"] is not None and 0.0 <= r["oos_pvalue"] < 0.05
+    # A scored-but-baseline verdict carries oos_pvalue None (not a discovered candidate).
+    r2 = sgs.decide_session_verdict(
+        {"GLOBEX": {"insample": base_in, "oos": base_oos}},
+        ci_fn=_make_fake_ci({id(base_oos): (0.5, 0.4, 60)}),
+        edge_verdict_fn=_make_fake_edge(), min_baseline_oos_trades=50)
+    assert r2["scored"] is True and r2["best_session"] == "GLOBEX" and r2.get("oos_pvalue") is None
+
+
+# --------------------------------------------------------------------------- #
+# #625 — persist writes the two FDR columns; selected_window only for discovered
+# --------------------------------------------------------------------------- #
+
+def test_persist_session_writes_fdr_columns():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"w1": 1})
+    sgs._persist_session(db, "w1", "OVERLAP", 3, 3, dry_run=False,
+                         verdict_kind="discovered", oos_pvalue=0.012, selected_window="OVERLAP")
+    p = db.executed[0]
+    assert p["pv"] == 0.012 and p["sw"] == "OVERLAP" and p["vk"] == "discovered"
+    assert "session_oos_pvalue" in db.statements[0] and "session_selected_window" in db.statements[0]
+    # Defaults None when omitted (baseline/sentinel write).
+    db2 = _FakeDB({"w2": 1})
+    sgs._persist_session(db2, "w2", "GLOBEX", 0, 3, dry_run=False, verdict_kind="baseline")
+    assert db2.executed[0]["pv"] is None and db2.executed[0]["sw"] is None
+
+
+def test_persist_chunk_sets_selected_window_for_discovered_only():
+    _ensure_sqlalchemy_stub()
+    db = _FakeDB({"disc": 1, "base": 1})
+    computed = [
+        {"winner_id": "disc", "scored": True, "best_session": "RTH", "sessions_tried": 2,
+         "verdict_kind": "discovered", "oos_pvalue": 0.01},
+        {"winner_id": "base", "scored": True, "best_session": "GLOBEX", "sessions_tried": 3,
+         "verdict_kind": "baseline", "oos_pvalue": None},
+    ]
+    persisted, failures = sgs.persist_chunk(_fake_get_db(db), computed, 3)
+    assert persisted == 2 and failures == 0
+    by_wid = {e["wid"]: e for e in db.executed}
+    assert by_wid["disc"]["sw"] == "RTH" and by_wid["disc"]["pv"] == 0.01
+    assert by_wid["base"]["sw"] is None and by_wid["base"]["pv"] is None
+
+
+# --------------------------------------------------------------------------- #
+# #625 — block BH-FDR demotion (pure) + idempotency, and the end-to-end pass
+# --------------------------------------------------------------------------- #
+
+def _fdr_block():
+    return [
+        {"id": "a", "pvalue": 0.001, "selected_window": "RTH",     "best_session": "RTH",     "verdict_kind": "discovered"},
+        {"id": "b", "pvalue": 0.008, "selected_window": "ASIA",    "best_session": "ASIA",    "verdict_kind": "discovered"},
+        {"id": "c", "pvalue": 0.039, "selected_window": "LONDON",  "best_session": "LONDON",  "verdict_kind": "discovered"},
+        {"id": "d", "pvalue": 0.041, "selected_window": "OVERLAP", "best_session": "OVERLAP", "verdict_kind": "discovered"},
+        {"id": "e", "pvalue": 0.900, "selected_window": "NY_EXT",  "best_session": "NY_EXT",  "verdict_kind": "discovered"},
+    ]
+
+
+def test_compute_fdr_demotions_and_idempotent():
+    block = _fdr_block()
+    updates, stats = sgs.compute_fdr_demotions(block, 0.05)
+    assert stats["kept_discovered"] == 2 and stats["demoted_fdr_rejected"] == 3
+    assert stats["non_globex_before"] == 5 and stats["non_globex_after"] == 2
+    assert stats["rows_changed"] == 3
+    chg = {u["id"]: (u["target_best_session"], u["target_verdict_kind"]) for u in updates}
+    assert chg == {"c": ("GLOBEX", "fdr_rejected"), "d": ("GLOBEX", "fdr_rejected"),
+                   "e": ("GLOBEX", "fdr_rejected")}
+    # IDEMPOTENT: apply the outcome (incl. fdr_rejected rows in the family) -> re-run writes nothing.
+    applied = [{**r, "best_session": "GLOBEX", "verdict_kind": "fdr_rejected"}
+               if r["id"] in chg else r for r in block]
+    updates2, stats2 = sgs.compute_fdr_demotions(applied, 0.05)
+    assert updates2 == [] and stats2["rows_changed"] == 0
+    assert stats2["kept_discovered"] == 2 and stats2["non_globex_after"] == 2
+
+
+class _FakeFdrRows:
+    def __init__(self, rows): self._rows = rows
+    def fetchall(self): return self._rows
+
+
+class _FakeFdrDB:
+    """Fake db for the BH-FDR pass: SELECT -> fetchall(rows); UPDATE -> rowcount keyed on wid.
+    Records (sql, params) per call for bind-fidelity parsing."""
+    def __init__(self, rows, rowcounts=None):
+        self._rows = rows
+        self.rowcounts = rowcounts or {}
+        self.updates = []           # params dicts of UPDATEs
+        self.calls = []             # (sql, params)
+        self.committed = False
+    def begin_nested(self): return _FakeNested()
+    def execute(self, stmt, params=None):
+        self.calls.append((str(stmt), params))
+        if str(stmt).lstrip().upper().startswith("SELECT"):
+            return _FakeFdrRows(self._rows)
+        self.updates.append(params)
+        return _FakeRowResult(self.rowcounts.get(params["wid"], 1))
+    def commit(self): self.committed = True
+
+
+def test_run_bh_fdr_pass_end_to_end():
+    _ensure_sqlalchemy_stub()
+    rows = [("a", 0.001, "RTH", "RTH", "discovered"),
+            ("b", 0.008, "ASIA", "ASIA", "discovered"),
+            ("c", 0.039, "LONDON", "LONDON", "discovered"),
+            ("d", 0.041, "OVERLAP", "OVERLAP", "discovered"),
+            ("e", 0.900, "NY_EXT", "NY_EXT", "discovered")]
+    db = _FakeFdrDB(rows)
+    rc = sgs.run_bh_fdr_pass(_fake_get_db(db), grid_version=3, q=0.05,
+                             dry_run=False, json_out=True)
+    assert rc == 0 and db.committed is True
+    by_wid = {u["wid"]: u for u in db.updates}
+    assert set(by_wid) == {"c", "d", "e"}                  # only the demoted rows written
+    for w in ("c", "d", "e"):
+        assert by_wid[w]["bs"] == "GLOBEX" and by_wid[w]["vk"] == "fdr_rejected"
+    # Dry-run writes nothing.
+    db2 = _FakeFdrDB(rows)
+    sgs.run_bh_fdr_pass(_fake_get_db(db2), grid_version=3, q=0.05, dry_run=True, json_out=True)
+    assert db2.updates == [] and db2.committed is False
+    # Empty block -> rc 0, no write.
+    db3 = _FakeFdrDB([])
+    assert sgs.run_bh_fdr_pass(_fake_get_db(db3), grid_version=3, q=0.05,
+                               dry_run=False, json_out=True) == 0
+
+
+def test_fdr_sql_binds_match_real_sqlalchemy():
+    """VERIFIER FIDELITY (#612 bind-parse trap, applied to #625's new SQL): the stub `text` never
+    parses bind names, so a `:name::cast` mis-parse passes every stubbed test yet raises at real
+    execute. Parse the REAL SQL of _load_fdr_block / _persist_fdr_result / _persist_session with
+    real sqlalchemy.text and assert every required bind is supplied. Skip on a depless host."""
+    try:
+        import sqlalchemy
+        from sqlalchemy import text as real_text
+    except ImportError:
+        print("    (skip: no sqlalchemy)"); return
+    if getattr(sqlalchemy, "__file__", None) is None:
+        print("    (skip: stubbed sqlalchemy)"); return
+
+    # _load_fdr_block — SELECT binds {gv, rej}.
+    dbl = _FakeFdrDB([])
+    sgs._load_fdr_block(dbl, grid_version=3)
+    sql_l, params_l = dbl.calls[0]
+    req_l = set(real_text(sql_l)._bindparams.keys())
+    assert req_l == {"gv", "rej"} and req_l <= set(params_l.keys())
+
+    # _persist_fdr_result — UPDATE binds {bs, vk, wid}.
+    dbp = _FakeFdrDB([], rowcounts={"w": 1})
+    sgs._persist_fdr_result(dbp, "w", "GLOBEX", "fdr_rejected", dry_run=False)
+    sql_p, params_p = dbp.calls[0]
+    req_p = set(real_text(sql_p)._bindparams.keys())
+    assert req_p == {"bs", "vk", "wid"} and req_p == set((params_p or {}).keys())
+
+    # _persist_session — UPDATE now includes the new {pv, sw} binds.
+    dbs = _FakeDB({"w": 1})
+    sgs._persist_session(dbs, "w", "RTH", 1, 3, dry_run=False, verdict_kind="discovered",
+                         oos_pvalue=0.01, selected_window="RTH")
+    req_s = set(real_text(dbs.statements[0])._bindparams.keys())
+    assert {"pv", "sw"} <= req_s and req_s == set(dbs.executed[0].keys())
+
+
+def test_grid_version_is_v3():
+    # #625 bumped the vintage so the nightly scorer re-drains the fleet to populate p-values.
+    assert SESSION_GRID_VERSION == 3
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0
