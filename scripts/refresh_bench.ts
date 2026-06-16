@@ -125,6 +125,18 @@ export const DEFAULT_TARGET_N = 30;                       // #488 / PRD §13 flo
 export const DEFAULT_COVERAGE_QUORUM = 3;                 // #558 Phase 2 — distinct winners per archetype
 const COVERAGE_MIN_DISCOVERY_VOLUME = 10;
 
+// #664 — SESSION_GRID time windows for bench enrollment. Maps winners.best_session
+// to [session_start, session_end] strings written into live_strategies. GLOBEX maps to
+// null (24/5, no window filter). Must stay in sync with engine/src/live/session.py SESSION_GRID.
+export const SESSION_GRID_TIMES: Readonly<Record<string, readonly [string, string] | null>> = {
+  RTH:     ['09:30:00', '16:00:00'],
+  NY_EXT:  ['07:00:00', '17:00:00'],
+  LONDON:  ['03:00:00', '11:30:00'],
+  OVERLAP: ['08:00:00', '11:30:00'],
+  ASIA:    ['19:00:00', '04:00:00'],
+  GLOBEX:  null,
+} as const;
+
 // ============================================================================
 // ISSUE #630 — VINTAGE-GATED, SESSION-AWARE ENROLLMENT
 //
@@ -2897,12 +2909,22 @@ async function tryEnrollOne(
     // daily_loss_limit/max_drawdown so bench rows land NULL after #565 drops the
     // old generic DB defaults; bench observes signal quality, not P&L optimization.
     // ON CONFLICT makes this idempotent if the row already exists (double-deploy guard).
+    // #664: populate session_start/session_end from winners.best_session so execution_verify
+    // filters backtest counterfactual entries to the live session window (GLOBEX stays NULL = no filter).
+    const sessionTimes664a = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
+    if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
+      process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${cand.winner_id} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
+    }
+    const sessionStart664a = sessionTimes664a ? sessionTimes664a[0] : null;
+    const sessionEnd664a = sessionTimes664a ? sessionTimes664a[1] : null;
     await tx`
       INSERT INTO live_strategies (
         winner_id,
         sim_account_id,
         is_enabled,
         role,
+        session_start,
+        session_end,
         created_at,
         updated_at
       ) VALUES (
@@ -2910,12 +2932,16 @@ async function tryEnrollOne(
         ${seat},
         true,
         'bench',
+        ${sessionStart664a}::time,
+        ${sessionEnd664a}::time,
         now(),
         now()
       )
       ON CONFLICT (winner_id, sim_account_id) DO UPDATE
         SET is_enabled = EXCLUDED.is_enabled,
             role = EXCLUDED.role,
+            session_start = EXCLUDED.session_start,
+            session_end = EXCLUDED.session_end,
             updated_at = now()
     `;
   });
@@ -3127,6 +3153,14 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
         `;
         benchRowId = rows[0].id;
 
+        // #664: map best_session to session_start/session_end so execution_verify
+        // uses the correct live session window (GLOBEX stays NULL = 24/5 no filter).
+        const sessionTimes664b = cand.best_session != null ? SESSION_GRID_TIMES[cand.best_session] ?? null : null;
+        if (cand.best_session != null && !(cand.best_session in SESSION_GRID_TIMES)) {
+          process.stderr.write(`refresh_bench: WARN #664 unknown best_session=${cand.best_session} for winner=${winnerId} — session_start/session_end will be NULL (RTH fallback in execution_verify)\n`);
+        }
+        const sessionStart664b = sessionTimes664b ? sessionTimes664b[0] : null;
+        const sessionEnd664b = sessionTimes664b ? sessionTimes664b[1] : null;
         const liveRows = await tx<{ id: number }[]>`
           INSERT INTO live_strategies (
             winner_id,
@@ -3141,6 +3175,8 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
             daily_loss_limit,
             max_drawdown,
             verification_pin,
+            session_start,
+            session_end,
             created_at,
             updated_at
           ) VALUES (
@@ -3156,6 +3192,8 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
             ${dll},
             ${maxdd},
             true,
+            ${sessionStart664b}::time,
+            ${sessionEnd664b}::time,
             now(),
             now()
           )
@@ -3170,6 +3208,8 @@ async function runEnrollVerificationCohort(sql: Sql, opts: CliOptions, summary: 
                 daily_loss_limit = EXCLUDED.daily_loss_limit,
                 max_drawdown = EXCLUDED.max_drawdown,
                 verification_pin = EXCLUDED.verification_pin,
+                session_start = EXCLUDED.session_start,
+                session_end = EXCLUDED.session_end,
                 updated_at = now()
           WHERE live_strategies.role <> 'live'
           RETURNING id
@@ -3265,6 +3305,7 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
     backtest_training_end_date: Date | null;
     expected_weekly_trades: string | number | null;
     score: string | number | null;
+    best_session: string | null;
   }[]>`
     SELECT
       w.id                                                        AS winner_id,
@@ -3277,7 +3318,8 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
       w.apex_potential_score                                      AS backtest_eval_score_at_enrollment,
       r.backtest_end                                              AS backtest_training_end_date,
       COALESCE(w.trades_per_tradeable_day, 0) * 7                 AS expected_weekly_trades,
-      w.apex_potential_score                                      AS score
+      w.apex_potential_score                                      AS score,
+      w.best_session                                              AS best_session
     FROM winners w
     JOIN runs r ON r.id = w.run_id
     WHERE w.id = ${winnerId}
@@ -3307,6 +3349,7 @@ async function fetchWinnerSnapshot(sql: Sql, winnerId: string, firm: string, pha
     instrument_id: r.instrument_id,
     strategy_type_id: r.strategy_type_id,
     score: r.score === null ? 0 : Number(r.score),
+    best_session: r.best_session,
   };
 }
 

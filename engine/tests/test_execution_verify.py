@@ -1308,13 +1308,58 @@ def test_entry_in_live_session_failsafe_keeps_unclassifiable(real_session):
 
 
 def test_resolve_live_session_defaults_to_rth(real_session, real_pandas):
-    seat = {"session_start": None, "session_end": None, "trading_days": None}
+    # best_session=None → fallback to get_session_config(session_start, session_end) → RTH default
+    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": None}
     sess = xv._resolve_live_session(seat)
     assert sess is not None
     pd = real_pandas
     mon = xv.date(2026, 6, 8)
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False
+
+
+def test_resolve_live_session_globex_returns_none(real_session):
+    # #664: GLOBEX → session_name_to_config returns None (24/5, no window filter)
+    # The caller treats keying_session=None as "no filter" (count all BT entries).
+    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "GLOBEX"}
+    result = xv._resolve_live_session(seat)
+    assert result is None, "GLOBEX seat must resolve to None (no session filter)"
+
+
+def test_resolve_live_session_rth_explicit_best_session(real_session, real_pandas):
+    # #664: best_session='RTH' → session_name_to_config returns RTH SessionConfig (same as default,
+    # but now driven by best_session rather than NULL session_start/session_end fallback).
+    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "RTH"}
+    sess = xv._resolve_live_session(seat)
+    assert sess is not None
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True   # 10:00 ET in RTH
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False   # 03:00 ET outside RTH
+
+
+def test_resolve_live_session_asia_returns_wrap_config(real_session, real_pandas):
+    # #664: best_session='ASIA' → session_name_to_config returns wrap-aware SessionConfig(19:00→04:00).
+    # Cross-midnight: entries from 19:00 onward AND before 04:00 the next morning are in-session.
+    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "ASIA"}
+    sess = xv._resolve_live_session(seat)
+    assert sess is not None, "ASIA seat must resolve to a SessionConfig (not None)"
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)
+    # 20:00 ET (= 00:00 UTC next day) — in ASIA window (after 19:00 ET)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 20)), sess) is True
+    # 03:00 ET next morning — in ASIA window (before 04:00 ET close)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is True
+    # 10:00 ET — outside ASIA window (04:00–19:00 ET gap)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is False
+
+
+def test_resolve_live_session_unknown_best_session_failsafe(real_session):
+    # #664: an unknown/unrecognized best_session name raises in session_name_to_config;
+    # the outer except catches it and returns None (fail-safe, no-filter).
+    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "INVALID_FUTURE_SESSION"}
+    result = xv._resolve_live_session(seat)
+    assert result is None, "Unknown best_session name must fail-safe to None (no filter), not crash"
 
 
 def test_resolve_live_session_failsafe_returns_none(monkeypatch):
@@ -1387,7 +1432,7 @@ def _filter_seat():
         "strategy_type_id": "orb",
         "instrument_id": "NQ.v.0",
         "parameters": {"sl_ticks": 20, "tp_ticks": 40},
-        "session_start": None, "session_end": None, "trading_days": None,
+        "session_start": None, "session_end": None, "trading_days": None, "best_session": None,
         "live_roundtrips": [{
             "opened_at": None, "closed_at": None, "action": "Buy", "size": 1,
             "entry_price": 100.0, "exit_price": 101.0,

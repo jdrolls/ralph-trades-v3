@@ -918,11 +918,23 @@ def _resolve_live_session(seat):
     `unmatched_bt` and depress coverage (issue #590: 13-65% of backtest entries on mature
     bench seats fall outside the live session; filtering to the live window ~doubles coverage).
 
+    #664: prefer session_name_to_config(best_session) when the seat's winner has a known
+    session name. This is the only path that correctly handles GLOBEX (returns None = no
+    filter, 24/5) and ASIA (returns the wrap-aware SessionConfig). Falling back to
+    get_session_config(session_start, session_end) when best_session is absent preserves
+    the pre-#664 behavior for seats that were enrolled before the backfill migration.
+
     Fail-safe: any import/resolve failure returns None so the caller SKIPS filtering and
     preserves the pre-#590 (no-filter) behavior — it never raises and never wrongly drops.
     """
     try:
-        from src.live.session import get_session_config  # type: ignore
+        from src.live.session import get_session_config, session_name_to_config  # type: ignore
+        best_session = _row_get(seat, "best_session")
+        if best_session is not None:
+            # session_name_to_config returns None for GLOBEX (no filter) and a SessionConfig
+            # for windowed sessions (RTH/ASIA/NY_EXT/OVERLAP/LONDON). Raises on unknown names
+            # so a typo-in-DB doesn't silently fall through to RTH.
+            return session_name_to_config(best_session)
         return get_session_config(
             _row_get(seat, "session_start"),
             _row_get(seat, "session_end"),
@@ -932,7 +944,7 @@ def _resolve_live_session(seat):
         # Surface the swallowed cause (matching this file's _load_session_closes WARN precedent)
         # so a systematic regression (bad import / changed signature) is not invisible. The
         # fail-safe (no filter) is preserved; main()'s fleet-wide no-op WARN is the aggregate signal.
-        print(f"WARN: #590 live-session resolve failed for seat {_row_get(seat, 'id')}: {exc} "
+        print(f"WARN: #590/#664 live-session resolve failed for seat {_row_get(seat, 'id')}: {exc} "
               f"— session filter SKIPPED (unmatched_bt reverts to pre-#590)")
         return None
 
@@ -1027,9 +1039,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # #629: ASIA-wrap parity — key live AND backtest legs (and the regime bars below) by the
         # session-START trading date via the ONE shared helper so a cross-midnight session's legs
         # land in the SAME _map_bt_to_live bucket and pair. Byte-identical to the prior naive .date()
-        # keying for NON-WRAP sessions / a None (resolve-failure) session. NB: the seat must have
-        # session_start/session_end populated for the ASIA wrap to be detected — best_session='ASIA'
-        # alone is insufficient (the executor's own session gate has the same dependency).
+        # keying for NON-WRAP sessions / a None (resolve-failure) session.
+        # #664: session_name_to_config(best_session) now supplies the wrap-aware SessionConfig
+        # directly, so the ASIA wrap IS detected via best_session='ASIA' alone — session_start/
+        # session_end no longer need to be populated for keying to work (though #664 enrollment
+        # populates them anyway for executor parity).
         # session.py is pure stdlib; lazy import mirrors _resolve_live_session and keeps load depless.
         from src.live.session import session_date as _session_date_key
 
@@ -1227,7 +1241,8 @@ def _load_seats(db, args):
                 "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
-                "w.strategy_type_id, w.instrument_id, w.parameters "
+                "w.strategy_type_id, w.instrument_id, w.parameters, "
+                "w.best_session "
                 "FROM live_strategies ls "
                 "JOIN winners w ON ls.winner_id = w.id "
                 "WHERE ls.id = :sid"
@@ -1257,7 +1272,8 @@ def _load_seats(db, args):
             "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
                 "ls.execution_evidence_reset_at, "
                 "ls.session_start, ls.session_end, ls.trading_days, "
-            "w.strategy_type_id, w.instrument_id, w.parameters "
+            "w.strategy_type_id, w.instrument_id, w.parameters, "
+            "w.best_session "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
             "WHERE ls.execution_status IN ('pending','verifying') "
@@ -1286,9 +1302,12 @@ def _seat_to_dict(seat, db, window_start_base, target_date):
         "parameters": _row_get(seat, "parameters"),
         # #590: thread the seat's live session window so compute_seat_verdict can filter the
         # backtest counterfactual to entries the live executor could actually take.
+        # #664: also thread best_session so _resolve_live_session can use session_name_to_config
+        # directly (avoids RTH default when session_start/session_end are NULL for GLOBEX etc.).
         "session_start": _row_get(seat, "session_start"),
         "session_end": _row_get(seat, "session_end"),
         "trading_days": _row_get(seat, "trading_days"),
+        "best_session": _row_get(seat, "best_session"),
         "live_roundtrips": _load_live_roundtrips(db, sid, window_start),
         "window_start": window_start,
         "target_date": target_date,
