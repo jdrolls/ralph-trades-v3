@@ -19,7 +19,7 @@ V3.9 UPDATE: Major performance optimizations:
 import pandas as pd
 import numpy as np
 import structlog
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, Optional
 import pytz
 from numba import njit
 import time
@@ -379,6 +379,94 @@ def build_eta_mult(times, symbol: str = None) -> np.ndarray:
             band_mask = (mod >= s) | (mod < e)
         eta_mult[band_mask] = float(mult)
     return eta_mult.astype(np.float64)
+
+
+def max_adverse_session_gap_ticks(
+    data: pd.DataFrame,
+    tick_size: float,
+    *,
+    min_boundary_minutes: float = 20.0,
+    boundary_interval_factor: float = 3.0,
+) -> Optional[float]:
+    """Gate E (#637) producer — worst historical adverse price gap (in TICKS) across
+    session boundaries / overnight halts, for the held-overnight deploy kill-test.
+
+    A position held across a session boundary is filled at the GAPPED reopen price, not its
+    resting stop. This measures, over the supplied bars, the largest absolute jump between a
+    bar's Close and the NEXT bar's Open whenever those bars straddle a real session break
+    (overnight halt, weekend, Sunday CME reopen), expressed in ticks. It is DIRECTION-AGNOSTIC
+    (``abs`` — a long gaps down, a short gaps up; the kill-test assumes the gap goes against
+    the held position), which is the conservative worst case.
+
+    Boundary detection is RESOLUTION-ADAPTIVE so a coarse timeframe cannot mistake every
+    normal bar step for a session boundary (Forge HIGH): a boundary is a bar-to-bar delta
+    larger than BOTH ``min_boundary_minutes`` (absolute floor, default 20) AND the data's own
+    typical (median) bar interval × ``boundary_interval_factor`` (default 3). On 1m bars the
+    median is ~1 so the 20-min floor binds (unchanged); on 30m bars the median×3 = 90-min term
+    binds so an ordinary 30-min step is NOT a boundary — a continuous coarse frame correctly
+    yields no boundary → ``None``.
+
+    Returns the max boundary gap in ticks (a non-negative float; 0.0 only if every detected
+    boundary reopened at exactly the prior close). Returns ``None`` — uncomputable, so the
+    Gate E predicate fail-closes — when: ``data`` is None/empty, Open/Close columns are
+    missing, fewer than 2 bars, ``tick_size`` is non-finite or <= 0, the index is not
+    datetime-coercible, NO session boundary is detected, OR ANY detected boundary carries a
+    non-finite Open/Close (incomplete gap history must fail-closed, NOT silently drop the
+    bad boundary and under-report risk — Forge CRITICAL). Never assume-safe.
+    """
+    if data is None or tick_size is None:
+        return None
+    try:
+        ts = float(tick_size)
+    except (TypeError, ValueError):
+        return None
+    if not np.isfinite(ts) or ts <= 0.0:
+        return None
+    if not hasattr(data, "columns") or "Open" not in data.columns or "Close" not in data.columns:
+        return None
+    if len(data) < 2:
+        return None
+
+    # A non-datetime / non-coercible index cannot yield bar intervals -> fail-closed (the
+    # docstring's "not datetime-coercible -> None" contract; pd.DatetimeIndex would otherwise
+    # raise rather than return None).
+    try:
+        idx = pd.DatetimeIndex(data.index)
+        ns = idx.values.astype("datetime64[ns]").astype("int64")
+    except (TypeError, ValueError):
+        return None
+    # Bar-to-bar deltas in minutes. Force ns resolution explicitly — under pandas 3.0 a
+    # DatetimeIndex's native unit can be microseconds, so idx.asi8 is unit-dependent;
+    # .astype('datetime64[ns]') normalizes it (tz-aware values are returned as UTC int64,
+    # which is fine — deltas are tz-invariant).
+    delta_minutes = np.diff(ns) / 6.0e10  # ns -> minutes (1 min = 6e10 ns)
+    if delta_minutes.size == 0:
+        return None
+
+    # Resolution-adaptive threshold: the larger of the absolute floor and (typical bar
+    # interval × factor), so a coarse frame's ordinary steps never read as boundaries.
+    positive = delta_minutes[delta_minutes > 0.0]
+    if positive.size == 0:
+        return None  # degenerate index (no forward progression) -> uncomputable
+    typical_interval = float(np.median(positive))
+    threshold = max(float(min_boundary_minutes), typical_interval * float(boundary_interval_factor))
+    boundary_mask = delta_minutes > threshold
+    if not boundary_mask.any():
+        # No session boundary in the window -> cannot characterize gap risk -> fail-closed.
+        return None
+
+    closes = data["Close"].to_numpy(dtype=np.float64)
+    opens = data["Open"].to_numpy(dtype=np.float64)
+    # boundary_mask[i] marks the gap between bar i (prev Close) and bar i+1 (next Open).
+    prev_close = closes[:-1][boundary_mask]
+    next_open = opens[1:][boundary_mask]
+    gaps_price = np.abs(next_open - prev_close)
+    if gaps_price.size == 0 or not np.all(np.isfinite(gaps_price)):
+        # ANY detected boundary with non-finite OHLC = incomplete gap history -> fail-closed.
+        # (Dropping the bad boundary and returning the max of the FINITE survivors would
+        # under-report the gap risk and could ADMIT a held seat — fail-OPEN, Forge CRITICAL.)
+        return None
+    return float(np.max(gaps_price) / ts)
 
 
 class VectorizedBacktester:

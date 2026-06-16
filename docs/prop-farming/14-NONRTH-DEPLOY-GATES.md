@@ -1,7 +1,8 @@
 # Non-RTH Deployment Safety Gates — EPIC #595 P2
 
 **Issue:** [#599](https://github.com/jdrolls/ralph-trades-v3/issues/599) (EPIC [#595](https://github.com/jdrolls/ralph-trades-v3/issues/595) Phase P2)
-**Status:** FOUNDATION slice shipped. Gates C/D/E are follow-up PRs (see "Deferred" below).
+**Status:** FOUNDATION + Gates C/D/E shipped. All P2 deploy-gate predicates are present
+(fail-closed, research-only); the funded cutover wiring is P3 (#600).
 
 ## Why
 
@@ -137,13 +138,58 @@ now also requires a stop that clears the tight-stop floor.
 > where Gate D belongs. Caller wiring (refresh_bench promotion / Gate-13 canary) reads
 > the persisted `passing` column and remains the cutover scope (#600).
 
-## Deferred (follow-up PRs)
+## Gate E — max-adverse-gap kill-test for held/overnight windows (#637, this PR)
 
-- **Gate E** — max-adverse-gap kill-test for HELD overnight windows; ASIA `start>end`
-  handling in `scripts/execution_verify.py` (ASIA keying landed in #629).
+Intra-fill slippage (Gate C/D) says nothing about a price GAPPING a position **held**
+across a session boundary — session-open gap, Sunday CME reopen, mid-session halt. A held
+position is filled at the **gapped** reopen price, not its resting stop (the gap jumps past
+it), so the realized loss is the full gap. Gate E BLOCKS a held/overnight deploy when a
+single worst historical adverse gap could breach the firm drawdown floor:
+
+```
+reject when  K × max_adverse_gap_ticks >= drawdown_floor_ticks      K >= 1
+```
+
+- **Producer** — `engine/src/backtest/vectorized.py::max_adverse_session_gap_ticks(data,
+  tick_size)` measures, over the supplied bars, the largest absolute jump between a bar's
+  Close and the next bar's Open across a real session break (a bar-interval gap >
+  `min_boundary_minutes`, default 20 — overnight halt / weekend / Sunday reopen), in ticks.
+  **Direction-agnostic** (`abs` — long gaps down / short gaps up; the kill-test assumes the
+  gap goes against the held position, the conservative worst case).
+- **`drawdown_floor_ticks`** — the seat's available drawdown room (firm DLL / maxDD room ÷
+  tick_value ÷ contract_size). Caller-computed; consumed by the pure predicate.
+- **K** defaults to 1 (the literal "a single gap could breach the floor" test) and is
+  **clamped up** (a caller cannot weaken it below break-even).
+- **Fires ONLY for held/overnight windows** — `is_overnight_window` (GLOBEX 24/5, or a
+  window that WRAPS past midnight ET like ASIA 19:00→04:00). RTH and bounded same-day non-RTH
+  windows (OVERLAP/NY_EXT/LONDON) flatten within the session and are **unaffected**.
+- **Fail-closed:** no gap history / uncomputable gap or floor / negative gap / non-positive
+  floor → `no_gap_history` (blocked). The producer returns `None` (not 0) when it has no
+  session boundary to measure, so the gate fail-closes rather than assume-safe.
+
+Wired into `evaluate_nonrth_deploy_gate` **after** Gates A/C/D. **Wired-but-dormant today:**
+under the current 2-field firm legality model EVERY overnight window already fail-closes at
+Gate A (`overnight_hold_prohibited` / `globex_overnight_prohibited` /
+`window_crosses_flat_deadline`), so Gate E is unreachable in the integrated flow until the P3
+cutover (#600) adds the firm signal that admits a legal overnight window — at which point Gate
+E enforces the gap floor. Its reachability in that target case is proven by an integration
+test that stubs a passing legality (`engine/tests/test_session_deploy_gate.py`).
+
+### ASIA `execution_verify` reconciliation (#637, with #629)
+The #599 foundation asked to exclude ASIA (`start>end` wrap) from `scripts/execution_verify.py`
+until its cross-midnight keying was fixed. **#629 fixed the keying** (session-aware
+`session_date` re-keying + wrap-aware bar keying), so an ASIA seat's BT and live legs now pair
+with zero key-space drift — **there is no exclusion left to lift** (none was re-added after
+#629). The remaining ASIA concern is the **flatten** side (a held overnight position crossing
+the wrap), but `execution_verify` is a backtest-vs-live **fidelity scorer** — it never holds or
+flattens a position, so it has no flatten side to gate. Overnight flatten/gap safety is enforced
+by the **deploy gate** (Gate A legality + Gate E gap kill-test), gated to the P3 cutover (#600)
+by the hard invariant. ASIA is therefore fully handled in the scorer; nothing there is deferred.
 
 ## Hard invariant
 No funded non-RTH deploy until per-session slippage is measured + passing (Gate C) AND
-the window's stop clears the tight-stop floor (Gate D) AND the overnight chain is proven
-through a CME cycle AND per-firm legality (Gate A) is verified. Gates C + D satisfy the
-slippage + tight-stop legs only.
+the window's stop clears the tight-stop floor (Gate D) AND — for a held/overnight window —
+no single max-adverse historical gap could breach the firm drawdown floor (Gate E) AND the
+overnight chain is proven through a CME cycle AND per-firm legality (Gate A) is verified.
+Gates A–E are the data/predicate legs; the CME-cycle overnight-chain proof and the funded
+cutover wiring remain P3 (#600).

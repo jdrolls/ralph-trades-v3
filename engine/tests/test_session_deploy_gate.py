@@ -19,7 +19,9 @@ _SPEC.loader.exec_module(GATE)
 evaluate_legality = GATE.evaluate_legality
 evaluate_nonrth_deploy_gate = GATE.evaluate_nonrth_deploy_gate
 evaluate_tight_stop_floor = GATE.evaluate_tight_stop_floor
+evaluate_gap_kill_test = GATE.evaluate_gap_kill_test
 is_rth_only = GATE.is_rth_only
+is_overnight_window = GATE.is_overnight_window
 SlippageRecord = GATE.SlippageRecord
 validate_mandatory_flat_time = GATE.validate_mandatory_flat_time
 
@@ -443,6 +445,209 @@ def test_nonrth_deploy_gate_threads_tight_stop_kwargs() -> None:
     )
     assert result.allowed is False
     assert result.reason == "tight_stop_below_floor"
+
+
+# --- Gate E (#637) — max-adverse-gap kill-test for held/overnight windows -------
+
+def test_is_overnight_window_classification() -> None:
+    # RTH / NULL are the safe baseline -> never overnight.
+    assert is_overnight_window(None) is False
+    assert is_overnight_window("RTH") is False
+    assert is_overnight_window("rth") is False
+    # GLOBEX (24/5, None window) + ASIA (19:00->04:00 wrap) HOLD overnight.
+    assert is_overnight_window("GLOBEX") is True
+    assert is_overnight_window("ASIA") is True
+    assert is_overnight_window("asia") is True
+    # Bounded same-day non-RTH windows flatten within the session -> not overnight.
+    assert is_overnight_window("OVERLAP") is False
+    assert is_overnight_window("NY_EXT") is False
+    assert is_overnight_window("LONDON") is False
+    # Unknown session -> fail-closed leaning (run the gap test, which then fail-closes).
+    assert is_overnight_window("NO_SUCH_SESSION") is True
+
+
+def test_gap_kill_test_rejects_breach() -> None:
+    # A 50-tick worst adverse gap against a 40-tick drawdown floor -> a single gap blows
+    # the account. K=1 (default): 1 * 50 >= 40 -> rejected.
+    result = evaluate_gap_kill_test(50.0, 40.0)
+    assert result.allowed is False
+    assert result.reason == "gap_breaches_floor"
+
+
+def test_gap_kill_test_allows_adequate_headroom() -> None:
+    # A 10-tick worst adverse gap against a 100-tick floor -> ample headroom -> passes.
+    result = evaluate_gap_kill_test(10.0, 100.0)
+    assert result.allowed is True
+    assert result.reason == "gap_within_floor"
+
+
+def test_gap_kill_test_boundary_is_inclusive_reject() -> None:
+    # gap exactly equal to the floor is rejected (reject when K*gap >= floor).
+    result = evaluate_gap_kill_test(40.0, 40.0)
+    assert result.allowed is False
+    assert result.reason == "gap_breaches_floor"
+    # The adjacent pass side of '>=': a hair under the floor passes (pins '>=' not '>').
+    passes = evaluate_gap_kill_test(39.99, 40.0)
+    assert passes.allowed is True
+    assert passes.reason == "gap_within_floor"
+
+
+def test_gap_kill_test_zero_gap_with_history_passes() -> None:
+    # A measured gap of exactly 0 (history exists, reopened flat) against any positive
+    # floor is legitimately safe. (No-history is None, not 0 — see fail-closed test.)
+    result = evaluate_gap_kill_test(0.0, 1.0)
+    assert result.allowed is True
+    assert result.reason == "gap_within_floor"
+
+
+def test_gap_kill_test_failcloses_on_missing_inputs() -> None:
+    # No gap history (None) or uncomputable floor (None) -> fail-closed.
+    assert evaluate_gap_kill_test(None, 40.0).reason == "no_gap_history"
+    assert evaluate_gap_kill_test(50.0, None).reason == "no_gap_history"
+    assert evaluate_gap_kill_test(None, None).reason == "no_gap_history"
+    for bad in (evaluate_gap_kill_test(None, 40.0), evaluate_gap_kill_test(50.0, None)):
+        assert bad.allowed is False
+
+
+def test_gap_kill_test_failcloses_on_nonfinite_inputs() -> None:
+    # NaN/inf must fail-closed, never slip past the `>=` comparison (nan >= x is False,
+    # which would silently ALLOW a malformed gap).
+    nan = float("nan")
+    inf = float("inf")
+    assert evaluate_gap_kill_test(nan, 40.0).reason == "no_gap_history"
+    assert evaluate_gap_kill_test(50.0, nan).reason == "no_gap_history"
+    assert evaluate_gap_kill_test(inf, 40.0).reason == "no_gap_history"
+    assert evaluate_gap_kill_test(50.0, inf).reason == "no_gap_history"
+
+
+def test_gap_kill_test_failcloses_on_negative_gap_or_nonpositive_floor() -> None:
+    # A negative adverse-gap magnitude is malformed -> fail-closed (NOT a free pass).
+    neg_gap = evaluate_gap_kill_test(-100.0, 40.0)
+    assert neg_gap.allowed is False
+    assert neg_gap.reason == "no_gap_history"
+    # A zero/negative drawdown floor means no measured room (or malformed) -> fail-closed,
+    # never let a gap "pass" against a 0/negative floor.
+    zero_floor = evaluate_gap_kill_test(1.0, 0.0)
+    assert zero_floor.allowed is False
+    assert zero_floor.reason == "no_gap_history"
+    neg_floor = evaluate_gap_kill_test(1.0, -40.0)
+    assert neg_floor.allowed is False
+    assert neg_floor.reason == "no_gap_history"
+
+
+def test_gap_kill_test_clamps_k_to_at_least_one() -> None:
+    # A misconfigured K<1 (or NaN) cannot weaken the kill-test below break-even. gap=40,
+    # floor=40: at the honest K=1 this is a breach; a caller passing K=0.5 (which would give
+    # 20 < 40, a false pass) is clamped UP to 1 -> still rejected.
+    result = evaluate_gap_kill_test(40.0, 40.0, gap_safety_k=0.5)
+    assert result.allowed is False
+    assert result.reason == "gap_breaches_floor"
+    nan_k = evaluate_gap_kill_test(40.0, 40.0, gap_safety_k=float("nan"))
+    assert nan_k.allowed is False
+    assert nan_k.reason == "gap_breaches_floor"
+
+
+def test_gap_kill_test_honors_legitimate_k_above_one() -> None:
+    # A legitimate K>1 demands explicit overnight headroom (clamp is UP-only). gap=30,
+    # floor=40: passes at K=1 (30<40) but rejected at K=1.5 (45>=40).
+    assert evaluate_gap_kill_test(30.0, 40.0).allowed is True
+    strict = evaluate_gap_kill_test(30.0, 40.0, gap_safety_k=1.5)
+    assert strict.allowed is False
+    assert strict.reason == "gap_breaches_floor"
+
+
+def test_deploy_gate_skips_gap_test_for_nonovernight_window() -> None:
+    # OVERLAP is bounded same-day -> NOT overnight -> the gap test does NOT fire, so a deploy
+    # passes on Gates A/C/D alone even with NO gap inputs supplied (regression guard: the gap
+    # gate must not block non-held windows).
+    result = evaluate_nonrth_deploy_gate(
+        "OVERLAP",
+        "firm",
+        session_edge_validated=True,
+        slippage_record=SimpleNamespace(passing=True, p95_ticks=2.0),
+        sl_ticks=20.0,
+        # no max_adverse_gap_ticks / drawdown_floor_ticks
+        firm_config_lookup=_lookup(_cfg(mandatory_flat_time="16:00")),
+    )
+    assert result.allowed is True
+    assert result.reason == "all_gates_pass"
+
+
+def _stub_legality_ok():
+    """Force evaluate_legality to PASS so the integration test can reach Gate E.
+
+    Today EVERY overnight window (GLOBEX/ASIA) fail-closes at Gate A under the 2-field firm
+    model, so the gap gate is unreachable via real legality. This stub proves the gap gate is
+    WIRED and REACHED in its target case (a held/overnight window that has passed legality) —
+    the state the P3 cutover (#600) creates. Returns a context-manager-free swap/restore.
+    """
+    return GATE.LegalityResult(True, "legal")
+
+
+def test_deploy_gate_reaches_gap_test_for_overnight_window_breach() -> None:
+    # Integration / reachability proof: with legality stubbed to PASS, an OVERNIGHT (ASIA)
+    # window whose worst adverse gap (50t) breaches the drawdown floor (40t) is REJECTED at
+    # Gate E -> proves the gap test is wired AND reached (not dead code behind legality).
+    original = GATE.evaluate_legality
+    GATE.evaluate_legality = lambda *a, **k: _stub_legality_ok()
+    try:
+        result = evaluate_nonrth_deploy_gate(
+            "ASIA",
+            "firm",
+            session_edge_validated=True,
+            slippage_record=SimpleNamespace(passing=True, p95_ticks=2.0),
+            sl_ticks=20.0,
+            max_adverse_gap_ticks=50.0,
+            drawdown_floor_ticks=40.0,
+            firm_config_lookup=_lookup(_cfg(overnight_holds_allowed=True, mandatory_flat_time="16:00")),
+        )
+    finally:
+        GATE.evaluate_legality = original
+    assert result.allowed is False
+    assert result.reason == "gap_breaches_floor"
+
+
+def test_deploy_gate_overnight_window_passes_with_gap_headroom() -> None:
+    # Same stubbed-legality ASIA window but adequate gap headroom (10t vs 100t floor) and a
+    # stop clearing the tight-stop floor -> all_gates_pass (every gate including E satisfied).
+    original = GATE.evaluate_legality
+    GATE.evaluate_legality = lambda *a, **k: _stub_legality_ok()
+    try:
+        result = evaluate_nonrth_deploy_gate(
+            "ASIA",
+            "firm",
+            session_edge_validated=True,
+            slippage_record=SimpleNamespace(passing=True, p95_ticks=2.0),
+            sl_ticks=20.0,
+            max_adverse_gap_ticks=10.0,
+            drawdown_floor_ticks=100.0,
+            firm_config_lookup=_lookup(_cfg(overnight_holds_allowed=True, mandatory_flat_time="16:00")),
+        )
+    finally:
+        GATE.evaluate_legality = original
+    assert result.allowed is True
+    assert result.reason == "all_gates_pass"
+
+
+def test_deploy_gate_overnight_window_failcloses_without_gap_inputs() -> None:
+    # The fail-closed posture: an OVERNIGHT window that passed legality but supplies NO gap
+    # inputs is blocked at Gate E (no_gap_history) — missing data = blocked, never assumed safe.
+    original = GATE.evaluate_legality
+    GATE.evaluate_legality = lambda *a, **k: _stub_legality_ok()
+    try:
+        result = evaluate_nonrth_deploy_gate(
+            "GLOBEX",
+            "firm",
+            session_edge_validated=True,
+            slippage_record=SimpleNamespace(passing=True, p95_ticks=2.0),
+            sl_ticks=20.0,
+            # no max_adverse_gap_ticks / drawdown_floor_ticks
+            firm_config_lookup=_lookup(_cfg(overnight_holds_allowed=True, mandatory_flat_time="16:00")),
+        )
+    finally:
+        GATE.evaluate_legality = original
+    assert result.allowed is False
+    assert result.reason == "no_gap_history"
 
 
 # --- Gate C (#635) type-design carry-overs -------------------------------------

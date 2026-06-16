@@ -1009,6 +1009,18 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             return _defer_result_dict(seat, "defer: missing instrument tick_size", True)
         tick_size = float(cfg["tick_size"])
 
+        # #637 (Gate E ASIA reconcile): the #599 foundation asked to EXCLUDE ASIA (start>end
+        # wrap) from execution_verify until its cross-midnight keying was fixed. #629 fixed the
+        # keying directly (the session-aware `session_date` re-keying below + the wrap-aware bar
+        # keying in `_load_session_closes`), so an ASIA seat's BT and live legs now pair here with
+        # ZERO key-space drift — there is NO ASIA exclusion to lift (none was ever re-added after
+        # #629). The remaining ASIA concern is the FLATTEN side (a held overnight position crossing
+        # the wrap), but execution_verify is a backtest-vs-live FIDELITY SCORER: it never holds or
+        # flattens a position, so it has no flatten side to gate. Overnight FLATTEN/gap safety is
+        # enforced separately by the deploy gate (Gate A legality + Gate E gap kill-test,
+        # engine/src/core/session_deploy_gate.py) and stays gated to the P3 funded cutover (#600)
+        # by the hard invariant. So ASIA is FULLY HANDLED in this scorer; nothing here is deferred.
+        #
         # #629: resolve the seat's live session ONCE. It drives BOTH the session_date keying
         # (always — independent of --no-session-filter) and the #590 off-session exclusion below.
         keying_session = _resolve_live_session(seat)
