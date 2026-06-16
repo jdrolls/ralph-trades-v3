@@ -62,11 +62,13 @@ IMPLEMENTED (#625): block-level BH-FDR (q=0.05) across the a-priori candidate fa
   scored K>=1 winner) via the separate `--bh-fdr` finalizer — composes WITH the per-winner
   Šidák-by-K (which is applied at scoring time). Run after a full re-score completes.
 
+RESOLVED (#629): ASIA cross-midnight BT<->live PAIRING keying landed in execution_verify via the
+  shared src.live.session.session_date helper. This grid scorer NEVER excluded ASIA and needs no
+  change: it filters a single continuous backtest frame by ET time-of-day (et_in_window handles the
+  wrap correctly), with no BT-vs-live per-day pairing. Grid output is therefore unchanged for every
+  winner -> SESSION_GRID_VERSION stays at 3 (no re-score is forced by #629).
+
 DEFERRED (filed as follow-ups, NOT in this increment):
-  * ASIA cross-midnight BT↔live PAIRING keying (`session_date`, sub-task 4b). NOT needed
-    here: this scorer filters a single continuous backtest frame by ET time-of-day
-    (et_in_window handles the wrap correctly); the keying issue is execution_verify's
-    per-day BT-vs-live pairing, which this script does not do.
   * Vintage-gated picker consumption (sub-task 4b). This script WRITES session_grid_version;
     a future vintage-aware picker is the consumer.
 

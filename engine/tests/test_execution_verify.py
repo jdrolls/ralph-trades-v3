@@ -1061,7 +1061,7 @@ def test_verify_seat_wires_coverage_and_unmatched_live_into_decide(monkeypatch, 
     monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
     monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
     monkeypatch.setattr(xv, "_load_session_closes",
-                        lambda inst, sds: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
+                        lambda inst, sds, ks=None: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
     captured = {}
     real_decide = xv.decide_execution_verdict
 
@@ -1089,7 +1089,7 @@ def test_verify_seat_total_regime_blackout_defers_is_error_defer(monkeypatch, re
     pd = real_pandas
     monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
     monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
-    monkeypatch.setattr(xv, "_load_session_closes", lambda inst, sds: {})   # BLACKOUT
+    monkeypatch.setattr(xv, "_load_session_closes", lambda inst, sds, ks=None: {})   # BLACKOUT
     res = xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
     assert res["status"] == "verifying", res
     assert res["is_error_defer"] is True, res
@@ -1103,7 +1103,7 @@ def test_verify_seat_partial_regime_bars_proceeds(monkeypatch, real_pandas):
     monkeypatch.setattr(xv, "_import_edge_validate", lambda: _faithful_backtest_module(pd))
     monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _one_pair_pma())
     monkeypatch.setattr(xv, "_load_session_closes",
-                        lambda inst, sds: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
+                        lambda inst, sds, ks=None: {sd: [5000.0, 5001.0, 5002.0] for sd in sds})
     res = xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
     assert res["is_error_defer"] is False, res
     assert res["status"] == "verifying"            # matched=1 < min_matched -> benign defer
@@ -1468,7 +1468,7 @@ def test_compute_seat_verdict_boundary_pair_is_scored_not_dropped(real_session, 
     monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
     monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _PMA())
     # Provide regime bars so the scored-session regime guard does not error-defer.
-    monkeypatch.setattr(xv, "_load_session_closes", lambda iid, dates: {mon: [100.0, 101.0, 102.0]})
+    monkeypatch.setattr(xv, "_load_session_closes", lambda iid, dates, ks=None: {mon: [100.0, 101.0, 102.0]})
 
     seat = _filter_seat()
     from datetime import datetime as _dt
@@ -1487,6 +1487,110 @@ def test_compute_seat_verdict_boundary_pair_is_scored_not_dropped(real_session, 
     assert res["matched"] == 1            # the 09:28 boundary entry PAIRED and was tier-scored
     assert res["unmatched_bt"] == 0       # the overnight 02:00 entry excluded from coverage gap
     assert res["off_session_bt_dropped"] == 1  # exactly that one overnight entry dropped
+
+
+def test_compute_seat_verdict_asia_straddle_pairs(real_session, real_pandas, monkeypatch):
+    # #629 INTEGRATION: an ASIA seat (19:00->04:00 ET wrap). A BT entry at 19:58 ET and the live
+    # round-trip opened at 20:02 ET are the SAME ASIA session (2026-06-15, EDT) but straddle
+    # UTC-midnight at 20:00 ET, so the OLD naive-UTC .date() keying split them across 06-15/06-16
+    # and _map_bt_to_live (per-day) never paired them. The shared session_date re-key buckets both
+    # under the session-START date 06-15 -> ONE _map_bt_to_live call with both sides -> they pair.
+    pd = real_pandas
+    from datetime import datetime as _dt, time as _t
+    d = xv.date(2026, 6, 15)  # Monday, EDT
+    bt_entry_utc = _et_to_utc_str(d, 19, 58)        # 23:58 UTC 06-15
+    live_opened = _dt(2026, 6, 16, 0, 2)            # 20:02 ET = 00:02 UTC 06-16 (naive-UTC)
+
+    class _EV:
+        @staticmethod
+        def run_full_backtest(stid, iid, params, eta, **kw):
+            return {"trades_df": pd.DataFrame(
+                [{"EntryTime": bt_entry_utc, "Direction": "Long",
+                  "EntryPrice": 100.0, "ExitPrice": 101.0}])}
+
+        @staticmethod
+        def _get_instrument_config(iid, eta):
+            return {"tick_size": 0.25}
+
+    calls = []
+
+    class _PMA:
+        @staticmethod
+        def _map_bt_to_live(bt, live, tol):
+            calls.append((len(bt), len(live)))
+            if bt and live:
+                return {0}, {0}, set(), set()  # co-bucketed -> pair index 0<->0
+            return set(), set(), set(range(len(bt))), set(range(len(live)))
+
+        @staticmethod
+        def detect_contract_roll_days(target_date, instruments):
+            return []
+
+    monkeypatch.setattr(xv, "_import_edge_validate", lambda: _EV())
+    monkeypatch.setattr(xv, "_import_post_market_audit", lambda: _PMA())
+    monkeypatch.setattr(xv, "_load_session_closes",
+                        lambda iid, dates, ks=None: {dd: [100.0, 101.0, 102.0] for dd in dates})
+
+    seat = _filter_seat()
+    seat["session_start"] = _t(19, 0)
+    seat["session_end"] = _t(4, 0)
+    seat["trading_days"] = "Sun,Mon,Tue,Wed,Thu"
+    seat["window_start"] = xv.date(2026, 6, 1)
+    seat["target_date"] = xv.date(2026, 6, 16)
+    seat["live_roundtrips"] = [{
+        "opened_at": live_opened, "closed_at": _dt(2026, 6, 16, 0, 30),
+        "action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0,
+        "session_date": xv.date(2026, 6, 16), "uncomputable": False,  # stale load-time key; re-keyed
+    }]
+
+    class _LowMin(_Args):
+        no_session_filter = False
+        min_matched = 1
+
+    res = xv.compute_seat_verdict(seat, _LowMin(), 0.0)
+    assert res["matched"] == 1, res            # the straddle PAIRED through compute_seat_verdict
+    # Co-bucketing proof: exactly ONE map call with BOTH sides present (a split would show
+    # (1,0) and (0,1) separately — the old per-day-keying failure mode).
+    assert (1, 1) in calls and (1, 0) not in calls and (0, 1) not in calls, calls
+
+
+def test_compute_seat_verdict_opened_at_none_falls_back_to_stored_key(real_session, real_pandas, monkeypatch):
+    # #629 fallback: a live round-trip with opened_at=None (synthetic; lp.opened_at is NOT NULL in
+    # prod) must fall back to its stored session_date rather than bucket under None — which would
+    # otherwise poison sorted(session_dates) with a date-vs-None TypeError. Nothing pairs here;
+    # the assertion is simply that compute_seat_verdict does not raise and produces a result.
+    mon = xv.date(2026, 6, 8)
+    _install_compute_stubs(monkeypatch, [_et_to_utc_str(mon, 10)])
+    seat = _filter_seat()  # live_roundtrip already has opened_at=None, session_date=2026-06-08
+    res = xv.compute_seat_verdict(seat, _FilterArgs(), 0.0)
+    assert "status" in res and res.get("is_error_defer") in (False, None), res
+
+
+def test_load_session_closes_asia_keys_bars_by_session_start(real_session, real_pandas, monkeypatch):
+    # #629 Forge HIGH: bars MUST key by the SAME session_date helper. An ASIA session's
+    # post-UTC-midnight tail bar (06:00 UTC = 02:00 ET 06-16) belongs to session-START 06-15; under
+    # the OLD naive idx.date keying it filed under 06-16 and dropped from the wanted={06-15} bucket.
+    pd = real_pandas
+    from datetime import time as _t
+    idx = pd.DatetimeIndex(["2026-06-15 23:30:00",   # 19:30 ET 06-15 (evening) -> 06-15
+                            "2026-06-16 06:00:00"])  # 02:00 ET 06-16 (tail)    -> 06-15
+    df = pd.DataFrame({"Close": [100.0, 200.0]}, index=idx)
+
+    import src.data.loader as _loader_mod
+
+    class _FakeLoader:
+        def get_data(self, symbol):
+            return df
+
+    monkeypatch.setattr(_loader_mod, "DataLoader", _FakeLoader)
+    asia = real_session.SessionConfig(start_time=_t(19, 0), end_time=_t(4, 0),
+                                      trading_days=["Sun", "Mon", "Tue", "Wed", "Thu"])
+    out = xv._load_session_closes("NQ.v.0", {xv.date(2026, 6, 15)}, asia)
+    assert xv.date(2026, 6, 15) in out
+    # BOTH the evening bar AND the post-midnight tail bar land in the session-START bucket.
+    assert sorted(out[xv.date(2026, 6, 15)]) == [100.0, 200.0], out
+    # Regression: under the old naive keying the 200.0 tail bar would be absent.
+    assert 200.0 in out[xv.date(2026, 6, 15)]
 
 
 def test_entry_in_live_session_overnight_session(real_session, real_pandas):
