@@ -68,14 +68,32 @@ def test_globex_blocks_when_overnight_prohibited() -> None:
     assert result.reason == "globex_overnight_prohibited"
 
 
-def test_globex_allows_when_overnight_allowed() -> None:
+def test_globex_blocks_when_overnight_allowed_but_flat_time_unverified() -> None:
+    # #599 review (silent-failure-hunter HIGH): GLOBEX (24/5, never flattens) must
+    # NOT skip the flat-time gate. overnight permitted + unverified flat time ->
+    # fail-closed, never "allowed".
     result = evaluate_legality(
         "firm",
         "GLOBEX",
-        firm_config_lookup=_lookup(_cfg(overnight_holds_allowed=True)),
+        firm_config_lookup=_lookup(
+            _cfg(overnight_holds_allowed=True, mandatory_flat_time=None)
+        ),
     )
-    assert result.ok is True
-    assert result.reason == "globex_overnight_allowed"
+    assert result.ok is False
+    assert result.reason == "firm_flat_time_unknown"
+
+
+def test_globex_blocks_when_flat_deadline_set() -> None:
+    # A 24/5 session crosses ANY mandatory flat deadline every day -> blocked.
+    result = evaluate_legality(
+        "firm",
+        "GLOBEX",
+        firm_config_lookup=_lookup(
+            _cfg(overnight_holds_allowed=True, mandatory_flat_time="16:00")
+        ),
+    )
+    assert result.ok is False
+    assert result.reason == "window_crosses_flat_deadline"
 
 
 def test_asia_wrap_blocks_when_overnight_prohibited() -> None:
@@ -86,6 +104,20 @@ def test_asia_wrap_blocks_when_overnight_prohibited() -> None:
     )
     assert result.ok is False
     assert result.reason == "overnight_hold_prohibited"
+
+
+def test_asia_wrap_blocks_when_overnight_allowed_but_crosses_flat_deadline() -> None:
+    # pr-test-analyzer MED: cover the wrap + overnight-allowed + flat-time-set
+    # branch — a wrapping window always crosses a same-day flat deadline.
+    result = evaluate_legality(
+        "firm",
+        "ASIA",
+        firm_config_lookup=_lookup(
+            _cfg(overnight_holds_allowed=True, mandatory_flat_time="16:00")
+        ),
+    )
+    assert result.ok is False
+    assert result.reason == "window_crosses_flat_deadline"
 
 
 def test_nonwrap_window_past_flat_time_blocks() -> None:

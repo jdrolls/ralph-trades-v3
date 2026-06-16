@@ -1042,12 +1042,17 @@ if [[ "$INVOCATION_PHASE" == "pre_market" ]]; then
     # the fail-closed invariant ("missing data = blocked, never assumed-safe"), a
     # HARD CRITICAL: it is trading a session that has never been deploy-gated.
     #
-    # RTH baseline = session_start/session_end NULL (executor default) OR exactly
-    # 09:30-16:00 ET. Anything else (GLOBEX 24/5 deployed as no-filter, OVERLAP,
-    # NY_EXT, LONDON, ASIA, or any partial/odd window) is non-RTH. Bench seats are
-    # EXCLUDED by design — forward-test is exactly where a non-RTH window is meant
-    # to be sim-deployed first (Gate C sequencing), so a non-RTH bench seat is
-    # expected and never blocks.
+    # This gate catches an EXPLICIT non-RTH window written to live_strategies
+    # (session_start NOT NULL and != 09:30-16:00): OVERLAP, NY_EXT, LONDON, ASIA,
+    # or any partial/odd window. NULL session_start/end is the safe RTH baseline
+    # and is NOT flagged — verified safe: the executor resolves NULL -> RTH
+    # 09:30/16:00 (executor.py load_strategies default), and promote_live_strategy
+    # never writes the session columns, so a GLOBEX 24/5 "no-filter" deploy is not
+    # reachable on a live seat via the promotion path. (Do NOT "fix" this query to
+    # flag NULLs — that would false-CRITICAL every normal RTH seat.) Bench seats
+    # are EXCLUDED by design — forward-test is exactly where a non-RTH window is
+    # meant to be sim-deployed first (Gate C sequencing), so a non-RTH bench seat
+    # is expected and never blocks.
     #
     # Fail-closed on psql error (same anti-pattern guard as Gates 7-9, 11, 12).
     # The distinctive `session_start IS NOT NULL` substring lets the stub harness

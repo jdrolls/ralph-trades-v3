@@ -87,17 +87,30 @@ def evaluate_legality(
 
     window = SESSION_GRID.get(session_key)
     overnight_allowed = bool(getattr(config, "overnight_holds_allowed", False))
+    flat_time = _parse_flat_time(getattr(config, "mandatory_flat_time", None))
     if window is None:
+        # GLOBEX = 24/5, full overnight exposure, NEVER flattens — the most
+        # dangerous case. It must clear the SAME flat-time gate every bounded
+        # window does (do not assume-safe on missing data). A 24/5 session
+        # crosses ANY mandatory flat deadline daily, so:
+        #   - overnight prohibited                 -> blocked
+        #   - flat time unverified (None)          -> fail-closed blocked
+        #   - any flat deadline set                -> GLOBEX crosses it -> blocked
+        # Under the current 2-field model there is no way to express a verified
+        # "firm allows 24/5 with no flat requirement", so GLOBEX is always
+        # blocked here — the correct fail-closed posture until such a signal
+        # exists (Gate C / a follow-up adds it before any 24/5 funded deploy).
         if not overnight_allowed:
             return LegalityResult(False, "globex_overnight_prohibited")
-        return LegalityResult(True, "globex_overnight_allowed")
+        if flat_time is None:
+            return LegalityResult(False, "firm_flat_time_unknown")
+        return LegalityResult(False, "window_crosses_flat_deadline")
 
     start_et, end_et = window
     window_wraps = end_et < start_et
     if window_wraps and not overnight_allowed:
         return LegalityResult(False, "overnight_hold_prohibited")
 
-    flat_time = _parse_flat_time(getattr(config, "mandatory_flat_time", None))
     if flat_time is None:
         return LegalityResult(False, "firm_flat_time_unknown")
 

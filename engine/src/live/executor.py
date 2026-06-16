@@ -2260,25 +2260,44 @@ class StrategyExecutor:
             return None
 
         try:
-            from src.core.firm_news_calendar import get_active_window
+            from src.core.firm_news_calendar import (
+                get_active_window,
+                news_enforced_firms,
+            )
+
+            # Restrict the gate to firms actually enrolled in the news calendar.
+            # A strategy with no news-enforced follower (e.g. apex-only) is never
+            # suppressed AND never reaches get_active_window — preserving the
+            # prior design's guarantee that a calendar fault cannot block firms
+            # that have no news policy (issue #599 review: blast-radius fix).
+            enforced = set(news_enforced_firms())
+            relevant = [f for f in strategy.follower_firms if f in enforced]
+            if not relevant:
+                return None
 
             if now_utc.tzinfo is None:
                 now_utc = now_utc.replace(tzinfo=ZoneInfo("UTC"))
-            for firm in strategy.follower_firms:
+            for firm in relevant:
                 window = get_active_window(firm, now_utc)
                 if window is not None:
                     return f"{firm}:{window.event_name}"
             return None
         except Exception as e:
-            # Fail-CLOSED for follower strategies — never let an internal
-            # error allow a real-money trade through during what might be a
-            # lockout window. The caller records event_name =
-            # "unknown_calendar_error" so the operator can diagnose post-hoc.
+            # Fail-CLOSED, but scope the blast radius: only suppress when a
+            # KNOWN news-enforced firm is a follower. If the calendar registry
+            # itself could not load we cannot read news_enforced_firms(), so we
+            # consult this backstop mirror of firm_news_calendar._NEWS_ENFORCED_FIRMS
+            # (except-path only; the happy path uses the live registry above).
+            # This keeps an apex/tradeify/mffu/lucid-only strategy trading on a
+            # calendar fault instead of being suppressed by an unrelated error.
+            _KNOWN_NEWS_FIRMS = {"bulenox"}
             log.error(
                 "firm_news_lockout_gate_internal_error strategy_id=%d err=%s",
                 getattr(strategy, "id", -1), repr(e), exc_info=True,
             )
-            return "unknown_calendar_error"
+            if any(f in _KNOWN_NEWS_FIRMS for f in strategy.follower_firms):
+                return "unknown_calendar_error"
+            return None
 
     def _resolve_bulenox_followers(self, strategy: "LiveStrategy") -> list[str]:
         """Return the actual Bulenox follower account_name(s) for `strategy`.
