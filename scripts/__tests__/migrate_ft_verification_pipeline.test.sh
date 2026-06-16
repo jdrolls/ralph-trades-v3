@@ -26,6 +26,7 @@ MIG="${MIG:-$REPO_ROOT/scripts/migrate_2026-06-06_ft_verification_pipeline.sql}"
 HARD_MIG="${HARD_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_p1_hardening.sql}"   # #492 P1 hardening
 PIN_MIG="${PIN_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_grandfather_winner_pin.sql}"  # #520 identity pin
 EVID_MIG="${EVID_MIG:-$REPO_ROOT/scripts/migrate_2026-06-07_ft_verdict_evidence_reset.sql}"  # #530 verdict-evidence reset
+SESSION_MIG="${SESSION_MIG:-$REPO_ROOT/scripts/migrate_2026-06-16_session_aware_verification_guard.sql}"  # #641 session-aware identity
 AUDIT_MIG="${AUDIT_MIG:-$REPO_ROOT/scripts/migrate_2026-05-26_live_strategies_audit.sql}"
 CONTAINER="${CONTAINER:-ft485_migtest}"
 IMAGE="${IMAGE:-postgres:16}"
@@ -44,6 +45,7 @@ command -v docker >/dev/null 2>&1 || die "docker not available on this host"
 [ -f "$HARD_MIG" ] || die "#492 hardening migration not found: $HARD_MIG"
 [ -f "$PIN_MIG" ]  || die "#520 identity-pin migration not found: $PIN_MIG"
 [ -f "$EVID_MIG" ] || die "#530 verdict-evidence-reset migration not found: $EVID_MIG"
+[ -f "$SESSION_MIG" ] || die "#641 session-aware-guard migration not found: $SESSION_MIG"
 [ -f "$AUDIT_MIG" ] || die "audit migration not found: $AUDIT_MIG"
 
 echo "═══ #485 FT-pipeline migration test (ephemeral $IMAGE) ═══"
@@ -71,6 +73,12 @@ CREATE TABLE live_strategies (
   sim_account_id integer,
   role varchar,
   is_enabled boolean NOT NULL DEFAULT false,
+  -- #641: session-identity columns (already on prod from the #598/#599 session-window era).
+  -- The session-aware verification guard references all three at trigger-fire time (plpgsql is
+  -- late-bound), so the fixture must carry them or every UPDATE would error "record has no field".
+  session_start time,
+  session_end time,
+  trading_days varchar,
   updated_at timestamp without time zone DEFAULT now()
 );
 CREATE TABLE forward_test_bench (
@@ -137,6 +145,18 @@ ok "#530 — verdict-evidence-reset migration ran clean on top of #520 (self-ver
 # ── #530 idempotency: verdict-evidence-reset migration is safe to re-run ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$EVID_MIG" >/dev/null 2>&1 || die "#530 idempotency — second run of verdict-evidence-reset migration failed"
 ok "#530 idempotency — verdict-evidence-reset migration re-runs clean (CREATE OR REPLACE fn + trigger)"
+
+# ── #641: the session-aware-guard migration runs clean on top of #530 (its own DO verify) ──
+# Loaded HERE so the session pin is active for the ENTIRE remaining suite — every existing
+# #492/#520/#530 test below thus DOUBLES as a guard-drift regression: it proves the #641
+# CREATE OR REPLACE did not break any prior guard term (winner/seat swaps still rejected, the
+# blessed re-verify still allowed, the #530 epoch still stamps on a winner/sim change, etc.).
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$SESSION_MIG" >/dev/null 2>&1 || die "#641 — session-aware-guard migration did not run clean"
+ok "#641 — session-aware-guard migration ran clean on top of #530 (source self-verify + guard-drift check passed)"
+
+# ── #641 idempotency: session-aware-guard migration is safe to re-run ──
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$SESSION_MIG" >/dev/null 2>&1 || die "#641 idempotency — second run of session-aware-guard migration failed"
+ok "#641 idempotency — session-aware-guard migration re-runs clean (CREATE OR REPLACE fn + trigger)"
 
 # ── AC4: grandfather backfill is EXPLICIT; bench row stays pending; flag default FALSE ──
 psql_db >/dev/null <<'SQL' || die "AC4 — grandfather/flag state"
@@ -1385,5 +1405,243 @@ ORPH_RC=$?
 [ "$ORPH_RC" -ne 0 ] || die "#492 — orphan pre-check did NOT fail the migration (orphan winner_id was silently allowed)"
 echo "$ORPH_OUT" | grep -q "orphan winner_id" || die "#492 — migration failed but NOT with the orphan-winner_id message: $ORPH_OUT"
 ok "#492-3 — winner_id FK orphan pre-check RAISEs loudly and BLOCKS the migration (never silent NOT VALID)"
+
+# ════════════════════════════════════════════════════════════════════════════
+# #641 — SESSION-aware verification guard: the a-priori verified-tier identity is
+# (winner_id, sim_account_id, SESSION window = session_start/session_end/trading_days).
+# A nightly re-score that flips best_session has NO winner/sim change, so without #641 the
+# #520 pin never fires and the #530 epoch never advances → a verdict earned on the OLD window
+# would silently bless a NEW, un-slippage-gated window. Enforcement is ON here (#492-3 restored it).
+# Every #492/#520/#530 test ABOVE already passed under the #641 fn (loaded right after #530), so
+# they double as guard-drift regression; these add the session axis directly.
+#
+# IMPORTANT: the "#492-5 post-cutover re-run of HARD_MIG" test above re-applies the #492 p1
+# migration, whose CREATE OR REPLACE reverts the guard fn to the bare #492 definition (dropping
+# the #520 pins / #530 epoch / #641 session axis). The existing #520/#530 tests run BEFORE that
+# re-run so they don't notice; this section runs AFTER it, so re-assert the FULL merged guard fn
+# (SESSION_MIG contains #492+#520+#530+#641) before exercising the session axis. Idempotent.
+# ════════════════════════════════════════════════════════════════════════════
+docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$SESSION_MIG" >/dev/null 2>&1 || die "#641 — re-assert session-aware guard fn after the #492-5 HARD_MIG re-run"
+psql_db >/dev/null -c "UPDATE ft_pipeline_config SET invariant_enforced=true, grandfather_cutover_at=NULL, grandfather_ttl_days=60 WHERE id=true;" || die "#641 — enforce setup"
+W1='11111111-1111-1111-1111-111111111111'
+
+# ── #641-1 (core): execution_verified seat may NOT change session_start while STAYING verified ──
+psql_db >/dev/null <<'SQL' || die "#641-1 — verified session_start change"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64100,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET session_start='10:00:00' WHERE id=rid;  -- session re-point, stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%session-aware #641%' OR SQLERRM NOT LIKE '%staying execution_verified%' THEN
+      RAISE EXCEPTION 'wrong error (expected #641 stay-verified session pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: execution_verified seat re-pointed its session while staying verified'; END IF;
+  IF (SELECT session_start FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-1: session_start was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#641-1 — execution_verified seat rejects a session_start change while staying verified (verdict is session-specific)"
+
+# ── #641-2 (core): LEAVING grandfathered with a trading_days change is REJECTED ──
+mint_gf 64101 "$W1"
+psql_db >/dev/null <<'SQL' || die "#641-2 — grandfather-exit session change"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    UPDATE live_strategies SET execution_status='verifying', trading_days='Sun,Mon,Tue,Wed,Thu'
+     WHERE sim_account_id=64101;  -- leaves grandfathered AND re-points session
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%session-aware #641%' OR SQLERRM NOT LIKE '%leaving grandfathered%' THEN
+      RAISE EXCEPTION 'wrong error (expected #641 grandfather-exit session pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered seat left grandfathered with a session re-point'; END IF;
+  IF (SELECT trading_days FROM live_strategies WHERE sim_account_id=64101) <> 'Mon,Tue,Wed,Thu,Fri'
+     OR (SELECT execution_status FROM live_strategies WHERE sim_account_id=64101) <> 'grandfathered' THEN
+    RAISE EXCEPTION '#641-2: row was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#641-2 — leaving grandfathered with a trading_days change is rejected (session is identity)"
+
+# ── #641-3 (epoch): a session change while a seat STAYS verifying STAMPS the evidence epoch ──
+# OLD=verifying escapes both #520 RAISE branches by design, but the #530-style epoch MUST advance
+# so the scorer re-accrues only post-change fills (the session-window inheritance hole).
+psql_db >/dev/null <<'SQL' || die "#641-3 — session change stamps the epoch"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64102,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying', t1_count=14, matched_trades=25 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-3: epoch was stamped by a NON-identity write (false positive)';
+  END IF;
+  UPDATE live_strategies SET session_end='16:30:00' WHERE id=rid;  -- session re-point, stays verifying
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#641-3: epoch was NOT stamped on a session-window change (inheritance hole open)';
+  END IF;
+END $$;
+SQL
+ok "#641-3 — a session-window change while verifying stamps execution_evidence_reset_at (re-accrue boundary set)"
+
+# ── #641-4 (gf_continuation broken): a grandfathered+live+enabled seat may NOT re-point its session ──
+mint_gf 64103 "$W1"
+psql_db >/dev/null <<'SQL' || die "#641-4 — grandfather continuation session re-point"
+DO $$
+DECLARE caught boolean := false;
+BEGIN
+  BEGIN
+    -- stays grandfathered+live+enabled but changes session_start → not a valid continuation
+    UPDATE live_strategies SET session_start='09:00:00' WHERE sim_account_id=64103 AND execution_status='grandfathered';
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%CONTINUATION%' OR SQLERRM NOT LIKE '%UNCHANGED winner_id%' THEN
+      RAISE EXCEPTION 'wrong error (expected #641 continuation session pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: grandfathered continuation accepted a session re-point (un-slippage-gated window rides the exemption)'; END IF;
+  IF (SELECT session_start FROM live_strategies WHERE sim_account_id=64103) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-4: session_start was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#641-4 — grandfathered continuation rejects a session re-point (a-priori identity includes session)"
+
+# ── #641-5 (a-priori, all three cols): session_end AND trading_days each gate a verified seat ──
+# Proves v_identity_changed keys on all three session columns (session_start covered by #641-1).
+psql_db >/dev/null <<'SQL' || die "#641-5 — session_end / trading_days each gate"
+DO $$
+DECLARE a int; b int; n_caught int := 0;
+BEGIN
+  -- session_end change
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64104,'bench',false,'pending') RETURNING id INTO a;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=a;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=a;
+  BEGIN
+    UPDATE live_strategies SET session_end='15:30:00' WHERE id=a;
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%session-aware #641%' THEN n_caught := n_caught + 1; ELSE RAISE EXCEPTION 'session_end wrong err: %', SQLERRM; END IF;
+  END;
+  -- trading_days change
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64105,'bench',false,'pending') RETURNING id INTO b;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=b;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=b;
+  BEGIN
+    UPDATE live_strategies SET trading_days='Mon,Tue,Wed,Thu' WHERE id=b;
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM LIKE '%session-aware #641%' THEN n_caught := n_caught + 1; ELSE RAISE EXCEPTION 'trading_days wrong err: %', SQLERRM; END IF;
+  END;
+  IF n_caught <> 2 THEN RAISE EXCEPTION '#641-5: expected BOTH session_end and trading_days to gate (got % of 2)', n_caught; END IF;
+END $$;
+SQL
+ok "#641-5 — session_end AND trading_days each independently gate a verified seat (all three session cols in the a-priori identity)"
+
+# ── #641-6 (blessed re-verify allowed + epoch): verified->verifying WITH a session change is ALLOWED and stamps the epoch ──
+psql_db >/dev/null <<'SQL' || die "#641-6 — re-verify with session change"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64106,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
+         t1_count=9, matched_trades=18 WHERE id=rid;
+  -- drop OUT of verified AND re-point session in the same write => allowed (re-verify) + epoch stamped
+  UPDATE live_strategies SET execution_status='verifying', session_start='08:00:00', session_end='17:00:00' WHERE id=rid;
+  IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'verifying'
+     OR (SELECT session_start FROM live_strategies WHERE id=rid) <> '08:00:00' THEN
+    RAISE EXCEPTION '#641-6: blessed re-verify (verified->verifying + session change) was wrongly gated';
+  END IF;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#641-6: re-verify did NOT stamp the epoch (would re-accrue the new window on old fills)';
+  END IF;
+END $$;
+SQL
+ok "#641-6 — execution_verified -> verifying WITH a session change is allowed AND stamps the epoch (fresh re-verify)"
+
+# ── #641-7 (flag OFF): the session pin is a PURE PASS-THROUGH, but the epoch is flag-INDEPENDENT ──
+psql_db >/dev/null <<'SQL' || die "#641-7 — flag-off pass-through + flag-independent epoch"
+UPDATE ft_pipeline_config SET invariant_enforced=false WHERE id=true;
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64107,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  -- flag OFF: the stay-verified session re-point (rejected under enforcement) MUST be allowed...
+  UPDATE live_strategies SET session_start='11:00:00' WHERE id=rid;
+  IF (SELECT session_start FROM live_strategies WHERE id=rid) <> '11:00:00' THEN
+    RAISE EXCEPTION '#641-7: flag-off pass-through failed (session change not applied)';
+  END IF;
+  -- ...AND the epoch must still be stamped (flag-independent, scorer runs regardless of the flag)
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NULL THEN
+    RAISE EXCEPTION '#641-7: epoch was NOT stamped with the flag off (scorer would mis-accrue pre-cutover)';
+  END IF;
+END $$;
+UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;  -- restore enforcement
+SQL
+ok "#641-7 — flag OFF => session pin is a pure pass-through (no live behavior change) but the epoch still stamps (flag-independent)"
+
+# ── #641-8 (no false positive): a session-UNCHANGED scorer write does NOT stamp the epoch / is NOT gated ──
+psql_db >/dev/null <<'SQL' || die "#641-8 — session-unchanged write not gated"
+DO $$
+DECLARE rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status)
+   VALUES ('11111111-1111-1111-1111-111111111111',64108,'bench',false,'pending') RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying', t1_count=12, matched_trades=20 WHERE id=rid;
+  -- routine scorer write: counts/status advance, winner+sim+session ALL unchanged => no epoch, no gate
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now(),
+         t1_count=13, matched_trades=22 WHERE id=rid;
+  IF (SELECT execution_evidence_reset_at FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-8: epoch was stamped by a session-unchanged scorer write (false positive)';
+  END IF;
+  IF (SELECT execution_status FROM live_strategies WHERE id=rid) <> 'execution_verified' THEN
+    RAISE EXCEPTION '#641-8: a session-unchanged verified write was wrongly gated';
+  END IF;
+END $$;
+SQL
+ok "#641-8 — a session-UNCHANGED scorer write does not stamp the epoch and is not gated (no false positive)"
+
+# ── #641-9 (NULL-safety witness): a NULL->non-NULL session_start change on a verified seat is REJECTED ──
+# Every prod seat has session_start NULL today, so the FIRST real re-point is NULL->value. A naive
+# `<>` (NULL <> value = NULL/false) would MISS it; IS DISTINCT FROM catches it. This is the witness.
+psql_db >/dev/null <<'SQL' || die "#641-9 — NULL->non-NULL session_start"
+DO $$
+DECLARE caught boolean := false; rid int;
+BEGIN
+  INSERT INTO live_strategies(winner_id,sim_account_id,role,is_enabled,execution_status,session_start)
+   VALUES ('11111111-1111-1111-1111-111111111111',64109,'bench',false,'pending',NULL) RETURNING id INTO rid;
+  UPDATE live_strategies SET execution_status='verifying' WHERE id=rid;
+  UPDATE live_strategies SET execution_status='execution_verified', execution_verified_at=now() WHERE id=rid;
+  BEGIN
+    UPDATE live_strategies SET session_start='09:30:00' WHERE id=rid;  -- NULL->value, stays verified
+  EXCEPTION WHEN OTHERS THEN
+    caught := true;
+    IF SQLERRM NOT LIKE '%session-aware #641%' THEN
+      RAISE EXCEPTION 'wrong error (expected #641 NULL->value session pin): %', SQLERRM;
+    END IF;
+  END;
+  IF NOT caught THEN RAISE EXCEPTION 'LEAK: NULL->non-NULL session_start re-point slipped past the pin (IS DISTINCT FROM regression?)'; END IF;
+  IF (SELECT session_start FROM live_strategies WHERE id=rid) IS NOT NULL THEN
+    RAISE EXCEPTION '#641-9: session_start was mutated despite rejection';
+  END IF;
+END $$;
+SQL
+ok "#641-9 — NULL->non-NULL session_start change on a verified seat is rejected (IS DISTINCT FROM NULL-safety witness)"
 
 echo "═══ ALL $PASS CHECKS PASSED ═══"
