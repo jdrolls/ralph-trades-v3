@@ -20,6 +20,14 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
+# #624: the reason can_trade returns when the max_drawdown circuit breaker
+# emergency-disables a seat. Shared constant so the two breaker return sites and
+# any consumer cannot drift apart. NOTE: the executor's blowout-event producer
+# does NOT match this string — it drives off the authoritative _last_cliff_detail
+# stamp (set atomically at the disable site) so an earlier-firing gate can never
+# mask the durable record. The string remains for operator-facing _dbg_risk_reasons.
+MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
+
 
 def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
     """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
@@ -124,15 +132,18 @@ class RiskManager:
         self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
         self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
         self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
-        # #624: per-strategy detail of the LAST max_drawdown cliff, captured at the
-        # exact breaker site (real vs in-memory path) so the executor can write a
-        # durable blowout_events row with the authoritative reason / cliff_pnl /
-        # max_drawdown_threshold WITHOUT plumbing winner_id/sim_account_id into the
-        # hot can_trade signature. consume-once: the executor POPs this the single
-        # tick can_trade returns "max_drawdown_circuit_breaker" (every later tick
-        # short-circuits to "emergency_disabled" at the top of can_trade, so the
-        # detail is read exactly once per cliff episode). A stale, un-consumed entry
-        # is simply overwritten on the next genuine cliff — never re-read.
+        # #624: per-strategy detail of the LAST max_drawdown cliff, stamped
+        # ATOMICALLY with disable_strategy() at the exact breaker site (real vs
+        # in-memory path) so the executor can write a durable blowout_events row
+        # with the authoritative reason / cliff_pnl / max_drawdown_threshold WITHOUT
+        # plumbing winner_id/sim_account_id into the hot can_trade signature.
+        # consume-once: the executor POPs this whenever it is present (driven off
+        # this stamp, NOT off the returned reason string — so an earlier-firing gate
+        # like daily_loss_limit can never mask the durable record). It is present
+        # ONLY on the single tick a maxDD branch runs (every later tick
+        # short-circuits to "emergency_disabled" at the top of can_trade before
+        # re-stamping), so the row is written exactly once per cliff episode. A
+        # stale, un-consumed entry is simply overwritten on the next genuine cliff.
         self._last_cliff_detail: dict[int, dict] = {}  # strategy_id -> {reason, cliff_pnl, max_drawdown_threshold}
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
@@ -427,7 +438,7 @@ class RiskManager:
                     "max_drawdown_threshold": float(max_drawdown),
                 }
                 self.disable_strategy(strategy_id)
-                return False, "max_drawdown_circuit_breaker"
+                return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
         elif has_real_account:
             # #550 / #550b: a real (funded/eval) seat whose in-memory real-balance is
             # NOT yet populated (current_balance / high_water_mark are None — or,
@@ -506,7 +517,7 @@ class RiskManager:
                 "max_drawdown_threshold": float(max_drawdown),
             }
             self.disable_strategy(strategy_id)
-            return False, "max_drawdown_circuit_breaker"
+            return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
 
         # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
         # not model; skipped in backtest-faithful mode).

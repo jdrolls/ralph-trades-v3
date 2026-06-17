@@ -41,8 +41,8 @@ CREATE TABLE IF NOT EXISTS blowout_events (
     sim_account_id           INTEGER,                         -- sim_accounts.id (nullable)
     firm                     VARCHAR(50),                     -- prop_farm_accounts.firm at cliff time (nullable; bench seats have none)
     reason                   TEXT         NOT NULL,           -- 'max_drawdown_hit_disabling' | 'max_drawdown_hit_disabling_real'
-    cliff_pnl                NUMERIC,                         -- breaker_value (real) / effective_total (in-memory) at breach
-    max_drawdown_threshold   NUMERIC,                         -- the -max_drawdown that was breached (nullable)
+    cliff_pnl                NUMERIC,                         -- NEGATIVE drawdown at breach: breaker_value (real) / effective_total (in-memory)
+    max_drawdown_threshold   NUMERIC,                         -- POSITIVE max_drawdown limit; breach is cliff_pnl <= -threshold (nullable)
     occurred_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 
@@ -62,9 +62,9 @@ COMMENT ON COLUMN blowout_events.firm IS
 COMMENT ON COLUMN blowout_events.reason IS
   'Which breaker path tripped: max_drawdown_hit_disabling (in-memory effective_total) | max_drawdown_hit_disabling_real (real-account drawdown).';
 COMMENT ON COLUMN blowout_events.cliff_pnl IS
-  'Breaker value at breach: real-account drawdown (real path) or effective_total = total_pnl + historical_pnl (in-memory path).';
+  'NEGATIVE drawdown value at breach: real-account drawdown (real path) or effective_total = total_pnl + historical_pnl (in-memory path).';
 COMMENT ON COLUMN blowout_events.max_drawdown_threshold IS
-  'The -max_drawdown limit that was breached; NULL when a real seat cliffed with a disarmed (NULL/0) max_drawdown.';
+  'POSITIVE max_drawdown limit that was breached (breach condition: cliff_pnl <= -max_drawdown_threshold); NULL when a real seat cliffed with a disarmed (NULL/0) max_drawdown.';
 
 -- ===== Post-apply structural self-verify =====================================
 -- RAISEs (does not silently pass) if the table or either named index is missing.

@@ -6,13 +6,15 @@ Two surfaces:
      (reason / cliff_pnl / max_drawdown_threshold) at the EXACT breaker site —
      distinct for the real-account drawdown path vs the in-memory effective_total
      path — without plumbing winner_id/sim_account_id into the hot signature.
-  2. StrategyExecutor._record_blowout_event consumes that detail ONCE (pop), writes a
-     durable row with the loaded LiveStrategy context, fails LOUD (greppable 🚨)
-     but never crashes the trading loop, and records a fallback row if the detail
-     is missing so a cliff is never silently dropped.
+  2. StrategyExecutor._maybe_record_blowout_event self-gates on that stamp: present
+     ⟹ pop + write a durable row with the loaded LiveStrategy context, failing LOUD
+     (greppable 🚨) on a DB error but never crashing the trading loop; absent ⟹ a
+     cheap no-op (an ordinary soft-block). Driving off the stamp — not can_trade's
+     returned reason — means an earlier-firing gate can never mask the record.
 
-Pollution-immune: mirrors test_live_risk.py's import-time MagicMock shims so the
-file is robust under full-suite collection regardless of order (see the graduated
+Pollution-immune: drops the poisoned src.live.{risk,executor} MagicMocks a sibling
+(test_bar_export_alert.py) setdefaults, so the file is robust under full-suite
+collection regardless of order (see the graduated
 sibling-pollution gotcha).
 """
 
@@ -46,6 +48,19 @@ for _mod in [
 
 sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
 
+# Sibling-pollution immunity (graduated gotcha): test_bar_export_alert.py
+# setdefaults src.live.risk / src.live.executor as MagicMock at import time. When
+# it is collected BEFORE us, our `from src.live.risk import RiskManager` would
+# otherwise bind that MagicMock → RiskManager() returns a MagicMock → can_trade()
+# is unpackable-as-0 → ValueError. Drop ONLY the two modules WE import, by exact
+# name, if they are MagicMock — so our import re-runs the REAL modules. The heavy
+# deps above stay mocked (the real risk/executor import fine against them). We do
+# NOT do a blanket src.* wipe — that would evict the polluter's own src.config
+# stub it never re-imports.
+for _poisoned in ("src.live.executor", "src.live.risk"):
+    if isinstance(sys.modules.get(_poisoned), MagicMock):
+        del sys.modules[_poisoned]
+
 from src.live.risk import RiskManager  # noqa: E402
 from src.live.executor import StrategyExecutor  # noqa: E402
 
@@ -74,8 +89,8 @@ class TestCliffDetailCapture:
         assert reason == "max_drawdown_circuit_breaker"
         d = rm._last_cliff_detail[7]
         assert d["reason"] == "max_drawdown_hit_disabling"
-        assert d["cliff_pnl"] == pytest.approx(-2500.0)
-        assert d["max_drawdown_threshold"] == pytest.approx(2000.0)
+        assert d["cliff_pnl"] == -2500.0
+        assert d["max_drawdown_threshold"] == 2000.0
 
     def test_inmemory_cliff_includes_historical_pnl(self):
         """effective_total = total_pnl + historical_pnl; cliff_pnl reflects it."""
@@ -92,7 +107,7 @@ class TestCliffDetailCapture:
             has_real_account=False,
         )
         assert reason == "max_drawdown_circuit_breaker"
-        assert rm._last_cliff_detail[8]["cliff_pnl"] == pytest.approx(-2300.0)
+        assert rm._last_cliff_detail[8]["cliff_pnl"] == -2300.0
 
     def test_real_cliff_captures_real_detail(self):
         """Real-account drawdown path → reason '..._real', cliff_pnl = real_dd."""
@@ -116,8 +131,8 @@ class TestCliffDetailCapture:
         assert reason == "max_drawdown_circuit_breaker"
         d = rm._last_cliff_detail[243]
         assert d["reason"] == "max_drawdown_hit_disabling_real"
-        assert d["cliff_pnl"] == pytest.approx(-3000.0)
-        assert d["max_drawdown_threshold"] == pytest.approx(2000.0)
+        assert d["cliff_pnl"] == -3000.0
+        assert d["max_drawdown_threshold"] == 2000.0
 
     def test_no_cliff_leaves_detail_empty(self):
         rm = RiskManager()
@@ -153,9 +168,40 @@ class TestCliffDetailCapture:
         assert reason == "emergency_disabled"
         assert rm._last_cliff_detail[11] == snapshot  # unchanged
 
+    def test_earlier_gate_masks_cliff_then_unmask_stamps_detail(self):
+        """Forge #624: can_trade returns the FIRST matching gate, so a seat past
+        max_drawdown that ALSO trips daily_loss_limit returns 'daily_loss_limit'
+        and the maxDD branch never runs → NO stamp (the seat is soft-blocked, not
+        disabled). When the earlier gate clears on a later tick, the maxDD branch
+        runs and DOES stamp. Proves the mask DEFERS the durable record, never
+        loses it — and that the producer must drive off the stamp, not the reason."""
+        rm = RiskManager()
+        # Tick 1: daily_loss_limit fires first (daily_pnl=-600 <= -500); total_pnl
+        # is already past maxDD but the breaker branch is never reached.
+        ok, reason = rm.can_trade(
+            strategy_id=21, current_position=0, daily_pnl=-600.0, total_pnl=-2500.0,
+            max_positions=None, daily_loss_limit=500.0, max_drawdown=2000.0,
+            has_real_account=False,
+        )
+        assert ok is False
+        assert reason == "daily_loss_limit"
+        assert 21 not in rm._last_cliff_detail   # NO premature stamp (not disabled)
+
+        # Tick 2: the daily limit has cleared (daily_pnl=0), maxDD still breached →
+        # the breaker branch now runs and stamps.
+        ok, reason = rm.can_trade(
+            strategy_id=21, current_position=0, daily_pnl=0.0, total_pnl=-2500.0,
+            max_positions=None, daily_loss_limit=500.0, max_drawdown=2000.0,
+            has_real_account=False,
+        )
+        assert reason == "max_drawdown_circuit_breaker"
+        d = rm._last_cliff_detail[21]
+        assert d["reason"] == "max_drawdown_hit_disabling"
+        assert d["cliff_pnl"] == -2500.0
+
 
 # ===========================================================================
-# 2. StrategyExecutor._record_blowout_event — durable write (#624 ISC-2/4/5/6)
+# 2. StrategyExecutor._maybe_record_blowout_event — durable write (#624 ISC-2/4/5/6)
 # ===========================================================================
 
 def _fake_strategy():
@@ -197,7 +243,7 @@ class TestRecordBlowoutEvent:
         slf = _fake_self(detail)
         captured = []
         with patch("src.live.executor.get_db", lambda: _ok_db(captured)):
-            await StrategyExecutor._record_blowout_event(slf, _fake_strategy())
+            await StrategyExecutor._maybe_record_blowout_event(slf, _fake_strategy())
         assert len(captured) == 1
         _q, params = captured[0]
         assert params["strategy_id"] == 243
@@ -223,23 +269,24 @@ class TestRecordBlowoutEvent:
         slf = _fake_self(detail)
         captured = []
         with patch("src.live.executor.get_db", lambda: _ok_db(captured)):
-            await StrategyExecutor._record_blowout_event(slf, strat)
+            await StrategyExecutor._maybe_record_blowout_event(slf, strat)
         _q, params = captured[0]
         assert params["firm"] is None
         assert params["max_drawdown_threshold"] is None
 
     @pytest.mark.asyncio
-    async def test_missing_detail_records_fallback_loudly(self, caplog):
-        slf = _fake_self(None)  # no stashed detail
+    async def test_no_stamp_is_a_noop_no_write(self):
+        """Self-gating: the executor calls this on EVERY risk-block, so the common
+        case (an ordinary soft-block with no maxDD stamp) must be a silent no-op —
+        no DB write, no error. This is what makes driving off the stamp (not the
+        reason string) safe to call unconditionally."""
+        slf = _fake_self(None)  # no stashed detail (plain soft-block)
         captured = []
-        with caplog.at_level(logging.ERROR), \
-                patch("src.live.executor.get_db", lambda: _ok_db(captured)):
-            await StrategyExecutor._record_blowout_event(slf, _fake_strategy())
-        assert len(captured) == 1  # still records the cliff
-        _q, params = captured[0]
-        assert params["reason"] == "max_drawdown_circuit_breaker"
-        assert params["cliff_pnl"] is None
-        assert "🚨 blowout_event_missing_detail" in caplog.text
+        db_called = MagicMock()
+        with patch("src.live.executor.get_db", db_called):
+            await StrategyExecutor._maybe_record_blowout_event(slf, _fake_strategy())
+        assert captured == []          # nothing written
+        db_called.assert_not_called()  # get_db never even opened
 
     @pytest.mark.asyncio
     async def test_db_failure_is_loud_but_does_not_raise(self, caplog):
@@ -252,7 +299,7 @@ class TestRecordBlowoutEvent:
         with caplog.at_level(logging.ERROR), \
                 patch("src.live.executor.get_db", _failing_db):
             # Must NOT raise — the trading loop continues.
-            await StrategyExecutor._record_blowout_event(slf, _fake_strategy())
+            await StrategyExecutor._maybe_record_blowout_event(slf, _fake_strategy())
         assert "🚨 blowout_event_write_failed" in caplog.text
         # detail was popped before the write attempt → not left dangling.
         assert 243 not in slf.risk._last_cliff_detail
