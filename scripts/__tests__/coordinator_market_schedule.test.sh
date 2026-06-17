@@ -46,8 +46,10 @@ for a in "$@"; do
     +%FT%TZ) echo "2026-06-17T00:00:00Z"; exit 0 ;;
   esac
 done
-echo "2026-06-17T00:00:00Z"
-exit 0
+# Fail loud on an unhandled date format so a future script change that calls
+# date differently self-announces instead of silently getting a constant.
+echo "STUB date: UNHANDLED arg(s): $*" >&2
+exit 2
 STUB
 chmod +x "${STUBDIR}/date"
 
@@ -67,8 +69,8 @@ case "$verb" in
     echo "${STUB_ENGINE_ACTIVE}"
     [ "${STUB_ENGINE_ACTIVE}" = "active" ] && exit 0 || exit 3
     ;;
-  stop)  echo "stop"  >> "${RALPH_TEST_ACTIONS}"; exit 0 ;;
-  start) echo "start" >> "${RALPH_TEST_ACTIONS}"; exit 0 ;;
+  stop)  echo "stop"  >> "${RALPH_TEST_ACTIONS}"; exit "${STUB_STOP_RC:-0}" ;;
+  start) echo "start" >> "${RALPH_TEST_ACTIONS}"; exit "${STUB_START_RC:-0}" ;;
 esac
 exit 0
 STUB
@@ -122,6 +124,9 @@ assert_action "07:59 weekday, inactive -> started"            0759 1 inactive st
 assert_action "08:00 weekday, active -> STOPPED (the fix)"     0800 1 active   stop
 assert_action "08:00 weekday, inactive -> already stopped"    0800 1 inactive none
 assert_action "08:30 weekday, active -> stopped (pre-open)"   0830 1 active   stop
+# Pin the WEEKDAY UPPER EDGE: Friday (dow5) is the last market day. The gate is
+# `dow>=1 && dow<=5`; without a dow5 case an off-by-one to `dow<5` would slip.
+assert_action "08:00 Friday (dow5 upper edge), active -> stop" 0800 5 active   stop
 
 # ===== Unchanged in-session behavior ======================================
 assert_action "09:00 weekday, active -> stopped"              0900 1 active   stop
@@ -138,6 +143,27 @@ assert_action "18:00 weekday evening, inactive -> started"    1800 1 inactive st
 assert_action "08:00 Saturday, inactive -> started"           0800 6 inactive start
 assert_action "08:00 Saturday, active -> stays running"       0800 6 active   none
 assert_action "10:00 Sunday, active -> stays running"         1000 7 active   none
+
+# ===== Money-path: a FAILED stop must emit a loud, greppable ERROR ========
+# (silent-failure-hunter MEDIUM) If `systemctl stop` fails under set -uo
+# pipefail, the engine keeps running into market hours — the exact starvation
+# #621 prevents. Assert the loud ERROR lands on stderr so it is diagnosable.
+stop_fail_stderr() {
+  local out
+  out="$(PATH="${STUBDIR}:${PATH}" \
+    STUB_ET_HHMM=0800 STUB_ET_DOW=1 STUB_ENGINE_ACTIVE=active \
+    STUB_STOP_RC=1 RALPH_TEST_ACTIONS="$(mktemp)" \
+    bash "$SCRIPT" 2>&1 >/dev/null)"
+  echo "$out"
+}
+ERR="$(stop_fail_stderr)"
+if echo "$ERR" | grep -q "ERROR: failed to stop"; then
+  echo "PASS: failed stop emits loud ERROR to stderr"
+  PASS=$((PASS + 1))
+else
+  echo "FAIL: failed stop did NOT emit 'ERROR: failed to stop' (got: '${ERR}')"
+  FAIL=$((FAIL + 1))
+fi
 
 echo "---"
 echo "PASS=${PASS} FAIL=${FAIL}"

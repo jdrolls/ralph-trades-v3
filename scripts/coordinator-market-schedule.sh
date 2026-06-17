@@ -27,8 +27,17 @@
 # CPU, load avg 49 on a 16-core box) competing through the entire warmup. On
 # 2026-06-15 that starved the executor to 21.9% CPU -> Error 162 x23/30min ->
 # 8 of 13 instruments could not (re)subscribe (4 funded-path). Pausing at
-# 08:00 gives the executor a full ~90 min of uncontended warmup before open
-# (>1h ahead of the earliest active session), which is the gating requirement.
+# 08:00 gives the executor ~75-90 min of uncontended warmup before open: the
+# reconciler timer fires every 15 min (*:0/15), so the pause lands at or just
+# after 08:00 ET. That is comfortably >1h ahead of the 09:30 RTH open this
+# script governs (non-RTH/overnight seats are deploy-gated off today), the
+# gating requirement. (Tighten the timer to *:0/5 if a hard 90-min floor is
+# ever needed.)
+#
+# Deferred (issue #621): CPU-priority isolation (nice/CPUWeight) would protect
+# the executor regardless of the engine's schedule, but ralph-live (system
+# slice) and ralph-engine (user slice) sit in different cgroup subtrees, so
+# cross-slice CPUWeight needs live root testing to verify — out of scope here.
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -52,14 +61,21 @@ ts=$(date -u +%FT%TZ)
 if [ "$market_hours" = true ]; then
   if [ "$active" = "active" ]; then
     echo "$ts market-hours (ET $now): stopping $UNIT"
-    systemctl --user stop "$UNIT"
+    # Under `set -uo pipefail` (no -e) a failed stop would otherwise be
+    # swallowed, silently leaving the engine running into market hours — the
+    # exact CPU/IBKR starvation this script exists to prevent (issue #621).
+    # Emit a loud, greppable ERROR to the journal so a persistent stop failure
+    # is diagnosable rather than invisible. $? is the stop's rc (left of ||).
+    systemctl --user stop "$UNIT" \
+      || echo "$ts ERROR: failed to stop $UNIT (rc=$?) — engine may starve live executor" >&2
   else
     echo "$ts market-hours (ET $now): $UNIT already stopped"
   fi
 else
   if [ "$active" != "active" ]; then
     echo "$ts off-hours (ET $now): starting $UNIT"
-    systemctl --user start "$UNIT"
+    systemctl --user start "$UNIT" \
+      || echo "$ts ERROR: failed to start $UNIT (rc=$?) — discovery paused" >&2
   else
     echo "$ts off-hours (ET $now): $UNIT already running"
   fi
