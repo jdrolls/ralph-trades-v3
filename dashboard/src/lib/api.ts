@@ -935,11 +935,52 @@ export interface StrategyTrade {
   closed_at: string;
 }
 
+// #656: recent backtest trades for the strategy detail page
+export interface BacktestTrade {
+  id: number;
+  direction: 'Long' | 'Short';
+  entry_price: number;
+  exit_price: number;
+  pnl: number;
+  exit_reason: string | null;
+  entry_time: string | null;
+  exit_time: string | null;
+}
+
+export interface BacktestMeta {
+  available: boolean;
+  window_days: number;
+  window_end: string | null;
+  shown_trades: number;
+  total_window_trades: number;
+  scaled_to_contracts: number;
+}
+
+// #656: every strategy that has run on this seat (sim_account_id), for replacement provenance
+export interface AccountHistoryEntry {
+  live_strategy_id: number;
+  winner_name: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  is_enabled: boolean;
+  is_current: boolean;
+  deployed_at: string;
+  last_trade_date: string | null;
+  first_trade_at: string | null;
+  last_trade_at: string | null;
+  trade_count: number;
+  total_pnl: number;
+}
+
 export interface StrategyDetailResponse {
   strategy: LiveStrategyEntry;
   stats: StrategyStats;
   daily_breakdown: StrategyDailyBreakdown[];
   trades: StrategyTrade[];
+  // #656
+  backtest_trades: BacktestTrade[];
+  backtest_meta: BacktestMeta;
+  account_history: AccountHistoryEntry[];
 }
 
 export interface EnableStrategyConfig {
