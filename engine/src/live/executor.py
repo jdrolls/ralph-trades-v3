@@ -219,6 +219,12 @@ _FWD_TEST_PREFIX = "simralph"
 # ≈ 15+ min of failed self-heal.
 _DARK_RECOVERY_ESCALATE_AFTER = 3
 
+# issue #620: escalate a self-heal (_ensure_strategy_subscriptions) resubscribe
+# that keeps failing to restore the feed after this many CONSECUTIVE ineffective
+# cycles. Mirrors _DARK_RECOVERY_ESCALATE_AFTER: with the shared 300s resubscribe
+# cooldown, 3 ineffective attempts ≈ 15+ min of failed self-heal before paging.
+_ENSURE_SUB_ESCALATE_AFTER = 3
+
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
 # at the top of each cycle; a hung/crashed recovery task stops stamping and the
@@ -1410,6 +1416,16 @@ class StrategyExecutor:
 
         missing = required - ready
         subscribed = ready  # for the log line below
+
+        # issue #620: clear ineffective-counters for any instrument that has
+        # recovered (now ready / no longer required) — whether via this path or
+        # another (dark watchdog, manual restart) — so a fresh drop starts from
+        # zero rather than escalating on a stale count. Runs before the no-missing
+        # early-return so a fully recovered feed prunes everything.
+        if getattr(self, "_ensure_sub_ineffective", None):
+            for gone in [k for k in self._ensure_sub_ineffective if k not in missing]:
+                self._ensure_sub_ineffective.pop(gone, None)
+
         if not missing:
             return
 
@@ -1418,29 +1434,151 @@ class StrategyExecutor:
             sorted(missing), len(required), len(subscribed),
         )
 
+        # issue #620: the original loop called md_feed.subscribe_instrument(),
+        # whose top-of-function short-circuit `if instrument_id in self._contracts:
+        # return True` makes it a SILENT NO-OP for an instrument that is qualified
+        # (still in _contracts) but no longer is_ready() — exactly the dropped-feed
+        # state this self-heal exists to recover. It returned an OPTIMISTIC True, we
+        # logged "subscribed", but the historical reqHistoricalData precursor never
+        # re-ran, so the feed stayed dark for 28+ minutes (stuck-at-5) until a full
+        # restart. Two changes fix it: (1) use resubscribe_instrument(), which pops
+        # _contracts + discards _history_complete BEFORE re-subscribing so the bar
+        # load actually re-runs; (2) confirm recovery against is_ready() AFTER the
+        # attempt rather than trusting the return value, and escalate after K
+        # consecutive ineffective cycles. Recovery reuses the dark-watchdog
+        # kill-switch + the SHARED resubscribe cooldown ledger so the self-heal and
+        # the dark-instrument path never double-resubscribe the same instrument
+        # within one cooldown window (no IB Gateway thrash).
+        try:
+            from src.config import get_settings
+            settings = get_settings()
+            if not getattr(settings, "ralph_dark_instrument_recovery_enabled", True):
+                # Kill-switch off → detection-only (gap already logged above),
+                # no resubscribe. Strictly safer than the old optimistic subscribe.
+                return
+            cooldown = int(getattr(
+                settings, "ralph_watchdog_resubscribe_cooldown_seconds", 300,
+            ))
+        except Exception as e:
+            log.error("ensure_subscriptions_settings_error: %s", str(e))
+            return
+
+        # Shared cooldown ledger — same dict the dark-instrument and
+        # get_stale_instruments watchdog paths use (lazily created in each).
+        if not hasattr(self, "_watchdog_resubscribe_last_at"):
+            self._watchdog_resubscribe_last_at: dict[str, float] = {}
+        if not hasattr(self, "_ensure_sub_ineffective"):
+            self._ensure_sub_ineffective: dict[str, int] = {}
+
         for instrument_id in sorted(missing):
+            now_mono = _time_mod.monotonic()
+            last = self._watchdog_resubscribe_last_at.get(instrument_id, 0.0)
+            if last and (now_mono - last) < cooldown:
+                # Another recovery path (dark watchdog / stale watchdog / a prior
+                # self-heal tick) already resubscribed this instrument inside the
+                # cooldown window — skip so we don't thrash IB Gateway. The other
+                # path owns the failure counter + escalation for this window.
+                log.debug(
+                    "ensure_subscriptions_cooldown: instrument=%s remaining=%.0fs",
+                    instrument_id, cooldown - (now_mono - last),
+                )
+                continue
+
+            # Write the ledger BEFORE the await so a slow/looping resubscribe
+            # cannot re-enter and stack a second attempt (mirrors the dark path).
+            self._watchdog_resubscribe_last_at[instrument_id] = now_mono
+
+            ok = False
             try:
-                ok = await self.md_feed.subscribe_instrument(instrument_id)
+                # Bound the per-instrument resubscribe — IB Gateway can hang on a
+                # half-open socket and this runs inside the reload loop. An
+                # UNBOUNDED await would stall the loop (same class as the dark
+                # path's 15s bound; executor-heartbeat-await memory).
+                ok = await asyncio.wait_for(
+                    self.md_feed.resubscribe_instrument(instrument_id),
+                    timeout=15,
+                )
+            except asyncio.TimeoutError:
+                log.error(
+                    "ensure_subscriptions_resubscribe_timeout: instrument=%s timeout=15s",
+                    instrument_id,
+                )
             except Exception as e:
+                # Don't blow up the reload loop — next eligible tick retries.
                 log.error(
                     "ensure_subscriptions_subscribe_error: instrument=%s error=%s",
                     instrument_id, str(e),
                 )
                 continue
 
-            if ok:
+            # issue #620: trust is_ready(), NOT the resubscribe return. A True
+            # return with the instrument STILL not is_ready() is the exact silent
+            # no-op this fix exists to kill — only claim success when the feed
+            # actually advanced.
+            try:
+                effective = bool(self.md_feed.is_ready(instrument_id))
+            except AttributeError:
+                effective = False
+
+            if ok and effective:
+                self._ensure_sub_ineffective.pop(instrument_id, None)
                 log.info(
                     "ensure_subscriptions_subscribed: instrument=%s — backfilled silent strategy",
                     instrument_id,
                 )
-            else:
-                # subscribe_instrument logs the specific failure reason
-                # (not connected, qualify failed, no bars). Don't blow up
-                # the reload loop — next 60s tick will retry.
-                log.error(
-                    "ensure_subscriptions_subscribe_failed: instrument=%s — will retry next tick",
-                    instrument_id,
-                )
+                continue
+
+            # Resubscribe returned True but is_ready() did NOT advance (the silent
+            # no-op), OR it returned False / timed out. Either way the recovery was
+            # INEFFECTIVE. Count consecutive misses per instrument and escalate
+            # once the self-heal has demonstrably failed K times, so a persistently
+            # stuck feed (e.g. Error 162 cancelling the historical precursor) pages
+            # a human instead of looping silently as it did for 28+ min on
+            # 2026-06-15. Counter clears on a confirmed recovery (above).
+            n = self._ensure_sub_ineffective.get(instrument_id, 0) + 1
+            self._ensure_sub_ineffective[instrument_id] = n
+            log.warning(
+                "ensure_subscriptions_subscribe_ineffective: instrument=%s "
+                "consecutive=%d ok=%s ready=%s — resubscribe did not restore the feed",
+                instrument_id, n, ok, effective,
+            )
+            if n >= _ENSURE_SUB_ESCALATE_AFTER:
+                await self._notify_ensure_subscriptions_failing(instrument_id, n)
+
+    async def _notify_ensure_subscriptions_failing(self, instrument: str, consecutive: int) -> None:
+        """issue #620: escalation Telegram when the subscription self-heal
+        (_ensure_strategy_subscriptions) has failed to restore an instrument's
+        feed ``consecutive`` times in a row. Distinct from the dark-instrument
+        detection/recovery alerts: this fires from the 60s reload self-heal (which
+        also covers pre-open / forward-test instruments the session-gated dark
+        watchdog skips) and says the auto-resubscribe is NOT re-establishing the
+        feed and a restart-class intervention is likely needed. Deduped 60-min,
+        keyed on the full instrument id so mini/micro siblings cannot cross-suppress.
+        """
+        from src.live._alert_dedup import should_fire
+        if not await should_fire("ensure_subscriptions_failing", instrument, window_minutes=60):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        root = instrument.split(".")[0]
+        msg = (
+            "🛠️ <b>Ralph Subscription Self-Heal FAILING</b>\n\n"
+            f"<b>{root}</b> — auto-resubscribe failed {consecutive}× in a row\n"
+            f"The subscription self-heal is not re-establishing the feed; the "
+            f"instrument is dark and may stay dark until a <code>ralph-live</code> restart.\n"
+            f"Check IBKR Gateway / historical-data pacing (Error 162) / line limit."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_ensure_subscriptions_failing_failed: %s", str(e))
 
     async def _reload_strategies(self) -> None:
         """Reload strategies from DB while preserving in-flight state."""
