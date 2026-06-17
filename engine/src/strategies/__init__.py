@@ -126,6 +126,7 @@ from .vwap_bands import VWAPBandsStrategy
 from .micro_scalp import MicroScalpStrategy
 from .bb_fade import BBFadeStrategy
 from .grid_scalp import GridScalpStrategy
+from .heartbeat_safety import HeartbeatSafetyStrategy
 
 STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "orb": ORBStrategy(),
@@ -144,6 +145,7 @@ STRATEGY_REGISTRY: Dict[str, BaseStrategy] = {
     "micro_scalp": MicroScalpStrategy(),
     "bb_fade": BBFadeStrategy(),
     "grid_scalp": GridScalpStrategy(),
+    "heartbeat_safety": HeartbeatSafetyStrategy(),
 }
 
 

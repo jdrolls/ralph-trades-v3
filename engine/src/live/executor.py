@@ -14,7 +14,7 @@ import os
 import signal
 import time as _time_mod
 from dataclasses import dataclass, field
-from datetime import datetime, date, time, timezone
+from datetime import datetime, date, time, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -81,6 +81,14 @@ def _unrealized_dll_breached(
     if daily_loss_limit is None or daily_loss_limit <= 0:
         return False
     return (daily_pnl + unrealized_pnl) <= -daily_loss_limit
+
+
+def _coerce_max_entries_per_day(parameters: Optional[dict]) -> int:
+    """Hydrate LiveStrategy.max_entries_per_day without changing legacy default."""
+    try:
+        return int((parameters or {}).get("max_entries_per_day", 10))
+    except (TypeError, ValueError):
+        return 10
 
 
 # Issue #343: signal-evaluation input-window sizing.
@@ -919,6 +927,14 @@ class StrategyExecutor:
                 real_balance_updated_at=row.real_balance_updated_at,
                 # #388: carried cumulative P&L (defaults to 0).
                 historical_pnl=float(row.historical_pnl or 0),
+                # Heartbeat-safety + any other per-strategy cap: hydrate the
+                # per-day entry cap from the winner parameters. Without this the
+                # dataclass default of 10 silently overrides a tighter configured
+                # cap (e.g. the heartbeat seat's max_entries_per_day=1), so the
+                # gate at _live_only_entry_block (search "max_entries_per_day")
+                # would never fire at 1. Bad/missing values fall back to 10 — every
+                # existing seat with no such key keeps the identical default.
+                max_entries_per_day=_coerce_max_entries_per_day(row.parameters),
                 # #516: eval profit target/account id (None unless the linked
                 # prop_farm_accounts row selected by #387 is status='eval').
                 real_profit_target=(
@@ -4003,6 +4019,92 @@ class StrategyExecutor:
                 )
         except (httpx.HTTPError, httpx.TimeoutException, OSError, asyncio.TimeoutError) as e:
             log.warning("telegram_recovery_alert_failed: %s", str(e))
+
+    def _is_heartbeat_time_exit_due(
+        self, strategy: LiveStrategy, *, now_utc: datetime,
+    ) -> bool:
+        """True iff `strategy` is a heartbeat seat with an open position held >= max_hold_minutes.
+
+        The heartbeat gate is BOTH conditions, belt-and-suspenders, so the
+        time-exit can never touch a non-heartbeat seat:
+          1. the resolved strategy-type human name is exactly "heartbeat_safety", AND
+          2. the seat carries a positive `max_hold_minutes` parameter.
+
+        Side-effect-free and `now_utc`-injected so it is unit-testable without a
+        live broker or DB (see tests/test_heartbeat_safety.py). Returns False on
+        any ambiguity (no open position, no open time, unparsable parameter) — the
+        time-exit is a safety convenience, never a thing that fires on bad data.
+
+        The position open time is read from `live_positions.opened_at` (tz-NAIVE
+        UTC in this schema), falling back to the in-memory `LiveStrategy` state if
+        no DB row is found. `opened_at` is normalized to aware-UTC before the
+        subtraction: comparing a naive `opened_at` to an aware `now_utc` raises a
+        TypeError that an outer `except` would silently swallow (the 2026-06-08
+        #473 incident class), so the normalization is explicit and mandatory.
+        """
+        # Gate condition 1: strategy type name. The executor resolves the
+        # strategy_type_id -> human name in load_strategies (_strategy_names).
+        type_name = self._strategy_names.get(
+            strategy.strategy_type_id, strategy.strategy_type_id,
+        )
+        if type_name != "heartbeat_safety":
+            return False
+
+        # Gate condition 2: a positive max_hold_minutes parameter.
+        try:
+            max_hold_minutes = int((strategy.parameters or {}).get("max_hold_minutes", 0))
+        except (TypeError, ValueError):
+            return False
+        if max_hold_minutes <= 0:
+            return False
+
+        if strategy.current_position == 0:
+            return False
+
+        # Resolve the open time: prefer the live_positions DB row, fall back to
+        # in-memory state (`last_signal_time` is the entry-signal instant the seat
+        # records on a fill — the closest in-memory proxy when no DB row is read).
+        from sqlalchemy import text
+
+        opened_at = None
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT opened_at
+                        FROM live_positions
+                        WHERE live_strategy_id = :sid AND closed_at IS NULL
+                        ORDER BY opened_at DESC LIMIT 1
+                    """),
+                    {"sid": strategy.id},
+                ).fetchone()
+            if row is not None and row.opened_at is not None:
+                opened_at = row.opened_at
+        except Exception as e:  # noqa: BLE001 — DB read failure must not throw into the tick
+            log.warning(
+                "heartbeat_open_time_db_read_failed: strategy_id=%d error=%s — using in-memory fallback",
+                strategy.id, str(e),
+            )
+
+        if opened_at is None:
+            opened_at = strategy.last_signal_time
+        if opened_at is None:
+            # No resolvable open time — do not flatten on a guess.
+            return False
+
+        # Normalize the (naive-UTC by schema) open time to aware-UTC. Mandatory:
+        # a naive-vs-aware subtraction raises TypeError (#473-class swallowed bug).
+        try:
+            opened_at_utc = (
+                opened_at.replace(tzinfo=timezone.utc)
+                if getattr(opened_at, "tzinfo", None) is None
+                else opened_at.astimezone(timezone.utc)
+            )
+        except Exception:  # noqa: BLE001 — unknown opened_at shape; do not flatten on a guess
+            return False
+
+        held = now_utc - opened_at_utc
+        return held >= timedelta(minutes=max_hold_minutes)
 
     async def _flatten_with_verify(
         self, strategy: LiveStrategy, ct_instrument: str, retries: int = 3, sleep_s: float = 3.0,
@@ -8332,6 +8434,92 @@ class StrategyExecutor:
                             )
                         finally:
                             self._flatten_pending.discard(_s.id)
+
+                # Heartbeat-safety per-trade TIME-EXIT. A heartbeat seat opens one
+                # deterministic clock-driven position per day (see
+                # strategies/heartbeat_safety.py) and must force-flatten it once it
+                # has been held >= max_hold_minutes. This is a MONITORING exit, not
+                # a risk exit; it reuses the EXACT proven flatten path as the V4.1.14
+                # DLL force-flatten block above (_flatten_with_verify → _close_position,
+                # or _quarantine_orphan on failure) — it places NO order of its own and
+                # CANNOT bypass the atomic place_bracket entry path (it only closes an
+                # already-open, already-bracketed position).
+                #
+                # ZERO BLAST RADIUS: this branch is gated to heartbeat seats only via
+                # _is_heartbeat_time_exit_due, which requires BOTH (a) the resolved
+                # strategy-type name == "heartbeat_safety" AND (b) a positive
+                # max_hold_minutes parameter. A non-heartbeat seat fails the gate and
+                # its exit timing is left completely unchanged.
+                _now_utc_hb = datetime.now(timezone.utc)
+                for _hb in list(self.strategies):
+                    if _hb.current_position == 0 or _hb.id in self._flatten_pending:
+                        continue
+                    # Gate call wrapped: a gate bug (e.g. AttributeError) must not
+                    # propagate to the outer loop try and starve the rest of the
+                    # tick body (deferred-entry dispatch, signal eval). Skip this
+                    # seat on gate error; the protective stop + session-close
+                    # flatten still cap the position.
+                    try:
+                        _hb_due = self._is_heartbeat_time_exit_due(_hb, now_utc=_now_utc_hb)
+                    except Exception as _hb_gate_e:  # noqa: BLE001
+                        log.error(
+                            "heartbeat_time_exit_gate_error: strategy_id=%d error=%s",
+                            _hb.id, str(_hb_gate_e),
+                        )
+                        continue
+                    if not _hb_due:
+                        continue
+                    log.info(
+                        "heartbeat_time_exit_flattening: strategy_id=%d held>=max_hold_minutes",
+                        _hb.id,
+                    )
+                    _hb_instr = _hb.live_instrument_id or _hb.instrument_id
+                    self._flatten_pending.add(_hb.id)
+                    try:
+                        if self.broker == "crosstrade":
+                            _hb_ok = await self._flatten_with_verify(_hb, _hb_instr)
+                        else:
+                            await self.trader.flatten_position(
+                                _hb.tradovate_account_id, _hb.contract_id,
+                            )
+                            _hb_ok = True
+
+                        if _hb_ok:
+                            _hb_bars = self.md_feed.get_bars(_hb.instrument_id, limit=1)
+                            _hb_exit = (
+                                float(_hb_bars.iloc[-1]["Close"])
+                                if not _hb_bars.empty
+                                else 0.0
+                            )
+                            if _hb_exit > 0:
+                                self._close_position(_hb, _hb_exit)
+                            else:
+                                log.warning(
+                                    "heartbeat_time_exit_no_exit_price: strategy_id=%d flattened at "
+                                    "broker but no bar to book the close — live_positions row left "
+                                    "open (no phantom/zero-price close booked)",
+                                    _hb.id,
+                                )
+                            _hb.current_position = 0
+                            _hb._last_entry_bar_time = None
+                            self._save_strategy_state(_hb)
+                        else:
+                            # Flatten failed at the broker. Mirror the DLL path:
+                            # do NOT zero current_position or book a phantom close —
+                            # the broker still holds it. Quarantine + page the operator.
+                            log.error(
+                                "heartbeat_time_exit_flatten_failed: strategy_id=%d instrument=%s — ORPHANED",
+                                _hb.id, _hb_instr,
+                            )
+                            self._quarantine_orphan(_hb, _hb_instr)
+                            await self._notify_flatten_failure(_hb, _hb_instr)
+                    except Exception as _hb_e:  # noqa: BLE001 — log + continue, never break the tick
+                        log.error(
+                            "heartbeat_time_exit_error: strategy_id=%d error=%s",
+                            _hb.id, str(_hb_e),
+                        )
+                    finally:
+                        self._flatten_pending.discard(_hb.id)
 
                 # V4.1.44 (issue #313): Tick handler for deferred-entry dispatch.
                 # Fires BEFORE the signal-evaluation loop so the next bar's
