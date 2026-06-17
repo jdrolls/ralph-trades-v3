@@ -44,6 +44,15 @@ LOCK_FILE="/tmp/ralph-edge-validate.lock"
 # winners — validated/rejected rows are skipped by the default status filter).
 RUN_TIMEOUT="${EDGE_VALIDATE_TIMEOUT:-7200}"
 
+# Per-run progress sentinel (#573). edge_validate.py writes the count of winners
+# whose verdict it has COMMITTED this run here, incrementally; the file survives the
+# inner `timeout`'s SIGKILL. A clean rc=124 with count>0 is a healthy backlog-drain;
+# count==0 is a WEDGED run (hung/deadlocked before banking anything). nightly-batch
+# reads this to classify the batch (PARTIAL vs escalate); standalone runs surface it
+# in the TIMED OUT alert below. Exported so the python child inherits it; nightly-batch
+# exports its OWN path which this `:-` honors (single canonical default otherwise).
+export EDGE_VALIDATE_PROGRESS_FILE="${EDGE_VALIDATE_PROGRESS_FILE:-$ENGINE_DIR/.edge_validate_progress}"
+
 # Prevent concurrent runs. Lock released automatically when fd 9 closes on exit.
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
@@ -106,6 +115,14 @@ source .venv/bin/activate
 RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
 
+# #573: pre-reset the sentinel to 0 BEFORE launching python. edge_validate.py also
+# resets at the top of main(), but a standalone run that WEDGES in import / _load_winners
+# / bar-preload — before main() reaches its reset — would otherwise leave a STALE
+# prior-run count on disk and the 124 branch below would read it as a false "healthy
+# drain" (Forge MEDIUM). The cron path is already covered (nightly-batch pre-resets +
+# exports), but a standalone wrapper run must self-cover. Nonfatal under `set -e`.
+echo 0 > "$EDGE_VALIDATE_PROGRESS_FILE" 2>/dev/null || true
+
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" --workers "${EDGE_VALIDATE_WORKERS:-1}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
@@ -146,8 +163,19 @@ else
     } >&2
     LOG_TAIL="$(html_escape "$(tail -n 20 "$RUN_OUT" 2>/dev/null || echo '(unable to read run output)')")"
     if [ "$EXIT_CODE" -eq 124 ]; then
+        # #573: read the committed-winner count the scorer banked before the kill.
+        # >0 = a healthy backlog-drain; 0 (or no sentinel) = a WEDGED run (hung /
+        # deadlocked before banking anything) — surface the distinction loudly.
+        PROGRESS="$(head -n1 "$EDGE_VALIDATE_PROGRESS_FILE" 2>/dev/null || true)"
+        [[ "$PROGRESS" =~ ^[0-9]+$ ]] || PROGRESS=0
+        if [ "$PROGRESS" -gt 0 ]; then
+            PROGRESS_LINE="Banked ${PROGRESS} winner verdict(s) this run — healthy backlog-drain; the next run resumes the 'discovered' backlog."
+        else
+            PROGRESS_LINE="🚨 ZERO winners banked before the cap — suspect a WEDGED run (hung/deadlocked/crash-loop), NOT a normal drain. Investigate before assuming progress."
+        fi
         send_telegram "❌ <b>Edge-Validate (P1): TIMED OUT</b>
 Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
+${PROGRESS_LINE}
 Per-winner re-score is idempotent — the next run resumes the 'discovered' backlog.
 Raise <code>EDGE_VALIDATE_TIMEOUT</code> if this recurs.
 <pre>${LOG_TAIL}</pre>"
