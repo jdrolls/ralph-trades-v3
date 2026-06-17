@@ -863,6 +863,7 @@ def main():
                 print(f"            {r['reason']}")
 
             if not args.dry_run:
+                chunk_committed = 0
                 with get_db() as db:
                     for r in chunk_results:
                         try:
@@ -877,6 +878,7 @@ def main():
                                     db, r["winner_id"], r["edge_status"], r["oos_expectancy"],
                                     r["oos_ci_low"], r["oos_trade_count"], dry_run=False,
                                 )
+                            chunk_committed += 1
                         except Exception as e:
                             print(f"  ERROR: persist {str(r['winner_id'])[:8]} failed: {e}")
                             errors += 1
@@ -888,12 +890,21 @@ def main():
                         print(f"  🚨 CRITICAL: edge_validate commit FAILED — 0 of {len(chunk_results)} "
                               f"verdicts in current chunk persisted: {e}")
                         raise
+                # Count ONLY winners whose verdict actually persisted (savepoint did not roll
+                # back) AND survived the chunk commit — NOT len(chunk_results). A chunk that
+                # banks zero real verdicts (every per-winner persist failed yet db.commit didn't
+                # raise — a systemic per-row write bug) must read as ZERO progress, else it masks
+                # a wedge as a healthy drain — the exact fail-open #573 exists to close (Forge HIGH).
+                chunk_progress = chunk_committed
+            else:
+                # --dry-run: nothing persists, but the compute completed for the whole chunk —
+                # count it so a dry-run still reflects forward progress.
+                chunk_progress = len(chunk_results)
 
-            # Forward progress for THIS chunk is now durable (committed above, or the
-            # compute completed under --dry-run). Bump the sentinel so a later rc=124
-            # timeout is read as a healthy drain, not a wedge (#573). A commit failure
-            # raises before here, so a poisoned chunk is never counted as progress.
-            persisted += len(chunk_results)
+            # Bump the sentinel so a later rc=124 timeout is read as a healthy drain, not a
+            # wedge (#573). A commit failure raises before here, so a poisoned chunk is never
+            # counted; a zero-banked chunk contributes 0 and stays WEDGED if nothing else banked.
+            persisted += chunk_progress
             _write_progress(progress_file, persisted)
     finally:
         if executor is not None:

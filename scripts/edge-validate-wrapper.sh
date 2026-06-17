@@ -115,6 +115,14 @@ source .venv/bin/activate
 RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
 
+# #573: pre-reset the sentinel to 0 BEFORE launching python. edge_validate.py also
+# resets at the top of main(), but a standalone run that WEDGES in import / _load_winners
+# / bar-preload — before main() reaches its reset — would otherwise leave a STALE
+# prior-run count on disk and the 124 branch below would read it as a false "healthy
+# drain" (Forge MEDIUM). The cron path is already covered (nightly-batch pre-resets +
+# exports), but a standalone wrapper run must self-cover. Nonfatal under `set -e`.
+echo 0 > "$EDGE_VALIDATE_PROGRESS_FILE" 2>/dev/null || true
+
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" --workers "${EDGE_VALIDATE_WORKERS:-1}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the

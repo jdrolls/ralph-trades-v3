@@ -117,10 +117,20 @@ EOF
     # to drop the duration arg and exec the command so the stub python3 runs —
     # except timeout124 mode, where it exits 124 to simulate a real timeout.
     if [[ "$mode" == timeout124* ]]; then
-        cat > "$stub_bin/timeout" <<EOF
+        if [[ "$mode" == "timeout124_banked" ]]; then
+            # Model python banking 77 verdicts into the sentinel — written AFTER the
+            # wrapper's pre-reset (real python increments during its run) — then the kill.
+            cat > "$stub_bin/timeout" <<'EOF'
+#!/bin/bash
+echo 77 > "$EDGE_VALIDATE_PROGRESS_FILE"
+exit 124
+EOF
+        else
+            cat > "$stub_bin/timeout" <<'EOF'
 #!/bin/bash
 exit 124
 EOF
+        fi
     else
         cat > "$stub_bin/timeout" <<EOF
 #!/bin/bash
@@ -130,11 +140,12 @@ EOF
     fi
     chmod +x "$stub_bin/timeout"
 
-    # #573: for the banked-progress timeout case, seed the sentinel the scorer would
-    # have written before the kill (python doesn't run under the timeout124 stub, so
-    # this value survives and the wrapper's 124 branch reads it as a healthy drain).
-    if [[ "$mode" == "timeout124_banked" ]]; then
-        echo "77" > "$fake_engine/.edge_validate_progress"
+    # #573: for the zero-progress timeout case, seed a STALE prior-run count. The
+    # wrapper's pre-reset (echo 0 before python) MUST wipe it so the 124 branch reports
+    # WEDGE, not the stale value (Forge MEDIUM). The banked case writes its count via the
+    # timeout stub AFTER that pre-reset, so it is not seeded here.
+    if [[ "$mode" == "timeout124" ]]; then
+        echo "99" > "$fake_engine/.edge_validate_progress"
     fi
 
     RC=0
@@ -185,14 +196,18 @@ grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     || pass "no false alarm on clean run"
 rm -rf "$TEST_TMP"
 
-echo "── CASE timeout124 (zero progress → WEDGE warning) ──"
+echo "── CASE timeout124 (stale count pre-reset → WEDGE warning) ──"
 run_case timeout124
 [ "$RC" -eq 124 ] && pass "propagated exit 124 on timeout" || fail "exit was $RC, expected 124"
 grep -q "TIMED OUT" "$TRANSCRIPT" && pass "TIMED OUT Telegram fired" \
     || fail "TIMED OUT Telegram missing"
-# #573: no sentinel written (python never ran) → zero banked → loud WEDGE warning.
+# #573 (Forge MEDIUM): a STALE prior-run count (99) was seeded; the wrapper's pre-reset
+# must wipe it to 0 so a wedge-before-main()-reset reports WEDGE, not a false drain.
 grep -q "ZERO winners banked" "$TRANSCRIPT" && pass "zero-progress timeout warns WEDGE (#573)" \
     || fail "WEDGE warning missing on zero-progress timeout"
+grep -q "Banked 99" "$TRANSCRIPT" \
+    && fail "stale prior-run count leaked — wrapper pre-reset did NOT wipe it (Forge MEDIUM)" \
+    || pass "wrapper pre-reset wiped the stale 99 count (Forge MEDIUM)"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout124_banked (progress banked → healthy drain) ──"
