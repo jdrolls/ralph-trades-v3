@@ -95,7 +95,18 @@ def _make_md_feed(ready_set: set[str], *, resubscribe_result: bool = True,
 
 
 def _prep(monkeypatch, executor, feed, *, enabled=True, cooldown=300, now=5000.0):
-    monkeypatch.setattr("src.config.get_settings", lambda: _settings(enabled, cooldown))
+    # Pollution-immune settings patch: patch the module OBJECT in sys.modules
+    # directly rather than the "src.config.get_settings" string path. A sibling
+    # test (test_bar_export_alert.py) does `sys.modules.setdefault("src.config",
+    # MagicMock())` at import, which leaves the `src` package WITHOUT a `config`
+    # attribute — so monkeypatch's string-path resolve (getattr(src,"config"))
+    # raises AttributeError under polluter-first collection. The executor reads
+    # settings via `from src.config import get_settings`, which resolves through
+    # sys.modules["src.config"], so patching that object's attribute works whether
+    # it is the real module or the polluter's MagicMock.
+    import src.config as cfg_mod  # binds to sys.modules["src.config"] (real or mock)
+    monkeypatch.setattr(cfg_mod, "get_settings",
+                        lambda: _settings(enabled, cooldown), raising=False)
     monkeypatch.setattr(ex_mod._time_mod, "monotonic", lambda: now)
     executor.md_feed = feed
     executor._notify_ensure_subscriptions_failing = AsyncMock()
