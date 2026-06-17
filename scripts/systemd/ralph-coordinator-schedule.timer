@@ -1,0 +1,12 @@
+[Unit]
+Description=Ralph coordinator market-hours pause reconciler timer
+
+[Timer]
+# Reconcile shortly after boot (corrects mid-market auto-start of enabled
+# ralph-engine), then every 15 minutes around the clock.
+OnBootSec=90
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

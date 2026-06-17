@@ -1,0 +1,8 @@
+[Unit]
+Description=Ralph coordinator market-hours pause reconciler
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/coordinator-market-schedule.sh
+TimeoutStartSec=60
