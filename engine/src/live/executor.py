@@ -4508,6 +4508,77 @@ class StrategyExecutor:
         target_balance = real_account_size + real_profit_target + buffer
         return net_liq >= target_balance
 
+    async def _maybe_record_blowout_event(self, strategy: LiveStrategy) -> None:
+        """#624: append a durable, immutable blowout_events row IFF this tick's
+        gate evaluation just emergency-disabled the seat on the max_drawdown
+        breaker. Producer for the FindStrategy recent-blowout filter (dora-cc#211).
+
+        Self-gating: drives off `risk._last_cliff_detail`, which RiskManager stamps
+        ATOMICALLY with disable_strategy() at the two maxDD breaker sites. Present
+        ⟺ a maxDD disable happened on this tick; absent ⟹ a plain soft-block (an
+        earlier gate fired, or the seat was already disabled) → cheap no-op. This
+        is why we drive off the stamp and NOT off can_trade's returned reason
+        string: an earlier-firing gate (daily_loss_limit / max_positions) returns
+        its own reason and would mask a reason match, but the maxDD disable still
+        only happens — and only stamps — on the tick the breaker branch runs.
+
+        The detail (reason / cliff_pnl / max_drawdown_threshold) is consumed ONCE
+        here via pop; the row context (winner_id, sim_account_id, firm) comes from
+        the loaded LiveStrategy. winner_id and firm are DENORMALIZED into the row
+        (not FK) so it survives a later live_strategies.winner_id re-point and a
+        prop_farm_accounts purge — the immutability this table exists to provide.
+
+        Fail-LOUD-but-never-crash: this is a money-path AUDIT write feeding a
+        safety filter, so a DB failure must be operator-visible (greppable 🚨
+        token) but must NOT halt the trading loop — the offending entry is already
+        blocked by can_trade, so a missed row only degrades the downstream
+        FindStrategy filter, it does not risk the live book.
+        """
+        # consume-once: pop so a stale entry can never be re-written on a later tick.
+        detail = self.risk._last_cliff_detail.pop(strategy.id, None)
+        if detail is None:
+            return  # not a maxDD-cliff tick — nothing to record.
+
+        from sqlalchemy import text
+
+        insert_query = text(
+            """
+            INSERT INTO blowout_events
+                (strategy_id, winner_id, sim_account_id, firm, reason,
+                 cliff_pnl, max_drawdown_threshold)
+            VALUES
+                (:strategy_id, CAST(:winner_id AS UUID), :sim_account_id, :firm,
+                 :reason, :cliff_pnl, :max_drawdown_threshold)
+            """
+        )
+        params = {
+            "strategy_id": strategy.id,
+            "winner_id": strategy.winner_id,
+            "sim_account_id": strategy.sim_account_id,
+            "firm": strategy.real_firm,
+            "reason": detail["reason"],
+            "cliff_pnl": detail["cliff_pnl"],
+            "max_drawdown_threshold": detail["max_drawdown_threshold"],
+        }
+        try:
+            with get_db() as db:
+                db.execute(insert_query, params)
+            log.warning(
+                "blowout_event_recorded: strategy_id=%d winner_id=%s firm=%s "
+                "reason=%s cliff_pnl=%s max_drawdown_threshold=%s",
+                strategy.id, strategy.winner_id, strategy.real_firm,
+                detail["reason"], detail["cliff_pnl"],
+                detail["max_drawdown_threshold"],
+            )
+        except Exception as exc:  # noqa: BLE001 — never crash the trading loop on an audit write
+            log.error(
+                "🚨 blowout_event_write_failed: strategy_id=%d winner_id=%s "
+                "reason=%s error=%s — durable cliff record NOT persisted; the "
+                "FindStrategy recent-blowout filter may miss this winner. Trading "
+                "loop unaffected (entry already blocked by can_trade).",
+                strategy.id, strategy.winner_id, detail["reason"], str(exc),
+            )
+
     async def _take_eval_profit(
         self,
         strategy: LiveStrategy,
@@ -9045,6 +9116,19 @@ class StrategyExecutor:
                     if not can_trade:
                         _dbg_risk_blocked += 1
                         _dbg_risk_reasons[strategy.id] = reason
+                        # #624: if THIS tick's gate evaluation just emergency-disabled
+                        # the seat on the max_drawdown breaker, it stamped
+                        # risk._last_cliff_detail ATOMICALLY at the disable site. Write
+                        # a durable, immutable blowout_events row driven off that stamp
+                        # — NOT off `reason` — because an earlier-firing gate
+                        # (daily_loss_limit / max_positions) returns its own reason and
+                        # would mask a reason-string match (Forge #624). The stamp is
+                        # the authoritative cliff signal and is present only on the
+                        # disabling tick. _maybe_record_blowout_event self-gates: it is
+                        # a cheap no-op when no stamp is present. The full LiveStrategy
+                        # context (winner_id, sim_account_id, real_firm) is in scope
+                        # here for the consumer (FindStrategy recent-blowout, dora-cc#211).
+                        await self._maybe_record_blowout_event(strategy)
                         continue
 
                     # Failure pause: skip if strategy has 3+ consecutive failures

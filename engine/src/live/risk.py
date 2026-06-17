@@ -20,6 +20,14 @@ from typing import Optional
 
 log = logging.getLogger(__name__)
 
+# #624: the reason can_trade returns when the max_drawdown circuit breaker
+# emergency-disables a seat. Shared constant so the two breaker return sites and
+# any consumer cannot drift apart. NOTE: the executor's blowout-event producer
+# does NOT match this string — it drives off the authoritative _last_cliff_detail
+# stamp (set atomically at the disable site) so an earlier-firing gate can never
+# mask the durable record. The string remains for operator-facing _dbg_risk_reasons.
+MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
+
 
 def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
     """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
@@ -124,6 +132,19 @@ class RiskManager:
         self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
         self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
         self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
+        # #624: per-strategy detail of the LAST max_drawdown cliff, stamped
+        # ATOMICALLY with disable_strategy() at the exact breaker site (real vs
+        # in-memory path) so the executor can write a durable blowout_events row
+        # with the authoritative reason / cliff_pnl / max_drawdown_threshold WITHOUT
+        # plumbing winner_id/sim_account_id into the hot can_trade signature.
+        # consume-once: the executor POPs this whenever it is present (driven off
+        # this stamp, NOT off the returned reason string — so an earlier-firing gate
+        # like daily_loss_limit can never mask the durable record). It is present
+        # ONLY on the single tick a maxDD branch runs (every later tick
+        # short-circuits to "emergency_disabled" at the top of can_trade before
+        # re-stamping), so the row is written exactly once per cliff episode. A
+        # stale, un-consumed entry is simply overwritten on the next genuine cliff.
+        self._last_cliff_detail: dict[int, dict] = {}  # strategy_id -> {reason, cliff_pnl, max_drawdown_threshold}
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
         # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
@@ -260,6 +281,16 @@ class RiskManager:
         if max_positions is not None and abs(current_position) >= max_positions:
             return False, "max_positions"
 
+        # #624/#387: the near-floor soft-block is DEFERRED, not returned inline,
+        # so the max_drawdown breaker below runs FIRST. A real seat that has ALSO
+        # breached its max_drawdown must emergency-disable (and stamp the durable
+        # blowout_events cliff) rather than be soft-blocked forever by the
+        # non-latching floor gate (Forge #624 — permanent mask). We set this flag
+        # here and honor it only AFTER the breaker chain. The floor gate is
+        # LIVE-ONLY (skipped in faithful mode), so this flag is never set in the
+        # production faithful executor → behavior there is byte-identical.
+        deferred_floor_block = False
+
         # #387: Real-balance drawdown gate (ADDITIVE, FAIL-OPEN).
         # Blocks NEW entries when the linked prop-firm account's live balance is
         # closer to its firm trailing-drawdown floor than a safety buffer ×
@@ -312,7 +343,9 @@ class RiskManager:
                             worst_case,
                             required,
                         )
-                        return False, "real_account_near_drawdown_floor"
+                        # #624/#387: DEFER (do not return) — let the max_drawdown
+                        # breaker below run first so a breached seat disables+records.
+                        deferred_floor_block = True
         except Exception as exc:  # noqa: BLE001 — fail-open by design
             log.warning(
                 "real_balance_gate_error: strategy_id=%d firm=%s — "
@@ -409,8 +442,15 @@ class RiskManager:
                     "max_drawdown_hit_disabling_real: strategy_id=%d real_dd=%.2f current_balance=%.2f high_water_mark=%.2f stale=%s breaker_value=%.2f max_drawdown=%s",
                     strategy_id, real_dd, float(current_balance), float(high_water_mark), bool(real_balance_stale), breaker_value, -max_drawdown,
                 )
+                # #624: stash the authoritative cliff detail for the executor's
+                # durable blowout_events write (real-account drawdown path).
+                self._last_cliff_detail[strategy_id] = {
+                    "reason": "max_drawdown_hit_disabling_real",
+                    "cliff_pnl": float(breaker_value),
+                    "max_drawdown_threshold": float(max_drawdown),
+                }
                 self.disable_strategy(strategy_id)
-                return False, "max_drawdown_circuit_breaker"
+                return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
         elif has_real_account:
             # #550 / #550b: a real (funded/eval) seat whose in-memory real-balance is
             # NOT yet populated (current_balance / high_water_mark are None — or,
@@ -481,8 +521,24 @@ class RiskManager:
                 effective_total,
                 -max_drawdown,
             )
+            # #624: stash the authoritative cliff detail for the executor's durable
+            # blowout_events write (in-memory effective_total path).
+            self._last_cliff_detail[strategy_id] = {
+                "reason": "max_drawdown_hit_disabling",
+                "cliff_pnl": float(effective_total),
+                "max_drawdown_threshold": float(max_drawdown),
+            }
             self.disable_strategy(strategy_id)
-            return False, "max_drawdown_circuit_breaker"
+            return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
+
+        # #624/#387: the max_drawdown breaker above did NOT trip (no breach) — now
+        # honor a deferred near-floor soft-block. Reaching here means the seat is
+        # near its trailing floor but has not breached max_drawdown, so the softer
+        # new-entry block is the correct outcome (identical to the original
+        # behavior for the non-breached case). A breached seat already returned
+        # (and recorded) above; faithful mode never sets the flag.
+        if deferred_floor_block:
+            return False, "real_account_near_drawdown_floor"
 
         # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
         # not model; skipped in backtest-faithful mode).
