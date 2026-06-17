@@ -10,7 +10,7 @@ import — the graduated sibling-pollution defense (drop ONLY what we import,
 never a blanket ``src.*``/pandas/numpy wipe that would break a polluter's stubs).
 """
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, time
 
 # Surgically evict only the two modules THIS test imports (+ their submodules),
 # so a polluting sibling's MagicMock of them does not poison the real import.
@@ -22,9 +22,17 @@ for _m in list(sys.modules):
 
 from src.live.executor import (  # noqa: E402
     _basis_drift_boundary_risk,
+    _basis_drift_throttle_open,
     BASIS_DRIFT_ALERT_MIN_DOLLARS,
 )
-from src.live.session import RTH  # noqa: E402
+from src.live.session import RTH, SessionConfig  # noqa: E402
+
+# A cross-midnight (wrap) overnight session like ASIA (19:00 -> 04:00 ET).
+ASIA = SessionConfig(
+    start_time=time(19, 0),
+    end_time=time(4, 0),
+    trading_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri"],
+)
 
 # Gold full-size: ~25pt basis * $100/pt = $2500/contract >> threshold.
 GC_POINT_VALUE = 100.0
@@ -102,3 +110,42 @@ def test_threshold_boundary_value():
     at = BASIS_DRIFT_ALERT_MIN_DOLLARS
     assert _basis_drift_boundary_risk(at, 0.0, 1.0, opened, RTH, now) is True
     assert _basis_drift_boundary_risk(at - 0.01, 0.0, 1.0, opened, RTH, now) is False
+
+
+# --- Forge MEDIUM: overnight/wrap session must not false-trip signal (a) ---
+
+def test_overnight_intraday_hold_across_midnight_does_not_trip():
+    """An ASIA position opened 19:00 ET and still open at 02:00 ET (across
+    midnight ET, but the SAME session, still active) must NOT page — the raw-ET
+    -date signal (a) used to false-trip this; session_date keys it correctly."""
+    opened = datetime(2026, 6, 16, 23, 0, tzinfo=timezone.utc)  # 19:00 ET 06-16 (ASIA open)
+    now = datetime(2026, 6, 17, 6, 0, tzinfo=timezone.utc)      # 02:00 ET 06-17 (ASIA active)
+    assert _basis_drift_boundary_risk(GOLD_V0, GOLD_AVG, GC_POINT_VALUE, opened, ASIA, now) is False
+
+
+def test_overnight_position_past_close_trips():
+    """An ASIA position held past its 04:00 ET close (08:00 ET) DID survive a
+    boundary and must page — via signal (b), session inactive."""
+    opened = datetime(2026, 6, 16, 23, 0, tzinfo=timezone.utc)  # 19:00 ET 06-16
+    now = datetime(2026, 6, 17, 12, 0, tzinfo=timezone.utc)     # 08:00 ET 06-17 (ASIA closed)
+    assert _basis_drift_boundary_risk(GOLD_V0, GOLD_AVG, GC_POINT_VALUE, opened, ASIA, now) is True
+
+
+# --- Forge HIGH / pr-test MEDIUM: throttle first-fire must not depend on
+#     time.monotonic()'s undefined epoch ---
+
+def test_throttle_first_alert_always_fires_even_with_small_monotonic():
+    """Regression for the boot-clock fail-open: with no prior alert (None) the
+    gate opens regardless of now_monotonic — even a tiny value (process started
+    < cooldown ago, e.g. seconds after a #643/#649 overnight auto-restart)."""
+    assert _basis_drift_throttle_open(None, 5.0) is True       # boot-clock < 3600
+    assert _basis_drift_throttle_open(None, 0.0) is True
+    assert _basis_drift_throttle_open(None, 10_000.0) is True
+
+
+def test_throttle_suppresses_within_cooldown_and_reopens_after():
+    last = 1000.0
+    assert _basis_drift_throttle_open(last, 1000.0 + 1800) is False   # 30 min < 1 hr
+    assert _basis_drift_throttle_open(last, 1000.0 + 3599) is False   # just under
+    assert _basis_drift_throttle_open(last, 1000.0 + 3600) is True    # exactly at cooldown
+    assert _basis_drift_throttle_open(last, 1000.0 + 7200) is True    # well past

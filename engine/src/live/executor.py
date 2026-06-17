@@ -28,6 +28,7 @@ from src.live.session import (
     SessionConfig,
     get_session_config,
     in_cme_maintenance_halt,
+    session_date,
 )
 from src.config import MINI_INSTRUMENT_MAP
 from src.tradovate.ibkr_feed import IBKRFeed
@@ -318,14 +319,23 @@ def _basis_drift_boundary_risk(
 
     Pure + side-effect-free so it is unit-testable without the executor. Two
     independent boundary signals (either trips):
-      (a) ``opened_at`` is on a prior ET calendar day (multi-day hold), or
+      (a) ``opened_at`` and now fall on different SESSION trading days — keyed by
+          the shared wrap-aware ``session_date`` (#629), NOT a raw ET calendar
+          date, so an intraday hold across midnight ET in an overnight/wrap
+          session (ASIA/GLOBEX) does not false-trip; only a real session-day
+          change does.
       (b) the position's ``session`` is known and currently INACTIVE — it
           survived the session-close force-flatten.
-    Gated by a material per-contract entry basis so ~0-basis instruments
+    Gated by a material per-contract ENTRY basis so ~0-basis instruments
     (ES/NQ) never fire. NULL/garbage inputs fail closed (return False).
 
     ``opened_at`` from ``live_positions`` is a tz-NAIVE column storing UTC
     (#473 trap), so a naive datetime is treated as UTC before the ET conversion.
+
+    Note: the floor gates on the ENTRY basis, so a gold fill booked in the same
+    frame as the ``.v.0`` mark (basis ~0 at entry) whose basis only drifts later
+    would not trip — acceptable for an observe-only tripwire; the real fix for
+    that case is #472 options 1/2 (a live traded-contract feed).
     """
     if entry_v0_mark is None or avg_entry_price is None or opened_at is None:
         return False
@@ -339,20 +349,37 @@ def _basis_drift_boundary_risk(
     now = now_utc or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    now_et = now.astimezone(ET)
 
     oa = opened_at
     if oa.tzinfo is None:                       # #473: naive DB timestamp is UTC
         oa = oa.replace(tzinfo=timezone.utc)
-    oa_et = oa.astimezone(ET)
 
-    # (a) multi ET-day hold.
-    if oa_et.date() != now_et.date():
+    # (a) multi session-day hold — wrap-aware so overnight sessions don't false-trip.
+    if session_date(oa, session) != session_date(now, session):
         return True
     # (b) session known and inactive while the position is still open.
-    if session is not None and not session.is_active(now_et):
+    if session is not None and not session.is_active(now):
         return True
     return False
+
+
+def _basis_drift_throttle_open(
+    last_alert_monotonic: Optional[float],
+    now_monotonic: float,
+    cooldown_s: float = 3600.0,
+) -> bool:
+    """#472: True when a basis-drift alert may fire — never alerted before
+    (``last_alert_monotonic is None``) or the cooldown has elapsed.
+
+    The 'never' sentinel is None, NOT 0.0: ``time.monotonic()``'s epoch is
+    undefined (Linux = seconds since boot), so a 0.0 seed would suppress the
+    FIRST alert during the process's first ``cooldown_s`` of uptime — a real
+    producer fail-open, acute because ralph-live auto-restarts overnight
+    (#643/#649) exactly when a gold position is most likely surviving a boundary.
+    """
+    if last_alert_monotonic is None:
+        return True
+    return (now_monotonic - last_alert_monotonic) >= cooldown_s
 
 
 # Issue #658 (Component 3 of #653): NT stop-through-market SL rejection.
@@ -6204,15 +6231,24 @@ class StrategyExecutor:
             # real loss. Alert (throttled, best-effort) so the operator reconciles.
             # Observe-only: never mutates P&L, never blocks the price loop.
             try:
-                if entry_v0 is not None and _basis_drift_boundary_risk(
-                    entry_v0,
-                    pos.avg_entry_price,
-                    strategy.point_value,
-                    getattr(pos, "opened_at", None),
-                    strategy.session,
+                # Guard on `> 0` to match the #461 P&L branch above — an
+                # entry_v0 of 0 uses the FALLBACK (avg_entry_price) frame, so the
+                # constant-basis assumption is not in effect and must not page.
+                if (
+                    entry_v0 is not None
+                    and float(entry_v0) > 0
+                    and _basis_drift_boundary_risk(
+                        entry_v0,
+                        pos.avg_entry_price,
+                        strategy.point_value,
+                        getattr(pos, "opened_at", None),
+                        strategy.session,
+                    )
                 ):
                     _now_m = _time_mod.monotonic()
-                    if _now_m - self._basis_drift_last_alert.get(pos.id, 0.0) >= 3600:
+                    if _basis_drift_throttle_open(
+                        self._basis_drift_last_alert.get(pos.id), _now_m
+                    ):
                         self._basis_drift_last_alert[pos.id] = _now_m
                         _basis_pts = abs(float(entry_v0) - float(pos.avg_entry_price))
                         log.warning(
@@ -6228,7 +6264,17 @@ class StrategyExecutor:
                         self._basis_drift_tasks.add(_t)
                         _t.add_done_callback(self._basis_drift_tasks.discard)
             except Exception as _e:  # noqa: BLE001 — observability tripwire never breaks the loop
-                log.debug("basis_drift_guard_error: position_id=%s error=%s", pos.id, str(_e))
+                # log.warning (not debug): a guard malfunction on a real boundary
+                # event would otherwise be invisible below the default threshold.
+                log.warning("basis_drift_guard_error: position_id=%s error=%s", pos.id, str(_e))
+
+        # #472: bound the basis-drift throttle map to currently-open positions so
+        # it cannot grow unbounded over the long-lived executor process (a closed
+        # position drops out of open_positions and its throttle key is pruned).
+        _open_ids = {p.id for p in open_positions}
+        self._basis_drift_last_alert = {
+            k: v for k, v in self._basis_drift_last_alert.items() if k in _open_ids
+        }
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
         """V4.1.15 + #654: Dual-path fill detection after a CrossTrade bracket send.
