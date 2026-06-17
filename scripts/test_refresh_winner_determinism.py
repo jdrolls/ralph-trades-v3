@@ -627,8 +627,12 @@ def test_bulk_worker_error_defers_per_winner_not_propagates():
     assert targets, "no raise-capable per-winner calls found in worker — test is vacuous"
 
     def _has_try_ancestor(target: ast.AST) -> bool:
+        # Guarded == inside a try BODY (not its except/else/finally — a call living in a
+        # handler is NOT protected by that try). Forge re-verify LOW: walking the whole
+        # Try node would count a handler-resident call as guarded.
         return any(
-            isinstance(node, ast.Try) and any(c is target for c in ast.walk(node))
+            isinstance(node, ast.Try)
+            and any(c is target for stmt in node.body for c in ast.walk(stmt))
             for node in ast.walk(tree)
         )
 
