@@ -121,6 +121,19 @@ def install_import_shims() -> None:
     apex.ApexPhaseSimulator = ApexPhaseSimulator
     sys.modules["src.core.apex"] = apex
 
+    # refresh_winner_scores.py imports `from src.live.session import get_session_config`
+    # at MODULE LOAD (used only inside run_backtest_on_window, which every test
+    # monkeypatches), so the shim only needs the symbol to EXIST for the import to
+    # succeed. Without these two modules the whole module import raises
+    # ModuleNotFoundError and every import_refresh_module() test fails (#617).
+    live = types.ModuleType("src.live")
+    live.__path__ = []
+    sys.modules["src.live"] = live
+
+    session = types.ModuleType("src.live.session")
+    session.get_session_config = lambda *a, **k: None
+    sys.modules["src.live.session"] = session
+
 
 def import_refresh_module():
     install_import_shims()
@@ -525,3 +538,82 @@ def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
     # Each winner persisted inside a SAVEPOINT (Forge MED-1 transaction-poison guard).
     assert "begin_nested" in calls, \
         "persist loop must wrap each winner in db.begin_nested() (SAVEPOINT)"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #614 fork-pool hardening (#617) — fix 2: inline-fallback error-defer cap.
+#
+# #614 fix 1 (null the executor after a break so later chunks go serial) is N/A for
+# refresh_winner_scores: it submits ALL winners in a SINGLE batch under one
+# `with ProcessPoolExecutor` block (no chunk loop reusing a dead executor). Fix 2 —
+# the inline fallback attempts each winner EXACTLY ONCE and error-defers a winner
+# whose inline recompute RAISES (a deterministic native crash/OOM surfacing in the
+# parent), instead of propagating and taking the whole run down — is the applicable
+# property and is locked below.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_inline_fallback_caps_at_one_retry_and_error_defers(monkeypatch):
+    """#614 fix 2: after the pool dies, a winner whose INLINE recompute raises is
+    error-deferred (`inline-fallback:` error) — attempted exactly ONCE, never re-raised
+    (a deterministic crash in the parent would otherwise abort every remaining winner)."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+
+    real_compute = refresh.compute_winner_scores
+    inline_calls: dict[str, int] = {}
+
+    def flaky_compute(winner, trigger, run_ts):
+        wid = str(winner["id"])
+        inline_calls[wid] = inline_calls.get(wid, 0) + 1
+        if wid == "winner-003":
+            raise RuntimeError("deterministic inline crash")
+        return real_compute(winner, trigger, run_ts)
+
+    monkeypatch.setattr(refresh, "compute_winner_scores", flaky_compute)
+    # Pool dies on every future → ALL winners take the inline path (BrokenPoolExecutor.submit
+    # never calls the fn, so inline_calls counts ONLY the inline recompute attempts).
+    monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
+
+    winners = synthetic_winners()
+    results = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
+
+    assert len(results) == len(winners)
+    assert all(r is not None for r in results)  # no silent drop
+    # winner-003 raised inline → error-deferred (NOT propagated), feeds the alarm.
+    assert results[2]["error"] == "inline-fallback: deterministic inline crash"
+    # Exactly ONE inline attempt for the crashing winner — the cap (no retry storm).
+    assert inline_calls["winner-003"] == 1
+    # Siblings still compute: winner-001 clean, winner-002 is the clean compute-error path.
+    assert results[0].get("error") is None
+    assert results[1].get("error") == "fresh: synthetic failure"
+
+
+def test_bulk_worker_error_defers_per_winner_not_propagates():
+    """#614 fix 2 (bulk analog, #617): bulk_refresh_winners uses mp.Pool.map (one task
+    per worker), NOT a ProcessPoolExecutor with inline recompute — so fix 1 (null the
+    executor after a break) is N/A. Fix 2's property must hold: a deterministic per-winner
+    crash is ERROR-DEFERRED inside the worker and never escapes pool.map to abort the run.
+    Assert the worker error-defers (errors += 1 → continue) and that the backtest .run()
+    call is inside a try (a bare call would crash the worker → pool.map would re-raise)."""
+    worker_src = _worker_fn_source()
+    assert 'summary["errors"] += 1' in worker_src  # per-winner failure is counted...
+    assert "continue" in worker_src                # ...and skipped, not raised
+    assert "return summary" in worker_src          # worker returns rather than propagating
+
+    tree = ast.parse(worker_src)
+    bt_run_calls = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "run"
+    ]
+    assert bt_run_calls, "no backtest .run() call found in worker — test is vacuous"
+
+    def _has_try_ancestor(target: ast.AST) -> bool:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Try) and any(c is target for c in ast.walk(node)):
+                return True
+        return False
+
+    assert all(_has_try_ancestor(c) for c in bt_run_calls), \
+        "a backtest .run() is not inside a try — a winner crash would propagate out of pool.map"

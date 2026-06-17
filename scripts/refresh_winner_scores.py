@@ -573,12 +573,23 @@ def compute_all_winner_scores(
     except BrokenProcessPool:
         pass  # fall through to inline recompute of anything unfinished
 
-    # No silent drop: any winner the pool did not finish is recomputed inline.
+    # No silent drop: any winner the pool did not finish is recomputed inline (ONE retry).
+    #
+    # #614 fix 1 (null the executor after a break so LATER CHUNKS take the serial path) is
+    # N/A for this scorer: unlike edge_validate / execution_verify / session_grid_score —
+    # which keep ONE executor in main() and reuse it across chunks — this scorer submits ALL
+    # winners in a SINGLE batch inside one `with ProcessPoolExecutor` block that is torn down
+    # per run (the #533/#531 "compute everything before the persist transaction opens" design).
+    # There is no chunk loop reusing a dead executor, so there is no per-chunk re-warn / silent
+    # multi-chunk degrade to guard against — the `with` block already shuts the pool down once.
     for i, w in enumerate(winners):
         if results[i] is None:
             try:
                 results[i] = compute_winner_scores(w, trigger, run_ts)
             except Exception as e:
+                # ONE inline retry only (#614 fix 2): a deterministic native crash/OOM
+                # surfacing inline must NOT propagate and take down the whole run — error-defer
+                # this winner (error-bearing result feeds the alarm) instead of re-raising.
                 results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
 
     assert all(r is not None for r in results), "compute_all_winner_scores: result gap"

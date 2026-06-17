@@ -596,6 +596,19 @@ def main():
         )
 
     # Spawn pool
+    #
+    # #614 fork-pool hardening mapping (this scorer uses a DIFFERENT parallel architecture
+    # than edge_validate / execution_verify / session_grid_score, so the two LOWs map as):
+    #   • Fix 1 (null the executor after a break → later chunks serial) is N/A: there is no
+    #     ProcessPoolExecutor and no chunk loop here — a single `pool.map` dispatches one task
+    #     per worker (instrument-affinity bin-packing), so there is no dead executor to reuse
+    #     across later chunks.
+    #   • Fix 2 (cap the inline fallback → error-defer, never propagate a deterministic crash)
+    #     is ALREADY satisfied: each fork worker (_worker_process_instruments) owns its winners
+    #     and wraps every per-winner step (strategy load, data load, backtest, persist/commit)
+    #     in try/except → `summary["errors"] += 1; continue`. A single winner's deterministic
+    #     crash is error-deferred inside the worker, never re-raised out of pool.map to abort
+    #     the whole run. (Locked by test_bulk_worker_error_defers_per_winner_not_propagates.)
     print(f"\nSpawning {len(tasks)} workers...")
     sys.stdout.flush()
 
