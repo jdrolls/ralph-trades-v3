@@ -21,8 +21,20 @@ sibling-pollution gotcha).
 import logging
 import sys
 from contextlib import contextmanager
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+
+def _firm_config_stub(trailing_drawdown=2500.0):
+    """Inject a stub src.core.firm_configs into sys.modules so the #387 floor gate's
+    `from src.core.firm_configs import get_firm_config` resolves WITHOUT importing
+    the real module (which pulls numpy/pandas — MagicMocks under sibling pollution,
+    breaking the import). Pollution-immune by construction."""
+    stub = ModuleType("src.core.firm_configs")
+    stub.get_firm_config = lambda firm, size: SimpleNamespace(
+        trailing_drawdown=trailing_drawdown
+    )
+    return patch.dict(sys.modules, {"src.core.firm_configs": stub})
 
 import pytest
 
@@ -198,6 +210,48 @@ class TestCliffDetailCapture:
         d = rm._last_cliff_detail[21]
         assert d["reason"] == "max_drawdown_hit_disabling"
         assert d["cliff_pnl"] == -2500.0
+
+    def test_near_floor_AND_breached_disables_not_floor_blocks(self):
+        """Forge #624 (re-verify): the #387 near-floor gate is now DEFERRED past
+        the maxDD breaker. A non-faithful real seat that is BOTH near its trailing
+        floor AND has breached max_drawdown must emergency-disable (and stamp the
+        cliff) — NOT be permanently soft-blocked by the floor gate. real_dd=-4000
+        (<= -2000 breached); floor distance -1500 < required 1000 → #387 would
+        have fired first under the old order."""
+        rm = RiskManager()
+        rm._backtest_faithful = False  # #387 floor gate is LIVE-ONLY
+        with _firm_config_stub():
+            ok, reason = rm.can_trade(
+                strategy_id=55, current_position=0, daily_pnl=0.0, total_pnl=0.0,
+                max_positions=None, daily_loss_limit=500.0, max_drawdown=2000.0,
+                current_balance=46000.0, high_water_mark=50000.0,  # real_dd = -4000
+                account_size=50000.0, firm="Apex", real_balance_stale=False,
+                has_real_account=True,
+            )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"   # NOT real_account_near_drawdown_floor
+        d = rm._last_cliff_detail[55]
+        assert d["reason"] == "max_drawdown_hit_disabling_real"
+        assert d["cliff_pnl"] == -4000.0
+
+    def test_near_floor_NOT_breached_still_floor_blocks_no_stamp(self):
+        """The deferral must NOT change the non-breached case: a near-floor seat
+        that has NOT breached maxDD still returns the floor block and stamps
+        nothing (byte-identical to the original behavior). real_dd=-1900 (> -2000,
+        not breached); floor distance 600 < required 1000 → #387 fires."""
+        rm = RiskManager()
+        rm._backtest_faithful = False
+        with _firm_config_stub():
+            ok, reason = rm.can_trade(
+                strategy_id=56, current_position=0, daily_pnl=0.0, total_pnl=0.0,
+                max_positions=None, daily_loss_limit=500.0, max_drawdown=2000.0,
+                current_balance=48100.0, high_water_mark=50000.0,  # real_dd = -1900
+                account_size=50000.0, firm="Apex", real_balance_stale=False,
+                has_real_account=True,
+            )
+        assert ok is False
+        assert reason == "real_account_near_drawdown_floor"
+        assert 56 not in rm._last_cliff_detail   # no cliff → no stamp
 
 
 # ===========================================================================

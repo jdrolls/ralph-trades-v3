@@ -281,6 +281,16 @@ class RiskManager:
         if max_positions is not None and abs(current_position) >= max_positions:
             return False, "max_positions"
 
+        # #624/#387: the near-floor soft-block is DEFERRED, not returned inline,
+        # so the max_drawdown breaker below runs FIRST. A real seat that has ALSO
+        # breached its max_drawdown must emergency-disable (and stamp the durable
+        # blowout_events cliff) rather than be soft-blocked forever by the
+        # non-latching floor gate (Forge #624 — permanent mask). We set this flag
+        # here and honor it only AFTER the breaker chain. The floor gate is
+        # LIVE-ONLY (skipped in faithful mode), so this flag is never set in the
+        # production faithful executor → behavior there is byte-identical.
+        deferred_floor_block = False
+
         # #387: Real-balance drawdown gate (ADDITIVE, FAIL-OPEN).
         # Blocks NEW entries when the linked prop-firm account's live balance is
         # closer to its firm trailing-drawdown floor than a safety buffer ×
@@ -333,7 +343,9 @@ class RiskManager:
                             worst_case,
                             required,
                         )
-                        return False, "real_account_near_drawdown_floor"
+                        # #624/#387: DEFER (do not return) — let the max_drawdown
+                        # breaker below run first so a breached seat disables+records.
+                        deferred_floor_block = True
         except Exception as exc:  # noqa: BLE001 — fail-open by design
             log.warning(
                 "real_balance_gate_error: strategy_id=%d firm=%s — "
@@ -518,6 +530,15 @@ class RiskManager:
             }
             self.disable_strategy(strategy_id)
             return False, MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON
+
+        # #624/#387: the max_drawdown breaker above did NOT trip (no breach) — now
+        # honor a deferred near-floor soft-block. Reaching here means the seat is
+        # near its trailing floor but has not breached max_drawdown, so the softer
+        # new-entry block is the correct outcome (identical to the original
+        # behavior for the non-breached case). A breached seat already returned
+        # (and recorded) above; faithful mode never sets the flag.
+        if deferred_floor_block:
+            return False, "real_account_near_drawdown_floor"
 
         # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
         # not model; skipped in backtest-faithful mode).
