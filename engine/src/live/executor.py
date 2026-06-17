@@ -292,6 +292,69 @@ def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     return not name.startswith(_FWD_TEST_PREFIX)
 
 
+# #472: the #461 basis-correct unrealized-P&L fix marks both legs in the `.v.0`
+# frame on the assumption that the `.v.0`-vs-traded-contract basis (contango /
+# roll spread) is CONSTANT over the hold. That holds intraday (Ralph's only
+# regime today), but across a session boundary or a contract roll the basis
+# drifts — so `(current_v0 - entry_v0)` diverges from the true traded-contract
+# delta and can UNDER-report a real loss (the inverse-phantom risk). This is the
+# minimum per-contract entry basis, in dollars, above which an instrument counts
+# as a `.v.0`-offset instrument (gold/metals: ~25pt × point_value) for which that
+# drift is material. ES/NQ have ~0 basis and never trip the boundary alert.
+BASIS_DRIFT_ALERT_MIN_DOLLARS = 100.0
+
+
+def _basis_drift_boundary_risk(
+    entry_v0_mark: Optional[float],
+    avg_entry_price: Optional[float],
+    point_value: float,
+    opened_at: Optional[datetime],
+    session: Optional["SessionConfig"],
+    now_utc: Optional[datetime] = None,
+) -> bool:
+    """#472: True when an OPEN `.v.0`-offset position (material entry basis) has
+    survived a session boundary, so the #461 constant-basis assumption no longer
+    holds and the breaker may under-report a real loss.
+
+    Pure + side-effect-free so it is unit-testable without the executor. Two
+    independent boundary signals (either trips):
+      (a) ``opened_at`` is on a prior ET calendar day (multi-day hold), or
+      (b) the position's ``session`` is known and currently INACTIVE — it
+          survived the session-close force-flatten.
+    Gated by a material per-contract entry basis so ~0-basis instruments
+    (ES/NQ) never fire. NULL/garbage inputs fail closed (return False).
+
+    ``opened_at`` from ``live_positions`` is a tz-NAIVE column storing UTC
+    (#473 trap), so a naive datetime is treated as UTC before the ET conversion.
+    """
+    if entry_v0_mark is None or avg_entry_price is None or opened_at is None:
+        return False
+    try:
+        basis_dollars = abs(float(entry_v0_mark) - float(avg_entry_price)) * float(point_value)
+    except (TypeError, ValueError):
+        return False
+    if basis_dollars < BASIS_DRIFT_ALERT_MIN_DOLLARS:
+        return False
+
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now_et = now.astimezone(ET)
+
+    oa = opened_at
+    if oa.tzinfo is None:                       # #473: naive DB timestamp is UTC
+        oa = oa.replace(tzinfo=timezone.utc)
+    oa_et = oa.astimezone(ET)
+
+    # (a) multi ET-day hold.
+    if oa_et.date() != now_et.date():
+        return True
+    # (b) session known and inactive while the position is still open.
+    if session is not None and not session.is_active(now_et):
+        return True
+    return False
+
+
 # Issue #658 (Component 3 of #653): NT stop-through-market SL rejection.
 # When the market moves through the intended stop price during the ~3.5s
 # entry round-trip, NT rejects the SL leg with one of these two messages.
@@ -618,6 +681,11 @@ class StrategyExecutor:
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
         self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
+        # #472: throttle (position id -> monotonic ts) + strong-ref task set for
+        # the gold basis-drift boundary-survival alert fired from
+        # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
+        self._basis_drift_last_alert: dict[int, float] = {}
+        self._basis_drift_tasks: set["asyncio.Task[None]"] = set()
         # #516: strategies for which the real-time eval-take has already fired
         # this process. Blocks re-flatten / double-mark on the next tick before
         # the 60s hot-reload drops the now-disabled row.
@@ -2725,6 +2793,50 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
+
+    async def _notify_basis_drift_boundary(
+        self,
+        strategy: LiveStrategy,
+        pos,
+        basis_pts: float,
+    ) -> None:
+        """#472: Telegram alert when a material-basis (.v.0-offset, e.g. gold)
+        position survives a session boundary, so the #461 constant-basis
+        unrealized-P&L assumption no longer holds and the drawdown breaker may
+        UNDER-report a real loss. Best-effort — the log.warning at the call site
+        is the durable record; this is the operator page."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=basis_drift_boundary strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        msg = (
+            "⚠️ <b>Ralph Basis-Drift Risk — gold position survived a session boundary</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Instrument: {strategy.instrument_id}\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Entry basis: ~{basis_pts:.1f} pts\n"
+            f"Opened: {getattr(pos, 'opened_at', None)}\n\n"
+            "The #461 basis-correct unrealized P&L assumes a constant .v.0-vs-traded "
+            "basis, which only holds intraday. This position has crossed a session "
+            "boundary, so the drawdown breaker may UNDER-report a real loss. "
+            "Reconcile the position against the real traded-contract mark."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_basis_drift_boundary_alert_failed: %s", str(e))
 
     async def _notify_reconcile_mismatch(
         self,
@@ -6021,7 +6133,7 @@ class StrategyExecutor:
             open_positions = db.execute(
                 text("""
                     SELECT lp.id, lp.live_strategy_id, lp.quantity, lp.avg_entry_price,
-                           lp.contract_symbol, lp.entry_v0_mark
+                           lp.contract_symbol, lp.entry_v0_mark, lp.opened_at
                     FROM live_positions lp
                     WHERE lp.closed_at IS NULL
                 """)
@@ -6057,6 +6169,14 @@ class StrategyExecutor:
                 # frame). Marking BOTH legs in the .v.0 frame makes the constant
                 # contract-vs-continuous basis cancel, so a gold position no longer
                 # shows a phantom ~25pt loss the instant it opens.
+                # #472 (documented limitation): this assumes the basis is CONSTANT
+                # over the hold. True intraday; across a session boundary / roll the
+                # basis drifts and this can UNDER-report a real loss. The boundary
+                # tripwire below alerts if a material-basis position ever survives a
+                # session boundary so the operator reconciles before the breaker
+                # reads a too-rosy number. Fixing the drift itself (re-snapshot the
+                # basis, or mark vs the resolved front month) is deferred — it needs
+                # a live traded-contract feed (#472 options 1/2).
                 unrealized_pnl = (
                     (current_price - float(entry_v0)) * quantity * strategy.point_value
                 )
@@ -6077,6 +6197,38 @@ class StrategyExecutor:
                     {"id": pos.id, "cprice": current_price, "upnl": round(unrealized_pnl, 2)},
                 )
             strategy.unrealized_pnl += round(unrealized_pnl, 2)  # V4.1.14: accumulate for risk check
+
+            # #472: tripwire — a material-basis (.v.0-offset, e.g. gold) position
+            # that survived a session boundary breaks the #461 constant-basis
+            # assumption above; (current_v0 - entry_v0) can now under-report a
+            # real loss. Alert (throttled, best-effort) so the operator reconciles.
+            # Observe-only: never mutates P&L, never blocks the price loop.
+            try:
+                if entry_v0 is not None and _basis_drift_boundary_risk(
+                    entry_v0,
+                    pos.avg_entry_price,
+                    strategy.point_value,
+                    getattr(pos, "opened_at", None),
+                    strategy.session,
+                ):
+                    _now_m = _time_mod.monotonic()
+                    if _now_m - self._basis_drift_last_alert.get(pos.id, 0.0) >= 3600:
+                        self._basis_drift_last_alert[pos.id] = _now_m
+                        _basis_pts = abs(float(entry_v0) - float(pos.avg_entry_price))
+                        log.warning(
+                            "basis_drift_boundary_survival: position_id=%s strategy_id=%s "
+                            "instrument=%s basis_pts=%.2f opened_at=%s — #461 constant-basis "
+                            "unrealized P&L may UNDER-report a real loss; reconcile.",
+                            pos.id, strategy.id, strategy.instrument_id,
+                            _basis_pts, getattr(pos, "opened_at", None),
+                        )
+                        _t = asyncio.ensure_future(
+                            self._notify_basis_drift_boundary(strategy, pos, _basis_pts)
+                        )
+                        self._basis_drift_tasks.add(_t)
+                        _t.add_done_callback(self._basis_drift_tasks.discard)
+            except Exception as _e:  # noqa: BLE001 — observability tripwire never breaks the loop
+                log.debug("basis_drift_guard_error: position_id=%s error=%s", pos.id, str(_e))
 
     async def _fast_poll_after_send(self, pending: dict) -> None:
         """V4.1.15 + #654: Dual-path fill detection after a CrossTrade bracket send.
