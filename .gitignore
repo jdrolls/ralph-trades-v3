@@ -58,6 +58,10 @@ logs/
 
 # Backups
 backups/*.sql
+# Money-path pg_dump artifacts (scripts/backup-money-path-tables.sh, #585) — the
+# whole subtree: the daily .sql.gz dumps AND the wrapper log. Without this the
+# 03:00 auto-backup `git add .` would commit ~4.7MB/day of dumps into the repo.
+backups/money-path/
 *.backup
 
 # Node.js (for API and Dashboard)
