@@ -1355,15 +1355,24 @@ def check_broker_orphans(strats) -> list:
     except Exception as e:
         return [{"__error__": str(e)[:200]}]
 
-    # account+base → strategy id, plus mini equivalents (RTY → M2K when contract_size<1)
+    # account+base → strategy id, plus mini equivalents (RTY → M2K when contract_size<1).
+    # Alarm loudly if two strategies share the same (effective_account, base) key — the
+    # collision surface is empty in prod today but a future duplicate broker_account_name
+    # row would silently cross-attribute or suppress orphan findings (issue #569).
     sid_by_acct_instr = {}
     MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
     for s in strats:
         sid, _stype, instr, _params, account = s[0], s[1], s[2], s[3], s[4]
         base = instr.split(".")[0]
-        sid_by_acct_instr[(account, base)] = sid
-        if base in MINI:
-            sid_by_acct_instr[(account, MINI[base])] = sid
+        for key in [(account, base)] + ([(account, MINI[base])] if base in MINI else []):
+            if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
+                print(
+                    f"ALARM: effective-account collision — account={key[0]} "
+                    f"instrument={key[1]} maps to sids {sid_by_acct_instr[key]} AND {sid}; "
+                    f"orphan attribution is unreliable for this slot (#569)",
+                    flush=True,
+                )
+            sid_by_acct_instr[key] = sid
 
     orphans = []
     for p in positions:
@@ -1516,6 +1525,32 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     # map keys phantom-fill matching on the same name space the NT side uses (issue #563).
     sid_account = {s[0]: s[4] for s in strats}
 
+    # Pre-build (effective_account, base) → [sid, ...] for RACE_FILL_MISS. A collision
+    # (>1 sids per key) means two strategies share the same broker routing slot — the
+    # pre-#569 loop was first-match-wins and silently suppressed or mis-attributed
+    # findings for the second sid. Emit F_BUG_ACCOUNT_COLLISION upfront so the operator
+    # can fix the duplicate before mis-attribution occurs (issue #569).
+    _MINI_CM = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+    _acct_base_to_sids: dict[tuple, list] = defaultdict(list)
+    for s in strats:
+        _sbase = s[2].split(".")[0]
+        _acct_base_to_sids[(s[4], _sbase)].append(s[0])
+        if _sbase in _MINI_CM:
+            _acct_base_to_sids[(s[4], _MINI_CM[_sbase])].append(s[0])
+    for (_c_acct, _c_base), _c_sids in sorted(_acct_base_to_sids.items()):
+        if len(_c_sids) > 1:
+            findings.append({
+                "kind": "F_BUG_ACCOUNT_COLLISION",
+                "account": _c_acct,
+                "instrument": _c_base,
+                "strategy_ids": _c_sids,
+                "detail": (
+                    f"duplicate effective-account+base mapping: "
+                    f"sids {_c_sids} both route to account={_c_acct} base={_c_base}; "
+                    f"RACE_FILL_MISS attribution is unreliable for this slot (#569)"
+                ),
+            })
+
     # 1. Phantom DB fills: Ralph Filled but no NT exec
     for o in orders:
         sid, status, _err, created_at = o[0], o[1], o[2], o[3]
@@ -1569,18 +1604,14 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     for (acct, base), execs in by_acct_instr.items():
         if not acct.startswith(SIM_PREFIX) or acct.startswith(FIRM_PREFIX):
             continue
-        # which strategy maps to this account+instrument?
-        sid_match = None
-        for s in strats:
-            if s[4] != acct:
-                continue
-            sbase = s[2].split(".")[0]
-            MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
-            if base == sbase or base == MINI.get(sbase):
-                sid_match = s[0]
-                break
-        if sid_match is None:
+        # which strategy maps to this account+instrument? Use the pre-built map; any
+        # collision (>1 sids) is already reported above as F_BUG_ACCOUNT_COLLISION.
+        # For collisions we use the first sid for attribution (stable and explicit —
+        # the alarm already flagged the ambiguity for operator investigation).
+        _key_sids = _acct_base_to_sids.get((acct, base))
+        if not _key_sids:
             continue
+        sid_match = _key_sids[0]
         ralph_times = by_sid_orders.get(sid_match, [])
         exit_times = by_sid_closed_at.get(sid_match, [])
         for e in execs:
@@ -2742,6 +2773,11 @@ def main() -> int:
                 print(f"    [PHANTOM] sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['ralph_time']}")
             for f in race_misses[:10]:
                 print(f"    [RACE]    sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['nt_time']}: {f['detail']}")
+            acct_collisions = [f for f in nt_findings if f["kind"] == "F_BUG_ACCOUNT_COLLISION"]
+            if acct_collisions:
+                print(f"  ⚠ Account collisions (duplicate effective-account+base): {len(acct_collisions)}")
+                for f in acct_collisions:
+                    print(f"    [COLLISION] account={f['account']} base={f['instrument']} sids={f['strategy_ids']}: {f['detail']}")
         else:
             print(f"\nNT EXECUTION CROSS-REFERENCE: no CSV for {target_date} found; pass --nt-csv PATH or place export in ~/live/ninjatrader/backtests/")
             csv_skipped = True
@@ -2803,6 +2839,13 @@ def main() -> int:
         recs.append(f"SYSTEM: {phantom_fills_n} Ralph 'Filled' rows have no matching NT execution — investigate executor fill detection.")
     if race_misses_n:
         recs.append(f"SYSTEM: {race_misses_n} NT executions never made it into Ralph's DB — fill-poll race condition; consider tightening polling cadence.")
+    acct_collision_n = sum(1 for f in nt_findings if f.get("kind") == "F_BUG_ACCOUNT_COLLISION")
+    if acct_collision_n:
+        recs.append(
+            f"SYSTEM: {acct_collision_n} duplicate effective-account+base mapping(s) — "
+            f"two strategies share the same broker routing slot; fix by adding a uniqueness "
+            f"constraint on sim_accounts.broker_account_name or rebalancing accounts (#569)"
+        )
     degraded_rec = audit_degradation_recommendation(audit_degradation)
     if degraded_rec:
         recs.append(degraded_rec)
