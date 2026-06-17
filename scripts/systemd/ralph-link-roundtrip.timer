@@ -7,9 +7,12 @@ Description=Ralph FT-pipeline round-trip linker timer (Mon-Fri, 10 min before P2
 # UTC) so each evening's P2 verify pass sees freshly-completed round-trips (both legs linked).
 # The 10-min gap IS the ordering — these are independent timers (the #497 producer pattern).
 #
-# SAFETY: link_roundtrip_fills.py runs with --apply on its DEFAULT cohort (role='bench'
-# pending/verifying only, no --all) — grandfathered/live seats are never touched. Every link
-# is a scoped, single-row-guarded, idempotent UPDATE.
+# SAFETY: link_roundtrip_fills.py runs with --apply --live (#546): cohort = role='bench'
+# pending/verifying PLUS role='live' seats closed > LIVE_SETTLE_MARGIN ago. NOT --all ('test'
+# seats stay excluded). The live arm is provenance-gated (candidates restricted to
+# classification='matched_order') and settle-margin-gated (off fills the live executor's
+# reconciler/nt_recovery may still be writing), so funded seats are as safe as bench. Every
+# link is a scoped, single-row-guarded (... WHERE matched_position_id IS NULL), idempotent UPDATE.
 #
 # Persistent=true catches up after a host-off window; the linker is idempotent
 # (... WHERE matched_position_id IS NULL), so a catch-up run never double-links.
