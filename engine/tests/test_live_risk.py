@@ -890,10 +890,10 @@ class TestHasRealAccountWiring:
         assert f.default is False
 
     def test_has_real_account_union_discriminant(self):
-        # The EXACT derivation the executor uses, over every real shape. Models
-        # has_real_account = has_real_prop_account or bool(follower_accounts).
-        def derive(has_prop, followers):
-            return has_prop or bool(followers)
+        # Assert the EXACT production derivation by calling the real helper the
+        # executor call site uses — NOT a local re-implementation (which would
+        # pass even if production used `and`). pr-test/Forge #553.
+        from src.live.executor import _derive_has_real_account as derive  # noqa: E402
 
         # bench/SimRalph: no prop row, no followers → False (phantom path, unchanged)
         assert derive(False, []) is False
@@ -906,6 +906,28 @@ class TestHasRealAccountWiring:
         # mid-session refresh edge: prop EXISTS not yet recomputed, but
         # follower_accounts refreshed truthy → union still True.
         assert derive(False, ["APEX2573690000056"]) is True
+        # guard the OR vs AND regression explicitly: AND would make this False.
+        assert derive(True, []) is True and derive(False, ["x"]) is True
+
+    def test_has_real_prop_account_hydrated_and_status_parity(self):
+        # The SQL EXISTS flag → field hydration and the EXISTS status set are not
+        # DB-unit-testable here, so pin them at source level so a deletion / drift
+        # regresses LOUDLY (pr-test #553 MED-2 + LOW-1).
+        import inspect
+        from src.live import executor as ex  # noqa: E402
+        src = inspect.getsource(ex)
+        # 1. hydration line present — dropping it leaves the field at False default
+        #    and silently reintroduces the #553 phantom-disable.
+        assert "has_real_prop_account=bool(row.has_real_prop_account)" in src
+        # 2. call site routes through the pinned helper.
+        assert "has_real_account=_derive_has_real_account(" in src
+        # 3. status-tuple parity: the #553 EXISTS list MUST match the 6 non-terminal
+        #    statuses the followers join uses; drift would silently narrow the fix.
+        #    The EXISTS subquery (account_name-INDEPENDENT) carries the parity copy.
+        assert "pfa_real.status IN (" in src
+        # both the followers join and the #553 EXISTS reference all 6 statuses
+        for st in ("'eval'", "'eval_passed'", "'pa_pending'", "'pa_active'", "'funded'", "'payout_received'"):
+            assert src.count(st) >= 3, f"status {st} missing from a SQL fragment (followers / real_bal / #553 EXISTS)"
 
 
 class TestStaleNoDllFloorAlarm:
@@ -990,6 +1012,31 @@ class TestStaleNoDllFloorAlarm:
         self._call(rm, 55306, stale=False, dll=0.0)  # balance fresh → re-arm
         self._call(rm, 55306, stale=True, dll=0.0)   # fire #2
         assert caplog.text.count(self.TOKEN) == 2
+
+    def test_alarm_and_disable_coexist_on_breaching_tick(self, caplog):
+        # pr-test #553: a stale real seat whose real_dd ALSO breaches max_drawdown
+        # must BOTH alarm (it sits before the breaker) AND disable on the same tick —
+        # proving the alarm is not on an early-return path that skips the disable.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        ok, reason = rm.can_trade(
+            strategy_id=55307,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,          # no intraday floor → alarm eligible
+            max_drawdown=2000.0,
+            current_balance=47800.0,       # real_dd = -2076 → breaches -2000
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=True,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert self.TOKEN in caplog.text                       # alarm still fired
+        assert "max_drawdown_hit_disabling_real" in caplog.text  # and the disable
 
 
 class TestComputeRealBalanceStale:

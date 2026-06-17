@@ -290,6 +290,29 @@ def _compute_real_balance_stale(
     return (now - ts).total_seconds() > threshold_seconds
 
 
+def _derive_has_real_account(
+    has_real_prop_account: bool,
+    follower_accounts,
+) -> bool:
+    """#553: real-account discriminant passed to RiskManager.can_trade(has_real_account=...).
+
+    Pure function (no I/O) so the EXACT production derivation is unit-testable —
+    a test must assert THIS, not a re-implementation, or an AND/OR regression at
+    the call site ships green (pr-test / Forge #553).
+
+    UNION of two balance-INDEPENDENT, real-account-ONLY signals over the same 6
+    non-terminal prop_farm_accounts statuses:
+      • has_real_prop_account (#553) — EXISTS of ANY such prop row, account_name-
+        INDEPENDENT; covers a funded row with a NULL account_name.
+      • bool(follower_accounts) (#550) — account_name-gated, but runtime-refreshed
+        between full reloads, so it flips True faster for a row that gains an
+        account_name mid-session.
+    A bench/SimRalph seat has neither → False → phantom-path behavior unchanged,
+    so the union never over-broadly soft-blocks a paper seat.
+    """
+    return bool(has_real_prop_account) or bool(follower_accounts)
+
+
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
 
@@ -9148,10 +9171,12 @@ class StrategyExecutor:
                         #     that gains an account_name mid-session.
                         # Both are real-account-only (a bench/SimRalph seat has no
                         # prop row → both False → phantom-path behavior unchanged), so
-                        # the union never over-broadly soft-blocks a paper seat.
-                        has_real_account=(
-                            strategy.has_real_prop_account
-                            or bool(strategy.follower_accounts)
+                        # the union never over-broadly soft-blocks a paper seat. The
+                        # derivation lives in the pure _derive_has_real_account helper
+                        # so tests pin THIS expression, not a re-implementation.
+                        has_real_account=_derive_has_real_account(
+                            strategy.has_real_prop_account,
+                            strategy.follower_accounts,
                         ),
                     )
 

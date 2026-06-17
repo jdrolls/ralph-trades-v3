@@ -507,10 +507,13 @@ class RiskManager:
             #     (which is $0 for Apex intraday-trail). Blocking entry for the gap is
             #     strictly safer than trading an account that may already be past its
             #     trailing floor.
-            # has_real_account is derived from a balance-INDEPENDENT signal
-            # (follower_accounts), so it stays True for 243 even when current_balance
-            # is None; status-blown accounts are excluded from that join and fall to
-            # the phantom-disable path below (correct — terminal accounts disable).
+            # has_real_account is derived from a balance-INDEPENDENT union (#553):
+            # has_real_prop_account (EXISTS of any non-terminal prop row, account_name-
+            # independent) OR bool(follower_accounts), so it stays True for 243 even
+            # when current_balance is None — including a funded row with a NULL
+            # account_name that follower_accounts alone would miss. status-blown
+            # accounts are excluded from BOTH signals and fall to the phantom-disable
+            # path below (correct — terminal accounts disable).
             mdd_display = -max_drawdown if max_drawdown is not None else None
             now = time.time()
             first = self._first_unloaded_balance_seen.setdefault(strategy_id, now)
