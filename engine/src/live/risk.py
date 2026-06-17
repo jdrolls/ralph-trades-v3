@@ -131,6 +131,15 @@ class RiskManager:
         self._first_unloaded_balance_seen: dict[int, float] = {}  # strategy_id -> first-unloaded epoch
         self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
         self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
+        # #553: one-shot alarm for the DLL=0 stale-window residual. A real
+        # (funded/eval) seat trading on a STALE balance with NO intraday
+        # daily_loss_limit floor (DLL None or 0 — e.g. Apex intraday-trail seats
+        # where DLL=0 until #470) has NO intraday maxDD floor during the stale
+        # window: the breaker reads a stale real_dd that only refreshes on the
+        # twice-daily balance feed. Surface the broken/lagging feed before the
+        # floor silently lapses on a live trade. Deduped per strategy; re-armed
+        # when the balance comes back fresh (use_real path below).
+        self._stale_no_dll_floor_warned: set[int] = set()  # strategy_ids already warned for stale+no-DLL-floor
         self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
         # #624: per-strategy detail of the LAST max_drawdown cliff, stamped
         # ATOMICALLY with disable_strategy() at the exact breaker site (real vs
@@ -409,6 +418,28 @@ class RiskManager:
             # a future gap escalates fresh.
             self._clear_unloaded_tracking(strategy_id)
             real_dd = float(current_balance) - float(high_water_mark)
+            # #553 (DLL=0 stale-window residual): a REAL seat trading on a STALE
+            # balance whose only intraday floor would be daily_loss_limit, but DLL
+            # is None or 0 (e.g. Apex intraday-trail pre-#470), has NO intraday
+            # maxDD floor in this window — the breaker_value below is a stale
+            # real_dd that the twice-daily balance feed has not refreshed. This is
+            # strictly safer than the phantom-disable it replaces, but it is
+            # otherwise unmonitored; emit a one-shot operator alarm so a broken /
+            # lagging balance-refresh feed is fixed before the floor lapses on a
+            # live trade. Gated on has_real_account so non-real bench-with-balance
+            # seats (non-faithful) never alarm. Re-arms below when the balance is
+            # fresh again, so a later stale window alarms anew.
+            _no_dll_floor = daily_loss_limit is None or daily_loss_limit <= 0
+            if has_real_account and real_balance_stale is True and _no_dll_floor:
+                if strategy_id not in self._stale_no_dll_floor_warned:
+                    log.error(
+                        "🚨 real_account_stale_balance_no_intraday_floor: strategy_id=%d real_dd=%.2f daily_loss_limit=%s — real seat trading on a STALE balance with NO intraday floor (DLL None/0); check the balance-refresh feed.",
+                        strategy_id, real_dd, daily_loss_limit,
+                    )
+                    self._stale_no_dll_floor_warned.add(strategy_id)
+            elif has_real_account and real_balance_stale is False:
+                # Balance fresh again → re-arm so a future stale window re-alarms.
+                self._stale_no_dll_floor_warned.discard(strategy_id)
             if real_balance_stale is True and not has_real_account:
                 # #476 strict-fallback for a NON-real seat (the non-faithful
                 # bench-with-balance edge): effective_total is a valid live signal,
