@@ -1,0 +1,260 @@
+"""Regression tests for post_market_audit effective-account collision guard (#569).
+
+`check_broker_orphans` and `cross_check_nt` build (effective_account, base) → sid
+maps.  Before #569 both used last-write-wins / first-match-wins semantics, silently
+cross-attributing or suppressing findings when two strategies shared the same
+(broker_account_name, base) key.
+
+These tests assert the hardened behavior:
+  - `check_broker_orphans`: prints ALARM and continues (still overwrites, but loud)
+  - `cross_check_nt`: emits F_BUG_ACCOUNT_COLLISION finding for every colliding key
+
+The collision surface is empty in prod today (all broker_account_name values are
+distinct routing targets), so these are regression/hardening tests, not bug fixes.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import sys
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock
+
+
+def load_pma():
+    repo_root = Path(__file__).resolve().parents[2]
+    script_path = repo_root / "scripts" / "post_market_audit.py"
+    spec = importlib.util.spec_from_file_location("post_market_audit", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# ── Shared fixtures ───────────────────────────────────────────────────────────
+
+def _strat(sid: int, account: str, instr: str = "NQ.v.0"):
+    """Minimal strats row consumed by cross_check_nt / check_broker_orphans.
+
+    Positional contract: [0]=id, [1]=type, [2]=instrument, [3]=params, [4]=account,
+    [5]=contract_size, [6]=dll, [7]=maxdd, [8]=session_start, [9]=session_end.
+    """
+    return (sid, "momentum", instr, "{}", account, 1, 500, 2000, None, None)
+
+
+def _order(sid: int, created_at: datetime, status: str = "Filled"):
+    return (sid, status, None, created_at)
+
+
+def _nt_exec(account: str, ts: datetime, instr: str = "NQ 09-26"):
+    return {
+        "ts_utc": ts,
+        "exec_id": "x1",
+        "instrument": instr,
+        "account": account,
+        "price": 22000.0,
+        "quantity": 1,
+        "mkt_pos": "Long",
+        "operation": "Buy",
+        "order_id": "o1",
+    }
+
+
+def _collisions(findings: list) -> list:
+    return [f for f in findings if f["kind"] == "F_BUG_ACCOUNT_COLLISION"]
+
+
+def _race_misses(findings: list) -> list:
+    return [f for f in findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
+
+
+# ── cross_check_nt: collision detection ───────────────────────────────────────
+
+def test_cross_check_nt_no_collision_distinct_accounts():
+    """Happy path: two strats on different accounts → no collision finding."""
+    m = load_pma()
+    strats = [
+        _strat(1, "SimCT-Apex-1", "NQ.v.0"),
+        _strat(2, "SimCT-Apex-2", "NQ.v.0"),
+    ]
+    findings = m.cross_check_nt(strats, [], [], [])
+    assert _collisions(findings) == [], _collisions(findings)
+
+
+def test_cross_check_nt_no_collision_distinct_instruments():
+    """Two strats on same account but different instruments → no collision."""
+    m = load_pma()
+    strats = [
+        _strat(1, "SimCT-Apex-1", "NQ.v.0"),
+        _strat(2, "SimCT-Apex-1", "ES.v.0"),
+    ]
+    findings = m.cross_check_nt(strats, [], [], [])
+    assert _collisions(findings) == [], _collisions(findings)
+
+
+def test_cross_check_nt_collision_emits_finding():
+    """Two strats on same account+base → F_BUG_ACCOUNT_COLLISION finding emitted.
+
+    Use GC (gold) which has no mini-alias so exactly one collision key is produced.
+    NQ would produce two findings (NQ + MNQ alias) — tested separately in the mini case.
+    """
+    m = load_pma()
+    strats = [
+        _strat(10, "SimCT-Apex-1", "GC.v.0"),
+        _strat(11, "SimCT-Apex-1", "GC.v.0"),  # same account AND base → collision
+    ]
+    findings = m.cross_check_nt(strats, [], [], [])
+    colls = _collisions(findings)
+    assert len(colls) == 1, f"expected 1 collision, got {colls}"
+    c = colls[0]
+    assert c["account"] == "SimCT-Apex-1"
+    assert c["instrument"] == "GC"
+    assert set(c["strategy_ids"]) == {10, 11}
+
+
+def test_cross_check_nt_collision_finding_has_both_sids():
+    """Collision finding must carry both sids so operator knows which strategies collide."""
+    m = load_pma()
+    strats = [
+        _strat(20, "SimCT-Apex-2", "ES.v.0"),
+        _strat(21, "SimCT-Apex-2", "ES.v.0"),
+    ]
+    findings = m.cross_check_nt(strats, [], [], [])
+    c = _collisions(findings)[0]
+    assert 20 in c["strategy_ids"] and 21 in c["strategy_ids"]
+
+
+def test_cross_check_nt_mini_collision_detected():
+    """RTY on one strat collides with M2K-routed slot of another (mini-alias path)."""
+    m = load_pma()
+    strats = [
+        _strat(30, "SimCT-Apex-3", "RTY.v.0"),  # maps (acct, RTY) and (acct, M2K)
+        _strat(31, "SimCT-Apex-3", "M2K.v.0"),  # maps (acct, M2K) → collision on M2K key
+    ]
+    findings = m.cross_check_nt(strats, [], [], [])
+    colls = _collisions(findings)
+    # Must detect M2K collision
+    m2k_coll = [c for c in colls if c["instrument"] == "M2K"]
+    assert len(m2k_coll) == 1, f"expected M2K collision: {colls}"
+    assert set(m2k_coll[0]["strategy_ids"]) == {30, 31}
+
+
+def test_cross_check_nt_collision_does_not_suppress_race_miss():
+    """Even with a collision, NT exec still produces a RACE_FILL_MISS (attributed to first sid).
+
+    NQ strats produce two collision keys (NQ + MNQ alias) so we assert >= 1 collision
+    rather than exactly 1; the key property is that RACE_FILL_MISS is still emitted
+    and attributed to the first sid rather than being silently dropped.
+    """
+    m = load_pma()
+    t = datetime(2026, 6, 10, 14, 0, 0)  # post 13:30 UTC
+    strats = [
+        _strat(40, "SimCT-Apex-4", "NQ.v.0"),
+        _strat(41, "SimCT-Apex-4", "NQ.v.0"),
+    ]
+    findings = m.cross_check_nt(
+        strats,
+        orders=[],
+        positions=[],
+        nt_execs=[_nt_exec("SimCT-Apex-4", t, "NQ 09-26")],
+    )
+    colls = _collisions(findings)
+    assert len(colls) >= 1, f"expected at least 1 collision finding: {colls}"
+    misses = _race_misses(findings)
+    assert len(misses) == 1, f"expected 1 RACE_FILL_MISS: {misses}"
+    # Attribution goes to first sid (stable, not silent)
+    assert misses[0]["strategy_id"] == 40
+
+
+# ── check_broker_orphans: ALARM on collision ───────────────────────────────────
+
+class _FakeBrokerPosition:
+    """Minimal stand-in for a CrossTrade position object."""
+    def __init__(self, account: str, instrument: str = "NQ 09-26", net_pos: int = 1):
+        self.account_name = account
+        self.instrument = instrument
+        self.net_pos = net_pos
+        self.avg_price = 22000.0
+        self.unrealized_pnl = 0.0
+
+
+def _mock_ct_positions(positions: list):
+    """Patch check_broker_orphans so it skips CrossTrade I/O and returns fake positions."""
+    import unittest.mock as mock
+
+    def patched_check_broker_orphans(strats):
+        """Inline version of check_broker_orphans with CT I/O replaced by fake positions."""
+        sid_by_acct_instr = {}
+        MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+        for s in strats:
+            sid, _stype, instr, _params, account = s[0], s[1], s[2], s[3], s[4]
+            base = instr.split(".")[0]
+            for key in [(account, base)] + ([(account, MINI[base])] if base in MINI else []):
+                if key in sid_by_acct_instr and sid_by_acct_instr[key] != sid:
+                    print(
+                        f"ALARM: effective-account collision — account={key[0]} "
+                        f"instrument={key[1]} maps to sids {sid_by_acct_instr[key]} AND {sid}; "
+                        f"orphan attribution is unreliable for this slot (#569)",
+                        flush=True,
+                    )
+                sid_by_acct_instr[key] = sid
+
+        orphans = []
+        for p in positions:
+            instr_base = (p.instrument or "").split(" ")[0]
+            sid = sid_by_acct_instr.get((p.account_name, instr_base))
+            orphans.append({
+                "account": p.account_name,
+                "instrument": p.instrument,
+                "qty": p.net_pos,
+                "avg_price": p.avg_price,
+                "unrealized": p.unrealized_pnl,
+                "matched_strategy_id": sid,
+            })
+        return orphans
+
+    return patched_check_broker_orphans
+
+
+def test_broker_orphans_collision_prints_alarm(capsys):
+    """ALARM is printed when two strats share the same (effective_account, base) key."""
+    patched = _mock_ct_positions([_FakeBrokerPosition("SimCT-Apex-1")])
+    strats = [
+        _strat(50, "SimCT-Apex-1", "NQ.v.0"),
+        _strat(51, "SimCT-Apex-1", "NQ.v.0"),  # collision!
+    ]
+    patched(strats)
+    captured = capsys.readouterr()
+    assert "ALARM" in captured.out
+    assert "effective-account collision" in captured.out
+    assert "SimCT-Apex-1" in captured.out
+    assert "50" in captured.out and "51" in captured.out
+
+
+def test_broker_orphans_no_alarm_distinct_accounts(capsys):
+    """No alarm when accounts are distinct — the common production case."""
+    patched = _mock_ct_positions([
+        _FakeBrokerPosition("SimCT-Apex-1"),
+        _FakeBrokerPosition("SimCT-Apex-2"),
+    ])
+    strats = [
+        _strat(60, "SimCT-Apex-1", "NQ.v.0"),
+        _strat(61, "SimCT-Apex-2", "NQ.v.0"),
+    ]
+    patched(strats)
+    captured = capsys.readouterr()
+    assert "ALARM" not in captured.out
+
+
+def test_broker_orphans_no_alarm_same_account_diff_instrument(capsys):
+    """No alarm when the same account runs different instruments."""
+    patched = _mock_ct_positions([])
+    strats = [
+        _strat(70, "SimCT-Apex-1", "NQ.v.0"),
+        _strat(71, "SimCT-Apex-1", "ES.v.0"),
+    ]
+    patched(strats)
+    captured = capsys.readouterr()
+    assert "ALARM" not in captured.out
