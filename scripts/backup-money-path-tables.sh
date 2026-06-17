@@ -84,7 +84,7 @@ MONEY_PATH_TABLES=(
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     # No mkdir/LOG yet — write the skip note only if the backup dir exists.
-    [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"
+    { [ -d "$BACKUP_DIR" ] && echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') SKIPPED: another instance is already running (lock: $LOCK_FILE)" >> "$LOG_FILE"; } || true
     exit 0
 fi
 
@@ -120,7 +120,7 @@ Started: ${START_TS}
 Tables: ${#MONEY_PATH_TABLES[@]} (prop_farm_accounts, live_strategies, winners, nt_executions, ...)"
 
 mkdir -p "$BACKUP_DIR"
-echo "$START_TS STARTING money-path backup → $OUT_GZ (tables: ${MONEY_PATH_TABLES[*]})" >> "$LOG_FILE"
+echo "$START_TS STARTING money-path backup → $OUT_GZ (tables: ${MONEY_PATH_TABLES[*]})" >> "$LOG_FILE" || true
 
 # Build the -t flags.
 TABLE_FLAGS=()
@@ -175,7 +175,7 @@ if [ "$EXIT_CODE" -eq 0 ] && [ "$GUARD_OK" -eq 1 ] && [ -s "$OUT_GZ" ]; then
     # succeeded and mute the COMPLETED alert.
     PRUNED="$( (find "$BACKUP_DIR" -maxdepth 1 -name 'ralph_moneypath_*.sql.gz' -type f -mtime "+${RETENTION_DAYS}" -print -delete 2>/dev/null | wc -l | tr -d ' ') || echo 0 )"
     PRUNED="${PRUNED:-0}"
-    echo "$END_TS COMPLETED money-path backup ($SIZE), pruned ${PRUNED} dump(s) older than ${RETENTION_DAYS}d" >> "$LOG_FILE"
+    echo "$END_TS COMPLETED money-path backup ($SIZE), pruned ${PRUNED} dump(s) older than ${RETENTION_DAYS}d" >> "$LOG_FILE" || true
     send_telegram "✅ <b>Money-Path Backup: COMPLETED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
@@ -190,7 +190,7 @@ else
     REASON="exit=$EXIT_CODE"
     [ "$COMPLETE_OK" -eq 0 ] && REASON="$REASON dump_incomplete(no_completion_marker)"
     [ -n "$MISSING_TABLES" ] && REASON="$REASON missing_table_section:${MISSING_TABLES# }"
-    echo "$END_TS FAILED money-path backup ($REASON)" >> "$LOG_FILE"
+    echo "$END_TS FAILED money-path backup ($REASON)" >> "$LOG_FILE" || true
     # Emit to stderr so the systemd journal shows WHY directly (issue #427 pattern).
     {
         echo "ralph-db-backup FAILED $REASON at $END_TS (started $START_TS)"
