@@ -935,11 +935,53 @@ export interface StrategyTrade {
   closed_at: string;
 }
 
+// #656: recent backtest trades for the strategy detail page
+export interface BacktestTrade {
+  id: number;
+  direction: 'Long' | 'Short';
+  entry_price: number;
+  exit_price: number;
+  pnl: number;
+  exit_reason: string | null;
+  entry_time: string | null;
+  exit_time: string | null;
+}
+
+export interface BacktestMeta {
+  available: boolean;
+  window_days: number;
+  backtest_end: string | null; // run's configured backtest end date
+  latest_trade_at: string | null; // the latest backtest exit actually shown (window anchor)
+  shown_trades: number;
+  total_backtest_trades: number;
+  scaled_to_contracts: number | null; // null = seat contract_size unavailable; pnl shown per 1 contract
+}
+
+// #656: every strategy that has run on this seat (sim_account_id), for replacement provenance
+export interface AccountHistoryEntry {
+  live_strategy_id: number;
+  winner_name: string;
+  strategy_type_id: string;
+  instrument_id: string;
+  is_enabled: boolean;
+  is_current: boolean;
+  deployed_at: string;
+  first_trade_at: string | null;
+  last_trade_at: string | null;
+  trade_count: number;
+  total_pnl: number;
+}
+
 export interface StrategyDetailResponse {
   strategy: LiveStrategyEntry;
   stats: StrategyStats;
   daily_breakdown: StrategyDailyBreakdown[];
   trades: StrategyTrade[];
+  // #656 — optional: a stale API (deploy-parity gap) may predate these fields, and the
+  // consumer guards them with optional access (?. / || []). The type reflects that reality.
+  backtest_trades?: BacktestTrade[];
+  backtest_meta?: BacktestMeta;
+  account_history?: AccountHistoryEntry[];
 }
 
 export interface EnableStrategyConfig {
