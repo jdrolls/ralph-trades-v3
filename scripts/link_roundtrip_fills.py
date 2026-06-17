@@ -31,8 +31,23 @@ Safety
 - Fail-safe: any ambiguous/zero-candidate position is SKIPPED (logged), never
   force-linked to a wrong fill (a wrong link would corrupt the round-trip price
   and the downstream verdict).
-- Cohort defaults to role='bench' pending/verifying (what P2 scores); `--all`
-  widens it. Grandfathered/live seats are left alone by default.
+- Cohort defaults to role='bench' pending/verifying (what P2 scores); `--live`
+  ADDS all role='live' seats (#546 — funded gold/silver/etc. round-trips need
+  linkage so the PMC metals realized-P&L cross-check / #473-class guard can
+  verify the exact funded cohort the guard exists for); `--all` widens to every
+  role/status. The bare-script default leaves live seats alone — the nightly
+  cron wrapper opts into `--live`.
+
+Live-seat extension (#546)
+--------------------------
+The bench-only default left LIVE seats' single-leg round-trips permanently
+unlinked, so the metals realized-P&L cross-check stayed blind on the funded
+gold/silver seats (the seat-243 phantom class). The quantity-match assembly
+rules (`_assemble_leg_fills`) are role-agnostic and DEFER on any ambiguity, so
+applying them to live seats is exactly as safe as bench — the only change is the
+cohort SQL. Live seats are pending/grandfathered/execution_verified (NOT
+pending/verifying like bench), so `--live` carries no execution_status
+restriction on the live arm.
 """
 
 import sys, os, argparse
@@ -232,12 +247,33 @@ def _row_get(row, key, default=None):
         return default
 
 
+def _cohort_role_clause(args) -> str:
+    """SQL role/status filter for the target-position cohort. Pure (no DB) so the cohort
+    selection is unit-testable for each flag combination (#546).
+
+    Modes, in precedence order:
+      * --all  -> "" (no role/status restriction; EVERY role incl. 'test', every status).
+      * --live -> bench pending/verifying (UNCHANGED) PLUS all role='live' seats. Live-seat
+        round-trips need linkage so the PMC metals realized-P&L cross-check / #473-class guard
+        can verify the funded gold/silver cohort it exists for (#546). Live seats are
+        pending/grandfathered/execution_verified (NOT pending/verifying), so the live arm
+        carries NO execution_status restriction. 'test' seats are NOT included by --live.
+      * default -> role='bench' pending/verifying (what P2 scores; bare-script behavior
+        unchanged, backward-compatible)."""
+    if args.all:
+        return ""
+    if getattr(args, "live", False):
+        return ("AND ((ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')) "
+                "OR ls.role = 'live')")
+    return "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+
+
 def _load_target_positions(db, args):
     """Closed positions in the cohort that have >= 1 linked fill (so account/instrument
     are derivable) but may be missing a leg."""
     from sqlalchemy import text
 
-    role_clause = "" if args.all else "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+    role_clause = _cohort_role_clause(args)
     sid_clause = "AND lp.live_strategy_id = :sid" if args.strategy_id is not None else ""
     limit_clause = " LIMIT :limit" if args.limit is not None else ""
 
@@ -443,7 +479,9 @@ def verify_linkage(db, args) -> bool:
 def _parse_args(argv=None):
     p = argparse.ArgumentParser(description="Link unmatched opposite-leg fills to closed round-trip positions (#505).")
     p.add_argument("--apply", action="store_true", help="write links (default: dry-run, no writes)")
-    p.add_argument("--all", action="store_true", help="widen cohort beyond role='bench' pending/verifying")
+    p.add_argument("--all", action="store_true", help="widen cohort to every role/status (incl. 'test')")
+    p.add_argument("--live", action="store_true",
+                   help="ADD all role='live' seats to the bench cohort (#546 — funded metals cross-check coverage)")
     p.add_argument("--strategy-id", type=int, default=None)
     p.add_argument("--limit", type=int, default=None)
     return p.parse_args(argv)
@@ -459,8 +497,8 @@ def main(argv=None):
 
     from src.database.connection import get_db
 
-    print("link_roundtrip_fills: round-trip fill linker (#505)")
-    print(f"apply={args.apply} all={args.all} strategy_id={args.strategy_id} limit={args.limit}")
+    print("link_roundtrip_fills: round-trip fill linker (#505, +live #546)")
+    print(f"apply={args.apply} all={args.all} live={args.live} strategy_id={args.strategy_id} limit={args.limit}")
 
     with get_db() as db:
         result = run(db, args)

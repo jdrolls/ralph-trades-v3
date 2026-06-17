@@ -304,11 +304,44 @@ class _Res:
 
 
 class _Args:
-    def __init__(self, apply=False, all=False, strategy_id=None, limit=None):
+    def __init__(self, apply=False, all=False, live=False, strategy_id=None, limit=None):
         self.apply = apply
         self.all = all
+        self.live = live
         self.strategy_id = strategy_id
         self.limit = limit
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #546 — cohort role/status clause (pure, no DB). The live-seat extension.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_cohort_default_is_bench_pending_verifying():
+    # Bare-script default UNCHANGED — backward-compatible (ISC-A1 no-regression).
+    assert lk._cohort_role_clause(_Args()) == (
+        "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+    )
+
+
+def test_cohort_all_is_unrestricted():
+    assert lk._cohort_role_clause(_Args(all=True)) == ""
+
+
+def test_cohort_live_adds_live_keeps_bench_excludes_test():
+    c = lk._cohort_role_clause(_Args(live=True))
+    # bench arm preserved verbatim (so the live extension never narrows bench coverage)
+    assert "ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')" in c
+    # live arm added with NO execution_status restriction (live seats are
+    # pending/grandfathered/execution_verified, not pending/verifying)
+    assert "ls.role = 'live'" in c
+    assert "execution_status" not in c.split("ls.role = 'live'")[1]
+    # 'test' role is NEVER pulled in by --live (only --all is unrestricted)
+    assert "'test'" not in c
+
+
+def test_cohort_all_overrides_live():
+    # --all is the widest; it dominates --live (returns the unrestricted clause).
+    assert lk._cohort_role_clause(_Args(all=True, live=True)) == ""
 
 
 class _FakeDB:

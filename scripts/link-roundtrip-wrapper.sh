@@ -16,8 +16,12 @@
 # guard needed).
 #
 # SAFETY:
-#   * link_roundtrip_fills.py runs with --apply but its DEFAULT cohort is role='bench'
-#     pending/verifying — grandfathered/live seats are left alone (no --all here).
+#   * link_roundtrip_fills.py runs with --apply --live (#546): the cohort is role='bench'
+#     pending/verifying PLUS all role='live' seats. The --live arm is what lets the PMC metals
+#     realized-P&L cross-check / #473-class guard verify the funded gold/silver seats it exists
+#     for (the bench-only default left them permanently unlinked -> unverifiable). NOT --all:
+#     'test' seats stay excluded. The quantity-match assembly rules are role-agnostic and DEFER
+#     on any ambiguity, so live seats are exactly as safe as bench.
 #   * Every link is a scoped, single-row-guarded UPDATE (... WHERE id=:fid AND
 #     matched_position_id IS NULL); never steals an already-linked fill, idempotent on re-run.
 #   * verify_linkage() runs post-apply and exits 1 on any residual fixable single-leg position,
@@ -89,7 +93,7 @@ RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
 
 EXIT_CODE=0
-timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/link_roundtrip_fills.py" --apply > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/link_roundtrip_fills.py" --apply --live > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the result Telegram
 # fires — losing the COMPLETED/FAILED signal is the silent-failure mode this wrapper prevents.
 cat "$RUN_OUT" >> "$LOG_FILE" 2>/dev/null || true

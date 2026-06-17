@@ -162,6 +162,11 @@ grep -q "COMPLETED" "$TRANSCRIPT" && pass "COMPLETED Telegram fired" \
 grep -q "examined=5 planned_links=2 applied_links=2" "$TRANSCRIPT" \
     && pass "SUMMARY link counts present in COMPLETED" \
     || fail "SUMMARY link counts missing from COMPLETED"
+# #546: the nightly wrapper MUST pass --live so live seats are in the cohort (the whole point
+# of this issue). Assert the EFFECT (the flag reaches python3), not just that the file changed.
+grep -q "python3 .*--apply --live" "$TRANSCRIPT" \
+    && pass "wrapper invokes linker with --live (#546 live-seat coverage)" \
+    || fail "wrapper did NOT pass --live — live seats would stay uncovered (#546)"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout124 ──"
