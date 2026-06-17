@@ -393,63 +393,96 @@ def test_close_position_phantom_completes_close_when_mark_fails(caplog):
 # M4 — quantity-weighted entry-fill average (_lookup_broker_entry_fill_price)
 # ---------------------------------------------------------------------------
 
-def _lookup_db(row):
+def _lookup_db(rows):
+    """rows: list of fetchone() return values, one per db.execute() call.
+    Call 1 = the earliest-fill anchor lookup; call 2 = the order_id-anchored
+    quantity-weighted aggregate (#570 Forge CRITICAL-A two-step shape)."""
     db = MagicMock()
-    db.execute.return_value.fetchone.return_value = row
+    results = []
+    for r in rows:
+        res = MagicMock()
+        res.fetchone.return_value = r
+        results.append(res)
+    db.execute.side_effect = results
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
-    return cm
+    return cm, db
+
+
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
 
 
 def test_entry_fill_quantity_weighted_average():
     ex = _executor()
-    # Two partials: 4100 x1, 4120 x3 -> weighted (4100 + 12360)/4 = 4115.0
-    row = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
-    with patch("src.live.executor.get_db", return_value=_lookup_db(row)):
-        from datetime import datetime, timezone
-        price = ex._lookup_broker_entry_fill_price(
-            "SimCT-Apex3", "GC", "Buy", datetime.now(timezone.utc),
-        )
+    # Anchor fill order_id O1 @4100; this order's partials: 4100 x1, 4120 x3 ->
+    # weighted (4100 + 12360)/4 = 4115.0
+    first = SimpleNamespace(order_id="O1", price=4100.0)
+    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
     assert abs(price - 4115.0) < 1e-9
+
+
+def test_entry_fill_aggregate_is_anchored_to_order_id():
+    """Forge CRITICAL-A: the weighted aggregate MUST be parameterized with the
+    earliest fill's order_id, so a prior/next trip's fill in the ±120s window
+    cannot contaminate the booked entry price."""
+    ex = _executor()
+    first = SimpleNamespace(order_id="ORD-XYZ", price=4100.0)
+    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
+    cm, db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    # Second execute() is the aggregate; its bound params must carry the anchor.
+    assert db.execute.call_count == 2
+    agg_params = db.execute.call_args_list[1].args[1]
+    assert agg_params["order_id"] == "ORD-XYZ"
 
 
 def test_entry_fill_single_fill_unchanged():
     ex = _executor()
-    # One fill 4480 x1 -> weighted == the single price (superset of old behaviour).
-    row = SimpleNamespace(pq=4480.0, q=1, avg_price=4480.0, n=1)
-    with patch("src.live.executor.get_db", return_value=_lookup_db(row)):
-        from datetime import datetime, timezone
-        price = ex._lookup_broker_entry_fill_price(
-            "SimCT-Apex3", "GC", "Buy", datetime.now(timezone.utc),
-        )
+    first = SimpleNamespace(order_id="O1", price=4480.0)
+    agg = SimpleNamespace(pq=4480.0, q=1, avg_price=4480.0, n=1)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
     assert abs(price - 4480.0) < 1e-9
+
+
+def test_entry_fill_null_order_id_falls_back_to_single_fill():
+    """No order_id to anchor a partial cluster -> single earliest fill (old LIMIT 1
+    behaviour), never the contaminating unanchored aggregate."""
+    ex = _executor()
+    first = SimpleNamespace(order_id=None, price=4475.0)
+    cm, db = _lookup_db([first])  # only the anchor query runs
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert abs(price - 4475.0) < 1e-9
+    assert db.execute.call_count == 1  # no aggregate query when unanchored
 
 
 def test_entry_fill_falls_back_to_avg_when_quantities_zero():
     ex = _executor()
-    # Quantities NULL/0 (denominator 0) -> fall back to simple AVG(price), never 0.
-    row = SimpleNamespace(pq=0.0, q=0, avg_price=4490.0, n=2)
-    with patch("src.live.executor.get_db", return_value=_lookup_db(row)):
-        from datetime import datetime, timezone
-        price = ex._lookup_broker_entry_fill_price(
-            "SimCT-Apex3", "GC", "Buy", datetime.now(timezone.utc),
-        )
+    first = SimpleNamespace(order_id="O1", price=4490.0)
+    agg = SimpleNamespace(pq=0.0, q=0, avg_price=4490.0, n=2)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
     assert abs(price - 4490.0) < 1e-9
 
 
 def test_entry_fill_no_rows_returns_zero():
     ex = _executor()
-    row = SimpleNamespace(pq=None, q=None, avg_price=None, n=0)
-    with patch("src.live.executor.get_db", return_value=_lookup_db(row)):
-        from datetime import datetime, timezone
-        price = ex._lookup_broker_entry_fill_price(
-            "SimCT-Apex3", "GC", "Buy", datetime.now(timezone.utc),
-        )
+    cm, _db = _lookup_db([None])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
     assert price == 0.0
 
 
 def test_entry_fill_blank_account_returns_zero():
     ex = _executor()
-    from datetime import datetime, timezone
-    assert ex._lookup_broker_entry_fill_price("", "GC", "Buy", datetime.now(timezone.utc)) == 0.0
+    assert ex._lookup_broker_entry_fill_price("", "GC", "Buy", _now()) == 0.0

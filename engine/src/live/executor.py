@@ -508,6 +508,16 @@ def _frame_consistent_move(
         one yields the small move, and the wrong interpretation (off by ~basis)
         is discarded by the min. A NULL ``entry_v0_mark`` (non-gold / pre-#461)
         gives basis 0, so both terms collapse to ``|exit - entry|`` unchanged.
+
+    KNOWN LIMITATION (Forge/SFH MEDIUM, accepted for an observe-only detector):
+    the ``min()`` can UNDER-report a TRUE phantom on a ``"passed"`` exit in the
+    narrow case where the real entry fill was stale while the ``.v.0`` mark was
+    simultaneously live (divergent basis), shrinking a real move. The modeled
+    #564 class is a WHOLE-feed freeze where entry and ``entry_v0_mark`` are
+    snapshotted at the same stale instant (basis ~0 -> both terms large -> still
+    fires), and the dominant production gold path uses ``exit_source == "broker"``
+    which bypasses ``min()``. The caller logs the RAW move next to ``fc_move`` so a
+    borderline under-report is visible in post-market review.
     """
     try:
         e = float(entry_price)
@@ -588,7 +598,10 @@ def _is_stale_fill_roundtrip(
     try:
         cap = float(abs_move_cap_usd or 0.0)
         pv = float(point_value or 0.0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _cap_e:
+        # Gate 1 already ran; the absolute cap is a backstop. Make the swallow
+        # visible (Forge/SFH LOW) rather than silently disabling Gate 2.
+        log.debug("stale_fill_abs_cap_cast_failed: %s — Gate 2 skipped (#570)", _cap_e)
         return False
     if cap > 0 and pv > 0 and move > bracket_dist and (move * pv) > cap:
         return True
@@ -5827,7 +5840,12 @@ class StrategyExecutor:
                             "exit_fill_detected: order_db_id=%d exit_price=%.2f",
                             order["order_db_id"], exit_price,
                         )
-                        self._close_position(order["strategy"], exit_price, _EXIT_KIND_FLATTEN)
+                        # #570 (Forge CRITICAL-B): a confirmed round-trip closed
+                        # against a REAL matched opposite-side exit fill is the
+                        # detector's target class (stale entry + real exit), so it
+                        # is BRACKET, not flatten — the move-vs-bracket invariant
+                        # applies and a stale-entry phantom here must not be missed.
+                        self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET)
                         order["strategy"].current_position = 0
                         self._save_strategy_state(order["strategy"])
             else:
@@ -5982,13 +6000,18 @@ class StrategyExecutor:
         #570 (M4, Forge): a single logical entry can split into multiple partial
         fills at different prices. The prior ``ORDER BY nt_time ASC LIMIT 1`` took
         only the FIRST partial, mis-stating the effective entry for a multi-fill
-        entry. Return the QUANTITY-WEIGHTED average across all matching fills in
-        the window — ``SUM(price*quantity)/SUM(quantity)`` — which equals the
-        single price when there is exactly one fill (the ``max_positions=1`` common
-        case), so this is a strict superset of the old behaviour. Falls back to a
-        simple price average when quantities are all NULL/0 (so a row with a NULL
-        quantity cannot zero out the denominator and discard a real fill). Fail-
-        safe: any error returns 0.0 and is logged at debug, never raised.
+        entry. Return the QUANTITY-WEIGHTED average ``SUM(price*quantity)/
+        SUM(quantity)`` across the partials — but ANCHORED to the earliest matching
+        fill's ``order_id`` (Forge CRITICAL-A): aggregating the whole ``placed_at
+        +/- 120s`` window UNANCHORED would blend a prior/next same-side trip's fill
+        into the booked entry (this result feeds ``_resolve_entry_fill_price`` ->
+        realized P&L AND the stale-fill detector, so contamination corrupts the
+        money path). ``nt_executions.order_id`` is 100% populated and partials of
+        one entry share it, so the order_id anchor captures exactly this entry's
+        partials and excludes other trips. Equals the single price for a one-fill
+        entry (strict superset of the old behaviour); falls back to the single
+        earliest fill if ``order_id`` is NULL, and to ``AVG(price)`` if quantities
+        are all NULL/0. Fail-safe: any error returns 0.0, logged at debug.
         """
         from datetime import timedelta
         from sqlalchemy import text
@@ -5999,8 +6022,38 @@ class StrategyExecutor:
         try:
             start_t = placed_at - timedelta(seconds=120)
             end_t = placed_at + timedelta(seconds=120)
+            params = {
+                "account": account,
+                "instr_like": base_symbol + "%",
+                "side": entry_side,
+                "start_t": start_t,
+                "end_t": end_t,
+            }
             with get_db() as db:
-                row = db.execute(
+                # 1) Earliest matching fill -> anchor order_id for THIS entry.
+                first = db.execute(
+                    text("""
+                        SELECT order_id, price
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                          AND price IS NOT NULL
+                        ORDER BY nt_time ASC
+                        LIMIT 1
+                    """),
+                    params,
+                ).fetchone()
+                if first is None or first.price is None:
+                    return 0.0
+                # No order_id to anchor a partial cluster -> single earliest fill
+                # (exactly the old LIMIT 1 behaviour; never contaminate).
+                if first.order_id is None:
+                    return float(first.price)
+                # 2) Quantity-weighted average over ONLY this order's partials.
+                agg = db.execute(
                     text("""
                         SELECT
                           SUM(price * COALESCE(quantity, 0)) AS pq,
@@ -6011,27 +6064,23 @@ class StrategyExecutor:
                         WHERE LOWER(account) = LOWER(:account)
                           AND instrument LIKE :instr_like
                           AND side = :side
+                          AND order_id = :order_id
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
                           AND price IS NOT NULL
                     """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "start_t": start_t,
-                        "end_t": end_t,
-                    },
+                    {**params, "order_id": first.order_id},
                 ).fetchone()
-            if row is None or not row.n:
-                return 0.0
+            if agg is None or not agg.n:
+                return float(first.price)
             # Quantity-weighted average when quantities are present and positive;
-            # otherwise fall back to the simple price average so a NULL/0-quantity
-            # fill row never discards a real price.
-            if row.q is not None and float(row.q) > 0 and row.pq is not None:
-                return float(row.pq) / float(row.q)
-            if row.avg_price is not None:
-                return float(row.avg_price)
+            # otherwise fall back to the simple price average, then the single fill,
+            # so a NULL/0-quantity row never discards a real price.
+            if agg.q is not None and float(agg.q) > 0 and agg.pq is not None:
+                return float(agg.pq) / float(agg.q)
+            if agg.avg_price is not None:
+                return float(agg.avg_price)
+            return float(first.price)
         except Exception as e:  # noqa: BLE001 — entry-fill-price lookup must never break fill handling
             log.debug(
                 "broker_entry_fill_price_lookup_error: account=%s instr=%s error=%s",
@@ -7169,7 +7218,12 @@ class StrategyExecutor:
             self._update_order_fill(pending["order_db_id"], fill_price=entry_price, quantity=pending["quantity"])
             self._record_fill(pending["order_db_id"], entry_price, pending["quantity"])
             self._create_position(strategy, pending, entry_price)
-            self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
+            # #570 (Forge CRITICAL-B): nt_recovery reconstructs a CONFIRMED real
+            # entry fill + real opposite-side exit fill pair (both from
+            # nt_executions) — exactly the #564 stale-entry/fast-real-exit class.
+            # Close as BRACKET so the detector runs; classifying it FLATTEN would
+            # silently miss a phantom reconstructed through this funded-money path.
+            self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
             # V4.1.20: nt_recovery opens and closes the position in one shot, so the
             # in-memory position counter must be explicitly reset to flat (issue #109).
             strategy.current_position = 0
@@ -8295,15 +8349,19 @@ class StrategyExecutor:
             _fc_move = _frame_consistent_move(
                 entry_price, exit_price, exit_source, entry_v0_mark,
             )
+            # #570 (Forge C): log RAW move next to fc_move so a borderline
+            # frame-consistent under-report is visible in post-market review.
+            _raw_move = abs(exit_price - entry_price)
             log.warning(
                 "🚨 stale_fill_suspect: strategy_id=%d account=%s instrument=%s "
                 "exit_kind=%s exit_source=%s entry=%.4f exit=%.4f fc_move=%.4f "
-                "bracket_dist=%.4f move_mult=%.2f abs_cap=%.2f pnl=%.2f — bracket "
-                "round-trip move dwarfs the bracket (ratio or absolute cap); entry "
-                "fill likely stale/frozen-feed (#564/#570). P&L flagged SUSPECT.",
+                "raw_move=%.4f bracket_dist=%.4f move_mult=%.2f abs_cap=%.2f "
+                "pnl=%.2f — bracket round-trip move dwarfs the bracket (ratio or "
+                "absolute cap); entry fill likely stale/frozen-feed (#564/#570). "
+                "P&L flagged SUSPECT.",
                 strategy.id, strategy.broker_account_name, strategy.instrument_id,
                 exit_kind, exit_source, entry_price, exit_price, _fc_move,
-                _bracket_dist, _stale_mult, _abs_cap, realized_pnl,
+                _raw_move, _bracket_dist, _stale_mult, _abs_cap, realized_pnl,
             )
             self._mark_position_suspect(strategy.id, pos.id)
 
