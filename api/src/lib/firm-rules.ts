@@ -27,10 +27,31 @@
  */
 
 // Firm drawdown limits by (firm, account_size). Mirrors firm_configs.py
-// trailing_drawdown fields. Apex is not in firm_configs.py (it's the native
-// discovery target), but its 50K/100K trailing DD is $2,500 per project memory.
+// trailing_drawdown fields. Non-Apex firms mirror firm_configs.py.
+//
+// --- Apex convention: REAL firm rule, NOT the backtest model (issue #587) ---
+// Apex is not in firm_configs.py (it's the native discovery target). This map
+// feeds the dashboard account-health / drawdown-remaining display against the
+// operator's REAL prop-firm accounts (computeDrawdownRemaining /
+// computeDrawdownConsumedPct → live.ts + prop-farm.ts response fields only —
+// it is NOT the live breaker; that is FIRM_TRAILING_DRAWDOWN below, aligned to
+// apex.py's backtest model in PR #582). So each Apex value here is Apex's REAL
+// published Intraday Trailing Threshold, so an operator sees their true firm
+// headroom — deliberately distinct from the backtest model where they differ.
+//
+// Apex REAL trailing threshold (source: Apex Trader Funding help center,
+// "Intraday Trailing Drawdown Explained" / "Trailing Drawdown Rule", 2026-06):
+// (safety net = size + DD + $100; the trailing floor stops moving there)
+//   25K → $1,500   (safety net $26,600)    [model 1000 — REAL chosen]
+//   50K → $2,500   (safety net $52,600)    [model 2000 — REAL chosen]
+//  100K → $3,000   (safety net $103,100)   [REAL 3000 == model 3000 — coincide]
+//  150K → $5,000   (safety net $155,100)   [model 4000 — REAL chosen]
+// (apex.py APEX_V4_ACCOUNTS.trailing_drawdown = {25k:1000,50k:2000,100k:3000,150k:4000})
+//
+// #587 fixes 100K (was 2,500 — matched neither REAL 3,000 nor model 3,000) and
+// adds 150K (5,000). Refs #565, PR #582 (Forge M9).
 export const FIRM_DRAWDOWN: Record<string, Record<number, number>> = {
-  apex:         { 25000: 1500, 50000: 2500, 100000: 2500 },
+  apex:         { 25000: 1500, 50000: 2500, 100000: 3000, 150000: 5000 },
   tradeify:     { 50000: 2000, 100000: 3000 },
   mffu:         { 50000: 2000, 100000: 3000 },
   bulenox:      { 50000: 2500, 100000: 3000 },
@@ -174,8 +195,11 @@ export const FIRM_DAILY_LOSS_LIMIT: Record<string, Record<number, number | null>
 };
 
 // This is the #470 live-seat trailing-DD mirror. It intentionally differs from
-// FIRM_DRAWDOWN for Apex: FIRM_DRAWDOWN keeps an older dashboard EOD-pessimism
-// convention, while live-seat risk limits must match apex.py:1475-1481 exactly.
+// FIRM_DRAWDOWN for Apex: FIRM_DRAWDOWN shows Apex's REAL published trailing
+// thresholds for the operator-facing dashboard headroom display (#587), while
+// these live-seat risk limits must match apex.py's backtest model exactly
+// (apex.py:1475-1481). They coincide at 100K (both 3,000) but differ at 25K
+// (real 1,500 vs model 1,000), 50K (2,500 vs 2,000), and 150K (5,000 vs 4,000).
 export const FIRM_TRAILING_DRAWDOWN: Record<string, Record<number, number>> = {
   // All four Apex sizes per apex.py:1469-1490 — an unmapped size would derive
   // maxDrawdown=null = breaker DISABLED on a real seat (#565 review / Forge H5).
