@@ -432,7 +432,7 @@ class _HarnessExecutor:
     def _save_strategy_state(self, strategy) -> None:
         pass
 
-    def _close_position(self, strategy, exit_price) -> None:
+    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> None:
         pass
 
 
@@ -614,7 +614,7 @@ class _DriveExecutor:
     def _save_strategy_state(self, strategy) -> None:
         self.save_state_calls.append(strategy.id)
 
-    def _close_position(self, strategy, exit_price) -> None:
+    def _close_position(self, strategy, exit_price, exit_kind="flatten") -> None:
         self.close_position_calls.append((strategy.id, exit_price))
 
 
