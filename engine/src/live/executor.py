@@ -450,15 +450,19 @@ _DEFAULT_STALE_FILL_MOVE_MULT = 1.5
 _DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD = 2800.0
 
 # #570 (M1): exit-kind discriminant threaded into _close_position. The move-vs-
-# bracket physical-impossibility invariant only holds for a BRACKET (TP/SL) exit,
-# whose fill is pinned near the bracket level. A market FLATTEN (session/signal
-# close, reconcile, recovery, heartbeat) can legitimately settle far from the
-# bracket, so the detector must NOT fire there (that was the alarm-fatigue source
-# the wider 2.5 mult papered over). Only the two paths explicitly detected as
-# TP/SL exits are "bracket"; everything else is "flatten". The default is
-# "flatten" so a NEW (or accidentally-unclassified) call site fails SAFE — it
-# cannot raise a spurious phantom alarm, only at worst miss one on an observe-
-# only detector.
+# bracket physical-impossibility invariant holds for a BRACKET exit — a confirmed
+# round-trip whose exit is pinned to the bracket: the two paths that INFER a TP/SL
+# exit from the broker position being gone (tp_sl_exit_detected,
+# ct_tp_sl_exit_detected) AND the two that close against a REAL matched
+# opposite-side exit fill (exit_fill_detected, nt_recovery — Forge CRITICAL-B,
+# these carry the detector's stale-entry/fast-real-exit target class). A market
+# FLATTEN (session/signal close via bar-close, reconcile, heartbeat) can
+# legitimately settle far from the bracket, so the detector must NOT fire there
+# (that was the alarm-fatigue source the wider 2.5 mult papered over). The default
+# is "flatten" so a NEW (or accidentally-unclassified) call site fails SAFE — it
+# cannot raise a spurious phantom alarm, only at worst miss one on an observe-only
+# detector. (Currently 4 bracket call sites + 7 flatten; do NOT re-flip the four
+# bracket sites to flatten without re-reading Forge CRITICAL-B on PR #682.)
 _EXIT_KIND_BRACKET = "bracket"
 _EXIT_KIND_FLATTEN = "flatten"
 
