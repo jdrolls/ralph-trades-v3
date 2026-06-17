@@ -14,6 +14,7 @@ import {
   computeDrawdownConsumedPct,
   deriveSeatLimits,
 } from '../lib/firm-rules';
+import { filterBacktestWindow } from '../lib/backtest-window';
 
 // Issue #124 — NT session log auto-export. NinjaScript POSTs per-account
 // session summary at session close; payloads merged into one file per day
@@ -813,12 +814,17 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
   `;
 
   // --- #656: Recent backtest trades (last ~2 weeks of the winner's backtest window) ---
-  // Source: runs.raw_results->'trades' (discovery backtest), records shaped by the
-  // vectorized backtester: EntryTime/ExitTime/Direction/EntryPrice/ExitPrice/ExitReason/Profit.
-  // Profit is dollars at 1 contract — scale by the seat's contract_size so the magnitudes are
-  // directly comparable with the live table above.
+  // Source: runs.raw_results->'trades' (discovery backtest), records shaped by the vectorized
+  // backtester: EntryTime/ExitTime/Direction/EntryPrice/ExitPrice/ExitReason/Profit. Profit is
+  // dollars at 1 contract — scale by the seat's contract_size so magnitudes are comparable with
+  // the live table. Window/scaling/normalization is the pure filterBacktestWindow() (lib + tests).
   const BACKTEST_WINDOW_DAYS = 14;
-  const contractSize = Number(strategy.contract_size) || 1;
+  // Guard contract_size: NULL/0/NaN must NOT silently become a 1x scale that the meta then claims
+  // is correct. scaled_to_contracts=null tells the UI to label the table "per 1 contract" instead.
+  const rawContractSize = Number(strategy.contract_size);
+  const contractSizeValid = Number.isFinite(rawContractSize) && rawContractSize > 0;
+  const contractMultiplier = contractSizeValid ? rawContractSize : 1;
+
   const btRows = await sql`
     SELECT r.raw_results->'trades' AS bt_trades, r.backtest_end
     FROM live_strategies ls
@@ -826,68 +832,33 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
     JOIN runs r ON r.id = w.run_id
     WHERE ls.id = ${id}
   `;
-
-  type RawBacktestTrade = {
-    EntryTime?: string; ExitTime?: string; CloseTime?: string;
-    Direction?: string; EntryPrice?: number; ExitPrice?: number;
-    ExitReason?: string; Profit?: number;
-  };
-  const rawBt: RawBacktestTrade[] = Array.isArray(btRows[0]?.bt_trades)
-    ? (btRows[0].bt_trades as RawBacktestTrade[])
-    : [];
   const backtestEnd: string | null = btRows[0]?.backtest_end ?? null;
 
-  // Anchor the window to the latest backtest exit so it tracks the actual data window,
-  // not a clock-now that may post-date the discovery backtest.
-  const exitMs = (t: RawBacktestTrade): number => {
-    const v = t.ExitTime ?? t.CloseTime ?? t.EntryTime;
-    const ms = v ? Date.parse(v) : NaN;
-    return Number.isFinite(ms) ? ms : NaN;
-  };
-  const latestExitMs = rawBt.reduce((mx, t) => {
-    const ms = exitMs(t);
-    return Number.isFinite(ms) && ms > mx ? ms : mx;
-  }, NaN);
-  const windowFloorMs = Number.isFinite(latestExitMs)
-    ? latestExitMs - BACKTEST_WINDOW_DAYS * 86400000
-    : NaN;
-
-  const backtestTrades = rawBt
-    .filter((t) => {
-      const ms = exitMs(t);
-      return Number.isFinite(ms) && (!Number.isFinite(windowFloorMs) || ms >= windowFloorMs);
-    })
-    .sort((a, b) => exitMs(b) - exitMs(a))
-    .map((t, i) => ({
-      id: i,
-      direction: t.Direction === 'Short' ? 'Short' : 'Long',
-      entry_price: Number(t.EntryPrice) || 0,
-      exit_price: Number(t.ExitPrice) || 0,
-      // Per-contract dollar profit scaled to the live seat's contract size.
-      pnl: (Number(t.Profit) || 0) * contractSize,
-      exit_reason: t.ExitReason ?? null,
-      entry_time: t.EntryTime ?? null,
-      exit_time: t.ExitTime ?? t.CloseTime ?? null,
-    }));
+  const btWindow = filterBacktestWindow(btRows[0]?.bt_trades, BACKTEST_WINDOW_DAYS, contractMultiplier);
+  const backtestTrades = btWindow.trades;
 
   const backtestMeta = {
-    available: rawBt.length > 0,
+    available: btWindow.total_backtest_trades > 0,
     window_days: BACKTEST_WINDOW_DAYS,
-    window_end: backtestEnd,
+    backtest_end: backtestEnd, // run's configured end date
+    latest_trade_at: btWindow.latest_trade_at, // anchor — the latest backtest exit actually shown
     shown_trades: backtestTrades.length,
-    total_window_trades: rawBt.length,
-    scaled_to_contracts: contractSize,
+    total_backtest_trades: btWindow.total_backtest_trades,
+    scaled_to_contracts: contractSizeValid ? rawContractSize : null,
   };
 
   // --- #656: Strategy-replacement provenance — every strategy that has run on this seat ---
   // live_strategies is UNIQUE(winner_id, sim_account_id): a replacement is a distinct row, so the
   // seat (sim_account_id) accumulates a history of strategies. Surfacing it makes clear the headline
   // P&L above belongs ONLY to the current strategy since its deployment, not the seat's whole history.
+  // The lp join is floored at 2026-03-25 to match every other P&L query on this surface
+  // (stats / daily_breakdown / trades above; gotcha #24): pre-2026-03-25 positions are known-bad
+  // pre-V4.0.6 TP/SL-bug data and are excluded everywhere, so the provenance totals here must use
+  // the SAME floor or they would disagree with the floored headline StatCards.
   const accountHistory = await sql`
     SELECT ls.id,
            ls.is_enabled,
            ls.created_at,
-           ls.last_trade_date,
            w.name AS winner_name,
            w.strategy_type_id,
            w.instrument_id,
@@ -897,7 +868,9 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
            MAX(lp.closed_at) FILTER (WHERE lp.closed_at IS NOT NULL) AS last_trade_at
     FROM live_strategies ls
     JOIN winners w ON w.id = ls.winner_id
-    LEFT JOIN live_positions lp ON lp.live_strategy_id = ls.id
+    LEFT JOIN live_positions lp
+      ON lp.live_strategy_id = ls.id
+      AND lp.opened_at >= '2026-03-25'
     WHERE ls.sim_account_id = ${strategy.sim_account_id}
     GROUP BY ls.id, w.name, w.strategy_type_id, w.instrument_id
     ORDER BY ls.created_at DESC
@@ -947,7 +920,6 @@ router.get('/api/live/strategies/:id/stats', async (c) => {
       is_enabled: a.is_enabled,
       is_current: a.id === Number(id),
       deployed_at: a.created_at,
-      last_trade_date: a.last_trade_date,
       first_trade_at: a.first_trade_at,
       last_trade_at: a.last_trade_at,
       trade_count: Number(a.trade_count),

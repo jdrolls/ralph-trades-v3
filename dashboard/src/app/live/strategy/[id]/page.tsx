@@ -411,8 +411,11 @@ export default function StrategyDetailPage() {
 
   const trades = detail.trades;
   const liveTrades = trades.map(liveToDisplay);
-  const btContracts = backtest_meta?.scaled_to_contracts ?? (Number(strategy.contract_size) || 1);
-  const backtestTrades = (detail.backtest_trades || []).map((t) => backtestToDisplay(t, btContracts));
+  // scaled_to_contracts is null when the seat's contract size is unavailable — the API then
+  // scaled backtest pnl by 1, so the Qty column / label reflect 1 contract (not a fabricated size).
+  const scaledTo = backtest_meta?.scaled_to_contracts ?? null;
+  const displayContracts = scaledTo ?? 1;
+  const backtestTrades = (detail.backtest_trades || []).map((t) => backtestToDisplay(t, displayContracts));
 
   // Compute streaks (trades are most recent first → reverse for sequential analysis)
   const orderedTrades = [...trades].reverse();
@@ -436,9 +439,16 @@ export default function StrategyDetailPage() {
 
   const deployedNote = `Deployed ${formatShortDate(strategy.created_at)} · showing only this strategy's trades on ${strategy.account_name}`;
 
+  // Label anchored to the latest backtest exit actually shown (latest_trade_at), NOT the run's
+  // configured backtest_end — those differ when the strategy stopped trading before the run was
+  // recorded, and the rows shown follow latest_trade_at.
+  const scaleNote = scaledTo != null
+    ? `scaled to ${scaledTo} contract${scaledTo !== 1 ? 's' : ''}`
+    : 'per 1 contract — live contract size unavailable';
   const backtestNote = backtest_meta?.available
-    ? `Last ${backtest_meta.window_days} days of backtest window${backtest_meta.window_end ? ` ending ${formatShortDate(backtest_meta.window_end)}` : ''} · scaled to ${btContracts} contract${btContracts !== 1 ? 's' : ''}`
+    ? `Last ${backtest_meta.window_days} days of backtest${backtest_meta.latest_trade_at ? ` through ${formatShortDate(backtest_meta.latest_trade_at)}` : ''} · ${scaleNote}`
     : undefined;
+  const backtestNoteColor = backtest_meta?.available && scaledTo == null ? 'text-yellow-400' : undefined;
 
   return (
     <div className="space-y-6">
@@ -545,6 +555,7 @@ export default function StrategyDetailPage() {
             : 'Backtest trade data is not stored for this strategy.'
         }
         headerNote={backtestNote}
+        headerNoteColor={backtestNoteColor}
       />
     </div>
   );
