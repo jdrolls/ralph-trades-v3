@@ -438,12 +438,18 @@ class CrossTradeTrader:
 
     # -- REST API methods for state queries --
 
-    async def get_positions(self, account_name: Optional[str] = None) -> list[PositionInfo]:
+    async def get_positions(self, account_name: Optional[str] = None,
+                            raise_on_degraded: bool = False) -> list[PositionInfo]:
         """Get current positions via REST API.
 
         IMPORTANT: CrossTrade's ?account= filter is broken — it returns ALL
         positions regardless of the account parameter. We fetch unfiltered
         and filter client-side by the 'account' field in each response object.
+
+        raise_on_degraded (#677): forwarded to client.get_positions — when True a
+        malformed/204/error body RAISES instead of normalizing to [] (so a degraded
+        read fail-CLOSES rather than reporting 'no open positions'). Default False
+        preserves every existing caller.
 
         CrossTrade REST response format:
         {
@@ -460,7 +466,7 @@ class CrossTradeTrader:
         V4.1.19: removed internal exception swallowing (issue #100).
         """
         # Always fetch ALL positions (unfiltered) — the ?account= param is broken
-        raw = await self.client.get_positions()
+        raw = await self.client.get_positions(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
 

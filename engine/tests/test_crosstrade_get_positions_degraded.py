@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Regression for CrossTrade get_positions raise_on_degraded (#677).
+
+A degraded but non-raising /positions body (204 / null / error envelope lacking a
+'positions' key) was silently normalized to [] by client.get_positions — so a
+consumer that treats [] as 'confirmed flat' (the follower-liveness heartbeat) fails
+OPEN. With raise_on_degraded=True the malformed body must RAISE CrossTradeAPIError;
+a genuine {positions:[],success:true} empty must stay a clean [] read; and the
+default (False) must preserve every existing caller's []-on-degraded behavior.
+
+Imports httpx via the client -> run on the real engine venv (dora), not depless.
+Run:  python3 -m pytest engine/tests/test_crosstrade_get_positions_degraded.py
+      (also runnable standalone: python3 engine/tests/test_crosstrade_get_positions_degraded.py)
+"""
+import asyncio
+
+from src.crosstrade.auth import CrossTradeAuth
+from src.crosstrade.client import CrossTradeClient, CrossTradeAPIError
+
+
+def _client_returning(body):
+    c = CrossTradeClient(CrossTradeAuth())
+
+    async def _fake_get(path):   # replace the HTTP layer; get_positions calls self.get
+        return body
+    c.get = _fake_get
+    return c
+
+
+def _get_positions(body, **kw):
+    return asyncio.run(_client_returning(body).get_positions(**kw))
+
+
+def test_degraded_body_raises_when_strict():
+    for bad in ({}, {"success": False, "error": "down"}, {"count": 0}, None, 0, "oops"):
+        raised = False
+        try:
+            _get_positions(bad, raise_on_degraded=True)
+        except CrossTradeAPIError:
+            raised = True
+        assert raised, f"expected CrossTradeAPIError for degraded body {bad!r}"
+
+
+def test_confirmed_empty_does_not_raise_when_strict():
+    """A genuine empty read ({positions:[],success:true}) is confirmed-flat, not
+    degraded -> returns [] even in strict mode (no false COPIER_UNREACHABLE)."""
+    assert _get_positions({"positions": [], "count": 0, "success": True},
+                          raise_on_degraded=True) == []
+
+
+def test_dict_with_positions_returned_when_strict():
+    body = {"positions": [{"account": "A", "instrument": "MES JUN26",
+                           "marketPosition": "Long", "quantity": 1}],
+            "success": True}
+    assert _get_positions(body, raise_on_degraded=True) == body["positions"]
+
+
+def test_bare_list_returned_when_strict():
+    body = [{"account": "A", "instrument": "MES JUN26", "marketPosition": "Long",
+             "quantity": 1}]
+    assert _get_positions(body, raise_on_degraded=True) == body
+
+
+def test_default_off_preserves_empty_normalization():
+    """Every existing caller (default raise_on_degraded=False) keeps the
+    []-on-degraded behavior byte-for-byte — zero blast radius."""
+    assert _get_positions({"success": False}) == []
+    assert _get_positions(None) == []
+    assert _get_positions({}) == []
+
+
+if __name__ == "__main__":
+    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    p = f = 0
+    for fn in fns:
+        try:
+            fn(); p += 1; print(f"PASS {fn.__name__}")
+        except Exception as e:  # noqa: BLE001
+            f += 1
+            import traceback
+            print(f"FAIL {fn.__name__}: {e!r}"); traceback.print_exc()
+    print(f"\n{p} passed, {f} failed")
+    raise SystemExit(1 if f else 0)

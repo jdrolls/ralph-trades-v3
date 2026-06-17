@@ -91,10 +91,21 @@ cd "$ENGINE_DIR"
 # shellcheck disable=SC1091
 source .venv/bin/activate
 
+# E3 (#652): the direct CrossTrade current-position probe runs by default so the
+# feature is LIVE (not a dormant flag). Kill-switch: FOLLOWER_HEARTBEAT_CT_PROBE=0
+# -> --no-ct-probe (bounded-fill E1 reconcile only) if the live CT REST call must
+# be disabled fast without a code change.
+if [[ "${FOLLOWER_HEARTBEAT_CT_PROBE:-1}" == "0" ]]; then
+    CT_PROBE_FLAG="--no-ct-probe"
+else
+    CT_PROBE_FLAG="--ct-probe"
+fi
+
 EXIT_CODE=0
 timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/overnight_follower_heartbeat.py" \
     --lookback-minutes "${FOLLOWER_HEARTBEAT_LOOKBACK:-2880}" \
     --max-lag-minutes "${FOLLOWER_HEARTBEAT_MAX_LAG:-10}" \
+    "$CT_PROBE_FLAG" \
     > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 RAN=1  # heartbeat executed (whatever its exit) — the result branches below own paging
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
