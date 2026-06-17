@@ -1,4 +1,4 @@
-"""Regression tests for the #564 stale-fill round-trip detector.
+"""Regression tests for the #564 stale-fill round-trip detector + #570 v2.
 
 Issue #564: on 2026-06-10 the NT sim-master GC feed froze ~14:02→15:01, so the
 entry leg booked at a ~45pt-stale price while the exit booked at the real market.
@@ -6,19 +6,26 @@ This produced round-trips whose realized move dwarfs the strategy's own bracket
 distance — physically impossible under correct fills — and booked a phantom
 +$9k master P&L (live funded seat 243 alone: +$4,550).
 
-Two layers are pinned here:
-  1. ``_is_stale_fill_roundtrip`` — the pure, frame-internal (entry-vs-exit)
-     detector. Replays the real 15:01 numbers + edge guards. Literal data only
-     (no module-constant imports) so the suite is immune to a sibling test file
-     that mocks pandas/numpy at import time.
-  2. ``_close_position`` integration — the orchestration that reads
-     ``tp_ticks``/``sl_ticks``, fires the loud ``🚨 stale_fill_suspect`` alarm,
-     and persists ``entry_suspect`` via a BEST-EFFORT post-close UPDATE that can
-     never brick the close (deploy-order safety: column may not exist yet). The
-     pure helper passing does not prove this wiring works — a field-name or
-     plumbing regression silently disables the detector while every pure test
-     still passes (the "buggy verdict-logic hides in the untested orchestration"
-     class), so these drive the real ``_close_position``.
+Issue #570 (v2) refines the detector with four robustness changes:
+  • M1 exit-kind gate  — the detector fires ONLY on a bracket (TP/SL) exit; a
+    market flatten can legitimately exceed the bracket, so it is never flagged.
+  • M3 frame-consistent — entry vs exit resolved into one frame via
+    ``entry_v0_mark`` + ``exit_source`` so gold's ~25pt ``.v.0`` basis offset is
+    not a spurious move; this lets the default mult drop 2.5 -> 1.5.
+  • M2 absolute cap    — a second OR-gate on the per-contract dollar move catches
+    wide-bracket phantoms (259-class) the ratio is too loose for.
+  • M4 qty-weighted    — ``_lookup_broker_entry_fill_price`` averages multi-fill
+    entries by quantity instead of taking the first partial.
+
+Layers pinned here:
+  1. ``_frame_consistent_move`` / ``_is_stale_fill_roundtrip`` — pure detector.
+  2. ``_close_position`` integration — the orchestration (param read, exit-kind
+     gate, loud ``🚨 stale_fill_suspect`` alarm, best-effort ``entry_suspect``
+     MARK) that the pure helpers do not prove.
+  3. ``_lookup_broker_entry_fill_price`` — the qty-weighted entry-fill average.
+
+Literal data only (no module-constant imports for numeric fixtures) so the suite
+is immune to a sibling test file that mocks pandas/numpy at import time.
 """
 from __future__ import annotations
 
@@ -26,135 +33,205 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from src.live.executor import _is_stale_fill_roundtrip, StrategyExecutor
+from src.live.executor import (
+    _EXIT_KIND_BRACKET,
+    _EXIT_KIND_FLATTEN,
+    _frame_consistent_move,
+    _is_stale_fill_roundtrip,
+    StrategyExecutor,
+)
 
-# GC tick size; DEFAULT_MULT mirrors config.ralph_stale_fill_move_mult's default.
+# GC tick size; DEFAULT_MULT mirrors config.ralph_stale_fill_move_mult's #570 default.
 GC_TICK = 0.1
-DEFAULT_MULT = 2.5
+GC_PV = 100.0
+DEFAULT_MULT = 1.5
+DEFAULT_ABS_CAP = 2800.0
 
 
 # ---------------------------------------------------------------------------
-# Pure detector — _is_stale_fill_roundtrip
+# M3 — _frame_consistent_move (entry/exit resolved into one frame)
+# ---------------------------------------------------------------------------
+
+def test_fc_move_broker_exit_is_real_frame_delta():
+    # A broker (real traded-contract) exit is already in the entry's frame: no
+    # basis adjustment, move == |exit - entry|, even when a v0 mark is present.
+    assert _frame_consistent_move(4124.0, 4137.0, "broker", 4149.0) == 13.0
+
+
+def test_fc_move_passed_v0_fallback_basis_removed():
+    # NORMAL gold round-trip whose exit fell back to the .v.0 frame: entry real
+    # 4124.0, .v.0 mark at entry 4149.0 (basis 25), exit booked at the .v.0 close
+    # ~4149.0. Raw |exit-entry|=25 (spurious), but the basis-corrected term is ~0,
+    # so the frame-consistent move is ~0 — NOT a real move.
+    assert _frame_consistent_move(4124.0, 4149.0, "passed", 4149.0) == 0.0
+
+
+def test_fc_move_passed_already_real_not_double_corrected():
+    # 7523's "passed" price is already real-frame (from _compute_bracket_exit_price).
+    # The min() must pick the real-frame delta (13), NOT the basis-corrected one
+    # (~|13-25|=12... here exit=4137 real, basis=25 -> |4112-4124|=12). min(13,12)=12
+    # — still small, so a clean TP is never flagged regardless of which frame the
+    # passed price was actually in. (False-positive-proof either way.)
+    assert _frame_consistent_move(4124.0, 4137.0, "passed", 4149.0) == 12.0
+
+
+def test_fc_move_null_v0_mark_is_plain_delta():
+    # Non-gold / pre-#461: NULL v0 mark -> basis 0 -> plain |exit - entry|.
+    assert _frame_consistent_move(4169.60, 4124.10, "passed", None) == 45.5
+
+
+def test_fc_move_true_phantom_survives_in_both_frames():
+    # A genuine stale-entry phantom moves far in BOTH frames, so the min stays
+    # large. Frozen-feed: entry real 4169.6, v0 mark also frozen ~4169.6 (basis 0),
+    # exit real 4124.1 -> 45.5 in both -> 45.5.
+    assert _frame_consistent_move(4169.60, 4124.10, "passed", 4169.60) == 45.5
+
+
+# ---------------------------------------------------------------------------
+# Pure detector — _is_stale_fill_roundtrip (ratio gate, default mult 1.5)
 # ---------------------------------------------------------------------------
 
 def test_strategy_243_live_funded_phantom_fires_at_default():
     # Real 15:01 event: donchian, entry 4169.60 (stale) -> exit 4124.10 (real).
-    # bracket = max(139, 63) * 0.1 = 13.9; 2.5 * 13.9 = 34.75; move 45.5 > 34.75.
+    # bracket = max(139,63)*0.1 = 13.9; 1.5*13.9 = 20.85; move 45.5 > 20.85 -> fire.
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.60, exit_price=4124.10,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4169.60, 4124.10, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
     ) is True
 
 
-def test_gold_frame_mix_not_false_flagged_at_default():
-    # FP-resistance: a NORMAL gold round-trip whose exit fell back to the .v.0
-    # frame shows a spurious ~25pt move vs a 13.9pt bracket. At the 2.5 default
-    # (34.75 threshold) this must NOT flag — else every frame-mixed gold trade
-    # pages the operator (alarm fatigue). This is exactly why 2.5 > 1.5.
+def test_gold_frame_mix_not_false_flagged_at_tight_mult():
+    # FP-resistance (M3): a NORMAL gold round-trip whose exit fell back to the
+    # .v.0 frame shows a spurious ~25pt RAW move, but the frame-consistent move is
+    # ~0. At the tight 1.5 default this MUST NOT flag — the whole reason 2.5 could
+    # drop to 1.5. entry real 4124, v0 mark 4149 (basis 25), exit .v.0 4149.
     assert _is_stale_fill_roundtrip(
-        entry_price=4124.0, exit_price=4124.0 + 25.0,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4124.0, 4149.0, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="passed", entry_v0_mark=4149.0, point_value=GC_PV,
     ) is False
 
 
-def test_strategy_259_wide_bracket_under_catches_at_default():
-    # 259 (bench) had a very wide TP (250 ticks = 25pt). bracket=25, 2.5*25=62.5;
-    # stale move 45.9 < 62.5 -> DELIBERATELY NOT flagged at the default (the
-    # documented wide-bracket false-negative, #564 follow-up). A tighter mult of
-    # 1.5 WOULD catch it (37.5 threshold) — proving the miss is a threshold choice,
-    # not a logic bug.
+def test_zero_move_not_flagged():
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.60, exit_price=4123.70,
-        tp_ticks=250, sl_ticks=22, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
-    ) is False
-    assert _is_stale_fill_roundtrip(
-        entry_price=4169.60, exit_price=4123.70,
-        tp_ticks=250, sl_ticks=22, tick_size=GC_TICK, move_mult=1.5,
-    ) is True
-
-
-def test_strategy_253_zero_move_not_flagged():
-    # 253 booked entry 4169.60 == exit 4169.60 (~$0, no phantom) -> must NOT flag.
-    assert _is_stale_fill_roundtrip(
-        entry_price=4169.60, exit_price=4169.60,
-        tp_ticks=100, sl_ticks=52, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
-    ) is False
-
-
-def test_boundary_straddle_at_applied_mult():
-    # Pin the actual cutoff (mult * bracket), not just 1x. bracket=13.9, mult=2.5
-    # -> cutoff 34.75. Just over fires; just under does not.
-    assert _is_stale_fill_roundtrip(
-        entry_price=4000.0, exit_price=4000.0 + 34.76,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
-    ) is True
-    assert _is_stale_fill_roundtrip(
-        entry_price=4000.0, exit_price=4000.0 + 34.74,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
-    ) is False
-
-
-def test_exact_cutoff_not_flagged():
-    # Move exactly == mult * bracket must NOT flag (strict > only).
-    assert _is_stale_fill_roundtrip(
-        entry_price=4000.0, exit_price=4000.0 + 2.5 * 13.9,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4169.60, 4169.60, 100, 52, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
     ) is False
 
 
 def test_legitimate_within_bracket_not_flagged():
-    # A normal donchian winner exiting near its TP: move 13.0 < 34.75 -> not flagged.
+    # Donchian winner exiting near TP: move 13.0 < 1.5*13.9=20.85 -> not flagged.
     assert _is_stale_fill_roundtrip(
-        entry_price=4124.0, exit_price=4137.0,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4124.0, 4137.0, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
+    ) is False
+
+
+def test_boundary_straddle_at_applied_mult():
+    # Pin the cutoff (mult*bracket). bracket=13.9, mult=1.5 -> cutoff 20.85.
+    assert _is_stale_fill_roundtrip(
+        4000.0, 4000.0 + 20.86, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
+    ) is True
+    assert _is_stale_fill_roundtrip(
+        4000.0, 4000.0 + 20.84, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
+    ) is False
+
+
+def test_exact_cutoff_not_flagged():
+    # Move exactly == mult*bracket must NOT flag (strict > only). Disable abs cap
+    # to isolate the ratio gate.
+    assert _is_stale_fill_roundtrip(
+        4000.0, 4000.0 + 1.5 * 13.9, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV, abs_move_cap_usd=0.0,
     ) is False
 
 
 def test_short_side_uses_abs_move():
-    # Short entry above, exit below: abs() handles direction. 4137 -> 4124 = 13.
     assert _is_stale_fill_roundtrip(
-        entry_price=4137.0, exit_price=4124.0,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4137.0, 4124.0, 139, 63, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
     ) is False
 
 
-def test_bracketless_strategy_never_flagged():
-    # No bracket (tp == sl == 0) has no reference distance -> never flagged, even on
-    # a huge move (and never divides by zero).
+# ---------------------------------------------------------------------------
+# M2 — absolute per-contract dollar cap (second OR-gate)
+# ---------------------------------------------------------------------------
+
+def test_259_wide_bracket_phantom_caught_by_abs_cap():
+    # 259-class wide bracket: tp=250 ticks=25pt -> ratio threshold 1.5*25=37.5pt.
+    # A 30pt (~$3k) phantom is UNDER the ratio (30 < 37.5) but the abs cap fires:
+    # 30*100=$3000 > $2800 AND move 30 > bracket 25.
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.6, exit_price=4124.1,
-        tp_ticks=0, sl_ticks=0, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4169.60, 4169.60 - 30.0, 250, 22, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV, abs_move_cap_usd=DEFAULT_ABS_CAP,
+    ) is True
+
+
+def test_259_wide_bracket_phantom_missed_when_abs_cap_disabled():
+    # Proves the abs cap is LOAD-BEARING: with the cap disabled (0), the same 30pt
+    # phantom slips under the 37.5pt ratio threshold -> not flagged.
+    assert _is_stale_fill_roundtrip(
+        4169.60, 4169.60 - 30.0, 250, 22, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV, abs_move_cap_usd=0.0,
+    ) is False
+
+
+def test_legit_wide_bracket_tp_not_flagged_by_abs_cap():
+    # A legit at-bracket exit on an even wider bracket (tp=400 ticks=40pt, move 40pt
+    # == bracket): move_dollars 40*100=$4000 > cap, BUT move (40) is NOT > bracket
+    # (40), so the abs cap does NOT fire. Guards against flagging deep-TP winners.
+    assert _is_stale_fill_roundtrip(
+        4000.0, 4040.0, 400, 22, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV, abs_move_cap_usd=DEFAULT_ABS_CAP,
+    ) is False
+
+
+def test_abs_cap_disabled_when_point_value_zero():
+    # No point_value -> cannot dollarize the move -> abs cap inert (ratio only).
+    assert _is_stale_fill_roundtrip(
+        4169.60, 4169.60 - 30.0, 250, 22, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=0.0, abs_move_cap_usd=DEFAULT_ABS_CAP,
+    ) is False
+
+
+# ---------------------------------------------------------------------------
+# Guards
+# ---------------------------------------------------------------------------
+
+def test_bracketless_strategy_never_flagged():
+    assert _is_stale_fill_roundtrip(
+        4169.6, 4124.1, 0, 0, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV, abs_move_cap_usd=DEFAULT_ABS_CAP,
     ) is False
 
 
 def test_non_positive_tick_size_guard():
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.6, exit_price=4124.1,
-        tp_ticks=139, sl_ticks=63, tick_size=0.0, move_mult=DEFAULT_MULT,
+        4169.6, 4124.1, 139, 63, 0.0, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
     ) is False
 
 
 def test_non_positive_mult_guard():
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.6, exit_price=4124.1,
-        tp_ticks=139, sl_ticks=63, tick_size=GC_TICK, move_mult=0.0,
+        4169.6, 4124.1, 139, 63, GC_TICK, 0.0,
+        exit_source="broker", point_value=GC_PV,
     ) is False
 
 
 def test_none_ticks_treated_as_zero_bracket():
-    # Defensive: None ticks (missing params) must not raise; treated as no bracket.
     assert _is_stale_fill_roundtrip(
-        entry_price=4169.6, exit_price=4124.1,
-        tp_ticks=None, sl_ticks=None, tick_size=GC_TICK, move_mult=DEFAULT_MULT,
+        4169.6, 4124.1, None, None, GC_TICK, DEFAULT_MULT,
+        exit_source="broker", point_value=GC_PV,
     ) is False
 
 
 # ---------------------------------------------------------------------------
-# _close_position integration — wiring + alarm + best-effort suspect MARK
+# _close_position integration — exit-kind gate + alarm + best-effort MARK
 # ---------------------------------------------------------------------------
 
 def _executor():
-    # Private methods rely only on module-level get_db()/log + the passed strategy.
     return StrategyExecutor.__new__(StrategyExecutor)
 
 
@@ -182,81 +259,230 @@ def _close_mock_db(pos, rowcount=1):
     return cm, db
 
 
-def test_close_position_marks_suspect_and_alarms_on_phantom(caplog):
-    """The real 15:01 243 round-trip drives _close_position end-to-end: a loud
-    🚨 stale_fill_suspect WARNING fires AND the best-effort suspect MARK is invoked
-    with this position's id. Proves the orchestration (param read + alarm + mark),
-    not just the pure helper."""
+def _phantom_pos():
+    # entry_v0_mark None -> plain-delta path; the freeze case (45.5pt) still fires.
+    return SimpleNamespace(
+        id=4074, quantity=-1, avg_entry_price=4169.60, opened_at=None,
+        entry_v0_mark=None,
+    )
+
+
+def test_close_position_bracket_phantom_marks_and_alarms(caplog):
+    """The real 15:01 243 round-trip on a BRACKET exit drives _close_position
+    end-to-end: a loud 🚨 stale_fill_suspect WARNING fires AND the best-effort
+    suspect MARK is invoked with this position's id."""
     ex = _executor()
     strat = _gc_243_strategy()
-    pos = SimpleNamespace(id=4074, quantity=-1, avg_entry_price=4169.60, opened_at=None)
-    cm, _db = _close_mock_db(pos)
+    cm, _db = _close_mock_db(_phantom_pos())
     with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
          patch("src.live.executor.get_db", return_value=cm), \
-         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "passed")), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "broker")), \
          patch.object(ex, "_mark_position_suspect") as mark, \
          patch.object(ex, "_save_strategy_state"):
-        ex._close_position(strat, 4124.10)
+        ex._close_position(strat, 4124.10, _EXIT_KIND_BRACKET)
     assert "stale_fill_suspect" in caplog.text
     assert "strategy_id=243" in caplog.text
     mark.assert_called_once_with(243, 4074)
 
 
-def test_close_position_clean_roundtrip_no_alarm_no_mark(caplog):
-    """A normal within-bracket round-trip must NOT alarm and must NOT invoke the
-    suspect MARK — the close path stays exactly as before for legit trades."""
+def test_close_position_flatten_phantom_does_not_alarm(caplog):
+    """M1 exit-kind gate: the SAME physically-large round-trip on a FLATTEN exit
+    must NOT alarm and must NOT mark — a market flatten can legitimately exceed
+    the bracket, so flagging it is alarm-fatigue noise."""
     ex = _executor()
     strat = _gc_243_strategy()
-    # entry 4124.0 -> exit 4137.0 = 13pt move, well under 2.5*13.9=34.75.
-    pos = SimpleNamespace(id=4075, quantity=-1, avg_entry_price=4124.0, opened_at=None)
+    cm, _db = _close_mock_db(_phantom_pos())
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
+         patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "broker")), \
+         patch.object(ex, "_mark_position_suspect") as mark, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 4124.10, _EXIT_KIND_FLATTEN)
+    assert "stale_fill_suspect" not in caplog.text
+    mark.assert_not_called()
+
+
+def test_close_position_default_exit_kind_is_flatten_fails_safe(caplog):
+    """Omitting exit_kind defaults to flatten -> a new/unclassified caller cannot
+    raise a spurious phantom alarm (the M1 fail-safe default)."""
+    ex = _executor()
+    strat = _gc_243_strategy()
+    cm, _db = _close_mock_db(_phantom_pos())
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
+         patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "broker")), \
+         patch.object(ex, "_mark_position_suspect") as mark, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 4124.10)  # no exit_kind
+    assert "stale_fill_suspect" not in caplog.text
+    mark.assert_not_called()
+
+
+def test_close_position_gold_frame_mix_bracket_not_flagged(caplog):
+    """M3 end-to-end: a normal gold BRACKET round-trip whose exit fell back to the
+    .v.0 frame (passed) must NOT alarm at the tight 1.5 default — the frame-
+    consistent compare removes the ~25pt basis offset."""
+    ex = _executor()
+    strat = _gc_243_strategy()
+    pos = SimpleNamespace(
+        id=4076, quantity=-1, avg_entry_price=4124.0, opened_at=None,
+        entry_v0_mark=4149.0,  # basis 25
+    )
+    cm, _db = _close_mock_db(pos)
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
+         patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4149.0, "passed")), \
+         patch.object(ex, "_mark_position_suspect") as mark, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 4149.0, _EXIT_KIND_BRACKET)
+    assert "stale_fill_suspect" not in caplog.text
+    mark.assert_not_called()
+
+
+def test_close_position_clean_roundtrip_no_alarm_no_mark(caplog):
+    ex = _executor()
+    strat = _gc_243_strategy()
+    pos = SimpleNamespace(
+        id=4075, quantity=-1, avg_entry_price=4124.0, opened_at=None, entry_v0_mark=None,
+    )
     cm, _db = _close_mock_db(pos)
     with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
          patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(4137.0, "broker")), \
          patch.object(ex, "_mark_position_suspect") as mark, \
          patch.object(ex, "_save_strategy_state"):
-        ex._close_position(strat, 4137.0)
+        ex._close_position(strat, 4137.0, _EXIT_KIND_BRACKET)
     assert "stale_fill_suspect" not in caplog.text
     mark.assert_not_called()
 
 
 def test_mark_position_suspect_swallows_missing_column(caplog):
-    """Deploy-order safety (silent-failure CRITICAL / Forge HIGH): if the
-    entry_suspect column does not exist yet (code deployed before the migration),
-    the best-effort mark raises UndefinedColumn — it MUST be swallowed (logged
-    stale_fill_suspect_mark_failed) and MUST NOT propagate into the close path."""
+    """Deploy-order safety: a missing entry_suspect column must be swallowed
+    (logged stale_fill_suspect_mark_failed) and never propagate."""
     ex = _executor()
     cm = MagicMock()
     cm.__enter__.return_value.execute.side_effect = RuntimeError("UndefinedColumn: entry_suspect")
     cm.__exit__.return_value = False
     with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
          patch("src.live.executor.get_db", return_value=cm):
-        # Must NOT raise.
-        ex._mark_position_suspect(243, 4074)
+        ex._mark_position_suspect(243, 4074)  # must NOT raise
     assert "stale_fill_suspect_mark_failed" in caplog.text
 
 
 def test_close_position_phantom_completes_close_when_mark_fails(caplog):
-    """End-to-end deploy-order safety: even when the suspect MARK fails (column
-    missing), _close_position still completes — P&L folded, state saved, alarm
-    logged — because the mark is a separate best-effort method."""
+    """End-to-end deploy-order safety: even when the suspect MARK raises, the
+    close already completed — P&L folded, state saved, alarm logged."""
     ex = _executor()
     strat = _gc_243_strategy()
-    pos = SimpleNamespace(id=4074, quantity=-1, avg_entry_price=4169.60, opened_at=None)
-    cm, _db = _close_mock_db(pos)
+    cm, _db = _close_mock_db(_phantom_pos())
     with caplog.at_level(logging.WARNING, logger="src.live.executor"), \
          patch("src.live.executor.get_db", return_value=cm), \
-         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "passed")), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(4124.10, "broker")), \
          patch.object(ex, "_mark_position_suspect", side_effect=RuntimeError("UndefinedColumn")), \
          patch.object(ex, "_save_strategy_state") as save:
-        # The mark raising must NOT bubble out of _close_position... but our code
-        # calls _mark_position_suspect which itself swallows; here we force the
-        # method to raise to prove the close already completed before it is called.
         try:
-            ex._close_position(strat, 4124.10)
+            ex._close_position(strat, 4124.10, _EXIT_KIND_BRACKET)
         except RuntimeError:
             pass
-    # P&L folded + state saved BEFORE the mark — the close is not rolled back.
     assert abs(strat.total_pnl - 4550.0) < 1e-6  # (4124.10 - 4169.60) * -1 * 100
     save.assert_called_once()
     assert "stale_fill_suspect" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# M4 — quantity-weighted entry-fill average (_lookup_broker_entry_fill_price)
+# ---------------------------------------------------------------------------
+
+def _lookup_db(rows):
+    """rows: list of fetchone() return values, one per db.execute() call.
+    Call 1 = the earliest-fill anchor lookup; call 2 = the order_id-anchored
+    quantity-weighted aggregate (#570 Forge CRITICAL-A two-step shape)."""
+    db = MagicMock()
+    results = []
+    for r in rows:
+        res = MagicMock()
+        res.fetchone.return_value = r
+        results.append(res)
+    db.execute.side_effect = results
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    return cm, db
+
+
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def test_entry_fill_quantity_weighted_average():
+    ex = _executor()
+    # Anchor fill order_id O1 @4100; this order's partials: 4100 x1, 4120 x3 ->
+    # weighted (4100 + 12360)/4 = 4115.0
+    first = SimpleNamespace(order_id="O1", price=4100.0)
+    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert abs(price - 4115.0) < 1e-9
+
+
+def test_entry_fill_aggregate_is_anchored_to_order_id():
+    """Forge CRITICAL-A: the weighted aggregate MUST be parameterized with the
+    earliest fill's order_id, so a prior/next trip's fill in the ±120s window
+    cannot contaminate the booked entry price."""
+    ex = _executor()
+    first = SimpleNamespace(order_id="ORD-XYZ", price=4100.0)
+    agg = SimpleNamespace(pq=16460.0, q=4, avg_price=4110.0, n=2)
+    cm, db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    # Second execute() is the aggregate; its bound params must carry the anchor.
+    assert db.execute.call_count == 2
+    agg_params = db.execute.call_args_list[1].args[1]
+    assert agg_params["order_id"] == "ORD-XYZ"
+
+
+def test_entry_fill_single_fill_unchanged():
+    ex = _executor()
+    first = SimpleNamespace(order_id="O1", price=4480.0)
+    agg = SimpleNamespace(pq=4480.0, q=1, avg_price=4480.0, n=1)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert abs(price - 4480.0) < 1e-9
+
+
+def test_entry_fill_null_order_id_falls_back_to_single_fill():
+    """No order_id to anchor a partial cluster -> single earliest fill (old LIMIT 1
+    behaviour), never the contaminating unanchored aggregate."""
+    ex = _executor()
+    first = SimpleNamespace(order_id=None, price=4475.0)
+    cm, db = _lookup_db([first])  # only the anchor query runs
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert abs(price - 4475.0) < 1e-9
+    assert db.execute.call_count == 1  # no aggregate query when unanchored
+
+
+def test_entry_fill_falls_back_to_avg_when_quantities_zero():
+    ex = _executor()
+    first = SimpleNamespace(order_id="O1", price=4490.0)
+    agg = SimpleNamespace(pq=0.0, q=0, avg_price=4490.0, n=2)
+    cm, _db = _lookup_db([first, agg])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert abs(price - 4490.0) < 1e-9
+
+
+def test_entry_fill_no_rows_returns_zero():
+    ex = _executor()
+    cm, _db = _lookup_db([None])
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_broker_entry_fill_price("SimCT-Apex3", "GC", "Buy", _now())
+    assert price == 0.0
+
+
+def test_entry_fill_blank_account_returns_zero():
+    ex = _executor()
+    assert ex._lookup_broker_entry_fill_price("", "GC", "Buy", _now()) == 0.0

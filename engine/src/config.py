@@ -70,16 +70,33 @@ class Settings(BaseSettings):
     # move magnitude exceeds the strategy's own widest bracket leg by more than
     # this multiple is physically impossible under correct fills (the 2026-06-10
     # GC 15:01 stale-fill phantom: 45.5pt realized move vs a 13.9pt TP bracket =
-    # 3.3x). Default 2.5 catches that live-funded phantom while staying above
-    # gold's ~25pt `.v.0` frame-mix on a standard bracket (so a normal frame-mixed
-    # gold round-trip is not false-flagged). It deliberately under-catches wide-
-    # bracket bench phantoms (#564 follow-up: frame-consistent compare + exit-kind
-    # gate + absolute cap). Observe-only: marks live_positions.entry_suspect and
-    # emits a loud alarm; it never blocks a trade or rewrites P&L. Mirror the
-    # _DEFAULT_STALE_FILL_MOVE_MULT fallback in executor.py if you change this.
+    # 3.3x). #570 (v2) drops the default 2.5 -> 1.5 now that two prior false-positive
+    # sources are closed: the exit-kind gate (the detector only fires on bracket
+    # TP/SL exits, never on market flattens that can legitimately exceed the
+    # bracket) and the frame-consistent compare (entry vs exit resolved into a
+    # single frame via live_positions.entry_v0_mark, so a normal gold round-trip's
+    # ~25pt `.v.0` basis offset no longer registers as a spurious move). At 1.5 the
+    # 243 live-funded phantom (45.5pt vs 13.9pt = 3.3x) still fires while wide-
+    # bracket bench phantoms (259-class) are caught by the absolute cap below.
+    # Observe-only: marks live_positions.entry_suspect and emits a loud alarm; it
+    # never blocks a trade or rewrites P&L. Mirror the _DEFAULT_STALE_FILL_MOVE_MULT
+    # fallback in executor.py if you change this.
     ralph_stale_fill_move_mult: float = Field(
-        default=2.5,
-        description="Flag a round-trip suspect when |exit-entry| > this * max(tp,sl) bracket distance",
+        default=1.5,
+        description="Flag a bracket round-trip suspect when frame-consistent |exit-entry| > this * max(tp,sl) bracket distance",
+    )
+    # #570 (M2, Forge): absolute per-contract dollar cap as a SECOND OR-gate on the
+    # stale-fill detector, so a wide-bracket strategy (e.g. 259: tp=250 ticks=25pt
+    # -> a 1.5x ratio threshold of 37.5pt) cannot hide a ~30pt (~$3k) phantom under
+    # the ratio. Fires only when the frame-consistent realized move BOTH exceeds
+    # this dollar cap (per contract) AND exceeds the bracket distance — so a legit
+    # at-bracket exit on an even wider bracket (move ~= bracket) is never flagged.
+    # $2800 sits above the widest legit Ralph bracket dollar move (259 TP = 25pt x
+    # $100 = $2500) and below the ~$3k phantom class. 0.0 disables the cap. Mirror
+    # _DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD in executor.py if you change this.
+    ralph_stale_fill_abs_move_cap_usd: float = Field(
+        default=2800.0,
+        description="Second OR-gate: flag a bracket round-trip when per-contract |move| dollars exceed this AND exceed the bracket (0 disables)",
     )
 
     # V3.8: Timeframe exploration

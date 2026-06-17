@@ -436,12 +436,35 @@ def _is_stop_through_market_error(error_msg: str) -> bool:
     return any(p in lower for p in _STOP_THROUGH_MARKET_PATTERNS)
 
 
-# #564: fallback for the stale-fill move multiple when config can't be read.
-# MUST mirror config.Settings.ralph_stale_fill_move_mult's default. 2.5 catches
-# the high-value live-funded 243 phantom (45.5pt move vs a 13.9pt bracket = 3.3x)
-# while staying above gold's ~25pt `.v.0` frame-mix on a standard bracket so a
-# normal frame-mixed gold round-trip is not false-flagged.
-_DEFAULT_STALE_FILL_MOVE_MULT = 2.5
+# #564/#570: fallback for the stale-fill move multiple when config can't be read.
+# MUST mirror config.Settings.ralph_stale_fill_move_mult's default. #570 (v2)
+# dropped 2.5 -> 1.5: the exit-kind gate (bracket-only) + the frame-consistent
+# compare (entry/exit resolved to one frame via entry_v0_mark) closed the two
+# false-positive sources that forced the wider 2.5, so 1.5 still fires the 243
+# phantom (45.5pt vs 13.9pt = 3.3x) without flagging normal gold round-trips.
+_DEFAULT_STALE_FILL_MOVE_MULT = 1.5
+
+# #570 (M2): fallback for the absolute per-contract dollar move cap (second
+# OR-gate) when config can't be read. MUST mirror
+# config.Settings.ralph_stale_fill_abs_move_cap_usd's default. 0.0 disables it.
+_DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD = 2800.0
+
+# #570 (M1): exit-kind discriminant threaded into _close_position. The move-vs-
+# bracket physical-impossibility invariant holds for a BRACKET exit — a confirmed
+# round-trip whose exit is pinned to the bracket: the two paths that INFER a TP/SL
+# exit from the broker position being gone (tp_sl_exit_detected,
+# ct_tp_sl_exit_detected) AND the two that close against a REAL matched
+# opposite-side exit fill (exit_fill_detected, nt_recovery — Forge CRITICAL-B,
+# these carry the detector's stale-entry/fast-real-exit target class). A market
+# FLATTEN (session/signal close via bar-close, reconcile, heartbeat) can
+# legitimately settle far from the bracket, so the detector must NOT fire there
+# (that was the alarm-fatigue source the wider 2.5 mult papered over). The default
+# is "flatten" so a NEW (or accidentally-unclassified) call site fails SAFE — it
+# cannot raise a spurious phantom alarm, only at worst miss one on an observe-only
+# detector. (Currently 4 bracket call sites + 7 flatten; do NOT re-flip the four
+# bracket sites to flatten without re-reading Forge CRITICAL-B on PR #682.)
+_EXIT_KIND_BRACKET = "bracket"
+_EXIT_KIND_FLATTEN = "flatten"
 
 # #577: grace floor (seconds) for the exit-window anchor. When THIS position's real
 # entry fill cannot be matched in nt_executions (or fails the price-identity gate),
@@ -461,6 +484,61 @@ _EXIT_FILL_ANCHOR_GRACE_S = 5.0
 _ENTRY_FILL_ANCHOR_LOOKBACK_S = 15.0
 
 
+def _frame_consistent_move(
+    entry_price: float,
+    exit_price: float,
+    exit_source: str,
+    entry_v0_mark: Optional[float],
+) -> float:
+    """#570 (M3, Forge): the realized round-trip move with entry and exit resolved
+    into a SINGLE reference frame, so gold's ~25pt ``.v.0``-vs-traded-contract
+    basis offset does not register as a spurious move on a normal round-trip.
+
+    ``entry_price`` is the real (traded-contract) frame (``avg_entry_price``,
+    #461). ``entry_v0_mark`` is the ``.v.0`` continuous mark snapshotted at entry
+    (#461), so ``basis = entry_v0_mark - entry_price`` is the (assumed ~constant
+    intraday) frame offset.
+
+    The exit's frame depends on how it was resolved (``_resolve_exit_fill_price``):
+      • ``"broker"`` — the real ``nt_executions`` traded-contract fill. Same frame
+        as ``entry_price`` already (this is the production gold path post-#473),
+        so the move is simply ``|exit - entry_price|``; no basis adjustment.
+      • ``"passed"`` — the bar-close / bracket mark, whose frame is path-dependent
+        (a ``_compute_bracket_exit_price`` result is already real-frame; a raw
+        ``.v.0`` bar-close fallback is the ``.v.0`` frame). Since we cannot know
+        which, take the MINIMUM of the real-frame move and the basis-corrected
+        move: ``min(|exit - entry|, |(exit - basis) - entry|)``. This is
+        false-positive-PROOF — whichever interpretation is the truthful same-frame
+        one yields the small move, and the wrong interpretation (off by ~basis)
+        is discarded by the min. A NULL ``entry_v0_mark`` (non-gold / pre-#461)
+        gives basis 0, so both terms collapse to ``|exit - entry|`` unchanged.
+
+    KNOWN LIMITATION (Forge/SFH MEDIUM, accepted for an observe-only detector):
+    the ``min()`` can UNDER-report a TRUE phantom on a ``"passed"`` exit in the
+    narrow case where the real entry fill was stale while the ``.v.0`` mark was
+    simultaneously live (divergent basis), shrinking a real move. The modeled
+    #564 class is a WHOLE-feed freeze where entry and ``entry_v0_mark`` are
+    snapshotted at the same stale instant (basis ~0 -> both terms large -> still
+    fires), and the dominant production gold path uses ``exit_source == "broker"``
+    which bypasses ``min()``. The caller logs the RAW move next to ``fc_move`` so a
+    borderline under-report is visible in post-market review.
+    """
+    try:
+        e = float(entry_price)
+        x = float(exit_price)
+    except (TypeError, ValueError):
+        return 0.0
+    move_real = abs(x - e)
+    if exit_source == "broker" or entry_v0_mark is None:
+        return move_real
+    try:
+        basis = float(entry_v0_mark) - e
+    except (TypeError, ValueError):
+        return move_real
+    move_basis_adj = abs((x - basis) - e)
+    return min(move_real, move_basis_adj)
+
+
 def _is_stale_fill_roundtrip(
     entry_price: float,
     exit_price: float,
@@ -468,23 +546,39 @@ def _is_stale_fill_roundtrip(
     sl_ticks: int,
     tick_size: float,
     move_mult: float,
+    *,
+    exit_source: str = "broker",
+    entry_v0_mark: Optional[float] = None,
+    point_value: float = 0.0,
+    abs_move_cap_usd: float = 0.0,
 ) -> bool:
-    """Issue #564: is this closed round-trip's realized move physically impossible
-    under correct fills — i.e. a stale-entry-fill phantom?
+    """Issue #564/#570: is this closed BRACKET round-trip's realized move
+    physically impossible under correct fills — i.e. a stale-entry-fill phantom?
 
-    A bracketed strategy can only realize a move up to ~its widest bracket leg
-    (TP on a winner, SL on a loser, market on a session/signal close). When the
-    NT sim-master feed froze on 2026-06-10 the GC entry booked at a ~45pt-stale
-    price while the exit booked at the real market, producing a 45.5pt realized
-    move against a 13.9pt TP bracket (3.3x) — an impossibility that booked a
-    phantom +$4,550. This check is FRAME-INTERNAL (entry vs exit on the same
-    instrument), so it is immune to gold's ~25pt ``.v.0`` frame offset that makes
-    an entry-time IBKR-mark comparison unusable for ``.v.0``-offset instruments.
+    A bracketed strategy's TP/SL exit can only realize a move up to ~its widest
+    bracket leg. When the NT sim-master feed froze on 2026-06-10 the GC entry
+    booked at a ~45pt-stale price while the exit booked at the real market,
+    producing a 45.5pt realized move against a 13.9pt TP bracket (3.3x) — an
+    impossibility that booked a phantom +$4,550.
 
-    Returns True when ``|exit - entry| > move_mult * max(tp_dist, sl_dist)``.
-    Guard: a strategy with NO bracket (tp_ticks == sl_ticks == 0) or a
-    non-positive ``tick_size``/``move_mult`` has no reference distance, so it can
-    never be flagged (returns False) — never divide-by-zero, never false-flag a
+    #570 (v2) refinements:
+      • Frame-consistent compare (M3): the move is ``_frame_consistent_move`` —
+        entry and exit resolved into one frame via ``entry_v0_mark`` — so gold's
+        ~25pt ``.v.0`` basis offset is no longer a spurious move and the ratio
+        threshold can use the tighter 1.5 mult.
+      • Absolute cap (M2): a second OR-gate fires when the per-contract dollar
+        move BOTH exceeds ``abs_move_cap_usd`` AND exceeds the bracket distance,
+        catching wide-bracket phantoms (259-class) the ratio is too loose for,
+        without flagging a legit at-bracket exit on a very wide bracket.
+
+    NOTE: the exit-kind gate (M1) lives in ``_close_position`` — this helper is
+    only invoked for bracket exits, so it assumes the move-vs-bracket invariant
+    applies.
+
+    Returns True when the frame-consistent move exceeds either gate. Guard: a
+    strategy with NO bracket (tp_ticks == sl_ticks == 0) or a non-positive
+    ``tick_size``/``move_mult`` has no reference distance, so it can never be
+    flagged (returns False) — never divide-by-zero, never false-flag a
     bracketless strategy.
     """
     try:
@@ -493,7 +587,30 @@ def _is_stale_fill_roundtrip(
         return False
     if bracket_dist <= 0 or move_mult <= 0:
         return False
-    return abs(float(exit_price) - float(entry_price)) > move_mult * bracket_dist
+
+    move = _frame_consistent_move(entry_price, exit_price, exit_source, entry_v0_mark)
+
+    # Gate 1 (ratio): move dwarfs the bracket by more than move_mult.
+    if move > move_mult * bracket_dist:
+        return True
+
+    # Gate 2 (absolute $ cap, M2): a wide bracket can make move_mult*bracket too
+    # loose to catch a real phantom. Fire when the per-contract dollar move clears
+    # the absolute cap AND the move exceeds the bracket (so a legitimate
+    # at-bracket exit — move ~= bracket — on an even wider bracket is never
+    # flagged). Disabled when cap or point_value is non-positive.
+    try:
+        cap = float(abs_move_cap_usd or 0.0)
+        pv = float(point_value or 0.0)
+    except (TypeError, ValueError) as _cap_e:
+        # Gate 1 already ran; the absolute cap is a backstop. Make the swallow
+        # visible (Forge/SFH LOW) rather than silently disabling Gate 2.
+        log.debug("stale_fill_abs_cap_cast_failed: %s — Gate 2 skipped (#570)", _cap_e)
+        return False
+    if cap > 0 and pv > 0 and move > bracket_dist and (move * pv) > cap:
+        return True
+
+    return False
 
 
 @dataclass
@@ -4717,7 +4834,7 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                 if exit_price > 0:
-                    self._close_position(strategy, exit_price)
+                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
                 strategy.current_position = 0
                 strategy._last_entry_bar_time = None
                 self._save_strategy_state(strategy)
@@ -5103,7 +5220,7 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                 if exit_price > 0:
-                    self._close_position(strategy, exit_price)
+                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
             except Exception as e:
                 log.warning(
                     "orphan_recovery_close_position_failed: strategy_id=%d error=%s",
@@ -5564,7 +5681,7 @@ class StrategyExecutor:
                     strategy.id, strategy.current_position, exit_price,
                 )
                 if exit_price > 0:
-                    self._close_position(strategy, exit_price)
+                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
                 strategy.current_position = 0
                 self._save_strategy_state(strategy)
 
@@ -5727,7 +5844,12 @@ class StrategyExecutor:
                             "exit_fill_detected: order_db_id=%d exit_price=%.2f",
                             order["order_db_id"], exit_price,
                         )
-                        self._close_position(order["strategy"], exit_price)
+                        # #570 (Forge CRITICAL-B): a confirmed round-trip closed
+                        # against a REAL matched opposite-side exit fill is the
+                        # detector's target class (stale entry + real exit), so it
+                        # is BRACKET, not flatten — the move-vs-bracket invariant
+                        # applies and a stale-entry phantom here must not be missed.
+                        self._close_position(order["strategy"], exit_price, _EXIT_KIND_BRACKET)
                         order["strategy"].current_position = 0
                         self._save_strategy_state(order["strategy"])
             else:
@@ -5877,10 +5999,23 @@ class StrategyExecutor:
         block a fill.
 
         Match shape is identical to ``_lookup_broker_fill_time``: account + base
-        instrument + entry side within ``placed_at`` +/- 120s, earliest row first.
-        ``max_positions=1`` means at most one matching entry fill exists in the
-        window, so this cannot grab a foreign order's fill. Fail-safe: any error
-        returns 0.0 and is logged at debug, never raised.
+        instrument + entry side within ``placed_at`` +/- 120s.
+
+        #570 (M4, Forge): a single logical entry can split into multiple partial
+        fills at different prices. The prior ``ORDER BY nt_time ASC LIMIT 1`` took
+        only the FIRST partial, mis-stating the effective entry for a multi-fill
+        entry. Return the QUANTITY-WEIGHTED average ``SUM(price*quantity)/
+        SUM(quantity)`` across the partials — but ANCHORED to the earliest matching
+        fill's ``order_id`` (Forge CRITICAL-A): aggregating the whole ``placed_at
+        +/- 120s`` window UNANCHORED would blend a prior/next same-side trip's fill
+        into the booked entry (this result feeds ``_resolve_entry_fill_price`` ->
+        realized P&L AND the stale-fill detector, so contamination corrupts the
+        money path). ``nt_executions.order_id`` is 100% populated and partials of
+        one entry share it, so the order_id anchor captures exactly this entry's
+        partials and excludes other trips. Equals the single price for a one-fill
+        entry (strict superset of the old behaviour); falls back to the single
+        earliest fill if ``order_id`` is NULL, and to ``AVG(price)`` if quantities
+        are all NULL/0. Fail-safe: any error returns 0.0, logged at debug.
         """
         from datetime import timedelta
         from sqlalchemy import text
@@ -5891,29 +6026,65 @@ class StrategyExecutor:
         try:
             start_t = placed_at - timedelta(seconds=120)
             end_t = placed_at + timedelta(seconds=120)
+            params = {
+                "account": account,
+                "instr_like": base_symbol + "%",
+                "side": entry_side,
+                "start_t": start_t,
+                "end_t": end_t,
+            }
             with get_db() as db:
-                row = db.execute(
+                # 1) Earliest matching fill -> anchor order_id for THIS entry.
+                first = db.execute(
                     text("""
-                        SELECT price
+                        SELECT order_id, price
                         FROM nt_executions
                         WHERE LOWER(account) = LOWER(:account)
                           AND instrument LIKE :instr_like
                           AND side = :side
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
+                          AND price IS NOT NULL
                         ORDER BY nt_time ASC
                         LIMIT 1
                     """),
-                    {
-                        "account": account,
-                        "instr_like": base_symbol + "%",
-                        "side": entry_side,
-                        "start_t": start_t,
-                        "end_t": end_t,
-                    },
+                    params,
                 ).fetchone()
-            if row and row.price is not None:
-                return float(row.price)
+                if first is None or first.price is None:
+                    return 0.0
+                # No order_id to anchor a partial cluster -> single earliest fill
+                # (exactly the old LIMIT 1 behaviour; never contaminate).
+                if first.order_id is None:
+                    return float(first.price)
+                # 2) Quantity-weighted average over ONLY this order's partials.
+                agg = db.execute(
+                    text("""
+                        SELECT
+                          SUM(price * COALESCE(quantity, 0)) AS pq,
+                          SUM(COALESCE(quantity, 0))         AS q,
+                          AVG(price)                         AS avg_price,
+                          COUNT(*)                           AS n
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :side
+                          AND order_id = :order_id
+                          AND nt_time >= :start_t
+                          AND nt_time <= :end_t
+                          AND price IS NOT NULL
+                    """),
+                    {**params, "order_id": first.order_id},
+                ).fetchone()
+            if agg is None or not agg.n:
+                return float(first.price)
+            # Quantity-weighted average when quantities are present and positive;
+            # otherwise fall back to the simple price average, then the single fill,
+            # so a NULL/0-quantity row never discards a real price.
+            if agg.q is not None and float(agg.q) > 0 and agg.pq is not None:
+                return float(agg.pq) / float(agg.q)
+            if agg.avg_price is not None:
+                return float(agg.avg_price)
+            return float(first.price)
         except Exception as e:  # noqa: BLE001 — entry-fill-price lookup must never break fill handling
             log.debug(
                 "broker_entry_fill_price_lookup_error: account=%s instr=%s error=%s",
@@ -7051,7 +7222,12 @@ class StrategyExecutor:
             self._update_order_fill(pending["order_db_id"], fill_price=entry_price, quantity=pending["quantity"])
             self._record_fill(pending["order_db_id"], entry_price, pending["quantity"])
             self._create_position(strategy, pending, entry_price)
-            self._close_position(strategy, exit_price)
+            # #570 (Forge CRITICAL-B): nt_recovery reconstructs a CONFIRMED real
+            # entry fill + real opposite-side exit fill pair (both from
+            # nt_executions) — exactly the #564 stale-entry/fast-real-exit class.
+            # Close as BRACKET so the detector runs; classifying it FLATTEN would
+            # silently miss a phantom reconstructed through this funded-money path.
+            self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
             # V4.1.20: nt_recovery opens and closes the position in one shot, so the
             # in-memory position counter must be explicitly reset to flat (issue #109).
             strategy.current_position = 0
@@ -7520,7 +7696,7 @@ class StrategyExecutor:
                     strategy.id, strategy.current_position, exit_price, source, ibkr_close,
                 )
                 if exit_price > 0:
-                    self._close_position(strategy, exit_price)
+                    self._close_position(strategy, exit_price, _EXIT_KIND_BRACKET)
                 strategy.current_position = 0
                 self._save_strategy_state(strategy)
 
@@ -7989,8 +8165,19 @@ class StrategyExecutor:
         )
         return computed_exit, "computed"
 
-    def _close_position(self, strategy: LiveStrategy, exit_price: float) -> None:
+    def _close_position(
+        self, strategy: LiveStrategy, exit_price: float,
+        exit_kind: str = _EXIT_KIND_FLATTEN,
+    ) -> None:
         """Close an open position and calculate realized P&L.
+
+        #570 (M1): ``exit_kind`` is ``_EXIT_KIND_BRACKET`` only for a TP/SL bracket
+        exit (``tp_sl_exit_detected`` / ``ct_tp_sl_exit_detected``); every other
+        path (market flatten, reconcile, recovery, heartbeat) passes the default
+        ``_EXIT_KIND_FLATTEN``. The stale-fill round-trip detector fires ONLY on a
+        bracket exit — a market flatten can legitimately settle far from the
+        bracket, so flagging it is alarm-fatigue noise. The default fails SAFE
+        (a new/unclassified site cannot raise a spurious phantom alarm).
 
         Issue #473: the passed ``exit_price`` is the ``.v.0`` bar-close / bracket
         mark on almost every close path — only the CT-TP/SL path
@@ -8017,7 +8204,7 @@ class StrategyExecutor:
         with get_db() as db:
             pos = db.execute(
                 text("""
-                    SELECT id, quantity, avg_entry_price, opened_at
+                    SELECT id, quantity, avg_entry_price, opened_at, entry_v0_mark
                     FROM live_positions
                     WHERE live_strategy_id = :sid AND closed_at IS NULL
                     ORDER BY opened_at DESC LIMIT 1
@@ -8030,6 +8217,7 @@ class StrategyExecutor:
 
         entry_price = float(pos.avg_entry_price)
         quantity = pos.quantity  # Signed
+        entry_v0_mark = getattr(pos, "entry_v0_mark", None)  # #570 (M3): .v.0 mark at entry
 
         # #473: prefer the broker's REAL traded-contract exit fill over the passed
         # .v.0 mark so the realized leg shares the entry's reference frame. Anchor
@@ -8082,22 +8270,34 @@ class StrategyExecutor:
         # entry_suspect column can never brick a position close). If the realized
         # move dwarfs the strategy's own bracket distance the entry fill was almost
         # certainly a stale/frozen-feed price (the 2026-06-10 GC 15:01 phantom).
+        _stale_mult = _DEFAULT_STALE_FILL_MOVE_MULT
+        _abs_cap = _DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD
         try:
             from src.config import get_settings
-            _stale_mult = float(get_settings().ralph_stale_fill_move_mult)
+            _settings = get_settings()
+            _stale_mult = float(_settings.ralph_stale_fill_move_mult)
+            _abs_cap = float(_settings.ralph_stale_fill_abs_move_cap_usd)
         except Exception as _cfg_e:  # noqa: BLE001 — config read must never break a close
             log.warning(
-                "stale_fill_mult_config_read_failed: %s — using default %.2f (#564)",
-                _cfg_e, _DEFAULT_STALE_FILL_MOVE_MULT,
+                "stale_fill_config_read_failed: %s — using defaults mult=%.2f abs_cap=%.2f (#564/#570)",
+                _cfg_e, _DEFAULT_STALE_FILL_MOVE_MULT, _DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD,
             )
-            _stale_mult = _DEFAULT_STALE_FILL_MOVE_MULT
-        is_suspect = _is_stale_fill_roundtrip(
+        # #570 (M1): the move-vs-bracket invariant only holds for a bracket TP/SL
+        # exit; a market flatten can legitimately exceed the bracket, so the
+        # detector is gated to bracket exits only. #570 (M3): the detector resolves
+        # entry vs exit into one frame via entry_v0_mark + exit_source so gold's
+        # ~25pt .v.0 basis is not a spurious move.
+        is_suspect = exit_kind == _EXIT_KIND_BRACKET and _is_stale_fill_roundtrip(
             entry_price=entry_price,
             exit_price=exit_price,
             tp_ticks=int(strategy.parameters.get("tp_ticks", 0) or 0),
             sl_ticks=int(strategy.parameters.get("sl_ticks", 0) or 0),
             tick_size=strategy.tick_size,
             move_mult=_stale_mult,
+            exit_source=exit_source,
+            entry_v0_mark=entry_v0_mark,
+            point_value=getattr(strategy, "point_value", 0.0),
+            abs_move_cap_usd=_abs_cap,
         )
 
         with get_db() as db:
@@ -8148,14 +8348,24 @@ class StrategyExecutor:
                 int(strategy.parameters.get("tp_ticks", 0) or 0),
                 int(strategy.parameters.get("sl_ticks", 0) or 0),
             ) * strategy.tick_size
+            # #570: log the FRAME-CONSISTENT move the detector actually used (not
+            # the raw exit-entry delta, which can carry gold's .v.0 basis offset).
+            _fc_move = _frame_consistent_move(
+                entry_price, exit_price, exit_source, entry_v0_mark,
+            )
+            # #570 (Forge C): log RAW move next to fc_move so a borderline
+            # frame-consistent under-report is visible in post-market review.
+            _raw_move = abs(exit_price - entry_price)
             log.warning(
                 "🚨 stale_fill_suspect: strategy_id=%d account=%s instrument=%s "
-                "entry=%.4f exit=%.4f realized_move=%.4f bracket_dist=%.4f "
-                "move_mult=%.2f pnl=%.2f — round-trip move dwarfs the bracket; "
-                "entry fill likely stale/frozen-feed (#564). P&L flagged SUSPECT.",
+                "exit_kind=%s exit_source=%s entry=%.4f exit=%.4f fc_move=%.4f "
+                "raw_move=%.4f bracket_dist=%.4f move_mult=%.2f abs_cap=%.2f "
+                "pnl=%.2f — bracket round-trip move dwarfs the bracket (ratio or "
+                "absolute cap); entry fill likely stale/frozen-feed (#564/#570). "
+                "P&L flagged SUSPECT.",
                 strategy.id, strategy.broker_account_name, strategy.instrument_id,
-                entry_price, exit_price, abs(exit_price - entry_price),
-                _bracket_dist, _stale_mult, realized_pnl,
+                exit_kind, exit_source, entry_price, exit_price, _fc_move,
+                _raw_move, _bracket_dist, _stale_mult, _abs_cap, realized_pnl,
             )
             self._mark_position_suspect(strategy.id, pos.id)
 
@@ -8449,7 +8659,7 @@ class StrategyExecutor:
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                 exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                 if exit_price > 0:
-                    self._close_position(strategy, exit_price)
+                    self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
                 strategy.current_position = 0
                 self._save_strategy_state(strategy)
 
@@ -8883,7 +9093,7 @@ class StrategyExecutor:
                                 _bars = self.md_feed.get_bars(_s.instrument_id, limit=1)
                                 _exit = float(_bars.iloc[-1]["Close"]) if not _bars.empty else 0.0
                                 if _exit > 0:
-                                    self._close_position(_s, _exit)
+                                    self._close_position(_s, _exit, _EXIT_KIND_FLATTEN)
                                 _s.current_position = 0
                                 _s._last_entry_bar_time = None
                                 self._save_strategy_state(_s)
@@ -8962,7 +9172,7 @@ class StrategyExecutor:
                                 else 0.0
                             )
                             if _hb_exit > 0:
-                                self._close_position(_hb, _hb_exit)
+                                self._close_position(_hb, _hb_exit, _EXIT_KIND_FLATTEN)
                             else:
                                 log.warning(
                                     "heartbeat_time_exit_no_exit_price: strategy_id=%d flattened at "
@@ -9070,7 +9280,7 @@ class StrategyExecutor:
                                     bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                                     exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                                     if exit_price > 0:
-                                        self._close_position(strategy, exit_price)
+                                        self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
                                     strategy.current_position = 0
                                     strategy._last_entry_bar_time = None  # V4.1.12: Reset dedup on flatten
                                     self._save_strategy_state(strategy)
@@ -9331,7 +9541,7 @@ class StrategyExecutor:
                             bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
                             exit_price = float(bars.iloc[-1]["Close"]) if not bars.empty else 0.0
                             if exit_price > 0:
-                                self._close_position(strategy, exit_price)
+                                self._close_position(strategy, exit_price, _EXIT_KIND_FLATTEN)
                             strategy.current_position = 0
                             strategy._last_entry_bar_time = None
                             self._save_strategy_state(strategy)
