@@ -41,10 +41,11 @@
 //
 // Apex REAL trailing threshold (source: Apex Trader Funding help center,
 // "Intraday Trailing Drawdown Explained" / "Trailing Drawdown Rule", 2026-06):
-//   25K → $1,500   (safety net $26,600)   [REAL == backtest model? no: model 1000]
-//   50K → $2,500   (safety net $52,600)   [model 2000 — REAL chosen]
-//  100K → $3,000   (threshold $97,000)    [REAL 3000 == model 3000 — coincide]
-//  150K → $5,000   (safety net $155,100)  [model 4000 — REAL chosen]
+// (safety net = size + DD + $100; the trailing floor stops moving there)
+//   25K → $1,500   (safety net $26,600)    [model 1000 — REAL chosen]
+//   50K → $2,500   (safety net $52,600)    [model 2000 — REAL chosen]
+//  100K → $3,000   (safety net $103,100)   [REAL 3000 == model 3000 — coincide]
+//  150K → $5,000   (safety net $155,100)   [model 4000 — REAL chosen]
 // (apex.py APEX_V4_ACCOUNTS.trailing_drawdown = {25k:1000,50k:2000,100k:3000,150k:4000})
 //
 // #587 fixes 100K (was 2,500 — matched neither REAL 3,000 nor model 3,000) and
