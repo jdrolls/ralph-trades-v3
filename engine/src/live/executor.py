@@ -1505,11 +1505,14 @@ class StrategyExecutor:
                 )
             except Exception as e:
                 # Don't blow up the reload loop — next eligible tick retries.
+                # Do NOT continue here: fall through to the ineffective counter
+                # so a persistently-erroring resubscribe eventually escalates
+                # to Telegram instead of looping silently forever. ok=False
+                # (set above) ensures we don't take the "recovered" early-exit.
                 log.error(
                     "ensure_subscriptions_subscribe_error: instrument=%s error=%s",
                     instrument_id, str(e),
                 )
-                continue
 
             # issue #620: trust is_ready(), NOT the resubscribe return. A True
             # return with the instrument STILL not is_ready() is the exact silent
@@ -1517,7 +1520,10 @@ class StrategyExecutor:
             # actually advanced.
             try:
                 effective = bool(self.md_feed.is_ready(instrument_id))
-            except AttributeError:
+            except Exception:
+                # Any exception from is_ready() (AttributeError, TypeError,
+                # RuntimeError …) → treat as not-ready rather than propagating
+                # and skipping the remaining instruments in this tick.
                 effective = False
 
             if ok and effective:
@@ -1576,7 +1582,13 @@ class StrategyExecutor:
         try:
             import httpx
             async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+                resp = await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+            if resp.status_code != 200:
+                log.warning(
+                    "telegram_ensure_subscriptions_failing_bad_status: "
+                    "status=%d body=%.200s",
+                    resp.status_code, resp.text,
+                )
         except Exception as e:
             log.warning("telegram_ensure_subscriptions_failing_failed: %s", str(e))
 

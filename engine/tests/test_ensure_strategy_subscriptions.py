@@ -203,15 +203,24 @@ def test_resubscribe_timeout_increments_and_survives(executor, monkeypatch):
     assert executor._watchdog_resubscribe_last_at["NQ.v.0"] == 5000.0
 
 
-def test_resubscribe_raises_caught_and_continues(executor, monkeypatch):
-    """resubscribe raises a generic error → caught, ledger stamped, continue."""
+def test_resubscribe_raises_increments_counter_and_survives(executor, monkeypatch):
+    """resubscribe raises a generic error → caught, counter incremented, ledger stamped.
+
+    The fix for issue #620 REMOVES the `continue` from the generic-exception
+    branch so a persistently-erroring resubscribe eventually reaches K and
+    triggers Telegram escalation instead of looping silently forever.
+    Both instruments must be attempted (no early exit) and both must have their
+    ineffective counter incremented exactly once.
+    """
     executor.strategies = [_strat("ES.v.0"), _strat("NQ.v.0")]
     feed = _make_md_feed(ready_set=set(), resubscribe_raises=RuntimeError("ib_boom"))
     _prep(monkeypatch, executor, feed, now=5000.0)
     _run(executor._ensure_strategy_subscriptions())  # must NOT raise
     assert feed.resubscribe_instrument.await_count == 2
-    # generic-exception branch `continue`s before the ineffective counter, but
-    # still stamps the cooldown ledger so it cannot re-enter immediately.
+    # Generic exception MUST increment the counter (the old `continue` skipped
+    # it; the fix falls through to the shared counter+escalation block).
+    assert executor._ensure_sub_ineffective == {"ES.v.0": 1, "NQ.v.0": 1}
+    # Cooldown ledger is still stamped (unchanged from pre-fix behavior).
     assert executor._watchdog_resubscribe_last_at == {"ES.v.0": 5000.0, "NQ.v.0": 5000.0}
 
 
