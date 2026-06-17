@@ -92,7 +92,22 @@ EOF
 # so this matches both `timeout 3600 cmd` and `timeout --kill-after=30 3600 cmd` (#548).
 while [[ "$1" == -* ]]; do shift; done
 dur="$1"; shift
-if [[ -n "${TIMEOUT_MATCH:-}" && "$*" == *"$TIMEOUT_MATCH"* ]]; then exit 124; fi
+if [[ -n "${TIMEOUT_MATCH:-}" && "$*" == *"$TIMEOUT_MATCH"* ]]; then
+  # #573: model the scorer banking progress (or not) into its sentinel BEFORE the
+  # kill — real edge_validate.py writes EDGE_VALIDATE_PROGRESS_FILE incrementally and
+  # the file survives the SIGKILL. nightly-batch exports that path for a partial-OK
+  # job that has one, so the stub sees it here. STUB_PROGRESS sets the banked count
+  # (default 50 = healthy drain → legacy timeout tests stay PARTIAL); STUB_PROGRESS_RM=1
+  # models a sentinel that was never written / vanished (→ wedged, fail-safe escalate).
+  if [[ -n "${EDGE_VALIDATE_PROGRESS_FILE:-}" ]]; then
+    if [[ "${STUB_PROGRESS_RM:-0}" == "1" ]]; then
+      rm -f "$EDGE_VALIDATE_PROGRESS_FILE"
+    else
+      echo "${STUB_PROGRESS:-50}" > "$EDGE_VALIDATE_PROGRESS_FILE"
+    fi
+  fi
+  exit 124
+fi
 exec "$@"
 EOF
     chmod +x "$T/bin/timeout"
@@ -535,6 +550,58 @@ grep -q "2 partial" "$REC_TG" && ok "COMPLETE telegram reports 2 partial" || bad
 grep -q "FAILED" "$REC_TG" && bad "two partials wrongly produced a FAILED" || ok "no false FAILED on double-partial"
 grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued to must-complete winner-refresh" || bad "batch aborted before winner-refresh"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored once on double-partial" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# ─── #573 wedged-vs-drain progress sentinel ──────────────────────────────────
+# S30 — edge-validate times out with ZERO banked progress → WEDGED, NOT PARTIAL.
+# A clean rc=124 with no committed winners is a hung/deadlocked run; partial-OK
+# forgiveness must NOT mask it. It escalates: failure, 🚨 FINISHED, exit 1.
+echo "S30: edge-validate timeout w/ ZERO progress = WEDGED (escalates)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" STUB_PROGRESS=0 \
+        NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "zero-progress edge-validate 124 → exit 1 (escalated)" || bad "expected exit 1, got $rc"
+grep -q "WEDGED" "$REC_TG" && ok "WEDGED marker in telegram" || bad "no WEDGED marker"
+grep -q "FINISHED with 1 failure" "$REC_TG" && ok "wedged run marks batch FAILED" || bad "no FINISHED-with-failure telegram"
+grep -q "⏳ Edge-Validate" "$REC_TG" && bad "wedged run wrongly emitted a ⏳ PARTIAL line" || ok "wedged run NOT classed PARTIAL"
+grep -q "ran:winner-refresh" "$T/jobs.log" && ok "batch continued past wedged job" || bad "batch aborted after wedged job"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after wedged escalation" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S31 — edge-validate times out AFTER banking progress (>0) → PARTIAL (healthy drain),
+# batch stays clean. Pins the non-wedged side of the boundary S30 guards, and that the
+# banked count surfaces in the summary.
+echo "S31: edge-validate timeout w/ banked progress = PARTIAL (clean)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" STUB_PROGRESS=123 \
+        NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "banked-progress edge-validate 124 → exit 0 (clean)" || bad "expected exit 0, got $rc"
+grep -q "banked 123 units" "$REC_TG" && ok "banked count surfaced in PARTIAL summary" || bad "banked count not surfaced"
+grep -q "WEDGED" "$REC_TG" && bad "healthy drain wrongly flagged WEDGED" || ok "no false WEDGED on healthy drain"
+grep -q "FINISHED with" "$REC_TG" && bad "spurious FAILURE on healthy drain" || ok "no false FAILURE on healthy drain"
+rm -rf "$T"
+
+# S32 — fail-safe: the sentinel nightly-batch reset to 0 pre-launch is MISSING after a
+# 124 (never written / vanished). Treat as zero progress → WEDGED escalate, never a
+# silent PARTIAL. Guards the missing-file branch of the classifier.
+echo "S32: edge-validate 124 with vanished sentinel = WEDGED (fail-safe)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="edge-validate-wrapper" STUB_PROGRESS_RM=1 \
+        NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "1" ]] && ok "missing sentinel after 124 → exit 1 (escalated)" || bad "expected exit 1, got $rc"
+grep -q "WEDGED" "$REC_TG" && ok "missing sentinel classed WEDGED" || bad "missing sentinel not WEDGED"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after fail-safe escalation" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S33 — a partial-OK job with NO sentinel (session-grid) keeps the LEGACY "any clean
+# 124 = PARTIAL" path: the wedged-detector must not regress jobs that don't emit a
+# progress count. (edge-validate is sentinel-gated; session-grid is not, yet.)
+echo "S33: no-sentinel partial-OK job keeps legacy PARTIAL on 124"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="session-grid-score-wrapper" NIGHTLY_BATCH_JOBS="session-grid winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "session-grid 124 → exit 0 (legacy PARTIAL, no sentinel)" || bad "expected exit 0, got $rc"
+grep -q "WEDGED" "$REC_TG" && bad "no-sentinel job wrongly flagged WEDGED" || ok "no-sentinel job NOT flagged WEDGED"
+grep -q "PARTIAL" "$REC_TG" && ok "legacy PARTIAL line present" || bad "no PARTIAL line"
 rm -rf "$T"
 
 echo "═══════════════════════════════"

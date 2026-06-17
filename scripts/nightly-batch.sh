@@ -303,6 +303,20 @@ job_partial_ok_on_timeout() {
         *)        return 1 ;;
     esac
 }
+# Per-run progress-sentinel file for partial-OK jobs that emit one (#573). The job's
+# scorer writes the count of work-units it has COMMITTED this run here; the rc=124
+# classifier reads it to tell a healthy backlog-drain (count>0 → PARTIAL) from a
+# WEDGED run (count==0 → escalate). EMPTY ⇒ the job has no sentinel ⇒ the classifier
+# keeps the legacy "any clean 124 = PARTIAL" behavior (no regression — e.g. session-grid
+# until it grows its own sentinel). The default path is honored by edge-validate-wrapper.sh
+# via `${EDGE_VALIDATE_PROGRESS_FILE:-...}`, and exported below so the python child writes
+# EXACTLY the path this function reads (producer-path == consumer-path).
+job_progress_file() {
+    case "$1" in
+        edge-validate) echo "${EDGE_VALIDATE_PROGRESS_FILE:-$ENGINE_DIR/.edge_validate_progress}";;
+        *)             echo "";;
+    esac
+}
 job_timeout() {
     # Single knob to shrink every cap for the stub-harness process-group reap test (#548).
     if [[ -n "${NIGHTLY_BATCH_JOB_TIMEOUT_OVERRIDE:-}" ]]; then
@@ -475,9 +489,22 @@ main() {
         job_start=$(date +%s)
         rc=0
 
+        # Progress sentinel (#573): for a job that emits one, RESET it to 0 and EXPORT
+        # the path so the scorer's python child writes EXACTLY the file we read after a
+        # clean rc=124. Reset before launch so a wedge that never banks a chunk leaves a
+        # 0 (the python child also resets on start; this covers a child that never starts).
+        # Unset first so a non-sentinel job can never inherit a stale path.
+        local pf
+        pf="$(job_progress_file "$key")"
+        unset EDGE_VALIDATE_PROGRESS_FILE
         if [[ "$DRY_RUN" == "1" ]]; then
             logline "[job:$key] DRY_RUN: would run: timeout ${to} ${cmd}"
         else
+            if [[ -n "$pf" ]]; then
+                mkdir -p "$(dirname "$pf")" 2>/dev/null || true
+                echo 0 > "$pf" 2>/dev/null || true
+                export EDGE_VALIDATE_PROGRESS_FILE="$pf"
+            fi
             run_one_job "$cmd" "$to" || rc=$?
         fi
 
@@ -487,11 +514,28 @@ main() {
             summary="${summary}%0A✅ ${label} (${dur}s)"
         elif [[ "$rc" == "124" ]]; then
             if job_partial_ok_on_timeout "$key"; then
-                # Backlog-draining job hit the cap as DESIGNED — banked chunk progress,
-                # not a failure (#535). Does NOT increment failures → batch stays clean.
-                partials=$((partials + 1))
-                logline "[job:$key] PARTIAL — timeout after ${to}s (rc=124); backlog-draining, chunk progress banked"
-                summary="${summary}%0A⏳ ${label} — PARTIAL (${to}s cap; backlog-draining, progress banked)"
+                # A partial-OK job hit the cap. But a clean 124 alone can't tell a healthy
+                # backlog-drain from a WEDGED run (hung/deadlocked/crash-loop before banking
+                # anything) — both look identical (#573). If the job emits a progress sentinel,
+                # READ it: >0 banked work-units = a real drain → PARTIAL (batch stays clean);
+                # 0 (or a missing/garbage sentinel we KNOW we reset to 0 pre-launch) = WEDGED
+                # → escalate as a failure (loud 🚨 FINISHED + exit 1). A job with NO sentinel
+                # keeps the legacy "any clean 124 = PARTIAL" path (no regression).
+                local progress=""
+                [[ -n "$pf" ]] && progress="$(head -n1 "$pf" 2>/dev/null || true)"
+                if [[ -z "$pf" || ( "$progress" =~ ^[0-9]+$ && "$progress" -gt 0 ) ]]; then
+                    partials=$((partials + 1))
+                    local banked_note="chunk progress banked"
+                    [[ -n "$pf" ]] && banked_note="banked ${progress} units"
+                    logline "[job:$key] PARTIAL — timeout after ${to}s (rc=124); backlog-draining, ${banked_note}"
+                    summary="${summary}%0A⏳ ${label} — PARTIAL (${to}s cap; backlog-draining, ${banked_note})"
+                else
+                    # Zero forward progress before the cap → wedged, not draining. This is the
+                    # exact case the partial-OK forgiveness must NOT mask (#573).
+                    failures=$((failures + 1))
+                    logline "[job:$key] WEDGED — timeout after ${to}s (rc=124) with ZERO banked progress; escalating as failure (hung/deadlocked, NOT a healthy drain)"
+                    summary="${summary}%0A🚨 ${label} — WEDGED (rc=124, ZERO progress in ${to}s — hung/deadlocked, NOT a healthy drain)"
+                fi
             else
                 failures=$((failures + 1))
                 logline "[job:$key] TIMEOUT after ${to}s (rc=124)"

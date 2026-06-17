@@ -116,7 +116,7 @@ EOF
     # timeout is Linux-only (macOS has no `timeout`); on dora it exists. Stub it
     # to drop the duration arg and exec the command so the stub python3 runs —
     # except timeout124 mode, where it exits 124 to simulate a real timeout.
-    if [[ "$mode" == "timeout124" ]]; then
+    if [[ "$mode" == timeout124* ]]; then
         cat > "$stub_bin/timeout" <<EOF
 #!/bin/bash
 exit 124
@@ -129,6 +129,13 @@ exec "\$@"
 EOF
     fi
     chmod +x "$stub_bin/timeout"
+
+    # #573: for the banked-progress timeout case, seed the sentinel the scorer would
+    # have written before the kill (python doesn't run under the timeout124 stub, so
+    # this value survives and the wrapper's 124 branch reads it as a healthy drain).
+    if [[ "$mode" == "timeout124_banked" ]]; then
+        echo "77" > "$fake_engine/.edge_validate_progress"
+    fi
 
     RC=0
     ( PATH="$stub_bin:$PATH" bash "$fake_scripts/edge-validate-wrapper.sh" ) \
@@ -178,11 +185,24 @@ grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     || pass "no false alarm on clean run"
 rm -rf "$TEST_TMP"
 
-echo "── CASE timeout124 ──"
+echo "── CASE timeout124 (zero progress → WEDGE warning) ──"
 run_case timeout124
 [ "$RC" -eq 124 ] && pass "propagated exit 124 on timeout" || fail "exit was $RC, expected 124"
 grep -q "TIMED OUT" "$TRANSCRIPT" && pass "TIMED OUT Telegram fired" \
     || fail "TIMED OUT Telegram missing"
+# #573: no sentinel written (python never ran) → zero banked → loud WEDGE warning.
+grep -q "ZERO winners banked" "$TRANSCRIPT" && pass "zero-progress timeout warns WEDGE (#573)" \
+    || fail "WEDGE warning missing on zero-progress timeout"
+rm -rf "$TEST_TMP"
+
+echo "── CASE timeout124_banked (progress banked → healthy drain) ──"
+run_case timeout124_banked
+[ "$RC" -eq 124 ] && pass "propagated exit 124 on timeout (banked)" || fail "exit was $RC, expected 124"
+grep -q "Banked 77 winner" "$TRANSCRIPT" && pass "banked count surfaced as healthy drain (#573)" \
+    || fail "banked-count line missing on progress timeout"
+grep -q "ZERO winners banked" "$TRANSCRIPT" \
+    && fail "false WEDGE warning when progress was banked" \
+    || pass "no false WEDGE when progress banked"
 rm -rf "$TEST_TMP"
 
 echo "── CASE novenv ──"

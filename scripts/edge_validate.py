@@ -542,6 +542,41 @@ def _persist(db, wid, status, oos_exp, oos_ci_low, oos_n, dry_run: bool):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Progress sentinel (#573) — wedged-run vs healthy-drain discriminator
+# ─────────────────────────────────────────────────────────────────────────────
+# edge_validate is a partial-OK backlog drainer: a clean rc=124 timeout is an
+# EXPECTED nightly outcome (it banks chunk progress and resumes), so nightly-batch
+# classifies it PARTIAL, not a failure (#535). But a WEDGED run (hung in
+# preload/compute, deadlocked, crash-looping before the first chunk commits) looks
+# IDENTICAL to a healthy drain — both hit the cap and surface rc=124. To tell them
+# apart we write the count of winners whose verdict has been COMMITTED this run to a
+# sentinel file, incrementally, after each chunk's commit. nightly-batch reads it
+# after a clean rc=124: count>0 → healthy drain (PARTIAL); count==0 → WEDGED
+# (escalate loudly). The path comes from $EDGE_VALIDATE_PROGRESS_FILE (set by the
+# wrapper / exported by nightly-batch); unset → the sentinel is disabled (a manual
+# run that doesn't need batch classification is a clean no-op).
+def _write_progress(path: Optional[str], n: int) -> None:
+    """Atomically write the per-run committed-winner count ``n`` to ``path``.
+
+    Best-effort but LOUD on failure: a silently-unwritten sentinel reads as zero
+    progress downstream and would FALSE-escalate an otherwise-healthy drain, so a
+    write error must never crash the run (it would convert a banked-progress night
+    into a hard failure) yet must be visible in the log. Writes via a temp file +
+    os.replace so a concurrent reader never sees a half-written count.
+    """
+    if not path:
+        return
+    try:
+        tmp = f"{path}.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(f"{n}\n")
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"⚠ edge_validate: could not write progress sentinel {path} (n={n}): {e} "
+              f"— the nightly-batch wedged-run detector may false-escalate this run")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # CLI / orchestration
 # ─────────────────────────────────────────────────────────────────────────────
 def _load_winners(db, args):
@@ -748,6 +783,14 @@ def main():
           f"bound_frac={args.expectancy_bound_frac}{'  [DRY-RUN]' if args.dry_run else ''}")
     print("=" * 80)
 
+    # Progress sentinel (#573): reset to 0 BEFORE any DB query / bar preload, so a
+    # wedge anywhere from here on (hung loader, deadlocked pool, crash-loop before the
+    # first commit) leaves a 0 the nightly-batch classifier reads as WEDGED. Each
+    # committed chunk bumps it; a clean rc=124 after real progress reads >0 → PARTIAL.
+    progress_file = os.environ.get("EDGE_VALIDATE_PROGRESS_FILE")
+    persisted = 0
+    _write_progress(progress_file, persisted)
+
     from src.database.connection import get_db  # type: ignore
 
     with get_db() as db:
@@ -845,6 +888,13 @@ def main():
                         print(f"  🚨 CRITICAL: edge_validate commit FAILED — 0 of {len(chunk_results)} "
                               f"verdicts in current chunk persisted: {e}")
                         raise
+
+            # Forward progress for THIS chunk is now durable (committed above, or the
+            # compute completed under --dry-run). Bump the sentinel so a later rc=124
+            # timeout is read as a healthy drain, not a wedge (#573). A commit failure
+            # raises before here, so a poisoned chunk is never counted as progress.
+            persisted += len(chunk_results)
+            _write_progress(progress_file, persisted)
     finally:
         if executor is not None:
             executor.shutdown()
