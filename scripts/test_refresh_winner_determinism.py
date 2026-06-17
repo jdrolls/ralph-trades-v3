@@ -121,6 +121,19 @@ def install_import_shims() -> None:
     apex.ApexPhaseSimulator = ApexPhaseSimulator
     sys.modules["src.core.apex"] = apex
 
+    # refresh_winner_scores.py imports `from src.live.session import get_session_config`
+    # at MODULE LOAD (used only inside run_backtest_on_window, which every test
+    # monkeypatches), so the shim only needs the symbol to EXIST for the import to
+    # succeed. Without these two modules the whole module import raises
+    # ModuleNotFoundError and every import_refresh_module() test fails (#617).
+    live = types.ModuleType("src.live")
+    live.__path__ = []
+    sys.modules["src.live"] = live
+
+    session = types.ModuleType("src.live.session")
+    session.get_session_config = lambda *a, **k: None
+    sys.modules["src.live.session"] = session
+
 
 def import_refresh_module():
     install_import_shims()
@@ -525,3 +538,114 @@ def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
     # Each winner persisted inside a SAVEPOINT (Forge MED-1 transaction-poison guard).
     assert "begin_nested" in calls, \
         "persist loop must wrap each winner in db.begin_nested() (SAVEPOINT)"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #614 fork-pool hardening (#617) — fix 2: inline-fallback error-defer cap.
+#
+# #614 fix 1 (null the executor after a break so later chunks go serial) is N/A for
+# refresh_winner_scores: it submits ALL winners in a SINGLE batch under one
+# `with ProcessPoolExecutor` block (no chunk loop reusing a dead executor). Fix 2 —
+# the inline fallback attempts each winner EXACTLY ONCE and error-defers a winner
+# whose inline recompute RAISES (a deterministic native crash/OOM surfacing in the
+# parent), instead of propagating and taking the whole run down — is the applicable
+# property and is locked below.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_inline_fallback_caps_at_one_retry_and_error_defers(monkeypatch):
+    """#614 fix 2: after the pool dies, a winner whose INLINE recompute raises is
+    error-deferred (`inline-fallback:` error) — attempted exactly ONCE, never re-raised
+    (a deterministic crash in the parent would otherwise abort every remaining winner)."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+
+    real_compute = refresh.compute_winner_scores
+    inline_calls: dict[str, int] = {}
+
+    def flaky_compute(winner, trigger, run_ts):
+        wid = str(winner["id"])
+        inline_calls[wid] = inline_calls.get(wid, 0) + 1
+        if wid == "winner-003":
+            raise RuntimeError("deterministic inline crash")
+        return real_compute(winner, trigger, run_ts)
+
+    monkeypatch.setattr(refresh, "compute_winner_scores", flaky_compute)
+    # Pool dies on every future → ALL winners take the inline path (BrokenPoolExecutor.submit
+    # never calls the fn, so inline_calls counts ONLY the inline recompute attempts).
+    monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
+
+    winners = synthetic_winners()
+    results = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
+
+    assert len(results) == len(winners)
+    assert all(r is not None for r in results)  # no silent drop
+    # winner-003 raised inline → error-deferred (NOT propagated), feeds the alarm.
+    assert results[2]["error"] == "inline-fallback: deterministic inline crash"
+    # Exactly ONE inline attempt for the crashing winner — the cap (no retry storm).
+    assert inline_calls["winner-003"] == 1
+    # Siblings still compute: winner-001 clean, winner-002 is the clean compute-error path.
+    assert results[0].get("error") is None
+    assert results[1].get("error") == "fresh: synthetic failure"
+
+
+def test_bulk_worker_error_defers_per_winner_not_propagates():
+    """#614 fix 2 (bulk analog, #617): bulk_refresh_winners uses mp.Pool.map (one task per
+    worker), NOT a ProcessPoolExecutor with inline recompute — so fix 1 (null the executor
+    after a break) is N/A. Fix 2's property must hold: a deterministic per-winner crash is
+    ERROR-DEFERRED inside the worker (errors += 1; continue / return None) and NEVER re-raised
+    out of pool.map — main() wraps pool.map in nothing, so an escaping exception aborts the
+    whole money-path refresh run.
+
+    Three asserts that are each load-bearing (pr-test/Forge mutation-checked the prior
+    try-presence-only version as verified-by-coincidence):
+      1. The worker contains NO `raise` at all — a per-winner crash must be swallowed, never
+         re-propagated. Kills the `except: return None` → `except: raise` mutation (which the
+         old try-ancestor check passed through).
+      2. Every raise-capable per-winner call (strategy load, data load, backtester construct,
+         backtest .run(), each _run_window() invocation) is inside a try. Kills "delete a guard".
+      3. The error-defer telemetry is intact (errors counter + continue + returns a summary)."""
+    worker_src = _worker_fn_source()
+    tree = ast.parse(worker_src)
+
+    # (1) The worker NEVER re-raises out to pool.map.
+    raises = [n for n in ast.walk(tree) if isinstance(n, ast.Raise)]
+    assert not raises, (
+        "_worker_process_instruments contains a `raise` — a per-winner crash would escape "
+        "pool.map and abort the whole run; per-winner failures must error-defer, not propagate"
+    )
+
+    # (2) Every raise-capable per-winner call is inside a try.
+    def _is_target(call: ast.Call) -> bool:
+        if isinstance(call.func, ast.Name):
+            return call.func.id in {"VectorizedBacktester", "_run_window", "get_strategy"}
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr in {"run", "get_data", "get_multi_timeframe_data"}
+        return False
+
+    targets = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _is_target(n)]
+    assert targets, "no raise-capable per-winner calls found in worker — test is vacuous"
+
+    def _has_try_ancestor(target: ast.AST) -> bool:
+        # Guarded == inside a try BODY (not its except/else/finally — a call living in a
+        # handler is NOT protected by that try). Forge re-verify LOW: walking the whole
+        # Try node would count a handler-resident call as guarded.
+        return any(
+            isinstance(node, ast.Try)
+            and any(c is target for stmt in node.body for c in ast.walk(stmt))
+            for node in ast.walk(tree)
+        )
+
+    unguarded = [
+        (t.func.id if isinstance(t.func, ast.Name) else t.func.attr)
+        for t in targets if not _has_try_ancestor(t)
+    ]
+    assert not unguarded, (
+        f"raise-capable per-winner call(s) not inside a try: {unguarded} — a crash there "
+        "would propagate out of pool.map and abort the whole run"
+    )
+
+    # (3) Error-defer telemetry intact.
+    assert 'summary["errors"] += 1' in worker_src  # per-winner failure is counted...
+    assert "continue" in worker_src                # ...and skipped
+    assert "return summary" in worker_src          # worker returns rather than propagating
