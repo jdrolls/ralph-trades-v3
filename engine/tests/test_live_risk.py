@@ -857,11 +857,14 @@ class TestMaxDrawdownRealBalanceUnloaded:
 
 
 class TestHasRealAccountWiring:
-    """#550 — the executor derives `has_real_account=bool(strategy.follower_accounts)`.
-    follower_accounts is populated by a balance-INDEPENDENT SQL join, so it stays
-    truthy for a real seat even when real_balance is None. Pin the field contract
-    the derivation relies on: it must default to an empty list (never None), or a
-    truthiness regression silently reintroduces the #550 phantom-disable."""
+    """#550/#553 — the executor derives has_real_account as the UNION of two
+    balance-INDEPENDENT real-account signals:
+        has_real_account = strategy.has_real_prop_account or bool(strategy.follower_accounts)
+    follower_accounts (#550) is account_name-gated; has_real_prop_account (#553) is
+    an EXISTS over any non-terminal prop_farm row WITHOUT the account_name filter,
+    so a funded row with a NULL account_name is still recognized as real (#553 fix).
+    Pin both field contracts the derivation relies on, or a truthiness regression
+    silently reintroduces the #550/#553 phantom-disable."""
 
     def test_follower_accounts_field_defaults_to_list_not_none(self):
         import dataclasses
@@ -874,10 +877,166 @@ class TestHasRealAccountWiring:
         # has_real_account discriminant (empty=bench→False, populated=real→True).
         assert f.default_factory is list
 
-    def test_bool_follower_accounts_discriminant(self):
-        # The exact derivation the executor uses, over the two real shapes.
-        assert bool([]) is False                 # bench/SimRalph → has_real_account False
-        assert bool(["APEX2573690000056"]) is True  # funded copy_master → True
+    def test_has_real_prop_account_field_defaults_to_false(self):
+        # #553: the new flag must default False so a defensively-constructed
+        # LiveStrategy (tests, bench seats with no prop row) keeps byte-identical
+        # phantom-path behavior — only a seat the SQL marks True opts in.
+        import dataclasses
+        from src.live.executor import LiveStrategy  # noqa: E402
+        f = next(
+            fld for fld in dataclasses.fields(LiveStrategy)
+            if fld.name == "has_real_prop_account"
+        )
+        assert f.default is False
+
+    def test_has_real_account_union_discriminant(self):
+        # Assert the EXACT production derivation by calling the real helper the
+        # executor call site uses — NOT a local re-implementation (which would
+        # pass even if production used `and`). pr-test/Forge #553.
+        from src.live.executor import _derive_has_real_account as derive  # noqa: E402
+
+        # bench/SimRalph: no prop row, no followers → False (phantom path, unchanged)
+        assert derive(False, []) is False
+        # funded with account_name: both signals True → True
+        assert derive(True, ["APEX2573690000056"]) is True
+        # #553 fix: funded row with NULL account_name → follower_accounts empty,
+        # but has_real_prop_account True → has_real_account stays True (was False
+        # before #553, which dropped the seat to the phantom .v.0 path).
+        assert derive(True, []) is True
+        # mid-session refresh edge: prop EXISTS not yet recomputed, but
+        # follower_accounts refreshed truthy → union still True.
+        assert derive(False, ["APEX2573690000056"]) is True
+        # guard the OR vs AND regression explicitly: AND would make this False.
+        assert derive(True, []) is True and derive(False, ["x"]) is True
+
+    def test_has_real_prop_account_hydrated_and_status_parity(self):
+        # The SQL EXISTS flag → field hydration and the EXISTS status set are not
+        # DB-unit-testable here, so pin them at source level so a deletion / drift
+        # regresses LOUDLY (pr-test #553 MED-2 + LOW-1).
+        import inspect
+        from src.live import executor as ex  # noqa: E402
+        src = inspect.getsource(ex)
+        # 1. hydration line present — dropping it leaves the field at False default
+        #    and silently reintroduces the #553 phantom-disable.
+        assert "has_real_prop_account=bool(row.has_real_prop_account)" in src
+        # 2. call site routes through the pinned helper.
+        assert "has_real_account=_derive_has_real_account(" in src
+        # 3. status-tuple parity: the #553 EXISTS list MUST match the 6 non-terminal
+        #    statuses the followers join uses; drift would silently narrow the fix.
+        #    The EXISTS subquery (account_name-INDEPENDENT) carries the parity copy.
+        assert "pfa_real.status IN (" in src
+        # both the followers join and the #553 EXISTS reference all 6 statuses
+        for st in ("'eval'", "'eval_passed'", "'pa_pending'", "'pa_active'", "'funded'", "'payout_received'"):
+            assert src.count(st) >= 3, f"status {st} missing from a SQL fragment (followers / real_bal / #553 EXISTS)"
+
+
+class TestStaleNoDllFloorAlarm:
+    """#553 — one-shot operator alarm for the DLL=0 stale-window residual.
+
+    A REAL seat trading on a STALE balance whose only intraday floor would be
+    daily_loss_limit, but DLL is None/0 (e.g. Apex intraday-trail pre-#470), has
+    NO intraday maxDD floor until the twice-daily balance feed refreshes. The
+    alarm surfaces the lagging feed; it is deduped per strategy and re-arms when
+    the balance is fresh again. It must NOT fire for a seat that has a DLL floor,
+    a fresh balance, or no real account.
+    """
+
+    TOKEN = "real_account_stale_balance_no_intraday_floor"
+
+    def _rm(self, faithful: bool = True) -> RiskManager:
+        # Production runs faithful; the alarm rides the has_real_account disjunct.
+        rm = RiskManager()
+        rm._backtest_faithful = faithful
+        return rm
+
+    def _call(self, rm, sid, *, stale, dll, has_real=True):
+        # Healthy real_dd (−957) well inside max_drawdown so the breaker does NOT
+        # disable — isolates the alarm from the disable path.
+        return rm.can_trade(
+            strategy_id=sid,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=dll,
+            max_drawdown=2000.0,
+            current_balance=48919.38,
+            high_water_mark=49876.46,
+            historical_pnl=0.0,
+            real_balance_stale=stale,
+            has_real_account=has_real,
+        )
+
+    def test_stale_real_no_dll_fires_once(self, caplog):
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        ok1, _ = self._call(rm, 55301, stale=True, dll=0.0)
+        ok2, _ = self._call(rm, 55301, stale=True, dll=0.0)  # same seat, still stale
+        assert ok1 is True and ok2 is True  # alarm does not block trading
+        # Deduped: exactly one alarm line across the two stale ticks.
+        assert caplog.text.count(self.TOKEN) == 1
+
+    def test_stale_real_none_dll_also_fires(self, caplog):
+        # DLL None (not just 0) is equally floorless.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        self._call(rm, 55302, stale=True, dll=None)
+        assert caplog.text.count(self.TOKEN) == 1
+
+    def test_stale_real_with_dll_floor_no_alarm(self, caplog):
+        # A positive daily_loss_limit IS an intraday floor → no residual → no alarm.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        self._call(rm, 55303, stale=True, dll=500.0)
+        assert self.TOKEN not in caplog.text
+
+    def test_fresh_real_no_alarm(self, caplog):
+        # Fresh balance → real_dd is current → no stale residual → no alarm.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        self._call(rm, 55304, stale=False, dll=0.0)
+        assert self.TOKEN not in caplog.text
+
+    def test_non_real_seat_no_alarm(self, caplog):
+        # has_real_account=False (non-faithful bench-with-balance) → gated out.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm(faithful=False)
+        self._call(rm, 55305, stale=True, dll=0.0, has_real=False)
+        assert self.TOKEN not in caplog.text
+
+    def test_rearms_when_balance_fresh_again(self, caplog):
+        # stale (fire) → fresh (clears) → stale again (fires anew) = 2 total.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        self._call(rm, 55306, stale=True, dll=0.0)   # fire #1
+        self._call(rm, 55306, stale=False, dll=0.0)  # balance fresh → re-arm
+        self._call(rm, 55306, stale=True, dll=0.0)   # fire #2
+        assert caplog.text.count(self.TOKEN) == 2
+
+    def test_alarm_and_disable_coexist_on_breaching_tick(self, caplog):
+        # pr-test #553: a stale real seat whose real_dd ALSO breaches max_drawdown
+        # must BOTH alarm (it sits before the breaker) AND disable on the same tick —
+        # proving the alarm is not on an early-return path that skips the disable.
+        caplog.set_level(logging.ERROR)
+        rm = self._rm()
+        ok, reason = rm.can_trade(
+            strategy_id=55307,
+            current_position=0,
+            daily_pnl=0.0,
+            total_pnl=0.0,
+            max_positions=None,
+            daily_loss_limit=0.0,          # no intraday floor → alarm eligible
+            max_drawdown=2000.0,
+            current_balance=47800.0,       # real_dd = -2076 → breaches -2000
+            high_water_mark=49876.0,
+            historical_pnl=0.0,
+            real_balance_stale=True,
+            has_real_account=True,
+        )
+        assert ok is False
+        assert reason == "max_drawdown_circuit_breaker"
+        assert self.TOKEN in caplog.text                       # alarm still fired
+        assert "max_drawdown_hit_disabling_real" in caplog.text  # and the disable
 
 
 class TestComputeRealBalanceStale:

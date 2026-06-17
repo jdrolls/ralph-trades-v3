@@ -290,6 +290,29 @@ def _compute_real_balance_stale(
     return (now - ts).total_seconds() > threshold_seconds
 
 
+def _derive_has_real_account(
+    has_real_prop_account: bool,
+    follower_accounts,
+) -> bool:
+    """#553: real-account discriminant passed to RiskManager.can_trade(has_real_account=...).
+
+    Pure function (no I/O) so the EXACT production derivation is unit-testable —
+    a test must assert THIS, not a re-implementation, or an AND/OR regression at
+    the call site ships green (pr-test / Forge #553).
+
+    UNION of two balance-INDEPENDENT, real-account-ONLY signals over the same 6
+    non-terminal prop_farm_accounts statuses:
+      • has_real_prop_account (#553) — EXISTS of ANY such prop row, account_name-
+        INDEPENDENT; covers a funded row with a NULL account_name.
+      • bool(follower_accounts) (#550) — account_name-gated, but runtime-refreshed
+        between full reloads, so it flips True faster for a row that gains an
+        account_name mid-session.
+    A bench/SimRalph seat has neither → False → phantom-path behavior unchanged,
+    so the union never over-broadly soft-blocks a paper seat.
+    """
+    return bool(has_real_prop_account) or bool(follower_accounts)
+
+
 def _should_alert_for_strategy(strategy: "LiveStrategy") -> bool:
     """Return True if Telegram alerts on this strategy should fire.
 
@@ -595,6 +618,17 @@ class LiveStrategy:
     real_profit_target: Optional[float] = None
     real_eval_account_id: Optional[int] = None
 
+    # #553: True when this sim master has ANY non-terminal prop_farm_accounts row
+    # (status IN eval/eval_passed/pa_pending/pa_active/funded/payout_received),
+    # regardless of account_name. This is the balance-INDEPENDENT and
+    # account_name-INDEPENDENT real-account signal that drives has_real_account in
+    # risk.can_trade. follower_accounts (the prior #550 signal) is account_name-
+    # gated (its LATERAL join requires pfa.account_name IS NOT NULL), so a funded
+    # row with a NULL account_name yielded has_real_account=False and fell to the
+    # phantom .v.0 path the #550 family exists to kill. Defaults False so bench /
+    # SimRalph seats (no prop row) keep byte-identical phantom-path behavior.
+    has_real_prop_account: bool = False
+
 
 class StrategyExecutor:
     """Main live trading execution loop."""
@@ -853,7 +887,22 @@ class StrategyExecutor:
                                 ELSE NULL END AS real_eval_account_id,
                            -- #388: carried cumulative P&L so a strategy-switch / data-refresh
                            -- reset of live_strategies.total_pnl does not erase drawdown.
-                           COALESCE(ls.historical_pnl, 0) AS historical_pnl
+                           COALESCE(ls.historical_pnl, 0) AS historical_pnl,
+                           -- #553: balance- AND account_name-INDEPENDENT real-account
+                           -- existence flag. True iff this sim master has ANY non-terminal
+                           -- prop_farm_accounts row (same 6 statuses as the followers join),
+                           -- WITHOUT the account_name IS NOT NULL filter that gates
+                           -- follower_accounts. A funded row with a NULL account_name is
+                           -- therefore still recognized as a real account → has_real_account
+                           -- stays True instead of falling to the phantom .v.0 path (#550).
+                           EXISTS (
+                               SELECT 1 FROM prop_farm_accounts pfa_real
+                               WHERE pfa_real.sim_account_id = sa.id
+                                 AND pfa_real.status IN (
+                                     'eval', 'eval_passed', 'pa_pending',
+                                     'pa_active', 'funded', 'payout_received'
+                                 )
+                           ) AS has_real_prop_account
                     FROM live_strategies ls
                     JOIN winners w ON w.id = ls.winner_id
                     JOIN strategy_types st ON st.id = w.strategy_type_id
@@ -1048,6 +1097,8 @@ class StrategyExecutor:
                     if row.real_eval_account_id is not None
                     else None
                 ),
+                # #553: balance/account_name-independent real-account flag.
+                has_real_prop_account=bool(row.has_real_prop_account),
             )
 
             if strat.follower_accounts:
@@ -9102,15 +9153,31 @@ class StrategyExecutor:
                         drawdown_type=strategy.real_drawdown_type,
                         real_balance_stale=_real_balance_stale,
                         contract_worst_case_loss=_contract_worst_case_loss,
-                        # #550: signal that this seat copies to at least one live
-                        # prop-firm account, derived from follower_accounts — which
-                        # is populated by a balance-INDEPENDENT join (any non-terminal
-                        # prop_farm row), so it stays True even during the session-open
-                        # gap where strategy.real_balance is still None. Lets the
-                        # breaker hold (soft-warn) instead of phantom-disabling a real
-                        # account whose balance is not yet loaded. Bench/SimRalph seats
-                        # have no followers → False → phantom-path behavior unchanged.
-                        has_real_account=bool(strategy.follower_accounts),
+                        # #550/#553: signal that this seat is backed by at least one
+                        # live prop-firm account. Stays True during the session-open
+                        # gap where strategy.real_balance is still None, letting the
+                        # breaker soft-block instead of phantom-disabling a real
+                        # account whose balance is not yet loaded.
+                        # UNION of two balance-INDEPENDENT signals over the SAME 6
+                        # non-terminal statuses:
+                        #   • has_real_prop_account (#553) — EXISTS of any prop row,
+                        #     account_name-INDEPENDENT, recomputed each load/reload.
+                        #     Covers a funded row with a NULL account_name (the #553
+                        #     gap; follower_accounts misses it because its join is
+                        #     account_name-gated).
+                        #   • follower_accounts (#550) — account_name-gated, but
+                        #     runtime-refreshed by _maybe_refresh_follower_accounts
+                        #     between full reloads, so it flips True faster for a row
+                        #     that gains an account_name mid-session.
+                        # Both are real-account-only (a bench/SimRalph seat has no
+                        # prop row → both False → phantom-path behavior unchanged), so
+                        # the union never over-broadly soft-blocks a paper seat. The
+                        # derivation lives in the pure _derive_has_real_account helper
+                        # so tests pin THIS expression, not a re-implementation.
+                        has_real_account=_derive_has_real_account(
+                            strategy.has_real_prop_account,
+                            strategy.follower_accounts,
+                        ),
                     )
 
                     if not can_trade:
