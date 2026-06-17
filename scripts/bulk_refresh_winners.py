@@ -179,20 +179,24 @@ def _worker_process_instruments(args):
 
             t_inst_start = time.time()
             for w in winners:
-                wid = str(w["id"])
-                stype = w["strategy_type_id"]
-                params = w["parameters"]
-                created_at = w["created_at"]
-                old_score = float(w.get("apex_potential_score") or 0)
-
+                # #617 fix-2: every per-winner step is wrapped so a deterministic crash on
+                # ONE winner is error-deferred (errors += 1; continue) inside the worker and
+                # never re-raised out of mp.Pool.map (main() wraps pool.map in nothing, so an
+                # escaping exception would abort the WHOLE refresh run). Setup guard covers the
+                # row dict-access + dict(params) + strategy load.
                 try:
+                    wid = str(w["id"])
+                    stype = w["strategy_type_id"]
+                    params = w["parameters"]
+                    created_at = w["created_at"]
+                    old_score = float(w.get("apex_potential_score") or 0)
                     strategy = get_strategy(stype)
+                    params_copy = dict(params)
+                    params_copy.pop("contract_size", None)
                 except Exception as e:
                     summary["errors"] += 1
+                    print(f"[worker {worker_id}] winner setup error: {e}", flush=True)
                     continue
-
-                params_copy = dict(params)
-                params_copy.pop("contract_size", None)
 
                 base_tf = params_copy.get("base_timeframe", "1m")
                 is_mtf = (
@@ -222,9 +226,16 @@ def _worker_process_instruments(args):
                     summary["errors"] += 1
                     continue
 
-                bt = VectorizedBacktester(inst_config)
-                tp_ticks = int(params.get("tp_ticks", 40))
-                sl_ticks = int(params.get("sl_ticks", 20))
+                # #617 fix-2: VectorizedBacktester() can raise on a bad inst_config and
+                # int(...) raises on a non-numeric tp/sl param — error-defer, don't propagate.
+                try:
+                    bt = VectorizedBacktester(inst_config)
+                    tp_ticks = int(params.get("tp_ticks", 40))
+                    sl_ticks = int(params.get("sl_ticks", 20))
+                except Exception as e:
+                    summary["errors"] += 1
+                    print(f"[worker {worker_id}] setup error {wid[:8]}: {e}", flush=True)
+                    continue
 
                 # Helper to run one window
                 def _run_window(start=None, end=None):
@@ -302,15 +313,26 @@ def _worker_process_instruments(args):
                         "data_days": (df_win.index[-1] - df_win.index[0]).days,
                     }
 
-                # 1. FRESH — all data
-                fresh = _run_window()
+                # 1. FRESH — all data. #617 fix-2: guard the call + metric read — _run_window's
+                # metric-extraction tail (trades_df["Profit"], cumsum, df_win.index[...]) runs
+                # AFTER its two inner try/excepts, so a malformed trades_df would otherwise raise
+                # out of the worker and abort the whole pool.map run. (forward/recent below are
+                # already wrapped; this closes the fresh call site.)
+                try:
+                    fresh = _run_window()
+                    fresh_score = (
+                        None if fresh is None
+                        else _compute_score(
+                            fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
+                        )
+                    )
+                except Exception as e:
+                    summary["errors"] += 1
+                    print(f"[worker {worker_id}] fresh compute error {wid[:8]}: {e}", flush=True)
+                    continue
                 if fresh is None:
                     summary["errors"] += 1
                     continue
-
-                fresh_score = _compute_score(
-                    fresh["net_profit"], fresh["max_drawdown"], fresh["total_trades"]
-                )
 
                 # 2. FORWARD — from discovery date
                 forward_score = None
@@ -603,12 +625,15 @@ def main():
     #     ProcessPoolExecutor and no chunk loop here — a single `pool.map` dispatches one task
     #     per worker (instrument-affinity bin-packing), so there is no dead executor to reuse
     #     across later chunks.
-    #   • Fix 2 (cap the inline fallback → error-defer, never propagate a deterministic crash)
-    #     is ALREADY satisfied: each fork worker (_worker_process_instruments) owns its winners
-    #     and wraps every per-winner step (strategy load, data load, backtest, persist/commit)
-    #     in try/except → `summary["errors"] += 1; continue`. A single winner's deterministic
-    #     crash is error-deferred inside the worker, never re-raised out of pool.map to abort
-    #     the whole run. (Locked by test_bulk_worker_error_defers_per_winner_not_propagates.)
+    #   • Fix 2 (error-defer a deterministic per-winner crash, never propagate it): main()
+    #     wraps `pool.map` in NOTHING, so any exception escaping a worker re-raises in the
+    #     parent and aborts the WHOLE refresh run. So _worker_process_instruments now wraps
+    #     EVERY per-winner step — row dict-access, strategy load, data load, backtester
+    #     construction + tp/sl coercion, each backtest window (fresh/forward/recent incl. the
+    #     metric-extraction tail), and persist/commit — in try/except → `errors += 1; continue`.
+    #     A single winner's deterministic crash is error-deferred inside the worker; the run
+    #     keeps going. (#617 closed the unguarded fresh/setup surfaces #614/#616 left; locked by
+    #     test_bulk_worker_error_defers_per_winner_not_propagates.)
     print(f"\nSpawning {len(tasks)} workers...")
     sys.stdout.flush()
 

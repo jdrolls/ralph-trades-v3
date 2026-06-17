@@ -573,7 +573,7 @@ def compute_all_winner_scores(
     except BrokenProcessPool:
         pass  # fall through to inline recompute of anything unfinished
 
-    # No silent drop: any winner the pool did not finish is recomputed inline (ONE retry).
+    # No silent drop: any winner the pool did not finish is recomputed inline ONCE.
     #
     # #614 fix 1 (null the executor after a break so LATER CHUNKS take the serial path) is
     # N/A for this scorer: unlike edge_validate / execution_verify / session_grid_score —
@@ -587,8 +587,9 @@ def compute_all_winner_scores(
             try:
                 results[i] = compute_winner_scores(w, trigger, run_ts)
             except Exception as e:
-                # ONE inline retry only (#614 fix 2): a deterministic native crash/OOM
-                # surfacing inline must NOT propagate and take down the whole run — error-defer
+                # Single inline attempt only (#614 fix 2): this is the ONLY inline recompute
+                # (the pool submission was the prior attempt). A deterministic native crash/OOM
+                # surfacing here must NOT propagate and take down the whole run — error-defer
                 # this winner (error-bearing result feeds the alarm) instead of re-raising.
                 results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
 

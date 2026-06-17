@@ -590,30 +590,58 @@ def test_inline_fallback_caps_at_one_retry_and_error_defers(monkeypatch):
 
 
 def test_bulk_worker_error_defers_per_winner_not_propagates():
-    """#614 fix 2 (bulk analog, #617): bulk_refresh_winners uses mp.Pool.map (one task
-    per worker), NOT a ProcessPoolExecutor with inline recompute — so fix 1 (null the
-    executor after a break) is N/A. Fix 2's property must hold: a deterministic per-winner
-    crash is ERROR-DEFERRED inside the worker and never escapes pool.map to abort the run.
-    Assert the worker error-defers (errors += 1 → continue) and that the backtest .run()
-    call is inside a try (a bare call would crash the worker → pool.map would re-raise)."""
+    """#614 fix 2 (bulk analog, #617): bulk_refresh_winners uses mp.Pool.map (one task per
+    worker), NOT a ProcessPoolExecutor with inline recompute — so fix 1 (null the executor
+    after a break) is N/A. Fix 2's property must hold: a deterministic per-winner crash is
+    ERROR-DEFERRED inside the worker (errors += 1; continue / return None) and NEVER re-raised
+    out of pool.map — main() wraps pool.map in nothing, so an escaping exception aborts the
+    whole money-path refresh run.
+
+    Three asserts that are each load-bearing (pr-test/Forge mutation-checked the prior
+    try-presence-only version as verified-by-coincidence):
+      1. The worker contains NO `raise` at all — a per-winner crash must be swallowed, never
+         re-propagated. Kills the `except: return None` → `except: raise` mutation (which the
+         old try-ancestor check passed through).
+      2. Every raise-capable per-winner call (strategy load, data load, backtester construct,
+         backtest .run(), each _run_window() invocation) is inside a try. Kills "delete a guard".
+      3. The error-defer telemetry is intact (errors counter + continue + returns a summary)."""
     worker_src = _worker_fn_source()
-    assert 'summary["errors"] += 1' in worker_src  # per-winner failure is counted...
-    assert "continue" in worker_src                # ...and skipped, not raised
-    assert "return summary" in worker_src          # worker returns rather than propagating
-
     tree = ast.parse(worker_src)
-    bt_run_calls = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "run"
-    ]
-    assert bt_run_calls, "no backtest .run() call found in worker — test is vacuous"
 
-    def _has_try_ancestor(target: ast.AST) -> bool:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Try) and any(c is target for c in ast.walk(node)):
-                return True
+    # (1) The worker NEVER re-raises out to pool.map.
+    raises = [n for n in ast.walk(tree) if isinstance(n, ast.Raise)]
+    assert not raises, (
+        "_worker_process_instruments contains a `raise` — a per-winner crash would escape "
+        "pool.map and abort the whole run; per-winner failures must error-defer, not propagate"
+    )
+
+    # (2) Every raise-capable per-winner call is inside a try.
+    def _is_target(call: ast.Call) -> bool:
+        if isinstance(call.func, ast.Name):
+            return call.func.id in {"VectorizedBacktester", "_run_window", "get_strategy"}
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr in {"run", "get_data", "get_multi_timeframe_data"}
         return False
 
-    assert all(_has_try_ancestor(c) for c in bt_run_calls), \
-        "a backtest .run() is not inside a try — a winner crash would propagate out of pool.map"
+    targets = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and _is_target(n)]
+    assert targets, "no raise-capable per-winner calls found in worker — test is vacuous"
+
+    def _has_try_ancestor(target: ast.AST) -> bool:
+        return any(
+            isinstance(node, ast.Try) and any(c is target for c in ast.walk(node))
+            for node in ast.walk(tree)
+        )
+
+    unguarded = [
+        (t.func.id if isinstance(t.func, ast.Name) else t.func.attr)
+        for t in targets if not _has_try_ancestor(t)
+    ]
+    assert not unguarded, (
+        f"raise-capable per-winner call(s) not inside a try: {unguarded} — a crash there "
+        "would propagate out of pool.map and abort the whole run"
+    )
+
+    # (3) Error-defer telemetry intact.
+    assert 'summary["errors"] += 1' in worker_src  # per-winner failure is counted...
+    assert "continue" in worker_src                # ...and skipped
+    assert "return summary" in worker_src          # worker returns rather than propagating
