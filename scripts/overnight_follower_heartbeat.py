@@ -27,6 +27,22 @@ reading `nt_executions` ground truth (the data path AC#1 names). It pages on:
   ERROR           any resolve/query failure -> fail-CLOSED (cannot prove
                   agreement = page); exits non-zero.
 
+  --- E3 (#652), DIRECT CrossTrade current-position reconciliation (--ct-probe) ---
+  POSITION_DIVERGENT  master vs follower CURRENT CrossTrade net position disagree
+                  for a root with no fill within max-lag -> a frozen Copier or a
+                  stale/unmirrored follower position the bounded-fill model cannot
+                  see (fill-INDEPENDENT). Closes the two known boundaries below.
+  POSITION_MALFORMED  a current CT position with NULL qty / blank instrument ->
+                  fail-CLOSED (never silently reconciled as agreement).
+  COPIER_UNREACHABLE  the CrossTrade /positions read failed OR returned a degraded
+                  body (204/error/malformed — raise_on_degraded=True forces a raise
+                  rather than a fail-OPEN empty list) -> the NT Copier / CT API /
+                  Windows-bridge liveness alarm (deduped, exit 0, E1 fill-check still
+                  runs). The AC#3 "frozen Copier produces an alert even with no
+                  trades" signal at the API layer, and the only fail-CLOSE for a
+                  stale FOLLOWER position when the master is flat (no Ralph-side
+                  follower ground truth exists).
+
 CURRENT-POSITION reconciliation (not windowed fill deltas, not per-fill pairing):
   * Net = signed-qty sum (long=+qty buy, short=-qty sell, verified on prod). This
     mirrors what #327 actually compares — net position — and is immune to follower
@@ -50,6 +66,11 @@ CURRENT-POSITION reconciliation (not windowed fill deltas, not per-fill pairing)
     needs a live CrossTrade /positions read — the E3 increment. The bounded-fill
     model here is correct for the master-held SPOF this issue targets ("while a
     funded position is open").
+
+    RESOLVED by E3 (#652): the --ct-probe direct CrossTrade current-position read
+    reconciles each follower's LIVE position against the master's, independent of
+    fill history -> POSITION_DIVERGENT closes both boundaries above, and a failed
+    /positions read pages COPIER_UNREACHABLE (AC#3 liveness with no recent trades).
   * Fills are grouped by their ACTUAL traded root (parsed from nt_executions.
     instrument), NOT the winner's instrument_id. A contract_size<1 seat is
     translated by the executor to the mini (NQ->MNQ, GC->MGC via MINI_INSTRUMENT_MAP)
@@ -84,6 +105,7 @@ Usage:
   python scripts/overnight_follower_heartbeat.py
   python scripts/overnight_follower_heartbeat.py --lookback-minutes 60 --max-lag-minutes 10
   python scripts/overnight_follower_heartbeat.py --strategy-id 243 --dry-run --json
+  python scripts/overnight_follower_heartbeat.py --no-ct-probe   # bounded-fill only (E1)
 """
 
 from __future__ import annotations
@@ -180,6 +202,7 @@ class FollowerVerdict:
     master_net: Optional[int] = None
     follower_net: Optional[int] = None
     detail: str = ""
+    source: str = "fill"  # 'fill' (E1 nt_executions delta) | 'position' (E3 direct CT read)
 
 
 def _reconcile_root(master_fills: list[Fill], follower_fills: list[Fill],
@@ -259,6 +282,110 @@ def evaluate_follower_propagation(
     return verdicts
 
 
+# --------------------------------------------------------------------------- #
+# E3 (#652): DIRECT current-position reconciliation — independent of fill history.
+#
+# The bounded-fill model above closes the master-held SPOF, but two boundaries
+# remain (documented in the module docstring + #652): a FOLLOWER holding a stale
+# position whose opening fill predates the lookback window cannot be reconstructed
+# from windowed fills. The fix is to read the follower's (and master's) CURRENT
+# position directly from CrossTrade and reconcile net-per-root. This also delivers
+# AC#3 — a frozen NT Copier produces an alert even with no RECENT fills, because a
+# current-position mismatch is visible without any in-window fill event.
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class CtPos:
+    """A single CURRENT CrossTrade position attributed to an account.
+
+    net_pos is the signed current quantity (long=+, short=-, qty==0 already
+    filtered out by CrossTradeTrader.get_positions). instrument is the NT-format
+    symbol ('MES JUN26'); the traded root is parsed via root_of so a mini-mapped
+    seat (NQ->MNQ) reconciles under the root it actually holds."""
+    account: str
+    instrument: Optional[str]
+    net_pos: Optional[int]
+
+    @property
+    def root(self) -> str:
+        return root_of(self.instrument)
+
+    @property
+    def is_malformed(self) -> bool:
+        """A real position we cannot fold into a per-root net: missing signed qty
+        or an empty/blank instrument (can't attribute to a root). Fail-CLOSED —
+        surfaced as a finding, never silently reconciled."""
+        return self.net_pos is None or not self.root
+
+
+def evaluate_direct_positions(
+    master_pos: list[CtPos],
+    follower_pos: list[CtPos],
+    follower: str,
+    latest_fill_age_by_root: dict[str, datetime],
+    now_utc: datetime,
+    max_lag_secs: float,
+) -> list[FollowerVerdict]:
+    """Reconcile the master's vs one follower's CURRENT net position PER root,
+    independent of fill history. Returns one verdict per root either side holds.
+
+    Fail-CLOSED: any malformed position (NULL qty / empty root) on a root makes
+    that root 'unverifiable' rather than summing survivors and declaring agreement.
+
+    A net mismatch is DIVERGENT only once the propagation window has elapsed: if a
+    fill landed on this root within max_lag (passed in latest_fill_age_by_root from
+    the same run's nt_executions read), the Copier may still be mirroring (PENDING)
+    — this is what stops a false page during active propagation. A root with NO
+    recent fill whose current nets disagree is a settled divergence (the boundary
+    case the bounded-fill model cannot see)."""
+    by_root_master: dict[str, list[CtPos]] = defaultdict(list)
+    by_root_follower: dict[str, list[CtPos]] = defaultdict(list)
+    for p in master_pos:
+        by_root_master[p.root].append(p)
+    for p in follower_pos:
+        by_root_follower[p.root].append(p)
+
+    verdicts: list[FollowerVerdict] = []
+    for root in sorted(set(by_root_master) | set(by_root_follower)):
+        m_list = by_root_master.get(root, [])
+        f_list = by_root_follower.get(root, [])
+        malformed = [p for p in (m_list + f_list) if p.is_malformed]
+        if malformed:
+            verdicts.append(FollowerVerdict(
+                follower=follower, root=root, status="unverifiable", source="position",
+                detail=(f"root={root}: {len(malformed)} of {len(m_list)+len(f_list)} current "
+                        f"positions malformed (NULL qty / blank instrument) — cannot reconcile "
+                        f"net (fail-closed)"),
+            ))
+            continue
+        master_net = sum(p.net_pos for p in m_list)
+        follower_net = sum(p.net_pos for p in f_list)
+        if master_net == follower_net:
+            verdicts.append(FollowerVerdict(follower=follower, root=root, status="ok",
+                                            source="position", master_net=master_net,
+                                            follower_net=follower_net))
+            continue
+        latest = latest_fill_age_by_root.get(root)
+        if latest is not None and (now_utc - _to_aware_utc(latest)).total_seconds() <= max_lag_secs:
+            verdicts.append(FollowerVerdict(
+                follower=follower, root=root, status="pending", source="position",
+                master_net=master_net, follower_net=follower_net,
+                detail=(f"root={root}: current position mismatch (master_net={master_net} "
+                        f"follower_net={follower_net}) but a fill landed within max-lag — "
+                        f"still propagating"),
+            ))
+            continue
+        verdicts.append(FollowerVerdict(
+            follower=follower, root=root, status="divergent", source="position",
+            master_net=master_net, follower_net=follower_net,
+            detail=(f"root={root}: DIRECT current-position divergence "
+                    f"(master_net={master_net} vs follower_net={follower_net}) with no "
+                    f"fill within max-lag — frozen Copier / unmirrored or stale follower "
+                    f"position (fill-independent, #652)"),
+        ))
+    return verdicts
+
+
 @dataclass
 class SeatVerdict:
     strategy_id: int
@@ -268,13 +395,19 @@ class SeatVerdict:
 
     @property
     def findings(self) -> list[tuple[str, str, str, str]]:
-        """List of (type, follower, root, detail) page-worthy findings for this seat."""
+        """List of (type, follower, root, detail) page-worthy findings for this seat.
+        Type is source-aware: a bounded-fill divergence (E1) and a direct
+        current-position divergence (E3) page under distinct types so the operator
+        can tell which signal fired and they dedup independently."""
         out: list[tuple[str, str, str, str]] = []
         for fv in self.per_follower:
+            pos = fv.source == "position"
             if fv.status == "divergent":
-                out.append(("DIVERGENT", fv.follower, fv.root, fv.detail))
+                out.append(("POSITION_DIVERGENT" if pos else "DIVERGENT",
+                            fv.follower, fv.root, fv.detail))
             elif fv.status == "unverifiable":
-                out.append(("MALFORMED_FILL", fv.follower, fv.root, fv.detail))
+                out.append(("POSITION_MALFORMED" if pos else "MALFORMED_FILL",
+                            fv.follower, fv.root, fv.detail))
         return out
 
 
@@ -381,16 +514,126 @@ def fetch_seat_fills(db, seat: SeatSpec, now_utc: datetime,
     return master, by_follower
 
 
+async def _fetch_ct_positions_async(accounts: list[str]) -> dict[str, list[CtPos]]:
+    """Read CURRENT CrossTrade positions for `accounts` in ONE REST call. The
+    CrossTrade ?account= filter is broken (returns all), so a single unfiltered
+    get_positions() returns every account's positions; we group client-side. Same
+    instantiation clear_orphan.py / eval_threshold_monitor use. Raises on
+    network/parse failure so the caller fail-CLOSES into a COPIER_UNREACHABLE
+    liveness page (the AC#3 'frozen Copier with no trades' signal). READ-ONLY."""
+    from src.crosstrade.auth import CrossTradeAuth
+    from src.crosstrade.client import CrossTradeClient
+    from src.crosstrade.trading import CrossTradeTrader
+
+    wanted = set(accounts)
+    by_account: dict[str, list[CtPos]] = {a: [] for a in accounts}
+    auth = CrossTradeAuth()
+    client = CrossTradeClient(auth)
+    trader = CrossTradeTrader(client)
+    try:
+        # raise_on_degraded=True: a malformed/204/error /positions body must RAISE
+        # (-> COPIER_UNREACHABLE), NOT normalize to [] — otherwise a degraded read
+        # reports every account flat and a stale FOLLOWER position (master flat, so
+        # the live_positions cross-check can't see it) is silently CLEAN. There is no
+        # Ralph-side ground truth for follower positions, so the read contract is the
+        # only place to fail-CLOSE this (Forge re-verify HIGH, #677).
+        positions = await trader.get_positions(raise_on_degraded=True)  # ALL accts
+    finally:
+        await client.close()
+    for p in positions:
+        acct = getattr(p, "account_name", "") or ""
+        if acct in wanted:
+            by_account[acct].append(
+                CtPos(account=acct, instrument=p.instrument, net_pos=p.net_pos))
+    return by_account
+
+
+def fetch_current_ct_positions(accounts: list[str]) -> dict[str, list[CtPos]]:
+    """Sync wrapper around the async CT read (one asyncio.run per heartbeat). The
+    dedup path used afterward is should_fire_sync (sync engine, no event-loop
+    affinity), so it is safe to call after this fresh-loop asyncio.run. Raises on
+    CT failure -> COPIER_UNREACHABLE. Module-level so tests monkeypatch it (mirrors
+    the load_funded_seats / check_seat injection pattern)."""
+    import asyncio
+    return asyncio.run(_fetch_ct_positions_async(accounts))
+
+
+def _latest_fill_age_by_root(fills: list[Fill]) -> dict[str, datetime]:
+    """Most-recent well-formed fill time PER root, for the direct-position PENDING
+    check (a current-position mismatch on a root with a fill inside max-lag is
+    still propagating, not a settled divergence). The caller passes ONE follower's
+    own fills — never the shared master stream — so a master fill cannot grace a
+    different follower's settled divergence (Forge HIGH, #677)."""
+    latest: dict[str, datetime] = {}
+    for f in fills:
+        if f.nt_time is None or not f.root:
+            continue
+        t = _to_aware_utc(f.nt_time)
+        if f.root not in latest or t > latest[f.root]:
+            latest[f.root] = t
+    return latest
+
+
+def _master_has_open_position(db, strategy_id: int) -> bool:
+    """True if the sim-master has an OPEN live_positions row (Ralph's own ground
+    truth). Used to fail-CLOSED when the CT probe attributes ZERO positions to a
+    master Ralph believes is holding: client.get_positions() returns [] (does NOT
+    raise) for a 204 / non-raising error body lacking a 'positions' key
+    (crosstrade/client.py:256), and an account-name mismatch likewise yields []
+    — either would otherwise reconcile the seat as falsely CLEAN
+    (silent-failure-hunter HIGH + MEDIUM, #677). Module-level so tests inject it."""
+    from sqlalchemy import text
+    return bool(db.execute(text(
+        "SELECT EXISTS(SELECT 1 FROM live_positions "
+        "WHERE live_strategy_id = :sid AND closed_at IS NULL)"
+    ), {"sid": strategy_id}).scalar())
+
+
 def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
-               max_lag_secs: float) -> SeatVerdict:
-    """Resolve one seat's fills and reconcile per-follower, per-root net. READ-ONLY."""
+               max_lag_secs: float,
+               ct_positions: Optional[dict[str, list[CtPos]]] = None) -> SeatVerdict:
+    """Resolve one seat's fills and reconcile per-follower, per-root net. When
+    ct_positions is provided (E3 --ct-probe), ALSO reconcile each follower's CURRENT
+    CrossTrade position against the master's — fill-independent, closing the stale-
+    follower boundaries E1 cannot. READ-ONLY."""
     master_fills, by_follower = fetch_seat_fills(db, seat, now_utc, lookback_minutes)
     sv = SeatVerdict(strategy_id=seat.strategy_id, sim_account=seat.sim_account_name,
                      followers=seat.follower_accounts)
     for follower in seat.follower_accounts:
+        f_fills = by_follower.get(follower, [])
         sv.per_follower.extend(evaluate_follower_propagation(
-            master_fills, by_follower.get(follower, []), follower, now_utc, max_lag_secs,
+            master_fills, f_fills, follower, now_utc, max_lag_secs,
         ))
+        if ct_positions is not None:
+            # PENDING grace is driven by THIS follower's OWN recent fills only. A
+            # master fill is shared across a seat's followers and may be for a
+            # DIFFERENT position change — crediting it would downgrade a 2nd
+            # follower's settled POSITION_DIVERGENT to PENDING and mask it
+            # indefinitely while the master keeps trading (Forge HIGH, #677). A
+            # current mismatch with no recent FOLLOWER fill IS the frozen-Copier
+            # signal -> page (fail-closed).
+            latest_by_root = _latest_fill_age_by_root(f_fills)
+            sv.per_follower.extend(evaluate_direct_positions(
+                ct_positions.get(seat.sim_account_name, []),
+                ct_positions.get(follower, []),
+                follower, latest_by_root, now_utc, max_lag_secs,
+            ))
+
+    # Positive-attribution fail-CLOSE: if Ralph holds an OPEN master position but the
+    # CT read attributed ZERO positions to the master account, the empty per-seat
+    # reconcile above is NOT proof of agreement — it is a degraded /positions read
+    # (client returns [] without raising) or an account-name mismatch. Page it once
+    # per seat rather than report falsely CLEAN (silent-failure-hunter HIGH+MEDIUM
+    # #677). A genuinely-flat master (no open row) needs no confirmation -> no false
+    # page on a normally-empty fleet.
+    if ct_positions is not None and not ct_positions.get(seat.sim_account_name, []) \
+            and _master_has_open_position(db, seat.strategy_id):
+        sv.per_follower.append(FollowerVerdict(
+            follower="(master)", root="*", status="divergent", source="position",
+            detail=(f"master {seat.sim_account_name} has an OPEN live_positions row but "
+                    f"CrossTrade attributed ZERO positions to it — degraded /positions "
+                    f"read (empty/204/non-raising error body) or account-name mismatch; "
+                    f"cannot confirm follower liveness (fail-closed, #677)")))
     return sv
 
 
@@ -399,11 +642,16 @@ def check_seat(db, seat: SeatSpec, now_utc: datetime, lookback_minutes: int,
 # --------------------------------------------------------------------------- #
 
 def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
-        dedup_minutes: int, dry_run: bool) -> tuple[int, dict]:
+        dedup_minutes: int, dry_run: bool, ct_probe: bool = False) -> tuple[int, dict]:
     """Wire DB load + per-seat reconcile + dedup. Returns (exit_code, json_payload).
 
     Raises on DB failure so main() maps it to a fail-CLOSED ERROR (page + exit 1).
-    """
+
+    ct_probe (E3 #652): when True, read CURRENT CrossTrade positions ONCE (all
+    seats' accounts in a single REST call) and reconcile each follower's live
+    position against the master's, independent of fill history. A CT read failure
+    does NOT crash the run — it fail-CLOSES into a deduped COPIER_UNREACHABLE
+    liveness page and the bounded-fill (E1) reconciliation still runs."""
     from src.database.connection import get_db
     from src.live._alert_dedup import should_fire_sync
 
@@ -415,28 +663,47 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
     seats_checked = 0
     ok_seats = 0
 
+    def _emit(ftype, strategy_id_, sim, follower, root, detail) -> None:
+        """Dedup + record a finding (or count it suppressed). Shared by the
+        per-seat reconcile and the global COPIER_UNREACHABLE liveness alarm."""
+        nonlocal suppressed
+        subject = f"{strategy_id_}:{follower}:{root}:{ftype}"
+        # Page-dedup (canonical #327 mechanism). Skipped in dry-run so a dry-run
+        # never writes a dedup row that would suppress a real page.
+        fire = True if dry_run else should_fire_sync(_ALERT_TYPE, subject, dedup_minutes)
+        if fire:
+            surfaced.append({"type": ftype, "strategy_id": strategy_id_, "sim": sim,
+                             "follower": follower, "root": root, "detail": detail})
+        else:
+            suppressed += 1
+
     with get_db() as db:
         seats = load_funded_seats(db, strategy_id)
+
+        # E3: one CT read for every account across all seats (the broken ?account=
+        # filter means a single unfiltered call already returns everything). A
+        # failure here is the liveness signal itself -> fail-CLOSED page, NOT crash.
+        ct_positions: Optional[dict[str, list[CtPos]]] = None
+        if ct_probe and seats:
+            accounts = sorted({a for s in seats
+                               for a in (s.sim_account_name, *s.follower_accounts)})
+            try:
+                ct_positions = fetch_current_ct_positions(accounts)
+            except Exception as e:  # CT / NT-Copier bridge unreachable -> AC#3 liveness
+                _emit("COPIER_UNREACHABLE", 0, "-", "all", "-",
+                      f"CrossTrade /positions read failed: {e!r} — cannot prove follower "
+                      f"liveness this run (frozen NT Copier / CT API / Windows bridge down)")
+                ct_positions = None  # skip per-seat position checks; E1 fill check still runs
+
         for seat in seats:
             seats_checked += 1
-            sv = check_seat(db, seat, now_utc, lookback_minutes, max_lag_secs)
+            sv = check_seat(db, seat, now_utc, lookback_minutes, max_lag_secs, ct_positions)
             seat_findings = sv.findings
             if not seat_findings:
                 ok_seats += 1
                 continue
             for ftype, follower, root, detail in seat_findings:
-                subject = f"{seat.strategy_id}:{follower}:{root}:{ftype}"
-                # Page-dedup (canonical #327 mechanism). Skipped in dry-run so a
-                # dry-run never writes a dedup row that would suppress a real page.
-                fire = True if dry_run else should_fire_sync(_ALERT_TYPE, subject, dedup_minutes)
-                if fire:
-                    surfaced.append({
-                        "type": ftype, "strategy_id": seat.strategy_id,
-                        "sim": seat.sim_account_name, "follower": follower,
-                        "root": root, "detail": detail,
-                    })
-                else:
-                    suppressed += 1
+                _emit(ftype, seat.strategy_id, seat.sim_account_name, follower, root, detail)
 
     payload = {
         "seats_checked": seats_checked,
@@ -444,6 +711,7 @@ def run(strategy_id: Optional[int], lookback_minutes: int, max_lag_minutes: int,
         "suppressed": suppressed,
         "ok": ok_seats,
         "errors": 0,  # a DB error raises before here -> ERROR path in main()
+        "ct_probe": ct_probe,
         "lookback_minutes": lookback_minutes,
         "max_lag_minutes": max_lag_minutes,
         "surfaced": surfaced,
@@ -465,6 +733,12 @@ def main() -> int:
                     help="page-dedup window per (seat,follower,type) (default 30)")
     ap.add_argument("--dry-run", action="store_true",
                     help="detect + report but write no dedup row (no page suppression)")
+    ap.add_argument("--ct-probe", action=argparse.BooleanOptionalAction, default=True,
+                    help="E3 (#652): ALSO read CURRENT CrossTrade positions and reconcile "
+                         "each follower's live position against the master's, independent of "
+                         "fill history (closes the stale-follower boundaries E1 cannot, and "
+                         "delivers the AC#3 frozen-Copier-with-no-trades liveness signal). "
+                         "Default ON; --no-ct-probe disables (env kill-switch in the wrapper).")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of a human report")
     args = ap.parse_args()
 
@@ -478,7 +752,7 @@ def main() -> int:
 
     try:
         _, payload = run(args.strategy_id, args.lookback_minutes, args.max_lag_minutes,
-                         args.dedup_minutes, args.dry_run)
+                         args.dedup_minutes, args.dry_run, args.ct_probe)
     except Exception as e:  # fail-CLOSED: cannot prove agreement -> page + exit 1.
         msg = (f"🚨 ALARM: follower-propagation ERROR (fail-closed): {e!r} — "
                f"could not verify follower propagation this run")

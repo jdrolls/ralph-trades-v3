@@ -121,7 +121,7 @@ EOF
     chmod +x "$stub_bin/timeout"
 
     RC=0
-    ( PATH="$stub_bin:$PATH" bash "$fake_scripts/overnight-follower-heartbeat-wrapper.sh" ) \
+    ( PATH="$stub_bin:$PATH" env ${CASE_ENV:-} bash "$fake_scripts/overnight-follower-heartbeat-wrapper.sh" ) \
         > "$TEST_TMP/out" 2> "$TEST_TMP/err" || RC=$?
 }
 
@@ -183,6 +183,23 @@ run_case lockheld
 grep -q "curl" "$TRANSCRIPT" 2>/dev/null && fail "paged despite held lock — guard broken" \
     || pass "no page when lock held (guard short-circuited)"
 grep -q "SKIPPED" "$LOGFILE" && pass "SKIPPED written to log on held lock" || fail "SKIPPED not in log"
+rm -rf "$TEST_TMP"
+
+echo "── CASE ctprobe default-on (#652 ISC-13) ──"
+CASE_ENV=""
+run_case ctprobe_default
+grep -q -- "--ct-probe" "$TRANSCRIPT" && pass "wrapper passes --ct-probe by default (E3 LIVE, not dormant)" \
+    || fail "wrapper did NOT pass --ct-probe by default"
+grep -q -- "--no-ct-probe" "$TRANSCRIPT" && fail "passed --no-ct-probe with default env" \
+    || pass "did not pass --no-ct-probe by default"
+rm -rf "$TEST_TMP"
+
+echo "── CASE ctprobe env kill-switch (#652 ISC-13) ──"
+CASE_ENV="FOLLOWER_HEARTBEAT_CT_PROBE=0"
+run_case ctprobe_off
+CASE_ENV=""
+grep -q -- "--no-ct-probe" "$TRANSCRIPT" && pass "FOLLOWER_HEARTBEAT_CT_PROBE=0 -> --no-ct-probe kill-switch" \
+    || fail "kill-switch did NOT pass --no-ct-probe"
 rm -rf "$TEST_TMP"
 
 echo ""
