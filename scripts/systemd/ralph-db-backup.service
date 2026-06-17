@@ -1,0 +1,21 @@
+[Unit]
+Description=Ralph Money-Path Table Backup (daily pg_dump of small critical tables)
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/backup-money-path-tables.sh
+# 600s budget. A pg_dump of ~44MB across 9 small tables on localhost completes
+# in seconds; a tight cap surfaces a hung connection fast as a systemd timeout
+# rather than silently consuming a slot.
+TimeoutStartSec=600
+
+# NO [Install] section — this oneshot is driven exclusively by
+# ralph-db-backup.timer. Without an [Install] target the service cannot be
+# `enable`d on its own, so it can never run at user-manager startup IN ADDITION
+# to the daily timer schedule. Enable the TIMER, not the service:
+#   systemctl --user enable --now ralph-db-backup.timer
+# Manual one-off run: `systemctl --user start ralph-db-backup.service` (start
+# works without [Install]).
