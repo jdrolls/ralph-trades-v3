@@ -124,6 +124,16 @@ class RiskManager:
         self._unloaded_balance_escalated: set[int] = set()  # strategy_ids already escalated
         self._mdd_disabled_real_warned: set[int] = set()  # strategy_ids already warned for disabled real maxDD
         self._unloaded_balance_escalate_seconds: float = 900.0  # 15 min past a normal load
+        # #624: per-strategy detail of the LAST max_drawdown cliff, captured at the
+        # exact breaker site (real vs in-memory path) so the executor can write a
+        # durable blowout_events row with the authoritative reason / cliff_pnl /
+        # max_drawdown_threshold WITHOUT plumbing winner_id/sim_account_id into the
+        # hot can_trade signature. consume-once: the executor POPs this the single
+        # tick can_trade returns "max_drawdown_circuit_breaker" (every later tick
+        # short-circuits to "emergency_disabled" at the top of can_trade, so the
+        # detail is read exactly once per cliff episode). A stale, un-consumed entry
+        # is simply overwritten on the next genuine cliff — never re-read.
+        self._last_cliff_detail: dict[int, dict] = {}  # strategy_id -> {reason, cliff_pnl, max_drawdown_threshold}
         # Backtest-faithful mode: when true, skip the three LIVE-ONLY gates that
         # the backtest does not model and that therefore cause live↔backtest
         # deviation — (1) the #387 real-balance drawdown-floor gate, (2) the
@@ -409,6 +419,13 @@ class RiskManager:
                     "max_drawdown_hit_disabling_real: strategy_id=%d real_dd=%.2f current_balance=%.2f high_water_mark=%.2f stale=%s breaker_value=%.2f max_drawdown=%s",
                     strategy_id, real_dd, float(current_balance), float(high_water_mark), bool(real_balance_stale), breaker_value, -max_drawdown,
                 )
+                # #624: stash the authoritative cliff detail for the executor's
+                # durable blowout_events write (real-account drawdown path).
+                self._last_cliff_detail[strategy_id] = {
+                    "reason": "max_drawdown_hit_disabling_real",
+                    "cliff_pnl": float(breaker_value),
+                    "max_drawdown_threshold": float(max_drawdown),
+                }
                 self.disable_strategy(strategy_id)
                 return False, "max_drawdown_circuit_breaker"
         elif has_real_account:
@@ -481,6 +498,13 @@ class RiskManager:
                 effective_total,
                 -max_drawdown,
             )
+            # #624: stash the authoritative cliff detail for the executor's durable
+            # blowout_events write (in-memory effective_total path).
+            self._last_cliff_detail[strategy_id] = {
+                "reason": "max_drawdown_hit_disabling",
+                "cliff_pnl": float(effective_total),
+                "max_drawdown_threshold": float(max_drawdown),
+            }
             self.disable_strategy(strategy_id)
             return False, "max_drawdown_circuit_breaker"
 
