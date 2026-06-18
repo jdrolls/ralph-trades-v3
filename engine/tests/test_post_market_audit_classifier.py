@@ -14,9 +14,13 @@ its anti-criteria (clustered extras, dedup misfire, unmapped BT).
 from __future__ import annotations
 
 import importlib.util
+import sys
+import types
 from collections import namedtuple
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+import pandas as pd
 
 
 def load_post_market_audit_module():
@@ -43,6 +47,82 @@ _StrategyRow = namedtuple("_StrategyRow", ["id"])
 def _strategy_row(strategy_id: int = 85):
     """Stand-in for a SQLAlchemy Row — supports `.id` AND `row[0]`."""
     return _StrategyRow(id=strategy_id)
+
+
+
+def test_generate_signals_excludes_non_entryable_close_window(monkeypatch):
+    """#685/#686 — 15:55-16:00 ET signals are not live-entryable missed trades."""
+    audit = load_post_market_audit_module()
+
+    idx = pd.DatetimeIndex([
+        _utc(2026, 6, 17, 13, 30),
+        _utc(2026, 6, 17, 19, 53),
+        _utc(2026, 6, 17, 19, 55),
+        _utc(2026, 6, 17, 20, 0),
+    ])
+    df = pd.DataFrame(
+        {
+            "Open": [1.0, 1.0, 1.0, 1.0],
+            "High": [1.0, 1.0, 1.0, 1.0],
+            "Low": [1.0, 1.0, 1.0, 1.0],
+            "Close": [1.0, 1.0, 1.0, 1.0],
+            "Volume": [1, 1, 1, 1],
+        },
+        index=idx,
+    )
+
+    class CloseBoundaryStrategy:
+        def generate_signals(self, data, params):
+            return pd.DataFrame(
+                {
+                    "entry_long": [True, False, False, False],
+                    "entry_short": [False, True, True, True],
+                },
+                index=data.index,
+            )
+
+    monkeypatch.setattr(audit, "load_combined_data", lambda _symbol, _target_date: df.copy())
+    monkeypatch.setitem(
+        sys.modules,
+        "src.strategies",
+        types.SimpleNamespace(get_strategy=lambda _strategy_type_id: CloseBoundaryStrategy()),
+    )
+
+    entries, err = audit.generate_signals_for_strategy(
+        "trend_mtf",
+        "ES.v.0",
+        {"base_timeframe": "1m"},
+        date(2026, 6, 17),
+    )
+
+    assert err is None
+    assert entries == [
+        {"time": _utc(2026, 6, 17, 13, 30), "action": "Buy"},
+        {"time": _utc(2026, 6, 17, 19, 53), "action": "Sell"},
+    ]
+
+
+def test_signal_entryability_uses_bucket_completion_time():
+    """A 15m bar labeled 15:40 completes at the 15:55 ET entry cutoff."""
+    audit = load_post_market_audit_module()
+    from src.live.session import get_session_config
+
+    session = get_session_config()
+    assert audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 39), session, "15m")
+    assert not audit._signal_is_live_entryable(_utc(2026, 6, 17, 19, 40), session, "15m")
+
+
+def test_session_bounds_support_wrap_sessions():
+    """ASIA-style start>end sessions span into the next UTC/ET date instead of emptying."""
+    audit = load_post_market_audit_module()
+    from datetime import time
+    from src.live.session import get_session_config
+
+    session = get_session_config(time(19, 0), time(4, 0))
+    start, end = audit._session_bounds_utc(date(2026, 6, 17), session)
+    assert start < end
+    assert str(start).startswith("2026-06-17")
+    assert str(end).startswith("2026-06-18")
 
 
 # ────────────────────────────────────────────────────────────────────────
