@@ -139,8 +139,46 @@ def _check_bar_freshness(df_1m: pd.DataFrame, target_date: date) -> tuple[str, s
     )
 
 
-def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, target_date):
-    """Run strategy.generate_signals() on combined data, return session entries.
+def _to_utc_timestamp(ts) -> pd.Timestamp:
+    out = pd.Timestamp(ts)
+    if out.tzinfo is None:
+        return out.tz_localize("UTC")
+    return out.tz_convert("UTC")
+
+
+def _session_bounds_utc(target_date: date, session) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Broad target-date session bounds; precise entryability is SessionConfig.can_enter()."""
+    start_et = ET.localize(datetime.combine(target_date, session.start_time))
+    end_date = (
+        target_date + timedelta(days=1)
+        if session.start_time > session.end_time
+        else target_date
+    )
+    end_et = ET.localize(datetime.combine(end_date, session.end_time))
+    return pd.Timestamp(start_et.astimezone(pytz.utc)), pd.Timestamp(end_et.astimezone(pytz.utc))
+
+
+def _signal_is_live_entryable(signal_time, session, base_tf: str) -> bool:
+    """Mirror executor entryability for a signal bar.
+
+    The executor can only see a signal after its base-timeframe bucket completes,
+    and it checks ``SessionConfig.can_enter()`` before signal generation.
+    """
+    tf_minutes = TF_MINUTES.get(base_tf, 1)
+    eval_ts = _to_utc_timestamp(signal_time) + pd.Timedelta(minutes=tf_minutes)
+    return bool(session.can_enter(eval_ts.to_pydatetime()))
+
+
+def generate_signals_for_strategy(
+    strategy_type_id,
+    instrument_id,
+    parameters,
+    target_date,
+    session_start: dtime | None = None,
+    session_end: dtime | None = None,
+    trading_days: str | None = None,
+):
+    """Run strategy.generate_signals() on combined data, return live-entryable session entries.
 
     Lazy-imports src.strategies — only runs when --run-backtests is passed.
     """
@@ -191,14 +229,27 @@ def generate_signals_for_strategy(strategy_type_id, instrument_id, parameters, t
     if len(signals) != len(df_1m):
         signals = signals.reindex(df_1m.index, fill_value=False)
 
-    session_start = ET.localize(datetime.combine(target_date, dtime(9, 30))).astimezone(pytz.utc)
-    session_end = ET.localize(datetime.combine(target_date, dtime(16, 0))).astimezone(pytz.utc)
+    from src.live.session import get_session_config  # lazy import: only --run-backtests
+
+    session = get_session_config(session_start, session_end, trading_days)
+    session_start_dt, session_end_dt = _session_bounds_utc(target_date, session)
 
     if signals.index.tz is None:
-        session_start = session_start.replace(tzinfo=None)
-        session_end = session_end.replace(tzinfo=None)
+        session_start_dt = session_start_dt.tz_localize(None)
+        session_end_dt = session_end_dt.tz_localize(None)
 
-    session_signals = signals[(signals.index >= session_start) & (signals.index <= session_end)]
+    # Mirror the live executor's entryability boundary, not just the broad
+    # session window: the executor checks SessionConfig.can_enter() before signal
+    # generation, and a signal is only knowable once its base-timeframe bucket has
+    # completed. A 16:00 ET RTH bar (and the final no-new-entry window before it)
+    # is therefore not a live-tradeable missed entry; including it false-flags
+    # F_BUG_EXTRA_TRADES when live correctly stops opening new positions near the
+    # close (#685/#686).
+    broad_session = signals[(signals.index >= session_start_dt) & (signals.index < session_end_dt)]
+    entryable_mask = [
+        _signal_is_live_entryable(ts, session, base_tf) for ts in broad_session.index
+    ]
+    session_signals = broad_session.loc[entryable_mask]
 
     entries = []
     for ts in session_signals.index:
@@ -248,7 +299,7 @@ def load_live_data(db, target_date):
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
                COALESCE(sa.broker_account_name, sa.name), ls.contract_size,
                ls.daily_loss_limit, ls.max_drawdown,
-               ls.session_start, ls.session_end, sa.role
+               ls.session_start, ls.session_end, ls.trading_days, sa.role
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -262,10 +313,10 @@ def load_live_data(db, target_date):
     strats = []
     for r in strat_rows:
         sid = int(r[0])
-        role = r[10] if len(r) > 10 else None
+        role = r[11] if len(r) > 11 else None
         if isinstance(role, str) and role.strip().lower() == "bench":
             bench_strategy_ids.add(sid)
-        strats.append(tuple(r[:10]))
+        strats.append(tuple(r[:11]))
 
     positions = db.execute(text("""
         SELECT live_strategy_id, quantity, avg_entry_price, realized_pnl,
@@ -2518,7 +2569,15 @@ def main() -> int:
         if args.run_backtests:
             # Full mode: generate backtest signals and compare
             try:
-                entries, error = generate_signals_for_strategy(stype, instr, params, target_date)
+                entries, error = generate_signals_for_strategy(
+                    stype,
+                    instr,
+                    params,
+                    target_date,
+                    session_start=s[8],
+                    session_end=s[9],
+                    trading_days=s[10],
+                )
             except Exception as e:
                 error = str(e)[:60]
                 entries = None
