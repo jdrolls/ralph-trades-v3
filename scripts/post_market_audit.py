@@ -39,6 +39,17 @@ RESAMPLE_AGG = {"Open": "first", "High": "max", "Low": "min", "Close": "last", "
 TF_OFFSET = {"1m": "1min", "2m": "2min", "5m": "5min", "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min"}
 TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m": 60}
 
+# Absolute upper bound on the COMPOUND-coincidence window (#683). The mapping /
+# timing tolerance scales as 3×base_tf, which is correct for PAIRING a drifted
+# signal with its execution. But the compound-coincidence signature ("the
+# executor missed a real BT signal AND emitted an extra at NEARLY THE SAME
+# instant") needs an ABSOLUTE small window — at 3×15m = 2700s (45 min) an
+# over-firing drift strategy trivially has an unmapped live within window of any
+# unmapped BT purely by trade density, not compound badness. 180s matches the
+# execution_verify pairing tolerance and the "nearly the same time" semantic;
+# genuine same-bar double-fires stay covered by the clustered-extras gate.
+COMPOUND_COINCIDENCE_MAX_SECS = 180
+
 
 def _normalize_to_utc(df: pd.DataFrame) -> pd.DataFrame:
     """Force a DataFrame's index to tz-aware UTC. tz-naive is assumed UTC."""
@@ -670,8 +681,17 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         extras_clustered = check_extras_clustered_on_single_bar(
             live_trades, bt_entries, timing_tolerance_secs, bar_seconds
         )
+        # Compound coincidence is "missed signal + extra at NEARLY THE SAME
+        # instant" — an ABSOLUTE window, NOT the 3×base_tf mapping tolerance.
+        # On a 15m base_tf the latter is 2700s (45 min): an over-firing drift
+        # strategy then has an unmapped live within window of nearly every
+        # unmapped BT by density alone, false-flagging F_BUG (#683: S210/S220
+        # 15m trend_mtf ES.v.0 flagged while S311 1m — MORE extras — correctly
+        # read DRIFT). Cap so the bar-scaled window can't inflate the signature;
+        # genuine same-bar double-fires remain covered by extras_clustered.
+        compound_window = min(timing_tolerance_secs, COMPOUND_COINCIDENCE_MAX_SECS)
         compound_coincident = count_compound_coincident_unmapped(
-            bt_entries, live_trades, timing_tolerance_secs
+            bt_entries, live_trades, compound_window
         )
         _, bt_unmatched_outside = count_unmatched_bt_inside_live_envelope(
             bt_entries, live_trades, timing_tolerance_secs
