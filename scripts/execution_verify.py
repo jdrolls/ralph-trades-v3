@@ -794,15 +794,19 @@ def persist_seat_result(db, result, args) -> None:
     sid = result["id"]
     current_status = result.get("current_status")
     if result["status"] == "verifying" and str(result.get("reason", "")).startswith("defer:"):
-        # If a prior write for this seat failed in the fresh persist session, clear the
-        # orphan partial before writing the clean defer state (issue #512), now without
-        # keeping a DB session open across compute.
+        # Rollback any partial write from this session before persisting the defer verdict
+        # (issue #512: guard against orphan partial state if the prior UPDATE in this session
+        # failed mid-way). The rollback is the actual orphan-clear; we then write the REAL
+        # computed values so progress tracking accumulates across nightly runs.
         if db is not None and not getattr(args, "dry_run", False):
             try:
                 db.rollback()
             except Exception:
                 pass
-        _persist(db, sid, current_status, "verifying", 0, 0, 0, 0, 0, 0.0,
+        _persist(db, sid, current_status, "verifying",
+                 result.get("t0", 0), result.get("t1", 0), result.get("t2", 0),
+                 result.get("matched", 0), result.get("regimes", 0),
+                 result.get("pnl_gap", 0.0),
                  result["reason"], args.dry_run)
         return
 
