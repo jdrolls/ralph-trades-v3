@@ -828,3 +828,97 @@ def test_detect_direction_flips_same_action_does_not_shadow_real_flip():
     assert len(flips) == 1, f"expected the opposite-action flip, got {flips}"
     assert flips[0]["bt_action"] == "Sell"
     assert flips[0]["live_action"] == "Buy"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #683 — compound-coincidence window must be ABSOLUTE, not 3×base_tf
+# ────────────────────────────────────────────────────────────────────────
+#
+# S210 (trend_mtf ES.v.0, base_tf=15m) over-fired 12 live vs 6 BT on
+# 2026-06-17. With tf_minutes_val=15 the mapping/timing tolerance is
+# 2700s (45 min); count_compound_coincident_unmapped found 2 unmapped BT
+# (the 13:45 Sell and 16:17 Buy) each with an unmapped live extra within
+# that 45-min window (804s and 208s away) → F_BUG_EXTRA_TRADES. Those are
+# data-feed drift, not compound executor badness: the sibling S311 (SAME
+# strategy/instrument, 1m base_tf, MORE extras — 15) correctly read
+# B_DATA_SOURCE_DRIFT because its 3-min window did not catch the density.
+# execution_verify rated S210 execution_verified (T1_rate=0.957). The
+# absolute 180s compound window collapses both density coincidences while
+# preserving genuine same-instant compounds (below).
+#
+# The 6 BT entries are the exact output of generate_signals_for_strategy on
+# dora's prod parquet for 2026-06-17 (the 6th is the 17:41 Sell, which maps
+# to live 17:42:49 and is NOT a compound). The 12 live rows are the exact
+# live_positions for live_strategy_id=210.
+
+_S210_BT_ENTRIES = [
+    {"time": _utc(2026, 6, 17, 13, 30), "action": "Buy"},
+    {"time": _utc(2026, 6, 17, 13, 45), "action": "Sell"},
+    {"time": _utc(2026, 6, 17, 15, 17), "action": "Sell"},
+    {"time": _utc(2026, 6, 17, 16, 13), "action": "Buy"},
+    {"time": _utc(2026, 6, 17, 16, 17), "action": "Buy"},
+    {"time": _utc(2026, 6, 17, 17, 41), "action": "Sell"},
+]
+_S210_LIVE_TRADES = [
+    {"opened_at": _utc(2026, 6, 17, 13, 31, 32), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 13, 58, 24), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 14, 35, 14), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 15, 18, 22), "action": "Sell"},
+    {"opened_at": _utc(2026, 6, 17, 16, 14, 13), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 16, 20, 28), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 16, 41, 22), "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 17, 42, 49), "action": "Sell"},
+    {"opened_at": _utc(2026, 6, 17, 17, 53, 36), "action": "Sell"},
+    {"opened_at": _utc(2026, 6, 17, 18, 2, 19),  "action": "Buy"},
+    {"opened_at": _utc(2026, 6, 17, 18, 39, 46), "action": "Sell"},
+    {"opened_at": _utc(2026, 6, 17, 18, 58, 20), "action": "Buy"},
+]
+
+
+def test_s210_15m_drift_not_compound_f_bug():
+    """#683 real-data regression — S210 15m base_tf must classify as DRIFT."""
+    audit = load_post_market_audit_module()
+    # Pre-cap density evidence: the 45-min mapping window finds 2 compounds…
+    assert audit.count_compound_coincident_unmapped(
+        _S210_BT_ENTRIES, _S210_LIVE_TRADES, 15 * 60 * 3
+    ) == 2
+    # …the absolute 180s window collapses both (804s and 208s gaps).
+    assert audit.count_compound_coincident_unmapped(
+        _S210_BT_ENTRIES, _S210_LIVE_TRADES, 180
+    ) == 0
+    # End-to-end: classify_divergence at tf=15 now reads benign drift.
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(210), _S210_BT_ENTRIES, _S210_LIVE_TRADES, [], 15, None
+    )
+    assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
+
+
+def test_genuine_tight_compound_on_high_tf_still_f_bug():
+    """Anti-regression — a REAL same-instant compound on a 15m strategy stays loud.
+
+    The cap bounds the window, it does not disable the signature. A missed BT
+    signal with an unmapped live extra 60s away (well inside the 180s absolute
+    window) is genuine compound badness and must still fire F_BUG even on a
+    15m base_tf, where the bar-scaled tolerance would otherwise be 2700s.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 17, 14, 0), "action": "Buy"},   # missed (extra 60s away)
+        {"time": _utc(2026, 6, 17, 14, 3), "action": "Buy"},   # real match
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 17, 14, 2, 0), "action": "Buy"},   # EXTRA — 60s from missed 14:00
+        {"opened_at": _utc(2026, 6, 17, 14, 3, 0), "action": "Buy"},   # mapped to 14:03
+        {"opened_at": _utc(2026, 6, 17, 15, 0, 0), "action": "Buy"},   # EXTRA (far)
+        {"opened_at": _utc(2026, 6, 17, 16, 0, 0), "action": "Buy"},   # EXTRA (far)
+        {"opened_at": _utc(2026, 6, 17, 17, 0, 0), "action": "Buy"},   # EXTRA (far)
+    ]
+    # Even at 15m base_tf, the 180s-capped window keeps the 60s compound.
+    assert audit.count_compound_coincident_unmapped(
+        bt_entries, live_trades, 180
+    ) == 1
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(999), bt_entries, live_trades, [], 15, None
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "coincident live extra" in explanation
