@@ -656,11 +656,12 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
 
     #666 CROSS-SEAT mode: by default (cross_seat=False) fills are scoped to THIS seat's
     own live_strategy_id — byte-identical to the historical behaviour. When cross_seat=True
-    (and a winner_id is supplied), fills are unioned across EVERY enabled seat running the
-    SAME winner_id (the current seat is always included even if disabled), so a freshly
-    enrolled bench seat immediately inherits the full fill history of a live sibling running
-    the identical strategy on the identical instrument (instrument is functionally determined
-    by winner_id). The backtest counterfactual is account-agnostic on direction/timing/price;
+    (and a winner_id is supplied), fills are unioned across EVERY seat running the SAME
+    winner_id — enabled OR disabled (the useful history for a freshly enrolled bench seat
+    lives in disabled deduped sibling enrollments; see the SQL comment) — so the bench seat
+    immediately inherits the full fill history of a sibling running the identical strategy on
+    the identical instrument (instrument is functionally determined by winner_id). The
+    backtest counterfactual is account-agnostic on direction/timing/price;
     the one account-specific axis — contract size — is preserved per source seat via the
     `source_contract_size` column -> each round-trip's `expected_size` (consumed by
     classify_trade_tier so a sibling correctly trading ITS configured size is not false-T0'd).
@@ -683,9 +684,18 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 "FROM nt_executions ne "
                 "JOIN live_positions lp ON ne.matched_position_id = lp.id "
                 "JOIN live_strategies sib ON lp.live_strategy_id = sib.id "
-                # current seat ALWAYS included (even if disabled, e.g. a --strategy-id run);
-                # plus every OTHER enabled seat on the same winner.
-                "WHERE (sib.id = :sid OR (sib.winner_id = :winner_id AND sib.is_enabled = true)) "
+                # Union across EVERY seat on the same winner_id (the current seat is included via
+                # its own winner_id; :sid kept explicit as a belt-and-suspenders guarantee).
+                # NB: is_enabled is intentionally NOT filtered. The issue proposed enabled-only,
+                # but a live diagnosis of dora showed the useful fill history for a freshly
+                # enrolled bench seat lives in DISABLED deduped sibling enrollments of the SAME
+                # winner (e.g. seat 318's siblings 284+306 = 49 fills, all is_enabled=false). The
+                # enabled-only filter made the feature inert. Execution fidelity is a property of
+                # a winner's historical fills vs its backtest — identical strategy/params/
+                # instrument => identical counterfactual — and is independent of whether a sibling
+                # is currently enabled, so a disabled sibling's past fills are valid evidence. The
+                # per-sibling reset-epoch clause below still excludes any pre-repoint fills.
+                "WHERE (sib.id = :sid OR sib.winner_id = :winner_id) "
                 "AND lp.opened_at >= :start "
                 # per-sibling evidence epoch: a re-pointed sibling contributes only post-swap fills.
                 "AND (sib.execution_evidence_reset_at IS NULL "
@@ -1551,8 +1561,9 @@ def _parse_args(argv=None):
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
     parser.add_argument("--cross-seat-fills", action="store_true",
-                        help="#666: union live fills across ALL enabled seats sharing the seat's "
-                             "winner_id (same strategy+instrument, account-agnostic executor path) "
+                        help="#666: union live fills across ALL seats (enabled or disabled) "
+                             "sharing the seat's winner_id (same strategy+instrument, "
+                             "account-agnostic executor path) "
                              "instead of the seat's own live_strategy_id only — lets a freshly "
                              "enrolled bench seat inherit a live sibling's full fill history to "
                              "reach min_matched. Per-sibling evidence-epoch flooring preserved; "

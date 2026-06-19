@@ -1275,7 +1275,9 @@ def _install_main_stubs(monkeypatch, db, seat_ids, status="verifying"):
     # each stage; the commit/rollback/escalation invariants under test are unchanged.
     monkeypatch.setattr(
         xv, "_seat_to_dict",
-        lambda seat, _db, _ws, _td: {"id": seat["id"]},
+        # #666: main() now threads `args` into _seat_to_dict; stub accepts it (default None
+        # so call sites that omit it keep working).
+        lambda seat, _db, _ws, _td, _args=None: {"id": seat["id"]},
     )
 
     def _fake_compute_all(seats, _args, _eta, _workers):
