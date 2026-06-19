@@ -734,6 +734,33 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
             ]
             if not mid_session_flips:
                 return "B_DATA_SOURCE", f"Direction mismatch near session open ({len(flips)} flip(s))"
+            # Executor direction-fidelity gate (#694). F_BUG_DIRECTION_MISMATCH
+            # attributes a BT-vs-live direction divergence to the EXECUTOR — but
+            # the executor never independently picks direction; it executes the
+            # strategy's emitted signal. A BT-vs-live flip on a drift-prone
+            # instrument (RTY.v.0 orb is the #366 41%-bar-drift class) is
+            # upstream signal/data drift in the strategy's OWN computation, not
+            # an executor bug. When the journal proves the executor faithfully
+            # executed every emitted signal in its emitted direction
+            # (executing_signal action == signal_emit action for full coverage),
+            # downgrade to B_DATA_SOURCE_DRIFT. Fail LOUD — keep F_BUG — when
+            # log_info is absent, journal coverage is partial (exec_count <
+            # live_count), or ANY executed action diverged from its emit (a real
+            # stale-signal executor flip; the #700 masking-hole guard).
+            strategy_id = _strategy_id_of(strategy)
+            if log_info is not None and strategy_id is not None:
+                infidelity = log_info.get(
+                    "executor_direction_infidelity_by_strategy", {}
+                ).get(strategy_id, 0)
+                exec_count = log_info.get(
+                    "executing_signal_by_strategy", {}
+                ).get(strategy_id, 0)
+                if infidelity == 0 and exec_count > 0 and exec_count >= live_count:
+                    return "B_DATA_SOURCE_DRIFT", (
+                        f"{len(mid_session_flips)} BT-vs-live direction flip(s) mid-session, but the "
+                        f"executor faithfully executed all {exec_count} emitted signals in their emitted "
+                        f"direction (emit==execute) — upstream signal/data drift, not an executor bug (#694)"
+                    )
             return "F_BUG_DIRECTION_MISMATCH", f"{len(mid_session_flips)} direction mismatch(es) mid-session"
         return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing/skip drift)"
 
@@ -968,6 +995,19 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # downstream gate refused them).
         "signal_emit_by_strategy": defaultdict(int),
         "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
+        # Issue #694 — executor direction-fidelity. The executor logs
+        # `signal_emit: ... action=X` immediately before `executing_signal:
+        # ... action=X` for the same decision. A FAITHFUL executor's executed
+        # action always equals its most-recent emitted action; a stale-signal
+        # executor bug (or any executor-side direction flip) logs
+        # executing_signal action != the preceding signal_emit action.
+        # `executing_signal_by_strategy` is the per-strategy execution count
+        # (coverage); `executor_direction_infidelity_by_strategy` counts
+        # executed actions that diverged from (or had no) preceding emit.
+        # The F_BUG_DIRECTION_MISMATCH branch consults both to distinguish a
+        # genuine executor flip from upstream signal/data drift (#366 class).
+        "executing_signal_by_strategy": defaultdict(int),
+        "executor_direction_infidelity_by_strategy": defaultdict(int),
         "_log_source_empty": False,
     }
 
@@ -1073,6 +1113,9 @@ def parse_executor_logs(ssh_date_str, target_date=None):
     else:
         patterns["_log_source_empty"] = False
 
+    # Issue #694 — most-recent emitted action per strategy, used to validate
+    # each executing_signal's direction against the signal that produced it.
+    last_emit_action: dict = {}
     try:
         for line in candidate_lines:
             if "risk_block_breakdown" in line:
@@ -1123,7 +1166,25 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             elif "signal_emit:" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["signal_emit_by_strategy"][int(m.group(1))] += 1
+                    sid = int(m.group(1))
+                    patterns["signal_emit_by_strategy"][sid] += 1
+                    # #694 — remember the emitted direction so the next
+                    # executing_signal for this strategy can be validated.
+                    am = re.search(r"action=(\w+)", line)
+                    if am:
+                        last_emit_action[sid] = am.group(1)
+            # #694 — executor direction fidelity. An executed action that
+            # differs from (or lacks) the strategy's most-recent emitted action
+            # is genuine executor-side direction infidelity (stale-signal bug).
+            elif "executing_signal:" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    patterns["executing_signal_by_strategy"][sid] += 1
+                    am = re.search(r"action=(\w+)", line)
+                    emitted = last_emit_action.get(sid)
+                    if am is None or emitted is None or am.group(1) != emitted:
+                        patterns["executor_direction_infidelity_by_strategy"][sid] += 1
             # Issue #312 — per-strategy suppression-marker counts. Each gate
             # below intercepts a signal-shaped event between emission and
             # execution. When emitted > executed for a strategy, the gate

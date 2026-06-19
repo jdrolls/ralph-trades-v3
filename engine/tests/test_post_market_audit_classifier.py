@@ -1124,3 +1124,93 @@ def test_genuine_tight_compound_on_high_tf_still_f_bug():
     )
     assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
     assert "coincident live extra" in explanation
+
+
+# ---------------------------------------------------------------------------
+# #694 — executor direction-fidelity gate. A BT-vs-live direction flip is only
+# an executor bug when the executor ACTUALLY flipped (executing_signal action
+# != signal_emit action). When the journal proves the executor faithfully
+# executed every emitted signal in its emitted direction (full coverage,
+# zero infidelity), a mid-session flip is upstream signal/data drift
+# (RTY.v.0 orb, the #366 41%-bar-drift class) → B_DATA_SOURCE_DRIFT, not
+# F_BUG_DIRECTION_MISMATCH. Fail LOUD on absent/partial coverage or any
+# real executor-side flip (the #700 masking-hole guard).
+# ---------------------------------------------------------------------------
+
+def test_694_drift_flip_with_faithful_executor_is_data_source_drift():
+    """#694 — strategy 319 orb RTY.v.0: a mid-session BT-vs-live flip while the
+    executor faithfully executed every emitted signal (emit==execute, full
+    coverage) is data-source drift, not an executor bug."""
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
+    ]
+    log_info = {
+        "dedup_skip_strategy_ids": set(),
+        "executing_signal_by_strategy": {319: 1},
+        "executor_direction_infidelity_by_strategy": {319: 0},
+    }
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
+    )
+    assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
+    assert "emit==execute" in explanation
+
+
+def test_694_direction_flip_with_executor_infidelity_stays_f_bug():
+    """Masking-hole guard (#700) — the SAME mid-session flip, but the journal
+    shows the executor executed a direction != its emitted signal (a real
+    stale-signal flip) → must STAY F_BUG_DIRECTION_MISMATCH."""
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
+    ]
+    log_info = {
+        "dedup_skip_strategy_ids": set(),
+        "executing_signal_by_strategy": {319: 1},
+        "executor_direction_infidelity_by_strategy": {319: 1},
+    }
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
+    )
+    assert cat == "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
+    assert "mid-session" in explanation
+
+
+def test_694_direction_flip_partial_journal_coverage_stays_f_bug():
+    """Fail-loud — zero infidelity but the journal covers fewer executions than
+    live entries (partial/truncated journal) → cannot prove fidelity → keep
+    F_BUG_DIRECTION_MISMATCH."""
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 6, 18, 15, 0),  "action": "Buy"},
+        {"time": _utc(2026, 6, 18, 15, 30), "action": "Sell"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
+        {"opened_at": _utc(2026, 6, 18, 15, 30, 8), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
+    ]
+    log_info = {
+        "dedup_skip_strategy_ids": set(),
+        "executing_signal_by_strategy": {319: 1},  # < live_count (2): partial coverage
+        "executor_direction_infidelity_by_strategy": {319: 0},
+    }
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
+    )
+    assert cat == "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
+
+
+def test_694_direction_flip_no_log_info_stays_f_bug():
+    """Fail-loud — log_info=None (no journal at all) → keep F_BUG."""
+    audit = load_post_market_audit_module()
+    bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
+    live_trades = [
+        {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
+    ]
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(319), bt_entries, live_trades, [], 1, None,
+    )
+    assert cat == "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
