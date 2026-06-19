@@ -1518,7 +1518,13 @@ class StrategyExecutor:
                     "neighbour-fill misattribution",
                     acct, base, sorted(ids),
                 )
-            await self._notify_exit_attribution_collision(collisions)
+            # Paging must never abort startup or the 60s reload loop: the DEFER
+            # protection is already armed (self._exit_attribution_collisions set
+            # above), so a should_fire/get_settings/httpx failure here is log-only.
+            try:
+                await self._notify_exit_attribution_collision(collisions)
+            except Exception as e:  # noqa: BLE001 — page failure must not break load/reload
+                log.warning("exit_attribution_collision_page_failed: %s", str(e))
 
     def _compute_exit_attribution_collisions(self) -> dict[tuple[str, str], list[int]]:
         """#708: group loaded seats by (broker account, base instrument) and return
