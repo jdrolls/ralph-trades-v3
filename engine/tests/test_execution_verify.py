@@ -1082,6 +1082,42 @@ def test_build_session_pairs_threads_expected_size():
     assert pairs[0]["live_trade"]["expected_size"] == 2
 
 
+def test_cross_seat_scores_full_window_no_t0_displacement():
+    # Forge CRITICAL #1: under cross-seat pooling a CURRENT seat's own old T0 must not be
+    # displaced out of the recent-N scored slice by newer (sibling) T1 fills. An OLD wrong-action
+    # T0 + 25 newer clean T1s, min_matched=20:
+    #   single-seat -> recent-20 are all clean -> t0=0 (the #589 self-heal, preserved)
+    #   cross-seat  -> FULL window scored -> the old T0 is fatal (t0=1)
+    old_t0 = _pair("Buy", "Sell", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=0.0)  # action mismatch -> T0
+    clean = [_clean_pair_at(1000.0 + i * 60, i) for i in range(25)]
+    sessions = [
+        _session(xv.date(2026, 1, 1), [old_t0], [100, 100.2, 100.4]),
+        _session(xv.date(2026, 1, 2), clean, [100, 100.2, 100.4]),
+    ]
+    acc_single = xv.accumulate_window(sessions, 8, 0.25, 180, True, min_matched=20)
+    assert acc_single["t0"] == 0, acc_single
+    acc_cross = xv.accumulate_window(sessions, 8, 0.25, 180, True, min_matched=20, cross_seat=True)
+    assert acc_cross["t0"] == 1, acc_cross
+    # And the cross-seat verdict quarantines on that fatal T0 rather than verifying.
+    status, _ = _decide_from_acc(acc_cross, min_sessions=1)
+    assert status == "quarantined", acc_cross
+
+
+def test_cross_seat_query_passes_session_identity_params():
+    # Forge CRITICAL #2: the winner-union must be restricted to session-identical siblings, so the
+    # current seat's session columns are passed as bind params (cur_ss/cur_se/cur_td).
+    db = _ParamAwareDB(cross_seat_rows=[])
+    xv._load_live_roundtrips(
+        db, 7, xv.date(2026, 6, 1), winner_id="W", cross_seat=True,
+        session_start="09:30:00", session_end="16:00:00", trading_days="Mon,Tue,Wed,Thu,Fri",
+    )
+    p = db.calls[0]
+    assert p.get("winner_id") == "W"
+    assert p.get("cur_ss") == "09:30:00"
+    assert p.get("cur_se") == "16:00:00"
+    assert p.get("cur_td") == "Mon,Tue,Wed,Thu,Fri"
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # unmatched_live gate + regime-load fail-safe + wiring (issue #507, Forge F1/F2 + verifier gaps)
 # ═══════════════════════════════════════════════════════════════════════════════

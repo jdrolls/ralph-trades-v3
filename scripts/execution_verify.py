@@ -350,7 +350,7 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
 
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
-                      min_matched=DEFAULT_MIN_MATCHED) -> dict:
+                      min_matched=DEFAULT_MIN_MATCHED, cross_seat=False) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -359,6 +359,17 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     computed from ALL pairs in each contributing session because basis is a market-frame
     offset, not a fidelity score. Unmatched counts are restricted to sessions at/after the
     oldest selected matched timestamp so bug-era coverage gaps stop poisoning self-healed seats.
+
+    #666 cross_seat: the recent-N slice is the #589 self-heal mechanism for a SINGLE seat —
+    a seat's OWN old divergences age out as its own newer fills arrive. Under cross-seat
+    pooling that assumption breaks: a CURRENT seat's own T0 (its own executor diverging) could
+    be displaced out of the recent-N scored slice by newer SIBLING fills and ride through to
+    execution_verified (Forge CRITICAL). Round-trips carry no source-seat identity here, so the
+    safe fix is to SCORE THE FULL POOLED WINDOW in cross-seat mode (needed := all matched pairs):
+    no displacement is possible and any divergence in the pooled evidence is fatal. Strictly
+    conservative — it can only DEFER/quarantine more, never verify more; the 90-day staleness
+    LOAD window still bounds how old a fatal pooled T0 can be. Single-seat keeps the recent-N
+    self-heal verbatim.
     """
     t0 = 0
     t1 = 0
@@ -412,6 +423,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         needed = DEFAULT_MIN_MATCHED
     if needed < 1:
         needed = DEFAULT_MIN_MATCHED
+
+    # #666: in cross-seat mode score EVERY pooled matched pair (no recent-N truncation) so a
+    # current-seat T0 can never be displaced by newer sibling fills. max() keeps the
+    # fewer-than-N benign-defer path intact.
+    if cross_seat:
+        needed = max(needed, len(matched_pairs))
 
     # Stable, deterministic #589 slice: equal timestamps fall back to original traversal order.
     # If fewer than N matched pairs exist, keep all of them so decide_execution_verdict's
@@ -645,7 +662,8 @@ def _effective_window_start(window_start, reset_at):
     return max(window_start, epoch_date)
 
 
-def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_seat=False):
+def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_seat=False,
+                          session_start=None, session_end=None, trading_days=None):
     """
     Load live round trips from nt_executions as ground truth.
 
@@ -695,14 +713,27 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 # instrument => identical counterfactual — and is independent of whether a sibling
                 # is currently enabled, so a disabled sibling's past fills are valid evidence. The
                 # per-sibling reset-epoch clause below still excludes any pre-repoint fills.
-                "WHERE (sib.id = :sid OR sib.winner_id = :winner_id) "
+                #
+                # SESSION IDENTITY (Forge CRITICAL #2): a sibling on the same winner but a DIFFERENT
+                # session window would contribute fills taken in a session the current seat never
+                # trades; those pair against boundary BT entries and score as matched/T1 BEFORE the
+                # #590 off-session filter (which only drops UNMATCHED off-session BT) -> false-verify.
+                # Same-winner siblings normally share best_session, but per-seat session_start/
+                # session_end/trading_days can diverge, so restrict the winner-union to siblings whose
+                # session columns MATCH the current seat (IS NOT DISTINCT FROM handles NULLs). The
+                # current seat (sib.id = :sid) is ALWAYS included regardless of its own session.
+                "WHERE (sib.id = :sid OR (sib.winner_id = :winner_id "
+                "       AND sib.session_start IS NOT DISTINCT FROM :cur_ss "
+                "       AND sib.session_end IS NOT DISTINCT FROM :cur_se "
+                "       AND sib.trading_days IS NOT DISTINCT FROM :cur_td)) "
                 "AND lp.opened_at >= :start "
                 # per-sibling evidence epoch: a re-pointed sibling contributes only post-swap fills.
                 "AND (sib.execution_evidence_reset_at IS NULL "
                 "     OR lp.opened_at >= sib.execution_evidence_reset_at) "
                 "ORDER BY lp.id, ne.nt_time"
             ),
-            {"sid": sid, "winner_id": winner_id, "start": window_start_date},
+            {"sid": sid, "winner_id": winner_id, "start": window_start_date,
+             "cur_ss": session_start, "cur_se": session_end, "cur_td": trading_days},
         ).fetchall()
     else:
         rows = db.execute(
@@ -1241,6 +1272,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             args.timing_tol_secs,
             roll_intersected,
             min_matched=args.min_matched,
+            cross_seat=bool(getattr(args, "cross_seat_fills", False)),
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)
@@ -1280,14 +1312,16 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         return _defer_result_dict(seat, f"defer: DB/orchestration error: {exc}", True)
 
 
-def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, args):
+def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, args, seat=None):
     """#666: resolve (window_start, live_roundtrips) for a seat, honouring --cross-seat-fills.
 
     Cross-seat ON: window_start is the UN-floored staleness base (so the backtest counterfactual,
     filtered at window_start, spans the full sibling fill history); the per-sibling
     execution_evidence_reset_at clause inside the loader does ALL the flooring, including this
-    seat's own epoch. Cross-seat OFF: window_start is floored at THIS seat's epoch and the loader
-    scopes to this live_strategy_id only — byte-identical to the historical single-seat path.
+    seat's own epoch. The current seat's session columns are passed so the union only pulls
+    session-identical siblings (Forge CRITICAL #2). Cross-seat OFF: window_start is floored at
+    THIS seat's epoch and the loader scopes to this live_strategy_id only — byte-identical to the
+    historical single-seat path.
     """
     cross_seat = bool(getattr(args, "cross_seat_fills", False))
     if cross_seat:
@@ -1295,7 +1329,10 @@ def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, a
     else:
         window_start = _effective_window_start(window_start_base, reset_at)
     roundtrips = _load_live_roundtrips(
-        db, sid, window_start, winner_id=winner_id, cross_seat=cross_seat
+        db, sid, window_start, winner_id=winner_id, cross_seat=cross_seat,
+        session_start=_row_get(seat, "session_start") if seat is not None else None,
+        session_end=_row_get(seat, "session_end") if seat is not None else None,
+        trading_days=_row_get(seat, "trading_days") if seat is not None else None,
     )
     return window_start, roundtrips
 
@@ -1306,7 +1343,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
     window_start_base = target_date - timedelta(days=match_staleness_days)
     window_start, roundtrips = _load_roundtrips_for_seat(
         db, _row_get(seat, "id"), _row_get(seat, "winner_id"),
-        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args,
+        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args, seat=seat,
     )
     seat_dict = {
         "id": _row_get(seat, "id"),
@@ -1390,7 +1427,7 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
     # caller/test that omits args keeps the historical behaviour byte-identical.
     window_start, roundtrips = _load_roundtrips_for_seat(
         db, sid, _row_get(seat, "winner_id"),
-        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args,
+        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args, seat=seat,
     )
     return {
         "id": sid,
