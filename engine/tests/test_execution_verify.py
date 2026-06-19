@@ -1118,6 +1118,25 @@ def test_cross_seat_query_passes_session_identity_params():
     assert p.get("cur_td") == "Mon,Tue,Wed,Thu,Fri"
 
 
+def test_cross_seat_with_null_winner_falls_back_to_single_seat_flooring():
+    # In-house MED: --cross-seat-fills ON but winner_id NULL must NOT run un-floored down the
+    # single-seat loader branch (which applies no reset-epoch floor). _load_roundtrips_for_seat
+    # gates un-flooring on winner_id is not None (mirroring the loader's branch), so it falls back
+    # to single-seat: window FLOORED at the seat's reset epoch, and a single-seat query (no winner_id).
+    class _ArgsCross(_ArgsDry):
+        cross_seat_fills = True
+    db = _ParamAwareDB(cross_seat_rows=[])
+    reset = xv.datetime(2026, 6, 10)
+    base = xv.date(2026, 3, 1)
+    ws, _ = xv._load_roundtrips_for_seat(
+        db, 7, None, reset, base, _ArgsCross(),
+        seat={"session_start": None, "session_end": None, "trading_days": None},
+    )
+    assert ws == xv.date(2026, 6, 10), ws          # floored at reset, not the un-floored base
+    assert "winner_id" not in db.calls[0]           # single-seat query, not the winner-union
+    assert db.calls[0].get("sid") == 7
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # unmatched_live gate + regime-load fail-safe + wiring (issue #507, Forge F1/F2 + verifier gaps)
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -1323,7 +1323,12 @@ def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, a
     THIS seat's epoch and the loader scopes to this live_strategy_id only — byte-identical to the
     historical single-seat path.
     """
-    cross_seat = bool(getattr(args, "cross_seat_fills", False))
+    # Align the window decision with the loader's branch condition: _load_live_roundtrips only
+    # takes the cross-seat branch when `cross_seat AND winner_id is not None`. Gating the
+    # un-flooring on the SAME condition means a NULL-winner_id seat (winner_id is NOT NULL in
+    # schema, so defensive) keeps the single-seat reset-epoch floor instead of silently running
+    # un-floored down the single-seat else branch — which would skip #530 flooring (in-house MED).
+    cross_seat = bool(getattr(args, "cross_seat_fills", False)) and winner_id is not None
     if cross_seat:
         window_start = window_start_base
     else:
