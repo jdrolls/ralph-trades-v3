@@ -225,3 +225,86 @@ def test_exit_fill_qty_parsing():
     assert _exit_fill_qty(_row(100.0, None)) is None
     assert _exit_fill_qty(_row(100.0, 0)) is None
     assert _exit_fill_qty(_row(100.0, "bad")) is None
+
+
+# ── #708 exit-fill attribution collision guard ───────────────────────────────
+
+def _seat(strategy_id, account, instrument, live_instrument=None):
+    return SimpleNamespace(
+        id=strategy_id,
+        broker_account_name=account,
+        instrument_id=instrument,
+        live_instrument_id=live_instrument,
+    )
+
+
+def test_lookup_defers_on_attribution_collision_without_querying():
+    # A seat whose (account, base instrument) is shared by ≥2 enabled seats DEFERS
+    # to the passed price (0.0) BEFORE touching get_db() — never books a possibly
+    # misattributed neighbour fill. No get_db patch: a query would be a regression.
+    ex = _executor()
+    ex._exit_attribution_collisions = {("simct-apex3", "gc")}
+    assert ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", 2) == 0.0
+    # Case/whitespace-insensitive (mirrors the SQL LOWER(account) + base lowercase).
+    assert ex._lookup_broker_exit_fill_price("  simct-APEX3 ", "gc", -1) == 0.0
+
+
+def test_lookup_no_defer_when_seat_not_in_collision_set():
+    # A non-colliding seat is unaffected — the normal weighted-average path runs.
+    ex = _executor()
+    ex._exit_attribution_collisions = {("other-acct", "es")}
+    with patch("src.live.executor.get_db", return_value=_patched_db([_row(4512.2)])):
+        assert ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", -1) == 4512.2
+
+
+def test_lookup_no_collision_attribute_is_back_compat():
+    # Executor built via __new__ (no __init__) has no _exit_attribution_collisions;
+    # getattr default None -> no defer, normal path (defensive contract).
+    ex = _executor()
+    assert not hasattr(ex, "_exit_attribution_collisions")
+    with patch("src.live.executor.get_db", return_value=_patched_db([_row(99.5, 2)])):
+        assert ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", 2) == 99.5
+
+
+def test_compute_collisions_detects_shared_account_instrument():
+    ex = _executor()
+    ex.strategies = [
+        _seat(1, "SimCT-Apex3", "GC.v.0"),
+        _seat(2, "SimCT-Apex3", "GC.v.0"),
+        _seat(3, "SimCT-Apex3", "ES.v.0"),   # same acct, different instrument
+        _seat(4, "SimCT-Bulenox-2", "GC.v.0"),  # same instrument, different acct
+    ]
+    out = ex._compute_exit_attribution_collisions()
+    assert out == {("simct-apex3", "gc"): [1, 2]}
+
+
+def test_compute_collisions_normalizes_v0_case_and_live_instrument():
+    # .v.0 stripped, account lowercased, and live_instrument_id preferred over
+    # instrument_id (mirrors _resolve_exit_fill_price) so the two seats still collide.
+    ex = _executor()
+    ex.strategies = [
+        _seat(10, "SimCT-Apex3", "GC.v.0"),
+        _seat(11, "simct-apex3", "MGC.v.0", live_instrument="GC.v.0"),
+    ]
+    out = ex._compute_exit_attribution_collisions()
+    assert out == {("simct-apex3", "gc"): [10, 11]}
+
+
+def test_compute_collisions_empty_when_no_share():
+    ex = _executor()
+    ex.strategies = [
+        _seat(1, "SimCT-Apex3", "GC.v.0"),
+        _seat(2, "SimCT-Bulenox-2", "ES.v.0"),
+    ]
+    assert ex._compute_exit_attribution_collisions() == {}
+
+
+def test_compute_collisions_skips_blank_account_or_instrument():
+    ex = _executor()
+    ex.strategies = [
+        _seat(1, "", "GC.v.0"),
+        _seat(2, "", "GC.v.0"),          # blank account -> ignored
+        _seat(3, "SimCT-Apex3", ""),
+        _seat(4, "SimCT-Apex3", ".v.0"),  # normalizes to empty base -> ignored
+    ]
+    assert ex._compute_exit_attribution_collisions() == {}

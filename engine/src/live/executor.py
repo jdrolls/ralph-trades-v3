@@ -547,15 +547,19 @@ def _cluster_exit_fills(rows, cluster_secs):
     The SQL candidacy window is generous (the whole position lifetime); this is the
     tight bound that keeps a same-account/same-instrument NEIGHBOR strategy's EARLIER
     closing-side fills out of the set, so a coincidental neighbor sum cannot book a
-    weighted average over the WRONG fills. KNOWN LIMITATION (#508-class, tracked
-    separately): this lookup attributes fills by account+base-instrument+close-side+
-    time, NOT by position id — so if THIS position's own exit fill is missing/late in
-    nt_executions AND a neighbor strategy runs the SAME account+instrument+close-side,
-    the anchor can land on the neighbor's most-recent cluster and (if it sums to
-    abs(position_qty)) book the neighbor's price. The current live config has NO such
-    shared-account+instrument seat, so this is latent; true position-scoped attribution
-    needs the fill->position linkage the #508 post-hoc linker provides. Fail-safe: when
-    no row carries a usable
+    weighted average over the WRONG fills. KNOWN LIMITATION (#508-class): this lookup
+    attributes fills by account+base-instrument+close-side+time, NOT by position id —
+    so if THIS position's own exit fill is missing/late in nt_executions AND a neighbor
+    strategy runs the SAME account+instrument+close-side, the anchor can land on the
+    neighbor's most-recent cluster and (if it sums to abs(position_qty)) book the
+    neighbor's price. True position-scoped attribution needs a fill->position join key,
+    which does not exist today (CrossTrade bracket order ids vs nt_executions.order_id
+    are different namespaces) — tracked in #708. GUARD (#708): until then,
+    `_lookup_broker_exit_fill_price` DEFERS to the passed price (and `load_strategies`
+    pages the operator) for any seat whose (account, base instrument) is shared by two
+    or more enabled seats, so this collision can never silently corrupt realized P&L;
+    the current live config has no such shared seat, so the guard is a no-op. Fail-safe:
+    when no row carries a usable
     ``nt_time`` (pure-logic tests / pre-timestamp rows) the rows are returned unchanged
     (back-compat — assembly + DEFER still applies); a row lacking a timestamp while
     others have one is dropped (production rows all carry ``nt_time``); any error
@@ -1107,6 +1111,14 @@ class StrategyExecutor:
         # Strategy modules (lazy loaded)
         self._strategy_modules: dict[str, object] = {}
 
+        # #708: set of (account_lower, base_instrument_lower) keys for which two or
+        # more enabled seats share a broker account + base instrument. The exit-fill
+        # lookup matches nt_executions by account+instrument+side+time (not position
+        # id), so a shared account+instrument makes a neighbour-fill misattribution
+        # reachable; the lookup DEFERs to the passed price for any seat in this set.
+        # Recomputed by load_strategies; empty in the current (non-sharing) live config.
+        self._exit_attribution_collisions: set[tuple[str, str]] = set()
+
         # Hot-reload: check for strategy changes every 60s
         self._last_reload_check: float = 0.0
         self._reload_interval: float = 60.0
@@ -1483,6 +1495,56 @@ class StrategyExecutor:
             )
 
         log.info("strategies_loaded: count=%d", len(self.strategies))
+
+        # #708: exit-fill attribution collision guard. `_lookup_broker_exit_fill_price`
+        # matches nt_executions rows by account + base-instrument + close-side + time,
+        # NOT by position id — CrossTrade bracket order ids (live_positions.*_order_id)
+        # and nt_executions.order_id are different namespaces, so no join key exists for
+        # true position-scoped attribution (tracked in #708). That heuristic is safe
+        # ONLY while no two enabled seats share the same broker_account_name + base
+        # instrument; if they do, a neighbour strategy's closing-side fill can be
+        # misattributed into THIS position's realized P&L. Compute the colliding
+        # (account, base_instrument) keys once here so the exit lookup can fail-safe
+        # DEFER to the passed price for those seats, and page the operator so the latent
+        # hazard can never silently become reachable when a second seat is enabled.
+        collisions = self._compute_exit_attribution_collisions()
+        self._exit_attribution_collisions = set(collisions.keys())
+        if collisions:
+            for (acct, base), ids in sorted(collisions.items()):
+                log.critical(
+                    "exit_attribution_collision_detected: account=%s base_instrument=%s "
+                    "strategy_ids=%s — exit-fill lookup is not position-id-scoped (#708); "
+                    "booking will DEFER to the passed price for these seats to avoid "
+                    "neighbour-fill misattribution",
+                    acct, base, sorted(ids),
+                )
+            await self._notify_exit_attribution_collision(collisions)
+
+    def _compute_exit_attribution_collisions(self) -> dict[tuple[str, str], list[int]]:
+        """#708: group loaded seats by (broker account, base instrument) and return
+        only the keys shared by TWO OR MORE seats — the configurations in which the
+        non-position-scoped exit-fill lookup could misattribute a neighbour's fill.
+
+        Normalisation MUST mirror `_resolve_exit_fill_price`'s base-symbol derivation
+        (strip ``.v.0``/spaces, first token) and the account lower-casing the lookup's
+        ``LOWER(account)`` SQL applies, so the collision key matches the membership
+        test in `_lookup_broker_exit_fill_price`. Over-approximates by ignoring the
+        close side (a long-only and short-only seat on the same account+instrument
+        close on opposite sides and would not actually collide) — that only ever
+        DEFERs to the safe passed price, never books a wrong fill, so the conservative
+        grouping is correct. Returns ``{(account_lower, base_lower): [strategy_id,...]}``.
+        """
+        groups: dict[tuple[str, str], list[int]] = {}
+        for s in self.strategies:
+            acct = (s.broker_account_name or "").strip().lower()
+            if not acct:
+                continue
+            instrument = s.live_instrument_id or s.instrument_id or ""
+            base = instrument.replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+            if not base:
+                continue
+            groups.setdefault((acct, base), []).append(s.id)
+        return {k: ids for k, ids in groups.items() if len(ids) >= 2}
 
     @staticmethod
     def _strategy_field_fingerprint(s: "LiveStrategy") -> tuple:
@@ -4569,6 +4631,45 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_critical_task_down_failed: %s", str(e))
+
+    async def _notify_exit_attribution_collision(
+        self, collisions: dict[tuple[str, str], list[int]]
+    ) -> None:
+        """#708: page when ≥2 enabled seats share a broker account + base instrument,
+        making the non-position-scoped exit-fill lookup's neighbour misattribution
+        reachable. Deduped (per collision-key set) so a restart loop doesn't spam."""
+        from src.live._alert_dedup import should_fire
+        key = ",".join(f"{a}:{b}" for a, b in sorted(collisions.keys()))
+        if not await should_fire("exit_attribution_collision", key, window_minutes=360):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        lines = "\n".join(
+            f"• <b>{a}</b> / {b}: seats {sorted(ids)}"
+            for (a, b), ids in sorted(collisions.items())
+        )
+        msg = (
+            "🚨 <b>Exit-fill attribution collision (#708)</b>\n\n"
+            "Two or more enabled seats share the same broker account + base instrument. "
+            "The exit-fill lookup matches nt_executions by account+instrument+side+time, "
+            "NOT by position id, so a neighbour strategy's fill could be misattributed "
+            "into the wrong position's realized P&L.\n\n"
+            f"{lines}\n\n"
+            "Booking now DEFERS to the passed price for these seats (no misattribution, "
+            "reduced fidelity). Add position-scoped fill attribution before relying on "
+            "broker exit fills on a shared account+instrument."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_exit_attribution_collision_failed: %s", str(e))
 
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
@@ -8241,6 +8342,24 @@ class StrategyExecutor:
         from sqlalchemy import text
 
         if not account or position_qty == 0:
+            return 0.0
+        # #708: fail-safe DEFER when this (account, base instrument) has ≥2 enabled
+        # seats. The lookup attributes fills by account+base-instrument+close-side+time
+        # with no position-id join key (CrossTrade bracket ids vs nt_executions.order_id
+        # are different namespaces), so on a shared account+instrument a neighbour
+        # strategy's closing-side fill can be misattributed into THIS position. Rather
+        # than risk booking a wrong fill's price, return 0.0 so the caller keeps the
+        # passed price (the documented #473/#577 fail-safe). The set is empty in the
+        # current live config -> no-op, behaviour byte-identical. Defensive getattr:
+        # the unit tests build the executor via __new__ without __init__.
+        collisions = getattr(self, "_exit_attribution_collisions", None)
+        if collisions and (account.strip().lower(), base_symbol.strip().lower()) in collisions:
+            log.warning(
+                "exit_fill_attribution_collision_defer: account=%s base_instrument=%s — "
+                "shared account+instrument seat (#708); DEFERring to passed price to avoid "
+                "neighbour-fill misattribution",
+                account, base_symbol,
+            )
             return 0.0
         exit_side = "Short" if position_qty > 0 else "Long"
         try:
