@@ -10,12 +10,14 @@ DB error -> DEFER ('verifying'/skip), NEVER pass. Ground truth = `nt_executions`
 (NEVER derived live_strategies columns).
 
 Uncomputable round-trips (single-leg / missing-fill: entry XOR exit price None)
-carry no fidelity signal and are SKIPPED from scoring, not deferred-on (issue
-#690/#704 step 2 — the old any-uncomputable->defer stranded 35 bench seats whose
-session overlaps the nightly link->verify window). A seat that is MOSTLY
-uncomputable still DEFERS via --uncomputable-rate-max (systematic linkage/data
-gap). A computable matched T0 still quarantines unchanged — a real per-trade
-divergence never rides through. See `_filter_computable_roundtrips`.
+carry no tier-fidelity signal (issue #690/#704 step 2 — the old any-uncomputable->
+defer stranded 35 bench seats whose session overlaps the nightly link->verify
+window). They are KEPT through pairing: an UNPAIRED uncomputable round-trip counts
+toward unmatched_live (overtrading guard, #507 — not masked); a PAIRED one is
+BT-sanctioned but unverifiable, so it is excluded from tier scoring
+(matched_unscorable) WITHOUT error-deferring the seat. A seat whose paired trades
+are MOSTLY unscorable DEFERS via --uncomputable-rate-max. A computable matched T0
+still quarantines unchanged — a real per-trade divergence never rides through.
 """
 
 import sys, os, argparse, math, multiprocessing
@@ -95,20 +97,21 @@ DEFAULT_COVERAGE_MIN = 0.10
 # timing artifacts, never pass: too much unexplained live activity to trust fidelity). dora
 # faithful seats sit at 0.14-0.24, so 0.50 clears them ~2x while catching gross overtrading.
 DEFAULT_UNMATCHED_LIVE_RATE_MAX = 0.50
-# PRD §13 tunable (issue #690 / #704 step 2) — max uncomputable round-trip rate. An uncomputable
-# round-trip (single-leg / missing-fill: entry XOR exit price None) carries NO fidelity signal —
-# it cannot be tier-classified — so it is SKIPPED from scoring rather than deferring the WHOLE
-# seat. The historical `any(uncomputable) -> defer` short-circuit stuck 35 bench seats permanently
-# in 'verifying': a seat whose live session overlaps the nightly batch window (link-roundtrip ->
-# exec-verify) always has late-session trades that are still single-leg at scoring time (their
-# opposite leg is linked by the NEXT night's run), so one transient single-leg round-trip deferred
-# a seat that had 40+ computable ones. Skipping a non-signal cannot let a real per-trade divergence
-# ride through (a paired computable T0 still quarantines downstream). BUT a seat whose round-trips
-# are MOSTLY uncomputable has a systematic linkage/data gap, so a verdict on the thin computable
-# slice is untrustworthy -> this RATE cap DEFERS it for a linker/human pass (mirrors the #507
-# coverage_min / unmatched_live_rate_max guards). rate = uncomputable / total_loaded; above this
-# the seat DEFERS. dora's stuck bench seats sit at 0.02-0.39 (seat 311: 7/46=0.15); 0.50 clears
-# them while deferring a pathologically broken-linkage seat (e.g. 6/9=0.67).
+# PRD §13 tunable (issue #690 / #704 step 2) — max UNSCORABLE-PAIRED rate. An uncomputable round-
+# trip (single-leg / missing-fill: entry XOR exit price None) carries NO tier-fidelity signal. The
+# historical `any(uncomputable) -> defer` short-circuit stuck 35 bench seats permanently in
+# 'verifying': a seat whose live session overlaps the nightly batch window (link-roundtrip ->
+# exec-verify) always has late-session trades still single-leg at scoring time (their opposite leg
+# links on the NEXT night's run), so one transient single-leg round-trip deferred a seat with 40+
+# computable ones. Now: uncomputable round-trips are KEPT through pairing — an UNPAIRED one counts
+# toward unmatched_live (the #507 overtrading guard, so a real overtrading signal is NOT masked);
+# a PAIRED one (BT-sanctioned but unverifiable) is excluded from tier scoring (matched_unscorable),
+# never error-deferring the seat. This cap gates the fraction of the seat's PAIRED trades that are
+# unscorable: rate = matched_unscorable / (matched + matched_unscorable), scoped to the seat's own
+# scored window (NOT the raw 90d load — so old/sibling fills can't dilute a current systematic gap).
+# Above it the seat DEFERS (verdict on the scorable minority would be a biased sample). Mirrors the
+# #507 coverage_min / unmatched_live_rate_max guards. 0.50 = defer when a seat cannot verify the
+# fidelity of more than half the trades the backtest sanctioned.
 DEFAULT_UNCOMPUTABLE_RATE_MAX = 0.50
 
 # regime classifier thresholds (PRD §13 tunables)
@@ -366,6 +369,12 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
                 "entry_price": live_src.get("entry_price"),
                 "exit_price": live_src.get("exit_price"),
                 "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
+                # #690: thread the single-leg flag so accumulate_window can EXCLUDE a paired-but-
+                # uncomputable round-trip from tier scoring (it has no entry XOR exit price -> not
+                # classifiable) without error-deferring the seat. Its BT partner stays "covered"
+                # (not unmatched_bt — the seat DID trade there); an UNPAIRED uncomputable round-trip
+                # never reaches here and correctly counts toward unmatched_live (overtrading).
+                "uncomputable": bool(live_src.get("uncomputable")),
             },
         })
     return pairs
@@ -405,6 +414,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     # divergences on actually-PAIRED trades (wrong action/size) — "a T0 never rides through".
     unmatched_bt_total = 0
     unmatched_live_total = 0
+    # #690: paired-but-uncomputable round-trips — a live trade that DID time-pair a backtest signal
+    # (so it is NOT overtrading / not unmatched_live) but is single-leg, so its entry XOR exit price
+    # is None and it cannot be tier-classified. Excluded from the scored `matched` sample (not
+    # error-deferred); surfaced as a count so decide_execution_verdict can DEFER a seat whose PAIRED
+    # trades are mostly unverifiable (the verdict on the scorable minority would be a biased sample).
+    matched_unscorable = 0
     regimes_seen = set()
     sessions_seen = set()
     # pnl_gap is intentionally NULL: real round-trip live P&L is biased by the marking
@@ -421,16 +436,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
+            "matched_unscorable": matched_unscorable,
             "coverage": coverage,
             "regimes": len(regimes_seen), "sessions": len(sessions_seen),
             "roll_intersected": bool(roll_intersected), "pnl_gap": pnl_gap,
             "error_defer": error_defer,
         }
 
+    # #690: a paired round-trip whose LIVE side is uncomputable (single-leg) cannot be tier-
+    # classified. EXCLUDE it from the scored/selected pool (so it never error-defers the seat and
+    # never wastes a recent-N slot) and COUNT it, so a seat whose paired trades are mostly
+    # unverifiable defers downstream. Its backtest partner already mapped (it is NOT unmatched_bt);
+    # an UNPAIRED uncomputable round-trip never enters `pairs` (it is unmatched_live — overtrading).
     matched_pairs = []
     original_index = 0
     for session_index, session in enumerate(sessions):
         for pair in session.get("pairs") or []:
+            _, _live = _pair_parts(pair)
+            if isinstance(_live, dict) and _live.get("uncomputable"):
+                matched_unscorable += 1
+                continue
             matched_pairs.append({
                 "session_index": session_index,
                 "pair": pair,
@@ -532,7 +557,8 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              min_matched, t1_rate_threshold, min_regimes, min_sessions,
                              coverage=1.0, coverage_min=0.0,
                              unmatched_live=0, unmatched_live_rate_max=1.0,
-                             match_staleness_days=None) -> (str, str):
+                             match_staleness_days=None,
+                             matched_unscorable=0, uncomputable_rate_max=1.0) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -578,6 +604,22 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                     f"defer: unmatched_live rate {unmatched_live_rate:.3f} above max "
                     f"{unmatched_live_rate_max:.3f} ({unmatched_live} live trades with no backtest "
                     f"counterpart — possible overtrading, cannot assess fidelity)")
+        # unscorable-paired gate (#690 / #704 step 2): a paired round-trip whose live side is
+        # single-leg (uncomputable) is BT-sanctioned (it time-paired a signal, so it is NOT
+        # overtrading) but its price fidelity is unverifiable. A few are benign (transient fill-link
+        # lag) and are simply excluded from scoring. But if a LARGE fraction of the seat's PAIRED
+        # trades are unscorable, verifying on the scorable minority is a biased sample (the
+        # unverifiable majority could be systematically diverging behind a linkage failure) -> DEFER
+        # for a linker/human pass. Denominator is the seat's OWN paired trades in the scored window
+        # (matched + matched_unscorable), NOT the raw 90d load — so old/sibling fills cannot dilute a
+        # current systematic gap. Never quarantine (can't classify them); never silently pass.
+        paired_total = matched + int(matched_unscorable)
+        unscorable_rate = (int(matched_unscorable) / paired_total) if paired_total > 0 else 0.0
+        if unscorable_rate > uncomputable_rate_max:
+            return ("verifying",
+                    f"defer: unscorable paired rate {unscorable_rate:.3f} above max "
+                    f"{uncomputable_rate_max:.3f} ({matched_unscorable} of {paired_total} paired "
+                    f"trades single-leg/uncomputable — fill-linkage gap, cannot assess fidelity)")
 
         t1_rate = t1 / matched
         if t1_rate < t1_rate_threshold:
@@ -1095,36 +1137,6 @@ def _entry_in_live_session(entry_time, session) -> bool:
         return True
 
 
-def _filter_computable_roundtrips(live, uncomputable_rate_max):
-    """#690 / #704 step 2: partition loaded live round-trips into the set to SCORE plus an
-    optional DEFER decision, replacing the old `any(uncomputable) -> defer` short-circuit.
-
-    An uncomputable round-trip (single-leg / missing-fill: entry XOR exit price None) carries NO
-    fidelity signal — it cannot be tier-classified T0/T1/T2 — so it is SKIPPED from scoring rather
-    than deferring the entire seat. SAFETY: skipping a non-signal cannot let a real per-trade
-    divergence ride through (a paired, COMPUTABLE T0 still quarantines downstream, unchanged). But
-    a seat whose round-trips are MOSTLY uncomputable has a systematic linkage/data gap, so a verdict
-    on the thin computable slice is untrustworthy -> a RATE cap DEFERS it for a linker/human pass
-    (mirrors the #507 coverage_min / unmatched_live_rate_max guards). This does NOT loosen fidelity
-    scoring: uncomputable round-trips were never scored, only ever used as a defer trigger.
-
-    Returns (computable_roundtrips, defer_reason_or_None). An empty input returns ([], None) so the
-    caller's existing no-ground-truth defer (`if not live`) still owns the empty case verbatim.
-    """
-    total = len(live)
-    if total == 0:
-        return [], None
-    n_uncomputable = sum(1 for t in live if t.get("uncomputable"))
-    rate = n_uncomputable / total
-    if rate > uncomputable_rate_max:
-        return [], (
-            f"defer: {n_uncomputable}/{total} live round-trips uncomputable "
-            f"(rate {rate:.2f} > cap {uncomputable_rate_max:.2f}) — fill-linkage/data gap, "
-            "not an execution divergence"
-        )
-    return [t for t in live if not t.get("uncomputable")], None
-
-
 def compute_seat_verdict(seat, args, slippage_eta) -> dict:
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
@@ -1151,24 +1163,22 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # Seats that DO have matched fills proceed normally and still quarantine on real
         # per-trade T0 divergences ("a T0 never rides through").
         #
-        # #690 / #704 step 2: an uncomputable (single-leg / missing-fill) round-trip carries NO
-        # fidelity signal and cannot be tier-classified, so the old `any(uncomputable) -> defer`
-        # short-circuit was wrong — it deferred a whole seat on a handful of transient single-leg
-        # round-trips (a late-session trade whose opposite leg is linked by the NEXT nightly run)
-        # even when 40+ computable round-trips existed, permanently stranding 35 bench seats. SKIP
-        # the uncomputable round-trips and score the computable remainder; a RATE cap still DEFERS a
-        # seat that is MOSTLY uncomputable (systematic linkage/data gap). See _filter_computable_
-        # roundtrips. The `if not live` no-ground-truth defer (#503) is preserved verbatim below.
+        # #690 / #704 step 2: the old `any(uncomputable) -> defer` here was WRONG — it deferred a
+        # whole seat on a handful of transient single-leg round-trips (a late-session trade whose
+        # opposite leg links on the NEXT nightly run) even with 40+ computable ones, stranding 35
+        # bench seats. The handling now lives DOWNSTREAM, not as a pre-pairing filter (which would
+        # erase the overtrading signal — see below): uncomputable round-trips are KEPT in `live` so
+        # they still flow into _map_bt_to_live. An uncomputable round-trip with NO backtest
+        # counterpart correctly counts toward unmatched_live (the #507 overtrading guard); one that
+        # DOES time-pair a backtest signal is a legit-but-unverifiable trade and is excluded from
+        # tier-scoring (matched_unscorable) by accumulate_window — NOT error-deferred. A seat whose
+        # PAIRED trades are MOSTLY unscorable still DEFERS via the unscorable-rate gate in
+        # decide_execution_verdict. The `if not live` no-ground-truth defer (#503) is preserved.
         live = _row_get(seat, "live_roundtrips") or []
-        live, uncomputable_defer = _filter_computable_roundtrips(
-            live, getattr(args, "uncomputable_rate_max", DEFAULT_UNCOMPUTABLE_RATE_MAX)
-        )
-        if uncomputable_defer is not None:
-            return _defer_result_dict(seat, uncomputable_defer)
         if not live:
             return _defer_result_dict(
                 seat,
-                "defer: no computable matched nt_executions ground-truth fills in window — "
+                "defer: no matched nt_executions ground-truth fills in window — "
                 "fill-matching coverage gap, not an execution divergence",
             )
 
@@ -1348,6 +1358,8 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             acc["coverage"], args.coverage_min,
             acc["unmatched_live"], args.unmatched_live_rate_max,
             getattr(args, "match_staleness_days", None),
+            acc.get("matched_unscorable", 0),
+            getattr(args, "uncomputable_rate_max", DEFAULT_UNCOMPUTABLE_RATE_MAX),
         )
         return {
             "id": sid,
@@ -1664,10 +1676,11 @@ def _parse_args(argv=None):
                         help="max unmatched_live/(matched+unmatched_live) above which a seat DEFERS "
                              "— guards against overtrading bypassing the T0 check (issue #507)")
     parser.add_argument("--uncomputable-rate-max", type=float, default=DEFAULT_UNCOMPUTABLE_RATE_MAX,
-                        help="max uncomputable/total live round-trips above which a seat DEFERS "
-                             "(systematic fill-linkage/data gap). Uncomputable (single-leg) "
-                             "round-trips below this rate are SKIPPED and the computable remainder "
-                             "scored, instead of the old any-uncomputable->defer (issue #690/#704)")
+                        help="max matched_unscorable/(matched+matched_unscorable) above which a seat "
+                             "DEFERS — fraction of the seat's BT-paired trades that are single-leg/"
+                             "uncomputable (unverifiable fidelity). Paired-uncomputable trades are "
+                             "excluded from scoring (not error-deferred); unpaired ones still feed "
+                             "unmatched_live overtrading. Replaces any-uncomputable->defer (#690/#704)")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
