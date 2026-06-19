@@ -428,9 +428,12 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     pnl_gap = None
 
     def _result(error_defer):
-        # coverage = fraction of pairable backtest signals the live seat actually executed.
-        # unmatched_live is NOT in the denominator: it is not part of the backtest signal set,
-        # so it cannot dilute backtest coverage (it is surfaced separately for diagnostics).
+        # coverage = fraction of pairable backtest signals the live seat actually executed AND
+        # SCORED. unmatched_live is NOT in the denominator (not part of the backtest signal set).
+        # #690: a paired-but-uncomputable round-trip's BT partner is mapped (so NOT in unmatched_bt)
+        # but its live side is counted as matched_unscorable, not `matched` — so that BT signal sits
+        # in NEITHER coverage term. Coverage is therefore "fraction executed and scorable", and the
+        # unscorable share is gated separately (matched_unscorable / paired) rather than via coverage.
         denom = matched + unmatched_bt_total
         coverage = (matched / denom) if denom > 0 else 0.0
         return {
@@ -1381,6 +1384,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "matched": acc["matched"],
             "unmatched_bt": acc["unmatched_bt"],
             "unmatched_live": acc["unmatched_live"],
+            # #690 diagnostic: paired-but-uncomputable (single-leg) round-trips in the scored
+            # window. Emitted even when the unscorable-rate gate does NOT fire, so a seat creeping
+            # just UNDER --uncomputable-rate-max is watchable (the #590/#533 creeping-degradation /
+            # dead-gate class) instead of only surfacing in the defer reason once it trips the cap.
+            "matched_unscorable": acc.get("matched_unscorable", 0),
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
             "pnl_gap": acc["pnl_gap"],
@@ -1818,6 +1826,7 @@ def main(argv=None):
                         f"matched={result['matched']} t0={result['t0']} t1={result['t1']} "
                         f"t2={result['t2']} unmatched_bt={result.get('unmatched_bt', 0)} "
                         f"unmatched_live={result.get('unmatched_live', 0)} "
+                        f"unscorable={result.get('matched_unscorable', 0)} "
                         f"coverage={result.get('coverage', 0.0):.3f} "
                         f"off_session_bt_dropped={result.get('off_session_bt_dropped', 0)} "
                         f"regimes={result['regimes']} reason={result['reason']}"
