@@ -131,6 +131,9 @@ class InlineExecutor:
             future.set_exception(exc)
         return future
 
+    def shutdown(self, *a, **k):
+        return None
+
 
 class BrokenPoolExecutor:
     def __init__(self, *args, **kwargs):
@@ -146,6 +149,38 @@ class BrokenPoolExecutor:
         future: Future = Future()
         future.set_exception(BrokenProcessPool("simulated worker death"))
         return future
+
+    def shutdown(self, *a, **k):
+        return None
+
+
+class SubmitPartialBreakExecutor:
+    """The first ``ok`` submits succeed (compute synchronously, real result), then submit()
+    raises BrokenProcessPool — a deterministic MID-CHUNK break. Used to prove #618 keeps the
+    completed pool results and error-defers the remaining gap (without inline recompute)."""
+    def __init__(self, ok):
+        self._ok = ok
+        self._n = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        if self._n >= self._ok:
+            raise BrokenProcessPool("partial worker death")
+        self._n += 1
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            future.set_exception(exc)
+        return future
+
+    def shutdown(self, *a, **k):
+        return None
 
 
 class FakeDb:
@@ -314,27 +349,71 @@ def test_worker_exception_error_defers_one_seat(monkeypatch):
     assert by_id[105]["reason"] == "synthetic verdict 105"
 
 
-def test_broken_process_pool_falls_back_gap_free(monkeypatch):
+def test_broken_process_pool_error_defers_gap_fail_closed(monkeypatch):
+    """#618 fail-closed: on a pool break (every future raises BrokenProcessPool at result),
+    the unfilled gap seats are ERROR-DEFERRED in the parent — NEVER recomputed inline. No
+    seat dropped, no parent crash, and ZERO inline compute calls."""
     execution_verify = import_execution_verify_module()
-    monkeypatch.setattr(execution_verify, "compute_seat_verdict", fake_seat_verdict)
+    calls = {"n": 0}
 
-    seats = synthetic_seats()
-    sequential = execution_verify.compute_all_seat_verdicts(seats, args(), 0.10, 1)
+    def counting_verdict(seat, args, slippage_eta):
+        calls["n"] += 1
+        return fake_seat_verdict(seat, args, slippage_eta)
+
+    monkeypatch.setattr(execution_verify, "compute_seat_verdict", counting_verdict)
     monkeypatch.setattr(execution_verify, "ProcessPoolExecutor", BrokenPoolExecutor)
+    seats = synthetic_seats()
     broken = execution_verify.compute_all_seat_verdicts(seats, args(), 0.10, 4)
 
     assert len(broken) == len(seats)
     assert all(result is not None for result in broken)
-    assert broken == sequential
+    for result in broken:
+        assert result["is_error_defer"] is True
+        assert "pool_broke" in result["reason"]
+    # No fn call: BrokenPoolExecutor sets the exception without invoking it, and the fix does
+    # NOT inline-recompute. ZERO inline calls.
+    assert calls["n"] == 0
+
+
+def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
+    """#618: a MID-CHUNK break — the first `ok` seats come back from the pool (completed,
+    identical to serial), then the pool dies; the remaining gap seats are error-deferred
+    (NOT inline-recomputed). Proves 'keep completed' AND 'error-defer the gap' at once."""
+    execution_verify = import_execution_verify_module()
+    monkeypatch.setattr(execution_verify, "compute_seat_verdict", fake_seat_verdict)
+    seats = synthetic_seats()
+    sequential = execution_verify.compute_all_seat_verdicts(seats, args(), 0.10, 1)
+
+    calls = {"n": 0}
+
+    def counting_verdict(seat, args, slippage_eta):
+        calls["n"] += 1
+        return fake_seat_verdict(seat, args, slippage_eta)
+
+    monkeypatch.setattr(execution_verify, "compute_seat_verdict", counting_verdict)
+    broken = execution_verify._compute_all_seat_verdicts_with_executor(
+        seats, args(), 0.10, SubmitPartialBreakExecutor(ok=2)
+    )
+
+    assert len(broken) == len(seats)
+    assert all(r is not None for r in broken)
+    assert broken[0] == sequential[0]
+    assert broken[1] == sequential[1]
+    for result in broken[2:]:
+        assert result["is_error_defer"] is True
+        assert "pool_broke" in result["reason"]
+    # Only the 2 pool-submitted seats were computed; the 3 gap seats were NOT recomputed inline.
+    assert calls["n"] == 2
 
 
 # --------------------------------------------------------------------------- #
-# #614 — null the executor after a break; cap inline-fallback retries.
+# #614/#618 — null the executor after a break (#614); FAIL-CLOSED on break:
+# error-defer gap items, never inline-recompute in the parent (#618).
 # --------------------------------------------------------------------------- #
 
 class SubmitRaisesBrokenPoolExecutor:
     """A real dead pool rejects new work at SUBMIT (not at result). submit() raises
-    BrokenProcessPool, so the submit-loop breaks and the chunk is fully inline-recomputed."""
+    BrokenProcessPool, so the submit-loop breaks and every gap item is error-deferred (#618)."""
     def __init__(self, *a, **k):
         return None
 
@@ -404,8 +483,10 @@ def _install_main_shims(monkeypatch, execution_verify, persist_db, compute_fn):
     """Wire execution_verify.main() to run against in-memory fakes (no DB, no engine)."""
     seats = synthetic_seats()
     monkeypatch.setattr(execution_verify, "_load_seats", lambda db, args: list(seats))
+    # _seat_to_dict gained an `args` param (#666 cross-seat fills); accept it so the shim
+    # matches main()'s 5-arg call site (was a stale 4-arg lambda → pre-existing TypeError).
     monkeypatch.setattr(execution_verify, "_seat_to_dict",
-                        lambda seat, db, ws, td: seat)
+                        lambda seat, db, ws, td, a=None: seat)
     monkeypatch.setattr(execution_verify, "_prepare_for_fork", lambda seats: None)
     monkeypatch.setattr(execution_verify, "compute_seat_verdict", compute_fn)
     monkeypatch.setattr(execution_verify, "persist_seat_result",
@@ -423,8 +504,8 @@ def _install_main_shims(monkeypatch, execution_verify, persist_db, compute_fn):
 def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     """#614 fix 1: when the pool breaks on the FIRST chunk, main() nulls the (dead) executor so
     EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
-    once, and the ALARM appears exactly once (no per-chunk re-warn). No seat is dropped: every
-    seat still persists (inline recompute == serial)."""
+    once, and the ALARM appears exactly once (no per-chunk re-warn). No seat is dropped: chunk
+    1's gap seats are error-deferred (and still persist), chunks 2-3 run serial (#618)."""
     execution_verify = import_execution_verify_module()
     db = MainFakeDb()
     seats = _install_main_shims(monkeypatch, execution_verify, db, fake_seat_verdict)
@@ -442,34 +523,35 @@ def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
     assert "degraded to serial" in out
-    # Every seat persisted in input order (inline recompute reproduces verdicts).
+    # Every seat persisted in input order (chunk-1 gaps error-deferred but still persisted).
     assert [p["sid"] for _s, p in db.calls] == [seat["id"] for seat in seats]
 
 
-def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
-    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
-    crash/OOM on that seat), the seat is error-deferred (is_error_defer=True), NOT propagated.
-    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+def test_pool_break_never_inline_recomputes(monkeypatch):
+    """#618 (Forge LOW): on a SUBMIT-time pool break (submit() raises BrokenProcessPool), every
+    gap seat is error-deferred (is_error_defer=True) — the parent makes ZERO inline compute
+    calls. A deterministic worker-killing input must never be re-run in the parent."""
     execution_verify = import_execution_verify_module()
     calls: dict = {}
 
     def boom_on_104(seat, args, slippage_eta):
+        # If the parent EVER inline-recomputes, this would fire (and historically re-crash).
         if seat["id"] == 104:
             calls[seat["id"]] = calls.get(seat["id"], 0) + 1
             raise RuntimeError("deterministic native crash")
         return fake_seat_verdict(seat, args, slippage_eta)
 
     monkeypatch.setattr(execution_verify, "compute_seat_verdict", boom_on_104)
-    # SubmitRaises -> every slot None -> whole chunk inline-recomputed; seat 104 re-raises inline.
+    # SubmitRaises -> submit raises on the FIRST seat -> every slot is a gap -> all deferred.
     results = execution_verify._compute_all_seat_verdicts_with_executor(
         synthetic_seats(), args(), 0.10, SubmitRaisesBrokenPoolExecutor()
     )
     by_id = {r["id"]: r for r in results}
 
-    assert by_id[104]["is_error_defer"] is True
-    assert by_id[104]["status"] == "verifying"
-    assert "inline-fallback:" in by_id[104]["reason"]
-    # ONE inline retry only.
-    assert calls[104] == 1
     assert all(r is not None for r in results) and len(results) == 5
-    assert by_id[101]["reason"] == "synthetic verdict 101"
+    for r in results:
+        assert r["is_error_defer"] is True
+        assert "pool_broke" in r["reason"]
+    assert by_id[104]["status"] == "verifying"
+    # ZERO inline compute calls — the poison seat 104 was deferred, never re-run.
+    assert calls.get(104, 0) == 0

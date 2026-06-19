@@ -667,12 +667,16 @@ def _compute_all_winner_verdicts_with_executor(
 ) -> list[dict]:
     """Compute one chunk across the worker pool, placing each result at its INPUT index.
 
-    If the pool dies (``BrokenProcessPool``), every unfilled slot is recomputed INLINE
-    in the parent — exactly ONE inline retry per winner, then the winner is error-deferred
-    (``is_error_defer=True``) rather than allowed to re-crash the run (#614 fix 2). When a
-    break is observed and ``broke_out`` is provided, ``True`` is appended to it so ``main()``
-    can null the (dead) executor and route subsequent chunks down the clean serial path —
-    one "degraded to serial" signal, no per-chunk re-warn (#614 fix 1)."""
+    FAIL-CLOSED on a pool break (#618). If the pool dies (``BrokenProcessPool``), the
+    completed pool results are KEPT and every unfilled slot is ERROR-DEFERRED
+    (``is_error_defer=True``) in the parent — NEVER recomputed inline. A ``BrokenProcessPool``
+    is most often a worker dying, and that death can be a deterministic per-item native
+    crash/OOM; recomputing the poison winner INLINE in the parent would re-crash the parent
+    (a native segfault is uncatchable by the surrounding ``try/except``) and zero the whole
+    live-cron run. Deferred gap items re-score next cron and feed the systemic-break alarm.
+    When a break is observed and ``broke_out`` is provided, ``True`` is appended to it so
+    ``main()`` can null the (dead) executor and route subsequent chunks down the clean serial
+    path — one "degraded to serial" signal, no per-chunk re-warn (#614 fix 1)."""
     n = len(winners)
     results: list = [None] * n
     compute_one = partial(compute_winner_verdict, args=args, slippage_eta=slippage_eta)
@@ -700,19 +704,18 @@ def _compute_all_winner_verdicts_with_executor(
     except BrokenProcessPool:
         pool_broke = True
 
-    # No silent drop: any winner the pool did not finish is recomputed inline (ONE retry).
+    # Fail-closed (#618): keep completed pool results; error-defer every unfilled slot.
+    # NEVER inline-recompute a gap item — a deterministic worker-killing input would
+    # re-crash the parent and zero the run. Gap items only exist when pool_broke is True.
     if pool_broke:
-        print("🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners inline; later chunks degrade to single-process")
+        print("🚨 WARNING: worker pool broke (BrokenProcessPool) — error-deferring affected "
+              "winners (fail-closed, #618); later chunks degrade to single-process")
         if broke_out is not None:
             broke_out.append(True)
-    for i, w in enumerate(winners):
-        if results[i] is None:
-            try:
-                results[i] = compute_winner_verdict(w, args, slippage_eta)
-            except Exception as e:
-                # ONE inline retry only: a deterministic native crash/OOM must NOT be allowed
-                # to propagate and take down the whole run — error-defer it (#614 fix 2).
-                results[i] = _compute_error_defer(w, f"inline-fallback: {e}")
+        for i, w in enumerate(winners):
+            if results[i] is None:
+                results[i] = _compute_error_defer(
+                    w, "pool_broke: gap item error-deferred (fail-closed, #618)")
 
     assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
     return results
@@ -733,19 +736,26 @@ def compute_all_winner_verdicts(
 
     eff = max(1, min(workers, os.cpu_count() or 1))
     mp_ctx = multiprocessing.get_context(_MP_START_METHOD)
+    # Own the executor lifecycle explicitly (not a `with` block) so a BrokenProcessPool
+    # raised on shutdown/teardown can't discard the helper's completed-results-plus-deferred-
+    # gaps return value. The helper localizes any break internally (fail-closed, #618); the
+    # outer except only catches a break the helper could not localize (e.g. construction) and
+    # ALSO error-defers — it never inline-recomputes in the parent.
+    executor = ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx)
     try:
-        with ProcessPoolExecutor(max_workers=eff, mp_context=mp_ctx) as executor:
-            return _compute_all_winner_verdicts_with_executor(winners, args, slippage_eta, executor)
+        return _compute_all_winner_verdicts_with_executor(winners, args, slippage_eta, executor)
     except BrokenProcessPool:
-        print("🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners inline; later chunks degrade to single-process")
-        results = []
-        for w in winners:
-            try:
-                results.append(compute_winner_verdict(w, args, slippage_eta))
-            except Exception as e:
-                results.append(_compute_error_defer(w, f"inline-fallback: {e}"))
+        print("🚨 WARNING: worker pool broke (BrokenProcessPool) before any verdict — "
+              "error-deferring all winners (fail-closed, #618)")
+        results = [_compute_error_defer(w, "pool_broke: error-deferred (fail-closed, #618)")
+                   for w in winners]
         assert all(r is not None for r in results), "compute_all_winner_verdicts: result gap"
         return results
+    finally:
+        try:
+            executor.shutdown(wait=True)
+        except BrokenProcessPool:
+            pass  # broken-pool teardown noise; the break is already handled fail-closed above
 
 
 def main():

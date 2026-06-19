@@ -129,7 +129,7 @@ class BrokenPoolExecutor:
 
 class SubmitRaisesBrokenPoolExecutor:
     """submit-time break: submit() ITSELF raises BrokenProcessPool (a real dead pool rejects
-    new work at submit, not at result) — exercises the submit-loop `break` + full inline recompute."""
+    new work at submit, not at result) — exercises the submit-loop `break` + fail-closed gap defer (#618)."""
     def __init__(self, *a, **k):
         return None
 
@@ -142,7 +142,7 @@ class SubmitRaisesBrokenPoolExecutor:
 
 class PartialBreakExecutor:
     """The first `ok` submits succeed (synchronously), then submit() raises BrokenProcessPool —
-    a mid-chunk break: some slots filled from the pool, the rest reconciled by inline recompute."""
+    a mid-chunk break: some slots filled from the pool, the rest error-deferred (fail-closed, #618)."""
     def __init__(self, ok):
         self._ok = ok
         self._n = 0
@@ -205,40 +205,76 @@ def test_worker_count_does_not_change_verdicts(monkeypatch):
     assert parallel[2]["best_session"] == "GLOBEX" and parallel[2]["scored"] is True  # sentinel
 
 
-def test_broken_process_pool_falls_back_gap_free(monkeypatch):
+def test_broken_process_pool_error_defers_gap_fail_closed(monkeypatch):
+    """#618 fail-closed: a result-time pool break (every future raises BrokenProcessPool) →
+    every gap winner is error-deferred in the parent, NEVER recomputed inline. No winner
+    dropped, no parent crash, ZERO inline compute calls."""
     sgs = import_sgs_module()
-    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    calls = {"n": 0}
+
+    def counting_score(w, args, slippage_eta):
+        calls["n"] += 1
+        return fake_session_score(w, args, slippage_eta)
+
+    monkeypatch.setattr(sgs, "compute_session_score", counting_score)
     winners = synthetic_winners()
-    serial = sgs._compute_chunk(winners, args(), 0.10, None)
     broken = sgs._compute_chunk(winners, args(), 0.10, BrokenPoolExecutor())  # every submit dies
     assert len(broken) == len(winners)
     assert all(r is not None for r in broken)
-    assert broken == serial          # inline recompute reproduces the serial verdicts exactly
+    for r in broken:
+        assert r["is_error_defer"] is True
+        assert "pool_broke" in r["reason"]
+    # No inline recompute: BrokenPoolExecutor never calls the fn and the fix defers gaps.
+    assert calls["n"] == 0
 
 
-def test_submit_time_broken_pool_recomputes_inline(monkeypatch):
-    """pr-test gap (1): a real dead pool raises BrokenProcessPool at SUBMIT (not result). The
-    submit-loop `break` must leave every slot None, then inline-recompute the whole chunk == serial."""
+def test_submit_time_broken_pool_error_defers_gap(monkeypatch):
+    """#618: a real dead pool raises BrokenProcessPool at SUBMIT (not result). The submit-loop
+    `break` leaves every slot None, then the parent ERROR-DEFERS them all (fail-closed) — never
+    inline-recomputes. ZERO inline compute calls."""
     sgs = import_sgs_module()
-    monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
+    calls = {"n": 0}
+
+    def counting_score(w, args, slippage_eta):
+        calls["n"] += 1
+        return fake_session_score(w, args, slippage_eta)
+
+    monkeypatch.setattr(sgs, "compute_session_score", counting_score)
     winners = synthetic_winners()
-    serial = sgs._compute_chunk(winners, args(), 0.10, None)
     broken = sgs._compute_chunk(winners, args(), 0.10, SubmitRaisesBrokenPoolExecutor())
     assert len(broken) == len(winners) and all(r is not None for r in broken)
-    assert broken == serial
+    for r in broken:
+        assert r["is_error_defer"] is True
+        assert "pool_broke" in r["reason"]
+    assert calls["n"] == 0
 
 
-def test_partial_pool_break_fills_gap_in_order(monkeypatch):
-    """pr-test gap (2): a MID-CHUNK break — the first 2 winners come back from the pool, then
-    submit() dies; slots 2..4 must be inline-recomputed and the merged result == serial, IN ORDER
-    (the no-drop reconciliation between pool-filled and inline-filled slots)."""
+def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
+    """#618: a MID-CHUNK break — the first 2 winners come back from the pool (completed,
+    identical to serial), then submit() dies; slots 2..4 are ERROR-DEFERRED (NOT inline-
+    recomputed), in order. Proves 'keep completed' + 'error-defer the gap' + zero extra inline."""
     sgs = import_sgs_module()
     monkeypatch.setattr(sgs, "compute_session_score", fake_session_score)
     winners = synthetic_winners()
     serial = sgs._compute_chunk(winners, args(), 0.10, None)
+
+    calls = {"n": 0}
+
+    def counting_score(w, args, slippage_eta):
+        calls["n"] += 1
+        return fake_session_score(w, args, slippage_eta)
+
+    monkeypatch.setattr(sgs, "compute_session_score", counting_score)
     partial = sgs._compute_chunk(winners, args(), 0.10, PartialBreakExecutor(ok=2))
-    assert partial == serial
     assert [r["winner_id"] for r in partial] == [w["id"] for w in winners]
+    # First 2 are real pool results, identical to serial.
+    assert partial[0] == serial[0] and partial[1] == serial[1]
+    # Slots 2..4 are error-deferred gap items (fail-closed), not recomputed.
+    for r in partial[2:]:
+        assert r["is_error_defer"] is True
+        assert "pool_broke" in r["reason"]
+    # Only the 2 pool-submitted winners were computed; gaps NOT recomputed inline (would be 5).
+    assert calls["n"] == 2
 
 
 def test_worker_exception_error_defers_one_winner(monkeypatch):
@@ -370,7 +406,8 @@ def test_main_commits_per_chunk_and_workers_arm(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# #614 — null the executor after a break; cap inline-fallback retries.
+# #614/#618 — null the executor after a break (#614); FAIL-CLOSED on break:
+# error-defer gap items, never inline-recompute in the parent (#618).
 # --------------------------------------------------------------------------- #
 
 class CountingBrokenPoolExecutor:
@@ -396,10 +433,12 @@ class CountingBrokenPoolExecutor:
 
 
 def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
-    """#614 fix 1: when the pool breaks on the FIRST chunk, main() nulls the (dead) executor so
-    EVERY later chunk runs serial — the executor is touched once (submit_chunks==1), shut down
-    once, and the break WARNING appears exactly once (no per-chunk re-warn). All winners still
-    score (inline recompute == serial), so persist still commits per chunk."""
+    """#614 fix 1 + #618 fail-closed: when the pool breaks on the FIRST chunk, main() nulls the
+    (dead) executor so EVERY later chunk runs serial — the executor is touched once
+    (submit_chunks==1), shut down once, and the break WARNING appears exactly once (no per-chunk
+    re-warn). Chunk 1's winners are ERROR-DEFERRED (#618 — not inline-recomputed); session_grid
+    persists only SCORED winners, so chunk 1 commits nothing and chunks 2-3 (serial, scored)
+    commit one each."""
     sgs = import_sgs_module()
     monkeypatch.setattr(sgs, "_load_winners", lambda db, args, gv: main_winners())
     monkeypatch.setattr(sgs, "compute_session_score", fake_main_score)
@@ -421,34 +460,35 @@ def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
     assert "degraded to serial" in out
 
-    # No winner dropped: inline recompute reproduces the serial verdicts; all 3 chunks commit.
-    assert db.commit_count == 3
-    assert [p["wid"] for _s, p in db.calls] == [w["id"] for w in main_winners()]
+    # #618 fail-closed: chunk 1's winners (w-1, w-2) are error-deferred → NOT persisted (session_grid
+    # persists only scored winners); chunks 2-3 (w-3, w-4, w-5) score serially and each commits.
+    assert db.commit_count == 2
+    assert [p["wid"] for _s, p in db.calls] == [w["id"] for w in main_winners()[2:]]
 
 
-def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
-    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
-    crash/OOM on that winner), the winner is error-deferred (is_error_defer=True), NOT propagated.
-    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+def test_pool_break_never_inline_recomputes(monkeypatch):
+    """#618 (Forge LOW): on a SUBMIT-time pool break, every gap winner is error-deferred
+    (is_error_defer=True) — the parent makes ZERO inline compute calls. A deterministic
+    worker-killing input must never be re-run in the parent."""
     sgs = import_sgs_module()
     calls: dict = {}
 
     def boom_on_004(winner, args, slippage_eta):
+        # If the parent EVER inline-recomputes, this would fire (and historically re-crash).
         if winner["id"] == "winner-004":
             calls[winner["id"]] = calls.get(winner["id"], 0) + 1
             raise RuntimeError("deterministic native crash")
         return fake_session_score(winner, args, slippage_eta)
 
     monkeypatch.setattr(sgs, "compute_session_score", boom_on_004)
-    # SubmitRaises -> every slot None -> whole chunk inline-recomputed; winner-004 re-raises inline.
+    # SubmitRaises -> submit raises on the FIRST winner -> every slot is a gap -> all deferred.
     results = sgs._compute_chunk(synthetic_winners(), args(), 0.10, SubmitRaisesBrokenPoolExecutor())
     by_id = {r["winner_id"]: r for r in results}
 
-    assert by_id["winner-004"]["is_error_defer"] is True
-    assert by_id["winner-004"]["scored"] is False
-    assert "inline-fallback:" in by_id["winner-004"]["reason"]
-    # ONE inline retry only — not retried in a loop.
-    assert calls["winner-004"] == 1
-    # every other winner still scored normally; no winner dropped.
     assert all(r is not None for r in results) and len(results) == 5
-    assert by_id["winner-001"]["reason"] == "synthetic window verdict 1"
+    for r in results:
+        assert r["is_error_defer"] is True
+        assert r["scored"] is False
+        assert "pool_broke" in r["reason"]
+    # ZERO inline compute calls — the poison winner-004 was deferred, never re-run.
+    assert calls.get("winner-004", 0) == 0

@@ -634,6 +634,14 @@ def main():
     #     A single winner's deterministic crash is error-deferred inside the worker; the run
     #     keeps going. (#617 closed the unguarded fresh/setup surfaces #614/#616 left; locked by
     #     test_bulk_worker_error_defers_per_winner_not_propagates.)
+    #
+    # #618 (fail-closed: error-defer gap items instead of inline-recompute-in-parent) is N/A
+    # here for the SAME architectural reason: there is no inline-recompute-in-parent to remove.
+    # The other four scorers recompute a pool-break's unfilled gap items in the parent (the
+    # #618 risk); this scorer does NOT — `pool.map` returns per-worker summaries and the
+    # per-winner try/except inside the worker (above) is the error-defer path. A whole-worker
+    # native death under `pool.map` is a distinct concern (the map call would raise) outside
+    # #618's "no inline-recompute" scope; not reworked here.
     print(f"\nSpawning {len(tasks)} workers...")
     sys.stdout.flush()
 

@@ -66,6 +66,10 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 # Degradation thresholds
 DEGRADATION_RATIO_ALERT = 0.5   # fresh_score < 50% of apex_potential_score
 LIVE_MIN_SCORE = 30.0           # minimum acceptable fresh_score for live strategies
+# #618: a high SYSTEMIC error-defer fraction (worker death / pool break, NOT benign no-data)
+# means a fork-pool break mass-deferred winners — surface it loudly so a green run can't mask a
+# systemic break that gates live promotion. Mirrors the sibling scorers' threshold.
+ERROR_DEFER_ALARM_FRACTION = 0.25
 
 
 def send_telegram(message: str, disable_notification: bool = False):
@@ -493,15 +497,36 @@ def persist_winner_scores(db, winner: dict, computed: dict) -> dict:
 
 
 def _worker_error_result(winner: dict, trigger: str, run_ts: datetime, error: str) -> dict:
+    # is_error_defer marks a SYSTEMIC infra error-defer (worker death / pool_broke gap) so
+    # main() can alarm on the systemic fraction (#618). Distinct from a benign per-winner
+    # compute error (e.g. "No data for X"), which compute_winner_scores returns WITHOUT this
+    # flag and must NOT trip the systemic-break alarm.
     return {
         "winner_id": str(winner["id"]),
         "strategy_type": winner["strategy_type_id"],
         "instrument": winner["instrument_id"],
         "old_score": float(winner.get("apex_potential_score") or 0),
         "error": error,
+        "is_error_defer": True,
         "trigger": trigger,
         "run_ts": run_ts,
     }
+
+
+def _systemic_break_alarm(systemic_defers: int, total_winners: int) -> str | None:
+    """#618: the greppable systemic-break ALARM line when the SYSTEMIC error-defer fraction
+    (worker death / fork-pool break — NOT benign no-data) STRICTLY exceeds the threshold, else
+    None. A fork-pool break mass-error-defers winners (fail-closed); without this a green run
+    masks a systemic break on data that gates live promotion. Pure + unit-testable (no main())."""
+    if total_winners and (systemic_defers / total_winners) > ERROR_DEFER_ALARM_FRACTION:
+        return (
+            f"🚨 ALARM: systemic winner-refresh break — {systemic_defers}/{total_winners} "
+            f"({systemic_defers / total_winners * 100:.0f}%) winners ERROR-DEFERRED by a worker "
+            f"death / fork-pool break, exceeding the {ERROR_DEFER_ALARM_FRACTION * 100:.0f}% "
+            f"threshold. These scores gate live promotion — do NOT trust this run; investigate "
+            f"the break before relying on it (#618)."
+        )
+    return None
 
 
 def preload_bars(winners: list[dict]) -> None:
@@ -543,11 +568,13 @@ def compute_all_winner_scores(
         worker count or completion order;
       - a genuine per-winner compute crash in a worker is recorded as THAT winner's
         error and not retried;
-      - if the POOL breaks (segfault/OOM → BrokenProcessPool), the not-yet-computed
-        winners are recomputed INLINE. compute_winner_scores is pure + deterministic
-        (run_ts pinned), so the inline result is identical to the worker result —
-        no winner is silently dropped or mass-mislabeled as an error because one
-        sibling OOM'd.
+      - FAIL-CLOSED (#618): if the POOL breaks (segfault/OOM → BrokenProcessPool), the
+        completed worker results are KEPT and the not-yet-computed winners are
+        ERROR-DEFERRED in the parent — NEVER recomputed inline. A BrokenProcessPool can
+        be a deterministic per-winner native crash/OOM; recomputing that poison winner
+        inline in the parent would re-crash the parent (a native segfault is uncatchable
+        by the surrounding try/except) and zero the whole run. Deferred winners carry an
+        error (feeds the alarm) and re-score next run; no winner is silently dropped.
     """
     n = len(winners)
     if workers <= 1:
@@ -567,13 +594,17 @@ def compute_all_winner_scores(
                 try:
                     results[i] = fut.result()
                 except BrokenProcessPool:
-                    break  # pool is dead — recompute the remainder inline below
+                    break  # pool is dead — error-defer the remainder below (fail-closed, #618)
                 except Exception as e:
                     results[i] = _worker_error_result(winners[i], trigger, run_ts, f"worker: {e}")
     except BrokenProcessPool:
-        pass  # fall through to inline recompute of anything unfinished
+        pass  # fall through to error-defer anything unfinished (fail-closed, #618)
 
-    # No silent drop: any winner the pool did not finish is recomputed inline ONCE.
+    # Fail-closed (#618): keep completed worker results; error-defer every unfinished winner.
+    # NEVER inline-recompute a gap winner — a deterministic worker-killing input (native
+    # crash/OOM) would re-crash the parent and zero the whole run. The deferred winner carries
+    # an error (feeds the alarm) and re-scores next run. Gap slots only exist when the pool
+    # broke (a clean run fills every slot).
     #
     # #614 fix 1 (null the executor after a break so LATER CHUNKS take the serial path) is
     # N/A for this scorer: unlike edge_validate / execution_verify / session_grid_score —
@@ -584,14 +615,9 @@ def compute_all_winner_scores(
     # multi-chunk degrade to guard against — the `with` block already shuts the pool down once.
     for i, w in enumerate(winners):
         if results[i] is None:
-            try:
-                results[i] = compute_winner_scores(w, trigger, run_ts)
-            except Exception as e:
-                # Single inline attempt only (#614 fix 2): this is the ONLY inline recompute
-                # (the pool submission was the prior attempt). A deterministic native crash/OOM
-                # surfacing here must NOT propagate and take down the whole run — error-defer
-                # this winner (error-bearing result feeds the alarm) instead of re-raising.
-                results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
+            results[i] = _worker_error_result(
+                w, trigger, run_ts,
+                "pool_broke: gap item error-deferred (fail-closed, #618)")
 
     assert all(r is not None for r in results), "compute_all_winner_scores: result gap"
     return results
@@ -696,6 +722,7 @@ def main():
 
     results = []
     errors = 0
+    systemic_defers = 0   # #618: SYSTEMIC error-defers (worker death / pool break), feeds the alarm
     degraded = []
     critical_live = []
 
@@ -726,6 +753,8 @@ def main():
             if computed.get("error"):
                 print(f"  ERROR: {computed['error']}")
                 errors += 1
+                if computed.get("is_error_defer"):   # #618: systemic infra defer, not benign no-data
+                    systemic_defers += 1
                 continue
 
             # SAVEPOINT per winner: a single winner's DB error rolls back ONLY that
@@ -802,9 +831,20 @@ def main():
         print(f"SUMMARY")
         print(f"{'=' * 80}")
         print(f"  Processed: {len(results)}")
-        print(f"  Errors: {errors}")
+        print(f"  Errors: {errors}  (of which systemic infra defers: {systemic_defers})")
         print(f"  Degraded (< {int(DEGRADATION_RATIO_ALERT*100)}% of original): {len(degraded)}")
         print(f"  Critical live (fresh_score < {LIVE_MIN_SCORE}): {len(critical_live)}")
+
+        # #618 systemic-break alarm: a fork-pool break mass-error-defers winners (fail-closed),
+        # which previously printed a benign "Errors: N" and exited green — masking a systemic
+        # break on data that gates live promotion. Surface it loudly (greppable ALARM token) and
+        # in Telegram. Denominator is total winners attempted (len(winners)), not the persisted
+        # subset. Benign per-winner no-data compute errors are NOT is_error_defer, so they never
+        # trip this. Logic is in _systemic_break_alarm() so it is unit-testable without main().
+        total_winners = len(winners)
+        systemic_alarm = _systemic_break_alarm(systemic_defers, total_winners)
+        if systemic_alarm:
+            print(f"\n{systemic_alarm}")
 
         if critical_live:
             print(f"\n{'─' * 60}")
@@ -820,6 +860,11 @@ def main():
                 f"Processed: {len(results)}  Errors: {errors}",
                 f"Degraded: {len(degraded)}  Critical live: {len(critical_live)}",
             ]
+            if systemic_alarm:   # #618: a fork-pool mass-defer must page, not pass silently
+                lines.append("")
+                lines.append(f"🚨 <b>Systemic break:</b> {systemic_defers}/{total_winners} winners "
+                             f"error-deferred (worker death / pool break) — scores gate live "
+                             f"promotion, do NOT trust this run.")
             if critical_live:
                 lines.append("")
                 lines.append("<b>⚠ Critical Live Strategies:</b>")

@@ -338,35 +338,70 @@ def test_worker_count_does_not_change_persisted_payloads(monkeypatch):
     )
 
 
-def test_pool_break_recomputes_inline_deterministically(monkeypatch):
-    """If the worker pool dies (BrokenProcessPool), every winner is recomputed
-    inline and the persisted payloads are IDENTICAL to the all-sequential run —
-    one OOM'd worker can never silently drop or mass-error its siblings."""
+def test_pool_break_error_defers_gap_fail_closed(monkeypatch):
+    """#618 fail-closed: if the worker pool dies (BrokenProcessPool), the unfinished winners are
+    ERROR-DEFERRED in the parent — NEVER recomputed inline. A deterministic worker-killing input
+    (native crash/OOM) must not be re-run in the parent (it would re-crash and zero the run). No
+    winner is dropped; every deferred winner carries an error (feeds the alarm); ZERO inline
+    recompute (run_backtest_on_window is never invoked in the parent)."""
     refresh = import_refresh_module()
-    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+    calls = {"n": 0}
 
+    def counting_backtest(*a, **k):
+        calls["n"] += 1
+        return fake_run_backtest_on_window(*a, **k)
+
+    monkeypatch.setattr(refresh, "run_backtest_on_window", counting_backtest)
     winners = synthetic_winners()
-    sequential_payloads = run_compute_persist_pipeline(refresh, winners, workers=1)
 
-    # Force the pool to die on every future; the fallback must fill all results.
+    # Force the pool to die on every future; the parent must error-defer (not recompute).
     monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
     broken = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
     assert len(broken) == len(winners)
     assert all(r is not None for r in broken)
-    # winner-002 carries force_error → its inline recompute is a clean compute error
-    # (NOT a "worker:"/"inline-fallback:" infra error); the others compute normally.
-    assert broken[1].get("error") == "fresh: synthetic failure"
-    assert broken[0].get("error") is None and broken[2].get("error") is None
+    # Every gap winner is error-deferred with the pool_broke marker AND is_error_defer=True
+    # (the systemic-infra flag main() counts for the ERROR_DEFER_ALARM_FRACTION alarm — #618).
+    for r in broken:
+        assert r.get("error") and "pool_broke" in r["error"]
+        assert r.get("is_error_defer") is True
+    # ZERO inline recompute: BrokenPoolExecutor sets the future's exception without calling the
+    # fn, and the fix defers gaps instead of recomputing → no backtest ran in the parent.
+    assert calls["n"] == 0
 
-    # And the end-to-end persisted payloads match the sequential run byte-for-byte.
-    db = FakeDb()
-    for winner, computed in zip(winners, broken):
-        if computed.get("error"):
-            continue
-        refresh.persist_winner_scores(db, winner, computed)
-    db.commit()
-    broken_payloads = [params for _sql, params in db.calls]
-    assert broken_payloads == sequential_payloads
+
+def test_systemic_break_alarm_threshold():
+    """#618 consumer side: _systemic_break_alarm fires ONLY when the systemic error-defer
+    fraction STRICTLY exceeds ERROR_DEFER_ALARM_FRACTION — so a fork-pool mass-defer pages
+    instead of exiting green, while a couple of benign infra blips stay quiet. (Forge HIGH
+    fix: the producer marks is_error_defer; this is the consumer alarm the comments promised.)"""
+    refresh = import_refresh_module()
+    f = refresh.ERROR_DEFER_ALARM_FRACTION
+    assert f == 0.25
+    # Below / at threshold → no alarm (strict >, matches the sibling scorers).
+    assert refresh._systemic_break_alarm(0, 10) is None
+    assert refresh._systemic_break_alarm(2, 10) is None          # 0.20
+    assert refresh._systemic_break_alarm(25, 100) is None        # exactly 0.25, not > 0.25
+    assert refresh._systemic_break_alarm(0, 0) is None           # no winners → no divide-by-zero
+    # Above threshold → greppable ALARM line that names the systemic break and distrust.
+    msg = refresh._systemic_break_alarm(3, 10)                   # 0.30 > 0.25
+    assert msg is not None
+    assert "ALARM: systemic" in msg and "do NOT trust" in msg
+    assert refresh._systemic_break_alarm(10, 10) is not None     # total mass-defer
+
+
+def test_pool_break_trips_the_systemic_alarm_end_to_end(monkeypatch):
+    """#618 producer→consumer contract: a full fork-pool break error-defers every winner
+    (is_error_defer=True), so the systemic count == total and the alarm MUST fire. Locks that
+    a pool break can never exit green (the exact Forge HIGH fail-open)."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+    monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
+    winners = synthetic_winners()
+    broken = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
+    # main() counts is_error_defer results as systemic defers (the persist-loop logic).
+    systemic_defers = sum(1 for r in broken if r.get("is_error_defer"))
+    assert systemic_defers == len(winners)                       # every winner deferred
+    assert refresh._systemic_break_alarm(systemic_defers, len(winners)) is not None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -545,34 +580,31 @@ def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
 #
 # #614 fix 1 (null the executor after a break so later chunks go serial) is N/A for
 # refresh_winner_scores: it submits ALL winners in a SINGLE batch under one
-# `with ProcessPoolExecutor` block (no chunk loop reusing a dead executor). Fix 2 —
-# the inline fallback attempts each winner EXACTLY ONCE and error-defers a winner
-# whose inline recompute RAISES (a deterministic native crash/OOM surfacing in the
-# parent), instead of propagating and taking the whole run down — is the applicable
-# property and is locked below.
+# `with ProcessPoolExecutor` block (no chunk loop reusing a dead executor). #618 changes
+# the applicable property from "inline-recompute the gap (once)" to FAIL-CLOSED: the gap
+# winners are ERROR-DEFERRED in the parent, NEVER recomputed inline — a deterministic
+# native crash/OOM must not be re-run in the parent. Locked below.
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_inline_fallback_caps_at_one_retry_and_error_defers(monkeypatch):
-    """#614 fix 2: after the pool dies, a winner whose INLINE recompute raises is
-    error-deferred (`inline-fallback:` error) — attempted exactly ONCE, never re-raised
-    (a deterministic crash in the parent would otherwise abort every remaining winner)."""
+def test_pool_break_makes_zero_inline_recompute_calls(monkeypatch):
+    """#618 (Forge LOW): after the pool dies, the parent makes ZERO inline compute calls — the
+    gap winners are error-deferred, never recomputed. Historically the parent inline-recomputed
+    the gap and a winner whose inline recompute RAISED (deterministic native crash/OOM) would
+    take the whole run down; fail-closed removes that path entirely."""
     refresh = import_refresh_module()
     monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
 
     real_compute = refresh.compute_winner_scores
     inline_calls: dict[str, int] = {}
 
-    def flaky_compute(winner, trigger, run_ts):
-        wid = str(winner["id"])
-        inline_calls[wid] = inline_calls.get(wid, 0) + 1
-        if wid == "winner-003":
-            raise RuntimeError("deterministic inline crash")
+    def counting_compute(winner, trigger, run_ts):
+        # If the parent EVER inline-recomputes a gap winner, this fires.
+        inline_calls[str(winner["id"])] = inline_calls.get(str(winner["id"]), 0) + 1
         return real_compute(winner, trigger, run_ts)
 
-    monkeypatch.setattr(refresh, "compute_winner_scores", flaky_compute)
-    # Pool dies on every future → ALL winners take the inline path (BrokenPoolExecutor.submit
-    # never calls the fn, so inline_calls counts ONLY the inline recompute attempts).
+    monkeypatch.setattr(refresh, "compute_winner_scores", counting_compute)
+    # Pool dies on every future → every winner is a gap → all error-deferred (no inline path).
     monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
 
     winners = synthetic_winners()
@@ -580,13 +612,11 @@ def test_inline_fallback_caps_at_one_retry_and_error_defers(monkeypatch):
 
     assert len(results) == len(winners)
     assert all(r is not None for r in results)  # no silent drop
-    # winner-003 raised inline → error-deferred (NOT propagated), feeds the alarm.
-    assert results[2]["error"] == "inline-fallback: deterministic inline crash"
-    # Exactly ONE inline attempt for the crashing winner — the cap (no retry storm).
-    assert inline_calls["winner-003"] == 1
-    # Siblings still compute: winner-001 clean, winner-002 is the clean compute-error path.
-    assert results[0].get("error") is None
-    assert results[1].get("error") == "fresh: synthetic failure"
+    # Every gap winner is error-deferred with the pool_broke marker (feeds the alarm).
+    for r in results:
+        assert r.get("error") and "pool_broke" in r["error"]
+    # ZERO inline recompute calls — the parent deferred every gap winner.
+    assert inline_calls == {}
 
 
 def test_bulk_worker_error_defers_per_winner_not_propagates():

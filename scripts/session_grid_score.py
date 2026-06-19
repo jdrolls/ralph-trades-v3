@@ -1157,9 +1157,12 @@ def _compute_chunk(winners: list, args, slippage_eta: float, executor, *, broke_
     """Compute one chunk's session verdicts in INPUT ORDER. executor=None -> serial (byte-identical
     to the pre-#613 single-process path). With an executor, submit across worker processes and place
     each result at its INPUT index (as_completed returns out of order). Mirrors
-    edge_validate._compute_all_winner_verdicts_with_executor (#544): a BrokenProcessPool NEVER drops
-    a winner — every unfilled slot is recomputed inline (ONE retry, then error-deferred — #614 fix 2).
-    The CI bootstrap uses a FIXED seed, so worker results are byte-identical to serial.
+    edge_validate._compute_all_winner_verdicts_with_executor (#544/#618): a BrokenProcessPool NEVER
+    drops a winner and is FAIL-CLOSED — completed pool results are kept and every unfilled slot is
+    ERROR-DEFERRED (``is_error_defer=True``), NEVER recomputed inline. A deterministic per-item native
+    crash/OOM that killed a worker would re-crash the parent (a native segfault is uncatchable by the
+    surrounding ``try/except``) and zero the run; deferred gaps re-score next cron and feed the alarm.
+    The CI bootstrap uses a FIXED seed, so completed worker results are byte-identical to serial.
 
     When a break is observed and ``broke_out`` is provided, ``True`` is appended to it so ``main()``
     can null the (dead) executor and route subsequent chunks down the clean serial path — one
@@ -1199,20 +1202,18 @@ def _compute_chunk(winners: list, args, slippage_eta: float, executor, *, broke_
     except BrokenProcessPool:
         pool_broke = True
 
+    # Fail-closed (#618): keep completed pool results; error-defer every unfilled slot.
+    # NEVER inline-recompute a gap winner — a deterministic worker-killing input would
+    # re-crash the parent and zero the run. Gap slots only exist when pool_broke is True.
     if pool_broke:
-        print("  🚨 WARNING: worker pool broke (BrokenProcessPool) — recomputing affected winners "
-              "inline; later chunks degrade to single-process", flush=True)
+        print("  🚨 WARNING: worker pool broke (BrokenProcessPool) — error-deferring affected "
+              "winners (fail-closed, #618); later chunks degrade to single-process", flush=True)
         if broke_out is not None:
             broke_out.append(True)
-    # No silent drop: any slot the pool did not fill is recomputed inline (ONE retry).
-    for i, w in enumerate(winners):
-        if results[i] is None:
-            try:
-                results[i] = compute_session_score(w, args, slippage_eta)
-            except Exception as e:
-                # ONE inline retry only: a deterministic native crash/OOM must NOT be allowed
-                # to propagate and take down the whole run — error-defer it (#614 fix 2).
-                results[i] = _compute_error_defer(w, f"inline-fallback: {e}")
+        for i, w in enumerate(winners):
+            if results[i] is None:
+                results[i] = _compute_error_defer(
+                    w, "pool_broke: gap item error-deferred (fail-closed, #618)")
     assert all(r is not None for r in results), "_compute_chunk: result gap"
     return results
 
