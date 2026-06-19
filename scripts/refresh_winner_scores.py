@@ -543,11 +543,13 @@ def compute_all_winner_scores(
         worker count or completion order;
       - a genuine per-winner compute crash in a worker is recorded as THAT winner's
         error and not retried;
-      - if the POOL breaks (segfault/OOM → BrokenProcessPool), the not-yet-computed
-        winners are recomputed INLINE. compute_winner_scores is pure + deterministic
-        (run_ts pinned), so the inline result is identical to the worker result —
-        no winner is silently dropped or mass-mislabeled as an error because one
-        sibling OOM'd.
+      - FAIL-CLOSED (#618): if the POOL breaks (segfault/OOM → BrokenProcessPool), the
+        completed worker results are KEPT and the not-yet-computed winners are
+        ERROR-DEFERRED in the parent — NEVER recomputed inline. A BrokenProcessPool can
+        be a deterministic per-winner native crash/OOM; recomputing that poison winner
+        inline in the parent would re-crash the parent (a native segfault is uncatchable
+        by the surrounding try/except) and zero the whole run. Deferred winners carry an
+        error (feeds the alarm) and re-score next run; no winner is silently dropped.
     """
     n = len(winners)
     if workers <= 1:
@@ -573,7 +575,11 @@ def compute_all_winner_scores(
     except BrokenProcessPool:
         pass  # fall through to inline recompute of anything unfinished
 
-    # No silent drop: any winner the pool did not finish is recomputed inline ONCE.
+    # Fail-closed (#618): keep completed worker results; error-defer every unfinished winner.
+    # NEVER inline-recompute a gap winner — a deterministic worker-killing input (native
+    # crash/OOM) would re-crash the parent and zero the whole run. The deferred winner carries
+    # an error (feeds the alarm) and re-scores next run. Gap slots only exist when the pool
+    # broke (a clean run fills every slot).
     #
     # #614 fix 1 (null the executor after a break so LATER CHUNKS take the serial path) is
     # N/A for this scorer: unlike edge_validate / execution_verify / session_grid_score —
@@ -584,14 +590,9 @@ def compute_all_winner_scores(
     # multi-chunk degrade to guard against — the `with` block already shuts the pool down once.
     for i, w in enumerate(winners):
         if results[i] is None:
-            try:
-                results[i] = compute_winner_scores(w, trigger, run_ts)
-            except Exception as e:
-                # Single inline attempt only (#614 fix 2): this is the ONLY inline recompute
-                # (the pool submission was the prior attempt). A deterministic native crash/OOM
-                # surfacing here must NOT propagate and take down the whole run — error-defer
-                # this winner (error-bearing result feeds the alarm) instead of re-raising.
-                results[i] = _worker_error_result(w, trigger, run_ts, f"inline-fallback: {e}")
+            results[i] = _worker_error_result(
+                w, trigger, run_ts,
+                "pool_broke: gap item error-deferred (fail-closed, #618)")
 
     assert all(r is not None for r in results), "compute_all_winner_scores: result gap"
     return results

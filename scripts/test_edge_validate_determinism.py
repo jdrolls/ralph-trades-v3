@@ -145,6 +145,38 @@ class BrokenPoolExecutor:
         future.set_exception(BrokenProcessPool("simulated worker death"))
         return future
 
+    def shutdown(self, *a, **k):
+        return None
+
+
+class SubmitPartialBreakExecutor:
+    """The first ``ok`` submits succeed (compute synchronously, real result), then submit()
+    raises BrokenProcessPool — a deterministic MID-CHUNK break. Used to prove #618 keeps the
+    completed pool results and error-defers the remaining gap (without inline recompute)."""
+    def __init__(self, ok):
+        self._ok = ok
+        self._n = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def submit(self, fn, *args):
+        if self._n >= self._ok:
+            raise BrokenProcessPool("partial worker death")
+        self._n += 1
+        future: Future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            future.set_exception(exc)
+        return future
+
+    def shutdown(self, *a, **k):
+        return None
+
 
 class FakeDb:
     def __init__(self, fail_commit_on: int | None = None) -> None:
@@ -403,18 +435,69 @@ def test_worker_exception_error_defers_one_winner(monkeypatch):
     assert by_id["winner-005"]["reason"] == "synthetic verdict 5"
 
 
-def test_broken_process_pool_falls_back_gap_free(monkeypatch):
+def test_broken_process_pool_error_defers_gap_fail_closed(monkeypatch):
+    """#618 fail-closed: on a pool break (every future raises BrokenProcessPool at result),
+    the unfilled gap winners are ERROR-DEFERRED in the parent — NEVER recomputed inline.
+    No winner dropped, no parent crash, and ZERO inline compute calls (a deterministic
+    worker-killing input must not be re-run in the parent)."""
     edge_validate = import_edge_validate_module()
-    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+    calls = {"n": 0}
 
-    winners = synthetic_winners()
-    sequential = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+    def counting_verdict(winner, args, slippage_eta):
+        calls["n"] += 1
+        return fake_winner_verdict(winner, args, slippage_eta)
+
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", counting_verdict)
     monkeypatch.setattr(edge_validate, "ProcessPoolExecutor", BrokenPoolExecutor)
+    winners = synthetic_winners()
     broken = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 4)
 
     assert len(broken) == len(winners)
     assert all(result is not None for result in broken)
-    assert broken == sequential
+    # Every gap winner is error-deferred (fail-closed), not recomputed.
+    for result in broken:
+        assert result["is_error_defer"] is True
+        assert "pool_broke" in result["reason"]
+    # BrokenPoolExecutor sets the future's exception without calling the fn, and the fix does
+    # NOT inline-recompute → compute_winner_verdict is never invoked. ZERO inline calls.
+    assert calls["n"] == 0
+
+
+def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
+    """#618: a MID-CHUNK break — the first `ok` winners come back from the pool (completed,
+    identical to serial), then the pool dies. The COMPLETED results are kept; the remaining
+    gap winners are error-deferred (NOT inline-recomputed). Proves 'keep completed pool
+    results' AND 'error-defer the gap' simultaneously, with zero extra inline compute."""
+    edge_validate = import_edge_validate_module()
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", fake_winner_verdict)
+    winners = synthetic_winners()
+    sequential = edge_validate.compute_all_winner_verdicts(winners, args(), 0.10, 1)
+
+    calls = {"n": 0}
+
+    def counting_verdict(winner, args, slippage_eta):
+        calls["n"] += 1
+        return fake_winner_verdict(winner, args, slippage_eta)
+
+    monkeypatch.setattr(edge_validate, "compute_winner_verdict", counting_verdict)
+    # Drive the helper directly with a partial executor so the completed/gap split is
+    # deterministic (submit-time break: the first `ok` submits succeed, then submit raises).
+    broken = edge_validate._compute_all_winner_verdicts_with_executor(
+        winners, args(), 0.10, SubmitPartialBreakExecutor(ok=2)
+    )
+
+    assert len(broken) == len(winners)
+    assert all(r is not None for r in broken)
+    # First 2 are real pool results, byte-identical to the serial verdicts.
+    assert broken[0] == sequential[0]
+    assert broken[1] == sequential[1]
+    # The remaining 3 are error-deferred gap items (fail-closed), not recomputed.
+    for result in broken[2:]:
+        assert result["is_error_defer"] is True
+        assert "pool_broke" in result["reason"]
+    # Only the 2 pool-submitted winners were computed; the 3 gap items were NOT recomputed
+    # inline (that would make calls == 5). Proves zero inline recompute.
+    assert calls["n"] == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -493,18 +576,21 @@ def test_main_nulls_executor_after_break_then_serial(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert out.count("worker pool broke") == 1, "per-chunk re-warn (#614 regression)"
     assert "degraded to serial" in out
-    # No winner dropped: inline recompute reproduces verdicts; all 3 chunks commit.
+    # No winner dropped: chunk 1's gap winners are error-deferred (and still persist), chunks
+    # 2-3 run serial — all 3 chunks commit (#618 fail-closed keeps the per-chunk commit cadence).
     assert db.commit_count == 3
 
 
-def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
-    """#614 fix 2: when the pool breaks AND the inline retry ALSO raises (a deterministic native
-    crash/OOM on that winner), the winner is error-deferred (is_error_defer=True), NOT propagated.
-    Exactly one inline retry — never a re-crash loop that takes down the whole run."""
+def test_pool_break_never_inline_recomputes(monkeypatch):
+    """#618 (Forge LOW): on a SUBMIT-time pool break (submit() raises BrokenProcessPool), every
+    gap winner is error-deferred (is_error_defer=True) — the parent makes ZERO inline compute
+    calls. A deterministic worker-killing input must never be re-run in the parent (a native
+    segfault would re-crash and zero the run)."""
     edge_validate = import_edge_validate_module()
     calls: dict = {}
 
     def boom_on_004(winner, args, slippage_eta):
+        # If the parent EVER inline-recomputes, this would fire (and historically re-crash).
         if winner["id"] == "winner-004":
             calls[winner["id"]] = calls.get(winner["id"], 0) + 1
             raise RuntimeError("deterministic native crash")
@@ -515,10 +601,11 @@ def test_inline_fallback_that_raises_is_error_deferred(monkeypatch):
     results = edge_validate.compute_all_winner_verdicts(synthetic_winners(), args(), 0.10, 4)
     by_id = {r["winner_id"]: r for r in results}
 
-    assert by_id["winner-004"]["is_error_defer"] is True
-    assert by_id["winner-004"]["edge_status"] == "discovered"
-    assert "inline-fallback:" in by_id["winner-004"]["reason"]
-    # ONE inline retry only.
-    assert calls["winner-004"] == 1
+    # Submit raises on the FIRST winner → every slot is a gap → all error-deferred.
     assert all(r is not None for r in results) and len(results) == 5
-    assert by_id["winner-001"]["reason"] == "synthetic verdict 1"
+    for r in results:
+        assert r["is_error_defer"] is True
+        assert "pool_broke" in r["reason"]
+    assert by_id["winner-004"]["edge_status"] == "discovered"
+    # ZERO inline compute calls — the poison winner-004 was deferred, never re-run.
+    assert calls.get("winner-004", 0) == 0
