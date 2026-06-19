@@ -500,3 +500,277 @@ def test_send_hard_telegram_alert_no_findings_returns_false():
         [], date(2026, 5, 19), transport=lambda *a, **kw: None
     )
     assert result is False
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Issue #581: session-long risk-gate soft-block demotes Category I → D_RISK_GATE
+# ────────────────────────────────────────────────────────────────────────
+
+
+def _record_with_softblock(softblock: dict | None, executed: int = 0):
+    """Build an expected_but_not_emitted-shaped record (fresh, non-bench,
+    BT signals exist, the engine emitted/executed nothing) with a #581
+    risk_gate_softblock summary attached."""
+    return {
+        "strategy_id": 278,
+        "is_bench": False,
+        "signals_emitted_today": 0,
+        "signals_executed_today": executed,
+        "backtest_signals_today": 3,
+        "matched": executed,
+        "emitted_but_not_executed": 0,
+        "expected_but_not_emitted": 3,
+        "suppression_gates_fired": {},
+        "top_gate": None,
+        "data_fresh": True,
+        "data_freshness": "fresh",
+        "data_fresh_reason": "ok",
+        "explainable": False,
+        "risk_gate_softblock": softblock,
+    }
+
+
+def test_render_signal_parity_demotes_session_covering_softblock():
+    """The seat-278 case (2026-06-11 audit): 0/3 executed, fresh bars, but the
+    journal shows a session-covering `max_drawdown_real_balance_unloaded`
+    soft-block. Must NOT raise Category I; must emit ONE I_DEMOTED_RISK_GATE
+    finding carrying the gate reason, plus an operator-facing demotion line."""
+    mod = load_post_market_audit_module()
+    rec = _record_with_softblock({
+        "reason": "max_drawdown_real_balance_unloaded",
+        "count": 76,
+        "persistent": True,
+        "span_secs": 21600.0,
+        "session_covering": True,
+    })
+    lines, findings = mod.render_signal_parity([rec])
+
+    # No Category I finding — it was demoted.
+    assert not any(
+        f["subkind"] == "expected_but_not_emitted" for f in findings
+    ), "session-covering risk-gate soft-block must NOT raise Category I"
+    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
+    assert len(demoted) == 1
+    assert demoted[0]["strategy_id"] == 278
+    assert demoted[0]["subkind"] == "demoted_to_risk_gate"
+    # The gate reason is attached (issue acceptance criterion).
+    assert demoted[0]["top_gate"] == "max_drawdown_real_balance_unloaded"
+    # Operator-facing demotion line present, naming D_RISK_GATE.
+    assert any("#581 demoted Category I" in ln and "D_RISK_GATE" in ln for ln in lines)
+
+
+def test_render_signal_parity_demotes_on_span_without_persistent():
+    """session_covering via SPAN (no one-shot escalation) still demotes —
+    a soft-block run spanning > RISK_GATE_SESSION_COVERAGE_SECONDS ate the
+    window even if the seat never reached the persistent escalation."""
+    mod = load_post_market_audit_module()
+    rec = _record_with_softblock({
+        "reason": "max_drawdown_real_balance_unloaded",
+        "count": 5,
+        "persistent": False,
+        "span_secs": 2400.0,  # 40 min > 1800s floor
+        "session_covering": True,
+    })
+    _lines, findings = mod.render_signal_parity([rec])
+    assert any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+    assert not any(f["subkind"] == "expected_but_not_emitted" for f in findings)
+
+
+def test_render_signal_parity_no_demote_when_seat_executed():
+    """Anti-mask: if the seat DID execute (executed > 0, far below backtest so
+    it is still a Category I candidate) the soft-block did NOT cover the
+    window — a real partial divergence must still raise Category I, never be
+    masked as D_RISK_GATE."""
+    mod = load_post_market_audit_module()
+    rec = _record_with_softblock(
+        {
+            "reason": "max_drawdown_real_balance_unloaded",
+            "count": 76,
+            "persistent": True,
+            "span_secs": 21600.0,
+            "session_covering": True,
+        },
+        executed=1,  # one fill reached the broker
+    )
+    # Widen BT so abs(8-1)=7 > tolerance → a genuine Category I candidate
+    # (not a #384 counter-artifact suppression), isolating the executed>0 path.
+    rec["backtest_signals_today"] = 8
+    rec["expected_but_not_emitted"] = 8
+    _lines, findings = mod.render_signal_parity([rec])
+    assert any(
+        f["subkind"] == "expected_but_not_emitted" for f in findings
+    ), "executed > 0 must NOT be demoted — partial divergence is real Category I"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_render_signal_parity_no_demote_transient_softblock():
+    """A transient soft-block (not session-covering) must NOT demote — only a
+    gate that ate the session dissolves into D_RISK_GATE. Guards against
+    masking a genuine feed/eval divergence behind a brief startup block."""
+    mod = load_post_market_audit_module()
+    rec = _record_with_softblock({
+        "reason": "max_drawdown_real_balance_unloaded",
+        "count": 1,
+        "persistent": False,
+        "span_secs": 0.0,
+        "session_covering": False,
+    })
+    _lines, findings = mod.render_signal_parity([rec])
+    assert any(
+        f["subkind"] == "expected_but_not_emitted" for f in findings
+    ), "transient (non-covering) soft-block must still raise Category I"
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_render_signal_parity_no_demote_without_softblock_field():
+    """Backward-compat: a record with no risk_gate_softblock (older callers /
+    no soft-block evidence) raises a real Category I finding, unchanged."""
+    mod = load_post_market_audit_module()
+    rec = _record_with_softblock(None)
+    del rec["risk_gate_softblock"]  # field entirely absent
+    _lines, findings = mod.render_signal_parity([rec])
+    assert any(f["subkind"] == "expected_but_not_emitted" for f in findings)
+
+
+def test_compute_signal_parity_attaches_risk_gate_softblock():
+    """compute_signal_parity must summarise per-strategy soft-block evidence
+    into the record. session_covering is SPAN-based (>= floor); the one-shot
+    `persistent` marker does NOT latch coverage on its own (Forge HIGH, #711) —
+    a persistent marker with a sub-floor span is NOT session_covering."""
+    mod = load_post_market_audit_module()
+
+    first = datetime(2026, 6, 11, 14, 30, 0)
+    last = datetime(2026, 6, 11, 15, 15, 0)  # 45 min span
+    log_info = {
+        "signal_emit_by_strategy": {278: 0, 279: 0, 280: 0, 281: 0},
+        "suppression_gates_by_strategy": {},
+        "risk_gate_softblock_by_strategy": {
+            278: {"max_drawdown_real_balance_unloaded": 76},
+            279: {"max_drawdown_real_balance_unloaded": 5},
+            280: {"max_drawdown_real_balance_unloaded": 1},
+            281: {"max_drawdown_real_balance_unloaded": 2},
+        },
+        # 278 + 281 hit the one-shot persistent escalation.
+        "risk_gate_softblock_persistent_strategy_ids": {278, 281},
+        "risk_gate_softblock_span_by_strategy": {
+            278: [first, last],                            # 45min span
+            279: [first, last],                            # 45min span
+            280: [first, first],                           # zero span
+            281: [first, datetime(2026, 6, 11, 14, 35, 0)],  # 5min span only
+        },
+    }
+    strats = [
+        _strategy_tuple(278), _strategy_tuple(279),
+        _strategy_tuple(280), _strategy_tuple(281),
+    ]
+    pos_map = {}
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=strats, pos_map=pos_map, log_info=log_info,
+            bench_strategy_ids=set(), target_date=date(2026, 6, 11),
+            run_backtests=True,
+            bt_entry_counts={278: 3, 279: 3, 280: 3, 281: 3},
+        )
+    by_sid = {r["strategy_id"]: r for r in records}
+    # 278 — persistent + 45min span → covering
+    assert by_sid[278]["risk_gate_softblock"]["persistent"] is True
+    assert by_sid[278]["risk_gate_softblock"]["session_covering"] is True
+    assert by_sid[278]["risk_gate_softblock"]["reason"] == "max_drawdown_real_balance_unloaded"
+    # 279 — span 45min > 30min floor → covering (not persistent)
+    assert by_sid[279]["risk_gate_softblock"]["persistent"] is False
+    assert by_sid[279]["risk_gate_softblock"]["session_covering"] is True
+    # 280 — single block, zero span, not persistent → NOT covering
+    assert by_sid[280]["risk_gate_softblock"]["session_covering"] is False
+    # 281 — persistent BUT only a 5min span → NOT covering. Proves the one-shot
+    # persistent marker cannot latch coverage without a corroborating span.
+    assert by_sid[281]["risk_gate_softblock"]["persistent"] is True
+    assert by_sid[281]["risk_gate_softblock"]["session_covering"] is False
+
+
+def test_route_demoted_risk_gate_dedupes_against_base_classification():
+    """#581 MEDIUM (Forge): a 0-trade seat is already in D_RISK_GATE from the
+    base classifier; routing the demoted finding must ENRICH that row, not add a
+    second (which would double-count D_RISK_GATE roll-ups)."""
+    mod = load_post_market_audit_module()
+    from collections import defaultdict
+
+    categories = defaultdict(list)
+    # Base classifier already placed seat 278 in D_RISK_GATE.
+    categories["D_RISK_GATE"].append({
+        "id": 278, "type": "orb", "instr": "ES.v.0", "account": "SimCT-Test",
+        "bt_count": 3, "live_count": 0, "live_pnl": 0.0, "rejections": 0,
+        "explanation": "no trades — max_positions or session gate",
+        "bt_entries": None, "live_trades": [],
+    })
+    finding = {
+        "kind": "I_DEMOTED_RISK_GATE", "strategy_id": 278,
+        "subkind": "demoted_to_risk_gate", "count": 3,
+        "top_gate": "max_drawdown_real_balance_unloaded",
+    }
+    mod.route_demoted_risk_gate(categories, _strategy_tuple(278), finding)
+
+    # Exactly ONE D_RISK_GATE row for seat 278 — no double-count.
+    rows = [r for r in categories["D_RISK_GATE"] if r["id"] == 278]
+    assert len(rows) == 1
+    # Enriched with the specific gate reason (#581 "name the gate" goal).
+    assert "max_drawdown_real_balance_unloaded" in rows[0]["explanation"]
+    assert "no trades" in rows[0]["explanation"]  # base note preserved
+
+
+def test_route_demoted_risk_gate_appends_when_absent():
+    """When the seat is NOT already in D_RISK_GATE, route appends a fresh row."""
+    mod = load_post_market_audit_module()
+    from collections import defaultdict
+
+    categories = defaultdict(list)
+    finding = {
+        "kind": "I_DEMOTED_RISK_GATE", "strategy_id": 300,
+        "subkind": "demoted_to_risk_gate", "count": 4,
+        "top_gate": "max_drawdown_real_balance_unloaded",
+    }
+    mod.route_demoted_risk_gate(categories, _strategy_tuple(300), finding)
+    rows = categories["D_RISK_GATE"]
+    assert len(rows) == 1
+    assert rows[0]["id"] == 300
+    assert "max_drawdown_real_balance_unloaded" in rows[0]["explanation"]
+
+
+_SOFTBLOCK_FIXTURE = """\
+2026-05-19 14:30:00,000 WARNING src.live.risk max_drawdown_real_balance_unloaded: strategy_id=278 effective_total=-100.00 max_drawdown=-2000 — real account balance not yet loaded; soft-blocking (NOT disabling) until it loads
+2026-05-19 14:40:00,000 WARNING src.live.risk max_drawdown_real_balance_unloaded: strategy_id=278 effective_total=-100.00 max_drawdown=-2000 — real account balance not yet loaded; soft-blocking (NOT disabling) until it loads
+2026-05-19 14:50:00,000 ERROR src.live.risk 🚨 max_drawdown_real_balance_unloaded_persistent: strategy_id=278 unmeasurable_for=1200s max_drawdown=-2000 — real balance never loaded; seat soft-blocked the whole gap. Check the balance-refresh pipeline.
+"""
+
+
+def test_parse_executor_logs_captures_risk_gate_softblock(monkeypatch):
+    """parse_executor_logs must capture per-strategy soft-block markers: count
+    the base warnings + the persistent escalation, record the persistent set,
+    and bound the first→last span. The persistent line CONTAINS the base
+    substring, so it must be matched first (not swallowed by the base branch)."""
+    mod = load_post_market_audit_module()
+
+    def _fake_run(*_a, **_kw):
+        class _R:
+            returncode = 0
+            stdout = _SOFTBLOCK_FIXTURE
+            stderr = ""
+        return _R()
+
+    # Drive the parser off the fixture regardless of host journalctl.
+    # `subprocess` is imported locally inside parse_executor_logs, so patch
+    # the real module's `run` (the local import binds the same module object).
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    # Bypass the MT-day line filter so the fixture lines are all considered.
+    monkeypatch.setattr(mod, "_line_within_mt_day", lambda *a, **kw: True)
+
+    patterns = mod.parse_executor_logs("2026-05-19", target_date=date(2026, 5, 19))
+
+    sb = patterns["risk_gate_softblock_by_strategy"]
+    # 2 base warnings + 1 persistent = 3 markers for strategy 278.
+    assert sb[278]["max_drawdown_real_balance_unloaded"] == 3
+    assert 278 in patterns["risk_gate_softblock_persistent_strategy_ids"]
+    span = patterns["risk_gate_softblock_span_by_strategy"][278]
+    # 14:30:00 → 14:50:00 = 1200s span.
+    assert (span[1] - span[0]).total_seconds() == 1200.0
