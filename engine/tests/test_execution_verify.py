@@ -1353,13 +1353,17 @@ def test_verify_seat_wires_coverage_and_unmatched_live_into_decide(monkeypatch, 
     monkeypatch.setattr(xv, "decide_execution_verdict", spy)
     xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
     a = captured["a"]
-    assert len(a) == 17, a
+    assert len(a) == 19, a
     # idx 12 coverage, 13 coverage_min, 14 unmatched_live, 15 unmatched_live_rate_max
     assert a[12] == 1.0                                  # matched/(matched+unmatched_bt)=1/1
     assert a[13] == xv.DEFAULT_COVERAGE_MIN
     assert a[14] == 0                                    # no unmatched live in this fixture
     assert a[15] == xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
     assert a[16] == xv.DEFAULT_MATCH_STALENESS_DAYS
+    # idx 17 matched_unscorable, 18 uncomputable_rate_max (#690) — a dropped/transposed arg would
+    # silently disable the unscorable-paired gate while every other test stays green.
+    assert a[17] == 0                                    # one clean computable pair, none unscorable
+    assert a[18] == xv.DEFAULT_UNCOMPUTABLE_RATE_MAX
 
 
 def test_verify_seat_total_regime_blackout_defers_is_error_defer(monkeypatch, real_pandas):
