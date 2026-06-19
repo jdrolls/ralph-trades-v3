@@ -87,6 +87,7 @@ class _Args:
     timing_tol_secs = xv.DEFAULT_TIMING_TOL_SECS
     coverage_min = xv.DEFAULT_COVERAGE_MIN
     unmatched_live_rate_max = xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
+    uncomputable_rate_max = xv.DEFAULT_UNCOMPUTABLE_RATE_MAX
     dry_run = False
 
 
@@ -882,6 +883,140 @@ def test_no_ground_truth_path_distinct_from_real_t0_quarantine():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Skip paired-uncomputable + unscorable-rate gate (issue #690 / #704 step 2)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# The old `any(uncomputable) -> defer` short-circuit stranded 35 bench seats: a seat whose
+# live session overlaps the nightly link-roundtrip -> exec-verify batch window always has
+# late-session single-leg round-trips at scoring time (the opposite leg links on the NEXT
+# night's run), so one transient uncomputable round-trip deferred a seat with 40+ computable
+# ones. The fix KEEPS uncomputable round-trips through pairing so an UNPAIRED one still feeds
+# unmatched_live (the #507 overtrading guard — Forge CRITICAL: a pre-pairing filter would erase
+# that signal). A PAIRED uncomputable round-trip is BT-sanctioned but unverifiable: accumulate_
+# window excludes it from the scored `matched` set (matched_unscorable) WITHOUT error-deferring,
+# and decide_execution_verdict DEFERS a seat whose paired trades are MOSTLY unscorable.
+
+
+def _uncomputable_pair(action="Buy", t_bt=0.0, t_live=0.0):
+    """A pair whose LIVE side is single-leg/uncomputable (entry XOR exit price None)."""
+    bt_trade, live_trade = _pair(action, action, 100.0, 101.0, None, None, t_bt=t_bt, t_live=t_live)
+    live_trade["uncomputable"] = True
+    return bt_trade, live_trade
+
+
+def test_accumulate_excludes_uncomputable_paired_from_matched_no_error_defer():
+    # A clean computable pair + a paired-but-uncomputable pair. The uncomputable one is EXCLUDED
+    # from `matched` (cannot tier-classify) and counted as matched_unscorable — NOT error-deferred
+    # (the old `tier == DEFER -> return error_defer` would have killed the whole seat here).
+    # min_matched=2 so the recent-N window spans BOTH pairs (needed=1 would select only the newest).
+    clean = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0)
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), [clean, _uncomputable_pair()], [100, 101])],
+        4, 0.25, 180, True, min_matched=2)
+    assert acc["error_defer"] is False, acc
+    assert acc["matched"] == 1
+    assert acc["matched_unscorable"] == 1
+    assert acc["t0"] == 0
+
+
+def test_accumulate_only_uncomputable_paired_counts_not_errors():
+    # A seat whose only paired round-trip is single-leg: matched=0 (defers downstream on
+    # min_matched), matched_unscorable=1, and NO error_defer (benign, not a systemic error).
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), [_uncomputable_pair()], [100, 101])],
+        4, 0.25, 180, True, min_matched=1)
+    assert acc["error_defer"] is False, acc
+    assert acc["matched"] == 0
+    assert acc["matched_unscorable"] == 1
+
+
+def test_unscorable_count_is_windowed_not_full_load():
+    # Forge HIGH regression: matched_unscorable must count only the SELECTED recent-N window, NOT
+    # the full load — else stale clean history dilutes a CURRENT linkage gap (numerator/denominator
+    # window mismatch). Pool (by live open epoch): 3 OLD uncomputable (t=1,2,3) + 1 recent
+    # computable (t=100) + 1 recent uncomputable (t=101). needed=2 -> window = 2 newest =
+    # {t=100 computable, t=101 uncomputable}. So matched_unscorable must be 1 (windowed), NOT 4.
+    old_u = [_uncomputable_pair(t_bt=i, t_live=i) for i in (1, 2, 3)]
+    recent_c = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=100, t_live=100)
+    recent_u = _uncomputable_pair(t_bt=101, t_live=101)
+    sess = _session(xv.date(2026, 1, 1), old_u + [recent_c, recent_u], [100, 101])
+    acc = xv.accumulate_window([sess], 4, 0.25, 180, True, min_matched=2)
+    assert acc["matched"] == 1, acc            # only the recent computable pair is in the window
+    assert acc["matched_unscorable"] == 1, acc  # only the recent uncomputable pair (NOT all 4)
+    assert acc["error_defer"] is False, acc
+
+
+def test_build_session_pairs_threads_uncomputable_flag_true():
+    # The single-leg flag must reach the pair's live_trade so accumulate_window can exclude it.
+    bt_entries = [{"time": 0.0, "action": "Buy"}]
+    bt_trades = [{"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0, "entry_time_s": 0.0}]
+    live_trades = [{"opened_at": 5.0, "action": "Buy", "size": 1,
+                    "entry_price": 100.2, "exit_price": None, "uncomputable": True}]
+    pairs = xv._build_session_pairs(bt_entries, bt_trades, live_trades, {0}, {0})
+    assert len(pairs) == 1
+    assert pairs[0]["live_trade"]["uncomputable"] is True
+
+
+def test_build_session_pairs_uncomputable_defaults_false():
+    bt_entries = [{"time": 0.0, "action": "Buy"}]
+    bt_trades = [{"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0, "entry_time_s": 0.0}]
+    live_trades = [{"opened_at": 5.0, "action": "Buy", "size": 1, "entry_price": 100.2, "exit_price": 101.2}]
+    pairs = xv._build_session_pairs(bt_entries, bt_trades, live_trades, {0}, {0})
+    assert pairs[0]["live_trade"]["uncomputable"] is False
+
+
+def _decide(matched, matched_unscorable, cap=0.50):
+    # t0=0, t1==matched (clean), regimes/sessions satisfied, no coverage/overtrading gate.
+    return xv.decide_execution_verdict(
+        0, matched, 0, matched, 1, 3, True, None,
+        1, 0.90, 1, 1, 1.0, 0.0, 0, 1.0, None,
+        matched_unscorable, cap)
+
+
+def test_decide_unscorable_rate_gate_defers_when_mostly_unscorable():
+    # 15 of 20 paired trades unscorable (rate 0.75 > 0.50): verdict on the scorable 5 would be a
+    # biased sample -> DEFER (verifying), never quarantine, never silently verify.
+    status, reason = _decide(matched=5, matched_unscorable=15)
+    assert status == "verifying", reason
+    assert "unscorable paired rate" in reason
+
+
+def test_decide_unscorable_rate_under_cap_verifies():
+    # 5 of 20 unscorable (rate 0.25 <= 0.50): not gated -> proceeds to the clean T1-rate verdict.
+    status, reason = _decide(matched=15, matched_unscorable=5)
+    assert status == "execution_verified", reason
+
+
+def test_decide_unscorable_rate_boundary_inclusive_passes():
+    # rate exactly == cap is NOT > cap -> proceeds (10 of 20 == 0.50).
+    status, reason = _decide(matched=10, matched_unscorable=10)
+    assert status == "execution_verified", reason
+
+
+def test_decide_unscorable_gate_denominator_is_paired_not_raw_load():
+    # Forge HIGH: the denominator is matched + matched_unscorable (the seat's PAIRED trades in the
+    # scored window), NOT a raw 90d load. matched_unscorable=0 -> rate 0 regardless of how many
+    # uncomputable round-trips were loaded but never paired (those are unmatched_live, handled by
+    # the #507 gate). So a clean seat with zero paired-unscorable never trips this gate.
+    status, reason = _decide(matched=20, matched_unscorable=0)
+    assert status == "execution_verified", reason
+
+
+def test_decide_real_t0_still_quarantines_over_unscorable_gate():
+    # A real per-trade T0 quarantines BEFORE the unscorable defer — "a T0 never rides through",
+    # even when paired-unscorable trades also exist.
+    status, reason = xv.decide_execution_verdict(
+        2, 5, 0, 7, 1, 3, True, None,
+        1, 0.90, 1, 1, 1.0, 0.0, 0, 1.0, None,
+        20, 0.50)
+    assert status == "quarantined", reason
+
+
+def test_default_uncomputable_rate_max_constant():
+    assert xv.DEFAULT_UNCOMPUTABLE_RATE_MAX == 0.50
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # Side-vocabulary normalization (issue #505)
 # ═══════════════════════════════════════════════════════════════════════════════
 #
@@ -1235,13 +1370,17 @@ def test_verify_seat_wires_coverage_and_unmatched_live_into_decide(monkeypatch, 
     monkeypatch.setattr(xv, "decide_execution_verdict", spy)
     xv.verify_seat(_computable_roundtrip_db(), _seat(contract_size=1), _ArgsDry(), slippage_eta=0.0)
     a = captured["a"]
-    assert len(a) == 17, a
+    assert len(a) == 19, a
     # idx 12 coverage, 13 coverage_min, 14 unmatched_live, 15 unmatched_live_rate_max
     assert a[12] == 1.0                                  # matched/(matched+unmatched_bt)=1/1
     assert a[13] == xv.DEFAULT_COVERAGE_MIN
     assert a[14] == 0                                    # no unmatched live in this fixture
     assert a[15] == xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
     assert a[16] == xv.DEFAULT_MATCH_STALENESS_DAYS
+    # idx 17 matched_unscorable, 18 uncomputable_rate_max (#690) — a dropped/transposed arg would
+    # silently disable the unscorable-paired gate while every other test stays green.
+    assert a[17] == 0                                    # one clean computable pair, none unscorable
+    assert a[18] == xv.DEFAULT_UNCOMPUTABLE_RATE_MAX
 
 
 def test_verify_seat_total_regime_blackout_defers_is_error_defer(monkeypatch, real_pandas):
