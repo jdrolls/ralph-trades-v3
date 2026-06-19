@@ -129,7 +129,7 @@ class BrokenPoolExecutor:
 
 class SubmitRaisesBrokenPoolExecutor:
     """submit-time break: submit() ITSELF raises BrokenProcessPool (a real dead pool rejects
-    new work at submit, not at result) — exercises the submit-loop `break` + full inline recompute."""
+    new work at submit, not at result) — exercises the submit-loop `break` + fail-closed gap defer (#618)."""
     def __init__(self, *a, **k):
         return None
 
@@ -142,7 +142,7 @@ class SubmitRaisesBrokenPoolExecutor:
 
 class PartialBreakExecutor:
     """The first `ok` submits succeed (synchronously), then submit() raises BrokenProcessPool —
-    a mid-chunk break: some slots filled from the pool, the rest reconciled by inline recompute."""
+    a mid-chunk break: some slots filled from the pool, the rest error-deferred (fail-closed, #618)."""
     def __init__(self, ok):
         self._ok = ok
         self._n = 0

@@ -413,7 +413,7 @@ def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
 
 class SubmitRaisesBrokenPoolExecutor:
     """A real dead pool rejects new work at SUBMIT (not at result). submit() raises
-    BrokenProcessPool, so the submit-loop breaks and the chunk is fully inline-recomputed."""
+    BrokenProcessPool, so the submit-loop breaks and every gap item is error-deferred (#618)."""
     def __init__(self, *a, **k):
         return None
 
