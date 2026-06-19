@@ -1,0 +1,327 @@
+"""Tests for issue #575: naked-bracket emergency response.
+
+When a CrossTrade bracket entry FILLS but the protective TP/SL never become
+trackable Working orders (`bracket_ids_not_found` — the gold seat-243 incident),
+the executor must page the operator IMMEDIATELY (collapse the ~12-min
+reconcile-detection gap) and, when ralph_auto_flatten_on_naked_bracket is on,
+emergency-flatten the naked position. The ambiguous case (the CT REST /orders
+query itself failed) pages but must NEVER auto-flatten a possibly-bracketed
+real position.
+
+Pollution-immune: builds a MagicMock stub and calls the unbound StrategyExecutor
+methods directly (mirrors tests/test_658_sl_reject_flatten.py). No real __init__,
+no shared-module mocking at import time.
+"""
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# Helper factories
+# ---------------------------------------------------------------------------
+
+def _make_strategy(broker_account_name="APEX2573690000056", strategy_type_id=7, sid=243):
+    s = MagicMock()
+    s.id = sid
+    s.broker_account_name = broker_account_name
+    s.strategy_type_id = strategy_type_id
+    s.live_instrument_id = "GC.v.0"
+    s.instrument_id = "GC"
+    s.winner_name = "donchian_breakout"
+    s.current_position = 1
+    s.follower_accounts = []
+    return s
+
+
+def _make_stub(flatten_return=True):
+    """Minimal StrategyExecutor stub for unit-testing the #575 response path."""
+    stub = MagicMock()
+    stub._strategy_names = {7: "donchian_breakout"}
+    stub._flatten_pending = set()
+    stub._naked_bracket_tasks = set()
+    stub._flatten_with_verify = AsyncMock(return_value=flatten_return)
+    stub._notify_naked_bracket = AsyncMock()
+    return stub
+
+
+def _fake_settings(auto_flatten=False, token="tok", chat="chat"):
+    return SimpleNamespace(
+        ralph_auto_flatten_on_naked_bracket=auto_flatten,
+        telegram_bot_token=token,
+        telegram_chat_id=chat,
+    )
+
+
+# ---------------------------------------------------------------------------
+# _naked_bracket_response — confirmed-naked path
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_confirmed_naked_flag_on_dispatches_flatten(caplog):
+    """confirmed_naked + flag ON → immediate page + flatten dispatched."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub(flatten_return=True)
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+            await StrategyExecutor._naked_bracket_response(
+                stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+            )
+
+    # Immediate page fired (DISPATCHING label).
+    stub._notify_naked_bracket.assert_awaited()
+    first_call = stub._notify_naked_bracket.await_args_list[0]
+    assert first_call.args[4] == "DISPATCHING"
+    # Flatten was dispatched once on the naked instrument.
+    stub._flatten_with_verify.assert_awaited_once_with(strategy, "GC.v.0")
+    assert any("naked_bracket_flatten_triggered" in r.message for r in caplog.records)
+    assert any("naked_bracket_flatten_success" in r.message for r in caplog.records)
+    # Pending cleared after.
+    assert strategy.id not in stub._flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_confirmed_naked_flag_off_alerts_only(caplog):
+    """confirmed_naked + flag OFF → page (DISABLED), NO flatten."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=False)):
+        await StrategyExecutor._naked_bracket_response(
+            stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+        )
+
+    stub._notify_naked_bracket.assert_awaited_once()
+    label = stub._notify_naked_bracket.await_args.args[4]
+    assert "DISABLED" in label
+    stub._flatten_with_verify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_path_never_flattens_even_with_flag_on():
+    """confirmed_naked=False (CT REST query failed) → page only, NEVER flatten."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        await StrategyExecutor._naked_bracket_response(
+            stub, strategy, "GC.v.0", "CT REST /orders query failed", confirmed_naked=False,
+        )
+
+    stub._notify_naked_bracket.assert_awaited_once()
+    label = stub._notify_naked_bracket.await_args.args[4]
+    assert "N/A" in label  # unconfirmed → never auto-flatten
+    stub._flatten_with_verify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_flatten_pending_guard_set_during_flatten():
+    """strategy.id is in _flatten_pending DURING flatten, cleared after."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    pending_states = []
+
+    async def fake_flatten(s, instr):
+        pending_states.append(strategy.id in stub._flatten_pending)
+        return True
+
+    stub = _make_stub()
+    stub._flatten_with_verify = fake_flatten
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        await StrategyExecutor._naked_bracket_response(
+            stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+        )
+
+    assert pending_states == [True]
+    assert strategy.id not in stub._flatten_pending
+
+
+@pytest.mark.asyncio
+async def test_flatten_failure_sends_second_escalation(caplog):
+    """flatten returns False → second page with FAILED label."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub(flatten_return=False)
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+            await StrategyExecutor._naked_bracket_response(
+                stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+            )
+
+    assert any("naked_bracket_flatten_failed" in r.message for r in caplog.records)
+    # Two pages: DISPATCHING, then FAILED.
+    assert stub._notify_naked_bracket.await_count == 2
+    assert "FAILED" in stub._notify_naked_bracket.await_args_list[1].args[4]
+
+
+@pytest.mark.asyncio
+async def test_flatten_exception_caught_and_escalated(caplog):
+    """flatten raises → caught (no propagation), pending cleared, FAILED page sent."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+    stub._flatten_with_verify = AsyncMock(side_effect=RuntimeError("CT lost"))
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        with caplog.at_level(logging.ERROR, logger="src.live.executor"):
+            await StrategyExecutor._naked_bracket_response(
+                stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+            )
+
+    assert any("naked_bracket_flatten_exception" in r.message for r in caplog.records)
+    assert strategy.id not in stub._flatten_pending
+    assert "FAILED" in stub._notify_naked_bracket.await_args_list[-1].args[4]
+
+
+@pytest.mark.asyncio
+async def test_initial_notify_failure_does_not_block_flatten(caplog):
+    """An immediate-page exception must not abort the subsequent flatten."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub(flatten_return=True)
+    # First notify raises, but flatten must still run.
+    stub._notify_naked_bracket = AsyncMock(side_effect=RuntimeError("Telegram down"))
+
+    with patch("src.config.get_settings", return_value=_fake_settings(auto_flatten=True)):
+        with caplog.at_level(logging.WARNING, logger="src.live.executor"):
+            await StrategyExecutor._naked_bracket_response(
+                stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+            )
+
+    assert any("naked_bracket_notify_failed" in r.message for r in caplog.records)
+    stub._flatten_with_verify.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# _handle_naked_bracket — scheduling
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_handle_schedules_task_with_strong_ref():
+    """_handle_naked_bracket schedules the response and strong-refs the task."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+    stub._naked_bracket_response = AsyncMock()
+
+    StrategyExecutor._handle_naked_bracket(
+        stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+    )
+    # A task was registered in the strong-ref set.
+    assert len(stub._naked_bracket_tasks) == 1
+    # Let the scheduled task run and self-remove via the done-callback.
+    import asyncio
+    await asyncio.sleep(0)
+    stub._naked_bracket_response.assert_awaited_once_with(
+        strategy, "GC.v.0", "no working orders", True,
+    )
+    assert len(stub._naked_bracket_tasks) == 0
+
+
+def test_handle_no_running_loop_does_not_raise(caplog):
+    """No running loop (sync context) → logs schedule-failed, never raises."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+
+    with caplog.at_level(logging.WARNING, logger="src.live.executor"):
+        # Called from a plain sync test (no running event loop) → create_task raises
+        # RuntimeError, which the helper catches.
+        StrategyExecutor._handle_naked_bracket(
+            stub, strategy, "GC.v.0", "no working orders", confirmed_naked=True,
+        )
+
+    assert any("naked_bracket_schedule_failed" in r.message for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# _notify_naked_bracket — suppression + guards
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_notify_suppressed_for_forward_test():
+    """SimRalph-* forward-test seats suppress the Telegram page."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy(broker_account_name="SimRalph-GC-1")
+    stub = _make_stub()
+
+    with patch("httpx.AsyncClient") as mock_client:
+        await StrategyExecutor._notify_naked_bracket(
+            stub, strategy, "GC.v.0", "no working orders",
+            confirmed_naked=True, flatten_label="DISPATCHING",
+        )
+    mock_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notify_missing_token_returns_early():
+    """Missing telegram token → no HTTP attempt."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+
+    with patch("src.config.get_settings", return_value=_fake_settings(token="")):
+        with patch("httpx.AsyncClient") as mock_client:
+            await StrategyExecutor._notify_naked_bracket(
+                stub, strategy, "GC.v.0", "no working orders",
+                confirmed_naked=True, flatten_label="DISPATCHING",
+            )
+    mock_client.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notify_confirmed_vs_unconfirmed_headline():
+    """Headline distinguishes confirmed-naked from unconfirmed-bracket."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _make_stub()
+    sent = {}
+
+    class _FakeResp:
+        pass
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def post(self, url, json=None):
+            sent["text"] = json["text"]
+            return _FakeResp()
+
+    with patch("src.config.get_settings", return_value=_fake_settings()):
+        with patch("httpx.AsyncClient", _FakeClient):
+            await StrategyExecutor._notify_naked_bracket(
+                stub, strategy, "GC.v.0", "no working orders",
+                confirmed_naked=True, flatten_label="DISPATCHING",
+            )
+            assert "Naked Position" in sent["text"]
+            await StrategyExecutor._notify_naked_bracket(
+                stub, strategy, "GC.v.0", "query failed",
+                confirmed_naked=False, flatten_label="N/A",
+            )
+            assert "Bracket Unconfirmed" in sent["text"]

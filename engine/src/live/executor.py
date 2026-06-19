@@ -1004,6 +1004,9 @@ class StrategyExecutor:
         # Issue #658: strong references to in-flight emergency flatten tasks so
         # asyncio.create_task results are not GC'd mid-execution.
         self._sl_reject_tasks: set["asyncio.Task[None]"] = set()
+        # #575: strong references to in-flight naked-bracket alert/flatten tasks
+        # (bracket filled but TP/SL never became Working orders). Same GC guard.
+        self._naked_bracket_tasks: set["asyncio.Task[None]"] = set()
         # #472: throttle (position id -> monotonic ts) + strong-ref task set for
         # the gold basis-drift boundary-survival alert fired from
         # _update_position_prices. Cooldown keeps a stuck position to ~1 alert/hr.
@@ -3277,6 +3280,164 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_sl_reject_flatten_alert_failed: %s", str(e))
+
+    def _handle_naked_bracket(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        reason: str,
+        confirmed_naked: bool,
+    ) -> None:
+        """#575: respond to a filled bracket entry whose protective TP/SL never
+        became trackable Working orders.
+
+        Two callers in `_try_save_bracket_order_ids`:
+          - confirmed_naked=True : CT REST poll SUCCEEDED but returned no matching
+            Working orders after the full retry window → the position is open with
+            no protective stop (the seat-243 incident). Page immediately, and
+            emergency-flatten when ``ralph_auto_flatten_on_naked_bracket`` is on.
+          - confirmed_naked=False: the CT REST /orders query itself FAILED, so we
+            cannot confirm the bracket state. Page for visibility, but never
+            auto-flatten an unconfirmable (possibly-bracketed) real position.
+
+        Runs from the async fill-booking path (a loop is running), but only
+        SCHEDULES the response as a background task — it must never block the
+        fast-poll booking loop (a flatten verify can take several seconds), and it
+        must never raise into the booking caller (the position is already booked).
+        Mirrors the #658 create_task + strong-ref-set pattern.
+        """
+        try:
+            _task = asyncio.create_task(
+                self._naked_bracket_response(strategy, instrument, reason, confirmed_naked)
+            )
+            self._naked_bracket_tasks.add(_task)
+            _task.add_done_callback(self._naked_bracket_tasks.discard)
+        except RuntimeError as e:
+            # No running loop (sync unit-test context / loop-policy edge). The
+            # CRITICAL/WARNING log at the call site is the durable record; the
+            # scheduled alert+flatten are best-effort and must not break booking.
+            log.warning(
+                "naked_bracket_schedule_failed: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+
+    async def _naked_bracket_response(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        reason: str,
+        confirmed_naked: bool,
+    ) -> None:
+        """#575: immediate page (always) + gated emergency flatten (confirmed-naked only)."""
+        from src.config import get_settings
+        settings = get_settings()
+        do_flatten = bool(
+            confirmed_naked and getattr(settings, "ralph_auto_flatten_on_naked_bracket", False)
+        )
+
+        if confirmed_naked:
+            flatten_label = "DISPATCHING" if do_flatten else "DISABLED — manual flatten required NOW"
+        else:
+            flatten_label = "N/A — bracket state unconfirmed, verify manually"
+
+        # 1. Immediate page — this is the core #575 win: collapse the ~12-min
+        #    reconcile-detection gap to seconds. Fired before the flatten so the
+        #    operator is paged even if the flatten verify takes several seconds.
+        try:
+            await self._notify_naked_bracket(
+                strategy, instrument, reason, confirmed_naked, flatten_label
+            )
+        except Exception as e:  # noqa: BLE001 — never let a notify failure abort the flatten
+            log.warning(
+                "naked_bracket_notify_failed: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+
+        if not do_flatten:
+            return
+
+        # 2. Emergency flatten the naked position. Guard concurrent
+        #    reconcile/session-sweep flattens on the same strategy, mirroring
+        #    #658's _sl_reject_emergency_flatten.
+        ok = False
+        self._flatten_pending.add(strategy.id)
+        try:
+            log.error(
+                "naked_bracket_flatten_triggered: strategy_id=%d instrument=%s reason=%s",
+                strategy.id, instrument, reason,
+            )
+            ok = await self._flatten_with_verify(strategy, instrument)
+            log.error(
+                "naked_bracket_flatten_%s: strategy_id=%d instrument=%s",
+                "success" if ok else "failed", strategy.id, instrument,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.error(
+                "naked_bracket_flatten_exception: strategy_id=%d instrument=%s error=%s",
+                strategy.id, instrument, str(e),
+            )
+        finally:
+            self._flatten_pending.discard(strategy.id)
+
+        # 3. Page again ONLY on flatten failure — a still-naked real position
+        #    needs a second escalation. Success is captured by the log above and
+        #    the initial DISPATCHING page.
+        if not ok:
+            try:
+                await self._notify_naked_bracket(
+                    strategy, instrument, reason, confirmed_naked,
+                    "FAILED — manual flatten required NOW",
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "naked_bracket_flatten_notify_failed: strategy_id=%d instrument=%s error=%s",
+                    strategy.id, instrument, str(e),
+                )
+
+    async def _notify_naked_bracket(
+        self,
+        strategy: LiveStrategy,
+        instrument: str,
+        reason: str,
+        confirmed_naked: bool,
+        flatten_label: str,
+    ) -> None:
+        """#575: Telegram page for a filled bracket whose protective orders never confirmed."""
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=naked_bracket strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        strategy_name = self._strategy_names.get(strategy.strategy_type_id, strategy.strategy_type_id)
+        headline = (
+            "Naked Position — No Protective Stop"
+            if confirmed_naked
+            else "Bracket Unconfirmed — Verify Position"
+        )
+        msg = (
+            f"\U0001f6a8 <b>Ralph {headline}</b>\n\n"
+            f"Strategy: {strategy_name} (id={strategy.id})\n"
+            f"Instrument: {instrument}\n"
+            f"Account: {strategy.broker_account_name}\n"
+            f"Detail: {reason}\n"
+            f"Auto-flatten: <b>{flatten_label}</b>\n\n"
+            "Bracket entry filled but TP/SL never became Working orders. "
+            "Confirm the position is flat/protected in NinjaTrader."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_naked_bracket_alert_failed: %s", str(e))
 
     async def _notify_basis_drift_boundary(
         self,
@@ -6673,6 +6834,17 @@ class StrategyExecutor:
                     "bracket_ids_not_found after 3 attempts: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
+                # #575: the entry filled (position is open) but we could not even
+                # QUERY the protective orders — ambiguous. The bracket MAY be
+                # working; we just cannot confirm. Escalate visibility with an
+                # immediate operator page, but do NOT auto-flatten (a transient CT
+                # REST glitch on a properly-bracketed real position must not be
+                # closed). confirmed_naked=False → alert-only.
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason=f"CT REST /orders query failed: {e}",
+                    confirmed_naked=False,
+                )
                 return
 
             # V4.1.25 (issue #141): CrossTrade order IDs are 32-char hex UUID strings,
@@ -6699,9 +6871,21 @@ class StrategyExecutor:
                 if attempt < 2:
                     await asyncio.sleep(0.5)
                     continue
-                log.warning(
-                    "bracket_ids_not_found after 3 attempts: strategy_id=%d — CT orders returned no matching Working orders",
+                log.critical(
+                    "bracket_ids_not_found after 3 attempts: strategy_id=%d — CT orders returned no matching Working orders (NAKED position — no protective TP/SL)",
                     strategy.id,
+                )
+                # #575: CONFIRMED naked condition — the entry filled and a
+                # live_positions row is open, but the CT REST /orders poll
+                # succeeded and returned NO matching Working orders after the full
+                # 3x500ms retry window. This is the exact failure mode that left
+                # gold seat 243 net -1 with no stop, discovered only 12 min later
+                # via reconcile. Page immediately, and emergency-flatten the naked
+                # position when ralph_auto_flatten_on_naked_bracket is enabled.
+                self._handle_naked_bracket(
+                    strategy, instrument,
+                    reason="CT REST returned no matching Working orders (bracket placed, never confirmed)",
+                    confirmed_naked=True,
                 )
                 return
 
