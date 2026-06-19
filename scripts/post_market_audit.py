@@ -636,6 +636,30 @@ def detect_direction_flips(bt_entries, live_trades, timing_tolerance_secs):
     return flips
 
 
+def _live_fill_matches_nearest_emit(live_time, live_action, emit_events, tolerance_secs):
+    """#694 — True iff the strategy's emit NEAREST in time to a live FILL has
+    the SAME action as that fill (executor faithfully executed the emitted
+    direction).
+
+    `emit_events` is a list of (utc_ts, action) from the signal_emit log. The
+    fill (`live_positions`, via `live_time`/`live_action`) and the emit log are
+    INDEPENDENT sources: the executor sends signal["action"] verbatim, so a
+    faithful execution produces a fill whose direction equals its producing
+    emit (the emit a few seconds earlier, hence the nearest one). A fill whose
+    direction differs from its nearest emit is a genuine executor-side flip.
+
+    Returns False when there is NO emit within tolerance — fidelity cannot be
+    confirmed, so the caller must fail loud (keep F_BUG).
+    """
+    lt = _ts_naive(live_time)
+    best_action, best_dt = None, None
+    for ts, action in emit_events:
+        dt = abs((_ts_naive(ts) - lt).total_seconds())
+        if dt <= tolerance_secs and (best_dt is None or dt < best_dt):
+            best_action, best_dt = action, dt
+    return best_action is not None and best_action == live_action
+
+
 def _strategy_id_of(strategy):
     """Extract the strategy ID from the strategy row (SQLAlchemy Row or tuple)."""
     if hasattr(strategy, "id"):
@@ -734,6 +758,40 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
             ]
             if not mid_session_flips:
                 return "B_DATA_SOURCE", f"Direction mismatch near session open ({len(flips)} flip(s))"
+            # Executor direction-fidelity gate (#694). F_BUG_DIRECTION_MISMATCH
+            # attributes a BT-vs-live direction flip to the EXECUTOR — but the
+            # executor executes the strategy's emitted signal VERBATIM; it never
+            # independently picks direction. A flip is an executor bug ONLY when
+            # the actual FILL direction (live_positions.quantity sign — an
+            # INDEPENDENT source from the emit log) differs from the strategy's
+            # nearest emitted direction. When every flipped fill matches its
+            # nearest emit (executor faithful), the BT-vs-live divergence is
+            # upstream signal/data drift (RTY.v.0 orb = the #366 41%-bar-drift
+            # class) → B_DATA_SOURCE_DRIFT. Fail LOUD — keep F_BUG — when
+            # log_info/emit data is absent, a flipped fill has NO nearby emit to
+            # validate against, or any fill's direction differs from its nearest
+            # emit (a real executor-side flip; the #700 masking-hole guard).
+            #
+            # NOTE: this compares the emit log vs the broker FILL — NOT
+            # signal_emit vs executing_signal, which both echo the same signal
+            # dict and so can never disagree (a vacuous self-comparison).
+            strategy_id = _strategy_id_of(strategy)
+            emit_events = []
+            if log_info is not None and strategy_id is not None:
+                emit_events = (
+                    log_info.get("signal_emit_events_by_strategy") or {}
+                ).get(strategy_id) or []
+            if emit_events and all(
+                _live_fill_matches_nearest_emit(
+                    f["live_time"], f["live_action"], emit_events, timing_tolerance_secs
+                )
+                for f in mid_session_flips
+            ):
+                return "B_DATA_SOURCE_DRIFT", (
+                    f"{len(mid_session_flips)} BT-vs-live direction flip(s) mid-session, but every "
+                    f"flipped live fill matched the strategy's nearest emitted direction (executor "
+                    f"faithful) — upstream signal/data drift, not an executor bug (#694)"
+                )
             return "F_BUG_DIRECTION_MISMATCH", f"{len(mid_session_flips)} direction mismatch(es) mid-session"
         return "B_DATA_SOURCE", f"BT={bt_count} Live={live_count} close (timing/skip drift)"
 
@@ -968,6 +1026,18 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # downstream gate refused them).
         "signal_emit_by_strategy": defaultdict(int),
         "suppression_gates_by_strategy": defaultdict(lambda: defaultdict(int)),
+        # Issue #694 — per-strategy signal_emit events as (utc_ts, action)
+        # tuples. The F_BUG_DIRECTION_MISMATCH branch correlates each flipped
+        # live FILL (live_positions.quantity sign — the ACTUAL executed
+        # direction) against the strategy's nearest emitted direction. The
+        # executor executes signal["action"] verbatim, so the fill direction
+        # equals the producing emit's direction iff the executor was faithful;
+        # a fill whose direction differs from its nearest emit is a genuine
+        # executor-side flip (real F_BUG). NOTE: this compares two INDEPENDENT
+        # sources (the emit log vs the broker fill) — NOT signal_emit vs
+        # executing_signal, which both echo the same signal dict and so can
+        # never disagree (a vacuous self-comparison; #694 cross-vendor catch).
+        "signal_emit_events_by_strategy": defaultdict(list),
         "_log_source_empty": False,
     }
 
@@ -1123,7 +1193,23 @@ def parse_executor_logs(ssh_date_str, target_date=None):
             elif "signal_emit:" in line:
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["signal_emit_by_strategy"][int(m.group(1))] += 1
+                    sid = int(m.group(1))
+                    patterns["signal_emit_by_strategy"][sid] += 1
+                    # #694 — record (utc_ts, action) so a flipped live fill can
+                    # be correlated against the strategy's emitted direction.
+                    am = re.search(r"action=(\w+)", line)
+                    tm = _LOG_TIMESTAMP_RE.match(line)
+                    if am and tm:
+                        try:
+                            ts = datetime.strptime(
+                                f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S"
+                            )
+                        except ValueError:
+                            ts = None
+                        if ts is not None:
+                            patterns["signal_emit_events_by_strategy"][sid].append(
+                                (ts, am.group(1))
+                            )
             # Issue #312 — per-strategy suppression-marker counts. Each gate
             # below intercepts a signal-shaped event between emission and
             # execution. When emitted > executed for a strategy, the gate
