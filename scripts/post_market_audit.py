@@ -1076,6 +1076,16 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         "risk_gate_softblock_by_strategy": defaultdict(lambda: defaultdict(int)),
         "risk_gate_softblock_persistent_strategy_ids": set(),
         "risk_gate_softblock_span_by_strategy": {},
+        # Issue #586 item 1 — per-strategy count of ACTIONABLE signals the
+        # executor discarded via the late-bucket stale-break (`late_bucket_skipped`
+        # marker, emitted from generate_signal). A base_tf bucket completing
+        # > max_age after its close (session-final bucket completable only at
+        # reopen, halts, sparse instruments) is intentionally not acted on — the
+        # backtester WOULD have taken that trade, so without this evidence the
+        # gap inflates `expected_but_not_emitted` and surfaces as a phantom
+        # Category I fidelity divergence. compute_signal_parity subtracts this
+        # count as an EXPECTED-MISS class.
+        "late_bucket_skip_by_strategy": defaultdict(int),
         "_log_source_empty": False,
     }
 
@@ -1192,6 +1202,24 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["dedup_skip_strategy_ids"].add(int(m.group(1)))
+            elif "late_bucket_skipped" in line:
+                # Issue #586 item 1 — a late-completing base_tf bucket whose
+                # actionable signals the executor intentionally discarded. Sum
+                # the per-line `skipped_signals=N` so compute_signal_parity can
+                # subtract them from expected_but_not_emitted (EXPECTED-MISS).
+                m = re.search(r"strategy_id=(\d+)", line)
+                sm = re.search(r"skipped_signals=(\d+)", line)
+                if m and sm:
+                    patterns["late_bucket_skip_by_strategy"][int(m.group(1))] += int(sm.group(1))
+                else:
+                    # A malformed marker (producer reword dropping a field) must
+                    # NOT silently no-op — the subtraction it feeds is money-path
+                    # (#586 review LOW). Surface it so a contract break is loud.
+                    print(
+                        f"late_bucket_skipped_parse_miss: unparseable marker "
+                        f"(missing strategy_id= or skipped_signals=): {line.strip()[:200]}",
+                        file=sys.stderr,
+                    )
             elif "ibkr_stale_bars_detected" in line:
                 patterns["ibkr_stale_bars_detected"] += 1
             elif "session_close_flattening" in line:
@@ -2067,6 +2095,13 @@ def compute_signal_parity(
         if log_info else set()
     )
     sb_spans = log_info.get("risk_gate_softblock_span_by_strategy", {}) if log_info else {}
+    # Issue #586 item 1 — per-strategy count of actionable signals the executor
+    # discarded as late-completing buckets (see parse_executor_logs). These are
+    # an EXPECTED-MISS class: the backtester would have taken the trade, but the
+    # live executor intentionally refused to chase an hour-old breakout at reopen
+    # prices. They are subtracted from expected_but_not_emitted so they don't
+    # surface as phantom Category I divergences.
+    late_skip_counts = log_info.get("late_bucket_skip_by_strategy", {}) if log_info else {}
 
     records: list[dict] = []
     for s in strats:
@@ -2076,6 +2111,7 @@ def compute_signal_parity(
         emitted = int(emit_counts.get(sid, 0))
         executed = len(pos_map.get(sid, []))
         backtest = bt_counts.get(sid) if run_backtests else None
+        late_bucket_skips = int(late_skip_counts.get(sid, 0))
 
         # max(...,0) defends against the rare case where a position was
         # opened from a stale signal carried across an executor restart
@@ -2083,8 +2119,16 @@ def compute_signal_parity(
         # `emitted_but_not_executed` is meaningless — clamp at zero and
         # let the explanation field carry the nuance.
         emitted_but_not_executed = max(emitted - executed, 0)
-        expected_but_not_emitted = (
+        # #586 item 1: the raw backtest-vs-emitted gap, BEFORE the expected-miss
+        # subtraction, kept for observability so the EXPECTED-MISS reduction is
+        # auditable (raw - late_bucket_skips = reported expected_but_not_emitted).
+        expected_but_not_emitted_raw = (
             max(backtest - emitted, 0) if isinstance(backtest, int) else 0
+        )
+        # Subtract late-bucket skips (clamped ≥ 0) — these would-be-but-never-
+        # emitted trades are explained by the executor's late-bucket fail-safe.
+        expected_but_not_emitted = max(
+            expected_but_not_emitted_raw - late_bucket_skips, 0
         )
 
         gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
@@ -2167,6 +2211,10 @@ def compute_signal_parity(
             "matched": executed,
             "emitted_but_not_executed": emitted_but_not_executed,
             "expected_but_not_emitted": expected_but_not_emitted,
+            # #586 item 1 — EXPECTED-MISS observability: the raw gap and the
+            # late-bucket subtraction that produced the reported value above.
+            "expected_but_not_emitted_raw": expected_but_not_emitted_raw,
+            "late_bucket_skips": late_bucket_skips,
             "suppression_gates_fired": gates,
             "top_gate": top_gate,
             "data_fresh": data_fresh,                  # legacy bool
@@ -2222,6 +2270,10 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         or r["signals_executed_today"] > 0
         or r["emitted_but_not_executed"] > 0
         or r["expected_but_not_emitted"] > 0
+        # #586 review MEDIUM: a row whose gap was fully explained by a
+        # late-bucket EXPECTED-MISS subtraction (adjusted gap 0) must still be
+        # visible, else the subtraction is un-auditable.
+        or r.get("late_bucket_skips", 0) > 0
     ]
     if interesting:
         lines.append(
@@ -2247,6 +2299,25 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             )
     else:
         lines.append("  (no non-bench strategies had signals or fills today)")
+
+    # #586 item 1 / review MEDIUM — surface the EXPECTED-MISS subtraction so it
+    # is auditable: raw gap, what was subtracted as a late-bucket discard, and
+    # the per-strategy breakdown. Without this the adjusted-to-0 rows would
+    # vanish and the subtraction would be invisible.
+    late_rows = [r for r in non_bench if r.get("late_bucket_skips", 0) > 0]
+    if late_rows:
+        total_late = sum(r["late_bucket_skips"] for r in late_rows)
+        total_raw = sum(r.get("expected_but_not_emitted_raw", r["expected_but_not_emitted"]) for r in late_rows)
+        lines.append(
+            f"  ℹ #586 late-bucket EXPECTED-MISS: subtracted {total_late} signal(s) "
+            f"from expect_gap across {len(late_rows)} strategy/strategies "
+            f"(raw expect_gap on those rows was {total_raw}). Per strategy: "
+            + ", ".join(
+                f"id={r['strategy_id']}(raw={r.get('expected_but_not_emitted_raw', r['expected_but_not_emitted'])}"
+                f"-late={r['late_bucket_skips']}→{r['expected_but_not_emitted']})"
+                for r in sorted(late_rows, key=lambda x: x["strategy_id"])
+            )
+        )
 
     # Tri-state freshness telemetry — operators MUST see how many
     # strategies couldn't be probed for freshness. 'unknown' means the
@@ -2471,6 +2542,13 @@ def write_signal_parity_jsonl(
                 "matched": r["matched"],
                 "emitted_but_not_executed": r["emitted_but_not_executed"],
                 "expected_but_not_emitted": r["expected_but_not_emitted"],
+                # #586 review MEDIUM — the EXPECTED-MISS subtraction must be
+                # auditable in the sidecar: the raw gap and how many signals were
+                # subtracted as late-bucket discards (raw - late = reported).
+                "expected_but_not_emitted_raw": r.get(
+                    "expected_but_not_emitted_raw", r["expected_but_not_emitted"]
+                ),
+                "late_bucket_skips": r.get("late_bucket_skips", 0),
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],
