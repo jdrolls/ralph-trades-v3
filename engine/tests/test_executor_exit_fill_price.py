@@ -29,10 +29,14 @@ so the change can only improve fidelity, never block a close.
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from datetime import datetime, timedelta, timezone
+
 from src.live.executor import (
     StrategyExecutor,
     _assemble_exit_fill_price,
+    _cluster_exit_fills,
     _exit_fill_qty,
+    _fill_nt_epoch,
 )
 
 
@@ -51,8 +55,8 @@ def _patched_db(fetchall_return):
     return cm
 
 
-def _row(price, quantity=None):
-    return SimpleNamespace(price=price, quantity=quantity)
+def _row(price, quantity=None, nt_time=None):
+    return SimpleNamespace(price=price, quantity=quantity, nt_time=nt_time)
 
 
 # ── _lookup_broker_exit_fill_price (DB method) ───────────────────────────────
@@ -89,6 +93,39 @@ def test_multi_lot_incomplete_set_defers():
     ex = _executor()
     # Only one of two lots present in nt_executions yet -> DEFER (0.0 -> passed price).
     with patch("src.live.executor.get_db", return_value=_patched_db([_row(100.0, 1)])):
+        out = ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", 2)
+    assert out == 0.0
+
+
+def test_neighbor_fill_excluded_by_proximity_gate():
+    ex = _executor()
+    # 2-lot exit fills as a burst (100.0, 102.0) just now; a same-account neighbor's
+    # closing-side fill (200.0) landed 1h earlier but inside the anchored window.
+    # The #508 proximity gate clusters to the burst -> sum 2 == leg -> weighted 101.0
+    # (without the gate, the 3-row sum 3 != 2 would DEFER, or a coincidental sum would
+    # corrupt). Rows are most-recent-first as the SQL returns them.
+    now = datetime.now(timezone.utc)
+    rows = [
+        _row(102.0, 1, now),
+        _row(100.0, 1, now - timedelta(seconds=2)),
+        _row(200.0, 1, now - timedelta(hours=1)),  # neighbor, far -> excluded
+    ]
+    with patch("src.live.executor.get_db", return_value=_patched_db(rows)):
+        out = ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", 2)
+    assert out == 101.0
+
+
+def test_staggered_exit_beyond_cluster_defers():
+    ex = _executor()
+    # A 2-lot exit whose two legs are >120s apart fails CLOSED (DEFER -> passed price):
+    # the older leg is dropped, sum 1 != 2 -> 0.0. Safe fidelity fallback, never a
+    # wrong-set average.
+    now = datetime.now(timezone.utc)
+    rows = [
+        _row(102.0, 1, now),
+        _row(100.0, 1, now - timedelta(seconds=200)),  # >120s -> excluded
+    ]
+    with patch("src.live.executor.get_db", return_value=_patched_db(rows)):
         out = ex._lookup_broker_exit_fill_price("SimCT-Apex3", "GC", 2)
     assert out == 0.0
 
@@ -152,6 +189,34 @@ def test_assemble_composing_fill_null_price_defers():
 def test_assemble_empty_and_nonpositive_leg():
     assert _assemble_exit_fill_price([], 2) == 0.0
     assert _assemble_exit_fill_price([_row(100.0, 1)], 0) == 0.0
+
+
+# ── _cluster_exit_fills / _fill_nt_epoch (pure proximity gate) ───────────────
+
+def test_cluster_keeps_burst_drops_far_neighbor():
+    now = datetime.now(timezone.utc)
+    burst1 = _row(102.0, 1, now)
+    burst2 = _row(100.0, 1, now - timedelta(seconds=5))
+    neighbor = _row(200.0, 1, now - timedelta(seconds=600))
+    kept = _cluster_exit_fills([burst1, burst2, neighbor], 120.0)
+    assert kept == [burst1, burst2]
+
+
+def test_cluster_no_timestamps_returns_unchanged():
+    # Back-compat: rows without nt_time -> no proximity filtering.
+    rows = [_row(100.0, 1), _row(101.0, 1)]
+    assert _cluster_exit_fills(rows, 120.0) == rows
+
+
+def test_cluster_empty_returns_empty():
+    assert _cluster_exit_fills([], 120.0) == []
+
+
+def test_fill_nt_epoch():
+    now = datetime.now(timezone.utc)
+    assert _fill_nt_epoch(_row(1.0, 1, now)) == now.timestamp()
+    assert _fill_nt_epoch(_row(1.0, 1, None)) is None
+    assert _fill_nt_epoch(SimpleNamespace(price=1.0)) is None  # no nt_time attr
 
 
 def test_exit_fill_qty_parsing():

@@ -483,6 +483,65 @@ _EXIT_FILL_ANCHOR_GRACE_S = 5.0
 # is already inside the grace floor. A wider window buys nothing legitimate.
 _ENTRY_FILL_ANCHOR_LOOKBACK_S = 15.0
 
+# #584 (Forge MED): tight ACCEPTANCE proximity window (seconds) for the exit-fill
+# set. The #577 candidacy window ([entry-anchor, now+30s]) spans the whole position
+# lifetime, so a DIFFERENT same-account/same-instrument strategy's closing-side fills
+# can fall inside it. Mirroring the #508 link-script ``MAX_LEG_DELTA_SECS`` (120s),
+# only fills within this window of the most-recent (just-happened) exit fill compose
+# the exit — split fills of one exit land within seconds of each other, while a
+# neighbor strategy's fill earlier in the lifetime sits far from the burst. 120s is
+# generous for any legitimate near-simultaneous bracket/market split fill while
+# excluding an entry-adjacent neighbor fill; an exit legitimately staggered beyond it
+# fails CLOSED (DEFER -> passed price), never booking a wrong-set weighted average.
+_EXIT_FILL_CLUSTER_SECS = 120.0
+
+
+def _fill_nt_epoch(row):
+    """Epoch seconds of an ``nt_executions`` row's ``nt_time``, or ``None`` when the
+    timestamp is absent or unparseable. Tz-aware and tz-naive timestamps both work
+    (production reads both the anchor and the rows from the same UTC column, so they
+    share a frame); ``None`` disables proximity filtering for that row."""
+    ts = getattr(row, "nt_time", None)
+    if ts is None:
+        return None
+    try:
+        return ts.timestamp()
+    except Exception:  # noqa: BLE001 — unknown timestamp shape -> treat as absent
+        return None
+
+
+def _cluster_exit_fills(rows, cluster_secs):
+    """Tight ACCEPTANCE proximity gate for the exit-fill set (#584, mirrors the #508
+    ``MAX_LEG_DELTA_SECS`` candidacy-vs-acceptance split).
+
+    ``rows``: closing-side ``nt_executions`` row-likes ordered most-recent-first.
+    ``cluster_secs``: keep only fills within this many seconds of the most-recent fill.
+
+    The SQL candidacy window is generous (the whole position lifetime); this is the
+    tight bound that keeps a same-account/same-instrument NEIGHBOR strategy's earlier
+    closing-side fills out of the set, so a coincidental neighbor sum cannot book a
+    weighted average over the WRONG fills. Fail-safe: when no row carries a usable
+    ``nt_time`` (pure-logic tests / pre-timestamp rows) the rows are returned unchanged
+    (back-compat — assembly + DEFER still applies); a row lacking a timestamp while
+    others have one is dropped (production rows all carry ``nt_time``); any error
+    returns the input unchanged so the caller's assembly + DEFER still governs."""
+    try:
+        if not rows:
+            return rows
+        anchor_e = _fill_nt_epoch(rows[0])  # rows ordered nt_time DESC -> most recent first
+        if anchor_e is None:
+            return rows  # no usable timestamp -> no proximity filtering (back-compat)
+        kept = []
+        for r in rows:
+            e = _fill_nt_epoch(r)
+            if e is None:
+                continue  # timestamped anchor but this row has none -> drop
+            if 0 <= anchor_e - e <= cluster_secs:
+                kept.append(r)
+        return kept
+    except Exception:  # noqa: BLE001 — proximity gate must never break the close path
+        return rows
+
 
 def _exit_fill_qty(row):
     """Best-effort positive int contract quantity of an ``nt_executions`` exit-fill
@@ -7854,8 +7913,12 @@ class StrategyExecutor:
                         "end_t": end_t,
                     },
                 ).fetchall()
-            # #584: book the quantity-weighted average across the composing fills
-            # (unambiguous-set rule), or 0.0 to DEFER to the caller's passed price.
+            # #584: tighten the generous candidacy window to the just-happened exit
+            # burst (#508 acceptance-proximity gate) so a same-account neighbor's
+            # earlier closing-side fills cannot enter the set, then book the
+            # quantity-weighted average across the composing fills (unambiguous-set
+            # rule), or 0.0 to DEFER to the caller's passed price.
+            rows = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
             return _assemble_exit_fill_price(rows, abs(int(position_qty)))
         except Exception as e:  # noqa: BLE001 - must never break close handling
             log.debug(
