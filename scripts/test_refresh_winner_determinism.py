@@ -359,12 +359,49 @@ def test_pool_break_error_defers_gap_fail_closed(monkeypatch):
     broken = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
     assert len(broken) == len(winners)
     assert all(r is not None for r in broken)
-    # Every gap winner is error-deferred with the pool_broke marker (feeds the systemic alarm).
+    # Every gap winner is error-deferred with the pool_broke marker AND is_error_defer=True
+    # (the systemic-infra flag main() counts for the ERROR_DEFER_ALARM_FRACTION alarm — #618).
     for r in broken:
         assert r.get("error") and "pool_broke" in r["error"]
+        assert r.get("is_error_defer") is True
     # ZERO inline recompute: BrokenPoolExecutor sets the future's exception without calling the
     # fn, and the fix defers gaps instead of recomputing → no backtest ran in the parent.
     assert calls["n"] == 0
+
+
+def test_systemic_break_alarm_threshold():
+    """#618 consumer side: _systemic_break_alarm fires ONLY when the systemic error-defer
+    fraction STRICTLY exceeds ERROR_DEFER_ALARM_FRACTION — so a fork-pool mass-defer pages
+    instead of exiting green, while a couple of benign infra blips stay quiet. (Forge HIGH
+    fix: the producer marks is_error_defer; this is the consumer alarm the comments promised.)"""
+    refresh = import_refresh_module()
+    f = refresh.ERROR_DEFER_ALARM_FRACTION
+    assert f == 0.25
+    # Below / at threshold → no alarm (strict >, matches the sibling scorers).
+    assert refresh._systemic_break_alarm(0, 10) is None
+    assert refresh._systemic_break_alarm(2, 10) is None          # 0.20
+    assert refresh._systemic_break_alarm(25, 100) is None        # exactly 0.25, not > 0.25
+    assert refresh._systemic_break_alarm(0, 0) is None           # no winners → no divide-by-zero
+    # Above threshold → greppable ALARM line that names the systemic break and distrust.
+    msg = refresh._systemic_break_alarm(3, 10)                   # 0.30 > 0.25
+    assert msg is not None
+    assert "ALARM: systemic" in msg and "do NOT trust" in msg
+    assert refresh._systemic_break_alarm(10, 10) is not None     # total mass-defer
+
+
+def test_pool_break_trips_the_systemic_alarm_end_to_end(monkeypatch):
+    """#618 producer→consumer contract: a full fork-pool break error-defers every winner
+    (is_error_defer=True), so the systemic count == total and the alarm MUST fire. Locks that
+    a pool break can never exit green (the exact Forge HIGH fail-open)."""
+    refresh = import_refresh_module()
+    monkeypatch.setattr(refresh, "run_backtest_on_window", fake_run_backtest_on_window)
+    monkeypatch.setattr(refresh, "ProcessPoolExecutor", BrokenPoolExecutor)
+    winners = synthetic_winners()
+    broken = refresh.compute_all_winner_scores(winners, "manual", RUN_TS, workers=4)
+    # main() counts is_error_defer results as systemic defers (the persist-loop logic).
+    systemic_defers = sum(1 for r in broken if r.get("is_error_defer"))
+    assert systemic_defers == len(winners)                       # every winner deferred
+    assert refresh._systemic_break_alarm(systemic_defers, len(winners)) is not None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
