@@ -465,17 +465,34 @@ def count_unmatched_bt_inside_live_envelope(bt_entries, live_trades, timing_tole
 
 
 def count_compound_coincident_unmapped(bt_entries, live_trades, timing_tolerance_secs):
-    """Unmapped BT entries that have an unmapped LIVE trade within tolerance (#308 H-2).
+    """Unmapped BT entries that have a SAME-ACTION unmapped LIVE trade within tolerance (#308 H-2).
 
     A missed BT signal that coincides in time with an unmapped (extra) live
-    trade is COMPOUND badness — the executor missed the real signal AND emitted
-    an extra at nearly the same time. That is an executor bug regardless of
-    action direction (the H-2 same-action case that mutual-nearest mapping is
-    built to surface, plus the opposite-action flip case). An unmapped BT with
-    NO coincident unmapped live is an ISOLATED entry — bar-drift when it lands
-    inside the live envelope (#457).
+    trade of the SAME direction is COMPOUND badness — the executor missed the
+    real signal AND emitted a same-direction extra at nearly the same time (the
+    H-2 case mutual-nearest mapping is built to surface, e.g. greedy hiding
+    A→X when X's true match is a later B). That is a genuine executor-bug
+    signature.
 
-    Returns the count of unmapped BT entries with >= 1 coincident unmapped live.
+    Action-direction guard (#691/#692/#693, 2026-06-18): an OPPOSITE-action
+    near-coincidence is NOT counted. `_map_bt_to_live` already refuses to pair a
+    Buy with a Sell, so opposite-action entries land in the unmapped sets *by
+    design*; re-counting them here as "compound" double-penalizes a direction
+    divergence. On an over-firing drift strategy (trend_mtf ES.v.0: razor-edge
+    1m EMA crossover + 15m HTF filter, confirmed IBKR-vs-parquet drift in
+    #301/#309) a late-session EMA whipsaw produces exactly this shape — BT
+    Buy@19:32 vs live Sell@19:34 (≈125s apart) — which #687's 180s window cap
+    did not catch because the pair is within 180s. An opposite-action coincidence
+    is a DIRECTION divergence (owned by `detect_direction_flips` /
+    F_BUG_DIRECTION_MISMATCH, which carries its own session-open exemption), not
+    a missed-signal + same-direction-extra double-fire. The compound signature
+    therefore inherits the mapper's action-direction guard: same action only.
+
+    An unmapped BT with NO coincident same-action unmapped live is an ISOLATED
+    entry — bar-drift when it lands inside the live envelope (#457).
+
+    Returns the count of unmapped BT entries with >= 1 coincident SAME-ACTION
+    unmapped live.
     """
     _, _, unmapped_bt, unmapped_live = _map_bt_to_live(
         bt_entries, live_trades, timing_tolerance_secs
@@ -487,7 +504,12 @@ def count_compound_coincident_unmapped(bt_entries, live_trades, timing_tolerance
     count = 0
     for i in unmapped_bt:
         bt_ts = _ts_naive(entries[i]["time"])
+        bt_action = entries[i].get("action")
         for j in unmapped_live:
+            # Action-direction guard — mirror _map_bt_to_live: an opposite-action
+            # near-coincidence is a direction whipsaw (drift), not a compound bug.
+            if live_trades[j].get("action") != bt_action:
+                continue
             if abs((bt_ts - live_ts[j]).total_seconds()) <= timing_tolerance_secs:
                 count += 1
                 break

@@ -441,6 +441,91 @@ def test_count_compound_coincident_unmapped_distinguishes_isolated_from_compound
     assert audit.count_compound_coincident_unmapped(bt, live, 180) == 1
 
 
+# ────────────────────────────────────────────────────────────────────────
+# #691/#692/#693 — opposite-action compound coincidence is a DRIFT whipsaw,
+# not a compound executor bug.
+# ────────────────────────────────────────────────────────────────────────
+#
+# trend_mtf ES.v.0 (razor-edge 1m EMA crossover + 15m HTF filter, confirmed
+# IBKR-vs-parquet data drift in #301/#309) whipsaws near a late-session chop.
+# On 2026-06-18 seats 210/220/311 each showed BT Buy@19:32 unmapped and a live
+# Sell@19:34 extra unmapped — an OPPOSITE-action pair ≈125s apart. #687 capped
+# the compound window at 180s but the pair is within 180s, so it still tripped
+# F_BUG_EXTRA_TRADES. `_map_bt_to_live` already refuses to pair Buy↔Sell, so
+# the compound counter must inherit that same action guard: opposite-action
+# coincidence is a direction divergence (owned by detect_direction_flips), not
+# a missed-signal + same-direction-extra double-fire.
+
+
+def test_opposite_action_compound_is_not_counted():
+    """Helper unit — an opposite-action unmapped BT↔live coincidence is NOT compound."""
+    audit = load_post_market_audit_module()
+    # BT Buy@19:32 unmapped, live Sell@19:34 unmapped extra, 122s apart, OPPOSITE action.
+    bt = [
+        {"time": _utc(2026, 6, 18, 19, 28), "action": "Sell"},
+        {"time": _utc(2026, 6, 18, 19, 32), "action": "Buy"},   # no same-action live near → unmapped
+    ]
+    live = [
+        {"opened_at": _utc(2026, 6, 18, 19, 29, 20), "action": "Sell", "pnl": 200.0, "duration_secs": 60},  # maps BT Sell@19:28
+        {"opened_at": _utc(2026, 6, 18, 19, 34, 5),  "action": "Sell", "pnl": -487.5, "duration_secs": 60}, # EXTRA, opposite of BT Buy@19:32
+    ]
+    # Pre-fix this returned 1 (opposite-action coincidence counted); post-fix it is 0.
+    assert audit.count_compound_coincident_unmapped(bt, live, 180) == 0
+    # (Same-action compound still counts — covered by the H-2 competitor shape in
+    # test_count_compound_coincident_unmapped_distinguishes_isolated_from_compound;
+    # a bare same-action pair within tolerance maps cleanly and is never compound.)
+
+
+# Real 2026-06-18 Strategy 210 shape (full BT=8 / live=11, base_tf=15m), pulled
+# from the live journal + live_positions + the real generate_signals_for_strategy
+# backtest. The ONLY compound pair is the opposite-action BT Buy@19:32 ↔ live
+# Sell@19:34 whipsaw; extras are distributed (no cluster) and both unmapped BT
+# (14:32, 19:32) sit inside the live envelope → must be B_DATA_SOURCE_DRIFT.
+_S210_0618_BT = [
+    {"time": _utc(2026, 6, 18, 14, 7),  "action": "Sell"},
+    {"time": _utc(2026, 6, 18, 14, 16), "action": "Sell"},
+    {"time": _utc(2026, 6, 18, 14, 32), "action": "Buy"},   # unmapped, inside envelope (drift)
+    {"time": _utc(2026, 6, 18, 16, 54), "action": "Buy"},
+    {"time": _utc(2026, 6, 18, 17, 39), "action": "Buy"},
+    {"time": _utc(2026, 6, 18, 18, 49), "action": "Sell"},
+    {"time": _utc(2026, 6, 18, 19, 28), "action": "Sell"},
+    {"time": _utc(2026, 6, 18, 19, 32), "action": "Buy"},   # unmapped; opposite-action whipsaw vs live Sell@19:34
+]
+_S210_0618_LIVE = [
+    {"opened_at": _utc(2026, 6, 18, 13, 37, 13), "action": "Buy",  "pnl": 200.0,  "duration_secs": 600},  # session-open extra
+    {"opened_at": _utc(2026, 6, 18, 14, 8,  13), "action": "Sell", "pnl": 200.0,  "duration_secs": 500},
+    {"opened_at": _utc(2026, 6, 18, 14, 17, 34), "action": "Sell", "pnl": -487.5, "duration_secs": 1200},
+    {"opened_at": _utc(2026, 6, 18, 14, 37, 12), "action": "Sell", "pnl": -487.5, "duration_secs": 1200},
+    {"opened_at": _utc(2026, 6, 18, 15, 17, 17), "action": "Buy",  "pnl": -487.5, "duration_secs": 2000},
+    {"opened_at": _utc(2026, 6, 18, 15, 54, 15), "action": "Sell", "pnl": -487.5, "duration_secs": 3600},
+    {"opened_at": _utc(2026, 6, 18, 16, 55, 15), "action": "Buy",  "pnl": 200.0,  "duration_secs": 2700},
+    {"opened_at": _utc(2026, 6, 18, 17, 40, 5),  "action": "Buy",  "pnl": -487.5, "duration_secs": 4000},
+    {"opened_at": _utc(2026, 6, 18, 18, 50, 20), "action": "Sell", "pnl": 200.0,  "duration_secs": 2300},
+    {"opened_at": _utc(2026, 6, 18, 19, 29, 20), "action": "Sell", "pnl": 200.0,  "duration_secs": 280},
+    {"opened_at": _utc(2026, 6, 18, 19, 34, 5),  "action": "Sell", "pnl": -487.5, "duration_secs": 200},  # opposite-action whipsaw extra
+]
+
+
+def test_strategy_210_0618_opposite_action_whipsaw_is_drift():
+    """#691 — the real 2026-06-18 S210 shape must be B_DATA_SOURCE_DRIFT, not F_BUG.
+
+    base_tf=15m → tf_minutes=15. Only compound pair is opposite-action
+    (BT Buy@19:32 ↔ live Sell@19:34); post-fix it is not counted, no extras are
+    clustered, and no unmapped BT is outside the live envelope → drift.
+    """
+    audit = load_post_market_audit_module()
+    log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(210),
+        _S210_0618_BT,
+        _S210_0618_LIVE,
+        [],
+        15,  # base_tf=15m
+        log_info,
+    )
+    assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
+
+
 def test_cluster_straddles_bar_boundary_is_detected():
     """#457 F-1 — a same-bar re-entry burst that STRADDLES a bar boundary must
     still register as a cluster. The prior floor(ts/bar_seconds) bucketing split
@@ -958,11 +1043,15 @@ _S210_LIVE_TRADES = [
 def test_s210_15m_drift_not_compound_f_bug():
     """#683 real-data regression — S210 15m base_tf must classify as DRIFT."""
     audit = load_post_market_audit_module()
-    # Pre-cap density evidence: the 45-min mapping window finds 2 compounds…
+    # Pre-cap density evidence: at the 45-min mapping window the action-guarded
+    # compound counter finds 1 coincidence — the SAME-action 16:17 Buy ↔ live
+    # 16:20 Buy (208s). The 13:45 Sell ↔ live Buy density coincidence is now
+    # excluded as an OPPOSITE-action whipsaw (#691 action-direction guard), so
+    # this is 1 rather than the pre-guard 2.
     assert audit.count_compound_coincident_unmapped(
         _S210_BT_ENTRIES, _S210_LIVE_TRADES, 15 * 60 * 3
-    ) == 2
-    # …the absolute 180s window collapses both (804s and 208s gaps).
+    ) == 1
+    # …the absolute 180s window collapses it (the 208s same-action gap is > 180s).
     assert audit.count_compound_coincident_unmapped(
         _S210_BT_ENTRIES, _S210_LIVE_TRADES, 180
     ) == 0
