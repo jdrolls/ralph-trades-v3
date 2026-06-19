@@ -953,6 +953,29 @@ def _mt_business_day_utc_range(target_date) -> tuple[datetime, datetime]:
 _LOG_TIMESTAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})")
 
 
+def _record_softblock_span(patterns: dict, sid: int, line: str) -> None:
+    """Update the [first_ts, last_ts] datetime span of a strategy's risk-gate
+    soft-block run (#581). The unloaded-balance warning is throttled ~1/5min in
+    risk.py, so the span between the first and last marker measures how much of
+    the session the soft-block covered. Lines without a parseable timestamp are
+    ignored (they cannot bound the span)."""
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    span = patterns["risk_gate_softblock_span_by_strategy"].get(sid)
+    if span is None:
+        patterns["risk_gate_softblock_span_by_strategy"][sid] = [ts, ts]
+    else:
+        if ts < span[0]:
+            span[0] = ts
+        if ts > span[1]:
+            span[1] = ts
+
+
 def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bool:
     """Return True iff the UTC-stamped log line falls inside the MT-day
     [utc_start, utc_end] window. Lines that don't begin with a parseable
@@ -1038,6 +1061,21 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # executing_signal, which both echo the same signal dict and so can
         # never disagree (a vacuous self-comparison; #694 cross-vendor catch).
         "signal_emit_events_by_strategy": defaultdict(list),
+        # Issue #581 — per-strategy risk-gate SOFT-BLOCK capture. The
+        # unloaded-balance gate (risk.py `max_drawdown_real_balance_unloaded`)
+        # refuses entries WITHOUT disabling the seat. When it covers the session
+        # a seat shows 0 fills + backtest signals and was mis-classified
+        # Category I ("feed gap / strategy-eval drift"). These per-strategy
+        # markers let the signal-parity demote that to D_RISK_GATE — same
+        # dissolution #565 applied for the 2026-06-10 audit (#576 ask 4).
+        #   - by_strategy[sid][reason] -> count of soft-block markers
+        #   - persistent_strategy_ids   -> seats that hit the one-shot
+        #       `_persistent` escalation (risk.py: ≥15min unmeasurable = the
+        #       balance feed never loaded → soft-blocked the whole gap)
+        #   - span_by_strategy[sid]     -> [first_ts, last_ts] of the run
+        "risk_gate_softblock_by_strategy": defaultdict(lambda: defaultdict(int)),
+        "risk_gate_softblock_persistent_strategy_ids": set(),
+        "risk_gate_softblock_span_by_strategy": {},
         "_log_source_empty": False,
     }
 
@@ -1172,6 +1210,23 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["emergency_disabled_strategy_ids"].add(int(m.group(1)))
+            # Issue #581 — risk-gate SOFT-BLOCK (unloaded real balance). The
+            # `_persistent` escalation line CONTAINS the base marker substring,
+            # so it MUST be matched FIRST, else the base branch swallows it and
+            # the persistent (session-covering) signal is lost.
+            elif "max_drawdown_real_balance_unloaded_persistent" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    patterns["risk_gate_softblock_persistent_strategy_ids"].add(sid)
+                    patterns["risk_gate_softblock_by_strategy"][sid]["max_drawdown_real_balance_unloaded"] += 1
+                    _record_softblock_span(patterns, sid, line)
+            elif "max_drawdown_real_balance_unloaded" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    sid = int(m.group(1))
+                    patterns["risk_gate_softblock_by_strategy"][sid]["max_drawdown_real_balance_unloaded"] += 1
+                    _record_softblock_span(patterns, sid, line)
             elif "ct_fill_assumed" in line:
                 patterns["ct_fill_assumed"] += 1
             elif "ct_fill_discarded" in line:
@@ -1895,6 +1950,15 @@ EXPLAINABLE_GATES = frozenset({
 # the emission counter NOR the broker fills account for them.
 EXPECTED_NOT_EMITTED_EXEC_DRIFT_TOLERANCE = 2
 
+# Issue #581 — a risk-gate soft-block is treated as "covering the session" (and
+# so demotes a would-be Category I finding to D_RISK_GATE) when the seat hit the
+# one-shot `_persistent` escalation (risk.py: ≥15min unmeasurable) OR the span
+# between its first and last soft-block marker is at least this many seconds.
+# 30 min is a conservative floor — well beyond a transient startup-window block
+# (a single throttled warning) but comfortably inside any real session-eating
+# gate, so a brief block can never mask a genuine feed/eval divergence.
+RISK_GATE_SESSION_COVERAGE_SECONDS = 1800
+
 
 
 def _is_data_fresh_for_strategy(strategy_tuple, target_date) -> tuple[str, str]:
@@ -1981,6 +2045,9 @@ def compute_signal_parity(
       - data_fresh_reason
       - explainable                (True iff every suppressed signal maps
                                     to an EXPLAINABLE_GATES marker hit)
+      - risk_gate_softblock        (#581 — {reason, count, persistent,
+                                    span_secs, session_covering}; drives the
+                                    Category I → D_RISK_GATE demotion)
 
     Loud-on-empty: every numeric field is an `int`, never `None` masked to
     0; consumers can rely on `>= 1` semantics without `${VAR:-0}` fallback
@@ -1991,6 +2058,15 @@ def compute_signal_parity(
     emit_counts = log_info.get("signal_emit_by_strategy", {}) if log_info else {}
     gate_counts = log_info.get("suppression_gates_by_strategy", {}) if log_info else {}
     bt_counts = bt_entry_counts or {}
+    # Issue #581 — per-strategy risk-gate soft-block evidence (see
+    # parse_executor_logs). Used by render_signal_parity to demote a
+    # session-covering soft-block from Category I to D_RISK_GATE.
+    sb_counts = log_info.get("risk_gate_softblock_by_strategy", {}) if log_info else {}
+    sb_persistent = (
+        log_info.get("risk_gate_softblock_persistent_strategy_ids", set())
+        if log_info else set()
+    )
+    sb_spans = log_info.get("risk_gate_softblock_span_by_strategy", {}) if log_info else {}
 
     records: list[dict] = []
     for s in strats:
@@ -2039,6 +2115,49 @@ def compute_signal_parity(
             and explainable_gate_hits >= emitted_but_not_executed
         )
 
+        # Issue #581 — summarise this seat's risk-gate soft-block run. A gate
+        # that soft-blocks entries (without disabling the seat) across the
+        # session explains 0 fills + backtest signals; render_signal_parity
+        # demotes that from Category I to D_RISK_GATE.
+        #
+        # `session_covering` is SPAN-based: the first→last soft-block marker span
+        # must clear RISK_GATE_SESSION_COVERAGE_SECONDS. We deliberately do NOT
+        # let the one-shot `_persistent` escalation latch session_covering on its
+        # own — a single persistent marker fires once (risk.py, at ~open+15min)
+        # and would otherwise imply whole-session coverage even if the balance
+        # loaded seconds later, masking a genuine later divergence (Forge HIGH,
+        # PR #711). Requiring a corroborating span keeps the safe direction:
+        # when coverage is uncertain we leave the finding as the louder Category
+        # I. This is sound for the only soft-block reason captured today —
+        # `max_drawdown_real_balance_unloaded` is driven by a TWICE-DAILY balance
+        # feed (~13:30/20:05 UTC), so within an RTH session it is binary: either
+        # the balance loads at open (≈0 blocks) or it never loads that session
+        # (blocks every bar, span ≈ whole session). `persistent` is retained for
+        # observability/messaging only. If a NON-binary soft-block reason is
+        # added to the parser, revisit this coverage model (overlap with the
+        # missed-signal window) before trusting span alone.
+        sb_for_sid = sb_counts.get(sid, {}) if sb_counts else {}
+        sb_total = sum(int(v) for v in sb_for_sid.values())
+        sb_reason = (
+            max(sb_for_sid.items(), key=lambda kv: kv[1])[0] if sb_for_sid else None
+        )
+        sb_is_persistent = sid in sb_persistent
+        span_pair = sb_spans.get(sid)
+        sb_span_secs = (
+            (span_pair[1] - span_pair[0]).total_seconds()
+            if span_pair else 0.0
+        )
+        risk_gate_softblock = {
+            "reason": sb_reason,
+            "count": sb_total,
+            "persistent": sb_is_persistent,
+            "span_secs": round(sb_span_secs, 1),
+            "session_covering": (
+                bool(sb_total)
+                and sb_span_secs >= RISK_GATE_SESSION_COVERAGE_SECONDS
+            ),
+        }
+
         records.append({
             "strategy_id": sid,
             "is_bench": is_bench,
@@ -2054,6 +2173,7 @@ def compute_signal_parity(
             "data_freshness": data_freshness,          # tri-state #315
             "data_fresh_reason": data_reason,
             "explainable": explainable,
+            "risk_gate_softblock": risk_gate_softblock,  # #581
         })
 
     return records
@@ -2200,28 +2320,68 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"Emission counter artifact, not a non-emission."
                 )
             else:
-                findings.append({
-                    "kind": "I_SUPPRESSION_DIVERGENCE",
-                    "strategy_id": r["strategy_id"],
-                    "subkind": "expected_but_not_emitted",
-                    "count": r["expected_but_not_emitted"],
-                    "top_gate": None,
-                    "gates": {},
-                    "detail": (
-                        f"Backtest produced {r['backtest_signals_today']} signal(s) "
-                        f"but live engine emitted only {r['signals_emitted_today']} "
-                        f"and executed only {executed}. "
-                        f"Bars are fresh ({r['data_fresh_reason']}) — possible "
-                        f"market-data feed gap, bar-export issue, or strategy-eval drift."
-                    ),
-                })
+                # Issue #581 — risk-gate dissolution. A seat that executed
+                # NOTHING (executed == 0) AND was risk-gate soft-blocked across
+                # the session is D_RISK_GATE, not a feed/eval divergence: the
+                # gate ate the trading window. Demote — suppresses the false
+                # HARD Category I alert (same dissolution #565 applied for the
+                # 2026-06-10 audit). We require executed == 0: if the seat DID
+                # execute, the soft-block did NOT cover the window, so a real
+                # partial divergence must still raise Category I (anti-mask).
+                sb = r.get("risk_gate_softblock") or {}
+                if executed == 0 and sb.get("session_covering"):
+                    reason = sb.get("reason") or "risk_gate_softblock"
+                    lines.append(
+                        f"  ℹ #581 demoted Category I (expected_but_not_emitted) "
+                        f"→ D_RISK_GATE for strategy_id={r['strategy_id']}: risk "
+                        f"gate `{reason}` soft-blocked the session "
+                        f"(blocks={sb.get('count', 0)}, span={sb.get('span_secs', 0)}s, "
+                        f"persistent={sb.get('persistent', False)}); 0 fills — "
+                        f"gate, not feed/eval drift."
+                    )
+                    findings.append({
+                        "kind": "I_DEMOTED_RISK_GATE",
+                        "strategy_id": r["strategy_id"],
+                        "subkind": "demoted_to_risk_gate",
+                        "count": r["expected_but_not_emitted"],
+                        "top_gate": reason,
+                        "gates": dict(sb),
+                        "detail": (
+                            f"Backtest produced {r['backtest_signals_today']} signal(s) "
+                            f"but the seat executed 0 — risk gate `{reason}` "
+                            f"soft-blocked entries for the session "
+                            f"(blocks={sb.get('count', 0)}, "
+                            f"persistent={sb.get('persistent', False)}). "
+                            f"Classified D_RISK_GATE (#581), not Category I."
+                        ),
+                    })
+                else:
+                    findings.append({
+                        "kind": "I_SUPPRESSION_DIVERGENCE",
+                        "strategy_id": r["strategy_id"],
+                        "subkind": "expected_but_not_emitted",
+                        "count": r["expected_but_not_emitted"],
+                        "top_gate": None,
+                        "gates": {},
+                        "detail": (
+                            f"Backtest produced {r['backtest_signals_today']} signal(s) "
+                            f"but live engine emitted only {r['signals_emitted_today']} "
+                            f"and executed only {executed}. "
+                            f"Bars are fresh ({r['data_fresh_reason']}) — possible "
+                            f"market-data feed gap, bar-export issue, or strategy-eval drift."
+                        ),
+                    })
 
-    if findings:
+    # Display only TRUE Category I findings under the Category I header — #581
+    # demoted findings are reported via their own ℹ line above and routed into
+    # D_RISK_GATE by the caller.
+    category_i = [f for f in findings if f.get("kind") == "I_SUPPRESSION_DIVERGENCE"]
+    if category_i:
         lines.append("")
         lines.append(
-            f"  ⚠ CATEGORY I — SUPPRESSION DIVERGENCE: {len(findings)} finding(s)"
+            f"  ⚠ CATEGORY I — SUPPRESSION DIVERGENCE: {len(category_i)} finding(s)"
         )
-        for f in findings:
+        for f in category_i:
             lines.append(
                 f"    [I/{f['subkind']}] strategy_id={f['strategy_id']} "
                 f"count={f['count']} top_gate={f['top_gate']}"
@@ -2233,16 +2393,62 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
     return lines, findings
 
 
+def route_demoted_risk_gate(categories: dict, strat_tuple, finding: dict) -> None:
+    """Route a #581 I_DEMOTED_RISK_GATE finding into categories['D_RISK_GATE'].
+
+    De-dupes against the base classification: a 0-trade seat is ALREADY
+    classified D_RISK_GATE (classify_strategy_log_based / classify_divergence
+    BT>Live), so a blind append would double-count D_RISK_GATE roll-ups +
+    compute_audit_degradation (Forge MEDIUM, PR #711). When the seat already has
+    a D_RISK_GATE row, enrich its explanation with the specific gate reason
+    (satisfies the "name the gate" goal of #581); otherwise append a fresh row.
+    """
+    s = strat_tuple
+    reason_note = (
+        f"risk-gate soft-block `{finding.get('top_gate')}` covered the "
+        f"session — demoted from Category I (#581)"
+    )
+    existing = next(
+        (row for row in categories["D_RISK_GATE"]
+         if int(row.get("id", -1)) == int(s[0])),
+        None,
+    )
+    if existing is not None:
+        existing["explanation"] = (
+            f"{existing.get('explanation', '')} | {reason_note}"
+        ).strip(" |")
+    else:
+        categories["D_RISK_GATE"].append({
+            "id": int(s[0]),
+            "type": s[1],
+            "instr": s[2],
+            "account": s[4],
+            "bt_count": finding.get("count"),
+            "live_count": 0,
+            "live_pnl": 0.0,
+            "rejections": 0,
+            "explanation": reason_note,
+            "bt_entries": None,
+            "live_trades": [],
+        })
+
+
 def write_signal_parity_jsonl(
     records: list[dict],
     findings: list[dict],
     target_date,
+    demoted_findings: list[dict] | None = None,
 ) -> str | None:
     """Append one JSON line per audit run to the parity sidecar log.
 
     Loud on failure — never silently swallow a write error; the operator
     must know when the parity log went dark (gotcha #81). Returns the
     path written to, or None when the LOG_DIR is unwritable.
+
+    `findings` is the TRUE Category I set; `demoted_findings` (#581) are the
+    expected_but_not_emitted findings reclassified to D_RISK_GATE because a
+    risk-gate soft-block covered the session — kept in their own key so the
+    sidecar's `category_i_findings` stays a clean Category I record.
     """
     log_dir = os.path.expanduser("~/live/ralph-trades-v3/logs")
     try:
@@ -2282,6 +2488,8 @@ def write_signal_parity_jsonl(
             if r["suppression_gates_fired"]
         },
         "category_i_findings": findings,
+        # #581 — risk-gate-demoted findings (Category I → D_RISK_GATE).
+        "demoted_to_risk_gate": demoted_findings or [],
     }
     line = json.dumps(payload, separators=(",", ":"), default=str)
     try:
@@ -2812,24 +3020,41 @@ def main() -> int:
             s = sid_to_strat.get(int(f["strategy_id"]))
             if s is None:
                 continue
-            categories["I_SUPPRESSION_DIVERGENCE"].append({
-                "id": int(s[0]),
-                "type": s[1],
-                "instr": s[2],
-                "account": s[4],
-                "bt_count": None,
-                "live_count": 0,
-                "live_pnl": 0.0,
-                "rejections": 0,
-                "explanation": (
-                    f"[{f['subkind']}] count={f['count']} top_gate={f['top_gate']}"
-                ),
-                "bt_entries": None,
-                "live_trades": [],
-            })
+            # #581 — route by kind: a risk-gate-demoted finding belongs under
+            # D_RISK_GATE (gate ate the session), NOT Category I. Naming the
+            # right category in the roster is the whole point of this fix.
+            if f.get("kind") == "I_DEMOTED_RISK_GATE":
+                # #581 — de-duped routing into D_RISK_GATE (see helper). Naming
+                # the right category in the roster is the whole point of the fix.
+                route_demoted_risk_gate(categories, s, f)
+            else:
+                categories["I_SUPPRESSION_DIVERGENCE"].append({
+                    "id": int(s[0]),
+                    "type": s[1],
+                    "instr": s[2],
+                    "account": s[4],
+                    "bt_count": None,
+                    "live_count": 0,
+                    "live_pnl": 0.0,
+                    "rejections": 0,
+                    "explanation": (
+                        f"[{f['subkind']}] count={f['count']} top_gate={f['top_gate']}"
+                    ),
+                    "bt_entries": None,
+                    "live_trades": [],
+                })
 
+    # #581 — split the parity findings so the JSONL sidecar keeps a clean
+    # Category I record and a separate demoted-to-risk-gate record.
+    true_category_i = [
+        f for f in parity_findings if f.get("kind") == "I_SUPPRESSION_DIVERGENCE"
+    ]
+    demoted_risk_gate = [
+        f for f in parity_findings if f.get("kind") == "I_DEMOTED_RISK_GATE"
+    ]
     parity_jsonl_path = write_signal_parity_jsonl(
-        parity_records, parity_findings, target_date
+        parity_records, true_category_i, target_date,
+        demoted_findings=demoted_risk_gate,
     )
     if parity_jsonl_path:
         print(f"  ✓ Signal-parity record appended to {parity_jsonl_path}")
