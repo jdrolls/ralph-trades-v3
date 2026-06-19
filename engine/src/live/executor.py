@@ -6819,6 +6819,27 @@ class StrategyExecutor:
         instrument = strategy.live_instrument_id or strategy.instrument_id
         base_symbol = instrument.replace(".v.0", "")
 
+        # #575: a bracket (protective TP/SL) is only placed when BOTH tick counts
+        # are positive (see _execute_crosstrade / _execute_tradovate); otherwise a
+        # plain MARKET order is sent and the strategy exits on the next opposite
+        # signal (signal_close), so finding NO protective stop is EXPECTED, not
+        # naked. Gate the naked-condition escalation on bracket-intent so a
+        # legitimately stopless market-only strategy is never paged/flattened.
+        _params = strategy.parameters or {}
+        _tp_ticks = int(_params.get("tp_ticks", 0) or 0)
+        _sl_ticks = int(_params.get("sl_ticks", 0) or 0)
+        placed_bracket = _tp_ticks > 0 and _sl_ticks > 0
+        if not placed_bracket:
+            # Market-only / signal_close strategy — no protective bracket was
+            # placed, so there are no bracket order IDs to capture and finding no
+            # Working stop is EXPECTED, not naked. Skip the poll entirely (the
+            # prior code fell through to a misleading bracket_ids_not_found here).
+            log.debug(
+                "bracket_ids_skip_no_bracket: strategy_id=%d tp_ticks=%d sl_ticks=%d",
+                strategy.id, _tp_ticks, _sl_ticks,
+            )
+            return
+
         for attempt in range(3):
             try:
                 ct_orders = await self.ct_trader.get_orders(account_name)
@@ -6839,7 +6860,8 @@ class StrategyExecutor:
                 # working; we just cannot confirm. Escalate visibility with an
                 # immediate operator page, but do NOT auto-flatten (a transient CT
                 # REST glitch on a properly-bracketed real position must not be
-                # closed). confirmed_naked=False → alert-only.
+                # closed). confirmed_naked=False → alert-only. (Non-bracket
+                # strategies already returned at the top, so this is a bracket.)
                 self._handle_naked_bracket(
                     strategy, instrument,
                     reason=f"CT REST /orders query failed: {e}",
@@ -6867,24 +6889,33 @@ class StrategyExecutor:
                 if tp_id and sl_id:
                     break
 
-            if tp_id is None and sl_id is None:
+            # #575: the PROTECTIVE STOP is what bounds the loss, so the naked
+            # condition keys on a missing Working STOP order (sl_id is None), NOT
+            # on both legs being absent. A bracket that produced a TP limit but no
+            # Working stop is naked on the LOSS side — strictly more dangerous than
+            # the both-missing case (live_positions 4192 had both NULL, but the
+            # TP-without-SL variant is the same risk and would otherwise be logged
+            # as a healthy "saved"). Retry the full 3x500ms window on the stop so
+            # CT REST indexing lag on the stop leg doesn't false-trip.
+            # (Non-bracket strategies already returned at the top.)
+            if sl_id is None:
                 if attempt < 2:
                     await asyncio.sleep(0.5)
                     continue
+                _tp_state = "a TP limit WAS present (orphan TP)" if tp_id is not None else "no TP either"
                 log.critical(
-                    "bracket_ids_not_found after 3 attempts: strategy_id=%d — CT orders returned no matching Working orders (NAKED position — no protective TP/SL)",
-                    strategy.id,
+                    "bracket_ids_not_found after 3 attempts: strategy_id=%d — CT orders returned no protective Working STOP (%s) — NAKED position",
+                    strategy.id, _tp_state,
                 )
-                # #575: CONFIRMED naked condition — the entry filled and a
-                # live_positions row is open, but the CT REST /orders poll
-                # succeeded and returned NO matching Working orders after the full
-                # 3x500ms retry window. This is the exact failure mode that left
-                # gold seat 243 net -1 with no stop, discovered only 12 min later
-                # via reconcile. Page immediately, and emergency-flatten the naked
-                # position when ralph_auto_flatten_on_naked_bracket is enabled.
+                # CONFIRMED naked condition — the entry filled and a live_positions
+                # row is open, but the CT REST /orders poll succeeded and returned
+                # NO Working stop order after the full retry window. This is the
+                # failure mode that left gold seat 243 net -1 with no stop,
+                # discovered only 12 min later via reconcile. Page immediately, and
+                # emergency-flatten when ralph_auto_flatten_on_naked_bracket is on.
                 self._handle_naked_bracket(
                     strategy, instrument,
-                    reason="CT REST returned no matching Working orders (bracket placed, never confirmed)",
+                    reason=f"CT REST returned no protective Working STOP ({_tp_state}); bracket placed, stop never confirmed",
                     confirmed_naked=True,
                 )
                 return

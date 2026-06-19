@@ -25,7 +25,10 @@ import pytest
 # Helper factories
 # ---------------------------------------------------------------------------
 
-def _make_strategy(broker_account_name="APEX2573690000056", strategy_type_id=7, sid=243):
+def _make_strategy(
+    broker_account_name="APEX2573690000056", strategy_type_id=7, sid=243,
+    tp_ticks=139, sl_ticks=63,
+):
     s = MagicMock()
     s.id = sid
     s.broker_account_name = broker_account_name
@@ -35,6 +38,9 @@ def _make_strategy(broker_account_name="APEX2573690000056", strategy_type_id=7, 
     s.winner_name = "donchian_breakout"
     s.current_position = 1
     s.follower_accounts = []
+    # Real dict so int(parameters.get("tp_ticks", 0) or 0) works (a MagicMock
+    # would raise in int()). Bracket-intent = both tick counts positive.
+    s.parameters = {"tp_ticks": tp_ticks, "sl_ticks": sl_ticks}
     return s
 
 
@@ -291,6 +297,114 @@ async def test_notify_missing_token_returns_early():
                 confirmed_naked=True, flatten_label="DISPATCHING",
             )
     mock_client.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _try_save_bracket_order_ids — naked-detection gate (Forge HIGH: missing STOP)
+# ---------------------------------------------------------------------------
+
+def _ct_orders_stub(strategy, orders):
+    """Stub for _try_save_bracket_order_ids: ct_trader.get_orders + handlers."""
+    stub = MagicMock()
+    stub.ct_trader = MagicMock()
+    stub.ct_trader.get_orders = AsyncMock(return_value=orders)
+    stub._handle_naked_bracket = MagicMock()
+    return stub
+
+
+def _order(otype, oid, instrument="GC SEP25"):
+    return {"instrument": instrument, "orderType": otype, "orderId": oid}
+
+
+@pytest.mark.asyncio
+async def test_try_save_tp_without_stop_is_naked():
+    """Forge HIGH: a TP limit but NO Working STOP → confirmed naked (loss-side)."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _ct_orders_stub(strategy, [_order("limit", "tp-123")])  # TP only, no stop
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub._handle_naked_bracket.assert_called_once()
+    assert stub._handle_naked_bracket.call_args.kwargs["confirmed_naked"] is True
+    assert "orphan TP" in stub._handle_naked_bracket.call_args.kwargs["reason"]
+
+
+@pytest.mark.asyncio
+async def test_try_save_no_orders_is_naked():
+    """Both legs missing (the live_positions 4192 incident) → confirmed naked."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _ct_orders_stub(strategy, [])  # nothing
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub._handle_naked_bracket.assert_called_once()
+    assert stub._handle_naked_bracket.call_args.kwargs["confirmed_naked"] is True
+
+
+@pytest.mark.asyncio
+async def test_try_save_stop_present_not_naked():
+    """A Working STOP exists (even with no TP) → protected, NOT naked, saves."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _ct_orders_stub(strategy, [_order("stop", "sl-456")])  # SL only
+
+    with patch("asyncio.sleep", new=AsyncMock()), \
+         patch("src.live.executor.get_db", MagicMock()):
+        await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub._handle_naked_bracket.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_try_save_full_bracket_saves_not_naked():
+    """Both TP and SL present → saved, no escalation."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _ct_orders_stub(strategy, [_order("limit", "tp-1"), _order("stop", "sl-2")])
+
+    with patch("asyncio.sleep", new=AsyncMock()), \
+         patch("src.live.executor.get_db", MagicMock()):
+        await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub._handle_naked_bracket.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_try_save_no_bracket_strategy_early_returns():
+    """sl_ticks=0 (market-only / signal_close) → early-return, never polls or pages."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy(sl_ticks=0)  # no protective bracket by design
+    stub = _ct_orders_stub(strategy, [])
+
+    await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub.ct_trader.get_orders.assert_not_awaited()   # skipped the poll entirely
+    stub._handle_naked_bracket.assert_not_called()   # not naked — expected stopless
+
+
+@pytest.mark.asyncio
+async def test_try_save_query_failure_is_ambiguous_not_flatten():
+    """CT REST query raises → ambiguous page (confirmed_naked=False), never flatten."""
+    from src.live.executor import StrategyExecutor
+
+    strategy = _make_strategy()
+    stub = _ct_orders_stub(strategy, [])
+    stub.ct_trader.get_orders = AsyncMock(side_effect=RuntimeError("CT REST down"))
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await StrategyExecutor._try_save_bracket_order_ids(stub, strategy, "ACCT")
+
+    stub._handle_naked_bracket.assert_called_once()
+    assert stub._handle_naked_bracket.call_args.kwargs["confirmed_naked"] is False
 
 
 @pytest.mark.asyncio
