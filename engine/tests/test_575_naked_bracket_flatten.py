@@ -227,8 +227,11 @@ async def test_handle_schedules_task_with_strong_ref():
     )
     # A task was registered in the strong-ref set.
     assert len(stub._naked_bracket_tasks) == 1
-    # Let the scheduled task run and self-remove via the done-callback.
+    # Let the scheduled task run and self-remove via the done-callback. The
+    # done-callback is scheduled with loop.call_soon, so it fires on a LATER
+    # loop cycle than task completion — yield twice.
     import asyncio
+    await asyncio.sleep(0)
     await asyncio.sleep(0)
     stub._naked_bracket_response.assert_awaited_once_with(
         strategy, "GC.v.0", "no working orders", True,
