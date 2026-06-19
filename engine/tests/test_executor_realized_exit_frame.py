@@ -37,9 +37,23 @@ def _executor():
 
 
 def _patched_db(fetchone_return):
-    """get_db() replacement whose db.execute().fetchone() returns the given value."""
+    """get_db() replacement for both DB read shapes used in this file.
+
+    ``db.execute().fetchone()`` returns the given value — the SELECT shape used by
+    ``_compute_bracket_exit_price`` / ``_close_position`` (position row or ``None``).
+    ``db.execute().fetchall()`` returns it as a single-row list — the shape the
+    exit-fill lookup uses post-#584 (``_lookup_broker_exit_fill_price`` reads rows
+    via ``.fetchall()`` and delegates to ``_assemble_exit_fill_price``, NOT
+    ``.fetchone()``). Wiring only ``fetchone`` left ``fetchall`` an auto-MagicMock,
+    so the lookup swallowed a TypeError and returned 0.0 instead of the row's
+    price — a silent coverage hole on the tz-normalization regression guard (#714).
+    A single ``SimpleNamespace(price=p)`` row with a 1-lot leg books that price
+    (assembly case 1: no usable quantity + leg_size == 1)."""
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = fetchone_return
+    db.execute.return_value.fetchall.return_value = (
+        [fetchone_return] if fetchone_return is not None else []
+    )
     cm = MagicMock()
     cm.__enter__.return_value = db
     cm.__exit__.return_value = False
