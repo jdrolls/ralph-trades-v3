@@ -975,6 +975,169 @@ def test_load_roundtrips_single_leg_still_uncomputable():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# Cross-seat fill lookup (issue #666)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# A freshly enrolled bench seat sees only its own sparse fills and can't reach
+# min_matched, even when a live sibling runs the IDENTICAL winner_id (same strategy +
+# instrument, same account-agnostic executor path). --cross-seat-fills unions fills
+# across all enabled seats sharing the winner_id so the bench seat inherits the live
+# sibling's full history. The one account-specific axis — contract size — is preserved
+# per source seat so a sibling correctly trading ITS configured size is not false-T0'd.
+
+
+class _ParamAwareDB:
+    """Fake DB that branches on the SELECT params, NOT the SQL string.
+
+    A sibling test mocks sqlalchemy at import time, so str(stmt) can be a MagicMock under
+    cross-file collection (see test_verify_seat_no_ground_truth_short_circuits_before_backtest).
+    The params dict is pollution-immune. `winner_id` is present iff the loader took the
+    cross-seat branch; we return the shared rowset only then.
+    """
+
+    def __init__(self, cross_seat_rows):
+        self._cross_seat_rows = cross_seat_rows
+        self.calls = []
+
+    def execute(self, stmt, params=None):
+        params = params or {}
+        self.calls.append(params)
+        if "winner_id" in params:
+            return _FakeResult(rows=self._cross_seat_rows)
+        return _FakeResult(rows=[])  # single-seat path: this bench seat has no own fills
+
+
+def _fill_cs(position_id, position_quantity, opened_at, closed_at, side, price,
+             source_contract_size, qty=1):
+    row = _fill(position_id, position_quantity, opened_at, closed_at, side, price, qty)
+    row["source_contract_size"] = source_contract_size
+    return row
+
+
+def test_cross_seat_off_uses_single_seat_query_no_winner_param():
+    # Default path: no winner_id in params, no expected_size on the round-trip (-> classify
+    # falls back to bt_trade["size"], byte-identical to pre-#666).
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    rows = [_fill(3158, 1, o, c, "Long", 100.0), _fill(3158, 1, o, c, "Short", 101.0)]
+    db = _ParamAwareDB(cross_seat_rows=rows)
+    trades = xv._load_live_roundtrips(db, 7, xv.date(2026, 6, 1))  # cross_seat defaults False
+    assert db.calls[0].get("sid") == 7
+    assert "winner_id" not in db.calls[0]
+    assert trades == []  # single-seat fake returns no own fills
+
+
+def test_cross_seat_on_issues_winner_keyed_query_and_inherits_sibling_fills():
+    # AC#1/#2/#4: with cross_seat=True the loader queries by winner_id and the bench seat
+    # (which has no own fills) inherits the sibling's shared fill history.
+    o = xv.datetime(2026, 6, 3, 16, 51, 5)
+    c = xv.datetime(2026, 6, 3, 16, 53, 8)
+    sibling_rows = [
+        _fill_cs(900, 1, o, c, "Long", 100.0, source_contract_size=2),
+        _fill_cs(900, 1, o, c, "Short", 101.0, source_contract_size=2),
+    ]
+    db = _ParamAwareDB(cross_seat_rows=sibling_rows)
+    trades = xv._load_live_roundtrips(
+        db, 7, xv.date(2026, 6, 1), winner_id="W-uuid", cross_seat=True
+    )
+    assert db.calls[0].get("sid") == 7
+    assert db.calls[0].get("winner_id") == "W-uuid"
+    assert len(trades) == 1, trades
+    t = trades[0]
+    assert t["uncomputable"] is False
+    # AC#3: source seat's contract_size flows into expected_size for per-seat size fidelity.
+    assert t["expected_size"] == 2, t
+
+
+def test_cross_seat_size_fidelity_scored_against_source_seat_not_current():
+    # AC#3 (the #487 mass-quarantine guard): a sibling running contract_size=2 traded size 2.
+    # The current bench seat's BT counterfactual is unit size (bt size=1). WITHOUT per-source
+    # expected_size this is a size mismatch -> T0 -> false quarantine of every cross-seat trade.
+    # With expected_size=2 it correctly classifies as a faithful (T1) pair.
+    bt = {"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0, "entry_time_s": 0.0}
+    live_ok = {"action": "Buy", "size": 2, "expected_size": 2,
+               "entry_price": 100.0, "exit_price": 101.0, "opened_at_s": 0.0}
+    assert xv.classify_trade_tier(bt, live_ok, 8, 0.25, 0.0, 180) == "T1"
+
+    # A sibling that traded the WRONG size for ITS OWN config still trips T0 — guard preserved.
+    live_bad = {"action": "Buy", "size": 3, "expected_size": 2,
+                "entry_price": 100.0, "exit_price": 101.0, "opened_at_s": 0.0}
+    assert xv.classify_trade_tier(bt, live_bad, 8, 0.25, 0.0, 180) == "T0"
+
+    # No expected_size (single-seat path) -> falls back to bt size; size 2 vs bt 1 -> T0 (unchanged).
+    live_legacy = {"action": "Buy", "size": 2,
+                   "entry_price": 100.0, "exit_price": 101.0, "opened_at_s": 0.0}
+    assert xv.classify_trade_tier(bt, live_legacy, 8, 0.25, 0.0, 180) == "T0"
+
+
+def test_build_session_pairs_threads_expected_size():
+    # The pairer rebuilds the live_trade dict downstream; expected_size must survive to classify.
+    bt_entries = [{"time": 0.0, "action": "Buy"}]
+    bt_trades = [{"action": "Buy", "size": 1, "entry_price": 100.0, "exit_price": 101.0,
+                  "entry_time_s": 0.0}]
+    live_trades = [{"action": "Buy", "size": 2, "expected_size": 2, "entry_price": 100.0,
+                    "exit_price": 101.0, "opened_at": xv.datetime(2026, 6, 3, 16, 51, 5)}]
+    pairs = xv._build_session_pairs(bt_entries, bt_trades, live_trades, {0}, {0})
+    assert len(pairs) == 1
+    assert pairs[0]["live_trade"]["expected_size"] == 2
+
+
+def test_cross_seat_scores_full_window_no_t0_displacement():
+    # Forge CRITICAL #1: under cross-seat pooling a CURRENT seat's own old T0 must not be
+    # displaced out of the recent-N scored slice by newer (sibling) T1 fills. An OLD wrong-action
+    # T0 + 25 newer clean T1s, min_matched=20:
+    #   single-seat -> recent-20 are all clean -> t0=0 (the #589 self-heal, preserved)
+    #   cross-seat  -> FULL window scored -> the old T0 is fatal (t0=1)
+    old_t0 = _pair("Buy", "Sell", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=0.0)  # action mismatch -> T0
+    clean = [_clean_pair_at(1000.0 + i * 60, i) for i in range(25)]
+    sessions = [
+        _session(xv.date(2026, 1, 1), [old_t0], [100, 100.2, 100.4]),
+        _session(xv.date(2026, 1, 2), clean, [100, 100.2, 100.4]),
+    ]
+    acc_single = xv.accumulate_window(sessions, 8, 0.25, 180, True, min_matched=20)
+    assert acc_single["t0"] == 0, acc_single
+    acc_cross = xv.accumulate_window(sessions, 8, 0.25, 180, True, min_matched=20, cross_seat=True)
+    assert acc_cross["t0"] == 1, acc_cross
+    # And the cross-seat verdict quarantines on that fatal T0 rather than verifying.
+    status, _ = _decide_from_acc(acc_cross, min_sessions=1)
+    assert status == "quarantined", acc_cross
+
+
+def test_cross_seat_query_passes_session_identity_params():
+    # Forge CRITICAL #2: the winner-union must be restricted to session-identical siblings, so the
+    # current seat's session columns are passed as bind params (cur_ss/cur_se/cur_td).
+    db = _ParamAwareDB(cross_seat_rows=[])
+    xv._load_live_roundtrips(
+        db, 7, xv.date(2026, 6, 1), winner_id="W", cross_seat=True,
+        session_start="09:30:00", session_end="16:00:00", trading_days="Mon,Tue,Wed,Thu,Fri",
+    )
+    p = db.calls[0]
+    assert p.get("winner_id") == "W"
+    assert p.get("cur_ss") == "09:30:00"
+    assert p.get("cur_se") == "16:00:00"
+    assert p.get("cur_td") == "Mon,Tue,Wed,Thu,Fri"
+
+
+def test_cross_seat_with_null_winner_falls_back_to_single_seat_flooring():
+    # In-house MED: --cross-seat-fills ON but winner_id NULL must NOT run un-floored down the
+    # single-seat loader branch (which applies no reset-epoch floor). _load_roundtrips_for_seat
+    # gates un-flooring on winner_id is not None (mirroring the loader's branch), so it falls back
+    # to single-seat: window FLOORED at the seat's reset epoch, and a single-seat query (no winner_id).
+    class _ArgsCross(_ArgsDry):
+        cross_seat_fills = True
+    db = _ParamAwareDB(cross_seat_rows=[])
+    reset = xv.datetime(2026, 6, 10)
+    base = xv.date(2026, 3, 1)
+    ws, _ = xv._load_roundtrips_for_seat(
+        db, 7, None, reset, base, _ArgsCross(),
+        seat={"session_start": None, "session_end": None, "trading_days": None},
+    )
+    assert ws == xv.date(2026, 6, 10), ws          # floored at reset, not the un-floored base
+    assert "winner_id" not in db.calls[0]           # single-seat query, not the winner-union
+    assert db.calls[0].get("sid") == 7
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # unmatched_live gate + regime-load fail-safe + wiring (issue #507, Forge F1/F2 + verifier gaps)
 # ═══════════════════════════════════════════════════════════════════════════════
 #
@@ -1167,7 +1330,9 @@ def _install_main_stubs(monkeypatch, db, seat_ids, status="verifying"):
     # each stage; the commit/rollback/escalation invariants under test are unchanged.
     monkeypatch.setattr(
         xv, "_seat_to_dict",
-        lambda seat, _db, _ws, _td: {"id": seat["id"]},
+        # #666: main() now threads `args` into _seat_to_dict; stub accepts it (default None
+        # so call sites that omit it keep working).
+        lambda seat, _db, _ws, _td, _args=None: {"id": seat["id"]},
     )
 
     def _fake_compute_all(seats, _args, _eta, _workers):
