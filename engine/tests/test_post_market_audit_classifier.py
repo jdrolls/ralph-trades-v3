@@ -1128,49 +1128,57 @@ def test_genuine_tight_compound_on_high_tf_still_f_bug():
 
 # ---------------------------------------------------------------------------
 # #694 — executor direction-fidelity gate. A BT-vs-live direction flip is only
-# an executor bug when the executor ACTUALLY flipped (executing_signal action
-# != signal_emit action). When the journal proves the executor faithfully
-# executed every emitted signal in its emitted direction (full coverage,
-# zero infidelity), a mid-session flip is upstream signal/data drift
-# (RTY.v.0 orb, the #366 41%-bar-drift class) → B_DATA_SOURCE_DRIFT, not
-# F_BUG_DIRECTION_MISMATCH. Fail LOUD on absent/partial coverage or any
-# real executor-side flip (the #700 masking-hole guard).
+# an executor bug when the actual FILL direction (live_positions.quantity sign)
+# differs from the strategy's nearest EMITTED direction (signal_emit log) — two
+# INDEPENDENT sources. When every flipped fill matches its nearest emit
+# (executor faithful), a mid-session flip is upstream signal/data drift
+# (RTY.v.0 orb, the #366 41%-bar-drift class) → B_DATA_SOURCE_DRIFT. Fail LOUD
+# on absent emit data, no nearby emit, or any fill whose direction differs from
+# its nearest emit (a real executor-side flip; the #700 masking-hole guard).
+# NB: emit-vs-fill, NOT signal_emit-vs-executing_signal (both echo the same
+# signal dict → a vacuous self-comparison; #694 cross-vendor catch).
 # ---------------------------------------------------------------------------
 
 def test_694_drift_flip_with_faithful_executor_is_data_source_drift():
-    """#694 — strategy 319 orb RTY.v.0: a mid-session BT-vs-live flip while the
-    executor faithfully executed every emitted signal (emit==execute, full
-    coverage) is data-source drift, not an executor bug."""
+    """#694 — strategy 319 orb RTY.v.0: a mid-session BT-vs-live flip where the
+    flipped live FILL (Sell) matches the strategy's nearest emitted direction
+    (Sell) is data-source drift (BT computed Buy on drifted bars), not an
+    executor bug."""
     audit = load_post_market_audit_module()
     bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
     live_trades = [
         {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
     ]
+    # The strategy emitted Sell ~5s before the fill; executor filled Sell.
     log_info = {
         "dedup_skip_strategy_ids": set(),
-        "executing_signal_by_strategy": {319: 1},
-        "executor_direction_infidelity_by_strategy": {319: 0},
+        "signal_emit_events_by_strategy": {
+            319: [(datetime(2026, 6, 18, 15, 0, 5), "Sell")],
+        },
     }
     cat, explanation = audit.classify_divergence(
         _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
     )
     assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
-    assert "emit==execute" in explanation
+    assert "executor faithful" in explanation
 
 
-def test_694_direction_flip_with_executor_infidelity_stays_f_bug():
-    """Masking-hole guard (#700) — the SAME mid-session flip, but the journal
-    shows the executor executed a direction != its emitted signal (a real
-    stale-signal flip) → must STAY F_BUG_DIRECTION_MISMATCH."""
+def test_694_direction_flip_with_executor_side_flip_stays_f_bug():
+    """Masking-hole guard (#700) — the strategy EMITTED Buy but the FILL is Sell
+    (executor sent the wrong side). The fill's direction differs from its
+    nearest emit → a real executor-side flip → must STAY
+    F_BUG_DIRECTION_MISMATCH."""
     audit = load_post_market_audit_module()
     bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
     live_trades = [
         {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
     ]
+    # Strategy emitted Buy (matches BT) but the broker fill is Sell → executor flip.
     log_info = {
         "dedup_skip_strategy_ids": set(),
-        "executing_signal_by_strategy": {319: 1},
-        "executor_direction_infidelity_by_strategy": {319: 1},
+        "signal_emit_events_by_strategy": {
+            319: [(datetime(2026, 6, 18, 15, 0, 5), "Buy")],
+        },
     }
     cat, explanation = audit.classify_divergence(
         _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
@@ -1179,23 +1187,21 @@ def test_694_direction_flip_with_executor_infidelity_stays_f_bug():
     assert "mid-session" in explanation
 
 
-def test_694_direction_flip_partial_journal_coverage_stays_f_bug():
-    """Fail-loud — zero infidelity but the journal covers fewer executions than
-    live entries (partial/truncated journal) → cannot prove fidelity → keep
+def test_694_direction_flip_no_nearby_emit_stays_f_bug():
+    """Fail-loud — the flipped fill has NO emit within tolerance to validate
+    against (truncated/partial journal) → cannot prove fidelity → keep
     F_BUG_DIRECTION_MISMATCH."""
     audit = load_post_market_audit_module()
-    bt_entries = [
-        {"time": _utc(2026, 6, 18, 15, 0),  "action": "Buy"},
-        {"time": _utc(2026, 6, 18, 15, 30), "action": "Sell"},
-    ]
+    bt_entries = [{"time": _utc(2026, 6, 18, 15, 0), "action": "Buy"}]
     live_trades = [
         {"opened_at": _utc(2026, 6, 18, 15, 0, 10), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
-        {"opened_at": _utc(2026, 6, 18, 15, 30, 8), "action": "Sell", "pnl": -30.0, "duration_secs": 90},
     ]
+    # Only emit is hours away — outside the timing tolerance (180s at tf=1).
     log_info = {
         "dedup_skip_strategy_ids": set(),
-        "executing_signal_by_strategy": {319: 1},  # < live_count (2): partial coverage
-        "executor_direction_infidelity_by_strategy": {319: 0},
+        "signal_emit_events_by_strategy": {
+            319: [(datetime(2026, 6, 18, 19, 0, 0), "Sell")],
+        },
     }
     cat, explanation = audit.classify_divergence(
         _strategy_row(319), bt_entries, live_trades, [], 1, log_info,
@@ -1214,3 +1220,31 @@ def test_694_direction_flip_no_log_info_stays_f_bug():
         _strategy_row(319), bt_entries, live_trades, [], 1, None,
     )
     assert cat == "F_BUG_DIRECTION_MISMATCH", f"got {cat}: {explanation}"
+
+
+def test_694_helper_live_fill_matches_nearest_emit():
+    """The fidelity helper picks the NEAREST emit and compares its action to the
+    fill — not 'any same-action emit'. A nearer opposite-action emit (the
+    producer of an executor flip) must win over a farther same-action emit."""
+    audit = load_post_market_audit_module()
+    # Faithful: nearest emit (5s) is Sell, fill Sell → True.
+    assert audit._live_fill_matches_nearest_emit(
+        _utc(2026, 6, 18, 15, 0, 10), "Sell",
+        [(datetime(2026, 6, 18, 15, 0, 5), "Sell"),
+         (datetime(2026, 6, 18, 14, 30, 0), "Buy")],
+        180,
+    ) is True
+    # Executor flip: nearest emit (5s) is Buy, fill Sell → False even though a
+    # farther Sell emit exists.
+    assert audit._live_fill_matches_nearest_emit(
+        _utc(2026, 6, 18, 15, 0, 10), "Sell",
+        [(datetime(2026, 6, 18, 15, 0, 5), "Buy"),
+         (datetime(2026, 6, 18, 14, 50, 0), "Sell")],
+        180,
+    ) is False
+    # No emit within tolerance → False (caller fails loud).
+    assert audit._live_fill_matches_nearest_emit(
+        _utc(2026, 6, 18, 15, 0, 10), "Sell",
+        [(datetime(2026, 6, 18, 19, 0, 0), "Sell")],
+        180,
+    ) is False
