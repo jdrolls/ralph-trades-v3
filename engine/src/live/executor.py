@@ -483,6 +483,145 @@ _EXIT_FILL_ANCHOR_GRACE_S = 5.0
 # is already inside the grace floor. A wider window buys nothing legitimate.
 _ENTRY_FILL_ANCHOR_LOOKBACK_S = 15.0
 
+# #584 (Forge MED): tight ACCEPTANCE proximity window (seconds) for the exit-fill
+# set. The #577 candidacy window ([entry-anchor, now+30s]) spans the whole position
+# lifetime, so a DIFFERENT same-account/same-instrument strategy's closing-side fills
+# can fall inside it. Mirroring the #508 link-script ``MAX_LEG_DELTA_SECS`` (120s),
+# only fills within this window of the most-recent (just-happened) exit fill compose
+# the exit — split fills of one exit land within seconds of each other, while a
+# neighbor strategy's fill earlier in the lifetime sits far from the burst. 120s is
+# generous for any legitimate near-simultaneous bracket/market split fill while
+# excluding an entry-adjacent neighbor fill; an exit legitimately staggered beyond it
+# fails CLOSED (DEFER -> passed price), never booking a wrong-set weighted average.
+_EXIT_FILL_CLUSTER_SECS = 120.0
+
+
+def _fill_nt_epoch(row):
+    """Epoch seconds of an ``nt_executions`` row's ``nt_time``, or ``None`` when the
+    timestamp is absent or unparseable. Tz-aware and tz-naive timestamps both work
+    (production reads both the anchor and the rows from the same UTC column, so they
+    share a frame); ``None`` disables proximity filtering for that row."""
+    ts = getattr(row, "nt_time", None)
+    if ts is None:
+        return None
+    try:
+        return ts.timestamp()
+    except Exception:  # noqa: BLE001 — unknown timestamp shape -> treat as absent
+        return None
+
+
+def _cluster_exit_fills(rows, cluster_secs):
+    """Tight ACCEPTANCE proximity gate for the exit-fill set (#584, mirrors the #508
+    ``MAX_LEG_DELTA_SECS`` candidacy-vs-acceptance split).
+
+    ``rows``: closing-side ``nt_executions`` row-likes ordered most-recent-first.
+    ``cluster_secs``: keep only fills within this many seconds of the most-recent fill.
+
+    The SQL candidacy window is generous (the whole position lifetime); this is the
+    tight bound that keeps a same-account/same-instrument NEIGHBOR strategy's EARLIER
+    closing-side fills out of the set, so a coincidental neighbor sum cannot book a
+    weighted average over the WRONG fills. KNOWN LIMITATION (#508-class, tracked
+    separately): this lookup attributes fills by account+base-instrument+close-side+
+    time, NOT by position id — so if THIS position's own exit fill is missing/late in
+    nt_executions AND a neighbor strategy runs the SAME account+instrument+close-side,
+    the anchor can land on the neighbor's most-recent cluster and (if it sums to
+    abs(position_qty)) book the neighbor's price. The current live config has NO such
+    shared-account+instrument seat, so this is latent; true position-scoped attribution
+    needs the fill->position linkage the #508 post-hoc linker provides. Fail-safe: when
+    no row carries a usable
+    ``nt_time`` (pure-logic tests / pre-timestamp rows) the rows are returned unchanged
+    (back-compat — assembly + DEFER still applies); a row lacking a timestamp while
+    others have one is dropped (production rows all carry ``nt_time``); any error
+    returns the input unchanged so the caller's assembly + DEFER still governs."""
+    try:
+        if not rows:
+            return rows
+        anchor_e = _fill_nt_epoch(rows[0])  # rows ordered nt_time DESC -> most recent first
+        if anchor_e is None:
+            return rows  # no usable timestamp -> no proximity filtering (back-compat)
+        kept = []
+        for r in rows:
+            e = _fill_nt_epoch(r)
+            if e is None:
+                continue  # timestamped anchor but this row has none -> drop
+            if 0 <= anchor_e - e <= cluster_secs:
+                kept.append(r)
+        return kept
+    except Exception:  # noqa: BLE001 — proximity gate must never break the close path
+        return rows
+
+
+def _exit_fill_qty(row):
+    """Best-effort positive int contract quantity of an ``nt_executions`` exit-fill
+    row, or ``None`` when it carries no usable quantity (NULL column / non-int).
+    ``None`` disables quantity-matching for that row -> single-most-recent fallback
+    (#584, mirrors the #508 link-script ``_cand_qty``)."""
+    q = getattr(row, "quantity", None)
+    if q is None:
+        return None
+    try:
+        qi = abs(int(q))
+    except (TypeError, ValueError):
+        return None
+    return qi if qi > 0 else None
+
+
+def _assemble_exit_fill_price(rows, leg_size):
+    """Resolve ONE position's realized exit price from its closing-side
+    ``nt_executions`` rows (#584 multi-lot / split-fill fix), returning the
+    quantity-WEIGHTED average price or ``0.0`` to DEFER.
+
+    ``rows``: list of ``nt_executions`` row-likes (``.price``, ``.quantity``) for
+        THIS position's closing side within the #577-anchored window, ordered
+        most-recent-first.
+    ``leg_size``: ``abs(position.quantity)`` — the contract count the exit must total.
+
+    Mirrors the #508 ``_assemble_leg_fills`` UNAMBIGUOUS rule — it NEVER greedily
+    guesses a subset. The bug #584 fixes is exactly that greedy default: the old
+    ``ORDER BY nt_time DESC LIMIT 1`` booked ONE partial fill's price against the
+    whole signed quantity, so a multi-lot exit landing as multiple rows at different
+    prices realized P&L off one partial instead of the weighted average. Cases, in
+    order:
+
+      1. No row carries a usable quantity (NULL column / pure-logic tests): book the
+         single most-recent fill ONLY if ``leg_size == 1`` (one fill IS the leg) —
+         this preserves the pre-#584 behaviour for 1-lot seats. A multi-lot leg with
+         no reliable quantities cannot be assembled -> DEFER (0.0).
+      2. SOME but not all rows carry a quantity (mixed known/NULL): ambiguous — a
+         single-nearest fallback would book one partial against a multi-lot leg
+         (#508 Forge CRITICAL) -> DEFER.
+      3. EVERY row carries a quantity (production path — ``nt_executions.quantity``
+         populated): when the quantities sum EXACTLY to ``leg_size`` the rows ALL
+         compose this exit unambiguously -> book the quantity-weighted average price.
+         Otherwise (sum > ``leg_size`` means an extra neighbor-round-trip fill is
+         in-window; sum < ``leg_size`` means the exit is incompletely filled / a leg
+         is still late in ``nt_executions``) there is no unambiguous assembly ->
+         DEFER (0.0). A row that composes the leg but has a NULL price also -> DEFER
+         (cannot weight it).
+
+    DEFER (0.0) leaves the realized leg on the passed price (the documented
+    #473/#577 fail-safe) and NEVER books a wrong-quantity partial's price against the
+    full position — the exact silent P&L corruption #584 is about."""
+    if not rows or leg_size <= 0:
+        return 0.0
+    qtys = [_exit_fill_qty(r) for r in rows]
+    prices = [getattr(r, "price", None) for r in rows]
+    if all(q is None for q in qtys):
+        # No reliable quantities: single most-recent fill is safe only for a 1-lot leg.
+        return float(prices[0]) if leg_size == 1 and prices[0] is not None else 0.0
+    if any(q is None for q in qtys):
+        # Mixed known/NULL quantities -> cannot reconcile safely -> DEFER.
+        return 0.0
+    if any(p is None for p in prices):
+        # A composing fill has no price -> cannot weight the average -> DEFER.
+        return 0.0
+    total = sum(qtys)
+    if total != leg_size:
+        # Extra (neighbor) or incomplete exit -> no unambiguous assembly -> DEFER.
+        return 0.0
+    weighted = sum(float(p) * q for p, q in zip(prices, qtys))
+    return weighted / leg_size
+
 
 def _frame_consistent_move(
     entry_price: float,
@@ -7711,8 +7850,21 @@ class StrategyExecutor:
         _lookup_broker_fill_time match shape (account + base instrument + side
         within a recent window). The CLOSING fill's market-position side is the
         opposite of the held position: a long (qty>0) closes with a Short-side
-        fill, a short (qty<0) closes with a Long-side fill. Most-recent match
-        wins. Additive + fallback-safe: never raises into the close path.
+        fill, a short (qty<0) closes with a Long-side fill. Additive +
+        fallback-safe: never raises into the close path.
+
+        #584 (multi-lot exit): a multi-contract exit can land as MULTIPLE
+        nt_executions rows at different prices. The old behaviour took the single
+        most-recent row (``ORDER BY nt_time DESC LIMIT 1``) and ``_close_position``
+        applied that one price to the WHOLE signed quantity — booking realized P&L
+        off one partial instead of the quantity-weighted average (silent P&L
+        corruption proportional to the intra-exit price spread). This lookup now
+        fetches every closing-side row in the anchored window and delegates to
+        ``_assemble_exit_fill_price`` to book the quantity-weighted average ONLY
+        when the rows compose the exit unambiguously (their quantities sum EXACTLY
+        to ``abs(position_qty)``), mirroring the #508 ``_assemble_leg_fills``
+        unambiguous-set rule. An incomplete/ambiguous/mixed-quantity set DEFERS
+        (returns 0.0 -> caller keeps the passed price), never guessing a subset.
 
         #473 (per-close anchor): the ``[now-180s, now+30s]`` window most-recent
         match is unlinked to a specific position. Once #473 routes EVERY close
@@ -7749,9 +7901,9 @@ class StrategyExecutor:
                     start_t = not_before
             end_t = now + timedelta(seconds=30)
             with get_db() as db:
-                row = db.execute(
+                rows = db.execute(
                     text("""
-                        SELECT price
+                        SELECT price, quantity, nt_time
                         FROM nt_executions
                         WHERE LOWER(account) = LOWER(:account)
                           AND instrument LIKE :instr_like
@@ -7759,7 +7911,7 @@ class StrategyExecutor:
                           AND nt_time >= :start_t
                           AND nt_time <= :end_t
                         ORDER BY nt_time DESC
-                        LIMIT 1
+                        LIMIT 50
                     """),
                     {
                         "account": account,
@@ -7768,9 +7920,14 @@ class StrategyExecutor:
                         "start_t": start_t,
                         "end_t": end_t,
                     },
-                ).fetchone()
-            if row and row.price is not None:
-                return float(row.price)
+                ).fetchall()
+            # #584: tighten the generous candidacy window to the just-happened exit
+            # burst (#508 acceptance-proximity gate) so a same-account neighbor's
+            # earlier closing-side fills cannot enter the set, then book the
+            # quantity-weighted average across the composing fills (unambiguous-set
+            # rule), or 0.0 to DEFER to the caller's passed price.
+            rows = _cluster_exit_fills(rows, _EXIT_FILL_CLUSTER_SECS)
+            return _assemble_exit_fill_price(rows, abs(int(position_qty)))
         except Exception as e:  # noqa: BLE001 - must never break close handling
             log.debug(
                 "broker_exit_fill_price_lookup_error: account=%s instr=%s error=%s",
