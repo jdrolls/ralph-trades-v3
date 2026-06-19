@@ -908,10 +908,11 @@ def test_accumulate_excludes_uncomputable_paired_from_matched_no_error_defer():
     # A clean computable pair + a paired-but-uncomputable pair. The uncomputable one is EXCLUDED
     # from `matched` (cannot tier-classify) and counted as matched_unscorable — NOT error-deferred
     # (the old `tier == DEFER -> return error_defer` would have killed the whole seat here).
+    # min_matched=2 so the recent-N window spans BOTH pairs (needed=1 would select only the newest).
     clean = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0)
     acc = xv.accumulate_window(
         [_session(xv.date(2026, 1, 1), [clean, _uncomputable_pair()], [100, 101])],
-        4, 0.25, 180, True, min_matched=1)
+        4, 0.25, 180, True, min_matched=2)
     assert acc["error_defer"] is False, acc
     assert acc["matched"] == 1
     assert acc["matched_unscorable"] == 1
@@ -927,6 +928,22 @@ def test_accumulate_only_uncomputable_paired_counts_not_errors():
     assert acc["error_defer"] is False, acc
     assert acc["matched"] == 0
     assert acc["matched_unscorable"] == 1
+
+
+def test_unscorable_count_is_windowed_not_full_load():
+    # Forge HIGH regression: matched_unscorable must count only the SELECTED recent-N window, NOT
+    # the full load — else stale clean history dilutes a CURRENT linkage gap (numerator/denominator
+    # window mismatch). Pool (by live open epoch): 3 OLD uncomputable (t=1,2,3) + 1 recent
+    # computable (t=100) + 1 recent uncomputable (t=101). needed=2 -> window = 2 newest =
+    # {t=100 computable, t=101 uncomputable}. So matched_unscorable must be 1 (windowed), NOT 4.
+    old_u = [_uncomputable_pair(t_bt=i, t_live=i) for i in (1, 2, 3)]
+    recent_c = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=100, t_live=100)
+    recent_u = _uncomputable_pair(t_bt=101, t_live=101)
+    sess = _session(xv.date(2026, 1, 1), old_u + [recent_c, recent_u], [100, 101])
+    acc = xv.accumulate_window([sess], 4, 0.25, 180, True, min_matched=2)
+    assert acc["matched"] == 1, acc            # only the recent computable pair is in the window
+    assert acc["matched_unscorable"] == 1, acc  # only the recent uncomputable pair (NOT all 4)
+    assert acc["error_defer"] is False, acc
 
 
 def test_build_session_pairs_threads_uncomputable_flag_true():

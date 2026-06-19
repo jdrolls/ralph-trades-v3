@@ -443,24 +443,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "error_defer": error_defer,
         }
 
-    # #690: a paired round-trip whose LIVE side is uncomputable (single-leg) cannot be tier-
-    # classified. EXCLUDE it from the scored/selected pool (so it never error-defers the seat and
-    # never wastes a recent-N slot) and COUNT it, so a seat whose paired trades are mostly
-    # unverifiable defers downstream. Its backtest partner already mapped (it is NOT unmatched_bt);
-    # an UNPAIRED uncomputable round-trip never enters `pairs` (it is unmatched_live — overtrading).
-    matched_pairs = []
+    # #690: build the recent-N window over ALL pairs — computable AND paired-uncomputable — so the
+    # unscorable count and the scored `matched` count share ONE window. (Forge HIGH: counting
+    # matched_unscorable over the FULL load while `matched` is the recent-N slice would let stale
+    # clean history dilute a CURRENT linkage gap; the rate gate's denominator must be the seat's
+    # PAIRED trades in the SCORED window, matching the comment in decide_execution_verdict.) A
+    # paired round-trip whose LIVE side is uncomputable (single-leg) cannot be tier-classified, so
+    # WITHIN the selected window it is counted as matched_unscorable (excluded from scoring; never
+    # error-defers the seat); its backtest partner already mapped (it is NOT unmatched_bt). An
+    # UNPAIRED uncomputable round-trip never enters `pairs` (it is unmatched_live — overtrading).
+    all_pairs = []
     original_index = 0
     for session_index, session in enumerate(sessions):
         for pair in session.get("pairs") or []:
             _, _live = _pair_parts(pair)
-            if isinstance(_live, dict) and _live.get("uncomputable"):
-                matched_unscorable += 1
-                continue
-            matched_pairs.append({
+            all_pairs.append({
                 "session_index": session_index,
                 "pair": pair,
                 "sort_epoch": _pair_sort_epoch(pair),
                 "original_index": original_index,
+                "unscorable": bool(isinstance(_live, dict) and _live.get("uncomputable")),
             })
             original_index += 1
 
@@ -471,19 +473,26 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     if needed < 1:
         needed = DEFAULT_MIN_MATCHED
 
-    # #666: in cross-seat mode score EVERY pooled matched pair (no recent-N truncation) so a
-    # current-seat T0 can never be displaced by newer sibling fills. max() keeps the
-    # fewer-than-N benign-defer path intact.
+    # #666: in cross-seat mode score EVERY pooled pair (no recent-N truncation) so a current-seat
+    # T0 can never be displaced by newer sibling fills. max() keeps the fewer-than-N benign-defer
+    # path intact. (#690: the pool now includes paired-uncomputable pairs; counting them over the
+    # same full pooled window keeps the rate-gate numerator/denominator windows aligned — the
+    # residual cross-seat sibling dilution is inherent to #666's full-pool design and default-OFF.)
     if cross_seat:
-        needed = max(needed, len(matched_pairs))
+        needed = max(needed, len(all_pairs))
 
-    # Stable, deterministic #589 slice: equal timestamps fall back to original traversal order.
-    # If fewer than N matched pairs exist, keep all of them so decide_execution_verdict's
-    # unchanged count gate emits the benign defer rather than silently dropping evidence.
-    ordered_pairs = sorted(matched_pairs, key=lambda item: (item["sort_epoch"], item["original_index"]))
+    # Stable, deterministic #589 slice over the combined pool: equal timestamps fall back to
+    # original traversal order. Fewer than N pairs -> keep all (the count gate emits the benign
+    # defer rather than silently dropping evidence).
+    ordered_pairs = sorted(all_pairs, key=lambda item: (item["sort_epoch"], item["original_index"]))
     selected_pairs = ordered_pairs[-needed:] if len(ordered_pairs) >= needed else ordered_pairs
+    # Within the SAME selected window: computable pairs are scored (matched, below); paired-
+    # uncomputable pairs are counted (matched_unscorable) for the rate gate — one shared window.
     selected_by_session = {}
     for item in selected_pairs:
+        if item["unscorable"]:
+            matched_unscorable += 1
+            continue
         selected_by_session.setdefault(item["session_index"], []).append(item)
 
     # Span start = earliest session_date among sessions holding a SELECTED pair, computed in the
