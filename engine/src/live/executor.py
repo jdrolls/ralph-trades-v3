@@ -167,7 +167,34 @@ def _signal_window_bar_limit(base_tf: str) -> int:
 # discarded by the stale-break as too old to act on. That discard is
 # intentional fail-safe behavior (chasing an hour-old breakout at reopen
 # prices is worse than the divergence it creates) and surfaces in the journal
-# as signal_lookback_stale_break.
+# as signal_lookback_stale_break PLUS the distinct late_bucket_skipped marker
+# (#586 item 1: bucket label + completion delay + count of discarded actionable
+# signals) that PostMarketCheck greps to treat the never-emitted trade as an
+# EXPECTED-MISS rather than an execution-fidelity divergence.
+def _count_actionable_signals(df: pd.DataFrame) -> int:
+    """Count rows carrying an entry_long OR entry_short True (#586 item 1).
+
+    Used at the late-bucket stale-break to report how many ACTIONABLE signals
+    were in the discarded stale tail, so PostMarketCheck can treat them as an
+    expected-miss. Robust to a frame missing either column and to NaN cells
+    (a strategy module may emit only one of the two columns, or NaN). Pure +
+    column-agnostic so it can be unit-tested without the live executor.
+    """
+    if df is None or len(df) == 0:
+        return 0
+    el = (
+        df["entry_long"].fillna(False).astype(bool)
+        if "entry_long" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    es = (
+        df["entry_short"].fillna(False).astype(bool)
+        if "entry_short" in df.columns
+        else pd.Series(False, index=df.index)
+    )
+    return int((el | es).sum())
+
+
 def _drop_incomplete_trailing_bucket(
     resampled: pd.DataFrame, source_index: pd.DatetimeIndex, tf_minutes: int
 ) -> pd.DataFrame:
@@ -2255,6 +2282,14 @@ class StrategyExecutor:
         MAX_LOOKBACK_BARS = 30
         base_lookback = 3 if base_tf == "1m" else 2
 
+        # #586 item 1: the PRE-advance watermark (tz-naive), captured so the
+        # late-bucket skip count below can be anchored to UNSEEN bars only. The
+        # lookback window overlaps 2-3 bars tick-to-tick, so without this anchor
+        # a trickle/sparse/halt scenario (new stale bars arriving one-per-tick)
+        # would re-count the same actionable bars every tick, and PMC's per-line
+        # SUM would over-subtract from expected_but_not_emitted and mask a
+        # genuine divergence. None on startup → count the whole stale tail once.
+        prev_watermark_naive = None
         if strategy._last_evaluated_bar_time is None:
             # Startup/restart — narrow window, preserves V4.1.7 semantics.
             lookback = min(base_lookback, len(signals))
@@ -2264,6 +2299,7 @@ class StrategyExecutor:
             last_eval = pd.Timestamp(strategy._last_evaluated_bar_time)
             if last_eval.tzinfo is not None:
                 last_eval = last_eval.tz_convert("UTC").tz_localize(None)
+            prev_watermark_naive = last_eval
             sig_idx = pd.DatetimeIndex(signals.index)
             if sig_idx.tz is not None:
                 sig_idx_naive = sig_idx.tz_convert("UTC").tz_localize(None)
@@ -2284,6 +2320,39 @@ class StrategyExecutor:
         # Raised ceiling from 5 to 30 min to match the widened lookback window.
         now_utc = pd.Timestamp.utcnow().tz_localize(None)
         max_age = pd.Timedelta(minutes=30)
+
+        # #586 item 2: SURFACE (do not silently act on) a base_timeframe /
+        # signals-index-spacing mismatch. The staleness grace below (the bar's
+        # own duration, label -> close) uses tf_mult, derived from the
+        # base_timeframe param. For every healthy seat the signals are indexed at
+        # the base frame, so tf_mult == the real spacing and this is exact. The
+        # #586 review flagged a latent case: if an MTF row ever carried
+        # base_timeframe != its signals' index granularity, tf_mult would
+        # MIS-estimate the bucket duration. We deliberately do NOT derive the
+        # grace from the observed spacing instead: on an irregular index the
+        # median could fall BELOW the true bucket size and UNDER-grant the age
+        # window, dropping a genuinely-fresh bar as stale — a missed real trade,
+        # which on money-path is worse than the bounded (30-min-capped) over-grant
+        # it would fix. Instead we keep the conservative tf_mult grace and WARN so
+        # the operator can correct the seat config. No seat trips this today.
+        if len(signals.index) >= 2:
+            _sp_deltas = pd.DatetimeIndex(signals.index).to_series().diff().dropna()
+            if not _sp_deltas.empty:
+                _spacing_min = _sp_deltas.median().total_seconds() / 60.0
+                # Only warn when the observed spacing is FINER than tf_mult — i.e.
+                # the param claims a coarser bucket than the index actually has,
+                # the over-grant condition #586 flags. A COARSER median (a sparse
+                # instrument's dropped empty buckets widen the gaps) is expected
+                # and safe; warning on it would be per-tick telemetry noise
+                # (#586 re-verify NEW-LOW).
+                if _spacing_min > 0 and _spacing_min < tf_mult - 0.5:
+                    log.warning(
+                        "signal_index_spacing_mismatch: strategy_id=%d base_tf=%s "
+                        "tf_mult=%d index_spacing_min=%.2f — staleness grace uses "
+                        "tf_mult; verify base_timeframe matches the signals index "
+                        "(issue #586 item 2)",
+                        strategy.id, base_tf, tf_mult, _spacing_min,
+                    )
 
         # V4.1.42 (issue #270): Advance watermark BEFORE the dedup/return path
         # so a no-signal or dedup-skipped bar still moves the watermark forward
@@ -2312,10 +2381,59 @@ class StrategyExecutor:
                 # V4.1.42 (issue #271): break, not continue — loop runs
                 # newest-to-oldest, so once we hit a stale bar every older bar
                 # is also stale.
+                completion_delay = now_utc - bar_close
                 log.info(
                     "signal_lookback_stale_break: strategy_id=%d bar_time=%s age=%s",
-                    strategy.id, bt, (now_utc - bar_close),
+                    strategy.id, bt, completion_delay,
                 )
+                # #586 item 1: the discard above is intentional fail-safe
+                # behavior (a base_tf bucket completing > max_age after its close
+                # — the session-final bucket only completable at reopen, a halt,
+                # or a very sparse instrument — is too old to act on). Emit a
+                # DISTINCT, greppable `late_bucket_skipped` marker carrying the
+                # bucket label, base_tf, completion delay, and the number of
+                # ACTIONABLE (entry_long/entry_short) signals in the discarded
+                # stale tail. The loop runs newest-first, so every bar at index
+                # 0..i is also stale and discarded — recent.iloc[:i+1] is the
+                # discarded set.
+                #
+                # GATED ON STEADY-STATE (prev_watermark_naive is not None): we
+                # emit the EXPECTED-MISS marker ONLY when the executor was
+                # already running and a bucket completed late (the session-final
+                # bucket at reopen, a halt, a sparse instrument). On a cold
+                # startup/restart (watermark None) the stale discard may instead
+                # be an executor-DOWNTIME catch-up — real missed trades the
+                # operator MUST see — so we do NOT emit late_bucket_skipped there;
+                # the generic signal_lookback_stale_break above keeps it visible
+                # and PMC (correctly) still counts the gap. (#586 review HIGH —
+                # subtracting a downtime gap would mask a real divergence.)
+                #
+                # We also count only the UNSEEN bars (index > the pre-advance
+                # watermark): the lookback window overlaps 2-3 bars tick-to-tick,
+                # so counting the whole tail every tick would re-count the same
+                # actionable bar, and PMC's per-line SUM would over-subtract and
+                # mask a real divergence (#586 review HIGH).
+                if prev_watermark_naive is not None:
+                    stale_tail = recent.iloc[: i + 1]
+                    if not stale_tail.empty:
+                        _tail_idx = pd.DatetimeIndex(stale_tail.index)
+                        _tail_idx_naive = (
+                            _tail_idx.tz_convert("UTC").tz_localize(None)
+                            if _tail_idx.tz is not None
+                            else _tail_idx
+                        )
+                        stale_tail = stale_tail[_tail_idx_naive > prev_watermark_naive]
+                    skipped_signals = _count_actionable_signals(stale_tail)
+                    # PostMarketCheck greps this marker to treat the
+                    # would-be-but-never-emitted trade as an EXPECTED-MISS class
+                    # (subtracted from expected_but_not_emitted) so it doesn't
+                    # pollute the execution-fidelity funnel as a phantom
+                    # divergence.
+                    log.info(
+                        "late_bucket_skipped: strategy_id=%d bucket_label=%s base_tf=%s "
+                        "completion_delay=%s skipped_signals=%d",
+                        strategy.id, bt, base_tf, completion_delay, skipped_signals,
+                    )
                 break
             bar = recent.iloc[i]
             bars_ago = len(recent) - 1 - i
@@ -2483,6 +2601,32 @@ class StrategyExecutor:
         }
         base_tf = strategy.parameters.get("base_timeframe", "1m")
         timeout_seconds = _tf_secs.get(base_tf, 60) * 1.5
+
+        # #586 item 3: AUDIT + TRIPWIRE for the next-bucket-open alignment gap.
+        # _process_pending_next_bar_entries fires the deferred dispatch on the
+        # next 1m PRINT in md_feed (latest_ts > signal_ts), but the backtester's
+        # next_bar_open reference for a non-1m seat is the next BASE_TF BUCKET
+        # open. For a 1m seat the two coincide, so the current behavior is exact.
+        # For a non-1m seat they diverge (the live fill references a ~1-min-later
+        # bar, the BT references a full-bucket-later open) — a fill-reference
+        # divergence, NOT a regression (Forge MED-2 on PR #583).
+        #
+        # Live-DB audit (2026-06-19): ZERO live_strategies rows use
+        # entry_timing_mode='next_bar_open' (every seat is 'signal_close'), so
+        # this path is dormant and the alignment gap cannot bite today. Rather
+        # than carry the risk of an untestable next-bucket-alignment rewrite for
+        # a feature no seat uses, we DOCUMENT the gap here and emit a loud
+        # tripwire the moment a non-1m seat ever enables it — so the divergence
+        # is operator-visible at activation instead of silently mispricing fills.
+        if base_tf != "1m":
+            log.warning(
+                "next_bar_open_nonbase_tf_alignment: strategy_id=%d base_tf=%s "
+                "— deferred dispatch fires on the next 1m print, NOT the next "
+                "%s bucket open; live fill reference diverges from the backtest's "
+                "next-bucket-open (issue #586 item 3). Audit/fix before relying "
+                "on this seat's fidelity.",
+                strategy.id, base_tf, base_tf,
+            )
 
         now_utc = datetime.now(_timezone.utc)
         pending = {
@@ -8849,7 +8993,17 @@ class StrategyExecutor:
             # Generate signals for all bars
             try:
                 signals = module.generate_signals(data, strategy.parameters)
-            except Exception:
+            except Exception as e:
+                # #586 item 4: warmup replay must never crash the executor, but
+                # a SILENT swallow here degrades the seat to "no warmup position"
+                # — which can re-introduce the opposite-direction entry this
+                # method exists to prevent. Log loudly (warning lands at the
+                # executor's INFO level) so a broken replay path is debuggable
+                # instead of vanishing.
+                log.warning(
+                    "warmup_signal_generation_failed: strategy_id=%d instrument=%s err=%s",
+                    strategy.id, strategy.instrument_id, str(e),
+                )
                 continue
 
             if signals.empty:
