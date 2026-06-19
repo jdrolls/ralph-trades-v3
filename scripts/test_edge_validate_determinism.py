@@ -501,7 +501,8 @@ def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# #614 — null the executor after a break; cap inline-fallback retries.
+# #614/#618 — null the executor after a break (#614); FAIL-CLOSED on break:
+# error-defer gap items, never inline-recompute in the parent (#618).
 # --------------------------------------------------------------------------- #
 
 class SubmitRaisesBrokenPoolExecutor:

@@ -131,6 +131,9 @@ class InlineExecutor:
             future.set_exception(exc)
         return future
 
+    def shutdown(self, *a, **k):
+        return None
+
 
 class BrokenPoolExecutor:
     def __init__(self, *args, **kwargs):
@@ -404,7 +407,8 @@ def test_partial_pool_break_keeps_completed_defers_gap(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# #614 — null the executor after a break; cap inline-fallback retries.
+# #614/#618 — null the executor after a break (#614); FAIL-CLOSED on break:
+# error-defer gap items, never inline-recompute in the parent (#618).
 # --------------------------------------------------------------------------- #
 
 class SubmitRaisesBrokenPoolExecutor:
@@ -479,8 +483,10 @@ def _install_main_shims(monkeypatch, execution_verify, persist_db, compute_fn):
     """Wire execution_verify.main() to run against in-memory fakes (no DB, no engine)."""
     seats = synthetic_seats()
     monkeypatch.setattr(execution_verify, "_load_seats", lambda db, args: list(seats))
+    # _seat_to_dict gained an `args` param (#666 cross-seat fills); accept it so the shim
+    # matches main()'s 5-arg call site (was a stale 4-arg lambda → pre-existing TypeError).
     monkeypatch.setattr(execution_verify, "_seat_to_dict",
-                        lambda seat, db, ws, td: seat)
+                        lambda seat, db, ws, td, a=None: seat)
     monkeypatch.setattr(execution_verify, "_prepare_for_fork", lambda seats: None)
     monkeypatch.setattr(execution_verify, "compute_seat_verdict", compute_fn)
     monkeypatch.setattr(execution_verify, "persist_seat_result",
