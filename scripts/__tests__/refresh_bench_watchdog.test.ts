@@ -81,6 +81,42 @@ describe('installWatchdog — fail-closed on spawn failure', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Unit: the watchdog child spawns via process.execPath, NOT a bare 'bun' that
+// requires a $PATH lookup (issue #689). systemd user units run with a restricted
+// PATH that excludes ~/.bun/bin, so a bare 'bun' argv[0] made the spawn throw
+// ENOENT → armed=false → the whole refresh fail-closed every night. Capturing
+// argv[0] off the injectable spawnFn pins the absolute-binary contract: it would
+// FAIL against the old bare-'bun' code, and never depends on the test host's PATH.
+// ---------------------------------------------------------------------------
+describe('installWatchdog — spawns via process.execPath (PATH-independent, issue #689)', () => {
+  test('argv[0] is the absolute bun binary (process.execPath), not bare "bun"', () => {
+    let capturedArgv: string[] | null = null;
+    const capturingSpawn = ((argv: string[]) => {
+      capturedArgv = argv;
+      // Return a minimal stub so installWatchdog's success path completes without
+      // launching a real child (we only care about the argv it was handed).
+      return { stdin: { end() {} }, kill() {} } as unknown as ReturnType<typeof Bun.spawn>;
+    }) as unknown as typeof Bun.spawn;
+
+    const wd = installWatchdog(1, capturingSpawn);
+    try {
+      expect(wd.armed).toBe(true);
+      expect(capturedArgv).not.toBeNull();
+      const argv = capturedArgv as unknown as string[];
+      // The fix: argv[0] === process.execPath (absolute), never the bare 'bun'.
+      expect(argv[0]).toBe(process.execPath);
+      expect(argv[0]).not.toBe('bun');
+      expect(argv[0]).toContain('/'); // absolute path, no PATH resolution needed
+      // The rest of the contract is unchanged: -e <src> <pid> <timeout>.
+      expect(argv[1]).toBe('-e');
+      expect(argv[argv.length - 1]).toBe(String(1));
+    } finally {
+      wd.clear();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Integration: the watchdog kills a SYNCHRONOUS busy loop (issue #619 ISC-1/2).
 //
 // This reproduces #619's exact failure mode: a `while(true){}` that pins the main
