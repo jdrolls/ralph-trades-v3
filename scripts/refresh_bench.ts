@@ -5233,7 +5233,12 @@ export function installWatchdog(
 ): Watchdog {
   let child: ReturnType<typeof Bun.spawn> | null = null;
   try {
-    child = spawnFn(['bun', '-e', WATCHDOG_CHILD_SRC, String(process.pid), String(timeoutSec)], {
+    // process.execPath is the absolute path to the bun binary that launched this
+    // process — using it instead of the bare string 'bun' removes the $PATH lookup
+    // that fails under systemd user units (restricted PATH excludes ~/.bun/bin).
+    // (issue #689 — forward-test-bench-refresh.service failed nightly because the
+    // watchdog could not arm with bare 'bun'.)
+    child = spawnFn([process.execPath, '-e', WATCHDOG_CHILD_SRC, String(process.pid), String(timeoutSec)], {
       // stdin: 'pipe' — the parent holds the write end; when the parent process
       // exits (clean OR crash OR external kill) the OS closes it → child EOFs →
       // child exits without killing. stderr inherited so the 🚨 line lands in the
