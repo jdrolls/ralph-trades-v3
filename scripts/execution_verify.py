@@ -186,7 +186,17 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
 
         if bt_trade.get("action") != live_trade.get("action"):
             return "T0"
-        if int(live_trade.get("size")) != int(bt_trade.get("size")):
+        # Size fidelity is the one axis that is NOT account-agnostic: the same winner runs a
+        # different contract_size per prop account (a micro bench seat vs a full live seat).
+        # In CROSS-SEAT mode (#666) each live round-trip carries `expected_size` = the configured
+        # size of ITS source seat, so a sibling correctly trading its own configured size is NOT
+        # false-flagged T0 against the current seat's size. When `expected_size` is absent
+        # (single-seat path) fall back to bt_trade["size"] (= the current seat's expected_qty) so
+        # behaviour is byte-identical. Either way a seat trading the WRONG size for its own config
+        # still trips T0 — "a T0 never rides through".
+        live_expected = live_trade.get("expected_size")
+        size_baseline = live_expected if live_expected is not None else bt_trade.get("size")
+        if int(live_trade.get("size")) != int(size_baseline):
             return "T0"
 
         timing_ok = abs(float(live_time) - float(bt_time)) <= float(timing_tol_secs)
@@ -327,6 +337,10 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
             "live_trade": {
                 "action": live_src.get("action"),
                 "size": live_src.get("size"),
+                # #666: thread the source seat's configured size so classify_trade_tier scores
+                # size fidelity against the seat the fill actually belongs to (None in single-seat
+                # mode -> classify falls back to bt_trade["size"], byte-identical).
+                "expected_size": live_src.get("expected_size"),
                 "entry_price": live_src.get("entry_price"),
                 "exit_price": live_src.get("exit_price"),
                 "opened_at_s": _epoch_seconds(live_src.get("opened_at")),
@@ -631,7 +645,7 @@ def _effective_window_start(window_start, reset_at):
     return max(window_start, epoch_date)
 
 
-def _load_live_roundtrips(db, sid, window_start_date):
+def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_seat=False):
     """
     Load live round trips from nt_executions as ground truth.
 
@@ -639,22 +653,61 @@ def _load_live_roundtrips(db, sid, window_start_date):
     exit-side fill; quantity-weighted averages are used when multiple same-side
     fills exist. Missing entry-side or exit-side fill price marks the trade
     uncomputable so the caller can error-defer.
+
+    #666 CROSS-SEAT mode: by default (cross_seat=False) fills are scoped to THIS seat's
+    own live_strategy_id — byte-identical to the historical behaviour. When cross_seat=True
+    (and a winner_id is supplied), fills are unioned across EVERY enabled seat running the
+    SAME winner_id (the current seat is always included even if disabled), so a freshly
+    enrolled bench seat immediately inherits the full fill history of a live sibling running
+    the identical strategy on the identical instrument (instrument is functionally determined
+    by winner_id). The backtest counterfactual is account-agnostic on direction/timing/price;
+    the one account-specific axis — contract size — is preserved per source seat via the
+    `source_contract_size` column -> each round-trip's `expected_size` (consumed by
+    classify_trade_tier so a sibling correctly trading ITS configured size is not false-T0'd).
+
+    Per-sibling reset flooring: each sibling contributes only fills at/after ITS OWN
+    execution_evidence_reset_at (#530), so a sibling re-pointed at this winner mid-window
+    cannot leak its prior strategy's fills into this verdict. The caller passes the UN-floored
+    staleness base as window_start_date in cross-seat mode; the per-sibling reset clause does
+    all the flooring, including the current seat's own epoch.
     """
     from sqlalchemy import text
 
-    rows = db.execute(
-        text(
-            "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
-            "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
-            "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
-            "ne.quantity AS fill_quantity "
-            "FROM nt_executions ne "
-            "JOIN live_positions lp ON ne.matched_position_id = lp.id "
-            "WHERE lp.live_strategy_id = :sid AND lp.opened_at >= :start "
-            "ORDER BY lp.id, ne.nt_time"
-        ),
-        {"sid": sid, "start": window_start_date},
-    ).fetchall()
+    if cross_seat and winner_id is not None:
+        rows = db.execute(
+            text(
+                "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
+                "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
+                "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
+                "ne.quantity AS fill_quantity, sib.contract_size AS source_contract_size "
+                "FROM nt_executions ne "
+                "JOIN live_positions lp ON ne.matched_position_id = lp.id "
+                "JOIN live_strategies sib ON lp.live_strategy_id = sib.id "
+                # current seat ALWAYS included (even if disabled, e.g. a --strategy-id run);
+                # plus every OTHER enabled seat on the same winner.
+                "WHERE (sib.id = :sid OR (sib.winner_id = :winner_id AND sib.is_enabled = true)) "
+                "AND lp.opened_at >= :start "
+                # per-sibling evidence epoch: a re-pointed sibling contributes only post-swap fills.
+                "AND (sib.execution_evidence_reset_at IS NULL "
+                "     OR lp.opened_at >= sib.execution_evidence_reset_at) "
+                "ORDER BY lp.id, ne.nt_time"
+            ),
+            {"sid": sid, "winner_id": winner_id, "start": window_start_date},
+        ).fetchall()
+    else:
+        rows = db.execute(
+            text(
+                "SELECT lp.id AS position_id, lp.quantity AS position_quantity, "
+                "lp.opened_at AS opened_at, lp.closed_at AS closed_at, "
+                "ne.nt_time AS nt_time, ne.side AS side, ne.price AS price, "
+                "ne.quantity AS fill_quantity "
+                "FROM nt_executions ne "
+                "JOIN live_positions lp ON ne.matched_position_id = lp.id "
+                "WHERE lp.live_strategy_id = :sid AND lp.opened_at >= :start "
+                "ORDER BY lp.id, ne.nt_time"
+            ),
+            {"sid": sid, "start": window_start_date},
+        ).fetchall()
 
     grouped = {}
     for row in rows:
@@ -712,11 +765,19 @@ def _load_live_roundtrips(db, sid, window_start_date):
         # side) via the shared session-aware src.live.session.session_date so a cross-midnight
         # (ASIA) session's legs pair (#629). Byte-identical for non-wrap sessions.
         session_date = opened_at.date() if hasattr(opened_at, "date") else None
+        # #666: in cross-seat mode each fill row carries its SOURCE seat's contract_size; the
+        # round-trip's expected_size is that seat's configured contract qty so classify_trade_tier
+        # scores size fidelity against the seat the fill belongs to. None in single-seat mode
+        # (column not selected) -> classify falls back to the BT counterfactual size (unchanged).
+        expected_size = None
+        if cross_seat:
+            expected_size = _expected_contract_qty(_row_get(first, "source_contract_size"))
         trades.append({
             "opened_at": opened_at,
             "closed_at": closed_at,
             "action": action,
             "size": abs(pos_qty),
+            "expected_size": expected_size,
             "entry_price": entry_price,
             "exit_price": exit_price,
             "session_date": session_date,
@@ -1209,11 +1270,34 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         return _defer_result_dict(seat, f"defer: DB/orchestration error: {exc}", True)
 
 
+def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, args):
+    """#666: resolve (window_start, live_roundtrips) for a seat, honouring --cross-seat-fills.
+
+    Cross-seat ON: window_start is the UN-floored staleness base (so the backtest counterfactual,
+    filtered at window_start, spans the full sibling fill history); the per-sibling
+    execution_evidence_reset_at clause inside the loader does ALL the flooring, including this
+    seat's own epoch. Cross-seat OFF: window_start is floored at THIS seat's epoch and the loader
+    scopes to this live_strategy_id only — byte-identical to the historical single-seat path.
+    """
+    cross_seat = bool(getattr(args, "cross_seat_fills", False))
+    if cross_seat:
+        window_start = window_start_base
+    else:
+        window_start = _effective_window_start(window_start_base, reset_at)
+    roundtrips = _load_live_roundtrips(
+        db, sid, window_start, winner_id=winner_id, cross_seat=cross_seat
+    )
+    return window_start, roundtrips
+
+
 def verify_seat(db, seat, args, slippage_eta) -> dict:
     target_date = date.today()
     match_staleness_days = getattr(args, "match_staleness_days", args.window_days)
     window_start_base = target_date - timedelta(days=match_staleness_days)
-    window_start = _effective_window_start(window_start_base, _row_get(seat, "execution_evidence_reset_at"))
+    window_start, roundtrips = _load_roundtrips_for_seat(
+        db, _row_get(seat, "id"), _row_get(seat, "winner_id"),
+        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args,
+    )
     seat_dict = {
         "id": _row_get(seat, "id"),
         "execution_status": _row_get(seat, "execution_status"),
@@ -1227,7 +1311,7 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "session_start": _row_get(seat, "session_start"),
         "session_end": _row_get(seat, "session_end"),
         "trading_days": _row_get(seat, "trading_days"),
-        "live_roundtrips": _load_live_roundtrips(db, _row_get(seat, "id"), window_start),
+        "live_roundtrips": roundtrips,
         "window_start": window_start,
         "target_date": target_date,
     }
@@ -1290,10 +1374,13 @@ def _load_seats(db, args):
     ).fetchall()
 
 
-def _seat_to_dict(seat, db, window_start_base, target_date):
+def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
     sid = _row_get(seat, "id")
-    window_start = _effective_window_start(
-        window_start_base, _row_get(seat, "execution_evidence_reset_at")
+    # #666: args carries --cross-seat-fills. Default None (no args) -> single-seat path, so any
+    # caller/test that omits args keeps the historical behaviour byte-identical.
+    window_start, roundtrips = _load_roundtrips_for_seat(
+        db, sid, _row_get(seat, "winner_id"),
+        _row_get(seat, "execution_evidence_reset_at"), window_start_base, args,
     )
     return {
         "id": sid,
@@ -1312,7 +1399,7 @@ def _seat_to_dict(seat, db, window_start_base, target_date):
         "session_end": _row_get(seat, "session_end"),
         "trading_days": _row_get(seat, "trading_days"),
         "best_session": _row_get(seat, "best_session"),
-        "live_roundtrips": _load_live_roundtrips(db, sid, window_start),
+        "live_roundtrips": roundtrips,
         "window_start": window_start,
         "target_date": target_date,
     }
@@ -1463,6 +1550,13 @@ def _parse_args(argv=None):
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
+    parser.add_argument("--cross-seat-fills", action="store_true",
+                        help="#666: union live fills across ALL enabled seats sharing the seat's "
+                             "winner_id (same strategy+instrument, account-agnostic executor path) "
+                             "instead of the seat's own live_strategy_id only — lets a freshly "
+                             "enrolled bench seat inherit a live sibling's full fill history to "
+                             "reach min_matched. Per-sibling evidence-epoch flooring preserved; "
+                             "size fidelity scored per source seat. Default OFF (validate first).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
@@ -1494,7 +1588,8 @@ def main(argv=None):
     print(f"window_days={args.window_days} match_staleness_days={args.match_staleness_days} "
           f"min_matched={args.min_matched} "
           f"coverage_min={args.coverage_min} unmatched_live_rate_max={args.unmatched_live_rate_max} "
-          f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} dry_run={args.dry_run}")
+          f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} "
+          f"cross_seat_fills={getattr(args, 'cross_seat_fills', False)} dry_run={args.dry_run}")
 
     results = []
     commit_failures = 0
@@ -1512,7 +1607,7 @@ def main(argv=None):
         target_date = date.today()
         window_start_base = target_date - timedelta(days=args.match_staleness_days)
         seats = [
-            _seat_to_dict(seat, db, window_start_base, target_date)
+            _seat_to_dict(seat, db, window_start_base, target_date, args)
             for seat in seats_raw
         ]
     finally:
