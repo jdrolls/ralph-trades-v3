@@ -87,6 +87,7 @@ class _Args:
     timing_tol_secs = xv.DEFAULT_TIMING_TOL_SECS
     coverage_min = xv.DEFAULT_COVERAGE_MIN
     unmatched_live_rate_max = xv.DEFAULT_UNMATCHED_LIVE_RATE_MAX
+    uncomputable_rate_max = xv.DEFAULT_UNCOMPUTABLE_RATE_MAX
     dry_run = False
 
 
@@ -879,6 +880,86 @@ def test_no_ground_truth_path_distinct_from_real_t0_quarantine():
     )
     assert acc["matched"] == 1
     assert status == "quarantined", reason
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Skip-uncomputable + rate-gate (issue #690 / #704 step 2)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# The old `any(uncomputable) -> defer` short-circuit stranded 35 bench seats: a seat whose
+# live session overlaps the nightly link-roundtrip -> exec-verify batch window always has
+# late-session single-leg round-trips at scoring time (the opposite leg is linked by the NEXT
+# night's run), so one transient uncomputable round-trip deferred a seat with 40+ computable
+# ones. _filter_computable_roundtrips SKIPS the uncomputable round-trips (no fidelity signal)
+# and scores the remainder; a RATE cap still DEFERS a seat that is MOSTLY uncomputable.
+
+
+def _rt(uncomputable):
+    """Minimal round-trip dict — compute_seat_verdict's short-circuit only reads 'uncomputable'."""
+    return {"uncomputable": uncomputable}
+
+
+def test_filter_computable_empty_returns_no_defer():
+    # Empty load -> ([], None): the caller's `if not live` no-ground-truth defer (#503) owns it.
+    out, reason = xv._filter_computable_roundtrips([], 0.5)
+    assert out == []
+    assert reason is None
+
+
+def test_filter_computable_all_computable_passes_through():
+    live = [_rt(False), _rt(False), _rt(False)]
+    out, reason = xv._filter_computable_roundtrips(live, 0.5)
+    assert reason is None
+    assert len(out) == 3 and all(not t["uncomputable"] for t in out)
+
+
+def test_filter_computable_skips_uncomputable_under_cap():
+    # 1 of 4 uncomputable (rate 0.25 <= 0.5): drop the single-leg one, score the 3 computable.
+    live = [_rt(False), _rt(True), _rt(False), _rt(False)]
+    out, reason = xv._filter_computable_roundtrips(live, 0.5)
+    assert reason is None
+    assert len(out) == 3 and all(not t["uncomputable"] for t in out)
+
+
+def test_filter_computable_rate_gate_defers_when_mostly_uncomputable():
+    # 3 of 4 uncomputable (rate 0.75 > 0.5): systematic linkage gap -> DEFER, score nothing.
+    live = [_rt(True), _rt(True), _rt(True), _rt(False)]
+    out, reason = xv._filter_computable_roundtrips(live, 0.5)
+    assert out == []
+    assert reason is not None and "uncomputable" in reason and "3/4" in reason
+
+
+def test_filter_computable_rate_gate_boundary_inclusive_passes():
+    # rate exactly == cap is NOT > cap -> passes (skip the uncomputable, score the remainder).
+    live = [_rt(True), _rt(False)]
+    out, reason = xv._filter_computable_roundtrips(live, 0.5)
+    assert reason is None
+    assert len(out) == 1
+
+
+def test_filter_computable_seat_311_shape_proceeds():
+    # Seat 311's live shape on dora prod: 39 computable + 7 single-leg = 0.15 rate. Must NOT
+    # rate-gate; the 7 uncomputable are skipped and the 39 computable proceed to scoring.
+    live = [_rt(False)] * 39 + [_rt(True)] * 7
+    out, reason = xv._filter_computable_roundtrips(live, xv.DEFAULT_UNCOMPUTABLE_RATE_MAX)
+    assert reason is None
+    assert len(out) == 39
+
+
+def test_compute_seat_verdict_rate_gate_defers_before_backtest():
+    # Integration: a mostly-uncomputable seat returns the rate-gate defer WITHOUT reaching the
+    # backtest — is_error_defer is False (a reached-but-failed backtest sets it True via the outer
+    # except), proving the short-circuit fired before _import_edge_validate / run_full_backtest.
+    seat = _seat(live_roundtrips=[_rt(True)] * 8 + [_rt(False)] * 2,
+                 window_start=None, target_date=None)
+    result = xv.compute_seat_verdict(seat, _ArgsDry(), slippage_eta=None)
+    assert result["status"] == "verifying", result
+    assert result["is_error_defer"] is False
+    assert "uncomputable" in result["reason"] and "8/10" in result["reason"], result["reason"]
+
+
+def test_default_uncomputable_rate_max_constant():
+    assert xv.DEFAULT_UNCOMPUTABLE_RATE_MAX == 0.50
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

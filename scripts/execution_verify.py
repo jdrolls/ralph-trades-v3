@@ -5,10 +5,17 @@ Per-seat execution-fidelity scorer for issue #487.
 Properties
 ----------
 ZERO live-money behavior change: standalone script, NOT wired into any cron,
-nothing on a money path reads `execution_status`. Fail-safe: any
-uncomputable/missing/NaT/non-finite mark, backtest error, or DB error -> DEFER
-('verifying'/skip), NEVER pass. Ground truth = `nt_executions` (NEVER derived
-live_strategies columns).
+nothing on a money path reads `execution_status`. Fail-safe: a backtest error or
+DB error -> DEFER ('verifying'/skip), NEVER pass. Ground truth = `nt_executions`
+(NEVER derived live_strategies columns).
+
+Uncomputable round-trips (single-leg / missing-fill: entry XOR exit price None)
+carry no fidelity signal and are SKIPPED from scoring, not deferred-on (issue
+#690/#704 step 2 — the old any-uncomputable->defer stranded 35 bench seats whose
+session overlaps the nightly link->verify window). A seat that is MOSTLY
+uncomputable still DEFERS via --uncomputable-rate-max (systematic linkage/data
+gap). A computable matched T0 still quarantines unchanged — a real per-trade
+divergence never rides through. See `_filter_computable_roundtrips`.
 """
 
 import sys, os, argparse, math, multiprocessing
@@ -88,6 +95,21 @@ DEFAULT_COVERAGE_MIN = 0.10
 # timing artifacts, never pass: too much unexplained live activity to trust fidelity). dora
 # faithful seats sit at 0.14-0.24, so 0.50 clears them ~2x while catching gross overtrading.
 DEFAULT_UNMATCHED_LIVE_RATE_MAX = 0.50
+# PRD §13 tunable (issue #690 / #704 step 2) — max uncomputable round-trip rate. An uncomputable
+# round-trip (single-leg / missing-fill: entry XOR exit price None) carries NO fidelity signal —
+# it cannot be tier-classified — so it is SKIPPED from scoring rather than deferring the WHOLE
+# seat. The historical `any(uncomputable) -> defer` short-circuit stuck 35 bench seats permanently
+# in 'verifying': a seat whose live session overlaps the nightly batch window (link-roundtrip ->
+# exec-verify) always has late-session trades that are still single-leg at scoring time (their
+# opposite leg is linked by the NEXT night's run), so one transient single-leg round-trip deferred
+# a seat that had 40+ computable ones. Skipping a non-signal cannot let a real per-trade divergence
+# ride through (a paired computable T0 still quarantines downstream). BUT a seat whose round-trips
+# are MOSTLY uncomputable has a systematic linkage/data gap, so a verdict on the thin computable
+# slice is untrustworthy -> this RATE cap DEFERS it for a linker/human pass (mirrors the #507
+# coverage_min / unmatched_live_rate_max guards). rate = uncomputable / total_loaded; above this
+# the seat DEFERS. dora's stuck bench seats sit at 0.02-0.39 (seat 311: 7/46=0.15); 0.50 clears
+# them while deferring a pathologically broken-linkage seat (e.g. 6/9=0.67).
+DEFAULT_UNCOMPUTABLE_RATE_MAX = 0.50
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -1073,6 +1095,36 @@ def _entry_in_live_session(entry_time, session) -> bool:
         return True
 
 
+def _filter_computable_roundtrips(live, uncomputable_rate_max):
+    """#690 / #704 step 2: partition loaded live round-trips into the set to SCORE plus an
+    optional DEFER decision, replacing the old `any(uncomputable) -> defer` short-circuit.
+
+    An uncomputable round-trip (single-leg / missing-fill: entry XOR exit price None) carries NO
+    fidelity signal — it cannot be tier-classified T0/T1/T2 — so it is SKIPPED from scoring rather
+    than deferring the entire seat. SAFETY: skipping a non-signal cannot let a real per-trade
+    divergence ride through (a paired, COMPUTABLE T0 still quarantines downstream, unchanged). But
+    a seat whose round-trips are MOSTLY uncomputable has a systematic linkage/data gap, so a verdict
+    on the thin computable slice is untrustworthy -> a RATE cap DEFERS it for a linker/human pass
+    (mirrors the #507 coverage_min / unmatched_live_rate_max guards). This does NOT loosen fidelity
+    scoring: uncomputable round-trips were never scored, only ever used as a defer trigger.
+
+    Returns (computable_roundtrips, defer_reason_or_None). An empty input returns ([], None) so the
+    caller's existing no-ground-truth defer (`if not live`) still owns the empty case verbatim.
+    """
+    total = len(live)
+    if total == 0:
+        return [], None
+    n_uncomputable = sum(1 for t in live if t.get("uncomputable"))
+    rate = n_uncomputable / total
+    if rate > uncomputable_rate_max:
+        return [], (
+            f"defer: {n_uncomputable}/{total} live round-trips uncomputable "
+            f"(rate {rate:.2f} > cap {uncomputable_rate_max:.2f}) — fill-linkage/data gap, "
+            "not an execution divergence"
+        )
+    return [t for t in live if not t.get("uncomputable")], None
+
+
 def compute_seat_verdict(seat, args, slippage_eta) -> dict:
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
@@ -1098,13 +1150,25 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         #       systemic error-defer alarm (is_error_defer defaults False here).
         # Seats that DO have matched fills proceed normally and still quarantine on real
         # per-trade T0 divergences ("a T0 never rides through").
+        #
+        # #690 / #704 step 2: an uncomputable (single-leg / missing-fill) round-trip carries NO
+        # fidelity signal and cannot be tier-classified, so the old `any(uncomputable) -> defer`
+        # short-circuit was wrong — it deferred a whole seat on a handful of transient single-leg
+        # round-trips (a late-session trade whose opposite leg is linked by the NEXT nightly run)
+        # even when 40+ computable round-trips existed, permanently stranding 35 bench seats. SKIP
+        # the uncomputable round-trips and score the computable remainder; a RATE cap still DEFERS a
+        # seat that is MOSTLY uncomputable (systematic linkage/data gap). See _filter_computable_
+        # roundtrips. The `if not live` no-ground-truth defer (#503) is preserved verbatim below.
         live = _row_get(seat, "live_roundtrips") or []
-        if any(t.get("uncomputable") for t in live):
-            return _defer_result_dict(seat, "defer: nt_executions roundtrip has uncomputable entry/exit fill")
+        live, uncomputable_defer = _filter_computable_roundtrips(
+            live, getattr(args, "uncomputable_rate_max", DEFAULT_UNCOMPUTABLE_RATE_MAX)
+        )
+        if uncomputable_defer is not None:
+            return _defer_result_dict(seat, uncomputable_defer)
         if not live:
             return _defer_result_dict(
                 seat,
-                "defer: no matched nt_executions ground-truth fills in window — "
+                "defer: no computable matched nt_executions ground-truth fills in window — "
                 "fill-matching coverage gap, not an execution divergence",
             )
 
@@ -1599,6 +1663,11 @@ def _parse_args(argv=None):
     parser.add_argument("--unmatched-live-rate-max", type=float, default=DEFAULT_UNMATCHED_LIVE_RATE_MAX,
                         help="max unmatched_live/(matched+unmatched_live) above which a seat DEFERS "
                              "— guards against overtrading bypassing the T0 check (issue #507)")
+    parser.add_argument("--uncomputable-rate-max", type=float, default=DEFAULT_UNCOMPUTABLE_RATE_MAX,
+                        help="max uncomputable/total live round-trips above which a seat DEFERS "
+                             "(systematic fill-linkage/data gap). Uncomputable (single-leg) "
+                             "round-trips below this rate are SKIPPED and the computable remainder "
+                             "scored, instead of the old any-uncomputable->defer (issue #690/#704)")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
