@@ -37,16 +37,23 @@ def _utc(*args):
     return datetime(*args, tzinfo=timezone.utc)
 
 
-# namedtuple supports BOTH `.id` attribute AND `[0]` indexing — the same
-# duck-typed contract SQLAlchemy Row exposes to `_strategy_id_of()`.
-# (SimpleNamespace + monkey-patched __getitem__ would NOT — Python ignores
-# instance-attribute dunders during operator dispatch.)
-_StrategyRow = namedtuple("_StrategyRow", ["id"])
+# namedtuple supports BOTH `.id`/`.strategy_type_id` attributes AND `[0]`/`[1]`
+# indexing — the same duck-typed contract SQLAlchemy Row exposes to
+# `_strategy_id_of()` / `_strategy_type_of()`. (SimpleNamespace + monkey-patched
+# __getitem__ would NOT — Python ignores instance-attribute dunders during
+# operator dispatch.) Index [1] = strategy_type_id mirrors the production row
+# `s` (the main loop unpacks `sid, stype, instr = s[0], s[1], s[2]`).
+_StrategyRow = namedtuple("_StrategyRow", ["id", "strategy_type_id"])
 
 
-def _strategy_row(strategy_id: int = 85):
-    """Stand-in for a SQLAlchemy Row — supports `.id` AND `row[0]`."""
-    return _StrategyRow(id=strategy_id)
+def _strategy_row(strategy_id: int = 85, strategy_type_id: str | None = None):
+    """Stand-in for a SQLAlchemy Row — supports `.id`/`[0]` and `.strategy_type_id`/`[1]`.
+
+    `strategy_type_id` defaults to None (NOT drift-prone) so the compound
+    action-guard stays OFF unless a test explicitly types the row as a
+    DRIFT_PRONE_STRATEGY_TYPES member (e.g. "trend_mtf").
+    """
+    return _StrategyRow(id=strategy_id, strategy_type_id=strategy_type_id)
 
 
 
@@ -469,10 +476,14 @@ def test_opposite_action_compound_is_not_counted():
         {"opened_at": _utc(2026, 6, 18, 19, 29, 20), "action": "Sell", "pnl": 200.0, "duration_secs": 60},  # maps BT Sell@19:28
         {"opened_at": _utc(2026, 6, 18, 19, 34, 5),  "action": "Sell", "pnl": -487.5, "duration_secs": 60}, # EXTRA, opposite of BT Buy@19:32
     ]
-    # Pre-fix this returned 1 (opposite-action coincidence counted); post-fix it is 0.
-    assert audit.count_compound_coincident_unmapped(bt, live, 180) == 0
-    # (Same-action compound still counts — covered by the H-2 competitor shape in
-    # test_count_compound_coincident_unmapped_distinguishes_isolated_from_compound;
+    # same_action_only=True (drift-prone path): the opposite-action pair is skipped → 0.
+    assert audit.count_compound_coincident_unmapped(bt, live, 180, same_action_only=True) == 0
+    # Default (same_action_only=False): the opposite-action coincidence STILL counts
+    # → 1. This is the #700 masking-hole guard — a non-drift strategy keeps the loud
+    # compound signature on an opposite-direction over-fire.
+    assert audit.count_compound_coincident_unmapped(bt, live, 180) == 1
+    # (Same-action compound still counts in both modes — covered by the H-2 competitor
+    # shape in test_count_compound_coincident_unmapped_distinguishes_isolated_from_compound;
     # a bare same-action pair within tolerance maps cleanly and is never compound.)
 
 
@@ -516,7 +527,7 @@ def test_strategy_210_0618_opposite_action_whipsaw_is_drift():
     audit = load_post_market_audit_module()
     log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
     cat, explanation = audit.classify_divergence(
-        _strategy_row(210),
+        _strategy_row(210, "trend_mtf"),  # confirmed-drift type → action-guard ON
         _S210_0618_BT,
         _S210_0618_LIVE,
         [],
@@ -524,6 +535,29 @@ def test_strategy_210_0618_opposite_action_whipsaw_is_drift():
         log_info,
     )
     assert cat == "B_DATA_SOURCE_DRIFT", f"got {cat}: {explanation}"
+
+
+def test_same_0618_shape_on_non_drift_type_stays_f_bug():
+    """#700 masking-hole guard — the SAME opposite-action over-fire shape on a
+    NON-drift strategy type must STILL surface as F_BUG_EXTRA_TRADES.
+
+    The action-guard is scoped to DRIFT_PRONE_STRATEGY_TYPES; for any other type
+    a genuine opposite-direction over-fire (e.g. a stale-signal executor bug)
+    must not be silently downgraded to drift. Same fixtures as the trend_mtf
+    case above, only the strategy_type differs.
+    """
+    audit = load_post_market_audit_module()
+    log_info = {"signal_bar_dedup_skip": 0, "dedup_skip_strategy_ids": set()}
+    cat, explanation = audit.classify_divergence(
+        _strategy_row(999, "orb"),  # NOT drift-prone → action-guard OFF
+        _S210_0618_BT,
+        _S210_0618_LIVE,
+        [],
+        15,
+        log_info,
+    )
+    assert cat == "F_BUG_EXTRA_TRADES", f"got {cat}: {explanation}"
+    assert "coincident live extra" in explanation
 
 
 def test_cluster_straddles_bar_boundary_is_detected():
@@ -1043,15 +1077,14 @@ _S210_LIVE_TRADES = [
 def test_s210_15m_drift_not_compound_f_bug():
     """#683 real-data regression — S210 15m base_tf must classify as DRIFT."""
     audit = load_post_market_audit_module()
-    # Pre-cap density evidence: at the 45-min mapping window the action-guarded
-    # compound counter finds 1 coincidence — the SAME-action 16:17 Buy ↔ live
-    # 16:20 Buy (208s). The 13:45 Sell ↔ live Buy density coincidence is now
-    # excluded as an OPPOSITE-action whipsaw (#691 action-direction guard), so
-    # this is 1 rather than the pre-guard 2.
+    # Pre-cap density evidence: the 45-min mapping window finds 2 compounds…
+    # (this test exercises the #687 window-cap mechanism with the default
+    # action-unguarded counter — strategy 210 row is untyped, so the #700
+    # action-guard stays OFF here; the cap alone collapses both coincidences.)
     assert audit.count_compound_coincident_unmapped(
         _S210_BT_ENTRIES, _S210_LIVE_TRADES, 15 * 60 * 3
-    ) == 1
-    # …the absolute 180s window collapses it (the 208s same-action gap is > 180s).
+    ) == 2
+    # …the absolute 180s window collapses both (804s and 208s gaps).
     assert audit.count_compound_coincident_unmapped(
         _S210_BT_ENTRIES, _S210_LIVE_TRADES, 180
     ) == 0

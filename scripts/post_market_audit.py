@@ -50,6 +50,17 @@ TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m":
 # genuine same-bar double-fires stay covered by the clustered-extras gate.
 COMPOUND_COINCIDENCE_MAX_SECS = 180
 
+# Strategy types whose live-vs-BT divergence is CONFIRMED data-source drift
+# (#301/#309): razor-edge EMA-crossover families where sub-tick IBKR-feed vs
+# parquet differences flip crossovers and HTF bull/bear state. For these ONLY,
+# an OPPOSITE-action compound coincidence is an EMA whipsaw, not an executor
+# bug, so the compound counter applies the mapper's action-direction guard
+# (same-action only). For every OTHER type the guard stays OFF — an
+# opposite-direction over-fire there (e.g. a stale-signal executor bug) must
+# still surface loudly as F_BUG, not be silently downgraded to drift (#700
+# masking-hole guard). Extend only as a type is empirically confirmed as drift.
+DRIFT_PRONE_STRATEGY_TYPES = frozenset({"trend_mtf"})
+
 
 def _normalize_to_utc(df: pd.DataFrame) -> pd.DataFrame:
     """Force a DataFrame's index to tz-aware UTC. tz-naive is assumed UTC."""
@@ -464,34 +475,32 @@ def count_unmatched_bt_inside_live_envelope(bt_entries, live_trades, timing_tole
     return inside, outside
 
 
-def count_compound_coincident_unmapped(bt_entries, live_trades, timing_tolerance_secs):
-    """Unmapped BT entries that have a SAME-ACTION unmapped LIVE trade within tolerance (#308 H-2).
+def count_compound_coincident_unmapped(
+    bt_entries, live_trades, timing_tolerance_secs, same_action_only=False
+):
+    """Unmapped BT entries that have a coincident unmapped LIVE trade within tolerance (#308 H-2).
 
     A missed BT signal that coincides in time with an unmapped (extra) live
-    trade of the SAME direction is COMPOUND badness — the executor missed the
-    real signal AND emitted a same-direction extra at nearly the same time (the
-    H-2 case mutual-nearest mapping is built to surface, e.g. greedy hiding
-    A→X when X's true match is a later B). That is a genuine executor-bug
-    signature.
+    trade is COMPOUND badness — the executor missed the real signal AND emitted
+    an extra at nearly the same time (the H-2 case mutual-nearest mapping is
+    built to surface, e.g. greedy hiding A→X when X's true match is a later B).
+    An unmapped BT with NO coincident unmapped live is an ISOLATED entry —
+    bar-drift when it lands inside the live envelope (#457).
 
-    Action-direction guard (#691/#692/#693, 2026-06-18): an OPPOSITE-action
-    near-coincidence is NOT counted. `_map_bt_to_live` already refuses to pair a
-    Buy with a Sell, so opposite-action entries land in the unmapped sets *by
-    design*; re-counting them here as "compound" double-penalizes a direction
-    divergence. On an over-firing drift strategy (trend_mtf ES.v.0: razor-edge
-    1m EMA crossover + 15m HTF filter, confirmed IBKR-vs-parquet drift in
-    #301/#309) a late-session EMA whipsaw produces exactly this shape — BT
-    Buy@19:32 vs live Sell@19:34 (≈125s apart) — which #687's 180s window cap
-    did not catch because the pair is within 180s. An opposite-action coincidence
-    is a DIRECTION divergence (owned by `detect_direction_flips` /
-    F_BUG_DIRECTION_MISMATCH, which carries its own session-open exemption), not
-    a missed-signal + same-direction-extra double-fire. The compound signature
-    therefore inherits the mapper's action-direction guard: same action only.
+    `same_action_only` (#691/#692/#693, 2026-06-18) — when True, only a
+    SAME-action coincidence counts; an opposite-action near-coincidence is
+    skipped. `_map_bt_to_live` already refuses to pair a Buy with a Sell, so
+    opposite-action entries land in the unmapped sets *by design*; on a
+    CONFIRMED-drift EMA-crossover strategy (trend_mtf ES.v.0, #301/#309) a
+    late-session EMA whipsaw (BT Buy@19:32 vs live Sell@19:34, ≈125s — inside
+    #687's 180s cap) is a DIRECTION divergence, not a missed-signal +
+    same-direction-extra double-fire. The caller sets this True ONLY for
+    `DRIFT_PRONE_STRATEGY_TYPES`. It defaults False so every other strategy
+    keeps the original behavior: an opposite-direction over-fire (e.g. a
+    stale-signal executor bug) still counts as compound and surfaces F_BUG
+    rather than being silently downgraded to drift (#700 masking-hole guard).
 
-    An unmapped BT with NO coincident same-action unmapped live is an ISOLATED
-    entry — bar-drift when it lands inside the live envelope (#457).
-
-    Returns the count of unmapped BT entries with >= 1 coincident SAME-ACTION
+    Returns the count of unmapped BT entries with >= 1 qualifying coincident
     unmapped live.
     """
     _, _, unmapped_bt, unmapped_live = _map_bt_to_live(
@@ -506,9 +515,9 @@ def count_compound_coincident_unmapped(bt_entries, live_trades, timing_tolerance
         bt_ts = _ts_naive(entries[i]["time"])
         bt_action = entries[i].get("action")
         for j in unmapped_live:
-            # Action-direction guard — mirror _map_bt_to_live: an opposite-action
+            # Action-direction guard (drift-prone types only): an opposite-action
             # near-coincidence is a direction whipsaw (drift), not a compound bug.
-            if live_trades[j].get("action") != bt_action:
+            if same_action_only and live_trades[j].get("action") != bt_action:
                 continue
             if abs((bt_ts - live_ts[j]).total_seconds()) <= timing_tolerance_secs:
                 count += 1
@@ -640,6 +649,22 @@ def _strategy_id_of(strategy):
         return None
 
 
+def _strategy_type_of(strategy):
+    """Extract the strategy_type_id from the strategy row (#700).
+
+    The production row `s` built in run_audit is `(id, strategy_type_id,
+    instrument_id, ...)` — index [1] is the type (the main loop unpacks
+    `sid, stype, instr = s[0], s[1], s[2]`). Returns None when unavailable
+    (e.g. a bare test row with only `.id`), which is treated as NOT
+    drift-prone → the compound action-guard stays OFF (the safe default).
+    """
+    try:
+        return strategy[1]
+    except (TypeError, KeyError, IndexError):
+        pass
+    return getattr(strategy, "strategy_type_id", None)
+
+
 def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None):
     """Classify the divergence into categories A-H (requires backtest signals).
 
@@ -763,8 +788,16 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         # read DRIFT). Cap so the bar-scaled window can't inflate the signature;
         # genuine same-bar double-fires remain covered by extras_clustered.
         compound_window = min(timing_tolerance_secs, COMPOUND_COINCIDENCE_MAX_SECS)
+        # Action-direction guard for the compound signature applies ONLY to
+        # confirmed-drift EMA-crossover types (#691/#692/#693). For those an
+        # opposite-action near-coincidence is a benign EMA whipsaw; for every
+        # other type it stays a loud compound F_BUG (a genuine opposite-direction
+        # over-fire must not be silently downgraded to drift — #700 masking hole,
+        # caught by cross-vendor audit: the over-firing branch never reaches
+        # detect_direction_flips, so this branch is the only surface for it).
+        drift_prone = _strategy_type_of(strategy) in DRIFT_PRONE_STRATEGY_TYPES
         compound_coincident = count_compound_coincident_unmapped(
-            bt_entries, live_trades, compound_window
+            bt_entries, live_trades, compound_window, same_action_only=drift_prone
         )
         _, bt_unmatched_outside = count_unmatched_bt_inside_live_envelope(
             bt_entries, live_trades, timing_tolerance_secs
