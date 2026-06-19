@@ -518,9 +518,17 @@ def _cluster_exit_fills(rows, cluster_secs):
     ``cluster_secs``: keep only fills within this many seconds of the most-recent fill.
 
     The SQL candidacy window is generous (the whole position lifetime); this is the
-    tight bound that keeps a same-account/same-instrument NEIGHBOR strategy's earlier
+    tight bound that keeps a same-account/same-instrument NEIGHBOR strategy's EARLIER
     closing-side fills out of the set, so a coincidental neighbor sum cannot book a
-    weighted average over the WRONG fills. Fail-safe: when no row carries a usable
+    weighted average over the WRONG fills. KNOWN LIMITATION (#508-class, tracked
+    separately): this lookup attributes fills by account+base-instrument+close-side+
+    time, NOT by position id — so if THIS position's own exit fill is missing/late in
+    nt_executions AND a neighbor strategy runs the SAME account+instrument+close-side,
+    the anchor can land on the neighbor's most-recent cluster and (if it sums to
+    abs(position_qty)) book the neighbor's price. The current live config has NO such
+    shared-account+instrument seat, so this is latent; true position-scoped attribution
+    needs the fill->position linkage the #508 post-hoc linker provides. Fail-safe: when
+    no row carries a usable
     ``nt_time`` (pure-logic tests / pre-timestamp rows) the rows are returned unchanged
     (back-compat — assembly + DEFER still applies); a row lacking a timestamp while
     others have one is dropped (production rows all carry ``nt_time``); any error
