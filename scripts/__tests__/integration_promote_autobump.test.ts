@@ -128,6 +128,9 @@ async function seedWinner(
     RETURNING id
   `;
   seeded.runIds.push(run[0].id);
+  // sl_ticks must clear the per-instrument floor (instrument_sl_floor view → min 6 for the
+  // TST* test instruments) or the #653 promote/enroll sl-floor gate withholds the seat
+  // (fail-closed 'sl_ticks_unknown'). Older copies of this helper used '{}' and predate #653.
   const w = await sql<{ id: string }[]>`
     INSERT INTO winners (
       id, run_id, strategy_type_id, instrument_id, parameters,
@@ -135,7 +138,7 @@ async function seedWinner(
       trades_per_tradeable_day, edge_status
     )
     VALUES (
-      gen_random_uuid(), ${run[0].id}, ${strategyTypeId}, ${instrumentId}, '{}'::jsonb,
+      gen_random_uuid(), ${run[0].id}, ${strategyTypeId}, ${instrumentId}, '{"sl_ticks": 20}'::jsonb,
       5000, 100, 'validated', 90, 2.0, ${edgeStatus}
     )
     RETURNING id
@@ -150,9 +153,13 @@ async function seedBenchLiveStrategy(
   seat: number,
   executionStatus: string,
 ): Promise<number> {
+  // The prod live_strategies_verified_at_chk constraint requires execution_verified_at to be
+  // set whenever execution_status='execution_verified'. Mirror that here so the fixture is
+  // schema-faithful (older copies of this helper predate the constraint and violate it).
+  const verifiedAt = executionStatus === 'execution_verified' ? new Date() : null;
   const rows = await sql<{ id: number }[]>`
-    INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, created_at, updated_at)
-    VALUES (${winnerId}, ${seat}, true, 'bench', ${executionStatus}, NOW(), NOW())
+    INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at, created_at, updated_at)
+    VALUES (${winnerId}, ${seat}, true, 'bench', ${executionStatus}, ${verifiedAt}, NOW(), NOW())
     RETURNING id
   `;
   seeded.liveStrategyIds.push(rows[0].id);
@@ -292,10 +299,13 @@ describe('promoteVerifiedBenchRows — promotion gate via promote_live_strategy'
     expect(stillBench[0].role).toBe('bench');
   });
 
-  test('two eligible rows on the same instrument → diversity cap promotes exactly one', async () => {
+  test('two eligible rows on the same instrument → live-cohort cap promotes exactly one', async () => {
     const seat1 = await seedSimAccount('div_1');
     const seat2 = await seedSimAccount('div_2');
-    // Same instrument + same strategy type, distinct winners. instrument_cap=1 with target=3.
+    // #724: caps now live in the guarded promote_live_strategy() and use the LIVE-cohort
+    // denominator (N+1), not the bench target. With an empty live book, ls1 promotes (cohort
+    // 0→1); ls2 — same strategy_type + instrument — then exceeds the 25%/20% cap of the
+    // resulting cohort and is skipped by the guarded fn (NOT forced).
     const w1 = await seedWinner('div_1', 'edge_validated', TEST_INSTRUMENT, 'orb');
     const w2 = await seedWinner('div_2', 'edge_validated', TEST_INSTRUMENT, 'orb');
     const ls1 = await seedBenchLiveStrategy(w1, seat1, 'execution_verified');
@@ -312,9 +322,35 @@ describe('promoteVerifiedBenchRows — promotion gate via promote_live_strategy'
     expect(liveCount).toBe(1);
     expect(benchCount).toBe(1);
 
-    // Exactly one promoted; exactly one skipped for diversity_cap.
+    // Exactly one promoted; exactly one skipped with a cap reason from the guarded fn.
     expect(summary.promotions.filter((p) => p.promoted).length).toBe(1);
-    expect(summary.promotions.filter((p) => !p.promoted && p.reason === 'diversity_cap').length).toBe(1);
+    const capSkips = summary.promotions.filter((p) => !p.promoted && /skipped: (strategy_type|instrument)_cap:/.test(p.reason));
+    expect(capSkips.length).toBe(1);
+  });
+
+  test('a payout-unsafe (inactive-instrument) candidate is hard-excluded, not promoted', async () => {
+    // #724 ISC-4: the #698 hard-exclude (instruments.active=false) is enforced INSIDE the
+    // guarded fn, so a bench candidate on an inactive instrument never reaches live.
+    const inactiveInst = 'TSTX.v.0';
+    await sql`
+      INSERT INTO instruments (id, symbol, tick_size, tick_value, point_value, fee, slippage_ticks, slippage_pessimistic_ticks, active)
+      VALUES (${inactiveInst}, 'TSTX', 0.25, 5.0, 20.0, 4.0, 1, 2, false)
+      ON CONFLICT (id) DO UPDATE SET active = false
+    `;
+    const seat = await seedSimAccount('excl');
+    const w = await seedWinner('excl', 'edge_validated', inactiveInst, 'orb');
+    const ls = await seedBenchLiveStrategy(w, seat, 'execution_verified');
+
+    const summary = freshSummary(opts({ firm: TEST_FIRM }));
+    await promoteVerifiedBenchRows(sql, opts({ firm: TEST_FIRM }), summary);
+
+    const row = await sql<{ role: string }[]>`SELECT role FROM live_strategies WHERE id = ${ls}`;
+    expect(row[0].role).toBe('bench'); // never promoted
+    const skip = summary.promotions.find((p) => p.live_strategy_id === ls);
+    expect(skip?.promoted).toBe(false);
+    expect(skip?.reason).toMatch(/hard_excluded:/);
+
+    await sql`DELETE FROM instruments WHERE id = ${inactiveInst}`;
   });
 });
 
