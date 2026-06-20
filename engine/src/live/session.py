@@ -291,6 +291,38 @@ def in_cme_maintenance_halt(et: datetime) -> bool:
     return et_in_window(et, CME_MAINTENANCE_HALT_START, CME_MAINTENANCE_HALT_END)
 
 
+def cme_globex_open(et: datetime) -> bool:
+    """True if CME Globex is OPEN at this ET instant (weekly envelope + daily halt).
+
+    Used to suppress feed-health escalation alerts (dark / stale-bar / subscription
+    self-heal FAILING) when the market is legitimately closed: with no live market
+    data to deliver, a failed resubscribe is EXPECTED, not actionable. Those alerts
+    still fire during live trading hours, when a dark feed with open risk matters.
+
+    Mirrors the ralph-live-heartbeat.sh Globex envelope (#643), ET-anchored and
+    DST-correct (compares wall-clock ET only, like et_in_window — `et` must already
+    be tz-converted to America/New_York):
+      - Sunday: closed until the 18:00 ET weekly (re)open.
+      - Mon-Thu: continuous, minus the 16:55-18:05 ET daily maintenance buffer.
+      - Friday: open until the 17:00 ET weekly close.
+      - Saturday: closed.
+
+    Errs toward OPEN on the only ambiguous axis (CME holidays are NOT modelled): a
+    holiday closure simply leaves the alert un-suppressed, the safe direction for a
+    real-money feed. Conservative on the daily/weekly edges (suppress).
+    """
+    wd = et.weekday()  # Mon=0 .. Sat=5, Sun=6
+    t = et.time()
+    if wd == 5:  # Saturday — closed all day.
+        return False
+    if wd == 6:  # Sunday — closed until the 18:00 ET reopen (no daily-halt gate at open).
+        return t >= time(18, 0)
+    if wd == 4 and t >= time(17, 0):  # Friday after the 17:00 ET weekly close.
+        return False
+    # Mon-Thu (and Fri before 17:00): open except inside the daily maintenance buffer.
+    return not in_cme_maintenance_halt(et)
+
+
 def session_date(instant: Optional[datetime], session: Optional["SessionConfig"]) -> Optional[date]:
     """Session-START trading date for a fill — the ONE shared BT+live keying path (#629).
 
