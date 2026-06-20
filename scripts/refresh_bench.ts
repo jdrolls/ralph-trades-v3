@@ -4215,11 +4215,6 @@ export async function loadPassingSlippageRecords(sql: Sql): Promise<Set<string>>
   }
 }
 
-interface LiveCohortRow {
-  instrument_id: string;
-  strategy_type_id: string;
-}
-
 interface AutoBumpOccupantRow {
   bench_row_id: number;
   winner_id: string;
@@ -4262,30 +4257,21 @@ async function runPromote(sql: Sql, opts: CliOptions, summary: RefreshSummary): 
 }
 
 export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
-  const cfgs = await loadConfig(sql, opts.firm);
-  const target = cfgs.reduce((sum, cfg) => sum + cfg.target_bench_size, 0);
-  const instrumentCap = Math.max(1, Math.ceil(DIVERSITY_INSTRUMENT_CAP_FRACTION * target));
-  const strategyTypeCap = Math.max(1, Math.ceil(DIVERSITY_STRATEGY_TYPE_CAP_FRACTION * target));
-  const liveRows = await sql<LiveCohortRow[]>`
-    SELECT w.instrument_id, w.strategy_type_id
-    FROM live_strategies ls
-    JOIN winners w ON w.id = ls.winner_id
-    WHERE ls.role = 'live' AND ls.is_enabled = TRUE
-  `;
-  const instrumentCount = new Map<string, number>();
-  const strategyTypeCount = new Map<string, number>();
-  for (const row of liveRows) {
-    incrementCount(instrumentCount, row.instrument_id);
-    incrementCount(strategyTypeCount, row.strategy_type_id);
-  }
-
   // Gate C (#635): pre-load passing per-(winner, session) slippage records so the
   // held_rth_only decision reads a real certification source instead of categorically
   // holding every non-RTH candidate.
   const passingSlippage = await loadPassingSlippageRecords(sql);
 
   // #488 / PRD §8.3: firm is carried by forward_test_bench, not by live_strategies/winners,
-  // so the promotion eligibility read remains global and diversity-capped at the live cohort.
+  // so the promotion eligibility read remains global.
+  //
+  // #724: diversity caps (strategy-type 25% / single-instrument 20% of the RESULTING live
+  // cohort, reusing DIVERSITY_*_CAP_FRACTION) + the #698 payout-unsafe hard-exclude are now
+  // enforced ATOMICALLY inside the guarded promote_live_strategy() write (via
+  // promotion_cap_block_reason). That makes the cap a property of the chokepoint EVERY caller
+  // goes through — not a pre-filter only this phase honored. The old TS pre-filter used the
+  // bench-target as its denominator, which never bound at the small live book (it let the
+  // ~73% orb+donchian concentration through); it is removed in favor of the single SQL source.
   const eligible = await sql<PromotionCandidateRow[]>`
     SELECT ls.id, ls.winner_id, w.instrument_id, w.strategy_type_id, w.best_session
     FROM live_strategies ls
@@ -4300,9 +4286,6 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
   if (opts.dryRun) {
     emitDrySql(opts, 'PROMOTE eligible bench rows via promote_live_strategy', {
       eligible_count: eligible.length,
-      live_target: target,
-      instrument_cap: instrumentCap,
-      strategy_type_cap: strategyTypeCap,
     });
   }
 
@@ -4357,19 +4340,12 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
             `gated by legality/edge + P3 cutover (#600). Seat deploys RTH-only until then.`,
         );
       }
-      const instrumentAtCap = (instrumentCount.get(row.instrument_id) ?? 0) >= instrumentCap;
-      const strategyTypeAtCap = (strategyTypeCount.get(row.strategy_type_id) ?? 0) >= strategyTypeCap;
-      if (instrumentAtCap || strategyTypeAtCap) {
-        summary.promotions.push({
-          live_strategy_id: row.id,
-          winner_id: row.winner_id,
-          promoted: false,
-          reason: 'diversity_cap',
-        });
-        continue;
-      }
-
       if (opts.dryRun) {
+        // #724: preview the exact diversity-cap / hard-exclude decision the guarded fn will
+        // make at write time (same single source of cap truth, read-only).
+        const [{ reason: capReason }] = await sql<{ reason: string | null }[]>`
+          SELECT promotion_cap_block_reason(${row.id}::int) AS reason
+        `;
         emitDrySql(opts, 'PROMOTE promote_live_strategy', {
           live_strategy_id: row.id,
           winner_id: row.winner_id,
@@ -4377,16 +4353,20 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           actor: 'refresh_bench:promote',
           best_session: row.best_session,
           held_rth_only: heldRthOnly,
+          cap_block: capReason,
         });
         summary.promotions.push({
           live_strategy_id: row.id,
           winner_id: row.winner_id,
           promoted: false,
-          reason: `dry-run${heldNote}`,
+          reason: capReason ? `dry-run: would skip — ${capReason}${heldNote}` : `dry-run${heldNote}`,
         });
         continue;
       }
 
+      // Real path: promote_live_strategy() re-reads the live cohort and enforces the caps +
+      // hard-exclude under its advisory lock, so no TS-side cohort bookkeeping is needed — a
+      // cap/exclude block surfaces as promoted=false with a 'skipped: <reason>' reason.
       const res = await sql<{ id: number; promoted: boolean; reason: string }[]>`
         SELECT * FROM promote_live_strategy(ARRAY[${row.id}]::int[], ${row.winner_id}::uuid, 1, 'refresh_bench:promote')
       `;
@@ -4397,10 +4377,6 @@ export async function promoteVerifiedBenchRows(sql: Sql, opts: CliOptions, summa
           promoted: promotedRow.promoted,
           reason: `${promotedRow.reason}${heldNote}`,
         });
-        if (promotedRow.promoted) {
-          incrementCount(instrumentCount, row.instrument_id);
-          incrementCount(strategyTypeCount, row.strategy_type_id);
-        }
       }
     } catch (e) {
       pushRowError(summary, `promote live_strategy_id=${row.id}`, e);

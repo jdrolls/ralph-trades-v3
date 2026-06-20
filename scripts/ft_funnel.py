@@ -139,6 +139,10 @@ def enrich_row(row, min_matched=DEFAULT_MIN_MATCHED, min_regimes=DEFAULT_MIN_REG
         "t2": _int(_g(row, "t2_count")),
         "verified_at": str(_g(row, "execution_verified_at")) if _g(row, "execution_verified_at") else None,
         "label": _label(row),
+        # #724 (AC-9): the diversity-cap / payout-unsafe reason blocking this seat's promotion
+        # to live (only populated for a promotable bench seat; None otherwise).
+        "promotion_block": (str(_g(row, "promotion_block")).strip() or None)
+        if _g(row, "promotion_block") is not None else None,
     }
     if bucket == _PENDING:
         m_rem, r_rem = pending_remaining(row, min_matched, min_regimes)
@@ -151,7 +155,12 @@ def enrich_row(row, min_matched=DEFAULT_MIN_MATCHED, min_regimes=DEFAULT_MIN_REG
 
 
 def _sort_key(rec):
-    """Action-needed sort key. Pending sub-sorts by closest-to-verify (fewest remaining first)."""
+    """Action-needed sort key. Pending sub-sorts by closest-to-verify (fewest remaining first).
+    A verified bench seat that is promotion-BLOCKED (#724) is actionable — a deployable strategy
+    held back by a diversity cap / payout-unsafe exclude — so it ranks just below FAILED, above
+    the plain verified-idle rows."""
+    if rec["bucket"] == _VERIFIED and rec.get("promotion_block"):
+        return (0.5, _int(rec.get("seat_id")), 0, 0)
     brank = _BUCKET_RANK.get(rec["bucket"], 9)
     if rec["bucket"] == _PENDING:
         return (brank, rec.get("matched_remaining", 0), rec.get("regimes_remaining", 0), _int(rec.get("seat_id")))
@@ -186,6 +195,8 @@ def render_stdout(funnel):
             detail = rec.get("blocker", "")
         elif rec["bucket"] == _FAILED:
             detail = "T0: " + rec.get("reason", "")
+        elif rec["bucket"] == _VERIFIED and rec.get("promotion_block"):
+            detail = "READY · promotion BLOCKED: " + rec["promotion_block"]
         elif rec["bucket"] == _VERIFIED:
             detail = "verified-idle" + (" (edge_validated)" if rec.get("edge_status") == "edge_validated" else f" (edge={rec.get('edge_status')})")
         else:
@@ -208,6 +219,14 @@ def render_telegram(funnel, max_pending=6):
         out.append("🔴 <b>FAILED</b> (needs attention):")
         for r in failed:
             out.append(f" • {esc(r['label'])} — T0: {esc(r.get('reason', ''))}")
+
+    # #724 (AC-9): verified bench seats held back from live by a diversity cap / payout-unsafe
+    # exclude — deployable strategies the operator should see (the book is concentrated/starved).
+    blocked = [r for r in funnel["rows"] if r["bucket"] == _VERIFIED and r.get("promotion_block")]
+    if blocked:
+        out.append("⛔ <b>PROMOTION-BLOCKED</b> (verified, held off live):")
+        for r in blocked:
+            out.append(f" • {esc(r['label'])} — {esc(r['promotion_block'])}")
 
     pending = [r for r in funnel["rows"] if r["bucket"] == _PENDING]
     if pending:
@@ -233,11 +252,37 @@ _MSG_END = "===FT_FUNNEL_MSG_END==="
 # DB
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _has_promotion_cap_fn(db):
+    """True iff promotion_cap_block_reason() (#724) is installed on this DB. Feature-detected
+    so the funnel still renders on a pre-migration DB instead of erroring out."""
+    from sqlalchemy import text
+    try:
+        return bool(db.execute(
+            text("SELECT EXISTS(SELECT 1 FROM pg_proc WHERE proname='promotion_cap_block_reason')")
+        ).scalar())
+    except Exception:
+        return False
+
+
 def load_seats(db):
     """The FT-pipeline cohort: enabled bench seats (the verification funnel) plus enabled
     grandfathered/live seats (shown demoted/exempt for context). winners + instruments are
-    LEFT-joined so a seat with a missing winner still renders (label falls back to ids)."""
+    LEFT-joined so a seat with a missing winner still renders (label falls back to ids).
+
+    #724 (AC-9): for a PROMOTABLE bench seat (execution_verified + edge_validated), surface the
+    promotion blocker — the diversity-cap / payout-unsafe reason promote_live_strategy() would
+    apply — so the operator sees WHY a verified seat isn't being promoted to live. Computed via
+    the SAME single source of cap truth (promotion_cap_block_reason); NULL when nothing blocks.
+    Feature-detected so a pre-migration DB degrades to the plain surface (no annotation)."""
     from sqlalchemy import text
+    if _has_promotion_cap_fn(db):
+        promotion_block_col = (
+            "CASE WHEN ls.role='bench' AND ls.execution_status='execution_verified' "
+            "AND w.edge_status='edge_validated' THEN promotion_cap_block_reason(ls.id) END "
+            "AS promotion_block "
+        )
+    else:
+        promotion_block_col = "NULL::text AS promotion_block "
     return db.execute(
         text(
             "SELECT ls.id AS seat_id, ls.role AS role, ls.execution_status AS execution_status, "
@@ -246,7 +291,8 @@ def load_seats(db):
             "ls.regime_buckets_covered AS regime_buckets_covered, ls.fail_reason AS fail_reason, "
             "ls.execution_verified_at AS execution_verified_at, ls.winner_id AS winner_id, "
             "w.edge_status AS edge_status, w.strategy_type_id AS strategy_type_id, "
-            "COALESCE(i.symbol, w.instrument_id) AS instrument "
+            "COALESCE(i.symbol, w.instrument_id) AS instrument, "
+            + promotion_block_col +
             "FROM live_strategies ls "
             "LEFT JOIN winners w ON ls.winner_id = w.id "
             "LEFT JOIN instruments i ON w.instrument_id = i.id "
