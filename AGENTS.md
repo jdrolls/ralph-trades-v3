@@ -659,7 +659,7 @@ RALPH_PHASE3_WEIGHT=0.2
 ## Current Capabilities
 
 ### Data
-- **38 Instruments** across 6 families (Indices, Metals, Energy, Currencies, Rates, Grains)
+- **40 Instruments** (32 active / 8 inactive as of 2026-06-20) across 7 families (Indices, Metals, Energy, Currencies, Rates, Agriculture, Crypto) — availability is DB-driven via `instruments.active`; see the [per-firm matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md)
 - **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
 - **Data Source:** NinjaTrader exports (primary) with Tradovate API refresh (nightly) and DataBento parquet fallback
 

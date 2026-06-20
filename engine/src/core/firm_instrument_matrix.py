@@ -166,16 +166,22 @@ _LIVE_FILL = f"live-fill evidence (role='live' seat), dora prod {AS_OF}; payout-
 # availability is DB-driven, not a hardcoded set).
 _APEX_METALS = f"operator report (#698) + instruments.active=t + apex bench seats, {AS_OF}; supersedes stale AGENTS.md ban"
 
+# Live-fill sets below were derived from the CORRECT firm join
+# (prop_farm_accounts.sim_account_id = live_strategies.sim_account_id) on dora
+# prod 2026-06-20 — see the --audit SQL note. Note metals appear live on
+# multiple firms (apex SI; bulenox GC/PL/SI; goat MGC), independently
+# corroborating that the old "metals suspended" claim was stale fleet-wide.
 FIRM_OVERRIDES: dict[str, dict[str, tuple[str, str]]] = {
     "apex": {
         # Live-fill evidence
-        "ES": (ALLOWED, _LIVE_FILL),
-        "MCL": (ALLOWED, _LIVE_FILL),
-        "MES": (ALLOWED, _LIVE_FILL),
+        "CL": (ALLOWED, _LIVE_FILL),
+        "M2K": (ALLOWED, _LIVE_FILL),
         "MNQ": (ALLOWED, _LIVE_FILL),
-        # Metals re-enabled (the headline correction for this issue)
+        "SI": (ALLOWED, _LIVE_FILL),
+        "YM": (ALLOWED, _LIVE_FILL),
+        # Metals re-enabled (the headline correction for this issue) — not yet
+        # live on apex but operator-reported + globally active + on apex bench.
         "GC": (ALLOWED, _APEX_METALS),
-        "SI": (ALLOWED, _APEX_METALS),
         "MGC": (ALLOWED, _APEX_METALS),
         "HG": (ALLOWED, _APEX_METALS),
         "PL": (ALLOWED, _APEX_METALS),
@@ -183,18 +189,24 @@ FIRM_OVERRIDES: dict[str, dict[str, tuple[str, str]]] = {
     "bulenox": {
         "CL": (ALLOWED, _LIVE_FILL),
         "ES": (ALLOWED, _LIVE_FILL),
+        "GC": (ALLOWED, _LIVE_FILL),
         "MNQ": (ALLOWED, _LIVE_FILL),
-        "QM": (ALLOWED, _LIVE_FILL),
+        "NQ": (ALLOWED, _LIVE_FILL),
+        "PL": (ALLOWED, _LIVE_FILL),
         "RTY": (ALLOWED, _LIVE_FILL),
-        "YM": (ALLOWED, _LIVE_FILL),
+        "SI": (ALLOWED, _LIVE_FILL),
     },
     "goat": {
-        "CL": (ALLOWED, _LIVE_FILL),
-        "M2K": (ALLOWED, _LIVE_FILL),
+        "MCL": (ALLOWED, _LIVE_FILL),
+        "MGC": (ALLOWED, _LIVE_FILL),
         "MNQ": (ALLOWED, _LIVE_FILL),
     },
     "tradeify": {
+        "CL": (ALLOWED, _LIVE_FILL),
+        "ES": (ALLOWED, _LIVE_FILL),
         "MNQ": (ALLOWED, _LIVE_FILL),
+        "QM": (ALLOWED, _LIVE_FILL),
+        "RTY": (ALLOWED, _LIVE_FILL),
         "YM": (ALLOWED, _LIVE_FILL),
     },
     # mffu / lucid / blueguardian / blusky / tradeday: no live seats yet — every
@@ -213,8 +225,17 @@ _SUFFIX_RE = re.compile(r"\.[A-Za-z]\.\d+$")
 
 
 def base_symbol(instrument_id: str) -> str:
-    """Strip the continuous-contract suffix: 'ES.v.0' -> 'ES'."""
-    return _SUFFIX_RE.sub("", instrument_id.strip())
+    """Strip the continuous-contract suffix + normalize case: 'es.v.0' -> 'ES'.
+
+    GLOBAL_ACTIVE keys are uppercase; uppercasing here keeps a lower/mixed-case
+    instrument_id from missing the snapshot and fail-opening a disallowed symbol.
+    """
+    return _SUFFIX_RE.sub("", instrument_id.strip()).upper()
+
+
+def is_known_firm(firm: str) -> bool:
+    """True iff `firm` is in the canonical FIRMS roster (case-insensitive)."""
+    return firm.lower().strip() in FIRMS
 
 
 def availability(firm: str, instrument_id: str) -> Availability:
@@ -224,8 +245,20 @@ def availability(firm: str, instrument_id: str) -> Availability:
       1. Globally inactive (`instruments.active=f`) -> DISALLOWED for every firm.
       2. A FIRM_OVERRIDES cell -> that state + provenance.
       3. Otherwise -> UNKNOWN (globally active but unverified for this firm).
+
+    Raises ValueError on a firm not in FIRMS. This is deliberate fail-LOUD: a
+    #695 hard-exclude consumer that silently got UNKNOWN for an unrecognized
+    firm would exclude NOTHING (a payout landmine), so an unknown firm must be a
+    visible config error, not a quiet pass. Callers handling DB-sourced firms
+    (which may legitimately predate a matrix entry) should pre-check
+    `is_known_firm()` — `audit_seats()` does.
     """
     firm = firm.lower().strip()
+    if firm not in FIRMS:
+        raise ValueError(
+            f"unknown firm '{firm}' — not in FIRMS roster {FIRMS}. "
+            f"Add it to firm_instrument_matrix.FIRMS (+ FIRM_OVERRIDES) before querying."
+        )
     symbol = base_symbol(instrument_id)
 
     if symbol not in GLOBAL_ACTIVE:
@@ -288,9 +321,17 @@ def audit_seats(rows: Iterable[SeatRow]) -> dict[str, list[dict]]:
                        out on (payout-risk landmines; report, do not auto-disable).
       * 'unknown'    — seats on instruments unverified for the firm (needs check).
       * 'unattributed' — seats with no firm (sim/unassigned); cannot be matrixed.
+      * 'unknown_firm' — seats on a firm not yet in the FIRMS roster (a firm that
+                         got an account before being added to the matrix; surface,
+                         don't crash).
     Rows resolving to ALLOWED/CAVEAT are valid and omitted.
     """
-    out: dict[str, list[dict]] = {"disallowed": [], "unknown": [], "unattributed": []}
+    out: dict[str, list[dict]] = {
+        "disallowed": [],
+        "unknown": [],
+        "unattributed": [],
+        "unknown_firm": [],
+    }
     for r in rows:
         firm = (r.firm or "").lower().strip()
         symbol = base_symbol(r.instrument_id)
@@ -303,6 +344,9 @@ def audit_seats(rows: Iterable[SeatRow]) -> dict[str, list[dict]]:
         }
         if not firm:
             out["unattributed"].append(rec)
+            continue
+        if not is_known_firm(firm):
+            out["unknown_firm"].append(rec)
             continue
         av = availability(firm, r.instrument_id)
         rec["provenance"] = av.provenance
@@ -357,13 +401,19 @@ def _run_audit_cli() -> int:
 
     from src.database.connection import get_db
 
+    # NOTE: live_strategies.sim_account_id is a FK to sim_accounts.id, and
+    # prop_farm_accounts links to the SAME sim_accounts.id via its OWN
+    # sim_account_id column (NOT prop_farm_accounts.id — a different id space).
+    # So the firm join is pf.sim_account_id = ls.sim_account_id, mirroring the
+    # canonical chain in api/src/routes/winners.ts:1141. Joining pf.id here would
+    # mis-attribute seats on a coincidental id collision (verified 2026-06-20).
     sql = text(
         """
         SELECT pf.firm AS firm, w.instrument_id AS instrument_id,
                ls.role AS role, COUNT(*) AS seats
         FROM live_strategies ls
         JOIN winners w ON w.id = ls.winner_id
-        LEFT JOIN prop_farm_accounts pf ON pf.id = ls.sim_account_id
+        LEFT JOIN prop_farm_accounts pf ON pf.sim_account_id = ls.sim_account_id
         GROUP BY pf.firm, w.instrument_id, ls.role
         ORDER BY pf.firm, w.instrument_id, ls.role
         """
@@ -378,6 +428,7 @@ def _run_audit_cli() -> int:
     for bucket, label in (
         ("disallowed", "🚫 DISALLOWED (payout-risk — report, do NOT auto-disable)"),
         ("unknown", "❔ UNKNOWN (needs operator verification)"),
+        ("unknown_firm", "⁇ UNKNOWN FIRM (firm not in matrix roster — add it)"),
         ("unattributed", "— UNATTRIBUTED (no firm; sim/unassigned)"),
     ):
         recs = report[bucket]

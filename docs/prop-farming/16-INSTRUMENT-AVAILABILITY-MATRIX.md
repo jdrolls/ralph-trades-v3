@@ -51,24 +51,24 @@ _Matrix as of 2026-06-20. Legend: ✅ allowed · 🚫 disallowed · ❔ unknown/
 
 | Instrument | Family | apex | tradeify | bulenox | mffu | lucid | goat | blueguardian | blusky | tradeday |
 |---|---|---|---|---|---|---|---|---|---|---|
-| ES | indices | ✅ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| M2K | indices | ❔ | ❔ | ❔ | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ |
-| MES | indices | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| ES | indices | ❔ | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| M2K | indices | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| MES | indices | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | MNQ | indices | ✅ | ✅ | ✅ | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ |
 | MYM | indices | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| NQ | indices | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| RTY | indices | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| YM | indices | ❔ | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| CL | energy | ❔ | ❔ | ✅ | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ |
-| MCL | energy | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| NQ | indices | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| RTY | indices | ❔ | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| YM | indices | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| CL | energy | ✅ | ✅ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| MCL | energy | ❔ | ❔ | ❔ | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ |
 | MNG | energy | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | NG | energy | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| QM | energy | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| GC | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| QM | energy | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| GC | metals | ✅ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | HG | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| MGC | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| PL | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
-| SI | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| MGC | metals | ✅ | ❔ | ❔ | ❔ | ❔ | ✅ | ❔ | ❔ | ❔ |
+| PL | metals | ✅ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
+| SI | metals | ✅ | ❔ | ✅ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | SIL | metals | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 | 🚫 |
 | 6A | currencies | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
 | 6B | currencies | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ | ❔ |
@@ -100,12 +100,16 @@ _Matrix as of 2026-06-20. Legend: ✅ allowed · 🚫 disallowed · ❔ unknown/
   the engine produces no winners for them.
 - **✅ allowed** cells come from two evidence sources:
   - **Live-fill ground truth** — a `role='live'` seat on the firm right now proves the
-    instrument is tradable there. (apex: ES/MCL/MES/MNQ · bulenox: CL/ES/MNQ/QM/RTY/YM ·
-    goat: CL/M2K/MNQ · tradeify: MNQ/YM.) Payout-eligibility is *assumed*; operator should
-    confirm payout rules for completeness.
-  - **Apex metals re-enable** — GC/SI/MGC/HG/PL: operator report (#698) + `instruments.active=t`
-    + apex bench seats. **This supersedes the long-stale "Apex metals suspended" claim** that
-    was in `AGENTS.md`.
+    instrument is tradable there. Derived from the **correct firm join**
+    (`prop_farm_accounts.sim_account_id = live_strategies.sim_account_id`) on dora prod
+    2026-06-20: apex: CL/M2K/MNQ/SI/YM · bulenox: CL/ES/GC/MNQ/NQ/PL/RTY/SI ·
+    goat: MCL/MGC/MNQ · tradeify: CL/ES/MNQ/QM/RTY/YM. Payout-eligibility is *assumed*;
+    operator should confirm payout rules for completeness.
+  - **Apex metals re-enable** — GC/MGC/HG/PL on Apex: operator report (#698) +
+    `instruments.active=t` + apex bench seats (Apex SI is additionally live). **This
+    supersedes the long-stale "Apex metals suspended" claim** that was in `AGENTS.md`.
+    Metals also appear **live** on bulenox (GC/PL/SI) and goat (MGC) — independent
+    corroboration that the ban was stale fleet-wide.
 - **❔ unknown** cells are globally-active instruments with no per-firm evidence yet. They are
   **not** auto-tradable and **not** auto-excluded — they are the operator's verification
   backlog (see "How to update").
@@ -130,10 +134,12 @@ It buckets every live/pending/bench seat into:
 - **❔ unknown** — seats on instruments unverified for the firm (verification backlog).
 - **— unattributed** — seats with no firm (sim/unassigned); cannot be matrixed.
 
-**Snapshot of the audit as of 2026-06-20:** **0 disallowed** attributed seats (no current
-payout-risk landmines), a handful of `unknown` bench/pending seats per firm
-(e.g. apex CL/NG/ZB, bulenox NG/NQ/SI, goat PL/RTY/UB/ZN), and the bulk of sim seats
-unattributed. Re-run the command for current numbers.
+**Snapshot of the audit as of 2026-06-20** (correct firm join): **0 disallowed** and
+**0 unknown** attributed seats — every firm-attributed seat sits on an `allowed`
+instrument, so there are **no current payout-risk landmines and no verification gaps among
+attributed seats**. The remaining ~30 seat-groups are **unattributed** (sim/unassigned —
+their `sim_account_id` maps to no `prop_farm_accounts` row), the bulk of the bench fleet.
+Re-run the command for current numbers.
 
 ## How to update the matrix
 
