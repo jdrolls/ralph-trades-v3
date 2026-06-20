@@ -3,25 +3,36 @@
 PROOF GATE for the #723 keystone: prove the archetype-pooling accumulator
 correct against history BEFORE anyone flips ``INHERITANCE_ENABLED`` True.
 
-This is strictly READ-ONLY. It writes to no table, changes no live strategy
-state, and never imports the inheritance write-back path (which does not exist).
-It reads ``archetype_shadow_verdicts`` history and answers two questions:
+Strictly READ-ONLY. Writes to no table, changes no live state, never imports the
+inheritance write-back path (which does not exist). It reads
+``archetype_shadow_verdicts`` history and answers two decoupled questions:
 
-  1. CORRECTNESS  — is every stored verdict reproducible by the REAL producer
-     code (``archetype_verify.pool_archetype_evidence``) from its own stored
-     contributor seat-rows? (aggregate consistency + status-rule fidelity +
-     the never-waived-t0 invariant). A drift here is a real bug -> non-zero exit.
+  1. CORRECTNESS — is every stored verdict reproducible from authoritative inputs
+     using the REAL producer rule (thresholds + ``decide_inheritance`` imported
+     from ``archetype_verify``)? This covers: independent recomputation of the
+     pooled aggregates from the contributor seat-rows, the pooled status rule,
+     the never-waived-t0 invariant, intra-group replication consistency, AND
+     re-derivation of every ``inherited_status`` (the flip-gating population is
+     RE-DERIVED, never trusted from storage). A drift is a real bug -> exit 1.
 
   2. AUTHORIZATION — is there enough PROVEN inheritance evidence, with a
-     false-positive rate under SLO, to justify flipping the flag? This is the
-     gate the issue mandates. It is decoupled from the exit code: the
-     accumulator can be perfectly CORRECT yet not yet AUTHORIZED (today's state:
-     zero inheritance events ever produced).
+     false-positive rate under SLO AND proven post-inheritance survival (no
+     censored events), to justify flipping the flag? Reported as ``flip_authorized``
+     and decoupled from the exit code: a perfectly correct accumulator can be
+     correct yet not authorized (today: zero inheritance events ever produced).
+
+Audit boundary (made honest, not circular): per-seat ``t2`` and per-seat regime
+coverage are NOT persisted on shadow rows and the snapshot-time values are
+unrecoverable, so ``pooled_t2`` and the regime COUNT cannot be independently
+recomputed. The status recompute uses the stored ``pooled_regimes`` as a TRUSTED
+input — which still catches a status-vs-its-own-inputs inconsistency, but cannot
+catch a corrupted regime count itself. This limitation is surfaced as
+``regime_coverage_audited: false`` so any future flip decision is made eyes-open.
 
 Fidelity rule (graduated FixIssue gotcha): the decision thresholds and the
-pooling/status logic are IMPORTED from ``archetype_verify`` and exercised as the
-oracle — never re-implemented here — so this gate cannot silently greenlight the
-exact drift it exists to catch.
+inheritance decision are IMPORTED from ``archetype_verify`` and exercised as the
+oracle — never re-implemented — so this gate cannot silently greenlight the exact
+drift it exists to catch.
 """
 
 import argparse
@@ -32,10 +43,6 @@ from collections import defaultdict
 
 
 # --- Real-producer imports (Verifier Fidelity) -----------------------------
-# Load archetype_verify so we use the REAL pooling function + REAL thresholds as
-# the oracle. archetype_verify itself tolerates a failed execution_verify load
-# (forked-constant fallback), and pool_archetype_evidence depends only on the
-# module-level ARCHETYPE_* constants, so this import is resilient.
 def _load_archetype_verify():
     import importlib.util
 
@@ -48,21 +55,38 @@ def _load_archetype_verify():
 
 _av = _load_archetype_verify()
 
-POOL_FN = _av.pool_archetype_evidence
+# Imported REAL rule constants + the REAL inheritance decision.
+ARCHETYPE_MIN_MATCHED = _av.ARCHETYPE_MIN_MATCHED
+ARCHETYPE_MIN_REGIMES = _av.ARCHETYPE_MIN_REGIMES
+MIN_DISTINCT_SEATS_M = _av.MIN_DISTINCT_SEATS_M
+ARCHETYPE_T1_RATE = _av.ARCHETYPE_T1_RATE
+decide_inheritance = _av.decide_inheritance
+instrument_root = _av.instrument_root
+GOLD_GATED_ROOTS = _av.GOLD_GATED_ROOTS
+
 THRESHOLDS = {
-    "ARCHETYPE_MIN_MATCHED": _av.ARCHETYPE_MIN_MATCHED,
-    "ARCHETYPE_MIN_REGIMES": _av.ARCHETYPE_MIN_REGIMES,
-    "MIN_DISTINCT_SEATS_M": _av.MIN_DISTINCT_SEATS_M,
-    "ARCHETYPE_T1_RATE": _av.ARCHETYPE_T1_RATE,
+    "ARCHETYPE_MIN_MATCHED": ARCHETYPE_MIN_MATCHED,
+    "ARCHETYPE_MIN_REGIMES": ARCHETYPE_MIN_REGIMES,
+    "MIN_DISTINCT_SEATS_M": MIN_DISTINCT_SEATS_M,
+    "ARCHETYPE_T1_RATE": ARCHETYPE_T1_RATE,
 }
 
-# SLO defaults — the gate the issue (§13 P2) names: "scorer false-positive rate
-# under SLO on historical data" + "pooled verdicts match a hand-checked sample".
-DEFAULT_FP_SLO = 0.02            # max tolerated inheritance false-positive rate
-DEFAULT_MIN_INHERIT_EVENTS = 20  # min proven inheritance events before a flip is authorizable
+DEFAULT_FP_SLO = 0.02
+DEFAULT_MIN_INHERIT_EVENTS = 20
+
+# Group-level fields that MUST be identical across every seat-row of a (key, run_at)
+# group (the producer replicates them per row).
+_GROUP_FIELDS = (
+    "pooled_matched", "pooled_t0", "pooled_t1", "pooled_t2",
+    "pooled_regimes", "distinct_seats", "pooled_t1_rate", "archetype_status",
+)
+# Proof-critical fields where a NULL / non-numeric is a fidelity violation, not a silent 0.
+_REQUIRED_INT_FIELDS = (
+    "pooled_matched", "pooled_t0", "pooled_t1", "pooled_regimes",
+    "distinct_seats", "seat_matched", "seat_t0", "seat_t1",
+)
 
 
-# --- Pure analysis ---------------------------------------------------------
 def _i(value, default=0):
     try:
         return int(value if value is not None else default)
@@ -77,167 +101,219 @@ def _f(value, default=0.0):
         return default
 
 
-def reconstruct_contributors(seat_rows, stored_pooled_regimes):
-    """Rebuild the contributor list that the producer pooled, from stored seat-rows.
+def _coerce_required(row, violations, ctx):
+    """Flag NULL/non-numeric proof-critical fields as fidelity violations (MED-1)."""
+    for field in _REQUIRED_INT_FIELDS:
+        v = row.get(field)
+        if v is None or (isinstance(v, str) and not v.strip().lstrip("-").isdigit()):
+            violations.append({**ctx, "detail": f"required field {field} is NULL/non-numeric: {v!r}"})
+    if row.get("archetype_status") is None:
+        violations.append({**ctx, "detail": "required field archetype_status is NULL"})
 
-    seat_t2 and per-seat regime coverage are NOT persisted per row, so we feed
-    t2=0 and inject the stored group pooled_regimes onto a single contributor so
-    the real pool function's ``max(regimes)`` reproduces the stored value. Regime
-    coverage is therefore taken as a given (it is not what this gate audits);
-    matched / t0 / t1 / distinct-seats / t1_rate / status ARE audited against the
-    real code.
+
+# --- Pure analysis ---------------------------------------------------------
+def recompute_pooled(seat_rows, stored_pooled_regimes):
+    """Independently recompute the pooled aggregates + status from contributor rows.
+
+    Mirrors archetype_verify.pool_archetype_evidence:181-207 EXACTLY, using the
+    IMPORTED thresholds. The regime COUNT is not recoverable per-seat, so the
+    regime axis uses the stored pooled_regimes as a trusted input (see module
+    docstring "Audit boundary"). Returns a dict with the recomputed pooled values
+    and status.
     """
-    contributors = []
-    # The real pool fn computes pooled_regimes = max(regimes) over ELIGIBLE
-    # (matched>0) contributors only. Inject the stored group regime coverage onto
-    # the FIRST eligible contributor so the reproduction matches; injecting onto a
-    # matched==0 seat would be filtered out and break the regime reconstruction.
-    injected = False
-    for r in seat_rows:
-        matched = _i(r.get("seat_matched"))
-        regimes = 0
-        if matched > 0 and not injected:
-            regimes = _i(stored_pooled_regimes)
-            injected = True
-        contributors.append(
-            {
-                "matched": matched,
-                "t0": _i(r.get("seat_t0")),
-                "t1": _i(r.get("seat_t1")),
-                "t2": 0,
-                "regimes": regimes,
-            }
-        )
-    return contributors
+    eligible = [r for r in seat_rows if _i(r.get("seat_matched")) > 0]
+    pooled_matched = sum(_i(r.get("seat_matched")) for r in eligible)
+    pooled_t0 = sum(_i(r.get("seat_t0")) for r in eligible)
+    pooled_t1 = sum(_i(r.get("seat_t1")) for r in eligible)
+    distinct_seats = len(eligible)
+    # never-waive-t0: any contributor t0>0 over ALL rows (matches producer)
+    any_contributor_t0 = any(_i(r.get("seat_t0")) > 0 for r in seat_rows)
+    every_contributor_t0_zero = (not any_contributor_t0) and bool(eligible)
+    pooled_t1_rate = (pooled_t1 / pooled_matched) if pooled_matched > 0 else 0.0
+    regimes = _i(stored_pooled_regimes)
 
-
-def stored_group_view(seat_rows):
-    """Group-level (replicated-per-row) stored verdict, taken from any one row."""
-    r = seat_rows[0]
+    checks_pass = (
+        pooled_matched >= ARCHETYPE_MIN_MATCHED
+        and regimes >= ARCHETYPE_MIN_REGIMES
+        and distinct_seats >= MIN_DISTINCT_SEATS_M
+        and every_contributor_t0_zero
+        and pooled_t1_rate >= ARCHETYPE_T1_RATE
+    )
+    status = "archetype_verified" if checks_pass else "archetype_unverified"
     return {
-        "pooled_matched": _i(r.get("pooled_matched")),
-        "pooled_t0": _i(r.get("pooled_t0")),
-        "pooled_t1": _i(r.get("pooled_t1")),
-        "pooled_regimes": _i(r.get("pooled_regimes")),
-        "distinct_seats": _i(r.get("distinct_seats")),
-        "pooled_t1_rate": _f(r.get("pooled_t1_rate")),
-        "archetype_status": r.get("archetype_status"),
+        "pooled_matched": pooled_matched,
+        "pooled_t0": pooled_t0,
+        "pooled_t1": pooled_t1,
+        "distinct_seats": distinct_seats,
+        "pooled_t1_rate": pooled_t1_rate,
+        "every_contributor_t0_zero": every_contributor_t0_zero,
+        "status": status,
     }
 
 
-def check_group(seat_rows, pool_fn=POOL_FN):
-    """Reproduce one (archetype_key, run_at) group's verdict with the REAL code.
+def _seat_dict(row):
+    """Build the seat dict shape decide_inheritance expects, from a shadow row."""
+    return {
+        "t0": _i(row.get("seat_t0")),
+        "matched": _i(row.get("seat_matched")),
+        "t1": _i(row.get("seat_t1")),
+        "edge_status": row.get("seat_edge_status"),
+        "execution_status": row.get("seat_execution_status"),
+    }
 
-    Returns (recomputed_dict, list_of_discrepancies). Each discrepancy is a real
-    fidelity violation that must force a non-zero exit.
-    """
-    stored = stored_group_view(seat_rows)
-    contributors = reconstruct_contributors(seat_rows, stored["pooled_regimes"])
-    recomputed = pool_fn(contributors)
-    discrepancies = []
 
-    def _cmp(field, rec_key, tol=0):
-        sv = stored[field]
-        rv = recomputed.get(rec_key)
-        if isinstance(sv, float) or isinstance(rv, float):
-            if abs(_f(sv) - _f(rv)) > (tol or 1e-9):
-                discrepancies.append(f"{field}: stored={sv} recomputed={rv}")
-        else:
-            if _i(sv) != _i(rv):
-                discrepancies.append(f"{field}: stored={sv} recomputed={rv}")
+def check_group(key, run_at, seat_rows):
+    """Audit one (archetype_key, run_at) group. Returns a list of fidelity violations."""
+    violations = []
+    ctx = {"key": key, "run_at": str(run_at)}
 
-    _cmp("pooled_matched", "pooled_matched")
-    _cmp("pooled_t0", "pooled_t0")
-    _cmp("pooled_t1", "pooled_t1")
-    _cmp("distinct_seats", "distinct_seats")
-    _cmp("pooled_t1_rate", "pooled_t1_rate", tol=1e-6)
-    if stored["archetype_status"] != recomputed.get("status"):
-        discrepancies.append(
-            f"archetype_status: stored={stored['archetype_status']} recomputed={recomputed.get('status')}"
-        )
+    # MED-1: proof-critical NULL coercion.
+    for r in seat_rows:
+        _coerce_required(r, violations, ctx)
 
-    # Never-waive-t0 invariant (S12): a verified group must have zero contributor t0.
+    # HIGH-1: intra-group replication consistency — every row must carry identical group fields.
+    first = seat_rows[0]
+    for r in seat_rows[1:]:
+        for field in _GROUP_FIELDS:
+            if r.get(field) != first.get(field):
+                violations.append({**ctx, "detail": f"intra-group {field} disagreement: {first.get(field)!r} vs {r.get(field)!r}"})
+                break
+
+    stored = {
+        "pooled_matched": _i(first.get("pooled_matched")),
+        "pooled_t0": _i(first.get("pooled_t0")),
+        "pooled_t1": _i(first.get("pooled_t1")),
+        "pooled_regimes": _i(first.get("pooled_regimes")),
+        "distinct_seats": _i(first.get("distinct_seats")),
+        "pooled_t1_rate": _f(first.get("pooled_t1_rate")),
+        "archetype_status": first.get("archetype_status"),
+    }
+    rec = recompute_pooled(seat_rows, stored["pooled_regimes"])
+
+    for field in ("pooled_matched", "pooled_t0", "pooled_t1", "distinct_seats"):
+        if stored[field] != rec[field]:
+            violations.append({**ctx, "detail": f"{field}: stored={stored[field]} recomputed={rec[field]}"})
+    if abs(stored["pooled_t1_rate"] - rec["pooled_t1_rate"]) > 1e-6:
+        violations.append({**ctx, "detail": f"pooled_t1_rate: stored={stored['pooled_t1_rate']} recomputed={rec['pooled_t1_rate']}"})
+    if stored["archetype_status"] != rec["status"]:
+        violations.append({**ctx, "detail": f"archetype_status: stored={stored['archetype_status']} recomputed={rec['status']}"})
+
+    # Never-waive-t0 (S12): a verified group must have zero contributor seat_t0.
     if stored["archetype_status"] == "archetype_verified":
-        leak_seats = [
-            r.get("live_strategy_id") for r in seat_rows if _i(r.get("seat_t0")) > 0
-        ]
-        if leak_seats:
-            discrepancies.append(
-                f"t0_leak: archetype_verified group has contributor(s) with seat_t0>0: {leak_seats}"
-            )
+        leak = [r.get("live_strategy_id") for r in seat_rows if _i(r.get("seat_t0")) > 0]
+        if leak:
+            violations.append({**ctx, "detail": f"t0_leak: archetype_verified group has contributor(s) seat_t0>0: {leak}"})
 
-    return recomputed, discrepancies
+    # CRITICAL-2: RE-DERIVE inherited_status with the REAL decide_inheritance; flag drift.
+    root = instrument_root(key.split("|")[0] if key else None)
+    gold_gated = root in GOLD_GATED_ROOTS
+    for r in seat_rows:
+        stored_inh = r.get("inherited_status")
+        if stored_inh is None:
+            continue  # nullable; covered by required-field logic only for numeric fields
+        rederived, _reason = decide_inheritance(_seat_dict(r), stored["archetype_status"], gold_gated)
+        if rederived != stored_inh:
+            violations.append({
+                **ctx,
+                "detail": f"inherited_status re-derivation mismatch on seat {r.get('live_strategy_id')}: stored={stored_inh} rederived={rederived}",
+            })
+    return violations
 
 
 def group_rows(all_rows):
-    """Bucket flat shadow rows into (archetype_key, run_at) groups."""
     groups = defaultdict(list)
     for r in all_rows:
         groups[(r.get("archetype_key"), r.get("run_at"))].append(r)
     return groups
 
 
-def analyze_fp_history(all_rows):
-    """Inheritance/pooled false-positive analysis over the full snapshot history.
-
-    A pooled verified verdict at time T asserts every contributor t0==0. It is a
-    FALSE POSITIVE if a seat it vouched for later (T' > T) develops seat_t0>0 — a
-    fatal divergence the pooled shortcut had greenlit. This is distinguished from
-    a COVERAGE-driven un-verification (a key stops verifying only because pooled
-    matched coverage fell below the floor, NO contributor t0>0), which is NOT a
-    fidelity false-positive.
-
-    Inheritance events are rows where inherited_status == 'inherit_execution_verified';
-    the inheritance FP rate is what actually gates the flip.
-    """
-    # seat_t0 trajectory: per live_strategy_id, ordered list of (run_at, seat_t0, status)
-    seat_traj = defaultdict(list)
+def _seat_trajectories(all_rows):
+    """Per live_strategy_id: time-ordered (run_at, seat_t0, archetype_key, archetype_status)."""
+    traj = defaultdict(list)
     for r in all_rows:
-        seat_traj[r.get("live_strategy_id")].append(
-            (r.get("run_at"), _i(r.get("seat_t0")), r.get("archetype_status"))
+        traj[r.get("live_strategy_id")].append(
+            (r.get("run_at"), _i(r.get("seat_t0")), r.get("archetype_key"), r.get("archetype_status"))
         )
-    for sid in seat_traj:
-        seat_traj[sid].sort(key=lambda x: (x[0] is None, x[0]))
+    for sid in traj:
+        traj[sid].sort(key=lambda x: (x[0] is None, x[0]))
+    return traj
 
-    # Verified contributor instances: (live_strategy_id, run_at) where its group was verified.
-    verified_instances = []
+
+def analyze_fp_history(all_rows, require_survival=True):
+    """False-positive + censored-survival analysis over the full snapshot history.
+
+    pooled FP: a (seat, key) verified at T whose SAME-key trajectory later (>= T,
+    excluding the verifying row) shows seat_t0>0 — a fatal the pooled verdict
+    vouched against. Attribution is per (live_strategy_id, archetype_key) (MED-2).
+
+    inheritance: rows with inherited_status=='inherit_execution_verified'. For each,
+    classify (CRITICAL-3): FATAL (later/same-snapshot seat_t0>0), SURVIVED (a
+    strictly-later snapshot with seat_t0==0), or CENSORED (no strictly-later
+    observation at all -> survival unproven). A coverage-driven un-verification
+    (matched drops, t0 stays 0) is SURVIVED/clean, never an FP.
+    """
+    traj = _seat_trajectories(all_rows)
+
+    verified_instances = []  # (sid, key, run_at)
     verified_keys = set()
     for (key, run_at), rows in group_rows(all_rows).items():
-        if stored_group_view(rows)["archetype_status"] == "archetype_verified":
+        if rows[0].get("archetype_status") == "archetype_verified":
             verified_keys.add(key)
             for r in rows:
-                verified_instances.append((r.get("live_strategy_id"), run_at))
+                verified_instances.append((r.get("live_strategy_id"), key, run_at))
 
-    pooled_fp_events = []
-    for sid, run_at in verified_instances:
-        for (t_prime, t0_prime, _status) in seat_traj.get(sid, []):
-            if t_prime is not None and run_at is not None and t_prime > run_at and t0_prime > 0:
-                pooled_fp_events.append(
-                    {"live_strategy_id": sid, "verified_at": str(run_at), "fatal_at": str(t_prime), "seat_t0": t0_prime}
-                )
-                break
+    def _later_fatal(sid, key, at, inclusive):
+        for (t, t0, k, _s) in traj.get(sid, []):
+            if k != key:
+                continue
+            if t is None or at is None:
+                continue
+            same = (t == at)
+            if (t > at) or (inclusive and same):
+                # exclude the anchor row itself (its own t0 was asserted 0 at decision time)
+                if same and t0 == 0:
+                    continue
+                if t0 > 0:
+                    return t
+        return None
 
-    verified_contributor_count = len(verified_instances)
-    pooled_fp_rate = (len(pooled_fp_events) / verified_contributor_count) if verified_contributor_count else 0.0
+    def _strictly_later_clean(sid, key, at):
+        for (t, t0, k, _s) in traj.get(sid, []):
+            if k != key or t is None or at is None:
+                continue
+            if t > at and t0 == 0:
+                return True
+        return False
 
-    # Inheritance events — the population that actually gates the flip.
+    pooled_fp = []
+    for sid, key, at in verified_instances:
+        f = _later_fatal(sid, key, at, inclusive=False)
+        if f is not None:
+            pooled_fp.append({"live_strategy_id": sid, "key": key, "verified_at": str(at), "fatal_at": str(f)})
+    pooled_fp_rate = (len(pooled_fp) / len(verified_instances)) if verified_instances else 0.0
+
     inherit_events = [r for r in all_rows if r.get("inherited_status") == "inherit_execution_verified"]
-    inherit_fp_events = []
+    fatal, survived, censored = [], [], []
     for r in inherit_events:
-        sid, run_at = r.get("live_strategy_id"), r.get("run_at")
-        for (t_prime, t0_prime, _s) in seat_traj.get(sid, []):
-            if t_prime is not None and run_at is not None and t_prime > run_at and t0_prime > 0:
-                inherit_fp_events.append({"live_strategy_id": sid, "inherited_at": str(run_at), "fatal_at": str(t_prime)})
-                break
-    inherit_fp_rate = (len(inherit_fp_events) / len(inherit_events)) if inherit_events else None
+        sid, key, at = r.get("live_strategy_id"), r.get("archetype_key"), r.get("run_at")
+        f = _later_fatal(sid, key, at, inclusive=True)
+        if f is not None:
+            fatal.append({"live_strategy_id": sid, "inherited_at": str(at), "fatal_at": str(f)})
+        elif _strictly_later_clean(sid, key, at):
+            survived.append({"live_strategy_id": sid, "inherited_at": str(at)})
+        else:
+            censored.append({"live_strategy_id": sid, "inherited_at": str(at)})
+    inherit_fp_rate = (len(fatal) / len(inherit_events)) if inherit_events else None
 
     return {
         "verified_keys": sorted(k for k in verified_keys if k),
-        "verified_contributor_instances": verified_contributor_count,
-        "pooled_fp_events": pooled_fp_events,
+        "verified_contributor_instances": len(verified_instances),
+        "pooled_fp_events": pooled_fp,
         "pooled_fp_rate": pooled_fp_rate,
         "inherit_event_count": len(inherit_events),
-        "inherit_fp_events": inherit_fp_events,
+        "inherit_fatal_events": fatal,
+        "inherit_survived_events": len(survived),
+        "inherit_censored_events": censored,
         "inherit_fp_rate": inherit_fp_rate,
     }
 
@@ -247,40 +323,31 @@ def latest_run_verified_keys(all_rows):
     if not runs:
         return 0
     latest = max(runs)
-    keys = {
-        r.get("archetype_key")
-        for r in all_rows
+    return len({
+        r.get("archetype_key") for r in all_rows
         if r.get("run_at") == latest and r.get("archetype_status") == "archetype_verified"
-    }
-    return len(keys)
+    })
 
 
-def prove(all_rows, pool_fn=POOL_FN, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERIT_EVENTS):
+def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERIT_EVENTS):
     """Run the full proof. Returns a structured verdict dict (no side effects)."""
-    groups = group_rows(all_rows)
     fidelity_violations = []
     groups_checked = 0
-    for (_key, _run_at), rows in groups.items():
+    for (key, run_at), rows in group_rows(all_rows).items():
         groups_checked += 1
-        _recomputed, discrepancies = check_group(rows, pool_fn=pool_fn)
-        for d in discrepancies:
-            fidelity_violations.append({"key": _key, "run_at": str(_run_at), "detail": d})
+        fidelity_violations.extend(check_group(key, run_at, rows))
 
     fp = analyze_fp_history(all_rows)
-
-    # Did the historical FP rate breach SLO? (pooled-level; and inheritance-level if events exist)
     pooled_fp_breach = fp["pooled_fp_rate"] > fp_slo
     inherit_fp_breach = (fp["inherit_fp_rate"] is not None) and (fp["inherit_fp_rate"] > fp_slo)
-
     fidelity_pass = not fidelity_violations and not pooled_fp_breach and not inherit_fp_breach
 
-    # AUTHORIZATION — decoupled from CORRECTNESS.
     latest_verified = latest_run_verified_keys(all_rows)
     flip_reasons = []
     if fp["inherit_event_count"] < min_inherit_events:
-        flip_reasons.append(
-            f"only {fp['inherit_event_count']} inheritance event(s) in history (need >= {min_inherit_events})"
-        )
+        flip_reasons.append(f"only {fp['inherit_event_count']} inheritance event(s) in history (need >= {min_inherit_events})")
+    if len(fp["inherit_censored_events"]) > 0:
+        flip_reasons.append(f"{len(fp['inherit_censored_events'])} inheritance event(s) CENSORED — no proven post-inheritance survival")
     if fp["inherit_fp_rate"] is not None and fp["inherit_fp_rate"] > fp_slo:
         flip_reasons.append(f"inheritance FP rate {fp['inherit_fp_rate']:.3f} > SLO {fp_slo}")
     if latest_verified == 0:
@@ -288,19 +355,20 @@ def prove(all_rows, pool_fn=POOL_FN, fp_slo=DEFAULT_FP_SLO, min_inherit_events=D
     if not fidelity_pass:
         flip_reasons.append("accumulator fidelity check FAILED")
 
-    flip_authorized = len(flip_reasons) == 0
-
     return {
         "groups_checked": groups_checked,
         "total_rows": len(all_rows),
         "thresholds": THRESHOLDS,
         "fp_slo": fp_slo,
         "min_inherit_events": min_inherit_events,
+        # Honest audit boundary: regime COUNT + pooled_t2 are not independently recomputable.
+        "regime_coverage_audited": False,
+        "pooled_t2_audited": False,
         "fidelity_violations": fidelity_violations,
         "fidelity_pass": fidelity_pass,
         "latest_run_verified_keys": latest_verified,
         **fp,
-        "flip_authorized": flip_authorized,
+        "flip_authorized": len(flip_reasons) == 0,
         "flip_blocked_reasons": flip_reasons,
     }
 
@@ -314,7 +382,8 @@ def load_shadow_history(db):
             "SELECT id, run_at, archetype_key, live_strategy_id, "
             "pooled_matched, pooled_t0, pooled_t1, pooled_t2, pooled_regimes, "
             "distinct_seats, pooled_t1_rate, archetype_status, "
-            "seat_matched, seat_t0, seat_t1, seat_t1_rate, inherited_status "
+            "seat_matched, seat_t0, seat_t1, seat_t1_rate, "
+            "seat_execution_status, seat_edge_status, inherited_status "
             "FROM archetype_shadow_verdicts ORDER BY run_at, archetype_key, live_strategy_id"
         )
     ).fetchall()
@@ -329,32 +398,48 @@ def _print_human(verdict):
     print("=== ARCHETYPE ACCUMULATOR PROOF GATE (#723, read-only) ===")
     print(f"thresholds: {verdict['thresholds']}")
     print(f"rows={verdict['total_rows']} groups_checked={verdict['groups_checked']}")
+    print(f"audit boundary: regime_coverage_audited={verdict['regime_coverage_audited']} pooled_t2_audited={verdict['pooled_t2_audited']}")
     print(f"fidelity_pass={verdict['fidelity_pass']} violations={len(verdict['fidelity_violations'])}")
-    for v in verdict["fidelity_violations"][:20]:
-        print(f"  FIDELITY VIOLATION [{v['key']} @ {v['run_at']}]: {v['detail']}")
-    print(
-        f"verified_keys(all-history)={len(verdict['verified_keys'])} "
-        f"latest_run_verified_keys={verdict['latest_run_verified_keys']}"
-    )
-    print(
-        f"pooled_fp: {len(verdict['pooled_fp_events'])} event(s), "
-        f"rate={verdict['pooled_fp_rate']:.4f} over {verdict['verified_contributor_instances']} verified instances"
-    )
+    for v in verdict["fidelity_violations"][:25]:
+        print(f"  FIDELITY VIOLATION [{v.get('key')} @ {v.get('run_at')}]: {v.get('detail')}")
+    print(f"verified_keys(all-history)={len(verdict['verified_keys'])} latest_run_verified_keys={verdict['latest_run_verified_keys']}")
+    print(f"pooled_fp: {len(verdict['pooled_fp_events'])} event(s), rate={verdict['pooled_fp_rate']:.4f} over {verdict['verified_contributor_instances']} verified instances")
     ife = verdict["inherit_fp_rate"]
     print(
-        f"inheritance: {verdict['inherit_event_count']} event(s), "
-        f"fp_rate={'n/a' if ife is None else f'{ife:.4f}'}"
+        f"inheritance: {verdict['inherit_event_count']} event(s) "
+        f"[fatal={len(verdict['inherit_fatal_events'])} survived={verdict['inherit_survived_events']} "
+        f"censored={len(verdict['inherit_censored_events'])}] fp_rate={'n/a' if ife is None else f'{ife:.4f}'}"
     )
     print(f"FLIP_AUTHORIZED: {'YES' if verdict['flip_authorized'] else 'NO'}")
     for reason in verdict["flip_blocked_reasons"]:
         print(f"  blocked: {reason}")
 
 
+def empty_verdict(allow_empty, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERIT_EVENTS):
+    """Verdict for an empty shadow table. HIGH-2: empty is a proof FAILURE by default."""
+    ok = bool(allow_empty)
+    return {
+        "groups_checked": 0, "total_rows": 0, "thresholds": THRESHOLDS,
+        "fp_slo": fp_slo, "min_inherit_events": min_inherit_events,
+        "regime_coverage_audited": False, "pooled_t2_audited": False,
+        "fidelity_violations": [] if ok else [{"key": None, "run_at": None, "detail": "empty archetype_shadow_verdicts — no proof data (use --allow-empty to treat as benign)"}],
+        "fidelity_pass": ok, "latest_run_verified_keys": 0,
+        "verified_keys": [], "verified_contributor_instances": 0,
+        "pooled_fp_events": [], "pooled_fp_rate": 0.0,
+        "inherit_event_count": 0, "inherit_fatal_events": [], "inherit_survived_events": 0,
+        "inherit_censored_events": [], "inherit_fp_rate": None,
+        "flip_authorized": False,
+        "flip_blocked_reasons": ["no shadow history" + ("" if ok else " (proof FAILURE — empty table)")],
+    }
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Prove the archetype accumulator correct vs history (#723 gate).")
-    parser.add_argument("--json", action="store_true", help="emit the verdict as JSON")
+    parser.add_argument("--json", action="store_true")
     parser.add_argument("--fp-slo", type=float, default=DEFAULT_FP_SLO)
     parser.add_argument("--min-inherit-events", type=int, default=DEFAULT_MIN_INHERIT_EVENTS)
+    parser.add_argument("--allow-empty", action="store_true",
+                        help="treat an empty shadow table as a non-failure (default: empty history is a proof FAILURE)")
     args = parser.parse_args(argv)
 
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -371,17 +456,9 @@ def main(argv=None) -> int:
         db.close()
 
     if not all_rows:
-        print("WARN: archetype_shadow_verdicts is empty — nothing to prove (run archetype_verify first).")
-        verdict = {
-            "groups_checked": 0, "total_rows": 0, "thresholds": THRESHOLDS,
-            "fp_slo": args.fp_slo, "min_inherit_events": args.min_inherit_events,
-            "fidelity_violations": [], "fidelity_pass": True, "latest_run_verified_keys": 0,
-            "verified_keys": [], "verified_contributor_instances": 0,
-            "pooled_fp_events": [], "pooled_fp_rate": 0.0,
-            "inherit_event_count": 0, "inherit_fp_events": [], "inherit_fp_rate": None,
-            "flip_authorized": False,
-            "flip_blocked_reasons": ["no shadow history"],
-        }
+        # HIGH-2: empty history is a proof FAILURE by default — a wrong/unpopulated DB
+        # must NOT report a successful proof to CI/release automation.
+        verdict = empty_verdict(args.allow_empty, args.fp_slo, args.min_inherit_events)
     else:
         verdict = prove(all_rows, fp_slo=args.fp_slo, min_inherit_events=args.min_inherit_events)
 
@@ -390,8 +467,7 @@ def main(argv=None) -> int:
     else:
         _print_human(verdict)
 
-    # Exit code reflects CORRECTNESS only. flip_authorized is reported, never the
-    # exit code — a correct-but-not-yet-authorized accumulator is exit 0.
+    # Exit code reflects CORRECTNESS only. flip_authorized is reported separately.
     return 0 if verdict["fidelity_pass"] else 1
 
 
