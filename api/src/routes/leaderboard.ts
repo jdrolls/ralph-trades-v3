@@ -177,6 +177,12 @@ router.get('/api/leaderboard', async (c) => {
           w.rth_scored_at,
           w.apex_potential_score as winner_apex_potential_score,
           w.live_enabled,
+          -- #726 Session Grid: display-only TUNING attribute (which session window the
+          -- backtest re-ranked best). NOT a promotion signal — see the promotion proc
+          -- guard in scripts/__tests__/session_grid_not_promotion_gate.test.ts.
+          w.best_session,
+          w.session_scored_at,
+          w.session_grid_version,
           ${profitColumn} as period_profit,
           ${avgDaysExpr} as avg_days_to_pass
         FROM winners w

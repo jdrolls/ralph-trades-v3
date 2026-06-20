@@ -182,6 +182,13 @@ export interface Winner {
   rth_total_trades?: number | null;
   rth_net_ratio?: number | null;
   rth_scored_at?: string | null;
+
+  // #726 Session Grid: display-only TUNING attribute (which session window the backtest
+  // re-ranked best; written by session_grid_score.py as a non-blocking nightly job).
+  // NOT a promotion signal — surfaced for research visibility only.
+  best_session?: string | null;
+  session_scored_at?: string | null;
+  session_grid_version?: number | null;
 }
 
 export interface LeaderboardEntry extends Winner {
