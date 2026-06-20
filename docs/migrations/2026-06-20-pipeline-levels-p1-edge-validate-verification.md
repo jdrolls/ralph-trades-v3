@@ -35,7 +35,7 @@ No engine change is made. This document is the AC-3 + gate evidence that closes 
 | OOS expectancy **CI excludes zero** | bootstrap CI lower bound must be strictly positive | gate 3 `:207-209` (`if oos_ci_low <= 0 → edge_rejected`); CI `compute_expectancy_ci` `:106-173` (seed 486, n_boot 2000) |
 | **≥N OOS trades** | sub-N defers (stays `discovered`); hard floor of 2 regardless of CLI | gate 2 `:204-205`; `HARD_MIN_OOS_TRADES=2` `:96,195`; default N=20 `:91` |
 | **within a bound of discovery-time expectancy** | OOS expectancy ≥ frac×discovery expectancy (default 0.5); non-positive discovery baseline → reject (overfit signature) | gate 4-5 `:211-225`; `DEFAULT_EXPECTANCY_BOUND_FRAC=0.5` `:94` |
-| **Fail-safe on missing/uncomputable mark** | any non-finite/NaN/None mark → `(None,None,0)` → DEFER; NaT EntryTime / non-finite Profit → `bad_mark` DEFER; NULL boundary → DEFER; backtest error / split / CI exception → DEFER. **Never passes on bad data** | `compute_expectancy_ci:128-142`; `split_oos_insample` bad_mark `:420-425`; NULL boundary `:457-459`; gate 1 `:197-201`; error paths `:467-484` |
+| **Fail-safe on missing/uncomputable mark** | any non-finite/NaN/None mark → `(None,None,0)` → DEFER; NaT EntryTime / non-finite Profit → `bad_mark` DEFER; NULL boundary → DEFER; backtest error / split / CI exception → DEFER. **Never passes on bad data** | `compute_expectancy_ci:128-137` (None input `:128-129`, n==0 `:132-133`, non-finite poison `:134-137`); `split_oos_insample` bad_mark `:420-425`; NULL boundary `:457-459`; gate 1 `:197-201`; error paths `:467-484` |
 | **`refresh_winner_scores.py` data contract, NOT `winner_reeval.py`** | full-history backtest split by entry time = the `refresh_winner_scores.py` contract; instrument config "mirrors refresh_winner_scores.py" | docstring `:44-48,255`; **`grep -c winner_reeval edge_validate.py` = 0** (the §5.4 hard trap is honored — no re-backtest over rolling history that would overlap training) |
 | writes `winners.edge_status` (+ OOS metrics) | scoped single-row `UPDATE ... WHERE id=:wid`; `rowcount != 1` raises (mass-write / vanished-winner guard) | `_persist:510-541` |
 
@@ -63,8 +63,12 @@ checks **verdict-logic correctness and determinism**, not exact metric equality.
 
 **Determinism (the load-bearing property):** the two runs of `5afe97b5` are byte-identical
 (n=603, oos_exp=340.0387, ci_low=281.0617). The seeded bootstrap (`DEFAULT_CI_SEED=486`,
-`edge_validate.py:95`) makes a verdict a pure function of its input bars — same data ⇒ same verdict.
-Any cross-time verdict change is therefore necessarily **data-driven**, never engine noise.
+`edge_validate.py:95`) makes a verdict a pure function of its input bars **on a fixed RNG path** —
+`compute_expectancy_ci` has a seeded numpy path and a seeded stdlib fallback that yield different
+(each valid) bootstrap estimates (`:144-166`), so "same verdict" holds for a fixed path, not across
+a numpy-availability change. The production cron and both hand-check runs take the numpy path (engine
+py3.12 venv, numpy present), so same data ⇒ same verdict and the byte-identical result is expected.
+Any cross-time verdict change is therefore **data-driven**, never engine noise.
 
 **Result:** all four verdict classes (validate, CI-includes-zero reject, within-bound reject,
 finite-mark fail-safe) behave per spec, and the verdict is reproducible. **Gate passes.**
