@@ -339,7 +339,12 @@ def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERI
 
     fp = analyze_fp_history(all_rows)
     pooled_fp_breach = fp["pooled_fp_rate"] > fp_slo
-    inherit_fp_breach = (fp["inherit_fp_rate"] is not None) and (fp["inherit_fp_rate"] > fp_slo)
+    # Zero-tolerance (S12 never-waive-t0): ANY proven post-inheritance fatal fails the gate
+    # regardless of rate — a real-money inheritance flip cannot tolerate even one seat that
+    # inherited execution_verified and then went t0>0. The SLO governs only the softer
+    # pooled-scorer false-positive rate (§13 P2), not the actual promotion population.
+    inherit_fatal_count = len(fp["inherit_fatal_events"])
+    inherit_fp_breach = inherit_fatal_count > 0
     fidelity_pass = not fidelity_violations and not pooled_fp_breach and not inherit_fp_breach
 
     latest_verified = latest_run_verified_keys(all_rows)
@@ -348,8 +353,8 @@ def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERI
         flip_reasons.append(f"only {fp['inherit_event_count']} inheritance event(s) in history (need >= {min_inherit_events})")
     if len(fp["inherit_censored_events"]) > 0:
         flip_reasons.append(f"{len(fp['inherit_censored_events'])} inheritance event(s) CENSORED — no proven post-inheritance survival")
-    if fp["inherit_fp_rate"] is not None and fp["inherit_fp_rate"] > fp_slo:
-        flip_reasons.append(f"inheritance FP rate {fp['inherit_fp_rate']:.3f} > SLO {fp_slo}")
+    if inherit_fatal_count > 0:
+        flip_reasons.append(f"{inherit_fatal_count} proven inheritance fatal(s) — zero-tolerance block (rate {fp['inherit_fp_rate']:.3f})")
     if latest_verified == 0:
         flip_reasons.append("latest accumulator run verified 0 archetype keys (nothing to inherit now)")
     if not fidelity_pass:

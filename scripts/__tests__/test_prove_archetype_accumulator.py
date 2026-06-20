@@ -193,6 +193,28 @@ def test_inheritance_authorized_when_proven_and_sufficient():
     assert verdict["flip_authorized"] is True, verdict["flip_blocked_reasons"]
 
 
+def test_proven_fatal_at_slo_boundary_blocks_flip():
+    # Forge 2nd-pass HIGH: a PROVEN inheritance fatal at exactly the SLO rate (1/50=0.02)
+    # must still block (zero-tolerance), where strict `> fp_slo` would have authorized.
+    rows = []
+    # snap-000: 50 seats inherit (events).
+    rows += make_group([(10, 0, 10)] * 50, "snap-000", KEY, sid_base=6000, exec_status="verifying")
+    # snap-001: SAME seats, no longer inheriting; seat 6000 goes fatal (t0>0), the other 49 survive.
+    rows += make_group([(10, 5, 10)] + [(10, 0, 10)] * 49, "snap-001", KEY, sid_base=6000, exec_status="execution_verified")
+    # snap-002 (latest): a separate clean verified group so latest_run_verified_keys>0, no new events.
+    rows += make_group([(10, 0, 10)] * 3, "snap-002", KEY, sid_base=7000, exec_status="execution_verified")
+    verdict = M.prove(rows, min_inherit_events=20)
+    assert verdict["inherit_event_count"] == 50
+    assert len(verdict["inherit_fatal_events"]) == 1
+    assert len(verdict["inherit_censored_events"]) == 0
+    assert verdict["inherit_survived_events"] == 49
+    assert verdict["latest_run_verified_keys"] >= 1
+    assert abs(verdict["inherit_fp_rate"] - 0.02) < 1e-9  # exactly the SLO
+    assert verdict["fidelity_pass"] is False  # zero-tolerance: a proven fatal fails the gate
+    assert verdict["flip_authorized"] is False
+    assert any("zero-tolerance" in r for r in verdict["flip_blocked_reasons"])
+
+
 def test_empty_history_fails_by_default():
     assert M.empty_verdict(allow_empty=False)["fidelity_pass"] is False
     assert M.empty_verdict(allow_empty=True)["fidelity_pass"] is True
