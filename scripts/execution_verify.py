@@ -1585,6 +1585,30 @@ def _load_seats(db, args):
 
     limit_clause = " LIMIT :limit" if args.limit is not None else ""
     params = {"limit": args.limit} if args.limit is not None else {}
+
+    # #725 AC-7: L3 post-promotion fidelity monitor cohort. The default cohort below is
+    # role='bench' (promotion candidates). --live-monitor instead scores the LIVE fleet
+    # (role='live' AND is_enabled) so the SAME T0/T1/P&L engine attests post-promotion
+    # fidelity. We include grandfathered live seats (no execution_status filter) — they
+    # are real money and must be monitored; the demote decision is driven by the verdict,
+    # not the prior status.
+    if getattr(args, "live_monitor", False):
+        return db.execute(
+            text(
+                "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+                "ls.execution_evidence_reset_at, "
+                "ls.session_start, ls.session_end, ls.trading_days, "
+                "w.strategy_type_id, w.instrument_id, w.parameters, "
+                "w.best_session "
+                "FROM live_strategies ls "
+                "JOIN winners w ON ls.winner_id = w.id "
+                "WHERE ls.role = 'live' "
+                "AND ls.is_enabled = true "
+                "ORDER BY ls.id" + limit_clause
+            ),
+            params,
+        ).fetchall()
+
     # Cohort = promotion candidates only: live_strategies.role = 'bench'. This mirrors
     # the promotion gate (refresh_bench.ts promoteVerifiedBenchRows promotes ONLY
     # role='bench' rows) so P2 verifies exactly the seats P3 can promote — verify what
@@ -1819,6 +1843,15 @@ def _parse_args(argv=None):
                              "enrolled bench seat inherit a live sibling's full fill history to "
                              "reach min_matched. Per-sibling evidence-epoch flooring preserved; "
                              "size fidelity scored per source seat. Default OFF (validate first).")
+    parser.add_argument("--live-monitor", action="store_true",
+                        help="#725 AC-7: L3 post-promotion fidelity monitor. Scores role='live' "
+                             "is_enabled seats with the SAME T0/T1/P&L engine and auto-demotes a "
+                             "breached canary back to L2/quarantined (flag-gated, observe-only by "
+                             "default). Mutually exclusive with the default role='bench' cohort.")
+    parser.add_argument("--enable-autodemote", action="store_true",
+                        help="#725: force-enable auto-demote for THIS --live-monitor run, "
+                             "overriding ft_pipeline_config.l3_monitor_autodemote_enabled (which "
+                             "defaults FALSE = observe-only). Used by the AC-7 fixture test.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
@@ -1831,6 +1864,202 @@ def _parse_args(argv=None):
     if args.match_staleness_days < 1:
         parser.error("--match-staleness-days must be >= 1")
     return args
+
+
+def _read_l3_config(db):
+    """#725: read L3-monitor flags from ft_pipeline_config (single row id=TRUE).
+
+    FAIL-SAFE DIRECTION (ISA Decisions / #550): on a missing row OR any read error,
+    return OBSERVE-ONLY (autodemote disabled, multiplier 1.0) and emit an ALARM token.
+    We NEVER fail toward auto-demoting — a config-read failure must not mass-disable the
+    LIVE fleet. The safe failure for a money-path *disable* action is to NOT act + escalate.
+    """
+    from sqlalchemy import text
+    default = {"autodemote_enabled": False, "fleet_sla": 0.50,
+               "tighten_multiplier": 1.0, "config_ok": False}
+    try:
+        row = db.execute(text(
+            "SELECT l3_monitor_autodemote_enabled, l3_fleet_match_rate_sla, "
+            "l2_gate_tighten_multiplier FROM ft_pipeline_config WHERE id = TRUE"
+        )).fetchone()
+        if row is None:
+            print("ALARM: l3_monitor — ft_pipeline_config row missing; "
+                  "failing to OBSERVE-ONLY (no auto-demote)")
+            return default
+        return {
+            "autodemote_enabled": bool(row[0]),
+            "fleet_sla": float(row[1]) if row[1] is not None else 0.50,
+            "tighten_multiplier": float(row[2]) if row[2] is not None else 1.0,
+            "config_ok": True,
+        }
+    except Exception as exc:
+        print(f"ALARM: l3_monitor — ft_pipeline_config read failed ({exc}); "
+              "failing to OBSERVE-ONLY (no auto-demote)")
+        return default
+
+
+def _l3_audit(db, sid, verdict, action, t0, t1, t2, matched, coverage, reason):
+    """Insert one l3_fidelity_events row. Never blocks the run; a write failure is
+    counted by the caller via the returned bool."""
+    from sqlalchemy import text
+    try:
+        db.execute(text(
+            "INSERT INTO l3_fidelity_events "
+            "(live_strategy_id, verdict, action, t0_count, t1_count, t2_count, "
+            " matched_trades, coverage, reason) "
+            "VALUES (:sid,:vd,:ac,:t0,:t1,:t2,:m,:cov,:rs)"
+        ), {"sid": sid, "vd": verdict, "ac": action, "t0": t0, "t1": t1, "t2": t2,
+            "m": matched, "cov": coverage, "rs": reason})
+        db.commit()
+        return True
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        print(f"⚠ l3_monitor audit insert failed (action={action} seat={sid}): {exc}")
+        return False
+
+
+def run_l3_monitor(results, args):
+    """#725 AC-7: L3 post-promotion fidelity monitor decision pass.
+
+    `results` are verdict dicts already produced by the SAME execution_verify engine over
+    the role='live' is_enabled cohort. This pass applies:
+      * breach (quarantined [T0>0] / exec_failed [T1 low]) -> auto-demote via the
+        demote_live_strategy() SQL fn (shared advisory lock + #83 open-position guard),
+        gated by ft_pipeline_config.l3_monitor_autodemote_enabled OR --enable-autodemote.
+        Observe-only mode audits the would-be demote and mutates nothing.
+      * verifying (insufficient live evidence) -> no demote; counted; fleet ALARM if systemic.
+      * execution_verified -> healthy; counted.
+      * fleet match rate < SLA -> sla_breach audit; tighten the L2 gate multiplier (gated;
+        observe-only recommends). Returns 0 (clean) or 1 (systemic write/audit failure).
+    """
+    from sqlalchemy import text
+    from src.database.connection import SyncSessionLocal
+
+    db = SyncSessionLocal()
+    demoted = deferred = observed = healthy = unmonitorable = breaches = 0
+    write_failures = 0
+    try:
+        cfg = _read_l3_config(db)
+        # A config-read failure left a durable trace: audit 'config_error' so the fail-safe
+        # (observe-only) trigger is visible in l3_fidelity_events, not just in stdout.
+        if not cfg["config_ok"]:
+            if not _l3_audit(db, None, "config", "config_error", None, None, None, None, None,
+                             "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
+                write_failures += 1
+        # --enable-autodemote is an explicit per-run OPERATOR override (used by the AC-7 fixture
+        # and deliberate manual runs); it intentionally takes effect even if the config flag is
+        # off. The "NEVER fail toward auto-demoting" guarantee scopes to the CONFIG-DRIVEN path
+        # (nightly prod, which never passes this flag): a config-read failure yields observe-only.
+        autodemote = cfg["autodemote_enabled"] or getattr(args, "enable_autodemote", False)
+
+        # Fleet match rate over seats that actually ran a backtest counterfactual.
+        cov_seats = [r for r in results
+                     if (int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0))) > 0]
+        tot_matched = sum(int(r.get("matched", 0)) for r in cov_seats)
+        tot_bt = sum(int(r.get("matched", 0)) + int(r.get("unmatched_bt", 0)) for r in cov_seats)
+        fleet_match_rate = (tot_matched / tot_bt) if tot_bt > 0 else None
+
+        for r in results:
+            sid = r["id"]
+            status = r["status"]
+            t0 = int(r.get("t0", 0)); t1 = int(r.get("t1", 0)); t2 = int(r.get("t2", 0))
+            matched = int(r.get("matched", 0))
+            coverage = r.get("coverage")
+
+            if status in ("quarantined", "exec_failed"):
+                breaches += 1
+                target = "quarantined" if status == "quarantined" else "verifying"
+                reason = f"L3 fidelity breach: {status} ({r.get('reason', '')})"
+                if autodemote:
+                    try:
+                        row = db.execute(text(
+                            "SELECT id, demoted, reason FROM demote_live_strategy("
+                            ":id,:ts,:vd,:rs,:t0,:t1,:t2,:m,:cov,:actor)"
+                        ), {"id": sid, "ts": target, "vd": status, "rs": reason,
+                            "t0": t0, "t1": t1, "t2": t2, "m": matched,
+                            "cov": coverage, "actor": "l3_monitor"}).fetchone()
+                        db.commit()
+                        if row is not None and row[1]:
+                            demoted += 1
+                            print(f"L3 DEMOTE seat {sid}: {row[2]} "
+                                  f"(verdict={status} t0={t0} t1={t1} matched={matched})")
+                        else:
+                            deferred += 1
+                            print(f"L3 DEFER  seat {sid}: {row[2] if row else 'no-op'}")
+                    except Exception as exc:
+                        try:
+                            db.rollback()
+                        except Exception:
+                            pass
+                        write_failures += 1
+                        print(f"⚠ l3_monitor demote failed for seat {sid} — rolled back: {exc}")
+                else:
+                    observed += 1
+                    if not _l3_audit(db, sid, status, "observed", t0, t1, t2, matched,
+                                     coverage, f"observe-only: would demote to {target} ({reason})"):
+                        write_failures += 1
+                    print(f"L3 OBSERVE seat {sid}: would demote to {target} (verdict={status})")
+            elif status == "verifying":
+                unmonitorable += 1
+                print(f"L3 seat {sid}: verifying (insufficient live evidence) — {r.get('reason','')}")
+            else:
+                healthy += 1
+
+        # Fleet-fidelity SLA (#725): aggregate gate on the live fleet's match rate.
+        sla_action = "n/a"
+        if fleet_match_rate is not None and fleet_match_rate < cfg["fleet_sla"]:
+            reason = (f"L3 fleet match rate {fleet_match_rate:.3f} < SLA {cfg['fleet_sla']:.3f} "
+                      f"over {len(cov_seats)} scored live seat(s)")
+            if not _l3_audit(db, None, "fleet", "sla_breach", None, None, None,
+                             tot_matched, fleet_match_rate, reason):
+                write_failures += 1
+            if autodemote:
+                # Tighten the per-strategy L2 gate (raise multiplier). BLAST RADIUS: every
+                # future bench graduation candidate (the L2 scorer multiplies its t1_rate
+                # threshold by this). Bounded raise (2% step, hard cap 1.10) so a fleet dip
+                # can't runaway-tighten the whole pipeline. Gated behind autodemote so the
+                # global backstop stays dormant in prod until deliberate cutover.
+                new_mult = min(1.10, round(cfg["tighten_multiplier"] * 1.02, 4))
+                try:
+                    db.execute(text(
+                        "UPDATE ft_pipeline_config SET l2_gate_tighten_multiplier=:m, "
+                        "updated_at=NOW() WHERE id=TRUE"
+                    ), {"m": new_mult})
+                    db.commit()
+                    sla_action = f"tightened L2 multiplier -> {new_mult}"
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    write_failures += 1
+                    sla_action = f"tighten FAILED: {exc}"
+            else:
+                sla_action = "observe-only: would tighten L2 gate"
+            print(f"L3 FLEET SLA BREACH: {reason} — {sla_action}")
+
+        total = len(results)
+        print("L3_MONITOR_SUMMARY")
+        print(f"total={total} breaches={breaches} demoted={demoted} "
+              f"deferred_open_position={deferred} observed={observed} healthy={healthy} "
+              f"verifying={unmonitorable} fleet_match_rate="
+              f"{('%.3f' % fleet_match_rate) if fleet_match_rate is not None else 'n/a'} "
+              f"autodemote={autodemote} sla_action={sla_action} write_failures={write_failures}")
+        if total == 0:
+            print("WARN: l3_monitor loaded 0 seats — no role='live' is_enabled seats (no-op run)")
+        if total and (unmonitorable / total) > 0.5:
+            print(f"ALARM: l3_monitor — {unmonitorable}/{total} live seats unmonitorable "
+                  "(insufficient live evidence); post-promotion fidelity cannot be attested")
+        if write_failures:
+            print(f"ALARM: l3_monitor — {write_failures} demote/audit/config write failure(s); "
+                  "demotions may not have persisted")
+            return 1
+        return 0
+    finally:
+        db.close()
 
 
 def main(argv=None):
@@ -1863,6 +2092,33 @@ def main(argv=None):
     # SIGTERM (or crash) mid-loop keeps the verdicts already committed. See issue #512.
     db = SyncSessionLocal()
     try:
+        # #725: in the default (bench) cohort, apply the fleet-SLA L2-gate tightening
+        # multiplier read from ft_pipeline_config. DEFAULT 1.0 => byte-identical to today.
+        # This is the consumer side of run_l3_monitor's fleet-SLA brake. Skipped for
+        # --live-monitor (the monitor scores breaches at the standard threshold). Read
+        # here under the already-open session; any error leaves t1_rate untouched (no-op).
+        if not getattr(args, "live_monitor", False):
+            from sqlalchemy import text
+            try:
+                _mult_row = db.execute(text(
+                    "SELECT l2_gate_tighten_multiplier FROM ft_pipeline_config WHERE id = TRUE"
+                )).fetchone()
+                _mult = float(_mult_row[0]) if _mult_row and _mult_row[0] is not None else 1.0
+                if _mult and abs(_mult - 1.0) > 1e-9:
+                    _tightened = min(0.999, args.t1_rate * _mult)
+                    print(f"#725 L2 gate tightened by fleet-SLA multiplier {_mult}: "
+                          f"t1_rate {args.t1_rate} -> {_tightened:.4f}")
+                    args.t1_rate = _tightened
+            except Exception as _exc:
+                # Roll back so the SELECT's failed-transaction state does not poison the
+                # subsequent _load_seats query ("current transaction is aborted"). The
+                # multiplier column may be absent until the #725 migration is applied — a
+                # benign, default-1.0 (no-op) case that must NOT break bench-mode scoring.
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                print(f"WARN: #725 L2-gate multiplier read failed ({_exc}) — using default t1_rate")
         seats_raw = _load_seats(db, args)
         total = len(seats_raw)
         print(f"loaded {total} seat(s)")
@@ -1914,7 +2170,10 @@ def main(argv=None):
             try:
                 for result in chunk_results:
                     results.append(result)
-                    if not args.dry_run:
+                    # #725: in --live-monitor mode we do NOT write the bench execution_status
+                    # path — the L3 decision pass (run_l3_monitor, below) owns all mutation of
+                    # live seats (demote via the locked SQL fn). Just collect + print here.
+                    if not args.dry_run and not getattr(args, "live_monitor", False):
                         try:
                             persist_seat_result(persist_db, result, args)
                             persist_db.commit()
@@ -1946,6 +2205,11 @@ def main(argv=None):
     finally:
         if executor is not None:
             executor.shutdown()
+
+    # #725 AC-7: L3 post-promotion fidelity monitor decision pass owns its own SUMMARY,
+    # mutation (flag-gated auto-demote), and exit code. Branch BEFORE the bench SUMMARY.
+    if getattr(args, "live_monitor", False):
+        return run_l3_monitor(results, args)
 
     total = len(results)
     # Count only verdicts that actually COMMITTED. A non-dry-run seat whose commit failed did

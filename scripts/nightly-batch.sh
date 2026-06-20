@@ -280,7 +280,7 @@ pause_engine() {
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
-JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify archetype-verify edge-validate winner-refresh session-grid post-market-audit"
+JOBS_DEFAULT="ibkr-backfill link-roundtrip exec-verify l3-monitor archetype-verify edge-validate winner-refresh session-grid post-market-audit"
 JOBS="${NIGHTLY_BATCH_JOBS:-$JOBS_DEFAULT}"
 
 job_label() {
@@ -288,6 +288,7 @@ job_label() {
         ibkr-backfill)    echo "IBKR backfill (fresh stitched bars)";;
         link-roundtrip)   echo "Round-trip fill linker (P2 input)";;
         exec-verify)      echo "Execution-verify P2 (T0/T1/T2 verdicts)";;
+        l3-monitor)       echo "L3 post-promotion fidelity monitor (#725)";;
         archetype-verify) echo "Archetype shadow fidelity";;
         edge-validate)    echo "Edge-validate P1 (OOS rescore)";;
         session-grid)     echo "Session-grid score (#598 re-rank research)";;
@@ -330,6 +331,8 @@ job_timeout() {
         # scorer keeps its FULL 3600 budget — no implicit haircut (Forge MED). The
         # process-group reap is the backstop if the outer ever has to fire.
         exec-verify)      echo 3900;;
+        # Outer cap = inner L3_MONITOR_TIMEOUT (1500, set in job_command) + ~300s grace.
+        l3-monitor)       echo 1800;;
         archetype-verify) echo 600;;
         edge-validate)    echo 3900;;
         # Bounded incremental nightly drain of the #598 session-grid re-score backlog
@@ -360,6 +363,8 @@ job_command() {
         # run_one_job process-group reap is the backstop for any ProcessPool workers
         # the inner timeout's python-death still leaves behind.
         exec-verify)      echo "EXECUTION_VERIFY_WORKERS=${EXECUTION_VERIFY_WORKERS:-8} EXECUTION_VERIFY_TIMEOUT=${EXECUTION_VERIFY_TIMEOUT:-3600} bash $SCRIPT_DIR/execution-verify-wrapper.sh";;
+        # #725 AC-7: observe-only by default (auto-demote gated behind ft_pipeline_config).
+        l3-monitor)       echo "L3_MONITOR_WORKERS=${L3_MONITOR_WORKERS:-8} L3_MONITOR_TIMEOUT=${L3_MONITOR_TIMEOUT:-1500} bash $SCRIPT_DIR/l3-monitor-wrapper.sh";;
         archetype-verify) echo "bash $SCRIPT_DIR/archetype-verify-wrapper.sh";;
         edge-validate)    echo "EDGE_VALIDATE_WORKERS=${EDGE_VALIDATE_WORKERS:-8} EDGE_VALIDATE_TIMEOUT=${EDGE_VALIDATE_TIMEOUT:-3600} bash $SCRIPT_DIR/edge-validate-wrapper.sh";;
         # --workers parallelizes the score compute (#535 Phase 2 / #538). Safe here:

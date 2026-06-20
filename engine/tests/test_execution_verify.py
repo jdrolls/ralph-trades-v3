@@ -1445,6 +1445,15 @@ class _CommitCountingDB:
     def rollback(self):
         self.rollbacks += 1
 
+    def execute(self, *a, **k):
+        # #725: bench-mode main() reads the L2-gate tighten multiplier from ft_pipeline_config
+        # before loading seats. Model it as a benign no-op (multiplier 1.0) so these tests keep
+        # asserting on the per-seat persist commit/rollback accounting only — not the config read.
+        class _R:
+            def fetchone(self_inner):
+                return (1.0,)
+        return _R()
+
     def close(self):
         self.closed = True
 
