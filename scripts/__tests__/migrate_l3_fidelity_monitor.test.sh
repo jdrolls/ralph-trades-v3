@@ -165,4 +165,44 @@ if psql_db -c "SELECT demote_live_strategy(1,'live')" >/dev/null 2>&1; then
 fi
 ok "input-validation — refuses an invalid target status"
 
+# ── ISC-guard: demote PASSES the production verification guard under invariant_enforced=TRUE ──
+# Install a faithful minimal cross-product guard mirroring live_strategies_verification_guard_fn:
+# when enforced, role='live' AND is_enabled requires execution_status IN
+# ('execution_verified','grandfathered'); demotion edges (role->bench) are allowed. This closes
+# the Forge LOW that guard-compat was source-read only. A positive control proves the guard is
+# actually ACTIVE (so the demote isn't passing merely because the trigger is inert).
+psql_db >/dev/null <<'SQL' || die "guard install"
+CREATE OR REPLACE FUNCTION _test_verif_guard() RETURNS TRIGGER AS $fn$
+DECLARE enforced boolean;
+BEGIN
+  SELECT invariant_enforced INTO enforced FROM ft_pipeline_config WHERE id = true;
+  IF NOT COALESCE(enforced, true) THEN RETURN NEW; END IF;
+  IF NEW.role='live' AND NEW.is_enabled
+     AND NEW.execution_status NOT IN ('execution_verified','grandfathered') THEN
+    RAISE EXCEPTION 'verification guard: role=live+enabled requires execution_verified/grandfathered (got %)', NEW.execution_status;
+  END IF;
+  RETURN NEW;
+END;
+$fn$ LANGUAGE plpgsql;
+CREATE TRIGGER _test_verif_guard_trg BEFORE INSERT OR UPDATE ON live_strategies
+  FOR EACH ROW EXECUTE FUNCTION _test_verif_guard();
+UPDATE ft_pipeline_config SET invariant_enforced=true WHERE id=true;
+INSERT INTO live_strategies(id,winner_id,role,is_enabled,execution_status)
+ VALUES (50,'a0000000-0000-0000-0000-000000000001','live',true,'execution_verified');
+SQL
+ok "guard — faithful cross-product guard installed + invariant_enforced=TRUE"
+
+# positive control: the guard is ACTIVE — an illegal non-verified->live+enabled write is REJECTED
+if psql_db -c "UPDATE live_strategies SET role='live', is_enabled=true WHERE id=4" >/dev/null 2>&1; then
+  die "guard-control — active guard must REJECT promoting a non-verified seat to live+enabled"
+fi
+ok "guard-control — active guard rejects an illegal non-verified->live write (guard is live)"
+
+# the demote transition PASSES the active guard (role->bench is an allowed demotion edge)
+DEMOTED=$(scalar "SELECT demoted FROM demote_live_strategy(50,'verifying','exec_failed','breach under guard',0,4,0,20,0.40,'l3_monitor')")
+[ "$DEMOTED" = "t" ] || die "guard — demote must PASS the enforced verification guard, got demoted=$DEMOTED"
+ROLE=$(scalar "SELECT role FROM live_strategies WHERE id=50")
+[ "$ROLE" = "bench" ] || die "guard — demoted seat must be bench under enforced guard, got $ROLE"
+ok "guard — demote transition PASSES under invariant_enforced=TRUE (allowed demotion edge)"
+
 echo "═══ #725 migration test PASSED ($PASS checks) ═══"

@@ -41,12 +41,13 @@ class FakeDB:
     """Routes db.execute by SQL substring; records demote/audit/update calls."""
 
     def __init__(self, *, autodemote, sla=0.50, mult=1.0, config_raises=False,
-                 demote_returns="demoted"):
+                 demote_returns="demoted", demote_raises=False):
         self.autodemote = autodemote
         self.sla = sla
         self.mult = mult
         self.config_raises = config_raises
         self.demote_returns = demote_returns  # 'demoted' | 'deferred'
+        self.demote_raises = demote_raises
         self.demote_calls = []
         self.audit_actions = []
         self.update_config_calls = []
@@ -60,6 +61,8 @@ class FakeDB:
             return FakeResult((self.autodemote, self.sla, self.mult))
         if "demote_live_strategy(" in s:
             self.demote_calls.append(params)
+            if self.demote_raises:
+                raise RuntimeError("simulated demote write failure")
             if self.demote_returns == "deferred":
                 return FakeResult((params["id"], False, "deferred: 1 open position(s)"))
             return FakeResult((params["id"], True, f"demoted to {params['ts']}"))
@@ -137,6 +140,15 @@ def test_open_position_defer_is_not_a_failure(monkeypatch):
     _patch_session(monkeypatch, fake)
     rc = ev.run_l3_monitor(_results(), Args())
     assert rc == 0, "a deferred (open-position) demote is a clean outcome, not a write failure"
+
+
+def test_demote_write_failure_escalates_nonzero(monkeypatch):
+    # A money-path demote that fails to persist must NOT report healthy: run_l3_monitor must
+    # count write_failures and return 1 (the wrapper's EXIT_CODE path then flags FAILED).
+    fake = FakeDB(autodemote=True, demote_raises=True)
+    _patch_session(monkeypatch, fake)
+    rc = ev.run_l3_monitor(_results(), Args())
+    assert rc == 1, "a demote write failure must escalate to a non-zero return (not silent success)"
 
 
 def test_config_read_failure_fails_to_observe_only(monkeypatch):

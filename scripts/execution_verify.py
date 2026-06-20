@@ -1943,6 +1943,16 @@ def run_l3_monitor(results, args):
     write_failures = 0
     try:
         cfg = _read_l3_config(db)
+        # A config-read failure left a durable trace: audit 'config_error' so the fail-safe
+        # (observe-only) trigger is visible in l3_fidelity_events, not just in stdout.
+        if not cfg["config_ok"]:
+            if not _l3_audit(db, None, "config", "config_error", None, None, None, None, None,
+                             "ft_pipeline_config read failed/missing — failed to OBSERVE-ONLY"):
+                write_failures += 1
+        # --enable-autodemote is an explicit per-run OPERATOR override (used by the AC-7 fixture
+        # and deliberate manual runs); it intentionally takes effect even if the config flag is
+        # off. The "NEVER fail toward auto-demoting" guarantee scopes to the CONFIG-DRIVEN path
+        # (nightly prod, which never passes this flag): a config-read failure yields observe-only.
         autodemote = cfg["autodemote_enabled"] or getattr(args, "enable_autodemote", False)
 
         # Fleet match rate over seats that actually ran a backtest counterfactual.

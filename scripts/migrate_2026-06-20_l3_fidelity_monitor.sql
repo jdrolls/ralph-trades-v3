@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS l3_fidelity_events (
     winner_id         UUID,
     verdict           VARCHAR NOT NULL,
     action            VARCHAR NOT NULL
-        CHECK (action IN ('observed','demoted','deferred_open_position','healthy','sla_breach','config_error')),
+        CHECK (action IN ('observed','demoted','deferred_open_position','skipped','healthy','sla_breach','config_error')),
     t0_count          INTEGER,
     t1_count          INTEGER,
     t2_count          INTEGER,
@@ -163,7 +163,17 @@ BEGIN
            l3_demote_reason = v_full_reason,
            updated_at = NOW()
      WHERE live_strategies.id = p_id
-       AND live_strategies.role = 'live';
+       AND live_strategies.role = 'live'
+       -- #83 defense-in-depth (Forge): re-assert "no open position" INSIDE the UPDATE
+       -- predicate, matching the canonical sibling begin_grandfather_verification(). The
+       -- pre-check above already DEFERS an open-position seat under the shared lock, so this
+       -- is belt-and-suspenders — but it makes the UPDATE itself refuse to disable a seat
+       -- that holds an open position, identical to the established #521/#83 guard pattern.
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+              WHERE lp.live_strategy_id = p_id
+                AND lp.closed_at IS NULL
+           );
 
     IF FOUND THEN
         INSERT INTO l3_fidelity_events
@@ -175,6 +185,13 @@ BEGIN
         reason := format('demoted to %s', p_target_status);
         RETURN NEXT;
     ELSE
+        -- Concurrently-already-demoted / non-live seat: durable audit row so the
+        -- "one row per monitor decision" posture holds for this branch too (Forge LOW).
+        INSERT INTO l3_fidelity_events
+            (live_strategy_id, winner_id, verdict, action, t0_count, t1_count, t2_count, matched_trades, coverage, reason)
+        VALUES (p_id, v_winner, COALESCE(p_verdict, p_target_status), 'skipped',
+                p_t0, p_t1, p_t2, p_matched, p_coverage,
+                format('skipped: seat not role=live (or open position) at write time; %s', v_full_reason));
         id := p_id; demoted := FALSE;
         reason := 'skipped: seat not role=live at write time (changed concurrently)';
         RETURN NEXT;
