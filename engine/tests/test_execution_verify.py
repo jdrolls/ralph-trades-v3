@@ -1340,7 +1340,7 @@ def _faithful_backtest_module(pd):
 
 def _one_pair_pma():
     return types.SimpleNamespace(
-        _map_bt_to_live=lambda be, lt, tol: ({0}, {0}, set(), set()),
+        _map_bt_to_live=lambda be, lt, tol, expected_lag_secs=0.0: ({0}, {0}, set(), set()),
         detect_contract_roll_days=lambda *a, **k: [],
     )
 
@@ -1713,7 +1713,7 @@ def _install_compute_stubs(monkeypatch, entry_utc_strs):
 
     class _PMA:
         @staticmethod
-        def _map_bt_to_live(bt_entries, live_trades, tol):
+        def _map_bt_to_live(bt_entries, live_trades, tol, expected_lag_secs=0.0):
             # Nothing pairs: every in-scope backtest entry is unmatched_bt.
             return [], [], list(range(len(bt_entries))), []
 
@@ -1806,7 +1806,7 @@ def test_compute_seat_verdict_boundary_pair_is_scored_not_dropped(real_session, 
 
     class _PMA:
         @staticmethod
-        def _map_bt_to_live(bt_entries, live_trades, tol):
+        def _map_bt_to_live(bt_entries, live_trades, tol, expected_lag_secs=0.0):
             # index 0 (09:28, pre-open) pairs with the in-session live trade; index 1 unmapped.
             return {0}, {0}, {1}, set()
 
@@ -1865,7 +1865,7 @@ def test_compute_seat_verdict_asia_straddle_pairs(real_session, real_pandas, mon
 
     class _PMA:
         @staticmethod
-        def _map_bt_to_live(bt, live, tol):
+        def _map_bt_to_live(bt, live, tol, expected_lag_secs=0.0):
             calls.append((len(bt), len(live)))
             if bt and live:
                 return {0}, {0}, set(), set()  # co-bucketed -> pair index 0<->0
@@ -2000,3 +2000,178 @@ def test_summary_warns_on_fleetwide_silent_noop(monkeypatch, capsys):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+# ----------------------------------------------------------------------------
+# #566: bar-aware match window (expected directional live-vs-BT entry lag).
+# The live fill lands ~one ENTRY bar after the backtest's idealized next-bar-open
+# stamp, so the pairing + T1 timing tier are centered on that expected lag instead
+# of a symmetric tolerance around dt=0 (which stranded coarse-bar seats at 0 matched).
+# ----------------------------------------------------------------------------
+
+def _load_pma_real():
+    # _map_bt_to_live uses only stdlib datetime, but the module imports pandas/numpy at
+    # top — restore them first so a polluting sibling can't hand us MagicMocks.
+    _restore_real("numpy")
+    _restore_real("pandas")
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "..", "..", "scripts", "post_market_audit.py")
+    spec = importlib.util.spec_from_file_location("post_market_audit_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_566_bar_period_secs():
+    assert xv._bar_period_secs("1m") == 60.0
+    assert xv._bar_period_secs("5m") == 300.0
+    assert xv._bar_period_secs("15m") == 900.0
+    assert xv._bar_period_secs("1h") == 3600.0
+    assert xv._bar_period_secs("30s") == 30.0
+    # missing / unparsable → 1m floor (never 0 — a 0 would silently revert to raw-gap)
+    assert xv._bar_period_secs(None) == 60.0
+    assert xv._bar_period_secs("garbage") == 60.0
+    assert xv._bar_period_secs("0m") == 60.0
+
+
+def test_566_classify_tier_default_lag_byte_identical():
+    # expected_lag_secs defaults to 0.0 → the pre-#566 raw-gap timing check.
+    # live 200s after bt, tol 180 → timing fails → T2 (clean prices).
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=200.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180) == "T2"
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=0.0) == "T2"
+
+
+def test_566_classify_tier_bar_offset_pairs_as_t1():
+    # live exactly one 5m bar (300s) after bt, clean prices. Without the lag it is T2
+    # (300 > 180); WITH expected_lag=300 the timing residual is 0 → T1.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=300.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180) == "T2"
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T1"
+
+
+def test_566_classify_tier_real_timing_divergence_still_t2():
+    # live 600s after bt with a 5m (300s) expected lag → residual abs(600-300)=300 > 180
+    # → NOT timing_ok → T2. A genuinely mis-timed entry is not masked by the lag center.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=600.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T2"
+
+
+def test_566_classify_tier_price_divergence_not_masked_by_lag():
+    # timing is on-lag (T1-eligible) but the exit price is far outside the band → T2.
+    # Proves the lag leniency applies ONLY to timing; the price band still scores slippage.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 106.0, t_bt=0.0, t_live=300.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T2"
+
+
+def test_566_map_bt_to_live_default_zero_pairs_same_time():
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"}]
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180)  # default lag 0.0
+    assert mb == {0} and ml == {0} and ub == set() and ul == set()
+
+
+def test_566_map_bt_to_live_lag_pairs_shifted_not_default():
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 5, 0), "action": "Buy"}]  # +300s
+    # default (lag 0): 300s gap > 180 tol → unmapped
+    mb0, ml0, ub0, ul0 = pma._map_bt_to_live(bt, live, 180)
+    assert mb0 == set() and ub0 == {0} and ul0 == {0}
+    # with expected_lag=300: residual 0 → pairs
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert mb == {0} and ml == {0} and ub == set() and ul == set()
+
+
+def _inject_fake_strategy_registry(monkeypatch, required_timeframes):
+    fake = types.ModuleType("src.strategies")
+    class _S:
+        pass
+    s = _S()
+    s.required_timeframes = list(required_timeframes)
+    fake.get_strategy = lambda name: s
+    # ensure the parent package exists so the submodule import resolves
+    monkeypatch.setitem(sys.modules, "src", sys.modules.get("src") or types.ModuleType("src"))
+    monkeypatch.setitem(sys.modules, "src.strategies", fake)
+
+
+def test_566_expected_entry_lag_singletf_uses_base_timeframe(monkeypatch):
+    # single-tf (required == ["1m"]) → the strategy resamples to its base_timeframe and
+    # enters there → expected lag = base_timeframe period (stoch_pop / donchian: 5m).
+    _inject_fake_strategy_registry(monkeypatch, ["1m"])
+    assert xv._expected_entry_lag_secs("stoch_pop", {"base_timeframe": "5m"}) == 300.0
+
+
+def test_566_expected_entry_lag_multitf_uses_finest_not_param(monkeypatch):
+    # multi-tf (required == ["1m","15m"], e.g. trend_mtf) → enters on the FINEST tf (1m),
+    # NOT the base_timeframe param (15m, the trend-filter tf). 15m would over-shift → re-strand.
+    _inject_fake_strategy_registry(monkeypatch, ["1m", "15m"])
+    assert xv._expected_entry_lag_secs("trend_mtf", {"base_timeframe": "15m"}) == 60.0
+
+
+def test_566_expected_entry_lag_registry_failure_falls_back_to_param(monkeypatch):
+    # any registry import/resolve failure → base_timeframe param (then the 1m floor).
+    monkeypatch.setitem(sys.modules, "src.strategies", None)  # forces ImportError
+    assert xv._expected_entry_lag_secs("stoch_pop", {"base_timeframe": "5m"}) == 300.0
+
+
+# --- #566 asymmetric-window regressions (Forge CRITICAL on PR #717) ---------
+# Recentering the window on +lag wrongly orphaned FAST fills (dt~0) into unmatched_live
+# and mis-paired lagged fills to the NEXT signal. The fix is an asymmetric interval window
+# [bt - tol, bt + lag + tol] via _lag_interval_distance. These lock that in.
+
+def test_566_lag_interval_distance_shape():
+    # inside [0, lag] -> 0 ; before bt -> magnitude ; past one bar -> overshoot ; lag=0 -> abs
+    assert xv._lag_interval_distance(0.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(150.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(300.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(-40.0, 300.0) == 40.0
+    assert xv._lag_interval_distance(360.0, 300.0) == 60.0
+    assert xv._lag_interval_distance(120.0, 0.0) == 120.0
+    assert xv._lag_interval_distance(-120.0, 0.0) == 120.0
+
+
+def test_566_fast_fill_still_t1_with_large_lag():
+    # a fast live fill (+5s) must stay T1 even when expected_lag is a full 5m bar — the
+    # recentered window [lag-tol, lag+tol] wrongly dropped it to T2.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=5.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T1"
+
+
+def test_566_map_fast_fill_pairs_with_large_lag():
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 0, 3), "action": "Buy"}]  # +3s fast
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert mb == {0} and ml == {0} and ul == set()  # fast fill NOT orphaned
+
+
+def test_566_map_fast_and_lagged_fills_both_pair_no_orphan():
+    # Direct Forge reproduction: fast fill (14:00:05) + normal fill (14:05:10) for two 5m
+    # signals must BOTH pair to their own bt with zero unmatched_live (false overtrading).
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"},
+          {"time": datetime(2026, 1, 1, 14, 5, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 0, 5), "action": "Buy"},
+            {"opened_at": datetime(2026, 1, 1, 14, 5, 10), "action": "Buy"}]
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert ul == set(), f"fast fill orphaned into unmatched_live: {ul}"
+    assert mb == {0, 1} and ml == {0, 1} and ub == set()
+
+
+def test_566_map_lagged_fill_pairs_own_signal_not_next():
+    # a one-bar-lagged fill (bt+280s) is distance 0 to ITS OWN bt and 20s to the NEXT bt,
+    # so mutual-nearest pairs it to its own signal — not the temporally-closer next one.
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"},
+          {"time": datetime(2026, 1, 1, 14, 5, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 4, 40), "action": "Buy"},   # bt0 + 280s
+            {"opened_at": datetime(2026, 1, 1, 14, 9, 40), "action": "Buy"}]   # bt1 + 280s
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert mb == {0, 1} and ml == {0, 1} and ub == set() and ul == set()
