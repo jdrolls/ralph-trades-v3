@@ -1,0 +1,22 @@
+[Unit]
+Description=Ralph FT-pipeline #729 — weekly edge-validate ALL-statuses OOS re-score timer
+
+[Timer]
+# Sunday 02:30 UTC. SEPARATE from the nightly Mon..Fri P1 'discovered' drain
+# (ralph-edge-validate.timer, 23:45 UTC) — own lock/log/sentinel (set in the
+# .service env) so the two never contend. Re-scores ALL non-archived winners
+# (incl. terminal edge_validated/edge_rejected) so verdicts track evolving OOS
+# data: a recovered edge can flip back to 'edge_validated' (re-enters the
+# promotion feed); a decayed one to 'edge_rejected' (drops off the money-path).
+#
+# Persistent=true catches up a missed Sunday (host off). The per-winner re-score
+# is idempotent (recomputes the verdict from current data), so a catch-up run is
+# harmless and a duplicate is caught by the wrapper's flock guard.
+#
+# DO NOT add a parallel crontab entry — the wrapper's flock guard catches
+# duplicates but a duplicate still wastes the (long) run budget.
+OnCalendar=Sun *-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

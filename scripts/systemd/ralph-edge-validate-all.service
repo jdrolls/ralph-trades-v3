@@ -1,0 +1,32 @@
+[Unit]
+Description=Ralph FT-pipeline #729 — weekly edge-validate ALL-statuses OOS re-score (re-checks terminal verdicts)
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+# #729: re-score the FULL non-archived winner set (incl. terminal verdicts) so a
+# recovered/decayed edge is re-checked weekly. Reuses the battle-tested wrapper
+# (gotcha #81 + #573 hardening) in its all-statuses mode via env:
+#   - EDGE_VALIDATE_INCLUDE_ALL=1  → appends --include-all-statuses
+#   - OWN lock/log/sentinel        → zero contention with the nightly P1 drain
+#   - 8 workers, 5h inner timeout  → full set is ~4x the nightly 'discovered' backlog
+#   - distinct LABEL/SCOPE_DESC    → Telegram alerts are distinguishable from P1
+# _load_winners orders apex_potential_score DESC (populated across every status),
+# so the highest-apex / promotion-relevant winners are re-scored FIRST; a timeout
+# starves only the least-relevant low-apex tail.
+Environment=EDGE_VALIDATE_INCLUDE_ALL=1
+Environment=EDGE_VALIDATE_WORKERS=8
+Environment=EDGE_VALIDATE_TIMEOUT=18000
+Environment=EDGE_VALIDATE_LOCK_FILE=/tmp/ralph-edge-validate-all.lock
+Environment=EDGE_VALIDATE_LOG_FILE=/home/administrator/live/ralph-trades-v3/engine/edge_validate_all.log
+Environment=EDGE_VALIDATE_PROGRESS_FILE=/home/administrator/live/ralph-trades-v3/engine/.edge_validate_all_progress
+Environment="EDGE_VALIDATE_LABEL=Edge-Validate ALL (weekly #729)"
+Environment="EDGE_VALIDATE_SCOPE_DESC=full all-statuses backlog"
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/edge-validate-wrapper.sh
+# Outer cap > inner timeout (18000s) + Telegram/teardown overhead.
+TimeoutStartSec=18600
+
+[Install]
+WantedBy=default.target
