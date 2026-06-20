@@ -193,7 +193,66 @@ def _expected_contract_qty(contract_size) -> int:
     return max(int(cs), 1)
 
 
-def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs) -> str:
+def _bar_period_secs(base_timeframe) -> float:
+    """#566: entry bar period in seconds for a strategy's base_timeframe.
+
+    The backtest enters at the next bar's OPEN, so the idealized BT entry and the live
+    wall-clock fill are separated by ~one entry-bar period; this is the expected directional
+    lag fed to the match window / timing tier so the same trade pairs (matched_trades>0)
+    instead of stranding coarse-bar seats at 0 (#566). Accepts the usual shorthands
+    ('1m','5m','15m','1h','4h'); falls back to '1m' (60s) for a missing/unparsable value,
+    mirroring the strategies' own `params.get("base_timeframe", "1m")` default. Returning a
+    POSITIVE finite seconds value is required — a 0/None here would silently revert to the
+    pre-#566 raw-gap behaviour and re-strand the cohort.
+    """
+    tf = (str(base_timeframe).strip().lower() if base_timeframe is not None else "1m") or "1m"
+    units = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+    suffix = tf[-1]
+    if suffix in units:
+        try:
+            n = float(tf[:-1])
+            if math.isfinite(n) and n > 0:
+                return n * units[suffix]
+        except (ValueError, TypeError):
+            pass
+    return 60.0  # default 1m
+
+
+def _expected_entry_lag_secs(strategy_type_id, params) -> float:
+    """#566: expected directional live-vs-BT entry lag (seconds) = the strategy's ENTRY bar period.
+
+    The live fill lands ~one ENTRY bar after the backtest's idealized next-bar-open stamp, so the
+    lag is the period of the bar the strategy actually ENTERS on — which is resolved differently
+    per strategy shape and is NOT always `base_timeframe`:
+
+      * Multi-timeframe strategies (required_timeframes has >1 entry, e.g. trend_mtf ["1m","15m"])
+        enter on their FINEST declared timeframe (1m); their `base_timeframe` param names the
+        higher trend-FILTER tf (15m) and would massively over-shift the window — the #566 BUILD's
+        first cut used it and re-stranded trend_mtf at matched=3.
+      * Single-timeframe strategies (required_timeframes == ["1m"]) resample the 1m feed to their
+        `base_timeframe` param and enter THERE (stoch_pop / donchian: base_timeframe 5m → ~5min
+        lag). For these the param IS the entry bar; the BT EntryTimes themselves sit on the finer
+        feed grid, so inferring the bar from EntryTime alignment understates the lag (stoch_pop's
+        5m signal bar reads as 1m → window under-shifts → re-strands). Hence the param, not the
+        grid, is authoritative here.
+
+    Fail-safe: any registry/import error falls back to the base_timeframe param (then the 1m floor
+    in _bar_period_secs). Always returns a POSITIVE finite seconds value.
+    """
+    base_tf = params.get("base_timeframe") if isinstance(params, dict) else None
+    try:
+        from src.strategies import get_strategy  # type: ignore
+        strat = get_strategy(strategy_type_id)
+        req = [tf for tf in (getattr(strat, "required_timeframes", None) or []) if tf]
+        if len(req) > 1:
+            return min(_bar_period_secs(tf) for tf in req)
+    except Exception:
+        pass
+    return _bar_period_secs(base_tf)
+
+
+def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
+                        expected_lag_secs=0.0) -> str:
     """
     Classify a matched backtest/live trade pair as T0, T1, T2, or DEFER.
     """
@@ -224,7 +283,12 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
         if int(live_trade.get("size")) != int(size_baseline):
             return "T0"
 
-        timing_ok = abs(float(live_time) - float(bt_time)) <= float(timing_tol_secs)
+        # #566: the live fill lands ~expected_lag_secs AFTER the backtest's idealized
+        # next-bar-open stamp (directional, bar-proportional). Score the timing residual
+        # PAST that expected lag, not the raw gap, so a same-trade bar-offset reads as T1
+        # (timing_ok) while a genuinely mis-timed entry still fails to T2. expected_lag_secs
+        # defaults to 0.0 → byte-identical to the pre-#566 raw-gap check.
+        timing_ok = abs((float(live_time) - float(bt_time)) - float(expected_lag_secs)) <= float(timing_tol_secs)
         band = float(band_ticks) * float(tick_size)
         entry_ok = abs((float(live_entry) - float(basis)) - float(bt_entry)) <= band
         exit_ok = abs((float(live_exit) - float(basis)) - float(bt_exit)) <= band
@@ -381,7 +445,8 @@ def _build_session_pairs(bt_entries_day, bt_trades_day, live_trades_day, mapped_
 
 
 def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_intersected,
-                      min_matched=DEFAULT_MIN_MATCHED, cross_seat=False) -> dict:
+                      min_matched=DEFAULT_MIN_MATCHED, cross_seat=False,
+                      expected_lag_secs=0.0) -> dict:
     """
     Accumulate per-session fidelity counts over the #589 rolling recent-N matched slice.
 
@@ -525,7 +590,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         for item in selected_by_session.get(session_index, []):
             pair = item["pair"]
             bt_trade, live_trade = _pair_parts(pair)
-            tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs)
+            tier = classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timing_tol_secs,
+                                       expected_lag_secs=expected_lag_secs)
             if tier == "DEFER":
                 return _result(error_defer=True)
             matched += 1
@@ -1208,6 +1274,14 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         df["EntryTime_norm"] = _normalize_time_series(df["EntryTime"])
         df = df[df["EntryTime_norm"].dt.date >= window_start]
 
+        # #566: expected directional live-vs-BT entry lag = the strategy's ENTRY bar period.
+        # The backtest stamps entry at the next bar's OPEN (`vectorized.py` entry_idx=i+1); the
+        # live fill is wall-clock NOW() ~1 entry-bar later (bar completes → executor evaluates →
+        # order round-trips), so the gap scales with the entry timeframe (~5min for 5m, ~0.5min
+        # for 1m). Centering the match window + timing tier on this lag lets the SAME trade pair
+        # (matched_trades>0) and stay T1 instead of stranding coarse-bar seats at 0 matched (#566).
+        expected_lag_secs = _expected_entry_lag_secs(strategy_type_id, params)
+
         cfg = ev._get_instrument_config(instrument_id, slippage_eta)
         if not cfg or not _is_finite_number(cfg.get("tick_size")):
             return _defer_result_dict(seat, "defer: missing instrument tick_size", True)
@@ -1303,6 +1377,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 bt_entries_day,
                 live_trades_day,
                 args.timing_tol_secs,
+                expected_lag_secs=expected_lag_secs,
             )
 
             # Pair off the mutual-nearest mapping, consuming each live index once (F2).
@@ -1359,6 +1434,7 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             roll_intersected,
             min_matched=args.min_matched,
             cross_seat=bool(getattr(args, "cross_seat_fills", False)),
+            expected_lag_secs=expected_lag_secs,
         )
         if acc.get("error_defer"):
             return _defer_result_dict(seat, "defer: uncomputable matched trade tier", True)

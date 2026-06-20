@@ -356,11 +356,24 @@ def _ts_naive(value):
     return ts
 
 
-def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs):
+def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs, expected_lag_secs=0.0):
     """Symmetric mutual-nearest BT ↔ live mapping within timing tolerance.
 
     Used by the B_DATA_SOURCE_DRIFT branch in classify_divergence (#308).
     Returns four sets: (mapped_bt_idx, mapped_live_idx, unmapped_bt_idx, unmapped_live_idx).
+
+    #566 expected_lag_secs: the backtest stamps an entry at the NEXT bar's OPEN
+    (`vectorized.py` entry_idx = i+1), an idealized instantaneous fill at a clean
+    bar edge, while live `opened_at` is the wall-clock fill that lands LATER — after
+    the signal bar completes, the executor evaluates it, and the order round-trips.
+    The displacement is directional (live AFTER bt) and scales with the entry bar
+    period (~5min for a 5m strategy, ~0.5min for 1m), so a SYMMETRIC tolerance around
+    dt=0 strands every coarse-bar seat (matched_trades=0 fleet-wide, #566). Centering
+    the match window on the expected bar-proportional lag — `residual = (live - bt) -
+    expected_lag` — pairs the SAME trade while keeping the tolerance tight enough that
+    a genuinely mis-timed entry still fails. DEFAULT 0.0 → byte-identical for every
+    existing caller (the post_market_audit B_DATA_SOURCE_DRIFT / unmatched-BT paths),
+    which pass no lag; only execution_verify opts in with the seat's base_timeframe.
 
     Mutual-nearest semantics — pair (i, j) is kept only if:
       - lt[j] is the closest action-matched live trade to bt[i] within tolerance, AND
@@ -392,7 +405,9 @@ def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs):
             if lt.get("action") != bt_action:
                 continue
             lt_ts = _ts_naive(lt["opened_at"])
-            dt = abs((bt_ts - lt_ts).total_seconds())
+            # #566: residual past the expected directional lag (live ≈ bt + lag).
+            # expected_lag_secs=0.0 (default) reduces this to abs(bt_ts - lt_ts).
+            dt = abs((lt_ts - bt_ts).total_seconds() - expected_lag_secs)
             if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
                 best_j, best_dt = j, dt
         if best_j is not None:
@@ -408,7 +423,8 @@ def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs):
             if bt.get("action") != lt_action:
                 continue
             bt_ts = _ts_naive(bt["time"])
-            dt = abs((bt_ts - lt_ts).total_seconds())
+            # #566: residual past the expected directional lag (mirror of forward).
+            dt = abs((lt_ts - bt_ts).total_seconds() - expected_lag_secs)
             if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
                 best_i, best_dt = i, dt
         if best_i is not None:
