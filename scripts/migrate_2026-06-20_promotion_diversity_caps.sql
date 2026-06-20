@@ -53,6 +53,13 @@ BEGIN;
 -- Returns TEXT  => the blocker reason (hard_excluded / strategy_type_cap / instrument_cap).
 -- Pure read (STABLE): the enforcer calls it under the advisory lock; the funnel/dry-run call
 -- it as a preview. strategy_type + instrument live on winners (NOT live_strategies) — joined.
+--
+-- CONCURRENCY: the atomicity of the cohort-count read relies on promote_live_strategy() holding
+-- pg_advisory_xact_lock BEFORE it calls this fn (so two concurrent promotions serialize and
+-- cannot both squeeze past the same cap). The runtime uses the PostgreSQL default READ COMMITTED
+-- isolation (postgres.js sets none explicitly), under which each statement here re-snapshots and
+-- sees prior in-tx promotions in a batch. The lock — not the isolation level — is the guarantee;
+-- do NOT call this as the gate from an UNLOCKED path expecting concurrency safety.
 CREATE OR REPLACE FUNCTION promotion_cap_block_reason(
     p_live_strategy_id           INTEGER,
     p_instrument_cap_fraction    NUMERIC DEFAULT 0.20,   -- mirror DIVERSITY_INSTRUMENT_CAP_FRACTION
@@ -100,6 +107,14 @@ BEGIN
 
     v_inst_key := COALESCE(v_symbol, v_instrument_id);
 
+    -- Defensive: a candidate with no resolvable instrument (both symbol and instrument_id NULL)
+    -- cannot be diversity-accounted and should never reach live — block rather than silently
+    -- bypass the instrument cap (winners.instrument_id is nullable; not producible in practice
+    -- for an edge_validated+execution_verified winner, but a money-path guard is cheap).
+    IF v_inst_key IS NULL THEN
+        RETURN 'cap_check: candidate has no resolvable instrument';
+    END IF;
+
     -- Current live-enabled cohort composition.
     SELECT COUNT(*) INTO n_total
       FROM live_strategies ls
@@ -125,7 +140,7 @@ BEGIN
 
     IF (n_type + 1) > cap_type THEN
         RETURN format('strategy_type_cap: %s would be %s/%s live (cap %s @ %s%%)',
-                      v_strategy_type, n_type + 1, n_total + 1, cap_type,
+                      COALESCE(v_strategy_type, '<null>'), n_type + 1, n_total + 1, cap_type,
                       round(p_strategy_type_cap_fraction * 100));
     END IF;
 
