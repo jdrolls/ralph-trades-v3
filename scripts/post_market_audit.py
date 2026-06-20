@@ -423,16 +423,25 @@ def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs, expected_lag
     for i, bt in enumerate(entries):
         bt_ts = _ts_naive(bt["time"])
         bt_action = bt.get("action")
-        best_j, best_dt = None, None
+        best_j, best_dt, best_raw = None, None, None
         for j, lt in enumerate(live_trades):
             if lt.get("action") != bt_action:
                 continue
             lt_ts = _ts_naive(lt["opened_at"])
             # #566: distance to the expected fill interval [bt, bt+lag] (asymmetric window).
             # expected_lag_secs=0.0 (default) reduces this to abs(lt_ts - bt_ts).
-            dt = _lag_interval_distance((lt_ts - bt_ts).total_seconds(), expected_lag_secs)
-            if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
-                best_j, best_dt = j, dt
+            signed = (lt_ts - bt_ts).total_seconds()
+            dt = _lag_interval_distance(signed, expected_lag_secs)
+            # #719: `_lag_interval_distance` is FLAT (0) across the whole [0, lag] plateau,
+            # so when one fill sits inside two same-direction BT windows the strict `<`
+            # tie-break would keep the FIRST-indexed bt, not the temporally nearest one,
+            # degrading mutual-nearest to first-index. Break dt ties by raw |delta| so the
+            # truly nearest pair wins (lag=0.0 → dt already == raw, so this is a no-op there).
+            raw = abs(signed)
+            if dt <= timing_tolerance_secs and (
+                best_dt is None or dt < best_dt or (dt == best_dt and raw < best_raw)
+            ):
+                best_j, best_dt, best_raw = j, dt, raw
         if best_j is not None:
             forward[i] = best_j
 
@@ -441,15 +450,21 @@ def _map_bt_to_live(bt_entries, live_trades, timing_tolerance_secs, expected_lag
     for j, lt in enumerate(live_trades):
         lt_ts = _ts_naive(lt["opened_at"])
         lt_action = lt.get("action")
-        best_i, best_dt = None, None
+        best_i, best_dt, best_raw = None, None, None
         for i, bt in enumerate(entries):
             if bt.get("action") != lt_action:
                 continue
             bt_ts = _ts_naive(bt["time"])
             # #566: distance to the expected fill interval (mirror of forward).
-            dt = _lag_interval_distance((lt_ts - bt_ts).total_seconds(), expected_lag_secs)
-            if dt <= timing_tolerance_secs and (best_dt is None or dt < best_dt):
-                best_i, best_dt = i, dt
+            signed = (lt_ts - bt_ts).total_seconds()
+            dt = _lag_interval_distance(signed, expected_lag_secs)
+            # #719: raw-|delta| secondary tie-break on the flat [0, lag] plateau (mirror of
+            # forward) — keeps the temporally nearest bt when interval-distances tie.
+            raw = abs(signed)
+            if dt <= timing_tolerance_secs and (
+                best_dt is None or dt < best_dt or (dt == best_dt and raw < best_raw)
+            ):
+                best_i, best_dt, best_raw = i, dt, raw
         if best_i is not None:
             reverse[j] = best_i
 

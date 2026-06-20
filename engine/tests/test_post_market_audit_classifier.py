@@ -811,6 +811,41 @@ def test_direction_mismatch_in_pairing_blocks_drift():
     )
 
 
+def test_plateau_tiebreak_keeps_temporally_nearest_bt():
+    """#719 — one fill inside two same-direction BT windows must map to the
+    TEMPORALLY NEAREST bt, not the first-indexed one.
+
+    `_lag_interval_distance` is FLAT (returns 0) across the whole [0, lag]
+    plateau, so a single fill landing inside both bt[0]'s and bt[1]'s expected
+    fill interval scores dt=0 against BOTH. The pre-#719 strict `<` tie-break
+    kept the first-indexed bt (bt[0]); the raw-|delta| secondary key keeps the
+    nearer one (bt[1]).
+
+    Setup (expected_lag=300s, tol=60s):
+      bt[0] Buy @10:00:00, bt[1] Buy @10:02:00 (120s apart, < lag)
+      live  Buy @10:02:30 → +150s from bt[0] (dt=0, raw=150)
+                          → +30s  from bt[1] (dt=0, raw=30)  ← nearest
+    Expect: mapped_bt={1}, unmapped_bt={0}. Pre-#719 produced the inverse.
+    """
+    audit = load_post_market_audit_module()
+    bt_entries = [
+        {"time": _utc(2026, 5, 18, 10, 0, 0), "action": "Buy"},
+        {"time": _utc(2026, 5, 18, 10, 2, 0), "action": "Buy"},
+    ]
+    live_trades = [
+        {"opened_at": _utc(2026, 5, 18, 10, 2, 30), "action": "Buy"},
+    ]
+    mapped_bt, mapped_live, unmapped_bt, _ = audit._map_bt_to_live(
+        bt_entries, live_trades, 60, expected_lag_secs=300
+    )
+    assert mapped_bt == {1}, (
+        f"plateau tie-break kept the wrong bt: mapped_bt={mapped_bt} "
+        "(expected {1} — the temporally nearest bt)"
+    )
+    assert unmapped_bt == {0}, f"unmapped_bt={unmapped_bt} (expected {0})"
+    assert mapped_live == {0}
+
+
 # ────────────────────────────────────────────────────────────────────────
 # Back-compat — legacy callers without log_info
 # ────────────────────────────────────────────────────────────────────────
