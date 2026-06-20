@@ -114,6 +114,21 @@ DEFAULT_UNMATCHED_LIVE_RATE_MAX = 0.50
 # fidelity of more than half the trades the backtest sanctioned.
 DEFAULT_UNCOMPUTABLE_RATE_MAX = 0.50
 
+# PRD §10 S9 tunables (issue #736) — realized-P&L fidelity gate. Replaces the #718-validated
+# mis-specified t1_rate tick-band gate (which rejected the net-profitable 15m archetypes at
+# t1_rate 0.29-0.33 while a band-widen would have graduated the net-negative 5m adverse-selection
+# losers). Deps #472/#473 (marking follow-ups) are CLOSED, so the deferral that hardcoded
+# pnl_gap=None is satisfied. A seat passes L2 fidelity when t0==0 AND its live net realized P&L
+# is positive AND captures at least FIDELITY_FRACTION of the BT-counterfactual edge (volume/
+# coverage floors unchanged). t1_rate / T2 are demoted to recorded diagnostics. Realized P&L
+# (exit-entry per side) is frame-internal, so the #472/#473 entry-marking/basis offsets — which
+# bias slippage MAGNITUDE — do not bias the realized P&L comparison. P&L is accumulated per-
+# contract (price-delta x direction, size-normalized) so fractional sim contract sizes do not
+# distort the fraction test; the per-instrument point-value multiplier cancels in the ratio and
+# is sign-invariant for the live-net-positive floor.
+DEFAULT_FIDELITY_FRACTION = 0.70   # live net P&L must be >= this x BT-counterfactual net P&L
+DEFAULT_MIN_LIVE_PNL = 0.0         # live net realized P&L must be strictly above this floor
+
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
 REGIME_LOW_VOL_RET_STD  = 0.0004   # below this => low_vol
@@ -511,10 +526,16 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     matched_unscorable = 0
     regimes_seen = set()
     sessions_seen = set()
-    # pnl_gap is intentionally NULL: real round-trip live P&L is biased by the marking
-    # follow-ups #472/#473 (PRD §10 S9), so the gap is NOT load-bearing yet and must not be
-    # persisted as a fabricated number. Weight T0/T1 counts only until those land.
-    pnl_gap = None
+    # #736: realized P&L over the scored matched set, accumulated per-contract (price-delta x
+    # direction, size-normalized). Deps #472/#473 are CLOSED, so the prior "pnl_gap intentionally
+    # NULL" deferral is satisfied — we now compute the REAL gap from each side's frame-internal
+    # realized P&L (exit - entry), not a fabricated one-sided number. live/bt are summed over the
+    # SAME scored pairs that increment `matched`; every such pair has finite entry/exit on both
+    # sides (classify_trade_tier DEFERs the whole seat otherwise), so the sums are always well-
+    # defined. pnl_gap (live - bt) is the persisted diagnostic; live_pnl/bt_pnl drive the gate.
+    live_pnl_net = 0.0
+    bt_pnl_net = 0.0
+    pnl_scored = 0
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -525,13 +546,20 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         # unscorable share is gated separately (matched_unscorable / paired) rather than via coverage.
         denom = matched + unmatched_bt_total
         coverage = (matched / denom) if denom > 0 else 0.0
+        # #736: only surface realized P&L when at least one pair was scored. With no scored
+        # pairs the seat defers on the min_matched floor anyway; None keeps pnl_gap absent
+        # (NOT a fabricated 0.0) and signals decide_execution_verdict to skip the pnl gate.
+        live_pnl = live_pnl_net if pnl_scored > 0 else None
+        bt_pnl = bt_pnl_net if pnl_scored > 0 else None
+        pnl_gap = (live_pnl_net - bt_pnl_net) if pnl_scored > 0 else None
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
             "matched_unscorable": matched_unscorable,
             "coverage": coverage,
             "regimes": len(regimes_seen), "sessions": len(sessions_seen),
-            "roll_intersected": bool(roll_intersected), "pnl_gap": pnl_gap,
+            "roll_intersected": bool(roll_intersected),
+            "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
             "error_defer": error_defer,
         }
 
@@ -619,6 +647,31 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             if tier == "DEFER":
                 return _result(error_defer=True)
             matched += 1
+            # #736: per-contract realized P&L (size-normalized) over the scored set.
+            # classify_trade_tier already proved all four prices finite for a non-DEFER pair, so
+            # this never silently drops a scored pair — the finite guard is belt-and-suspenders.
+            # Each side uses its OWN action sign (Buy=+1 long / Sell=-1 short); a non-T0 pair
+            # shares one action and a T0 quarantines the seat before the gate runs. Realized P&L
+            # is frame-internal (exit-entry within each side's own frame), so the #472/#473
+            # entry-marking / basis offsets — which bias slippage magnitude — cancel here.
+            _be, _bx = bt_trade.get("entry_price"), bt_trade.get("exit_price")
+            _le, _lx = live_trade.get("entry_price"), live_trade.get("exit_price")
+            if (_is_finite_number(_be) and _is_finite_number(_bx)
+                    and _is_finite_number(_le) and _is_finite_number(_lx)):
+                # Long=+1 / Short=-1. Both sides are "Buy"/"Sell" on this schema (live derived
+                # from position qty ~L930; BT from Direction Long->Buy ~L1375); accept the raw
+                # "Long"/"Short" vocabulary too so a future schema feeding it can't silently
+                # invert a short's sign (defensive — never reached on current data).
+                _bt_dir = 1.0 if bt_trade.get("action") in ("Buy", "Long") else -1.0
+                _live_dir = 1.0 if live_trade.get("action") in ("Buy", "Long") else -1.0
+                # Per-contract: size is NOT multiplied in. For a scored (non-T0) pair the size
+                # check in classify_trade_tier has already forced live size == size_baseline, so
+                # size is one constant across the set and the per-instrument point-value multiplier
+                # cancels in the fraction test and is sign-invariant for the live>0 floor. Keep this
+                # size-free — multiplying size in would re-couple the fraction to size drift.
+                bt_pnl_net += (float(_bx) - float(_be)) * _bt_dir
+                live_pnl_net += (float(_lx) - float(_le)) * _live_dir
+                pnl_scored += 1
             if tier == "T0":
                 t0 += 1
             elif tier == "T1":
@@ -660,7 +713,10 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              coverage=1.0, coverage_min=0.0,
                              unmatched_live=0, unmatched_live_rate_max=1.0,
                              match_staleness_days=None,
-                             matched_unscorable=0, uncomputable_rate_max=1.0) -> (str, str):
+                             matched_unscorable=0, uncomputable_rate_max=1.0,
+                             live_pnl=None, bt_pnl=None,
+                             fidelity_fraction=DEFAULT_FIDELITY_FRACTION,
+                             min_live_pnl=DEFAULT_MIN_LIVE_PNL) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -723,11 +779,38 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                     f"{uncomputable_rate_max:.3f} ({matched_unscorable} of {paired_total} paired "
                     f"trades single-leg/uncomputable — fill-linkage gap, cannot assess fidelity)")
 
-        t1_rate = t1 / matched
+        t1_rate = t1 / matched  # #736: DEMOTED to a recorded diagnostic (no longer a hard gate).
+
+        # #736: realized-P&L fidelity gate. The t1_rate tick-band gate was mis-specified in BOTH
+        # directions (#718, dora-validated 2026-06-20): it rejected the net-profitable 15m
+        # archetypes (seat 259 +$14.9k/45d @ t1_rate 0.29) while a band-widen would have graduated
+        # the net-negative 5m adverse-selection losers. The criterion that actually measures
+        # execution fidelity is realized economics: a faithful seat is net profitable AND captures
+        # most of the modeled edge. When live_pnl/bt_pnl are supplied (production path), gate on
+        # them and treat t1_rate / T2 as diagnostics. Legacy positional callers (live_pnl/bt_pnl
+        # None) fall back to the prior t1_rate gate so the old API stays byte-compatible.
+        if live_pnl is not None and bt_pnl is not None:
+            if live_pnl <= min_live_pnl:
+                return ("exec_failed",
+                        f"exec_failed: live net P&L {live_pnl:.4f} <= floor {min_live_pnl:.4f} over "
+                        f"{matched} matched trade(s) (t1_rate {t1_rate:.3f}, T2 {t2} diag)")
+            # Only enforce the edge-capture fraction when the BT counterfactual modeled a positive
+            # edge. If bt_pnl <= 0 the model itself was unprofitable, so a net-positive live seat
+            # (already past the floor above) cannot be failed for "capturing too little" of a non-
+            # existent edge — it executed FAVORABLY vs the model, which is faithful-and-profitable.
+            if bt_pnl > 0 and live_pnl < fidelity_fraction * bt_pnl:
+                captured = live_pnl / bt_pnl
+                return ("exec_failed",
+                        f"exec_failed: live P&L {live_pnl:.4f} below {fidelity_fraction:.2f}xBT "
+                        f"{bt_pnl:.4f} (captured {captured:.1%} of modeled edge over {matched} "
+                        f"matched; t1_rate {t1_rate:.3f}, T2 {t2} diag)")
+            return ("execution_verified",
+                    f"execution_verified: live P&L {live_pnl:.4f} vs BT {bt_pnl:.4f} over {matched} "
+                    f"matched trade(s) (t1_rate {t1_rate:.3f}, T2 {t2} diag)")
+
+        # Legacy fallback (no realized P&L supplied): prior t1_rate tick-band gate, unchanged.
         if t1_rate < t1_rate_threshold:
             return ("exec_failed", f"exec_failed: T1 rate {t1_rate:.3f} below threshold {t1_rate_threshold:.3f}")
-
-        # pnl_gap is computed/stored but NOT a gate yet (#472/#473, PRD §10 S9).
         return ("execution_verified", f"execution_verified: T1 rate {t1_rate:.3f} over {matched} matched trade(s)")
     except Exception as exc:
         return ("verifying", f"defer: verdict computation error: {exc}")
@@ -1472,6 +1555,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             getattr(args, "match_staleness_days", None),
             acc.get("matched_unscorable", 0),
             getattr(args, "uncomputable_rate_max", DEFAULT_UNCOMPUTABLE_RATE_MAX),
+            # #736: production path supplies realized P&L so the gate runs on economics, not the
+            # demoted t1_rate. None acc values (no scored pairs) revert to the legacy t1_rate path.
+            live_pnl=acc.get("live_pnl"), bt_pnl=acc.get("bt_pnl"),
+            fidelity_fraction=getattr(args, "fidelity_fraction", DEFAULT_FIDELITY_FRACTION),
+            min_live_pnl=getattr(args, "min_live_pnl", DEFAULT_MIN_LIVE_PNL),
         )
         return {
             "id": sid,
@@ -1492,6 +1580,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             "coverage": acc["coverage"],
             "regimes": acc["regimes"],
             "pnl_gap": acc["pnl_gap"],
+            # #736 diagnostics (not persisted — no columns): per-contract realized live/BT net
+            # P&L over the scored set. Surfaced so the dry-run verdict distribution shows WHY a
+            # seat passed/failed the realized-P&L gate (and so the fraction is auditable).
+            "live_pnl": acc.get("live_pnl"),
+            "bt_pnl": acc.get("bt_pnl"),
             # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
             # coverage gap, and whether the live-session filter actually resolved for this seat.
             # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
@@ -1832,6 +1925,15 @@ def _parse_args(argv=None):
                              "uncomputable (unverifiable fidelity). Paired-uncomputable trades are "
                              "excluded from scoring (not error-deferred); unpaired ones still feed "
                              "unmatched_live overtrading. Replaces any-uncomputable->defer (#690/#704)")
+    parser.add_argument("--fidelity-fraction", type=float, default=DEFAULT_FIDELITY_FRACTION,
+                        help="#736 L2 realized-P&L gate: live net P&L must be >= this fraction of "
+                             "the BT-counterfactual net P&L (only enforced when BT net P&L > 0). "
+                             "Replaces the #718-validated mis-specified t1_rate tick-band gate; "
+                             "t1_rate/T2 demoted to diagnostics (default 0.70)")
+    parser.add_argument("--min-live-pnl", type=float, default=DEFAULT_MIN_LIVE_PNL,
+                        help="#736 L2 realized-P&L gate: live net realized P&L (per-contract, "
+                             "size-normalized) must be strictly ABOVE this floor (default 0.0 — "
+                             "a net-negative seat exec_fails regardless of t1_rate)")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
@@ -2080,6 +2182,8 @@ def main(argv=None):
           f"min_matched={args.min_matched} "
           f"coverage_min={args.coverage_min} unmatched_live_rate_max={args.unmatched_live_rate_max} "
           f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} "
+          f"fidelity_fraction={getattr(args, 'fidelity_fraction', DEFAULT_FIDELITY_FRACTION)} "
+          f"min_live_pnl={getattr(args, 'min_live_pnl', DEFAULT_MIN_LIVE_PNL)} "
           f"cross_seat_fills={getattr(args, 'cross_seat_fills', False)} dry_run={args.dry_run}")
 
     results = []
@@ -2198,6 +2302,8 @@ def main(argv=None):
                         f"unscorable={result.get('matched_unscorable', 0)} "
                         f"coverage={result.get('coverage', 0.0):.3f} "
                         f"off_session_bt_dropped={result.get('off_session_bt_dropped', 0)} "
+                        f"live_pnl={result.get('live_pnl')} bt_pnl={result.get('bt_pnl')} "
+                        f"pnl_gap={result.get('pnl_gap')} "
                         f"regimes={result['regimes']} reason={result['reason']}"
                     )
             finally:

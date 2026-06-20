@@ -662,11 +662,110 @@ def test_build_session_pairs_clean_one_to_one():
     assert pairs[1]["live_trade"]["entry_price"] == 110.2
 
 
-def test_pnl_gap_not_fabricated():
-    # F3 regression: pnl_gap must be NULL (None), never a fabricated -sum(bt_profit).
+def test_pnl_gap_computed_from_both_sides_not_fabricated():
+    # #736: pnl_gap is now ACTIVATED (deps #472/#473 closed). It must be the REAL gap between
+    # each side's frame-internal realized P&L (live_net - bt_net), never the old fabricated
+    # -sum(bt_profit) with live hardcoded 0 (the original F3 anti-fabrication concern). Here live
+    # and BT prices are identical (5 long pairs, +1.00/contract each), so both nets are +5.00 and
+    # the gap is exactly 0.0 — a fabricated one-sided number could not produce this.
     pairs = [_pair("Buy", "Buy", 100.0 + i, 101.0 + i, 100.0 + i, 101.0 + i) for i in range(5)]
     acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [100, 101])], 4, 0.25, 180, True)
+    # Exact == (not pytest.approx): values are exactly representable, and approx does
+    # isinstance(x, numpy.ndarray) which throws under a sibling's numpy MagicMock-pollution.
+    assert acc["live_pnl"] == 5.0
+    assert acc["bt_pnl"] == 5.0
+    assert acc["pnl_gap"] == 0.0
+
+
+def test_pnl_gap_none_when_no_scored_pairs():
+    # #736: with zero scored pairs (no matched trades) realized P&L is absent, so live_pnl/
+    # bt_pnl/pnl_gap stay None (NOT a fabricated 0.0) and decide_execution_verdict skips the
+    # pnl gate — the seat defers on the min_matched floor instead.
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), [], [100, 101])], 4, 0.25, 180, True)
+    assert acc["matched"] == 0
+    assert acc["live_pnl"] is None
+    assert acc["bt_pnl"] is None
     assert acc["pnl_gap"] is None
+
+
+def test_pnl_realized_short_direction_and_divergence():
+    # #736: realized P&L respects direction (Sell = short = -1) and captures a live-vs-BT gap.
+    # Short pair: BT enters 101 exits 100 -> +1.00/contract; live enters 101 exits 100.5 ->
+    # +0.50/contract (captured half the modeled edge). One long divergent pair: BT +2.00, live
+    # +1.00. Nets: bt = 1.0 + 2.0 = 3.0; live = 0.5 + 1.0 = 1.5; gap = -1.5.
+    short_pair = _pair("Sell", "Sell", 101.0, 100.0, 101.0, 100.5)
+    long_pair = _pair("Buy", "Buy", 100.0, 102.0, 100.0, 101.0)
+    acc = xv.accumulate_window(
+        [_session(xv.date(2026, 1, 1), [short_pair, long_pair], [100, 101])], 4, 0.25, 180, True)
+    # Exact == (not pytest.approx, per the numpy-pollution gotcha): all values exact.
+    assert acc["bt_pnl"] == 3.0
+    assert acc["live_pnl"] == 1.5
+    assert acc["pnl_gap"] == -1.5
+
+
+def test_realized_pnl_gate_floor_fails_net_negative_seat():
+    # #736: a net-negative live seat exec_fails on the live-P&L floor REGARDLESS of t1_rate.
+    # This is the 5m adverse-selection case the gate must hold (a band-widen would graduate it).
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=-12.9, bt_pnl=8.0)
+    assert status == "exec_failed"
+    assert "live net P&L" in reason and "floor" in reason
+
+
+def test_realized_pnl_gate_fails_low_edge_capture():
+    # #736: a net-profitable seat that captures too LITTLE of the modeled edge exec_fails.
+    # live 4.0 vs BT 10.0 = 40% capture, below the 0.70 fraction.
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=4.0, bt_pnl=10.0, fidelity_fraction=0.70)
+    assert status == "exec_failed"
+    assert "below" in reason and "modeled edge" in reason
+
+
+def test_realized_pnl_gate_verifies_profitable_high_t2_seat():
+    # #736: the keystone case — a net-profitable seat that captures most of the edge VERIFIES
+    # even with a poor t1_rate (5/20 = 0.25, far below the old 0.90 gate) and mostly-T2. This is
+    # the net-profitable 15m archetype (seat 259/266 class) the old gate wrongly rejected.
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0, fidelity_fraction=0.70)
+    assert status == "execution_verified"
+    assert "t1_rate 0.250" in reason and "diag" in reason
+
+
+def test_realized_pnl_gate_verifies_when_bt_edge_nonpositive():
+    # #736: when the BT counterfactual modeled NO positive edge (bt_pnl <= 0), a net-positive
+    # live seat (past the floor) is faithful-and-profitable — the fraction test is not enforced
+    # against a non-existent edge.
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=3.0, bt_pnl=-2.0, fidelity_fraction=0.70)
+    assert status == "execution_verified"
+
+
+def test_realized_pnl_gate_t0_still_quarantines_before_pnl():
+    # #736: a fatal T0 divergence quarantines BEFORE the pnl gate — a profitable-but-divergent
+    # seat never rides through on economics. "a T0 never rides through" is unwaived.
+    status, reason = xv.decide_execution_verdict(
+        1, 19, 0, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=100.0, bt_pnl=10.0)
+    assert status == "quarantined"
+
+
+def test_legacy_t1_rate_gate_preserved_when_pnl_absent():
+    # #736: legacy positional callers (live_pnl/bt_pnl None) keep the old t1_rate tick-band gate,
+    # byte-compatible. Low t1_rate -> exec_failed on the t1_rate threshold, not the pnl gate.
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 1, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50)
+    assert status == "exec_failed"
+    assert "T1 rate" in reason
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
