@@ -384,6 +384,8 @@ live_positions|realized_pnl|numeric
 live_positions|stop_order_id|text
 live_positions|take_profit_order_id|text
 live_positions|unrealized_pnl|numeric
+live_strategies|archetype_key|text
+live_strategies|archetype_status|text
 live_strategies|contract_size|numeric
 live_strategies|created_at|timestamp without time zone
 live_strategies|current_position|integer
@@ -396,6 +398,7 @@ live_strategies|execution_verified_at|timestamp without time zone
 live_strategies|fail_reason|text
 live_strategies|historical_pnl|numeric
 live_strategies|id|integer
+live_strategies|inherited_status|text
 live_strategies|is_enabled|boolean
 live_strategies|last_signal_time|timestamp without time zone
 live_strategies|last_trade_date|date
