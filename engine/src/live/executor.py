@@ -26,6 +26,7 @@ from src.live.risk import RiskManager, RiskLimits
 from src.live.session import (
     ET as _SESSION_ET,
     SessionConfig,
+    cme_globex_open,
     get_session_config,
     in_cme_maintenance_halt,
     session_date,
@@ -1965,7 +1966,13 @@ class StrategyExecutor:
         watchdog skips) and says the auto-resubscribe is NOT re-establishing the
         feed and a restart-class intervention is likely needed. Deduped 60-min,
         keyed on the full instrument id so mini/micro siblings cannot cross-suppress.
+
+        Suppressed while CME Globex is closed (weekend / daily maintenance): with no
+        market data to deliver, a failed resubscribe is expected, not actionable. The
+        alert still fires during live trading hours, when a dark feed actually matters.
         """
+        if not cme_globex_open(datetime.now(_SESSION_ET)):
+            return
         from src.live._alert_dedup import should_fire
         if not await should_fire("ensure_subscriptions_failing", instrument, window_minutes=60):
             return
@@ -4715,7 +4722,13 @@ class StrategyExecutor:
         cannot catch it. Deduped 60-min, keyed on the full instrument id so
         mini/micro siblings cannot cross-suppress. Runs in the recovery loop, so
         its DB/HTTP awaits can never freeze the heartbeat.
+
+        Suppressed while CME Globex is closed (weekend / daily maintenance): with no
+        market data to deliver, a failed resubscribe is expected, not actionable. The
+        alert still fires during live trading hours, when a dark feed actually matters.
         """
+        if not cme_globex_open(datetime.now(_SESSION_ET)):
+            return
         from src.live._alert_dedup import should_fire
         if not await should_fire("instrument_stale_recovery_failing", instrument, window_minutes=60):
             return
