@@ -2116,3 +2116,62 @@ def test_566_expected_entry_lag_registry_failure_falls_back_to_param(monkeypatch
     # any registry import/resolve failure → base_timeframe param (then the 1m floor).
     monkeypatch.setitem(sys.modules, "src.strategies", None)  # forces ImportError
     assert xv._expected_entry_lag_secs("stoch_pop", {"base_timeframe": "5m"}) == 300.0
+
+
+# --- #566 asymmetric-window regressions (Forge CRITICAL on PR #717) ---------
+# Recentering the window on +lag wrongly orphaned FAST fills (dt~0) into unmatched_live
+# and mis-paired lagged fills to the NEXT signal. The fix is an asymmetric interval window
+# [bt - tol, bt + lag + tol] via _lag_interval_distance. These lock that in.
+
+def test_566_lag_interval_distance_shape():
+    # inside [0, lag] -> 0 ; before bt -> magnitude ; past one bar -> overshoot ; lag=0 -> abs
+    assert xv._lag_interval_distance(0.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(150.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(300.0, 300.0) == 0.0
+    assert xv._lag_interval_distance(-40.0, 300.0) == 40.0
+    assert xv._lag_interval_distance(360.0, 300.0) == 60.0
+    assert xv._lag_interval_distance(120.0, 0.0) == 120.0
+    assert xv._lag_interval_distance(-120.0, 0.0) == 120.0
+
+
+def test_566_fast_fill_still_t1_with_large_lag():
+    # a fast live fill (+5s) must stay T1 even when expected_lag is a full 5m bar — the
+    # recentered window [lag-tol, lag+tol] wrongly dropped it to T2.
+    bt, live = _pair("Buy", "Buy", 100.0, 101.0, 100.0, 101.0, t_bt=0.0, t_live=5.0)
+    assert xv.classify_trade_tier(bt, live, 4, 0.25, 0.0, 180, expected_lag_secs=300.0) == "T1"
+
+
+def test_566_map_fast_fill_pairs_with_large_lag():
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 0, 3), "action": "Buy"}]  # +3s fast
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert mb == {0} and ml == {0} and ul == set()  # fast fill NOT orphaned
+
+
+def test_566_map_fast_and_lagged_fills_both_pair_no_orphan():
+    # Direct Forge reproduction: fast fill (14:00:05) + normal fill (14:05:10) for two 5m
+    # signals must BOTH pair to their own bt with zero unmatched_live (false overtrading).
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"},
+          {"time": datetime(2026, 1, 1, 14, 5, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 0, 5), "action": "Buy"},
+            {"opened_at": datetime(2026, 1, 1, 14, 5, 10), "action": "Buy"}]
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert ul == set(), f"fast fill orphaned into unmatched_live: {ul}"
+    assert mb == {0, 1} and ml == {0, 1} and ub == set()
+
+
+def test_566_map_lagged_fill_pairs_own_signal_not_next():
+    # a one-bar-lagged fill (bt+280s) is distance 0 to ITS OWN bt and 20s to the NEXT bt,
+    # so mutual-nearest pairs it to its own signal — not the temporally-closer next one.
+    pma = _load_pma_real()
+    from datetime import datetime
+    bt = [{"time": datetime(2026, 1, 1, 14, 0, 0), "action": "Buy"},
+          {"time": datetime(2026, 1, 1, 14, 5, 0), "action": "Buy"}]
+    live = [{"opened_at": datetime(2026, 1, 1, 14, 4, 40), "action": "Buy"},   # bt0 + 280s
+            {"opened_at": datetime(2026, 1, 1, 14, 9, 40), "action": "Buy"}]   # bt1 + 280s
+    mb, ml, ub, ul = pma._map_bt_to_live(bt, live, 180, expected_lag_secs=300.0)
+    assert mb == {0, 1} and ml == {0, 1} and ub == set() and ul == set()

@@ -218,6 +218,21 @@ def _bar_period_secs(base_timeframe) -> float:
     return 60.0  # default 1m
 
 
+def _lag_interval_distance(delta_secs, expected_lag_secs):
+    """#566: distance from a signed (live − bt) delta to the expected fill interval
+    [0, expected_lag_secs]. The live fill lands anywhere from ~0 (fast) to ~one entry bar
+    after the BT's idealized next-bar-open stamp, so the on-time window is ASYMMETRIC
+    [bt − tol, bt + lag + tol] — recentering on +lag orphans fast fills (Forge CRITICAL,
+    PR #717). Returns 0 inside the interval, the signed overshoot outside it. lag=0.0 →
+    abs(delta). KEEP IN SYNC with post_market_audit._lag_interval_distance.
+    """
+    if delta_secs < 0.0:
+        return -delta_secs
+    if delta_secs > expected_lag_secs:
+        return delta_secs - expected_lag_secs
+    return 0.0
+
+
 def _expected_entry_lag_secs(strategy_type_id, params) -> float:
     """#566: expected directional live-vs-BT entry lag (seconds) = the strategy's ENTRY bar period.
 
@@ -246,8 +261,13 @@ def _expected_entry_lag_secs(strategy_type_id, params) -> float:
         req = [tf for tf in (getattr(strat, "required_timeframes", None) or []) if tf]
         if len(req) > 1:
             return min(_bar_period_secs(tf) for tf in req)
-    except Exception:
-        pass
+    except (ImportError, KeyError, AttributeError, TypeError, ValueError) as exc:
+        # Registry lookup failed — fall back to the base_timeframe param (a sane positive
+        # value; never 0/None, so no raw-gap revert). LOUD because a get_strategy regression
+        # would otherwise SILENTLY down-shift a multi-tf seat to its (coarser) trend-filter
+        # tf and re-strand it at matched=0 with no signal (review LOW, PR #717).
+        print(f"WARN: #566 _expected_entry_lag_secs registry lookup failed for "
+              f"strategy_type_id={strategy_type_id!r}: {exc} — falling back to base_timeframe={base_tf!r}")
     return _bar_period_secs(base_tf)
 
 
@@ -283,12 +303,16 @@ def classify_trade_tier(bt_trade, live_trade, band_ticks, tick_size, basis, timi
         if int(live_trade.get("size")) != int(size_baseline):
             return "T0"
 
-        # #566: the live fill lands ~expected_lag_secs AFTER the backtest's idealized
-        # next-bar-open stamp (directional, bar-proportional). Score the timing residual
-        # PAST that expected lag, not the raw gap, so a same-trade bar-offset reads as T1
-        # (timing_ok) while a genuinely mis-timed entry still fails to T2. expected_lag_secs
-        # defaults to 0.0 → byte-identical to the pre-#566 raw-gap check.
-        timing_ok = abs((float(live_time) - float(bt_time)) - float(expected_lag_secs)) <= float(timing_tol_secs)
+        # #566: the live fill lands anywhere in [0, expected_lag] AFTER the backtest's
+        # idealized next-bar-open stamp (a fast fill near the bar edge OR up to one entry
+        # bar later). On-time means inside that expected interval (± tol), an ASYMMETRIC
+        # window — score the distance to [0, expected_lag], not a recentered residual, so a
+        # FAST fill is still T1 (recentering would wrongly drop it to T2). A genuinely
+        # mis-timed entry (outside the interval ± tol) still fails to T2. The entry/exit
+        # price band below independently scores real slippage, so timing leniency over the
+        # bar window never masks a price divergence. lag=0.0 → abs(gap), pre-#566 behaviour.
+        timing_ok = _lag_interval_distance(float(live_time) - float(bt_time),
+                                           float(expected_lag_secs)) <= float(timing_tol_secs)
         band = float(band_ticks) * float(tick_size)
         entry_ok = abs((float(live_entry) - float(basis)) - float(bt_entry)) <= band
         exit_ok = abs((float(live_exit) - float(basis)) - float(bt_exit)) <= band
