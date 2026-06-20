@@ -36,13 +36,37 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
 ENV_FILE="$ENGINE_DIR/.env"
-LOG_FILE="$ENGINE_DIR/edge_validate.log"
-LOCK_FILE="/tmp/ralph-edge-validate.lock"
+LOG_FILE="${EDGE_VALIDATE_LOG_FILE:-$ENGINE_DIR/edge_validate.log}"
+LOCK_FILE="${EDGE_VALIDATE_LOCK_FILE:-/tmp/ralph-edge-validate.lock}"
 # Internal timeout (s). systemd TimeoutStartSec is the outer cap; this inner
 # timeout yields a clean 124 we can name in the alert. First drain over the
 # 'discovered' backlog can be long; steady-state is small (only newly-discovered
 # winners — validated/rejected rows are skipped by the default status filter).
 RUN_TIMEOUT="${EDGE_VALIDATE_TIMEOUT:-7200}"
+
+# #729: optional ALL-STATUSES weekly re-score mode. The nightly P1 drain
+# (ralph-edge-validate.timer, Mon-Fri) re-scores only edge_status='discovered';
+# terminal verdicts (edge_validated/edge_rejected) are frozen and never re-checked
+# as OOS data evolves — a recovered edge stays rejected (never feeds promotion); a
+# decayed edge stays a stale 'edge_validated' pass on the promotion-feed side.
+# EDGE_VALIDATE_INCLUDE_ALL=1 appends --include-all-statuses so a SEPARATE weekly
+# timer (ralph-edge-validate-all.timer, Sunday — own lock/log/sentinel) re-scores
+# ALL non-archived winners. _load_winners orders by apex_potential_score DESC
+# (populated across every status), so the highest-apex / promotion-relevant winners
+# are re-checked FIRST and a timeout starves only the least-relevant low-apex tail.
+# Re-scoring edge_status is safe for live money: it gates promotion ELIGIBILITY,
+# not already-live seats (those are the L3 monitor's job, #725), and the verdict
+# write already nulls edge_validated_at on a flip back to rejected. Default 0 → no
+# extra arg → the nightly path is byte-identical.
+EXTRA_ARGS=()
+if [[ "${EDGE_VALIDATE_INCLUDE_ALL:-0}" == "1" ]]; then
+    EXTRA_ARGS+=(--include-all-statuses)
+fi
+# Operator-facing label + scope noun, overridable so the weekly run's Telegram
+# alerts are distinguishable from the nightly P1 run's (default = nightly identity,
+# so existing alert text is byte-identical).
+LABEL="${EDGE_VALIDATE_LABEL:-Edge-Validate (P1)}"
+SCOPE_DESC="${EDGE_VALIDATE_SCOPE_DESC:-'discovered' backlog}"
 
 # Per-run progress sentinel (#573). edge_validate.py writes the count of winners
 # whose verdict it has COMMITTED this run here, incrementally; the file survives the
@@ -88,7 +112,7 @@ html_escape() {
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 # STARTING ping BEFORE any redirect (gotcha #81 doctrine — silence is diagnostic).
-send_telegram "🟡 <b>Edge-Validate (P1): STARTING</b>
+send_telegram "🟡 <b>${LABEL}: STARTING</b>
 Started: ${START_TS}
 Host: $(hostname)
 Log: ${LOG_FILE}"
@@ -96,7 +120,7 @@ Log: ${LOG_FILE}"
 echo "$START_TS Starting edge-validate OOS re-score (timeout ${RUN_TIMEOUT}s)..." >> "$LOG_FILE"
 
 if [[ ! -x "$ENGINE_DIR/.venv/bin/python3" && ! -f "$ENGINE_DIR/.venv/bin/activate" ]]; then
-    MSG="❌ <b>Edge-Validate (P1): ABORTED</b>
+    MSG="❌ <b>${LABEL}: ABORTED</b>
 engine venv not found at ${ENGINE_DIR}/.venv — cannot run edge_validate.py.
 Fix the venv and re-run: <code>scripts/edge-validate-wrapper.sh</code>"
     echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') ERROR: engine venv missing — aborting" >> "$LOG_FILE"
@@ -124,7 +148,7 @@ trap 'rm -f "$RUN_OUT"' EXIT
 echo 0 > "$EDGE_VALIDATE_PROGRESS_FILE" 2>/dev/null || true
 
 EXIT_CODE=0
-timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" --workers "${EDGE_VALIDATE_WORKERS:-1}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/edge_validate.py" --workers "${EDGE_VALIDATE_WORKERS:-1}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
 # result Telegram fires — losing the COMPLETED/FAILED signal is the exact
 # silent-failure mode this wrapper exists to prevent.
@@ -143,12 +167,12 @@ if [ "$EXIT_CODE" -eq 0 ]; then
     echo "$END_TS Edge-validate completed (exit 0)" >> "$LOG_FILE"
     if [[ -n "$ALARM" ]]; then
         # Producer/consumer signal-emission: surface the alarm even on success.
-        send_telegram "🚨 <b>Edge-Validate (P1): SYSTEMIC-BREAK ALARM</b>
+        send_telegram "🚨 <b>${LABEL}: SYSTEMIC-BREAK ALARM</b>
 Run exited 0 but flagged a systemic error-defer rate — suspect a config/loader/data break, NOT benign 'no OOS data yet'.
 <pre>$(html_escape "$ALARM")</pre>
 $(html_escape "$SUMMARY")"
     else
-        send_telegram "✅ <b>Edge-Validate (P1): COMPLETED</b>
+        send_telegram "✅ <b>${LABEL}: COMPLETED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 <b>Funnel:</b>
@@ -169,18 +193,18 @@ else
         PROGRESS="$(head -n1 "$EDGE_VALIDATE_PROGRESS_FILE" 2>/dev/null || true)"
         [[ "$PROGRESS" =~ ^[0-9]+$ ]] || PROGRESS=0
         if [ "$PROGRESS" -gt 0 ]; then
-            PROGRESS_LINE="Banked ${PROGRESS} winner verdict(s) this run — healthy backlog-drain; the next run resumes the 'discovered' backlog."
+            PROGRESS_LINE="Banked ${PROGRESS} winner verdict(s) this run — healthy backlog-drain; the next run resumes the ${SCOPE_DESC}."
         else
             PROGRESS_LINE="🚨 ZERO winners banked before the cap — suspect a WEDGED run (hung/deadlocked/crash-loop), NOT a normal drain. Investigate before assuming progress."
         fi
-        send_telegram "❌ <b>Edge-Validate (P1): TIMED OUT</b>
+        send_telegram "❌ <b>${LABEL}: TIMED OUT</b>
 Exit 124 after the ${RUN_TIMEOUT}s budget (started ${START_TS}).
 ${PROGRESS_LINE}
-Per-winner re-score is idempotent — the next run resumes the 'discovered' backlog.
+Per-winner re-score is idempotent — the next run resumes the ${SCOPE_DESC}.
 Raise <code>EDGE_VALIDATE_TIMEOUT</code> if this recurs.
 <pre>${LOG_TAIL}</pre>"
     else
-        send_telegram "❌ <b>Edge-Validate (P1): FAILED</b>
+        send_telegram "❌ <b>${LABEL}: FAILED</b>
 Started: ${START_TS}
 Finished: ${END_TS}
 Exit code: ${EXIT_CODE}

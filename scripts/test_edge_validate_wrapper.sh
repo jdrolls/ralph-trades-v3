@@ -71,7 +71,7 @@ echo "🚨 WARNING: 18/20 (90%) winners DEFERRED due to ERROR/uncomputable marks
 exit 0
 EOF
             ;;
-        clean)
+        clean|includeall)
             cat > "$stub_bin/python3" <<EOF
 #!/bin/bash
 echo "python3 \$@" >> "$TRANSCRIPT"
@@ -148,8 +148,25 @@ EOF
         echo "99" > "$fake_engine/.edge_validate_progress"
     fi
 
+    # #729: all-statuses weekly mode is driven purely by env vars (the SEPARATE
+    # ralph-edge-validate-all.service sets these). Exercise that path here.
+    local include_all_env=()
+    if [[ "$mode" == "includeall" ]]; then
+        include_all_env=(
+            EDGE_VALIDATE_INCLUDE_ALL=1
+            "EDGE_VALIDATE_LABEL=Edge-Validate ALL (weekly #729)"
+            "EDGE_VALIDATE_SCOPE_DESC=full all-statuses backlog"
+        )
+    fi
+
+    # NOTE: env assignments produced by ARRAY EXPANSION are NOT recognized as
+    # assignment-prefixes by bash (that detection happens at parse time on literal
+    # tokens) — `${arr[@]} bash` would try to RUN a command named "VAR=val". Route
+    # them through `env`, which applies expanded VAR=val words as real env. `PATH=`
+    # stays a literal prefix so the stub bins resolve; empty array → plain `env bash`.
     RC=0
-    ( PATH="$stub_bin:$PATH" bash "$fake_scripts/edge-validate-wrapper.sh" ) \
+    ( PATH="$stub_bin:$PATH" env ${include_all_env[@]+"${include_all_env[@]}"} \
+        bash "$fake_scripts/edge-validate-wrapper.sh" ) \
         > "$TEST_TMP/out" 2> "$TEST_TMP/err" || RC=$?
 }
 
@@ -194,6 +211,28 @@ grep -q "edge_validated : 3" "$TRANSCRIPT" \
 grep -q "SYSTEMIC-BREAK ALARM" "$TRANSCRIPT" \
     && fail "ALARM fired on a clean run (false alarm)" \
     || pass "no false alarm on clean run"
+# #729: default (no EDGE_VALIDATE_INCLUDE_ALL) must NOT pass --include-all-statuses,
+# so the nightly P1 drain stays 'discovered'-only and byte-identical.
+grep -q -- "--include-all-statuses" "$TRANSCRIPT" \
+    && fail "default mode wrongly passed --include-all-statuses (#729 nightly regression)" \
+    || pass "default mode omits --include-all-statuses (nightly byte-identical, #729)"
+grep -q "Edge-Validate (P1): COMPLETED" "$TRANSCRIPT" \
+    && pass "default mode keeps the nightly P1 label" \
+    || fail "default-mode label drifted from 'Edge-Validate (P1)'"
+rm -rf "$TEST_TMP"
+
+echo "── CASE includeall (#729 weekly all-statuses mode) ──"
+run_case includeall
+[ "$RC" -eq 0 ] && pass "exit 0 on clean all-statuses run" || fail "exit was $RC, expected 0"
+grep -q -- "--include-all-statuses" "$TRANSCRIPT" \
+    && pass "EDGE_VALIDATE_INCLUDE_ALL=1 passes --include-all-statuses to edge_validate.py" \
+    || fail "all-statuses flag NOT passed — weekly re-score would silently only drain 'discovered'"
+grep -q "Edge-Validate ALL (weekly #729): COMPLETED" "$TRANSCRIPT" \
+    && pass "weekly run uses its own distinguishable label (operator can tell the runs apart)" \
+    || fail "custom EDGE_VALIDATE_LABEL not applied to the Telegram title"
+grep -q "edge_validated : 3" "$TRANSCRIPT" \
+    && pass "funnel SUMMARY still surfaced in all-statuses mode" \
+    || fail "funnel SUMMARY missing in all-statuses mode"
 rm -rf "$TEST_TMP"
 
 echo "── CASE timeout124 (stale count pre-reset → WEDGE warning) ──"
