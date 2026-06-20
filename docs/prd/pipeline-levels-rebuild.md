@@ -197,7 +197,7 @@ The current per-seat ≥20 floor re-proves Layer A ~28 times. Layer A is the exp
 | Max fraction of live seats per strategy-type | 25% | prevents any single strategy family dominating the book |
 | Max fraction of live seats per instrument-root-family | 20% | prevents instrument concentration (e.g., all equity-index) |
 | Max fraction of live seats per single instrument | 10% | prevents single-contract concentration |
-| Hard-exclude | instruments a firm won't pay out on (per the tradable matrix) | payout-risk landmine prevention |
+| Hard-exclude | instruments a firm won't pay out on (per the [tradable matrix](../prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md), `is_payout_safe_excluded`) | payout-risk landmine prevention |
 | Minimum archetype coverage | ≥1 live seat in each `archetype_verified` archetype before a second seat in any archetype | prioritize coverage breadth over depth |
 
 **These are starting points, not commitments.** They may need a separate calibration issue if the build surfaces a conflict (e.g., a cap that can't be satisfied given winner supply). The promotion guarded-write function (§4 requirement 5) enforces them atomically.
@@ -297,7 +297,7 @@ Every migration carries the `information_schema` existence + row-COUNT default I
 
 - **Nightly-batch parallelization** (`docs/prd/nightly-batch-orchestration.md` Phases 1–2) — clears the L0 backlog and makes L1/L2 verdicts accrue. PRs #537–#547 largely shipped; #548 (kill wrapper process group on timeout) outstanding.
 - **#472/#473 (P&L-marking fixes)** — prerequisite for the L2 P&L-gap term being load-bearing. Until then, weight T0/T1 counts.
-- **Instrument-availability + per-firm tradable matrix** (separate issue) — prerequisite for the promotion diversity caps' hard-exclude rule and for the archetype-coverage campaign picking tradable instruments.
+- **Instrument-availability + per-firm tradable matrix** (#698, ✅ shipped) — prerequisite for the promotion diversity caps' hard-exclude rule and for the archetype-coverage campaign picking tradable instruments. Canonical matrix: [`docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md`](../prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md), consumable API `engine/src/core/firm_instrument_matrix.py` (`is_payout_safe_excluded(firm, instrument)` for hard-excludes, `is_tradable(firm, instrument)` for candidate selection).
 - **Clean-tree / primary-checkout (#443)** — prerequisite for the build epic.
 
 ---

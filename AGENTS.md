@@ -143,7 +143,7 @@ V5.0 is the most significant engine overhaul since V3.0. It adapts Ralph to Apex
 | **Eval rules** | Consistency rule, min days | No consistency, no min days |
 | **PA rules** | $800 mini-cycles, 30% consistency | Contract scaling, safety net, 50% consistency |
 | **Drawdown** | Intraday trailing only | Intraday OR End-of-Day option |
-| **Metals** | Active | Suspended (GC, SI, MGC, HG, PL, PA) |
+| **Metals** | Active | Active — GC/SI/MGC/HG/PL tradable again (per-firm: [matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md)) |
 
 ### V5 Score Field Mapping (DB Column Reuse)
 
@@ -168,7 +168,7 @@ On 2026-03-12 17:26 UTC, the engine was reset for V5.0. On 2026-03-15 13:46 UTC,
 
 **PA (replaces Phase 2+3):** Contract scaling (start at half), safety net floor (permanent), 50% consistency rule, 5 qualifying trading days per payout ($250+ profit each on 100K), payout ladder caps.
 
-**Suspended instruments:** GC, SI, SIL, MGC, HG, PL (all metals banned on Apex, no return date). 32 active instruments.
+**Instrument availability (updated #698):** Availability is **DB-driven via `instruments.active`** (the #440 doctrine — no hardcoded suspended set). As of 2026-06-20, **32 instruments are active, 8 inactive** (`SIL, 6E, SR3, ZL, ZM, ZW, MBT, MET`). **Metals are NOT suspended** — GC, SI, MGC, HG, PL are all active again; only SIL remains inactive. The earlier "all metals banned on Apex" claim is stale. Per-firm tradable/payout availability lives in the [per-firm instrument matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md) (`engine/src/core/firm_instrument_matrix.py`).
 
 ---
 
@@ -659,7 +659,7 @@ RALPH_PHASE3_WEIGHT=0.2
 ## Current Capabilities
 
 ### Data
-- **38 Instruments** across 6 families (Indices, Metals, Energy, Currencies, Rates, Grains)
+- **40 Instruments** (32 active / 8 inactive as of 2026-06-20) across 7 families (Indices, Metals, Energy, Currencies, Rates, Agriculture, Crypto) — availability is DB-driven via `instruments.active`; see the [per-firm matrix](docs/prop-farming/16-INSTRUMENT-AVAILABILITY-MATRIX.md)
 - **7 Timeframes:** 1m, 2m, 5m, 10m, 15m, 30m, 60m (all derived from 1m)
 - **Data Source:** NinjaTrader exports (primary) with Tradovate API refresh (nightly) and DataBento parquet fallback
 
@@ -871,7 +871,7 @@ for tf, df in data.items():
 
 | Version | Date | Focus |
 |---------|------|-------|
-| **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul: edge-first scoring (0-100 composite), 2-mode Apex sim (Eval+PA), EOD drawdown, legacy archive, metals suspension, fresh learning reset |
+| **V5.0.0** | 2026-03-12 | Apex 4.0 engine overhaul: edge-first scoring (0-100 composite), 2-mode Apex sim (Eval+PA), EOD drawdown, legacy archive, metals suspension (later reversed — see #698 / instrument matrix), fresh learning reset |
 | **V4.1** | 2026-03-30 | CrossTrade integration: replaces Tradovate as primary broker, multi-account webhooks, hot-reload, position reconciliation, health check V4.1, failure pause fix, Telegram trade notifications with account/strategy names |
 | **V4.0.6** | 2026-03-24 | Faithful execution fixes: TP/SL ticks→points conversion, multi-timeframe signal generation for MTF strategies, flat-position gate to prevent stacking |
 | **V4.0.4** | 2026-02-16 | Live trading fixes: winner status filter, score display, live_enabled cleanup, live executor deployment, deploy scripts |
