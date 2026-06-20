@@ -462,6 +462,46 @@ export default function LeaderboardPage() {
       },
     },
     {
+      // #726 Session Grid: which session window the backtest re-ranked best. This is a
+      // TUNING/research attribute (written by the non-blocking nightly session_grid_score
+      // job), NOT a promotion signal — it optimizes against the same backtest whose realism
+      // is on trial, so it is display-only and never gates promotion.
+      key: 'best_session',
+      label: 'Best Session',
+      align: 'center',
+      sortable: false,
+      render: (value) => {
+        const s = value as string | null | undefined;
+        if (!s) {
+          return (
+            <span
+              title="Not yet session-grid-scored (nightly tuning backlog)"
+              className="font-mono text-ralph-muted/40"
+            >
+              -
+            </span>
+          );
+        }
+        const palette: Record<string, string> = {
+          RTH: 'bg-blue-500/20 text-blue-300 border-blue-500/30',
+          GLOBEX: 'bg-purple-500/20 text-purple-300 border-purple-500/30',
+          OVERLAP: 'bg-teal-500/20 text-teal-300 border-teal-500/30',
+          NY_EXT: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30',
+          LONDON: 'bg-amber-500/20 text-amber-300 border-amber-500/30',
+          ASIA: 'bg-rose-500/20 text-rose-300 border-rose-500/30',
+        };
+        const cls = palette[s] || 'bg-gray-500/20 text-gray-300 border-gray-500/30';
+        return (
+          <span
+            title="Session-grid tuning hint (research only — not a promotion gate)"
+            className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${cls}`}
+          >
+            {s}
+          </span>
+        );
+      },
+    },
+    {
       key: 'refinement_status',
       label: 'Status',
       align: 'center',
