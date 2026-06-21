@@ -848,11 +848,12 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name,
 
 ### Deploy Changes
 ```bash
-# Full sync + deploy (recommended)
-rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' \
-  ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+# Deploy = git-only (issue #743): merge to main first, then pull + restart on dora.
+# Syncthing is NOT in the ralph code path; never rsync the working tree to prod.
+ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"   # restart services
 ```
+See the `deploy` skill and `docs/GIT_WORKFLOW.md` for the full procedure + verification.
 
 ### Test Multi-Timeframe Locally
 ```bash

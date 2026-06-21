@@ -886,10 +886,10 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 
 ## Deployment Checklist
 
-When deploying code changes:
+**Deploy is git-only (issue #743).** Code reaches dora through a committed git ref — never rsync, never Syncthing. When deploying code changes:
 
-1. [ ] Commit and push locally
-2. [ ] Sync to VPS: `rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' --exclude '__pycache__' --exclude '.env' ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/`
+1. [ ] Land the change through the normal worktree → PR → merge flow (so it is on `origin/main`)
+2. [ ] Pull on dora: `ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"`
 3. [ ] If schema changes: run SQL migrations
 4. [ ] If schema changes: `TRUNCATE optimizer_state`
 5. [ ] If Python deps changed: `cd engine && source .venv/bin/activate && pip install -e ".[dev]"`
@@ -901,18 +901,12 @@ When deploying code changes:
 11. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
 12. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
 
-**CRITICAL rsync notes:**
-- **ALWAYS exclude `.env`** from rsync — VPS has its own credentials (Tradovate API keys, etc.)
+**CRITICAL deploy notes:**
+- **dora's git remote is `git@github.com:jdrolls/ralph-trades-v3.git` (SSH).** dora authenticates as `jdrolls` with its own SSH key and `git pull --ff-only origin main` works end-to-end. (Historical: dora's remote used to point at `apexedgeagency` over HTTPS with no credentials, so `git pull` failed and deploys went via rsync/Syncthing — that is the broken model #743 retired. If `git pull` ever fails again, check `git remote -v` is the SSH `jdrolls` URL before reaching for any workaround.)
+- **`.env` is host-local and never propagated** — dora has its own production credentials (Tradovate API keys, etc.). `.env` is gitignored, so a `git pull` never touches it.
 - `bun` is NOT in PATH for non-interactive SSH — use `export PATH=$HOME/.bun/bin:$PATH` first
-- Dashboard changes are NOT visible until `bun run build` AND `systemctl --user restart ralph-dashboard`
-- **FOOTGUN — syncing individual files from different subdirs:** `rsync file1 file2 dora:dest/` flattens both files into `dest/` — their subdirectory paths are lost. Use per-file rsync calls or `--relative` flag instead:
-  ```bash
-  # Wrong — both files land flat in engine/src/
-  rsync engine/src/live/executor.py engine/src/crosstrade/trading.py dora:~/live/ralph-trades-v3/engine/src/
-  # Correct — preserves subdirectory structure
-  rsync -R engine/src/live/executor.py engine/src/crosstrade/trading.py dora:~/live/ralph-trades-v3/
-  ```
-- **Two remotes (local vs dora):** The local repo is `jdrolls/ralph-trades-v3` (GitHub). The dora server pulls from `apexedgeagency/ralph-trades-v3` (HTTPS, no stored credentials — `git pull` will fail). For live executor code changes, use rsync to sync files directly rather than relying on git pull on dora.
+- Dashboard changes are NOT visible until `bun run build` AND `systemctl --user restart ralph-dashboard` (handled by `deploy-dashboard.sh`)
+- **`--ff-only` guarantees** dora fast-forwards to the merged commit and never creates a divergent merge on the prod checkout. If it refuses, dora carries uncommitted/divergent code — `ssh dora "cd ~/live/ralph-trades-v3 && git status"` and salvage before forcing anything.
 
 ---
 
@@ -1114,7 +1108,7 @@ ssh dora "mkdir -p ~/live/backups && PGPASSWORD=ralph pg_dump -h localhost -U ra
 ssh dora "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
 ```
 
-**Note:** The backup will sync to Mac/Jarvis via Syncthing automatically (~/live/backups is synced).
+**Note:** Since #743, **dora is off Syncthing** — DB backups written under `~/live/backups` on dora stay host-local and do NOT auto-sync to Mac/Jarvis. To pull a backup off dora, copy it explicitly: `rsync -avz dora:~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz ~/live/backups/`.
 
 ### Restore Procedure
 
@@ -1133,7 +1127,7 @@ systemctl --user start ralph-engine
 
 ## Deploy Scripts (V4.0.4+)
 
-Two convenience scripts for deploying API and dashboard changes after rsync:
+Two convenience scripts for restarting API and dashboard services after a `git pull` deploy:
 
 ### deploy-api.sh
 Kills the existing API process and restarts it. No build step needed (Bun runs TypeScript directly).

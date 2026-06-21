@@ -3,6 +3,8 @@
 > **Status:** Planned — execute on first market-closed window (CME closed Sat 16:00 CT → Sun 17:00 CT is the ideal flat-book window).
 > **Author:** Jonathan + Dora · **Created:** 2026-06-13
 > **One-line:** Retire the single oversubscribed `dora` VPS; split its workload onto two purpose-built boxes — `ralph-live` (US, money path) and `ralph-discovery` (EU, research) — then delete dora.
+>
+> **Deploy plane (per #743):** code reaches every box via **`git pull --ff-only`** only — Syncthing is NOT in the ralph code path. When this split executes, `ralph-live` and `ralph-discovery` each get an SSH git remote and pull `origin/main`; only host-local **data** (parquets) may move host→host (rsync over Tailscale). Do not reintroduce Syncthing as a code carrier.
 
 ---
 

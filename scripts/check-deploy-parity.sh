@@ -2,17 +2,25 @@
 # =============================================================================
 # check-deploy-parity.sh
 #
-# Continuous-cadence hash-parity check for the Mac→dora Syncthing deploy path.
-# Filed against issue #290 (2026-05-17): production ran 3+ day stale code
-# because Mac `.stignore` silently excluded `/ralph-trades-v3/engine/`, and
-# nothing alerted on the divergence. RalphUpgrade Phase 1a does this WEEKLY
-# (~/.claude/skills/RalphUpgrade/Workflows/Audit.md:83) — this script is the
-# CONTINUOUS Telegram-alerting variant intended to run from Mac launchctl on
-# a much tighter cadence (default: every 30 min via plist in
-# docs/DEPLOYMENT_PARITY.md).
+# Continuous-cadence parity check for the dora git deploy plane (issue #743).
+# git is now the SINGLE deploy plane — dora pulls origin/main over SSH and
+# Syncthing is no longer in the ralph code path. The AUTHORITATIVE signal here
+# is the working-tree drift check below: dora `HEAD == origin/main` AND a clean
+# tree. Because git is content-addressed, a matching HEAD on a clean tree is a
+# stronger guarantee than the per-file content hashes — the hashes are retained
+# as cheap defense-in-depth (they will simply also pass under git-pull deploy).
+#
+# Filed originally against issue #290 (2026-05-17), when dora received code via
+# Syncthing and ran 3+ days of stale code because Mac `.stignore` silently
+# excluded `/ralph-trades-v3/engine/` with nothing alerting — the failure mode
+# #743 structurally eliminated. RalphUpgrade Phase 1a does a related check
+# WEEKLY (~/.claude/skills/RalphUpgrade/Workflows/Audit.md:83); this is the
+# CONTINUOUS Telegram-alerting variant, run from Mac launchctl every 30 min
+# (plist in docs/DEPLOYMENT_PARITY.md).
 #
 # READ-ONLY. Computes SHA-256 of the same N files on Mac (local) and dora
-# (over ssh). Exits 0 on full parity, 1 on any mismatch or missing file.
+# (over ssh) AND compares git state on both hosts. Exits 0 on full parity,
+# 1 on any mismatch or missing file.
 #
 # Canonical file set rationale (5 files):
 #   - engine/src/live/executor.py   — the file that was 37,415 bytes stale
@@ -37,15 +45,18 @@
 # RalphUpgrade Phase 1a (~/.claude/skills/RalphUpgrade/Workflows/Audit.md)
 # and re-run the parity check to confirm the file exists on both sides.
 #
-# Working-tree drift detector (issue #464): in ADDITION to the content-hash
-# checks, this script asserts GIT STATE on both hosts — the Mac primary and
-# dora must each be 0 tracked-dirty AND have HEAD == origin/main. The hash
-# checks compare CONTENT; they are blind to the git-bypass class where the
-# SAME uncommitted edit is Syncthing-mirrored to both hosts (hashes match, yet
-# the code is in NO commit). That is exactly how backtest-faithful mode ran
-# untracked on dora for days (#463). dora CANNOT fetch from GitHub (HTTPS auth
-# lives on Mac only), so this script fetches origin/main on the Mac side and
-# compares BOTH hosts' HEAD against that single freshly-fetched SHA.
+# Working-tree drift detector (issue #464) — now the AUTHORITATIVE check (#743):
+# this script asserts GIT STATE on both hosts — the Mac primary and dora must
+# each be 0 tracked-dirty AND have HEAD == origin/main. Under git-pull-only
+# deploy this is the strongest signal; the content hashes above are redundant
+# defense-in-depth (a matching HEAD on a clean tree already guarantees matching
+# content). Historically the hashes guarded the git-BYPASS class where the SAME
+# uncommitted edit was Syncthing-mirrored to both hosts (hashes match, yet the
+# code is in NO commit) — exactly how backtest-faithful mode ran untracked on
+# dora for days (#463); #743 removed Syncthing from the code path, closing that
+# class. dora CAN now fetch from GitHub over SSH, but this script still fetches
+# origin/main once on the Mac side and compares BOTH hosts' HEAD against that
+# single SHA — one source of truth, no double-fetch.
 # =============================================================================
 
 set -euo pipefail   # matches `forward-test-bench-refresh-wrapper.sh` convention.
@@ -192,9 +203,10 @@ fi
 # behind with ~39 uncommitted files, #443). This section asserts GIT STATE:
 #   - Mac primary: 0 tracked-dirty AND HEAD == origin/main.
 #   - dora:        0 tracked-dirty AND HEAD == origin/main.
-# Mac's freshly-fetched origin/main is the shared source of truth; dora CANNOT
-# fetch (HTTPS auth lives on Mac only), so we NEVER fetch on dora here — we
-# compare dora's HEAD against the Mac-fetched origin/main SHA. Untracked files
+# Mac's freshly-fetched origin/main is the shared source of truth; we compare
+# dora's HEAD against that single Mac-fetched SHA rather than fetching on dora
+# (dora CAN fetch over SSH since #743, but one source of truth avoids a race
+# where the two hosts fetch slightly different origin/main tips). Untracked files
 # (`??`) are warning-only on both sides (worktree churn, reports, scratch) —
 # matches the /FixIssue Step 0.6 cleanliness-gate posture.
 

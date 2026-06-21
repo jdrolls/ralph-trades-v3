@@ -7,8 +7,8 @@ This document clarifies the distinction between the **Local Development Environm
 ## Environments
 
 ### 1. Local Development (`/Users/jdrolls/live/ralph-trades-v3`)
-- **Purpose:** Coding, git management, script editing
-- **Sync:** Files synced to VPS via Syncthing
+- **Purpose:** Coding, git management, script editing. Stays clean on `origin/main`; all work in worktrees off `origin/main` (at `~/ralph-worktrees/<branch>`).
+- **Deploy to VPS:** git-only (issue #743) — **merge to `main` → `git pull --ff-only origin main` on dora → restart services.** Syncthing is NOT in the ralph code path. (`~/live` is still Syncthing-mirrored to jarvis for backup, but that link never reaches dora.)
 - **Database:** NO local database running by default
 - **Execution:** Do **not** run the engine here for production. Use VPS.
 

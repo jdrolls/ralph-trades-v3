@@ -115,6 +115,13 @@ api/node_modules/
 dashboard/node_modules/
 dashboard/.next/
 
+# Host-local engine runtime state — written per-host by the engine/coordinator
+# (status.json, mode.json, notification_state.json). NEVER deployed: each host
+# owns its own copy, so a `git pull` on dora must stay perfectly clean. Untracked
+# via `git rm --cached` in #743 (retires the prior `--assume-unchanged` mask on
+# dora). The dir itself is kept by engine/state/.gitkeep so fresh clones have it.
+engine/state/*.json
+
 # Secrets (DO NOT COMMIT)
 **/credentials.json
 **/secrets.yaml
