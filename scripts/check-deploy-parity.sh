@@ -251,7 +251,7 @@ else
   EXIT_CODE=1
 fi
 
-# --- dora working-tree state (over ssh; dora cannot fetch) ---
+# --- dora working-tree state (over ssh; compared vs Mac-fetched origin/main) ---
 # SINGLE ssh round-trip returning BOTH axes, framed by @@SEP@@/@@END@@ markers.
 # A split two-call design let a failure of the SECOND (dirty) call read as
 # "clean" while the first (HEAD) call still passed — a silent-pass on the dirty

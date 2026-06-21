@@ -613,7 +613,7 @@ ssh dora "systemctl --user restart ralph-api"
 | **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
 | **API** | http://38.247.148.8:4000 |
 | **VPS SSH** | `ssh dora` |
-| **GitHub** | https://github.com/apexedgeagency/ralph-trades-v3 |
+| **GitHub** | https://github.com/jdrolls/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
 
 ---
