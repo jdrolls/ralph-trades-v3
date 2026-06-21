@@ -2,22 +2,30 @@
 # =============================================================================
 # check-sync-hygiene.sh
 #
-# Deploy-hygiene guard for the Mac→dora Syncthing deploy path. Flags leftover
-# Syncthing artifacts inside the deployed engine source tree:
+# Sync-hygiene guard for leftover Syncthing artifacts in the engine source tree:
 #   - *.sync-conflict-* files (Syncthing conflict copies)
 #   - .syncthing.*.tmp files (in-progress / stalled transfer temp targets)
 #
+# SCOPE NOTE (issue #743): git is now the single deploy plane for dora, and
+# **dora is off Syncthing entirely** — so the dora-side scan below is now
+# essentially VACUOUS (dora can no longer produce sync-conflict / .tmp files).
+# It is retained as a cheap, harmless defense-in-depth tripwire. The remaining
+# real source of conflict copies is the **Mac↔jarvis** Syncthing link (the Mac
+# still mirrors ~/live to jarvis for backup): a `*.sync-conflict-*` landing in
+# the Mac working tree would be a stray file that must not ride into a commit.
+# The AUTHORITATIVE deploy-integrity signal is now check-deploy-parity.sh's
+# git-state check (dora `HEAD == origin/main`, clean tree) — git content-
+# addressing makes a matching HEAD a stronger guarantee than any artifact scan.
+#
 # Filed against issue #428 (2026-05-31): dora carried four stale
 # `*.sync-conflict-*` copies plus THREE persistent `.syncthing.*.tmp` files on
-# the exact runtime files we deploy (executor.py, apex.py, ibkr_feed.py). The
-# canonical `.py` happened to be correct that time, but a persistent `.tmp` on
-# a deployed file is a deploy-integrity smell: it means a Syncthing transfer
-# never finalized, and a future deploy could silently serve stale code.
+# the exact runtime files we deployed (executor.py, apex.py, ibkr_feed.py) back
+# when dora received code via Syncthing — the failure mode #743 structurally
+# eliminated by moving dora to git-pull-only.
 #
 # Companion to check-deploy-parity.sh (issue #290). Where parity-check answers
-# "does dora's code MATCH Mac?", this answers "is dora's tree CLEAN of
-# half-finished Syncthing state on the files we deploy?". Both must pass for a
-# trustworthy deploy plane.
+# "is dora's git state == origin/main?", this answers "is the tree CLEAN of
+# half-finished Syncthing state?". Both run for a trustworthy deploy plane.
 #
 # READ-ONLY. Runs `find` over the engine source tree on dora (over ssh) and on
 # Mac (local). Exits 0 when both trees are clean, 1 when any artifact is found,
@@ -140,10 +148,11 @@ else
   done
   echo ""
   echo "Remediation (operator — verify canonical .py matches origin/main FIRST):"
-  echo "  1. ssh dora 'cd ~/live/ralph-trades-v3 && git hash-object <file>'  vs  git rev-parse origin/main:<file>"
-  echo "  2. If they match, the artifact is leftover cruft — delete it on dora."
-  echo "  3. Check Syncthing folder 'live' is 'Up to Date', not 'syncing' with a large backlog."
-  echo "     A persistent .tmp usually means a stalled/never-finalized transfer (issue #428)."
+  echo "  1. git hash-object <file>  vs  git rev-parse origin/main:<file>"
+  echo "  2. If they match, the artifact is leftover cruft — delete it (git restore/clean)."
+  echo "  3. Since #743 dora is OFF Syncthing — a dora-side hit is unexpected; investigate why"
+  echo "     Syncthing ran on dora at all. A Mac-side hit comes from the Mac↔jarvis link:"
+  echo "     check that the Mac 'live' folder is 'Up to Date', then remove the stray copy."
 fi
 
 exit "$EXIT_CODE"
