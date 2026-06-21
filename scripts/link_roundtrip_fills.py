@@ -31,8 +31,33 @@ Safety
 - Fail-safe: any ambiguous/zero-candidate position is SKIPPED (logged), never
   force-linked to a wrong fill (a wrong link would corrupt the round-trip price
   and the downstream verdict).
-- Cohort defaults to role='bench' pending/verifying (what P2 scores); `--all`
-  widens it. Grandfathered/live seats are left alone by default.
+- Cohort defaults to role='bench' pending/verifying (what P2 scores); `--live`
+  ADDS all role='live' seats (#546 — funded gold/silver/etc. round-trips need
+  linkage so the PMC metals realized-P&L cross-check / #473-class guard can
+  verify the exact funded cohort the guard exists for); `--all` widens to every
+  role/status. The bare-script default leaves live seats alone — the nightly
+  cron wrapper opts into `--live`.
+
+Live-seat extension (#546)
+--------------------------
+The bench-only default left LIVE seats' single-leg round-trips permanently
+unlinked, so the metals realized-P&L cross-check stayed blind on the funded
+gold/silver seats (the seat-243 phantom class). `--live` adds those seats. The
+quantity-match assembly rules (`_assemble_leg_fills`) are role-agnostic and DEFER
+on any ambiguity, but funded accounts differ from bench sim accounts in two ways
+that the extension hardens against (both Forge CRITICALs):
+  1. PROVENANCE — funded accounts carry unmatched external/manual/test fills
+     (`possibly_external` / `orphan` / `mirror` / `pre_session_test`) that bench
+     does not. `_candidate_fills` therefore restricts the pool to
+     `classification = 'matched_order'` (the real unlinked-leg class) so a stray
+     external fill can never be bound as a fabricated leg.
+  2. CONCURRENCY — ralph-live trades funded seats OVERNIGHT, when this linker's
+     timer fires; its reconciler / nt_recovery write the same columns with
+     different guards. The live arm therefore only considers positions closed
+     more than `LIVE_SETTLE_MARGIN` ago, after which no executor path touches the
+     fills and the `matched_position_id IS NULL` guard is the sole writer's gate.
+Live seats are pending/grandfathered/execution_verified (NOT pending/verifying
+like bench), so `--live` carries no execution_status restriction on the live arm.
 """
 
 import sys, os, argparse
@@ -232,12 +257,53 @@ def _row_get(row, key, default=None):
         return default
 
 
+# How long a LIVE position must have been CLOSED before the linker will touch its fills
+# (#546, Forge CRITICAL-2 — concurrency settle margin). The live executor's writers act only
+# near real time: the 60s reconciler (60s window) and nt_recovery (fires up to ~120s after the
+# NT exec, executor.py:6611 — UPDATE ... WHERE id AND reconciled_at IS NULL, no rowcount check)
+# both link matched_position_id/reconciled_at on funded accounts that ralph-live trades
+# OVERNIGHT (the 22:35 UTC timer fires during the open Globex session, #643). Their guard
+# columns differ from the linker's (`matched_position_id IS NULL`), so they are NOT mutually
+# exclusive — a lost-update could mis-attribute a fill or silently 0-row a recovery link. A
+# position closed longer ago than this margin has been fully reconciled (that is WHY it has >=1
+# linked leg) and no executor path will re-touch its fills, so the linker is the sole writer and
+# the existing IS NULL guard is sufficient — no concurrency window, no advisory lock needed. The
+# margin is >>10x the ~120s recovery window; the cost is that a live position closed within the
+# margin waits for the next nightly run (harmless for a nightly attestation). Bench (sim
+# accounts, quiescent at run time) keeps its existing no-margin behavior to avoid any regression.
+LIVE_SETTLE_MARGIN = "30 minutes"
+
+
+def _cohort_role_clause(args) -> str:
+    """SQL role/status filter for the target-position cohort. Pure (no DB) so the cohort
+    selection is unit-testable for each flag combination (#546).
+
+    Modes, in precedence order:
+      * --all  -> "" (no role/status restriction; EVERY role incl. 'test', every status).
+      * --live -> bench pending/verifying (UNCHANGED) PLUS role='live' seats whose position
+        CLOSED more than LIVE_SETTLE_MARGIN ago. Live-seat round-trips need linkage so the PMC
+        metals realized-P&L cross-check / #473-class guard can verify the funded gold/silver
+        cohort it exists for (#546). Live seats are pending/grandfathered/execution_verified
+        (NOT pending/verifying), so the live arm carries NO execution_status restriction. The
+        closed_at settle margin keeps the linker off fills the live executor's reconciler /
+        nt_recovery might still be writing on funded accounts during the open Globex session
+        (Forge CRITICAL-2). 'test' seats are NOT included by --live.
+      * default -> role='bench' pending/verifying (what P2 scores; bare-script behavior
+        unchanged, backward-compatible)."""
+    if args.all:
+        return ""
+    if getattr(args, "live", False):
+        return ("AND ((ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')) "
+                f"OR (ls.role = 'live' AND lp.closed_at < NOW() - INTERVAL '{LIVE_SETTLE_MARGIN}'))")
+    return "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+
+
 def _load_target_positions(db, args):
     """Closed positions in the cohort that have >= 1 linked fill (so account/instrument
     are derivable) but may be missing a leg."""
     from sqlalchemy import text
 
-    role_clause = "" if args.all else "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+    role_clause = _cohort_role_clause(args)
     sid_clause = "AND lp.live_strategy_id = :sid" if args.strategy_id is not None else ""
     limit_clause = " LIMIT :limit" if args.limit is not None else ""
 
@@ -275,13 +341,30 @@ def _linked_fills(db, pos_id):
 
 
 def _candidate_fills(db, account, instrument, win_start, win_end):
-    """UNMATCHED fills for the same account+instrument inside the window."""
+    """UNMATCHED, REAL-LEG fills for the same account+instrument inside the window.
+
+    Provenance gate (#546, Forge CRITICAL): the candidate pool is restricted to
+    `classification = 'matched_order'` — the class the live reconciler assigns to a genuine
+    unlinked opposite leg (see module docstring). Funded (role='live') accounts ALSO carry
+    same-account unmatched fills classified `possibly_external` / `orphan` / `mirror` /
+    `pre_session_test` / `partial_fill` (matched_position_id left NULL); the side+time+quantity
+    assembly is NOT a provenance gate, so without this filter an external/manual fill that
+    happened to be opposite-side, same contract count, within MAX_LEG_DELTA_SECS of a leg's
+    expected time would be relabeled `matched_position_backfill` and bound to the position —
+    fabricating a round-trip price and a false execution_verified verdict, and feeding a
+    fabricated round-trip to the PMC metals realized-P&L cross-check (defeating the exact
+    #473-class phantom-P&L guard this work exists to serve). Bench sim accounts rarely carry
+    external fills, which is why the bench-only default never hit this; the funded extension
+    does. Tightening to matched_order is strictly safer for bench too (it never links a real
+    leg that wasn't matched_order — verified against prod: every legit candidate is
+    matched_order; the only excluded rows are pre_session_test / possibly_external)."""
     from sqlalchemy import text
     return db.execute(
         text(
             "SELECT id, side, price, quantity, nt_time "
             "FROM nt_executions "
             "WHERE matched_position_id IS NULL "
+            "AND classification = 'matched_order' "
             "AND LOWER(account) = LOWER(:account) "
             "AND instrument = :instrument "
             "AND nt_time BETWEEN :ws AND :we "
@@ -443,7 +526,9 @@ def verify_linkage(db, args) -> bool:
 def _parse_args(argv=None):
     p = argparse.ArgumentParser(description="Link unmatched opposite-leg fills to closed round-trip positions (#505).")
     p.add_argument("--apply", action="store_true", help="write links (default: dry-run, no writes)")
-    p.add_argument("--all", action="store_true", help="widen cohort beyond role='bench' pending/verifying")
+    p.add_argument("--all", action="store_true", help="widen cohort to every role/status (incl. 'test')")
+    p.add_argument("--live", action="store_true",
+                   help="ADD all role='live' seats to the bench cohort (#546 — funded metals cross-check coverage)")
     p.add_argument("--strategy-id", type=int, default=None)
     p.add_argument("--limit", type=int, default=None)
     return p.parse_args(argv)
@@ -459,8 +544,8 @@ def main(argv=None):
 
     from src.database.connection import get_db
 
-    print("link_roundtrip_fills: round-trip fill linker (#505)")
-    print(f"apply={args.apply} all={args.all} strategy_id={args.strategy_id} limit={args.limit}")
+    print("link_roundtrip_fills: round-trip fill linker (#505, +live #546)")
+    print(f"apply={args.apply} all={args.all} live={args.live} strategy_id={args.strategy_id} limit={args.limit}")
 
     with get_db() as db:
         result = run(db, args)

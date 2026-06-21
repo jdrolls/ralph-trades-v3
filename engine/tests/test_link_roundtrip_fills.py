@@ -304,11 +304,61 @@ class _Res:
 
 
 class _Args:
-    def __init__(self, apply=False, all=False, strategy_id=None, limit=None):
+    def __init__(self, apply=False, all=False, live=False, strategy_id=None, limit=None):
         self.apply = apply
         self.all = all
+        self.live = live
         self.strategy_id = strategy_id
         self.limit = limit
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #546 — cohort role/status clause (pure, no DB). The live-seat extension.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_cohort_default_is_bench_pending_verifying():
+    # Bare-script default UNCHANGED — backward-compatible (ISC-A1 no-regression).
+    assert lk._cohort_role_clause(_Args()) == (
+        "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
+    )
+
+
+def test_cohort_all_is_unrestricted():
+    assert lk._cohort_role_clause(_Args(all=True)) == ""
+
+
+def test_cohort_live_adds_live_keeps_bench_excludes_test():
+    c = lk._cohort_role_clause(_Args(live=True))
+    # bench arm preserved verbatim (so the live extension never narrows bench coverage)
+    assert "ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')" in c
+    # live arm added with NO execution_status restriction (live seats are
+    # pending/grandfathered/execution_verified, not pending/verifying)
+    assert "ls.role = 'live'" in c
+    live_arm = c.split("ls.role = 'live'")[1]
+    assert "execution_status" not in live_arm
+    # 'test' role is NEVER pulled in by --live (only --all is unrestricted)
+    assert "'test'" not in c
+    # Forge CRITICAL-2: the live arm carries a closed_at settle margin so the linker stays off
+    # fills the live executor's reconciler/nt_recovery may still be writing (funded, overnight).
+    assert "lp.closed_at < NOW() - INTERVAL" in live_arm
+    assert lk.LIVE_SETTLE_MARGIN in live_arm
+    # The settle margin gates the LIVE arm only — bench keeps its no-margin behavior.
+    assert "lp.closed_at" not in c.split("ls.role = 'live'")[0]
+
+
+def test_cohort_live_arm_parenthesized_for_precedence():
+    # Forge / pr-test LOW: the bench-AND-status / live-AND-margin groups must each be wrapped so
+    # AND/OR precedence binds the status to bench and the margin to live, not across the OR.
+    c = lk._cohort_role_clause(_Args(live=True))
+    assert c == (
+        "AND ((ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')) "
+        f"OR (ls.role = 'live' AND lp.closed_at < NOW() - INTERVAL '{lk.LIVE_SETTLE_MARGIN}'))"
+    )
+
+
+def test_cohort_all_overrides_live():
+    # --all is the widest; it dominates --live (returns the unrestricted clause).
+    assert lk._cohort_role_clause(_Args(all=True, live=True)) == ""
 
 
 class _FakeDB:
@@ -338,11 +388,18 @@ class _FakeDB:
             return _Res(rows=self._linked_for(p["pid"]))
         if "matched_position_id IS NULL" in sql and sql.startswith("SELECT"):  # _candidate_fills
             ws, we = p["ws"], p["we"]
+            # #546 provenance gate: model the `classification = 'matched_order'` filter when the
+            # real SQL carries it. A candidate with no explicit classification defaults to
+            # 'matched_order' (so the pre-#546 tests, whose candidates are all legit legs, still
+            # pass); a candidate tagged e.g. 'possibly_external' is excluded exactly as prod would.
+            require_matched_order = "classification = 'matched_order'" in sql
             rows = [c for c in self.candidates
                     if c.get("_matched") is None
                     and str(c["account"]).lower() == str(p["account"]).lower()
                     and c["instrument"] == p["instrument"]
-                    and ws <= c["nt_time"] <= we]
+                    and ws <= c["nt_time"] <= we
+                    and (not require_matched_order
+                         or str(c.get("classification", "matched_order")) == "matched_order")]
             return _Res(rows=rows)
         if sql.startswith("UPDATE nt_executions"):               # _link_fill (scoped, guarded)
             self.update_calls += 1
@@ -402,6 +459,36 @@ def test_run_dry_run_does_not_commit_or_update():
     assert res["applied_links"] == 0
     assert db.committed is False
     assert cand["_matched"] is None         # nothing written in dry-run
+
+
+def test_run_skips_non_matched_order_contaminant_fill():
+    # Forge CRITICAL-1: a funded-account external fill (classification='possibly_external') that
+    # is opposite-side, same qty, in-window must NOT be linked — _candidate_fills excludes it via
+    # the classification='matched_order' provenance gate, so the position stays single-leg (DEFER)
+    # rather than getting a fabricated round-trip price. The ONLY difference from
+    # test_run_apply_commits_and_links is the candidate's classification.
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X",
+                instrument="MNQ", classification="possibly_external")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 0          # external fill never bound as a leg
+    assert res["skipped_no_candidate"] == 1   # position correctly DEFERs (no eligible candidate)
+    assert cand["_matched"] is None           # the contaminant is left untouched
+
+
+def test_run_links_matched_order_fill_with_explicit_classification():
+    # Companion to the above: the SAME shape but classification='matched_order' (the real leg)
+    # IS linked — proves the gate accepts legit legs, not just that it rejects contaminants.
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X",
+                instrument="MNQ", classification="matched_order")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 1
+    assert cand["_matched"] == 10
 
 
 def test_run_apply_commits_and_links():
