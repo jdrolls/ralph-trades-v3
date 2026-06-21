@@ -35,9 +35,17 @@ if [ ! -e /sys/fs/cgroup/cgroup.controllers ]; then
   echo "✗ /sys/fs/cgroup/cgroup.controllers absent — host is not cgroup-v2 unified. Aborting." >&2
   exit 1
 fi
+# What makes system.slice and user.slice ARBITRATE by cpu.weight at the root is `cpu` in the ROOT
+# subtree_control (authoritative); each slice's own cgroup.controllers should then also list it.
+# Check both (Forge #742 MED). The post-apply live cpu.weight read below is the final proof.
+if ! grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+  echo "✗ root /sys/fs/cgroup/cgroup.subtree_control lacks 'cpu' — sibling slice CPUWeight is inert." >&2
+  echo "  Enable it (echo '+cpu' > /sys/fs/cgroup/cgroup.subtree_control) before relying on this. Aborting." >&2
+  exit 1
+fi
 if ! grep -qw cpu /sys/fs/cgroup/system.slice/cgroup.controllers 2>/dev/null \
    || ! grep -qw cpu /sys/fs/cgroup/user.slice/cgroup.controllers 2>/dev/null; then
-  echo "✗ cpu controller NOT delegated to system.slice and/or user.slice — slice CPUWeight would" >&2
+  echo "✗ cpu controller NOT available in system.slice and/or user.slice — slice CPUWeight would" >&2
   echo "  be inert. Check the parent cgroup.subtree_control. Aborting (do not install a no-op)." >&2
   exit 1
 fi

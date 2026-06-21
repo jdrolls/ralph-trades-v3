@@ -49,10 +49,13 @@ Two drop-ins set the boundary ratio to **system.slice : user.slice = 100 : 10**:
   the high side so the ratio can't drift if the distro default changes — otherwise a no-op).
 - `scripts/systemd/user.slice.d/50-ralph-cpu-isolation.conf` → `CPUWeight=10` (the engine side).
 
-Under **full** CPU contention system.slice gets `100/110 ≈ 91%`; otherwise idle capacity is
-donated back to the engine (proportional weights bite **only** under contention → zero cost when
-ralph-live is quiet). Tune via the `user.slice` number (→100 = more engine share; →1 = stronger
-executor priority).
+Under **full** CPU contention, *among the contending sibling slices at the root boundary*,
+system.slice gets `100/(100+10) ≈ 91%` of the contended CPU (other active top-level slices such as
+`init.scope`, and demand from other members inside `system.slice`, affect the absolute share that
+`ralph-live` alone sees — this is a strong relative priority, not a hard per-service guarantee).
+Otherwise idle capacity is donated back to the engine (proportional weights bite **only** under
+contention → zero cost when ralph-live is quiet). Tune via the `user.slice` number (→100 = more
+engine share; →1 = stronger executor priority).
 
 ## Apply / verify / revert (root on dora)
 
@@ -60,8 +63,10 @@ executor priority).
 # Apply (persistent; idempotent; no service restart; validates live cpu.weight = 10/100):
 ssh -t dora "sudo bash ~/live/ralph-trades-v3/scripts/apply-cpu-isolation.sh"
 
-# Verify the #681 acceptance (spawn synthetic full load, restart ralph-live, assert >=1 core):
-ssh dora "bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+# Verify the #681 acceptance (DESTRUCTIVE: pegs all cores + restarts the executor — run in a
+# maintenance window with market closed; refuses to run without the opt-in flag, and hard-blocks
+# if there are open live positions unless ALLOW_OPEN_POSITIONS=1):
+ssh dora "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
 
 # Revert:
 ssh -t dora "sudo rm /etc/systemd/system/{user,system}.slice.d/50-ralph-cpu-isolation.conf && sudo systemctl daemon-reload"

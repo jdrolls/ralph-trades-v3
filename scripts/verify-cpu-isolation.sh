@@ -2,13 +2,23 @@
 # verify-cpu-isolation.sh — #681 acceptance harness: prove ralph-live holds >=1 core while a
 # synthetic full discovery-style load pegs user.slice. Run ON dora.
 #
-#   ssh dora "bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
-#   ssh dora "HOGS=32 THRESHOLD=0.90 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+#   ssh dora "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+#   ssh dora "ALLOW_PROD_STRESS=1 HOGS=32 THRESHOLD=0.90 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
 #
-# It spawns HOGS busy-loops as the invoking user (→ user.slice, the throttled side), restarts
+# It spawns HOGS busy-loops as the invoking user (→ user.slice, the throttled side), RESTARTS
 # ralph-live (passwordless via the dora sudoers rule), samples ralph-live's cgroup CPU during
 # warmup, and asserts its PEAK interval reaches THRESHOLD cores. The hogs are ALWAYS reaped on
 # exit (trap), even on Ctrl-C / error. Read-only except the ralph-live restart + the hogs.
+#
+# ⚠️ THIS IS A DESTRUCTIVE STRESS TEST ON A MONEY HOST. It pegs every core AND restarts the live
+# executor (interrupting signal generation / IBKR subscriptions / position reconciliation for the
+# warmup window). It therefore REFUSES TO RUN by default and requires opt-in (Forge review #742):
+#   * ALLOW_PROD_STRESS=1     — REQUIRED. Acknowledge the synthetic peg + executor restart.
+#   * Open live positions     — HARD-BLOCKED (restarting the executor with an open position is the
+#                               gotcha-#83 orphan-monitoring risk) unless ALLOW_OPEN_POSITIONS=1.
+#   * SKIP_DB_CHECK=1         — skip the psql open-position probe (used by the stub-harness only).
+# Run it in a MAINTENANCE WINDOW (market closed) — futures trade ~24/5, so there is no safe
+# auto-detected window; the operator owns that judgment via the opt-in flag.
 #
 # Interpreting the result: ralph-live's warmup is partly I/O-bound (serial bar loads), so its
 # per-interval CPU is bursty — the meaningful metric is the PEAK (does it get a full core WHEN it
@@ -24,6 +34,9 @@ THRESHOLD="${THRESHOLD:-0.90}"        # cores the warmup peak must reach to PASS
 LIVE_CG="${LIVE_CG:-/sys/fs/cgroup/system.slice/ralph-live.service/cpu.stat}"  # overridable for the stub-harness
 USER_W="${USER_W:-/sys/fs/cgroup/user.slice/cpu.weight}"
 SYS_W="${SYS_W:-/sys/fs/cgroup/system.slice/cpu.weight}"
+ALLOW_PROD_STRESS="${ALLOW_PROD_STRESS:-0}"
+ALLOW_OPEN_POSITIONS="${ALLOW_OPEN_POSITIONS:-0}"
+SKIP_DB_CHECK="${SKIP_DB_CHECK:-0}"
 HOG_LABEL="ralph-cpuiso-hog-$$"
 HOG_PIDS=()
 
@@ -32,6 +45,28 @@ trap cleanup EXIT INT TERM
 
 command -v systemctl >/dev/null || { echo "✗ no systemctl — run this ON dora, not the Mac." >&2; exit 1; }
 [ -e "$LIVE_CG" ] || { echo "✗ $LIVE_CG absent — is ralph-live running / cgroup-v2 active?" >&2; exit 1; }
+
+# --- Safety gate (Forge #742 CRITICAL/HIGH): destructive stress on a money host needs opt-in. ---
+if [ "$ALLOW_PROD_STRESS" != "1" ]; then
+  echo "✗ REFUSING TO RUN — this pegs every core AND restarts the live executor on a money host." >&2
+  echo "  Re-run in a maintenance window (market closed) with ALLOW_PROD_STRESS=1 to acknowledge." >&2
+  exit 1
+fi
+if [ "$SKIP_DB_CHECK" != "1" ] && command -v psql >/dev/null; then
+  OPEN="$(PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -tAc \
+          'SELECT COUNT(*) FROM live_positions WHERE closed_at IS NULL' 2>/dev/null || echo ERR)"
+  if [ "$OPEN" = "ERR" ]; then
+    echo "✗ could not query open positions (psql failed) — refusing to restart the executor blind." >&2
+    echo "  Set SKIP_DB_CHECK=1 only if you have confirmed no open positions another way." >&2
+    exit 1
+  fi
+  if [ "$OPEN" != "0" ] && [ "$ALLOW_OPEN_POSITIONS" != "1" ]; then
+    echo "✗ $OPEN OPEN live position(s) — restarting the executor risks orphaned monitoring (gotcha #83)." >&2
+    echo "  Close them or set ALLOW_OPEN_POSITIONS=1 to override (only if you understand the risk)." >&2
+    exit 1
+  fi
+  echo "  open-position check: ${OPEN} open (proceeding)"
+fi
 
 echo "=== #681 CPU-isolation acceptance harness ==="
 echo "  user.slice cpu.weight = $(cat "$USER_W" 2>/dev/null || echo NA)  (10 = drop-ins applied, 100 = default)"
@@ -50,15 +85,26 @@ echo "  restarting ralph-live under load..."
 sudo systemctl restart ralph-live
 sleep 3
 
-read_usec() { awk '/^usage_usec/{print $2}' "$LIVE_CG" 2>/dev/null || echo 0; }
+# Re-check the cgroup exists post-restart (its path is recreated on restart). Without this, a slow
+# restart leaves read_usec reading a missing file → a false verdict (Forge #742 MED).
+for _ in 1 2 3 4 5; do [ -r "$LIVE_CG" ] && break; sleep 2; done
+[ -r "$LIVE_CG" ] || { echo "✗ $LIVE_CG not readable after restart — aborting (cannot measure)." >&2; exit 1; }
+
+# Fail loud on an unreadable/empty sample rather than echoing 0 (which would fabricate a delta).
+read_usec() {
+  local v; v="$(awk '/^usage_usec/{print $2}' "$LIVE_CG" 2>/dev/null)"
+  [ -n "$v" ] || { echo "✗ cpu.stat unreadable mid-run ($LIVE_CG) — aborting." >&2; exit 1; }
+  echo "$v"
+}
 prev="$(read_usec)"; peak="0.00"
 for i in $(seq 1 "$INTERVALS"); do
   sleep "$STEP"
   cur="$(read_usec)"
-  cores="$(awk -v a="$prev" -v b="$cur" -v s="$STEP" 'BEGIN{printf "%.2f",(b-a)/s/1000000}')"
+  # Guard against a non-monotonic reading (cgroup recreated mid-run) → clamp negative to 0.
+  cores="$(awk -v a="$prev" -v b="$cur" -v s="$STEP" 'BEGIN{d=(b-a)/s/1000000; if(d<0)d=0; printf "%.2f",d}')"
   gw="$(ps -eo %cpu,comm | awk '$2=="java"{print $1; exit}')"
   echo "    interval $i (${STEP}s): ralph-live=${cores} cores | load1=$(awk '{print $1}' /proc/loadavg) | java-feed=${gw:-NA}%"
-  awk -v c="$cores" -v p="$peak" 'BEGIN{exit !(c>p)}' && peak="$cores"
+  if awk -v c="$cores" -v p="$peak" 'BEGIN{exit !(c>p)}'; then peak="$cores"; fi
   prev="$cur"
 done
 
