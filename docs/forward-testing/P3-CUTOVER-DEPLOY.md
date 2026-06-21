@@ -56,7 +56,7 @@ Regression tests (stub-harness, run anywhere with bash): `scripts/test_edge_vali
 
 ## Cutover steps (deliberate; market closed)
 
-1. **Deploy code** (git-only, per the pinned-hub rule): merge → `ssh dora 'cd ~/live/ralph-trades-v3 && git pull'` (or the `git archive | tar -x` pattern if dora's tree is dirty).
+1. **Deploy code** (git-only, #743): merge to `main` → `ssh dora 'cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main'`. dora's tree is kept clean on `origin/main`, so the pull fast-forwards cleanly; if it ever refuses, dora carries un-gitted state — salvage it to a branch + PR rather than reaching for an rsync/`git archive` workaround.
 2. **Restart the executor** at a flat-book window: `ssh dora 'sudo systemctl restart ralph-live'`. On reload it applies the new predicate. **Verify all 7 grandfathered seats still load** (`journalctl -u ralph-live` → `follower_accounts_loaded` for each SimCT-* leader). If a grandfathered seat is missing, STOP and investigate before flipping the flag.
 3. **Flip the DB invariant** (the backstop): 
    `ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"UPDATE ft_pipeline_config SET invariant_enforced=true, grandfather_cutover_at=now(), notes='P5 cutover #488' WHERE id=true\""`. 
