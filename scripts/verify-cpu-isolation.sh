@@ -52,7 +52,16 @@ if [ "$ALLOW_PROD_STRESS" != "1" ]; then
   echo "  Re-run in a maintenance window (market closed) with ALLOW_PROD_STRESS=1 to acknowledge." >&2
   exit 1
 fi
-if [ "$SKIP_DB_CHECK" != "1" ] && command -v psql >/dev/null; then
+if [ "$SKIP_DB_CHECK" != "1" ]; then
+  # FAIL-CLOSED on missing psql (Forge #742 re-verify CRITICAL): the documented invocation is
+  # non-interactive `ssh dora "..."`, and repo gotcha #7 documents tools dropping off the
+  # non-interactive SSH PATH. A `&& command -v psql` short-circuit would SKIP the open-position
+  # block when psql is absent and still peg cores + restart the executor — a side door. So a
+  # missing psql is a hard refusal, sharing the psql-ERR fail-closed path.
+  command -v psql >/dev/null || {
+    echo "✗ psql not on PATH — cannot verify open positions before restarting the executor." >&2
+    echo "  Set SKIP_DB_CHECK=1 ONLY if you have confirmed no open positions another way." >&2
+    exit 1; }
   OPEN="$(PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -tAc \
           'SELECT COUNT(*) FROM live_positions WHERE closed_at IS NULL' 2>/dev/null || echo ERR)"
   if [ "$OPEN" = "ERR" ]; then
