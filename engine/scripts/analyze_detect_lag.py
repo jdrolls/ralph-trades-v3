@@ -89,6 +89,9 @@ def parse_lines(lines: list[str]) -> tuple[list[LagRecord], int]:
         except ValueError:
             malformed += 1
             continue
+        if not math.isfinite(lag) or lag < 0:
+            malformed += 1   # inf/nan/negative would poison the distribution — reject it
+            continue
         db_poll = kv.get("db_poll_count")
         records.append(LagRecord(
             detect_lag_s=lag,

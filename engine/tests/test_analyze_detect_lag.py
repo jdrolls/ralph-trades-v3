@@ -63,6 +63,16 @@ def test_parse_order_format_when_present():
     assert recs[0].order_format == "atomic"
 
 
+def test_parse_rejects_non_finite_and_negative():
+    """inf/nan/negative detect_lag_s would poison the distribution — count malformed, skip."""
+    recs, malformed = A.parse_lines([
+        _jline("inf", method="db"), _jline("nan", method="db"),
+        _jline("-1.5", method="db"), _jline(1.0, method="db"),  # only this one is valid
+    ])
+    assert len(recs) == 1 and recs[0].detect_lag_s == pytest.approx(1.0)
+    assert malformed == 3
+
+
 # ── distribution math ───────────────────────────────────────────────────────────────────────
 def test_pctile_and_distribution():
     assert A._pctile([], 0.5) is None
@@ -172,3 +182,24 @@ def test_main_json_output(tmp_path, capsys):
     assert A.main([str(f), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["total_samples"] == 3 and payload["overall"]["n"] == 3
+
+
+def test_main_reads_stdin(monkeypatch, capsys):
+    import io
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n".join(
+        _jline(x, method="db") for x in (0.5, 0.6, 0.7)) + "\n"))
+    assert A.main([]) == 0
+    assert "Total samples : 3" in capsys.readouterr().out
+
+
+def test_compare_excludes_dominant_unspecified_group():
+    """A large 'unspecified' (older no-method) group must not be treated as a comparison
+    group for detect_method — the A/B is between the real db/ct_rest groups."""
+    recs = A.parse_lines(
+        [_jline(9.9) for _ in range(50)]                      # 50 old lines, no detect_method
+        + [_jline(0.8, method="db") for _ in range(10)]
+        + [_jline(3.5, method="ct_rest") for _ in range(10)]
+    )[0]
+    res = A.compare(recs, "detect_method", material_threshold=0.25)
+    assert res["gate"] is False
+    assert {res["group_a"], res["group_b"]} == {"db", "ct_rest"}
