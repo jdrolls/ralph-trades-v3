@@ -25,7 +25,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, date, timedelta
 from functools import partial
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 # Eastern Time — the frame the live executor's SessionConfig gate operates in, and the
@@ -33,6 +33,9 @@ from zoneinfo import ZoneInfo
 # yields naive-UTC EntryTimes, so the #590 session filter localizes UTC -> ET before
 # applying the seat's live session window. Module-level so tests can pin it.
 ET = ZoneInfo("America/New_York")
+
+if TYPE_CHECKING:
+    from src.learning.signal_cache import SignalCache
 
 # Worker-pool start method = "fork" by design: the parent pre-loads each
 # instrument's 1m bars ONCE into DataLoader._global_cache (a class-level dict)
@@ -1322,7 +1325,114 @@ def _entry_in_live_session(entry_time, session) -> bool:
         return True
 
 
-def compute_seat_verdict(seat, args, slippage_eta) -> dict:
+class _ExecutionVerifyBacktestCache:
+    """Process-local result cache for the execution_verify fill model.
+
+    This intentionally caches ev.run_full_backtest(...) results, not raw signals,
+    because execution_verify cannot reach inside edge_validate.run_full_backtest
+    without changing edge_validate.py. The cache is valid only for the fill guard
+    captured at construction: execution_verify computes one slippage_eta per run
+    and calls edge_validate with conservative_tp_fill=False and tod_slippage=False.
+    Seat windowing, session filtering, pairing, and verdict logic remain downstream.
+    """
+
+    def __init__(
+        self,
+        signal_cache: "SignalCache",
+        slippage_eta: float,
+        conservative_tp_fill: bool = False,
+        tod_slippage: bool = False,
+    ) -> None:
+        self._signal_cache = signal_cache
+        self._fill_guard = (float(slippage_eta), bool(conservative_tp_fill), bool(tod_slippage))
+
+    def run_full_backtest(self, ev, strategy_type_id: str, instrument_id: str, params: dict, slippage_eta: float) -> dict:
+        fill_guard = (float(slippage_eta), False, False)
+        if fill_guard != self._fill_guard:
+            raise ValueError("execution_verify signal cache fill guard changed within run")
+
+        bars_fingerprint, base_tf, params_copy = _execution_verify_cache_fingerprint(
+            strategy_type_id, instrument_id, params
+        )
+        return self._signal_cache.get_or_compute(
+            strategy_type_id=strategy_type_id,
+            instrument_id=instrument_id,
+            params=params_copy,
+            base_timeframe=base_tf,
+            bars_fingerprint=bars_fingerprint,
+            compute_fn=lambda: ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta),
+        )
+
+
+def _new_execution_verify_backtest_cache(slippage_eta: float) -> _ExecutionVerifyBacktestCache:
+    from src.learning.signal_cache import SignalCache
+
+    return _ExecutionVerifyBacktestCache(SignalCache(), slippage_eta)
+
+
+def _execution_verify_cache_fingerprint(strategy_type_id: str, instrument_id: str, params: dict) -> tuple[str, str, dict]:
+    import pandas as pd  # type: ignore
+    from src.data.loader import DataLoader  # type: ignore
+    from src.strategies import get_strategy  # type: ignore
+    from src.learning.signal_cache import compute_bars_fingerprint
+
+    symbol = instrument_id.split(".")[0]
+    strategy = get_strategy(strategy_type_id)
+    loader = DataLoader()
+    params_copy = dict(params or {})
+    params_copy.pop("contract_size", None)
+    base_tf = params_copy.get("base_timeframe", "1m")
+    is_mtf = hasattr(strategy, "required_timeframes") and len(strategy.required_timeframes) > 1
+
+    if is_mtf or base_tf != "1m":
+        tfs = list(set((strategy.required_timeframes if is_mtf else [base_tf]) + ["1m"]))
+        data = loader.get_multi_timeframe_data(symbol, tfs)
+        df_1m = data.get("1m", pd.DataFrame())
+    else:
+        df_1m = loader.get_data(symbol)
+
+    if df_1m is None or df_1m.empty:
+        raise ValueError(f"No data for {symbol}")
+
+    return (
+        compute_bars_fingerprint(
+            instrument_id=instrument_id,
+            row_count=len(df_1m),
+            last_bar_timestamp=df_1m.index[-1],
+        ),
+        base_tf,
+        params_copy,
+    )
+
+
+def _group_seats_by_winner_preserving_order(seats: list[dict]) -> list[tuple[list[int], list[dict]]]:
+    groups: list[tuple[list[int], list[dict]]] = []
+    by_winner: dict[object, int] = {}
+    for idx, seat in enumerate(seats):
+        winner_id = _row_get(seat, "winner_id")
+        key = ("winner", winner_id) if winner_id is not None else ("seat", idx)
+        group_idx = by_winner.get(key)
+        if group_idx is None:
+            by_winner[key] = len(groups)
+            groups.append(([idx], [seat]))
+        else:
+            groups[group_idx][0].append(idx)
+            groups[group_idx][1].append(seat)
+    return groups
+
+
+def _compute_seat_verdict_group(seats: list[dict], args, slippage_eta) -> list[dict]:
+    backtest_cache = _new_execution_verify_backtest_cache(slippage_eta)
+    results = []
+    for seat in seats:
+        try:
+            results.append(compute_seat_verdict(seat, args, slippage_eta, backtest_cache=backtest_cache))
+        except Exception as e:
+            results.append(_seat_error_defer(seat, e))
+    return results
+
+
+def compute_seat_verdict(seat, args, slippage_eta, backtest_cache=None) -> dict:
     sid = _row_get(seat, "id")
     current_status = _row_get(seat, "execution_status")
     strategy_type_id = _row_get(seat, "strategy_type_id")
@@ -1368,7 +1478,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             )
 
         ev = _import_edge_validate()
-        bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
+        if backtest_cache is None:
+            bt = ev.run_full_backtest(strategy_type_id, instrument_id, params, slippage_eta)
+        else:
+            bt = backtest_cache.run_full_backtest(ev, strategy_type_id, instrument_id, params, slippage_eta)
         if bt is None or bt.get("error"):
             return _defer_result_dict(seat, f"defer: backtest error: {bt.get('error') if bt else 'unknown'}", True)
 
@@ -1817,30 +1930,61 @@ def _compute_all_seat_verdicts_with_executor(
     break is observed and ``broke_out`` is provided, ``True`` is appended to it so ``main()``
     can null the (dead) executor and route subsequent chunks down the clean serial path —
     one "degraded to serial" signal, no per-chunk re-warn (#614 fix 1)."""
+    from src.config import get_settings
+
+    use_cache = bool(get_settings().ralph_ft_signal_cache)
     results: list = [None] * len(seats)
-    compute_one = partial(compute_seat_verdict, args=args, slippage_eta=slippage_eta)
     pool_broke = False
-    try:
-        fut_to_idx = {}
-        for i, seat in enumerate(seats):
-            try:
-                fut_to_idx[executor.submit(compute_one, seat)] = i
-            except BrokenProcessPool:
-                pool_broke = True
-                break
-            except Exception as e:
-                results[i] = _seat_error_defer(seat, f"worker: {e}")
-        for fut in as_completed(fut_to_idx):
-            i = fut_to_idx[fut]
-            try:
-                results[i] = fut.result()
-            except BrokenProcessPool:
-                pool_broke = True
-                break
-            except Exception as e:
-                results[i] = _seat_error_defer(seats[i], f"worker: {e}")
-    except BrokenProcessPool:
-        pool_broke = True
+    if use_cache:
+        compute_group = partial(_compute_seat_verdict_group, args=args, slippage_eta=slippage_eta)
+        try:
+            fut_to_group = {}
+            for indices, group_seats in _group_seats_by_winner_preserving_order(seats):
+                try:
+                    fut_to_group[executor.submit(compute_group, group_seats)] = indices
+                except BrokenProcessPool:
+                    pool_broke = True
+                    break
+                except Exception as e:
+                    for i in indices:
+                        results[i] = _seat_error_defer(seats[i], f"worker: {e}")
+            for fut in as_completed(fut_to_group):
+                indices = fut_to_group[fut]
+                try:
+                    group_results = fut.result()
+                    for i, result in zip(indices, group_results):
+                        results[i] = result
+                except BrokenProcessPool:
+                    pool_broke = True
+                    break
+                except Exception as e:
+                    for i in indices:
+                        results[i] = _seat_error_defer(seats[i], f"worker: {e}")
+        except BrokenProcessPool:
+            pool_broke = True
+    else:
+        compute_one = partial(compute_seat_verdict, args=args, slippage_eta=slippage_eta)
+        try:
+            fut_to_idx = {}
+            for i, seat in enumerate(seats):
+                try:
+                    fut_to_idx[executor.submit(compute_one, seat)] = i
+                except BrokenProcessPool:
+                    pool_broke = True
+                    break
+                except Exception as e:
+                    results[i] = _seat_error_defer(seat, f"worker: {e}")
+            for fut in as_completed(fut_to_idx):
+                i = fut_to_idx[fut]
+                try:
+                    results[i] = fut.result()
+                except BrokenProcessPool:
+                    pool_broke = True
+                    break
+                except Exception as e:
+                    results[i] = _seat_error_defer(seats[i], f"worker: {e}")
+        except BrokenProcessPool:
+            pool_broke = True
 
     # Fail-closed (#618): keep completed pool results; error-defer every unfilled slot.
     # NEVER inline-recompute a gap seat — a deterministic worker-killing input would
@@ -1861,14 +2005,27 @@ def _compute_all_seat_verdicts_with_executor(
 
 def compute_all_seat_verdicts(seats: list[dict], args, slippage_eta, workers: int) -> list[dict]:
     """Compute seat verdicts in INPUT ORDER, optionally across worker processes."""
+    from src.config import get_settings
+
+    use_cache = bool(get_settings().ralph_ft_signal_cache)
     if workers <= 1:
-        results = []
-        for seat in seats:
-            try:
-                results.append(compute_seat_verdict(seat, args, slippage_eta))
-            except Exception as e:
-                results.append(_seat_error_defer(seat, e))
-        return results
+        if use_cache:
+            backtest_cache = _new_execution_verify_backtest_cache(slippage_eta)
+            results = []
+            for seat in seats:
+                try:
+                    results.append(compute_seat_verdict(seat, args, slippage_eta, backtest_cache=backtest_cache))
+                except Exception as e:
+                    results.append(_seat_error_defer(seat, e))
+            return results
+        else:
+            results = []
+            for seat in seats:
+                try:
+                    results.append(compute_seat_verdict(seat, args, slippage_eta))
+                except Exception as e:
+                    results.append(_seat_error_defer(seat, e))
+            return results
 
     eff = max(1, min(workers, os.cpu_count() or 1))
     mp_ctx = multiprocessing.get_context(_MP_START_METHOD)

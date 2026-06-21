@@ -44,7 +44,7 @@ from concurrent.futures.process import BrokenProcessPool
 _MP_START_METHOD = "fork"
 from datetime import datetime, timedelta, date
 from functools import partial
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 
@@ -58,6 +58,9 @@ from src.strategies import get_strategy
 from src.backtest.vectorized import VectorizedBacktester
 from src.core.apex import ApexPhaseSimulator
 from src.live.session import get_session_config
+
+if TYPE_CHECKING:
+    from src.learning.signal_cache import SignalCache
 
 # Telegram
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -175,6 +178,7 @@ def run_backtest_on_window(
     params: dict,
     data_start: Optional[datetime] = None,
     data_end: Optional[datetime] = None,
+    signal_cache: "SignalCache | None" = None,
 ) -> dict:
     """Run a backtest within an optional date window.
 
@@ -245,10 +249,30 @@ def run_backtest_on_window(
         return {"error": "No data in window"}
 
     # Generate signals
-    try:
-        signals = strategy.generate_signals(data_filtered, params_copy)
-    except Exception as e:
-        return {"error": f"Signal gen: {e}"}
+    if signal_cache is None:
+        try:
+            signals = strategy.generate_signals(data_filtered, params_copy)
+        except Exception as e:
+            return {"error": f"Signal gen: {e}"}
+    else:
+        try:
+            from src.learning.signal_cache import compute_bars_fingerprint
+
+            bars_fingerprint = compute_bars_fingerprint(
+                instrument_id=instrument_id,
+                row_count=len(df_1m_filtered),
+                last_bar_timestamp=df_1m_filtered.index[-1],
+            )
+            signals = signal_cache.get_or_compute(
+                strategy_type_id=strategy_type_id,
+                instrument_id=instrument_id,
+                params=params_copy,
+                base_timeframe=base_tf,
+                bars_fingerprint=bars_fingerprint,
+                compute_fn=lambda: strategy.generate_signals(data_filtered, params_copy),
+            )
+        except Exception as e:
+            return {"error": f"Signal gen: {e}"}
 
     # V5.1.4: Reindex signals to 1m if needed
     if len(signals) != len(df_1m_filtered):
@@ -316,6 +340,11 @@ def run_backtest_on_window(
 
 def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
     """Compute fresh/forward/recent scores for a single winner."""
+    from src.config import get_settings
+
+    use_cache = bool(get_settings().ralph_ft_signal_cache)
+    signal_cache = _new_signal_cache() if use_cache else None
+
     wid = str(winner["id"])
     stype = winner["strategy_type_id"]
     instrument = winner["instrument_id"]
@@ -335,7 +364,10 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
 
     try:
         # 1. FRESH — all available data
-        fresh = run_backtest_on_window(stype, instrument, params)
+        if use_cache:
+            fresh = run_backtest_on_window(stype, instrument, params, signal_cache=signal_cache)
+        else:
+            fresh = run_backtest_on_window(stype, instrument, params)
         if "error" in fresh:
             result["error"] = f"fresh: {fresh['error']}"
             return result
@@ -345,9 +377,14 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
         )
 
         # 2. FORWARD — from winner's discovery date forward (pure OOS)
-        forward = run_backtest_on_window(
-            stype, instrument, params, data_start=created_at
-        )
+        if use_cache:
+            forward = run_backtest_on_window(
+                stype, instrument, params, data_start=created_at, signal_cache=signal_cache
+            )
+        else:
+            forward = run_backtest_on_window(
+                stype, instrument, params, data_start=created_at
+            )
         forward_score = None
         if "error" not in forward:
             forward_score = compute_proxy_score(
@@ -356,9 +393,14 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
 
         # 3. RECENT — last 30 days
         recent_start = run_ts - timedelta(days=30)
-        recent = run_backtest_on_window(
-            stype, instrument, params, data_start=recent_start
-        )
+        if use_cache:
+            recent = run_backtest_on_window(
+                stype, instrument, params, data_start=recent_start, signal_cache=signal_cache
+            )
+        else:
+            recent = run_backtest_on_window(
+                stype, instrument, params, data_start=recent_start
+            )
         recent_score = None
         if "error" not in recent:
             recent_score = compute_proxy_score(
@@ -403,6 +445,12 @@ def compute_winner_scores(winner: dict, trigger: str, run_ts: datetime) -> dict:
     except Exception as e:
         result["error"] = str(e)
         return result
+
+
+def _new_signal_cache() -> "SignalCache":
+    from src.learning.signal_cache import SignalCache
+
+    return SignalCache()
 
 
 def persist_winner_scores(db, winner: dict, computed: dict) -> dict:

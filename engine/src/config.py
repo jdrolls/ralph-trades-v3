@@ -57,6 +57,10 @@ class Settings(BaseSettings):
     ralph_tiered_eval: bool = Field(
         default=True, description="Enable tiered evaluation"
     )
+    ralph_ft_signal_cache: bool = Field(
+        default=False,
+        description="Enable process-local deterministic signal cache for FT pipeline scorers",
+    )
     ralph_quick_filter_sharpe: float = Field(
         default=0.5, description="Quick filter Sharpe threshold"
     )
