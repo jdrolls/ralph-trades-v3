@@ -6,14 +6,32 @@ Conventions for working in this repo, especially when multiple agents are operat
 
 ---
 
-## The primary checkout is a pinned hub — never branch, edit, or deploy from it
+## git is the single deploy plane — keep the primary clean, work in worktrees
 
-The primary `~/live/ralph-trades-v3` checkout is a **Syncthing-mirrored deploy surface**: dora runs the files that live in this working tree. That makes it a deploy plane, not a workbench. Treat it as a **pinned hub**:
+**git is the only way code reaches dora (issue #743).** dora pulls production code from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) and **Syncthing is not in the ralph code path.** The canonical deploy is:
 
-- **Keep it clean and on `origin/main`.** The primary should sit on a clean, detached `origin/main` (or `main` at `origin/main`) with zero tracked-dirty files. All work happens in **worktrees off `origin/main`** — which `/FixIssue` already does (`git worktree add … origin/main -b <type>/<N>-<desc>`). Never branch, edit, or commit in the primary checkout itself.
-- **Deploy is git-only: merge to `main` → `git pull` on dora.** Never deploy by editing the primary working tree and letting Syncthing carry the uncommitted change to dora. That lands production code that is **not in git** — exactly how `backtest-faithful` mode ran untracked on dora for days (2026-06-03, #463) and how the primary silently drifted 27 commits behind with ~39 uncommitted files (2026-06-04, #443). If a change isn't committed and merged, it isn't deployed — it's drift.
+> **merge to `main` → `git pull --ff-only origin main` on dora → restart the affected services.**
 
-**Why this is enforced, not advisory:** the working tree reaching prod via Syncthing means an uncommitted edit IS a silent production change with no review, no history, and no rollback. The continuous deploy-parity check (`scripts/check-deploy-parity.sh`, run every 30 min via `check-deploy-parity-cron.sh`) now includes a **working-tree drift detector** (#464) that Telegram-alerts when the Mac primary is dirty/behind `origin/main` **or** when dora carries uncommitted production code — turning weeks-of-silent-drift into a same-day alert. Don't route around it; if it fires, the primary or dora has un-gitted state that needs salvaging to a branch + PR.
+The primary `~/live/ralph-trades-v3` checkout is therefore the deploy *source* and the parity baseline — not a workbench. Treat it as a pinned hub:
+
+- **Keep it clean and on `origin/main`.** The primary should sit on a clean `main` at `origin/main` with zero tracked-dirty files. All work happens in **worktrees off `origin/main`** — which `/FixIssue` already does (`git worktree add … origin/main -b <type>/<N>-<desc>`). Never branch, edit, or commit in the primary checkout itself; an uncommitted edit in the primary does **not** deploy (Syncthing no longer carries it), it just makes the primary drift off its baseline. If a change isn't committed and merged, it isn't deployed.
+- **Host-local files stay host-local.** `engine/data/` (self-generated parquets), `engine/state/*.json` (runtime), `.env`, and build artifacts are gitignored/untracked and never propagated — so `git pull` on dora stays perfectly clean.
+
+**Why keep it clean (enforced, not advisory):** the continuous deploy-parity check (`scripts/check-deploy-parity.sh`, run every 30 min via `check-deploy-parity-cron.sh`) asserts **git state** on both hosts — Mac primary and dora must each be 0 tracked-dirty AND `HEAD == origin/main` — and Telegram-alerts on drift (#464). With dora on real git, this git-state check is the **authoritative** parity signal: a matching HEAD on a clean tree guarantees matching content. Don't route around it; if it fires, the primary or dora has un-gitted state that needs salvaging to a branch + PR.
+
+> **History:** before #743, dora's working tree was Syncthing-mirrored, so an uncommitted edit WAS a silent, un-gitted production change — that is how `backtest-faithful` mode ran untracked on dora for days (2026-06-03, #463) and how the primary drifted 27 commits behind with ~39 uncommitted files (2026-06-04, #443). #743 removed Syncthing from the code path, closing that bypass class.
+
+---
+
+## Worktree location standard
+
+`/FixIssue` and agent worktrees live **outside the repo and outside `~/live`** — at `~/ralph-worktrees/<branch>` — so they never pollute the primary's `git status` or any sync surface:
+
+```bash
+git worktree add ~/ralph-worktrees/<N>-<desc> -b <type>/<N>-<desc> origin/main
+```
+
+Do **not** create worktrees inside the repo (`.claude/worktrees/…`) or as `~/live/ralph-trades-v3-<x>` siblings — both land under `~/live`, which is still Syncthing-mirrored to jarvis (backup) and would carry worktree churn into the sync mesh. Clean up finished worktrees with `git worktree remove <path>` (add `--force` if locked).
 
 ---
 

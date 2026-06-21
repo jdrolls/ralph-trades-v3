@@ -16,15 +16,18 @@ qualified form; from anywhere else it does not resolve — it is scoped to this 
 
 ## The one rule: deploy is git-only
 
-The primary `~/live/ralph-trades-v3` checkout is a **pinned hub**, not a workbench
-(issue #464). It is Syncthing-mirrored to the deploy surface. Deploy by moving git refs,
-never by rsyncing a dirty working tree:
+**git is the single deploy plane for dora (issue #743).** dora reaches production code ONLY
+through a committed git ref — it pulls from `git@github.com:jdrolls/ralph-trades-v3.git`
+(SSH) and **Syncthing is not in the ralph code path.** Deploy by moving git refs:
 
-> **merge to `main` → `git pull` on dora → restart services.**
+> **merge to `main` → `git pull --ff-only origin main` on dora → restart the affected services.**
 
-Never edit the primary working tree and let Syncthing carry uncommitted code to prod — that
-is how `backtest-faithful` ran untracked for days. The legacy `rsync ... dora:~/live/...`
-block in `CLAUDE.md` predates this rule; prefer git-only.
+Host-local files (`engine/data/`, `engine/state/*.json`, `.env`, build artifacts) are
+gitignored/untracked and never propagated, so `git pull` stays clean. The primary
+`~/live/ralph-trades-v3` checkout stays clean on `origin/main` — it is the deploy *source*
+you pull from and the parity baseline, so all work happens in worktrees off `origin/main`,
+never in the primary. (Historical: before #743, dora's working tree was Syncthing-mirrored,
+which let `backtest-faithful` reach prod untracked for days — that plane is now removed.)
 
 ---
 
@@ -35,7 +38,7 @@ block in `CLAUDE.md` predates this rule; prefer git-only.
 ```bash
 git -C ~/live/ralph-trades-v3 fetch origin main -q
 git -C ~/live/ralph-trades-v3 log origin/main --oneline -3
-# Primary must be clean and ON origin/main (pinned-hub invariant):
+# Primary must be clean and ON origin/main (it is the deploy source + parity baseline):
 git -C ~/live/ralph-trades-v3 status --short        # expect empty (modulo gitignored churn)
 git -C ~/live/ralph-trades-v3 rev-list --left-right --count origin/main...HEAD   # expect "0 0"
 ```
@@ -78,14 +81,15 @@ ssh dora "sudo systemctl restart ralph-live"
 ### 4. Verify the deploy actually landed
 
 ```bash
-# Confirm dora's HEAD == the commit you shipped:
-ssh dora "cd ~/live/ralph-trades-v3 && git log --oneline -1"
-# Grep for a symbol your change introduced (proves the new content is on disk, not just exit-0):
-ssh dora "grep -c '<new-symbol-from-your-change>' <deployed-path>"
+# AUTHORITATIVE: dora's HEAD == the commit you shipped, working tree clean:
+ssh dora "cd ~/live/ralph-trades-v3 && git log --oneline -1 && git status --short"
 ```
 
-A green `git pull` + a clean restart is necessary but **not sufficient** — confirm the new
-content is on disk and (for behavioural changes) that the running service reflects it.
+With dora on real git, `HEAD == origin/main` + a clean working tree **is** the proof the
+new content is on disk — git is content-addressed, so a matching HEAD guarantees matching
+files (no symbol-grep workaround needed; that was a relic of the frozen-git era). For a
+behavioural change, additionally confirm the **running service** reflects it — restart
+markers in the journal (`journalctl -u ralph-live -n 150`), or the live behaviour itself.
 
 ---
 
@@ -105,14 +109,15 @@ being wrong. Full doc: `docs/DEPLOYMENT_PARITY.md`.
 
 - ❌ `rsync ... ~/live/ralph-trades-v3/ dora:~/live/...` as the deploy mechanism — carries
   uncommitted/dirty state to prod and flattens directory layers. Git-only.
-- ❌ Editing the primary working tree and relying on Syncthing to ship it.
-- ❌ Concluding "deployed" from a clean restart alone — verify the new symbol is on disk (step 4).
+- ❌ Editing the primary working tree and expecting it to reach prod — it won't (Syncthing is
+  off the code path now); if a change isn't committed + merged, it isn't deployed.
+- ❌ Concluding "deployed" from a clean restart alone — verify `dora HEAD == origin/main` (step 4).
 - ❌ `git pull` on dora without `--ff-only` — risks a divergent merge commit on the prod checkout.
 
 ---
 
 ## Related docs
 
-- `docs/GIT_WORKFLOW.md` — the pinned-hub rule (never branch/edit/deploy from the primary)
-- `docs/DEPLOYMENT_PARITY.md` — parity cron receipts (issue #290)
-- `CLAUDE.md` § Deployment — service list and the (legacy) rsync block
+- `docs/GIT_WORKFLOW.md` — keep the primary clean on `origin/main`; work in worktrees
+- `docs/DEPLOYMENT_PARITY.md` — parity cron receipts (#290); git-state check is now authoritative
+- `CLAUDE.md` § Deployment — service list and the canonical git-pull deploy
