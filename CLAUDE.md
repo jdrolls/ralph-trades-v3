@@ -14,7 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Deploy parity (Mac → dora) is monitored — assume it works, but check the alarm.** A continuous-cadence Mac launchctl job (`scripts/check-deploy-parity-cron.sh`, every 30 min) hashes a canonical file set on both sides and posts to Telegram on STARTING / OK / FAILED. If a recent merge isn't taking effect in production, look for a `🚨 [parity-check] FAILED` Telegram message before re-tracing the code; the deploy plane is the more common culprit than the merge being wrong. Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
 
-**The primary `~/live/ralph-trades-v3` checkout is a pinned hub, not a workbench.** It is a Syncthing-mirrored deploy surface — keep it clean on `origin/main`, do ALL work in worktrees off `origin/main`, and deploy git-only (merge to `main` → `git pull` on dora). Never edit the primary working tree and let Syncthing carry uncommitted code to prod — that's how `backtest-faithful` ran untracked for days. The parity cron now drift-alerts when the Mac primary is dirty/behind or dora carries uncommitted code. Full rule: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md#the-primary-checkout-is-a-pinned-hub--never-branch-edit-or-deploy-from-it). Issue [#464](https://github.com/jdrolls/ralph-trades-v3/issues/464).
+**git is the single deploy plane for dora (issue #743).** dora reaches production code ONLY via `git pull` from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) — **Syncthing is not in the ralph code path.** Canonical deploy: **merge to `main` → `git pull --ff-only origin main` on dora → restart the affected services.** Keep the primary `~/live/ralph-trades-v3` checkout clean on `origin/main` (it is the deploy source + parity baseline), do ALL work in worktrees off `origin/main` (at `~/ralph-worktrees/<branch>`, outside the repo and `~/live`). An uncommitted edit in the primary does NOT deploy — if it isn't committed and merged, it isn't deployed. Worktree-local runtime/data (`engine/data/`, `engine/state/*.json`, `.env`) is gitignored, so `git pull` stays clean. The parity cron's git-state check (dora `HEAD == origin/main`, clean tree) is authoritative. Full rule: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md#git-is-the-single-deploy-plane--keep-the-primary-clean-work-in-worktrees). Issues [#743](https://github.com/jdrolls/ralph-trades-v3/issues/743), [#464](https://github.com/jdrolls/ralph-trades-v3/issues/464).
 
 ## Build & Run Commands
 
@@ -192,13 +192,15 @@ Ralph is real-money trading code. Open PRs get a layered pre-merge review, then 
 
 ## Deployment
 
-```bash
-# Sync local to VPS (ALWAYS exclude .env — VPS has its own credentials)
-rsync -avz --exclude 'node_modules' --exclude '.venv' --exclude '.next' --exclude '.git' \
-  --exclude '__pycache__' --exclude '.env' \
-  ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
+**Deploy = git-only (issue #743).** Code reaches dora through a committed git ref, never rsync/Syncthing. Land your change through the normal worktree → PR → merge flow first, then:
 
-# Option A: Use deploy scripts (kill + restart individual services)
+```bash
+# 1. Pull the merged main on dora (SSH remote git@github.com:jdrolls/ralph-trades-v3.git)
+ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+
+# 2. Restart the services your change touched — Option A: per-service deploy scripts (kill + restart)
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
 ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
 ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
 
