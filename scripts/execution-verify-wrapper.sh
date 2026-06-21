@@ -102,7 +102,11 @@ trap 'rm -f "$RUN_OUT"' EXIT
 # export EXECUTION_VERIFY_CROSS_SEAT=0 to revert to own-seat-only fills WITHOUT a
 # code change/redeploy. Grandfathered-seat safety is unaffected (default args).
 CROSS_SEAT_FLAG="--cross-seat-fills"
-[[ "${EXECUTION_VERIFY_CROSS_SEAT:-1}" == "0" ]] && CROSS_SEAT_FLAG=""
+# Explicit if/fi (not `[[ … ]] && …`) so the default-ON path can't trip the
+# gotcha-#81 `set -e` class this wrapper's header warns about.
+if [[ "${EXECUTION_VERIFY_CROSS_SEAT:-1}" == "0" ]]; then
+    CROSS_SEAT_FLAG=""
+fi
 
 EXIT_CODE=0
 # shellcheck disable=SC2086 # CROSS_SEAT_FLAG is intentionally word-split (flag or empty)
