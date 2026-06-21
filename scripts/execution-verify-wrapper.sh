@@ -26,6 +26,11 @@
 #
 # HARDENING: identical gotcha #81 + STARTING-before-redirect + alarm-escalation +
 # lockfile + HTML-escaped-tail discipline as scripts/daily-ibkr-backfill.sh.
+#
+# CROSS-SEAT FILLS (#704 step 3): the scorer runs with --cross-seat-fills ON by
+# default (unions winner_id-identical sibling fills so bench seats inherit history
+# to reach min_matched). Kill-switch: EXECUTION_VERIFY_CROSS_SEAT=0 disables it
+# without a code change. See the invocation block below.
 
 set -euo pipefail
 
@@ -89,8 +94,19 @@ source .venv/bin/activate
 RUN_OUT="$(mktemp)"
 trap 'rm -f "$RUN_OUT"' EXIT
 
+# #704 step 3: cross-seat fills wired ON by default. The scorer unions live fills
+# across all seats (enabled OR disabled) sharing a seat's winner_id, so a freshly
+# enrolled bench seat inherits a winner-identical sibling's fill history to reach
+# min_matched. Steps 1 (fill linkage #505/#508) and 2 (skip-uncomputable round-
+# trips, #690/PR#705) shipped first, per money-path discipline. Kill-switch:
+# export EXECUTION_VERIFY_CROSS_SEAT=0 to revert to own-seat-only fills WITHOUT a
+# code change/redeploy. Grandfathered-seat safety is unaffected (default args).
+CROSS_SEAT_FLAG="--cross-seat-fills"
+[[ "${EXECUTION_VERIFY_CROSS_SEAT:-1}" == "0" ]] && CROSS_SEAT_FLAG=""
+
 EXIT_CODE=0
-timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" --workers "${EXECUTION_VERIFY_WORKERS:-1}" > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+# shellcheck disable=SC2086 # CROSS_SEAT_FLAG is intentionally word-split (flag or empty)
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" --workers "${EXECUTION_VERIFY_WORKERS:-1}" $CROSS_SEAT_FLAG > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
 # result Telegram fires — losing the COMPLETED/FAILED signal is the exact
 # silent-failure mode this wrapper exists to prevent.
