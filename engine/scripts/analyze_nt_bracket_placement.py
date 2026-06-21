@@ -125,7 +125,11 @@ class RoundTrip:
 
 def _parse_pnl_body(body: str) -> Optional[PnlSample]:
     """PnlUpdate body = `<ts>,<acct>[,<instr>],<netpos>|U`. ts/acct always present;
-    instrument optional (account-level rollups omit it); last field is net position."""
+    instrument optional (account-level rollups omit it); last field is net position.
+
+    The instrument, when present, is the SINGLE field immediately before the net-position
+    field — not "any middle token shaped like SYMBOL.EXCH". Scanning all middle tokens
+    would misread a comma-bearing account token of that shape as an instrument (Forge L1)."""
     parts = [p.strip() for p in body.split(",")]
     if len(parts) < 3:
         return None
@@ -137,20 +141,26 @@ def _parse_pnl_body(body: str) -> Optional[PnlSample]:
     if not net_m:
         return None
     net_pos = int(net_m.group("pos"))
-    instrument = None
-    # the instrument, when present, sits between the account and the net-position field
-    for tok in parts[1:-1]:
-        if _INSTR_RE.match(tok):
-            instrument = tok
-            break
+    instrument = parts[-2] if _INSTR_RE.match(parts[-2]) else None
     return PnlSample(ts=ts, instrument=instrument, net_pos=net_pos)
 
 
-def parse_trace(lines: list[str]) -> tuple[dict[str, OrderEvents], list[PnlSample]]:
-    """Parse trace lines into per-order event records and a per-instrument PnL/position timeline."""
+def parse_trace(lines: list[str]) -> tuple[dict[str, OrderEvents], list[PnlSample], dict]:
+    """Parse trace lines into per-order event records and a per-instrument PnL/position timeline.
+
+    sendOrderList lines carry no order id, so a submit is associated to the FIRST StatusReport
+    that follows it. A single scalar "most recent submit" mis-associates interleaved sends
+    (send A, send B, status A → A wrongly gets B's submit; B gets none) — Forge H1. Instead we
+    keep a FIFO queue of pending submit timestamps, expire entries older than the association
+    window, and bind each first StatusReport to the OLDEST in-window pending submit. Submits
+    that never get a status (queue residue + expired) are reported so a dropped n is visible.
+
+    Returns (orders, pnl_samples, {"unmatched_submits": int}).
+    """
     orders: dict[str, OrderEvents] = {}
     pnl_samples: list[PnlSample] = []
-    pending_submit_ts: Optional[float] = None  # most-recent sendOrderList awaiting an order id
+    pending_submits: list[float] = []  # FIFO of sendOrderList epochs awaiting a StatusReport
+    unmatched_submits = 0
 
     for raw in lines:
         m = _LINE_RE.match(raw.rstrip("\n"))
@@ -160,7 +170,7 @@ def parse_trace(lines: list[str]) -> tuple[dict[str, OrderEvents], list[PnlSampl
         payload = m.group("payload").strip()
 
         if _SEND_RE.match(payload):
-            pending_submit_ts = epoch
+            pending_submits.append(epoch)
             continue
 
         pnl_m = _PNL_RE.match(payload)
@@ -184,31 +194,19 @@ def parse_trace(lines: list[str]) -> tuple[dict[str, OrderEvents], list[PnlSampl
         if method == "StatusReport":
             if order.status_ts is None:
                 order.status_ts = epoch
-                # associate the most recent sendOrderList as this order's submit, if close enough
-                if (
-                    pending_submit_ts is not None
-                    and 0 <= epoch - pending_submit_ts <= _SUBMIT_ASSOC_MAX_S
-                ):
-                    order.submit_ts = pending_submit_ts
-                    pending_submit_ts = None
+                # drop submits too old to belong to this (or any later) status
+                while pending_submits and epoch - pending_submits[0] > _SUBMIT_ASSOC_MAX_S:
+                    pending_submits.pop(0)
+                    unmatched_submits += 1
+                # bind the oldest in-window submit (FIFO: first sent → first working)
+                if pending_submits and 0 <= epoch - pending_submits[0] <= _SUBMIT_ASSOC_MAX_S:
+                    order.submit_ts = pending_submits.pop(0)
         elif method == "FillReport":
             if order.fill_ts is None:
                 order.fill_ts = epoch
 
-    return orders, pnl_samples
-
-
-def _instrument_at(pnl_samples: list[PnlSample], ts: float) -> Optional[str]:
-    """Best-effort instrument for an order: the nearest instrument-bearing PnL sample to `ts`."""
-    best: Optional[str] = None
-    best_dt = None
-    for s in pnl_samples:
-        if s.instrument is None:
-            continue
-        dt = abs(s.ts - ts)
-        if best_dt is None or dt < best_dt:
-            best_dt, best = dt, s.instrument
-    return best
+    unmatched_submits += len(pending_submits)  # submits that never matched a status
+    return orders, pnl_samples, {"unmatched_submits": unmatched_submits}
 
 
 def _position_transitions(pnl_samples: list[PnlSample],
@@ -231,74 +229,126 @@ def _position_transitions(pnl_samples: list[PnlSample],
     return out
 
 
-# a fill is matched to the position transition it caused: the transition ts precedes the
-# FillReport line ts by a few hundred ms, so accept a transition in [fill-TOL, fill+SLACK].
-_FILL_TRANSITION_TOL_S = 5.0
-_FILL_TRANSITION_SLACK_S = 1.0
+# A fill is matched to the position transition it caused. The transition ts (embedded PnL
+# event time) precedes the FillReport line ts by a few hundred ms, so the window is mostly
+# backward-looking; the forward slack is kept SMALL so a SUBSEQUENT order's transition can't
+# be claimed by this fill (Forge H3).
+_FILL_TRANSITION_TOL_S = 5.0     # transition may precede the fill by up to this
+_FILL_TRANSITION_SLACK_S = 0.5   # …and at most this far after (clock skew only)
 
 
-def classify_and_pair(orders: dict[str, OrderEvents],
-                      pnl_samples: list[PnlSample]) -> tuple[list[OrderEvents], list[RoundTrip]]:
-    """Reconstruct position cycles per instrument and pair the opening order with the
-    flattening order into round-trips.
+def classify_and_pair(
+    orders: dict[str, OrderEvents],
+    pnl_samples: list[PnlSample],
+    allow_fallback: bool = False,
+) -> tuple[list[OrderEvents], list[RoundTrip], dict]:
+    """Reconstruct position cycles and pair the opening order with the flattening order.
 
-    Each filled order is matched to the net-position transition it caused:
-      • from_pos 0 → ±N  opens a position (entry).
-      • ±N → 0           flattens it (exit/close).
-      • ±N → ±M (M≠0)    scales in/out — kept WITHIN the open cycle, not a boundary.
-    A round-trip spans the opening order's fill to the flattening order, so a scaled
-    position (entry + adds + close) yields ONE round-trip, not several. Falls back to
-    strict entry/exit alternation per instrument only when no position data exists.
+    Each filled order is matched to the net-position transition it caused, consuming each
+    transition AT MOST ONCE (monotonic 1:1 per instrument — Forge H3) and binding to the
+    EARLIEST unconsumed in-window transition, so a rapid scale-in can't pull the opening fill
+    onto the scale transition:
+      • from_pos 0 → ±N            opens a position (entry).
+      • ±N → 0                     flattens it (exit/close) → one round-trip.
+      • ±N → ∓M (opposite sign)    a DIRECT long↔short flip: closes the old cycle AND opens the
+                                   opposite-side position with the SAME order (Forge H2).
+      • ±N → ±M (same sign)        scales in/out WITHIN the open cycle — not a boundary.
+    A scaled position (entry + adds + close) yields ONE round-trip.
+
+    Instrument is attributed from the matched transition's instrument (Forge H4) — never a
+    global nearest-PnL guess. A fill with in-window candidates on ≥2 instruments is ambiguous
+    and counted, not guessed. A fill with NO matching transition is left unclassified unless
+    `allow_fallback` opts into strict entry/exit alternation (Forge M1). All three coverage
+    gaps (unclassified, ambiguous, fallback) are returned in `stats` so a dropped n is visible.
+
+    Returns (entries, round_trips, stats).
     """
     filled = sorted(
         (o for o in orders.values() if o.fill_ts is not None),
         key=lambda o: o.fill_ts,  # type: ignore[arg-type,return-value]
     )
-    for o in filled:
-        o.instrument = _instrument_at(pnl_samples, o.fill_ts)  # type: ignore[arg-type]
 
-    by_instr: dict[Optional[str], list[OrderEvents]] = {}
-    for o in filled:
-        by_instr.setdefault(o.instrument, []).append(o)
+    instruments = sorted({s.instrument for s in pnl_samples if s.instrument is not None})
+    transitions = {instr: _position_transitions(pnl_samples, instr) for instr in instruments}
+    consumed = {instr: [False] * len(transitions[instr]) for instr in instruments}
 
     entries: list[OrderEvents] = []
     round_trips: list[RoundTrip] = []
-    for instr, group in by_instr.items():
-        group.sort(key=lambda o: o.fill_ts)  # type: ignore[arg-type,return-value]
-        transitions = _position_transitions(pnl_samples, instr) if instr is not None else []
+    open_entry: dict[str, Optional[OrderEvents]] = {instr: None for instr in instruments}
+    unclassified = 0
+    ambiguous_instrument = 0
+    no_position: list[OrderEvents] = []
 
-        if not transitions:
-            # fallback: no position data → strict alternation, entry first
-            open_entry: Optional[OrderEvents] = None
-            expect_entry = True
-            for o in group:
-                if expect_entry:
-                    entries.append(o)
-                    open_entry = o
-                elif open_entry is not None:
-                    round_trips.append(RoundTrip(instrument=instr, entry=open_entry, exit=o))
-                    open_entry = None
-                expect_entry = not expect_entry
+    for o in filled:
+        fill_ts: float = o.fill_ts  # type: ignore[assignment]
+        # earliest unconsumed in-window transition per instrument
+        cands: list[tuple[str, int, int, int]] = []  # (instr, idx, from_pos, to_pos)
+        for instr in instruments:
+            tl = transitions[instr]
+            cm = consumed[instr]
+            for i, (ts, fp, tp) in enumerate(tl):
+                if cm[i]:
+                    continue
+                delta = fill_ts - ts
+                if delta < -_FILL_TRANSITION_SLACK_S:
+                    break  # transition is in the future beyond slack; later ones too
+                if delta <= _FILL_TRANSITION_TOL_S:
+                    cands.append((instr, i, fp, tp))
+                    break  # earliest unconsumed in-window for this instrument
+                # else delta > TOL: stale/too-old transition for this fill — skip
+        if not cands:
+            no_position.append(o)
+            continue
+        if len({c[0] for c in cands}) > 1:
+            ambiguous_instrument += 1  # ≥2 instruments in window → unsafe to attribute
             continue
 
-        open_entry = None
-        for o in group:
-            cands = [
-                t for t in transitions
-                if -_FILL_TRANSITION_SLACK_S <= (o.fill_ts - t[0]) <= _FILL_TRANSITION_TOL_S  # type: ignore[operator]
-            ]
-            if not cands:
-                continue
-            _ts, from_pos, to_pos = max(cands, key=lambda t: t[0])
-            if from_pos == 0 and to_pos != 0:
-                entries.append(o)
-                open_entry = o            # position opened
-            elif to_pos == 0 and from_pos != 0:
-                if open_entry is not None:  # position flattened → close the cycle
-                    round_trips.append(RoundTrip(instrument=instr, entry=open_entry, exit=o))
-                    open_entry = None
-            # else: scale in/out within the open cycle — not a round-trip boundary
-    return entries, round_trips
+        instr, idx, from_pos, to_pos = cands[0]
+        consumed[instr][idx] = True
+        o.instrument = instr
+        oe = open_entry[instr]
+
+        if from_pos == 0 and to_pos != 0:
+            entries.append(o)
+            open_entry[instr] = o                        # position opened
+        elif to_pos == 0 and from_pos != 0:
+            if oe is not None:                           # flattened → close the cycle
+                round_trips.append(RoundTrip(instrument=instr, entry=oe, exit=o))
+                open_entry[instr] = None
+            else:
+                unclassified += 1                        # close with no open (shouldn't happen)
+        elif (from_pos > 0) != (to_pos > 0):
+            # direct long↔short flip: close the old cycle AND open the opposite side
+            if oe is not None:
+                round_trips.append(RoundTrip(instrument=instr, entry=oe, exit=o))
+            entries.append(o)
+            open_entry[instr] = o
+        # else: same-sign scale in/out within the cycle — not a round-trip boundary
+
+    fallback_fills = 0
+    if no_position:
+        if allow_fallback:
+            # OPT-IN ONLY: no position data → strict entry/exit alternation (entry first).
+            oe2: Optional[OrderEvents] = None
+            expect_entry = True
+            for o in sorted(no_position, key=lambda o: o.fill_ts):  # type: ignore[arg-type,return-value]
+                if expect_entry:
+                    entries.append(o)
+                    oe2 = o
+                elif oe2 is not None:
+                    round_trips.append(RoundTrip(instrument=None, entry=oe2, exit=o))
+                    oe2 = None
+                expect_entry = not expect_entry
+            fallback_fills = len(no_position)
+        else:
+            unclassified += len(no_position)  # surfaced, never silently fabricated
+
+    stats = {
+        "unclassified_fills": unclassified,
+        "ambiguous_instrument_fills": ambiguous_instrument,
+        "fallback_fills": fallback_fills,
+    }
+    return entries, round_trips, stats
 
 
 def _pctile(vals: list[float], q: float) -> Optional[float]:
@@ -325,7 +375,8 @@ def _summ(vals: list[float], unit: str) -> str:
 
 
 def build_report(entries: list[OrderEvents], round_trips: list[RoundTrip],
-                 slow_threshold_s: float) -> dict:
+                 slow_threshold_s: float, coverage: Optional[dict] = None) -> dict:
+    coverage = coverage or {}
     submit_ack_ms = [
         (o.status_ts - o.submit_ts) * 1000
         for o in entries if o.submit_ts and o.status_ts
@@ -361,6 +412,11 @@ def build_report(entries: list[OrderEvents], round_trips: list[RoundTrip],
         "managed_window_s": managed_window_s,
         "slow_managed_window_s": slow_windows,
         "round_trip_duration_s": rt_duration_s,
+        # coverage — non-zero values mean some fills/submits were NOT counted above
+        "unmatched_submits": coverage.get("unmatched_submits", 0),
+        "unclassified_fills": coverage.get("unclassified_fills", 0),
+        "ambiguous_instrument_fills": coverage.get("ambiguous_instrument_fills", 0),
+        "fallback_fills": coverage.get("fallback_fills", 0),
     }
 
 
@@ -373,6 +429,19 @@ def render_text(report: dict, round_trips: list[RoundTrip]) -> str:
     out.append(f"Round-trips    : {report['round_trips']}  "
                f"(fast ≤{report['slow_threshold_s']:.0f}s: {report['fast_trades']}, "
                f"slow >{report['slow_threshold_s']:.0f}s: {report['slow_trades']})")
+    cov = (report.get("unmatched_submits", 0) + report.get("unclassified_fills", 0)
+           + report.get("ambiguous_instrument_fills", 0) + report.get("fallback_fills", 0))
+    if cov:
+        out.append("")
+        out.append("⚠ COVERAGE GAP — some events were NOT counted in the metrics above:")
+        out.append(f"    unmatched_submits         : {report.get('unmatched_submits', 0)}  "
+                   "(sendOrderList with no following StatusReport in window)")
+        out.append(f"    unclassified_fills        : {report.get('unclassified_fills', 0)}  "
+                   "(filled order with no matching position transition)")
+        out.append(f"    ambiguous_instrument_fills: {report.get('ambiguous_instrument_fills', 0)}  "
+                   "(in-window transitions on ≥2 instruments — not guessed)")
+        out.append(f"    fallback_fills            : {report.get('fallback_fills', 0)}  "
+                   "(paired by alternation, no position data — opt-in)")
     out.append("")
     out.append("Entry order round-trip (wire-observable):")
     out.append("  submit → ack :" + _summ(report["entry_submit_to_ack_ms"], "ms"))
@@ -406,8 +475,9 @@ def render_text(report: dict, round_trips: list[RoundTrip]) -> str:
     out.append("  the broker-side unprotected interval but is dominated by holding time for slow trades.")
     out.append("")
     out.append("  To capture the TRUE entry-fill → stop-placement gap, do ONE of:")
-    out.append("   • Enable NinjaTrader Order trace: Tools ▸ Options ▸ General ▸ Trace ▸ Order, then")
-    out.append("     re-run this tool against the resulting trace.*.txt (parser handles NT order lines).")
+    out.append("   • Enable NinjaTrader Order trace: Tools ▸ Options ▸ General ▸ Trace ▸ Order. Those")
+    out.append("     lines use a different format than this Rithmic API trace and would need a parser")
+    out.append("     branch added here (not yet implemented — the NT Order trace doesn't exist today).")
     out.append("   • Extend RalphFillsExporter.cs to subscribe to Account.OrderUpdate (today: only")
     out.append("     ExecutionUpdate) and emit OrderState.Submitted timestamps to the DB. ← recommended")
     out.append("─" * 92)
@@ -420,6 +490,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--slow-threshold", type=float, default=10.0,
                     help="Round-trip seconds above which a trade is 'slow' (default 10).")
     ap.add_argument("--json", action="store_true", help="Emit JSON instead of the text report.")
+    ap.add_argument("--allow-no-position-fallback", action="store_true",
+                    help="Opt in to pairing fills by strict entry/exit alternation when an "
+                         "instrument has NO position data. Off by default — fabricates cycles.")
     args = ap.parse_args(argv)
 
     all_lines: list[str] = []
@@ -431,9 +504,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             print(f"error: cannot read {path}: {e}", file=sys.stderr)
             return 2
 
-    orders, pnl_samples = parse_trace(all_lines)
-    entries, round_trips = classify_and_pair(orders, pnl_samples)
-    report = build_report(entries, round_trips, args.slow_threshold)
+    orders, pnl_samples, parse_stats = parse_trace(all_lines)
+    entries, round_trips, classify_stats = classify_and_pair(
+        orders, pnl_samples, allow_fallback=args.allow_no_position_fallback,
+    )
+    report = build_report(entries, round_trips, args.slow_threshold,
+                          coverage={**parse_stats, **classify_stats})
 
     if args.json:
         print(json.dumps(report, indent=2, default=str))

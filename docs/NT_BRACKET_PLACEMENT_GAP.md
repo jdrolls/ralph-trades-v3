@@ -43,9 +43,11 @@ scp "nt-windows:C:/Users/Administrator/Documents/NinjaTrader 8/trace/Rithmic.* -
 python3 engine/scripts/analyze_nt_bracket_placement.py "/tmp/Rithmic.Bulenox - Rithmic.20260617.000"
 ```
 
-It reconstructs each position cycle from the `PnlUpdate` net-position step function (a scaled
-position — entry + adds + close — collapses to one round-trip), classifies fast/slow by a
-configurable threshold (`--slow-threshold`, default 10 s), and reports:
+It reconstructs each position cycle from the `PnlUpdate` net-position step function (matching
+each fill to the transition it caused, consuming each transition once; a scaled position —
+entry + adds + close — collapses to one round-trip; a direct long↔short flip is split into two
+cycles), attributes instrument from the matched transition (never a global nearest-PnL guess),
+classifies fast/slow by a configurable threshold (`--slow-threshold`, default 10 s), and reports:
 
 - **entry submit → ack** and **entry submit → fill** (the entry round-trip latency; relates to #409)
 - **entry fill → exit submit** ("managed window" — the broker-side unprotected interval's
@@ -63,10 +65,16 @@ configurable threshold (`--slow-threshold`, default 10 s), and reports:
 The entry round-trip is ~260 ms; the managed windows are minutes (holding time), confirming
 these were genuinely slow trades whose protection is the **local** NT stop, not a wire order.
 
+Any fill or submit the tool can't confidently classify (unmatched submit, no position
+transition, instrument ambiguous across ≥2 symbols, or alternation-fallback) is surfaced as a
+loud **COVERAGE GAP** line rather than silently dropped, so a misleadingly-clean report can't
+hide a parsing gap. The 06-17 sample had zero coverage gaps.
+
 ## To capture the TRUE entry-fill → stop-placement gap (follow-up)
 
-1. **Enable NinjaTrader Order trace** — Tools ▸ Options ▸ General ▸ Trace ▸ Order — then
-   re-run this tool against the resulting `trace.*.txt`. Zero code; forward-looking data only.
+1. **Enable NinjaTrader Order trace** — Tools ▸ Options ▸ General ▸ Trace ▸ Order. Those order
+   lines use a different format than the Rithmic API trace this tool parses, so a parser branch
+   (+ fixture) would need to be added here before re-running. Forward-looking data only.
 2. **Extend `RalphFillsExporter.cs` to subscribe to `Account.OrderUpdate`** (today: only
    `ExecutionUpdate`) and emit `OrderState.Submitted` timestamps for stop/TP orders to the DB.
    ← recommended; gives a durable, queryable placement-latency series. Forward-looking.
