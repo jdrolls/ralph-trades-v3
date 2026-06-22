@@ -147,6 +147,9 @@ engine/.venv-local/
 # DORA project memory (AI assistant state)
 .dora/
 
+# Understand-Anything codebase graph (local audition artifact)
+.understand-anything/
+
 # Stale root-level copies (debug artifacts)
 # Canonical homes:
 #   /config.py, /main.py — engine/src/

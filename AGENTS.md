@@ -12,7 +12,8 @@
 
 1. **Current Version:** See header above for current version
 2. **Full Docs:** [`docs/INDEX.md`](./docs/INDEX.md) - Complete documentation index
-3. **Parallel work:** When sibling agents are running on this repo, spawn agents with `isolation: "worktree"` — see [`docs/GIT_WORKFLOW.md`](./docs/GIT_WORKFLOW.md)
+3. **Codebase map:** [`docs/ONBOARDING.md`](./docs/ONBOARDING.md) - Auto-generated architecture/onboarding guide (9 layers, 13-step guided tour, complexity hotspots). Regenerate with the `/understand-onboard` command (Understand-Anything plugin); the underlying graph lives in the git-ignored `.understand-anything/`.
+4. **Parallel work:** When sibling agents are running on this repo, spawn agents with `isolation: "worktree"` — see [`docs/GIT_WORKFLOW.md`](./docs/GIT_WORKFLOW.md)
 
 ---
 
