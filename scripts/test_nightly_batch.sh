@@ -138,11 +138,19 @@ exit 0
 EOF
     chmod +x "$T/bin/curl"
 
+    # NB: l3-monitor-wrapper added here — it is in JOBS_DEFAULT (#725) but had no stub,
+    # so the full-default-batch S12 run failed l3-monitor (no wrapper → 127 → batch exit 1)
+    # on main BEFORE #759. Adding the stub makes S12's "default batch exits 0" hold.
     for j in daily-ibkr-backfill link-roundtrip-wrapper execution-verify-wrapper \
-             archetype-verify-wrapper edge-validate-wrapper session-grid-score-wrapper; do
+             l3-monitor-wrapper archetype-verify-wrapper edge-validate-wrapper \
+             session-grid-score-wrapper; do
         cat >"$T/scripts/$j.sh" <<EOF
 #!/bin/bash
 echo "ran:$j" >> "$T/jobs.log"
+# #759 S35: model the engine creeping back up DURING a job (a manual start / health-check
+# restart / reboot catch-up). The NEXT job's reassert_engine_paused must detect it and
+# re-pause before running. The stateful systemctl stub reads engine.state for is-active.
+if [[ "\${CREEP_JOB:-}" == "$j" ]]; then echo active > "$T/engine.state"; fi
 if [[ "\${FAIL_JOB:-}" == "$j" ]]; then exit 1; fi
 # S22/S23 (#548): spawn a long-lived grandchild then exit, simulating the wrapper
 # dying (timeout/crash) while its scorer python keeps running. The grandchild
@@ -381,12 +389,19 @@ rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_DELETE_VERDICT=1 run_bat
 grep -q "audit verdict unavailable" "$REC_TG" && ok "missing verdict reported unavailable" || bad "missing verdict was not reported unavailable"
 rm -rf "$T"
 
-# S15 — audit rc != 0 marks job failed and still restores engine
-echo "S15: audit job failure"
+# S15 — #759: audit rc != 0 is BEST-EFFORT — surfaced LOUDLY (🚨 summary + dedicated
+# Telegram alarm + COMPLETE-headline flag) but does NOT flip the batch to FAILURE. The
+# engine is still restored. Replaces the pre-#759 "audit failure → exit 1" contract: a
+# contended-day audit miss must not cascade the whole batch to status=1/FAILURE.
+echo "S15: audit job failure is best-effort (batch NOT failed)"
 make_sandbox
 rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_AUDIT_RC=7 run_batch ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" == "1" ]] && ok "audit job failure makes batch exit 1" || bad "expected exit 1, got $rc"
-grep -q "❌ Post-market audit (deterministic) — FAILED (rc=7)" "$REC_TG" && ok "audit failure surfaced in summary" || bad "audit failure not surfaced in summary"
+[[ "$rc" == "0" ]] && ok "audit failure does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
+grep -q "🚨 Post-market audit (deterministic) — rc=7 (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "audit failure surfaced as best-effort in summary" || bad "audit best-effort line missing from summary"
+grep -q "Post-market audit rc=7" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "batch reports COMPLETE despite audit miss" || bad "no COMPLETE telegram"
+grep -q "FINISHED with" "$REC_TG" && bad "audit miss wrongly flipped batch to FAILED" || ok "no false batch FAILURE on audit miss"
+grep -q "audit best-effort FAILED" "$REC_TG" && ok "COMPLETE headline flags the audit miss" || bad "COMPLETE headline does not flag audit miss"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit failure" || bad "engine restored $(count_engine_starts)x after audit failure"
 rm -rf "$T"
 
@@ -405,14 +420,19 @@ today="$(date -u +%Y-%m-%d)"
 grep -q "AUDIT_VERDICT: result=PASS cat_f=0 date=$today" "$REC_TG" && ok "PASS verdict surfaces for cat_f=0" || bad "PASS cat_f=0 verdict missing from telegram"
 rm -rf "$T"
 
-# S18 — JSONL append failure ESCALATES (the row is the PMC consumer's gate signal;
-# a swallowed failure = silent daily manual-fallback with the cause never named)
-echo "S18: JSONL append failure escalates loudly"
+# S18 — JSONL append failure stays LOUD (the row is the PMC consumer's gate signal; a
+# swallowed failure = silent daily manual-fallback with the cause never named). Under the
+# #759 best-effort model the wrapper's exit-1 no longer fails the BATCH, but the escalation
+# loudness is PRESERVED and now stronger: the wrapper's ALARM token still lands in the log
+# AND the batch fires its own dedicated 🚨 audit alarm. The batch exit is decoupled (0).
+echo "S18: JSONL append failure stays loud (best-effort decoupled exit)"
 make_sandbox
 rc=0; ( NIGHTLY_BATCH_JOBS="post-market-audit" STUB_LOG_RC=3 run_batch ) >/dev/null 2>&1 || rc=$?
-[[ "$rc" == "1" ]] && ok "append failure makes batch exit 1" || bad "expected exit 1 on append failure, got $rc"
-grep -q "❌ Post-market audit (deterministic) — FAILED" "$REC_TG" && ok "append failure surfaced as job failure" || bad "append failure not surfaced in summary"
-grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "ALARM token lands in batch log" || bad "ALARM token missing from batch log"
+[[ "$rc" == "0" ]] && ok "append failure no longer fails the batch (exit 0, best-effort)" || bad "expected exit 0 (best-effort), got $rc"
+grep -q "🚨 Post-market audit (deterministic) — rc=1 (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "append failure surfaced as best-effort in summary" || bad "append failure not surfaced in summary"
+grep -q "Post-market audit rc=1" "$REC_TG" && ok "dedicated 🚨 audit alarm telegram fired" || bad "no dedicated audit alarm telegram"
+grep -q "ALARM: audit-runs JSONL append FAILED" "$T/engine/nightly_batch.log" && ok "wrapper ALARM token still lands in batch log" || bad "ALARM token missing from batch log"
+grep -q "FINISHED with" "$REC_TG" && bad "append failure wrongly flipped batch to FAILED" || ok "no false batch FAILURE on append failure"
 [[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after append failure" || bad "engine restored $(count_engine_starts)x after append failure"
 rm -rf "$T"
 
@@ -603,6 +623,55 @@ rc=0; ( TIMEOUT_MATCH="session-grid-score-wrapper" NIGHTLY_BATCH_JOBS="session-g
 grep -q "WEDGED" "$REC_TG" && bad "no-sentinel job wrongly flagged WEDGED" || ok "no-sentinel job NOT flagged WEDGED"
 grep -q "PARTIAL" "$REC_TG" && ok "legacy PARTIAL line present" || bad "no PARTIAL line"
 rm -rf "$T"
+
+# ─── #759 nightly-batch audit timeout / engine-pause / decouple ──────────────
+# S34 — audit TIMEOUT (rc 124) is best-effort: exit 0, COMPLETE, dedicated 🚨 alarm, AND
+# the batch writes a result=error audit-runs.jsonl row itself (the killed wrapper can't
+# write one on a timeout — AC2: "JSONL result=error … without silently dropping the day's
+# verdict"). TIMEOUT_MATCH short-circuits the wrapper, exactly like a real 30/45-min kill.
+echo "S34: audit timeout is best-effort + batch writes result=error JSONL row (#759)"
+make_sandbox
+rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="winner-refresh post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "audit timeout does NOT fail the batch (exit 0)" || bad "expected exit 0 (best-effort), got $rc"
+grep -q "🚨 Post-market audit (deterministic) — TIMEOUT after 2700s cap (best-effort: surfaced, batch NOT failed)" "$REC_TG" && ok "timeout surfaced as best-effort in summary" || bad "best-effort timeout line missing"
+grep -q "Post-market audit TIMEOUT after 2700s cap" "$REC_TG" && ok "dedicated 🚨 audit timeout alarm fired" || bad "no dedicated audit timeout alarm"
+grep -q "Nightly batch COMPLETE" "$REC_TG" && ok "batch COMPLETE despite audit timeout" || bad "no COMPLETE telegram"
+grep -q "FINISHED with" "$REC_TG" && bad "audit timeout wrongly flipped batch to FAILED" || ok "no false batch FAILURE on audit timeout"
+grep -q "^post_market nightly-batch error " "$T/audit-log-args.log" && ok "batch wrote result=error audit-runs row on timeout" || bad "no result=error JSONL row written on timeout"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored after audit timeout" || bad "engine restored $(count_engine_starts)x after audit timeout"
+rm -rf "$T"
+
+# S35 — reassert_engine_paused (#759, the PRIMARY fix): the engine crept back up DURING
+# an early job; before the NEXT job runs, reassert detects it (is-active) and re-pauses,
+# so the contention-sensitive jobs never run against a live engine (the 2026-06-22 root
+# cause). CREEP_JOB flips engine.state→active while edge-validate runs; winner-refresh's
+# pre-run reassert must catch + re-stop it.
+echo "S35: engine creep mid-batch is re-paused before the next job (#759)"
+make_sandbox
+rc=0; ( CREEP_JOB="edge-validate-wrapper" NIGHTLY_BATCH_JOBS="edge-validate winner-refresh" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "creep-then-repause run still exits 0" || bad "expected exit 0, got $rc"
+grep -q "engine ACTIVE again before this job — re-pausing" "$T/engine/nightly_batch.log" && ok "reassert detected the creep + re-paused" || bad "reassert did NOT fire on engine creep"
+grep -q "\[pause:winner-refresh\]" "$T/engine/nightly_batch.log" && ok "re-pause fired before the next job (winner-refresh)" || bad "re-pause not tied to the next job"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored exactly once (reassert never starts)" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S36 — no-creep run: reassert is a pure no-op (no extra stop, no spurious creep log).
+# Guards against reassert regressing the common path where the engine stays down.
+echo "S36: reassert is a no-op when the engine stays paused (#759)"
+make_sandbox
+rc=0; ( NIGHTLY_BATCH_JOBS="link-roundtrip exec-verify" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "clean run exits 0 with reassert wired" || bad "expected exit 0, got $rc"
+grep -q "engine ACTIVE again before this job" "$T/engine/nightly_batch.log" && bad "spurious creep re-pause on a clean run" || ok "no spurious re-pause when engine stays down"
+[[ "$(count_engine_starts)" == "1" ]] && ok "engine restored exactly once" || bad "engine restored $(count_engine_starts)x"
+rm -rf "$T"
+
+# S37 — static wiring guards (mutation-resistant): the raised 2700s audit cap, the
+# best-effort default set, the job_best_effort dispatcher, and the in-loop reassert call.
+echo "S37: #759 static wiring (timeout=2700, best-effort, reassert call)"
+grep -qE '^[[:space:]]*post-market-audit\) echo 2700;;' "$SRC" && ok "audit timeout raised to 2700s" || bad "audit timeout not 2700s"
+grep -qE '^BEST_EFFORT_JOBS=.*post-market-audit' "$SRC" && ok "post-market-audit in BEST_EFFORT_JOBS default" || bad "audit not in BEST_EFFORT_JOBS"
+grep -q 'job_best_effort() {' "$SRC" && ok "job_best_effort dispatcher present" || bad "job_best_effort missing"
+grep -q 'reassert_engine_paused "$key"' "$SRC" && ok "reassert_engine_paused called in the job loop" || bad "reassert not wired into job loop"
 
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
