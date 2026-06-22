@@ -595,11 +595,33 @@ main() {
             # silently dropped. (Only post-market-audit reaches this with a JSONL contract;
             # gate on the verdict-file location to stay generic if BEST_EFFORT_JOBS grows.)
             if [[ "$rc" == "124" && "$key" == "post-market-audit" && "$DRY_RUN" != "1" ]]; then
-                bash "$SCRIPT_DIR/log_audit_run.sh" post_market nightly-batch error \
-                    "$(date -u +%Y-%m-%d): in-batch audit TIMED OUT after ${to}s cap (best-effort; batch not failed)" \
+                # Only the batch can write the error row on a TIMEOUT — the killed wrapper
+                # wrote nothing. Guard against a needless/duplicate row: if a FRESH
+                # (today-dated) verdict already exists, the day's fidelity verdict is NOT
+                # missing — either the wrapper somehow completed and wrote its OWN error
+                # row (the near-nil "audit script itself exits 124" case), or a manual
+                # audit produced today's verdict earlier. In both, writing here would
+                # duplicate the row / contradict a real verdict, so SKIP. We write only
+                # when today's verdict is genuinely absent — exactly AC2's "without
+                # silently dropping the day's verdict" (verified by S34 vs S38).
+                local vfile vline vtoday
+                vfile="$ENGINE_DIR/post_market_audit_verdict.txt"
+                vtoday="$(date -u +%Y-%m-%d)"
+                vline=""
+                [[ -f "$vfile" ]] && vline="$(head -n1 "$vfile" 2>/dev/null || true)"
+                if [[ "$vline" == *"date=${vtoday}"* ]]; then
+                    logline "[job:$key] timeout, but a today-dated verdict already exists — NOT writing a duplicate error row"
+                elif ! bash "$SCRIPT_DIR/log_audit_run.sh" post_market nightly-batch error \
+                    "${vtoday}: in-batch audit TIMED OUT after ${to}s cap (best-effort; batch not failed)" \
                     "" "audit timeout rc=124 (${to}s cap)" "$job_start_iso" \
-                    >>"$LOG_FILE" 2>&1 \
-                    || logline "[job:$key] WARN: could not write timeout audit-runs error row"
+                    >>"$LOG_FILE" 2>&1; then
+                    # Double-failure (timeout + JSONL append both fail) — the PMC gate row
+                    # is lost. The unconditional 🚨 Telegram below still surfaces the day to
+                    # the human, but make the lost gate row greppable in the journal with an
+                    # ALARM token (matching the wrapper's own ALARM-token convention).
+                    logline "[job:$key] ALARM: could not write timeout audit-runs error row — PMC gate signal lost"
+                    echo "$(ts) ALARM: could not write timeout audit-runs error row for $key" >&2
+                fi
             fi
             send_telegram "🚨 <b>Post-market audit ${be_reason}</b> — fidelity verdict NOT produced today. Audit is best-effort, so the batch is NOT marked FAILED; re-run manually: <code>bash scripts/post-market-audit-wrapper.sh</code>"
         elif [[ "$rc" == "124" ]]; then

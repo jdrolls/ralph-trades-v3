@@ -673,6 +673,22 @@ grep -qE '^BEST_EFFORT_JOBS=.*post-market-audit' "$SRC" && ok "post-market-audit
 grep -q 'job_best_effort() {' "$SRC" && ok "job_best_effort dispatcher present" || bad "job_best_effort missing"
 grep -q 'reassert_engine_paused "$key"' "$SRC" && ok "reassert_engine_paused called in the job loop" || bad "reassert not wired into job loop"
 
+# S38 — duplicate-row guard (#759, review follow-up): on an audit TIMEOUT the batch only
+# self-writes the result=error JSONL row when today's verdict is genuinely MISSING. If a
+# FRESH (today-dated) verdict already exists — a manual audit earlier today, or the near-nil
+# case where the audit script itself exits 124 and the wrapper wrote its own row — the batch
+# must NOT write a duplicate/contradictory row. (S34 covers the no-verdict → row-written side.)
+echo "S38: audit timeout with a fresh verdict → no duplicate error row (#759)"
+make_sandbox
+seed_today="$(date -u +%Y-%m-%d)"
+printf 'AUDIT_VERDICT: result=PASS cat_f=0 date=%s artifact=/tmp/x.log\n' "$seed_today" > "$T/engine/post_market_audit_verdict.txt"
+rc=0; ( TIMEOUT_MATCH="post-market-audit-wrapper" NIGHTLY_BATCH_JOBS="post-market-audit" run_batch ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == "0" ]] && ok "timeout-with-verdict still exit 0 (best-effort)" || bad "expected exit 0, got $rc"
+grep -q "^post_market nightly-batch error " "$T/audit-log-args.log" 2>/dev/null && bad "wrote a duplicate error row despite a fresh today-dated verdict" || ok "no duplicate error row when today's verdict exists"
+grep -q "today-dated verdict already exists" "$T/engine/nightly_batch.log" && ok "skip is logged" || bad "duplicate-skip not logged"
+grep -q "Post-market audit TIMEOUT" "$REC_TG" && ok "timeout still surfaced loudly via telegram" || bad "timeout not surfaced"
+rm -rf "$T"
+
 echo "═══════════════════════════════"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ "$FAIL" == "0" ]] && { echo "ALL PASS"; exit 0; } || { echo "FAILURES PRESENT"; exit 1; }
