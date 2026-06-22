@@ -106,6 +106,16 @@ fi
 EXIT_CODE=0
 MISMATCH_LIST=()
 OK_COUNT=0
+# RUNTIME_DRIFT trips when a CANONICAL FILE hash or the live/*.py count diverges
+# — i.e. the divergence reaches runtime-critical code, not just the HEAD pointer.
+# Stays 0 when the ONLY failure is a HEAD-behind git-state check (dora lagging
+# origin/main with every canonical file still hash-identical) — the common
+# "merged but not yet pulled" case, safe to deploy by a plain fast-forward.
+RUNTIME_DRIFT=0
+# DORA_BEHIND trips specifically when dora's git-state check fails, so the
+# actionable deploy command is emitted ONLY when pulling dora is the fix
+# (NOT when the Mac primary is the drifted side — a different remediation).
+DORA_BEHIND=0
 
 for REL in "${CANONICAL_FILES[@]}"; do
   LOCAL_FILE="$REPO_LOCAL/$REL"
@@ -143,6 +153,7 @@ for REL in "${CANONICAL_FILES[@]}"; do
     echo "  dora: ${DORA_HASH:0:16}"
     MISMATCH_LIST+=("$REL (mac=${LOCAL_HASH:0:12} dora=${DORA_HASH:0:12})")
     EXIT_CODE=1
+    RUNTIME_DRIFT=1   # a canonical runtime file diverged → not a safe blind FF
   fi
 done
 
@@ -193,6 +204,7 @@ else
   echo "  dora: $DORA_LIVE_COUNT files"
   MISMATCH_LIST+=("$LIVE_DIR_REL/*.py count drift (mac=$LOCAL_LIVE_COUNT dora=$DORA_LIVE_COUNT)")
   EXIT_CODE=1
+  RUNTIME_DRIFT=1   # live/*.py inventory changed → not a safe blind FF
 fi
 
 # ── Working-tree drift detector (issue #464) ───────────────────────────────
@@ -287,6 +299,7 @@ else
   fi
   MISMATCH_LIST+=("dora git-drift (HEAD=${DORA_HEAD_SHA:0:12} origin/main=${ORIGIN_MAIN_SHA:0:12} tracked_dirty=$([[ -n "$DORA_TRACKED_DIRTY" ]] && echo yes || echo no))")
   EXIT_CODE=1
+  DORA_BEHIND=1   # dora is the drifted side → pulling dora is the remediation
 fi
 
 # Total checks = canonical files + meta-drift (1) + Mac/dora git-drift (2).
@@ -300,6 +313,39 @@ else
   for entry in "${MISMATCH_LIST[@]}"; do
     echo "  - $entry"
   done
+  # ── Actionable footer (issue #755) ───────────────────────────────────────
+  # The alarm's whole job is to be acted on. When dora is the drifted side,
+  # emit the exact remediation AND a runtime-safety verdict so the operator can
+  # decide deploy-now vs investigate-first straight from Telegram without
+  # ssh'ing in. Only fires when dora's git-state check failed — a Mac-primary
+  # drift has a different fix (commit/clean the primary), so no command there.
+  # Four sub-cases, because a blind "safe fast-forward" is only honest when
+  # dora is reachable AND its tree is clean AND no runtime file drifted:
+  if [[ $DORA_BEHIND -eq 1 ]]; then
+    DEPLOY_CMD="ssh dora 'cd ~/live/ralph-trades-v3 && git pull --ff-only origin main'"
+    echo ""
+    if [[ "$ORIGIN_MAIN_SHA" == "origin_main_unresolved" ]]; then
+      # Mac's own `git fetch origin main` failed → we have NO source of truth to
+      # compare against, so dora's "drift" is unproven. Emitting a deploy command
+      # here would assert deploy-now on unverified state (code-review #756 finding).
+      echo "  origin/main unresolved on Mac (fetch failed) — fix the Mac-side fetch first; cannot verify dora is actually behind. Not a deploy signal."
+    elif [[ "$DORA_HEAD_SHA" == "ssh_failed" ]] || [[ "$DORA_HEAD_SHA" == "head_unresolved" ]]; then
+      # dora unreachable / HEAD unresolved → this is NOT a deploy signal.
+      echo "  dora unreachable or HEAD unresolved — fix connectivity first; this is not a deploy-now signal."
+    elif [[ -n "$DORA_TRACKED_DIRTY" ]] && [[ "$DORA_TRACKED_DIRTY" != "ssh_failed" ]]; then
+      # dora carries uncommitted tracked edits → a plain --ff-only may refuse.
+      echo "  ⚠ dora has uncommitted tracked changes — resolve them BEFORE pulling (a plain --ff-only may refuse)."
+      echo "  Inspect: ssh dora 'cd ~/live/ralph-trades-v3 && git status'"
+    elif [[ $RUNTIME_DRIFT -eq 0 ]]; then
+      # reachable + clean + no canonical/count drift → genuinely safe blind FF.
+      echo "  Runtime-safe: no canonical engine file drifted — dora is HEAD-behind only (safe fast-forward)."
+      echo "  Deploy: ${DEPLOY_CMD}"
+    else
+      # reachable + clean but a runtime file diverged → deploy only after review.
+      echo "  ⚠ RUNTIME DRIFT: a canonical engine file or live/*.py count also diverged — review the mismatch above BEFORE deploying."
+      echo "  Deploy (after review): ${DEPLOY_CMD}"
+    fi
+  fi
 fi
 
 exit "$EXIT_CODE"
