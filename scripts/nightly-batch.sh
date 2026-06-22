@@ -104,6 +104,18 @@ SYSTEMCTL="${NIGHTLY_BATCH_SYSTEMCTL:-systemctl --user}"
 # STILL a failure. Space-separated; override via NIGHTLY_BATCH_PARTIAL_OK_JOBS.
 PARTIAL_OK_ON_TIMEOUT="${NIGHTLY_BATCH_PARTIAL_OK_JOBS:-edge-validate session-grid}"
 
+# Best-effort jobs (#759). The post-market audit is the LAST job and is a fidelity
+# REPORT, not a gate — a timeout/failure there means "the audit could not RUN today",
+# NOT "a live trade diverged" (a real Category-F finding still exits the wrapper 0 and
+# surfaces via the verdict line). It must be surfaced LOUDLY (a dedicated 🚨 Telegram
+# alarm + a result=error audit-runs.jsonl row), but it must NOT flip the whole batch
+# service to status=1/FAILURE: the engine is already restored by the trap and every
+# other job succeeded. Decoupling here stops a contended-day audit miss from cascading
+# the batch to FAILURE (the 2026-06-22 incident — issue acceptance criterion: "an audit
+# timeout should not necessarily flip the batch service to FAILURE"). Space-separated;
+# overridable via NIGHTLY_BATCH_BEST_EFFORT_JOBS.
+BEST_EFFORT_JOBS="${NIGHTLY_BATCH_BEST_EFFORT_JOBS:-post-market-audit}"
+
 # Grace between SIGTERM and SIGKILL when reaping a timed-out job's process group (#548)
 # and when `timeout --kill-after` escalates on its own direct child.
 JOB_KILL_GRACE="${NIGHTLY_BATCH_JOB_KILL_GRACE:-30}"
@@ -277,6 +289,32 @@ pause_engine() {
 }
 
 # ---------------------------------------------------------------------------
+# Re-assert the engine stayed paused for THIS job (#759 — the PRIMARY fix).
+# pause_engine runs ONCE at batch start, but the batch can run for >1h before the
+# contention-sensitive jobs — especially the FINAL post-market-audit. If anything
+# brought the engine back up mid-batch (a manual start, a reboot + Persistent
+# catch-up, a health-check restart), the heavy jobs run in contention exactly as on
+# 2026-06-22, where the engine was active (14 coordinators, load avg 38) and the
+# audit ~doubled past its cap. This is a CHEAP is-active probe before each job; it
+# only acts (re-stop + verify + WARN) if the engine actually crept back, and is a
+# no-op in the common case (engine already down). Guarantees the clean window holds
+# for every job, not just the earlier heavy ones (the #535 pause covered the start,
+# not each step). Reuses the same verified-stop discipline as pause_engine.
+# ---------------------------------------------------------------------------
+reassert_engine_paused() {
+    local key="$1"
+    [[ "$DRY_RUN" == "1" ]] && return 0
+    engine_is_active || return 0   # already paused → no-op (the common path)
+    logline "[pause:$key] engine ACTIVE again before this job — re-pausing to hold the clean window"
+    $SYSTEMCTL stop "$ENGINE_UNIT" 2>>"$LOG_FILE" || true
+    if engine_is_active; then
+        logline "[pause:$key] WARN: engine STILL active after re-stop — '$key' runs in contention"
+        echo "$(ts) WARN: engine still active before $key — running in contention" >&2
+        send_telegram "⚠️ <b>nightly-batch: engine crept back up before ${key}</b> — re-pause failed; this job runs in contention (as on 2026-06-22)."
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Job table — key | label | timeout(s) | command. Phase 1 reuses the EXISTING
 # proven wrappers/scripts. DAG order per PRD §4.2.
 # ---------------------------------------------------------------------------
@@ -300,6 +338,14 @@ job_label() {
 # Jobs in PARTIAL_OK_ON_TIMEOUT treat a clean rc=124 as partial progress, not failure.
 job_partial_ok_on_timeout() {
     case " $PARTIAL_OK_ON_TIMEOUT " in
+        *" $1 "*) return 0 ;;
+        *)        return 1 ;;
+    esac
+}
+# Jobs in BEST_EFFORT_JOBS: a NON-zero exit is surfaced loudly but does NOT fail the
+# batch (#759). See the BEST_EFFORT_JOBS comment above for the rationale.
+job_best_effort() {
+    case " $BEST_EFFORT_JOBS " in
         *" $1 "*) return 0 ;;
         *)        return 1 ;;
     esac
@@ -343,7 +389,14 @@ job_timeout() {
         # research re-rank from dominating the batch envelope. The process-group reap backs it.
         session-grid)     echo 1800;;
         winner-refresh)   echo 5400;;
-        post-market-audit) echo 1800;;
+        # Raised 1800→2700 (#759). The audit's INTRINSIC runtime is ~18.5 min at the
+        # current ~35-strategy count; on 2026-06-22 a contended box (engine creep + a
+        # heavy 181-trade day) ~doubled it past the 30-min cap → killed, no verdict, and
+        # the timeout cascaded the whole batch to status=1/FAILURE. 2700 (45 min) ≈ 2.4×
+        # the clean runtime — headroom for strategy growth + residual load, and would have
+        # survived that contended ~29-min run with margin. The reassert_engine_paused call
+        # below is the PRIMARY fix (keeps the audit near 18.5 min); this is the safety net.
+        post-market-audit) echo 2700;;
         *)                echo 1800;;
     esac
 }
@@ -477,8 +530,9 @@ main() {
 
     local failures=0
     local partials=0
+    local audit_failed=0
     local summary=""
-    local key label cmd to rc job_start dur tail
+    local key label cmd to rc job_start job_start_iso dur tail
 
     for key in $JOBS; do
         label="$(job_label "$key")"
@@ -492,6 +546,7 @@ main() {
 
         logline "[job:$key] START ($label) timeout=${to}s"
         job_start=$(date +%s)
+        job_start_iso="$(ts)"
         rc=0
 
         # Progress sentinel (#573): for a job that emits one, RESET it to 0 and EXPORT
@@ -510,6 +565,10 @@ main() {
                 echo 0 > "$pf" 2>/dev/null || true
                 export EDGE_VALIDATE_PROGRESS_FILE="$pf"
             fi
+            # #759: re-assert the engine is paused for THIS job before running it, so a
+            # mid-batch engine restart can't make the contention-sensitive jobs (esp. the
+            # final post-market-audit) run against the live 12-worker coordinator.
+            reassert_engine_paused "$key"
             run_one_job "$cmd" "$to" || rc=$?
         fi
 
@@ -517,6 +576,54 @@ main() {
         if [[ "$rc" == "0" ]]; then
             logline "[job:$key] OK (${dur}s)"
             summary="${summary}%0A✅ ${label} (${dur}s)"
+        elif job_best_effort "$key"; then
+            # #759: a best-effort job (the post-market audit) failed/timed out. Surface
+            # LOUDLY but do NOT count toward `failures` (which drives the batch verdict +
+            # exit code) — the engine is restored by the trap and the other jobs are fine.
+            # A best-effort rc=0 is handled by the OK branch above, so we only reach here on
+            # a genuine "audit could not run" (timeout 124 or wrapper rc!=0), never on a
+            # clean run with Category-F FINDINGS (the wrapper exits 0 + surfaces its verdict).
+            audit_failed=$((audit_failed + 1))
+            local be_reason="rc=$rc"
+            [[ "$rc" == "124" ]] && be_reason="TIMEOUT after ${to}s cap"
+            logline "[job:$key] BEST-EFFORT FAILURE — ${be_reason}; surfaced loudly, batch NOT failed (#759)"
+            summary="${summary}%0A🚨 ${label} — ${be_reason} (best-effort: surfaced, batch NOT failed)"
+            # AC2: an audit failure must be loudly surfaced via the audit-runs.jsonl
+            # result=error row. The wrapper writes its OWN error row when it runs to
+            # completion (rc!=0). On a TIMEOUT (rc=124) the wrapper was killed mid-run and
+            # wrote NOTHING — so the batch writes the row here so the day's miss is never
+            # silently dropped. (Only post-market-audit reaches this with a JSONL contract;
+            # gate on the verdict-file location to stay generic if BEST_EFFORT_JOBS grows.)
+            if [[ "$rc" == "124" && "$key" == "post-market-audit" && "$DRY_RUN" != "1" ]]; then
+                # Only the batch can write the error row on a TIMEOUT — the killed wrapper
+                # wrote nothing. Guard against a needless/duplicate row: if a FRESH
+                # (today-dated) verdict already exists, the day's fidelity verdict is NOT
+                # missing — either the wrapper somehow completed and wrote its OWN error
+                # row (the near-nil "audit script itself exits 124" case), or a manual
+                # audit produced today's verdict earlier. In both, writing here would
+                # duplicate the row / contradict a real verdict, so SKIP. We write only
+                # when today's verdict is genuinely absent — exactly AC2's "without
+                # silently dropping the day's verdict" (verified by S34 vs S38).
+                local vfile vline vtoday
+                vfile="$ENGINE_DIR/post_market_audit_verdict.txt"
+                vtoday="$(date -u +%Y-%m-%d)"
+                vline=""
+                [[ -f "$vfile" ]] && vline="$(head -n1 "$vfile" 2>/dev/null || true)"
+                if [[ "$vline" == *"date=${vtoday}"* ]]; then
+                    logline "[job:$key] timeout, but a today-dated verdict already exists — NOT writing a duplicate error row"
+                elif ! bash "$SCRIPT_DIR/log_audit_run.sh" post_market nightly-batch error \
+                    "${vtoday}: in-batch audit TIMED OUT after ${to}s cap (best-effort; batch not failed)" \
+                    "" "audit timeout rc=124 (${to}s cap)" "$job_start_iso" \
+                    >>"$LOG_FILE" 2>&1; then
+                    # Double-failure (timeout + JSONL append both fail) — the PMC gate row
+                    # is lost. The unconditional 🚨 Telegram below still surfaces the day to
+                    # the human, but make the lost gate row greppable in the journal with an
+                    # ALARM token (matching the wrapper's own ALARM-token convention).
+                    logline "[job:$key] ALARM: could not write timeout audit-runs error row — PMC gate signal lost"
+                    echo "$(ts) ALARM: could not write timeout audit-runs error row for $key" >&2
+                fi
+            fi
+            send_telegram "🚨 <b>Post-market audit ${be_reason}</b> — fidelity verdict NOT produced today. Audit is best-effort, so the batch is NOT marked FAILED; re-run manually: <code>bash scripts/post-market-audit-wrapper.sh</code>"
         elif [[ "$rc" == "124" ]]; then
             if job_partial_ok_on_timeout "$key"; then
                 # A partial-OK job hit the cap. But a clean 124 alone can't tell a healthy
@@ -581,13 +688,17 @@ main() {
     # Report the batch result. The restore trap (EXIT) sends the ground-truth
     # engine-restored/DOWN message AFTER this, so we do NOT claim the engine is
     # back here — we just report job outcomes.
+    # #759: a best-effort audit miss does NOT make the batch FAILED, but the COMPLETE
+    # headline must still flag it so a lost fidelity verdict is never read as fully clean.
+    local audit_note=""
+    [[ "$audit_failed" -gt 0 ]] && audit_note=" ⚠️ audit best-effort FAILED (see 🚨)"
     if [[ "$failures" -eq 0 ]]; then
         if [[ "$partials" -gt 0 ]]; then
-            logline "===== nightly-batch COMPLETE ($partials partial, ${total_dur}s) ====="
-            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s, ${partials} partial)${summary}"
+            logline "===== nightly-batch COMPLETE ($partials partial, $audit_failed audit-miss, ${total_dur}s) ====="
+            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s, ${partials} partial)${audit_note}${summary}"
         else
-            logline "===== nightly-batch COMPLETE (all jobs ok, ${total_dur}s) ====="
-            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${summary}"
+            logline "===== nightly-batch COMPLETE (all jobs ok, $audit_failed audit-miss, ${total_dur}s) ====="
+            send_telegram "🌙 <b>Nightly batch COMPLETE</b> (${total_dur}s)${audit_note}${summary}"
         fi
     else
         tail=$(tail -n 25 "$LOG_FILE" 2>/dev/null | html_escape)
