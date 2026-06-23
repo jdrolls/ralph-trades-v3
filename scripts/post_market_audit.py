@@ -61,6 +61,63 @@ COMPOUND_COINCIDENCE_MAX_SECS = 180
 # masking-hole guard). Extend only as a type is empirically confirmed as drift.
 DRIFT_PRONE_STRATEGY_TYPES = frozenset({"trend_mtf"})
 
+# --- Category groupings for the audit summary rollup (issue #761 Workstream B) ---
+# Benign-by-design BT-vs-live differences fold into ONE "matched + acceptable
+# variance" subtotal and NEVER into the findings tally:
+#   - A_MATCH               perfect fidelity
+#   - B_DATA_SOURCE         bar-boundary timing / stateful re-entry skip drift (|BT-Live|<=2, no real flip)
+#   - B_DATA_SOURCE_DRIFT   trend_mtf EMA extras (isolated/distributed) + executor-faithful flips (#694)
+#   - C_FLAT_GATE           live session-end flatten / HFT churn suppression (expected)
+#   - D_RISK_GATE           live risk-manager suppressed entries (expected; never a bug)
+#   - E_DEDUP               reserved benign class
+#   - G_DATA_QUALITY        market-data unavailable (data quality, not an executor bug)
+#   - LIVE_NO_BT            log-only mode, no backtest comparison performed
+# FINDING_CATS require operator attention (real execution-logic bugs / suppression
+# divergence). NEEDS_REVIEW_CATS are surfaced separately — neither matched nor a
+# confirmed finding. These frozensets are the single source of truth for the rollup;
+# the per-category ⚠/blank marker logic in main() stays unchanged.
+ACCEPTABLE_VARIANCE_CATS = frozenset({
+    "A_MATCH",
+    "B_DATA_SOURCE",
+    "B_DATA_SOURCE_DRIFT",
+    "C_FLAT_GATE",
+    "D_RISK_GATE",
+    "E_DEDUP",
+    "G_DATA_QUALITY",
+    "LIVE_NO_BT",
+})
+FINDING_CATS = frozenset({
+    "F_BUG_PHANTOM_TRADES",
+    "F_BUG_DIRECTION_MISMATCH",
+    "F_BUG_EXTRA_TRADES",
+    "I_SUPPRESSION_DIVERGENCE",
+})
+NEEDS_REVIEW_CATS = frozenset({
+    "G_DATA_QUALITY_DEGRADED",
+    "H_PARAMETER_RACE",
+    "UNKNOWN",
+    "ERROR",
+})
+
+
+def summarize_category_rollup(categories: dict) -> dict:
+    """Roll per-category strategy counts into three buckets for the audit summary
+    (issue #761 Workstream B). Benign feed-drift and live safety-gate categories
+    fold into ``acceptable_variance`` and never into ``findings``.
+
+    ``categories`` maps category-name -> list of strategy dicts. Unknown keys are
+    ignored (never silently counted as a finding). Returns a dict with integer
+    subtotals: ``acceptable_variance``, ``findings``, ``needs_review``.
+    """
+    def _count(cats: frozenset) -> int:
+        return sum(len(categories.get(c, [])) for c in cats)
+
+    return {
+        "acceptable_variance": _count(ACCEPTABLE_VARIANCE_CATS),
+        "findings": _count(FINDING_CATS),
+        "needs_review": _count(NEEDS_REVIEW_CATS),
+    }
+
 
 def _normalize_to_utc(df: pd.DataFrame) -> pd.DataFrame:
     """Force a DataFrame's index to tz-aware UTC. tz-naive is assumed UTC."""
@@ -3259,6 +3316,23 @@ def main() -> int:
                 else " "
             )
             print(f"  {marker} {cat:30} {count} strategies")
+
+    # Acceptable-variance rollup (issue #761 Workstream B): fold benign feed-drift
+    # and live safety-gate categories into ONE matched/acceptable-variance subtotal
+    # so the report visibly treats them as PASS — never as a finding or "unmatched".
+    rollup = summarize_category_rollup(categories)
+    print(
+        f"\n  ✅ MATCHED + ACCEPTABLE VARIANCE: {rollup['acceptable_variance']} strategies"
+        f"  (perfect matches, feed/timing drift, live risk/flat-gate suppression — counted as PASS)"
+    )
+    if rollup["needs_review"]:
+        print(
+            f"  ⚠ NEEDS REVIEW (data degraded / unknown): {rollup['needs_review']} strategies"
+        )
+    print(
+        f"  {'⚠' if rollup['findings'] else '✓'} FINDINGS (Category F / I): "
+        f"{rollup['findings']} strategies"
+    )
 
     audit_degradation = compute_audit_degradation(
         categories,
