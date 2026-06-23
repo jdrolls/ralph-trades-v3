@@ -784,6 +784,23 @@ def _strategy_id_of(strategy):
         return None
 
 
+def _strategy_had_risk_gate(strategy, log_info) -> bool:
+    """#761 — True iff this strategy had a logged risk-gate event (daily_loss_limit /
+    emergency_disable / #581 soft-block) that apply_risk_gate_to_bt_entries may have used
+    to suppress BT entries. Used to scope the timing-aware A_MATCH tightening to ONLY
+    gate-affected strategies, so every other strategy's classification stays byte-identical."""
+    if not log_info:
+        return False
+    sid = _strategy_id_of(strategy)
+    if sid is None:
+        return False
+    return (
+        sid in log_info.get("daily_loss_limit_strategy_ids", set())
+        or sid in log_info.get("emergency_disabled_strategy_ids", set())
+        or sid in log_info.get("risk_gate_softblock_span_by_strategy", {})
+    )
+
+
 def _strategy_type_of(strategy):
     """Extract the strategy_type_id from the strategy row (#700).
 
@@ -798,6 +815,111 @@ def _strategy_type_of(strategy):
     except (TypeError, KeyError, IndexError):
         pass
     return getattr(strategy, "strategy_type_id", None)
+
+
+def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=None,
+                                  timing_tolerance_secs=0):
+    """#761 Workstream A (A2 — replay live's logged gate events). Drop BT counterfactual
+    entries that fall AFTER live's OWN logged risk-gate event for this strategy, so the
+    backtest declines the same trades live's risk manager declined — bringing the BT up
+    to live's reality (the issue's framing) instead of re-simulating the risk manager.
+
+    SAFE BY CONSTRUCTION (anti-masking — preserves the post_market_audit.py:509 anti-criterion):
+      * Suppresses ONLY when there is POSITIVE logged gate evidence for THIS strategy —
+        never speculatively. A strategy with no gate event is returned unchanged.
+      * Reduces ONLY the BT count (entries), never live trades. A live-side bug
+        (phantom/flip — classified off the live side) is untouched, and a missed signal
+        BEFORE the cutoff is untouched. So a real divergence can never be masked.
+      * Cutoff is live's ACTUAL gate-fire timestamp; entries at/before it are kept.
+
+    Gate sources, in priority order:
+      1. emergency_disable (max_drawdown breaker) — live stopped at the disable time.
+         No parseable timestamp => the seat was disabled (treat session-wide, drop all).
+      2. daily_loss_limit — live took no NEW entries after the limit hit.
+      3. soft-block span (#581 unloaded-balance maxDD) — live blocked entries across it.
+
+    Returns (filtered_entries, note); note is None when nothing was suppressed.
+    """
+    if not entries or not log_info:
+        return entries, None
+
+    cutoff_map = log_info.get("risk_gate_cutoff_ts_by_strategy", {})
+    # The gate window is (cutoff_start, cutoff_end]. cutoff_start=None => session-wide;
+    # cutoff_end=None => OPEN-ended (live stays stopped for the rest of the session).
+    cutoff_start = None
+    cutoff_end = None
+    reason = None
+
+    if strategy_id in log_info.get("emergency_disabled_strategy_ids", set()):
+        # emergency_disable (max_drawdown breaker) is terminal for the session: open-ended.
+        cutoff_start = cutoff_map.get(strategy_id)   # None -> session-wide (handled below)
+        reason = "emergency_disable (max_drawdown)"
+    elif strategy_id in log_info.get("daily_loss_limit_strategy_ids", set()):
+        # daily_loss_limit stops NEW entries from the hit onward: open-ended. (If live later
+        # recovers and re-enters, the proximity guard below keeps those entries.)
+        ts = cutoff_map.get(strategy_id)
+        if ts is not None:
+            cutoff_start, reason = ts, "daily_loss_limit"
+        # daily_loss_limit with no parseable timestamp: cannot bound a mid-session cutoff,
+        # so DO NOT suppress (anti-masking — never guess the cutoff). Falls through.
+
+    if reason is None:
+        span = log_info.get("risk_gate_softblock_span_by_strategy", {}).get(strategy_id)
+        if span:
+            # #581 soft-block is a BOUNDED window [first_ts, last_ts] — live resumed trading
+            # AFTER it ended, so suppression MUST stop at span[1]. Treating it as open-ended
+            # would wrongly suppress a missed POST-span BT signal (masking it as A_MATCH).
+            cutoff_start, cutoff_end = span[0], span[1]
+            reason = "max_drawdown_real_balance_unloaded soft-block"
+
+    if reason is None:
+        return entries, None  # no positive gate evidence -> never suppress
+
+    # Proximity guard (anti-masking + accuracy): suppress a post-gate BT entry ONLY if live
+    # did NOT take a trade near it. If a live trade sits within timing tolerance, the gate did
+    # not actually stop live there (daily_loss_limit throttles 1/5min and re-opens on pnl
+    # recovery, so live CAN re-enter after the earliest hit) — keep the BT entry so classify
+    # still pairs it (or surfaces a flip/phantom). Dropping it would let a missed pre-gate BT
+    # signal + a phantom post-gate live trade collapse into a false count match.
+    live_ts = []
+    for lt in (live_trades or []):
+        try:
+            live_ts.append(_ts_naive(lt["opened_at"]))
+        except (KeyError, TypeError):
+            continue
+
+    def _live_near(entry_ts) -> bool:
+        return any(abs((entry_ts - lts).total_seconds()) <= timing_tolerance_secs for lts in live_ts)
+
+    def _in_gate_window(et) -> bool:
+        # cutoff_start None => session-wide (every entry in window). Otherwise the gate was
+        # active in (cutoff_start, cutoff_end]; cutoff_end None => open-ended to session end.
+        if cutoff_start is None:
+            return True
+        if et <= cutoff_start:
+            return False
+        return cutoff_end is None or et <= cutoff_end
+
+    kept, suppressed = [], 0
+    for e in entries:
+        et = _ts_naive(e["time"])
+        if _in_gate_window(et) and not _live_near(et):
+            suppressed += 1            # live genuinely declined this in-gate-window signal
+        else:
+            kept.append(e)
+
+    if suppressed <= 0:
+        return entries, None
+    if cutoff_start is None:
+        where = "session-wide"
+    elif cutoff_end is not None:
+        where = f"in {cutoff_start:%H:%M:%S}-{cutoff_end:%H:%M:%S}Z"
+    else:
+        where = f"after {cutoff_start:%H:%M:%S}Z"
+    return kept, (
+        f"suppressed {suppressed} BT entr{'y' if suppressed == 1 else 'ies'} "
+        f"({reason}, {where}; {len(kept)} kept)"
+    )
 
 
 def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None):
@@ -833,7 +955,18 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
 
     # Check A: exact match
     if bt_count == live_count and bt_dirs == live_dirs:
-        return "A_MATCH", f"BT={bt_count} Live={live_count} directions match"
+        # #761 anti-masking: for a strategy whose BT was risk-gate-suppressed
+        # (apply_risk_gate_to_bt_entries dropped post-gate entries), equal count+direction
+        # is NOT sufficient. Suppression can manufacture a count coincidence — a MISSED
+        # pre-gate BT signal + a PHANTOM post-gate live trade both reduce to count 1, same
+        # direction — that the count-only check would false-label A_MATCH, masking two real
+        # bugs (the :509 anti-criterion). For these strategies require the surviving entries
+        # to actually PAIR within timing tolerance; otherwise fall through so the divergence
+        # is surfaced. Non-gate strategies are unaffected (byte-identical classification).
+        if not _strategy_had_risk_gate(strategy, log_info) or (
+            count_unmatched_bt_entries(bt_entries, live_trades, timing_tolerance_secs) == 0
+        ):
+            return "A_MATCH", f"BT={bt_count} Live={live_count} directions match"
 
     # Check F: phantom trades (live with no BT signal)
     if bt_count == 0 and live_count > 0:
@@ -1087,6 +1220,25 @@ def _record_softblock_span(patterns: dict, sid: int, line: str) -> None:
             span[1] = ts
 
 
+def _record_risk_gate_cutoff(patterns: dict, sid: int, line: str) -> None:
+    """#761 A2 — record the EARLIEST timestamp at which a HARD risk gate
+    (daily_loss_limit hit / max_drawdown emergency-disable) fired for a strategy.
+    The BT counterfactual suppresses entries after this cutoff so it declines the
+    same trades live declined. Lines without a parseable timestamp are ignored (they
+    cannot bound the cutoff — the strategy still lands in the *_strategy_ids set, so a
+    timeless gate is handled as session-wide by apply_risk_gate_to_bt_entries)."""
+    tm = _LOG_TIMESTAMP_RE.match(line)
+    if not tm:
+        return
+    try:
+        ts = datetime.strptime(f"{tm.group(1)} {tm.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    cur = patterns["risk_gate_cutoff_ts_by_strategy"].get(sid)
+    if cur is None or ts < cur:
+        patterns["risk_gate_cutoff_ts_by_strategy"][sid] = ts
+
+
 def _line_within_mt_day(line: str, utc_start: datetime, utc_end: datetime) -> bool:
     """Return True iff the UTC-stamped log line falls inside the MT-day
     [utc_start, utc_end] window. Lines that don't begin with a parseable
@@ -1187,6 +1339,11 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         "risk_gate_softblock_by_strategy": defaultdict(lambda: defaultdict(int)),
         "risk_gate_softblock_persistent_strategy_ids": set(),
         "risk_gate_softblock_span_by_strategy": {},
+        # #761 A2 — earliest UTC timestamp a HARD risk gate (daily_loss_limit /
+        # max_drawdown emergency-disable) fired per strategy. The BT counterfactual
+        # suppresses entries AFTER this cutoff so it declines the same trades live's
+        # risk manager declined (apply_risk_gate_to_bt_entries).
+        "risk_gate_cutoff_ts_by_strategy": {},
         # Issue #586 item 1 — per-strategy count of ACTIONABLE signals the
         # executor discarded via the late-bucket stale-break (`late_bucket_skipped`
         # marker, emitted from generate_signal). A base_tf bucket completing
@@ -1343,12 +1500,16 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 patterns["daily_loss_limit_hit"].append(line)
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["daily_loss_limit_strategy_ids"].add(int(m.group(1)))
+                    sid = int(m.group(1))
+                    patterns["daily_loss_limit_strategy_ids"].add(sid)
+                    _record_risk_gate_cutoff(patterns, sid, line)  # #761 A2
             elif "max_drawdown_hit_disabling" in line:
                 patterns["max_drawdown_hit"].append(line)
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
-                    patterns["emergency_disabled_strategy_ids"].add(int(m.group(1)))
+                    sid = int(m.group(1))
+                    patterns["emergency_disabled_strategy_ids"].add(sid)
+                    _record_risk_gate_cutoff(patterns, sid, line)  # #761 A2
             # Issue #581 — risk-gate SOFT-BLOCK (unloaded real balance). The
             # `_persistent` escalation line CONTAINS the base marker substring,
             # so it MUST be matched FIRST, else the base branch swallows it and
@@ -3120,6 +3281,18 @@ def main() -> int:
                 error = str(e)[:60]
                 entries = None
 
+            # #761 A2 — mirror live's risk gate into the BT counterfactual BEFORE
+            # classification: drop BT entries after live's OWN logged risk-gate event for
+            # this strategy so the BT declines the same trades live declined (D_RISK_GATE
+            # divergence -> A_MATCH). Positive-evidence-only + BT-count-only (never masks a
+            # live-side bug). No-op when there is no gate evidence for this strategy.
+            gate_note = None
+            if entries:
+                _gate_tol = TF_MINUTES.get(params.get("base_timeframe", "1m"), 1) * 60 * 3
+                entries, gate_note = apply_risk_gate_to_bt_entries(
+                    entries, sid, log_info, live_trades, _gate_tol
+                )
+
             if error and "No data" in error:
                 cat = "G_DATA_QUALITY"
                 explanation = error
@@ -3152,6 +3325,9 @@ def main() -> int:
                 cat, explanation = classify_divergence(
                     s, entries, live_trades, rejections, tf_mins, log_info
                 )
+                # #761 A2 — keep a trace when the risk-gate model aligned the BT to live.
+                if gate_note:
+                    explanation = f"{explanation} [risk-gate model: {gate_note}]"
                 # G: downgrade F_BUG to B_DATA_SOURCE if the instrument rolled today
                 # (contract-roll divergence is expected, not an executor bug)
                 base_sym = instr.split(".")[0]
