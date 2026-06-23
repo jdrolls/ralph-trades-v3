@@ -2,6 +2,15 @@
 
 Filed as part of issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17).
 
+> **⚠️ CURRENT BEHAVIOR (updated 2026-06-22) — read this first.** The parity check is now **daily + self-healing**, not every-30-min + alert-only. Most of the prose below describes the original 2026-05 design and is being progressively updated; where it conflicts with this banner, **this banner wins**.
+>
+> - **Schedule:** once **daily at 02:00 MT** (launchd `StartCalendarInterval`), not `StartInterval=1800`.
+> - **Entry point:** `~/live/scripts/ralph-parity-selfheal.sh` (operator wrapper, lives in the `jdrolls/live` repo — deliberately OUTSIDE this repo so editing it can't trip the Mac-primary parity baseline). It calls the unchanged read-only `scripts/check-deploy-parity.sh`.
+> - **Self-heal:** on drift, it auto-runs `git pull --ff-only origin main` on **whichever host (dora and/or the Mac primary) is clean and strictly behind origin/main**, then re-verifies. A dirty/diverged/unreachable host is NOT auto-pulled.
+> - **Telegram is exception-only:** success and auto-heal are **silent** (logged to `~/Library/Logs/ralph-parity-selfheal.log`). Exactly ONE `🚨 [parity-selfheal]` message fires, and only when an auto-pull could not restore parity (dirty/diverged tree, host unreachable, origin/main unresolved, or still-mismatched after the pull). No more STARTING / OK spam.
+> - **The old wrapper** `scripts/check-deploy-parity-cron.sh` (every-30-min STARTING/OK/FAILED) is **superseded and no longer wired** to launchd. Left in-tree for now; safe to retire in a follow-up.
+> - The "## Telegram alert interpretation", "## Registering the cron", and cadence tables below still describe the old wrapper — treat them as historical until rewritten.
+
 ## Why this exists
 
 Production `ralph-live` ran 3+ days on stale code (`engine/src/live/executor.py` was 37,415 bytes smaller on dora than Mac, `mtime` 2026-05-14 vs 2026-05-17). PRs #283 and #289 had been merged on the assumption Syncthing was propagating; it wasn't, because Mac's `.stignore` silently excluded `/ralph-trades-v3/engine/` with the comment "Trading-data heavy trees — stay jarvis-only" — an exclusion from an earlier operating model when engine code lived on Jarvis only.
@@ -70,16 +79,23 @@ Then save the plist below as `~/Library/LaunchAgents/com.jdrolls.parity-check.pl
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>/Users/jdrolls/live/ralph-trades-v3/scripts/check-deploy-parity-cron.sh</string>
+    <string>/Users/jdrolls/live/scripts/ralph-parity-selfheal.sh</string>
   </array>
-  <key>StartInterval</key>
-  <integer>1800</integer>
+  <!-- Daily, overnight at 02:00 local (MT). Replaced StartInterval=1800
+       (every 30 min) on 2026-06-22. Self-heals silently; Telegram exception-only. -->
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>2</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
   <key>RunAtLoad</key>
-  <true/>
+  <false/>
   <key>StandardOutPath</key>
-  <string>/Users/jdrolls/Library/Logs/parity-check.out.log</string>
+  <string>/Users/jdrolls/Library/Logs/ralph-parity-selfheal.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/jdrolls/Library/Logs/parity-check.err.log</string>
+  <string>/Users/jdrolls/Library/Logs/ralph-parity-selfheal.err.log</string>
 </dict>
 </plist>
 ```
