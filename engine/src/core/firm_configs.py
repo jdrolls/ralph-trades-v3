@@ -1155,6 +1155,11 @@ def score_winner_for_firm(
     if df_1m.empty:
         return {"error": f"No data for {base_symbol}"}
 
+    # Issue #767: capture the actual max bar timestamp of the data used in THIS
+    # scoring run so the writer can keep winner_firm_scores.data_end_timestamp
+    # fresh on every rescore (FindStrategy's freshness gate reads this column).
+    data_end_timestamp = df_1m.index.max()
+
     # Generate signals
     try:
         signals = strategy.generate_signals(data, params_copy)
@@ -1193,6 +1198,7 @@ def score_winner_for_firm(
             "pa_score": 0.0,
             "apex_score": apex_score,
             "winner_mode": winner_mode,
+            "data_end_timestamp": data_end_timestamp,
             "news_safe": (
                 bool(news_exposure["news_safe"]) if news_exposure is not None else None
             ),
@@ -1249,6 +1255,7 @@ def score_winner_for_firm(
         "pa_score": pa_score_val,
         "apex_score": apex_score,
         "winner_mode": winner_mode,
+        "data_end_timestamp": data_end_timestamp,
         "news_safe": (
             bool(news_exposure["news_safe"]) if news_exposure is not None else None
         ),
