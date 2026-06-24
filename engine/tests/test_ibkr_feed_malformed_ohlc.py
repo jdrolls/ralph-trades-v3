@@ -117,6 +117,41 @@ def test_ohlc_violations_nan_is_flagged():
 
 
 # --------------------------------------------------------------------------
+# _live_bar_violations covers the FULL CHECK surface (ordering + volume + finiteness)
+# --------------------------------------------------------------------------
+
+
+def test_live_bar_violations_valid_bar_is_clean():
+    assert IBKRFeed._live_bar_violations(o=99.75, h=100.25, l=99.5, c=100.0, volume=1000) == []
+
+
+def test_live_bar_violations_negative_volume_flagged():
+    # Valid OHLC ordering, but volume < 0 violates live_bars_volume_nonneg —
+    # the SIBLING CHECK that the ordering-only guard missed (Forge/Engineer HIGH).
+    bad = IBKRFeed._live_bar_violations(o=99.75, h=100.25, l=99.5, c=100.0, volume=-5)
+    assert "volume>=0" in bad
+    # ordering is fine, so that's the ONLY violation
+    assert bad == ["volume>=0"]
+
+
+def test_live_bar_violations_inf_flagged():
+    # inf high PASSES every ordering predicate but is a garbage DOUBLE PRECISION.
+    bad = IBKRFeed._live_bar_violations(o=100.0, h=float("inf"), l=99.0, c=100.0, volume=10)
+    assert "nonfinite_ohlc" in bad
+
+
+def test_live_bar_violations_nan_flagged():
+    bad = IBKRFeed._live_bar_violations(o=float("nan"), h=100.0, l=99.0, c=100.0, volume=10)
+    assert "nonfinite_ohlc" in bad
+
+
+def test_live_bar_violations_ordering_and_volume_both():
+    bad = IBKRFeed._live_bar_violations(o=100.0, h=99.0, l=98.0, c=100.5, volume=-1)
+    assert "high>=close" in bad
+    assert "volume>=0" in bad
+
+
+# --------------------------------------------------------------------------
 # Write path: malformed bar is skipped, not inserted
 # --------------------------------------------------------------------------
 
@@ -151,6 +186,49 @@ def test_valid_bar_inserts_normally():
     )
     assert len(fake_db.calls) == 1
     assert (attempted, affected, malformed) == (1, 1, 0)
+
+
+def test_negative_volume_bar_skipped_not_inserted():
+    """Valid ordering + negative volume must be skipped (live_bars_volume_nonneg),
+    NOT sent raw to abort the batch (Forge/Engineer HIGH)."""
+    records = [
+        _good_bar(datetime(2026, 6, 24, 18, 0), close=2.50),
+        _bar(datetime(2026, 6, 24, 18, 1), o=2.49, h=2.51, l=2.48, c=2.50, volume=-3),
+        _good_bar(datetime(2026, 6, 24, 18, 2), close=2.52),
+    ]
+    fake_db, (attempted, affected, malformed) = _run_write(records)
+    assert attempted == 2 and affected == 2 and malformed == 1
+    written_minutes = {p["bar_start_utc"].minute for _s, p in fake_db.calls}
+    assert written_minutes == {0, 2}
+
+
+def test_inf_bar_skipped_not_inserted():
+    bad = _bar(datetime(2026, 6, 24, 18, 0), o=2.5, h=float("inf"), l=2.4, c=2.5)
+    fake_db, (attempted, affected, malformed) = _run_write([bad])
+    assert fake_db.calls == []
+    assert malformed == 1
+
+
+def test_unparseable_record_missing_key_skipped():
+    """A malformed dict (missing key) must be skipped, not raise mid-loop and
+    abort the batch (Forge MED — parse not isolated from the write loop)."""
+    records = [
+        _good_bar(datetime(2026, 6, 24, 18, 0), close=2.50),
+        {"timestamp": datetime(2026, 6, 24, 18, 1), "open": 2.5, "high": 2.6, "low": 2.4},  # no close/volume
+        _good_bar(datetime(2026, 6, 24, 18, 2), close=2.52),
+    ]
+    fake_db, (attempted, affected, malformed) = _run_write(records)
+    assert attempted == 2 and affected == 2 and malformed == 1
+    written_minutes = {p["bar_start_utc"].minute for _s, p in fake_db.calls}
+    assert written_minutes == {0, 2}
+
+
+def test_unparseable_record_none_value_skipped():
+    bad = {"timestamp": datetime(2026, 6, 24, 18, 0), "open": None, "high": 2.6,
+           "low": 2.4, "close": 2.5, "volume": 10}
+    fake_db, (attempted, affected, malformed) = _run_write([bad])
+    assert fake_db.calls == []
+    assert malformed == 1
 
 
 # --------------------------------------------------------------------------
