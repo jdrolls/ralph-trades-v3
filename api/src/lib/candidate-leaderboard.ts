@@ -1,0 +1,193 @@
+/**
+ * Candidate leaderboard (#772, wave 2/5 of #769).
+ *
+ * Pure, DB-free helpers for the `/api/leaderboard/candidates` endpoint:
+ *   - the raw `candidate_leaderboard` view row shape (#771),
+ *   - the gate-aware sort whitelist,
+ *   - `toCandidateEntry()` — maps one view row to the structured `gates` entry.
+ *
+ * Kept free of any DB import so the response-shape contract is unit-testable
+ * against fixture rows (no live database). The route in `routes/leaderboard.ts`
+ * owns the SQL; this module owns the shape.
+ */
+
+export type GateStatus = 'passed' | 'pending' | 'failed' | 'not_scored';
+
+/**
+ * One row of the read-only `candidate_leaderboard` view created in #771
+ * (migrate_2026-06-23_candidate_leaderboard.sql). Grain: one row per
+ * (winner_id, firm). postgres.js returns NUMERIC/int8 as strings and float8/int4
+ * as numbers; the mapper coerces, so numeric fields are typed loosely here.
+ */
+export interface CandidateLeaderboardRow {
+  winner_id: string;
+  firm: string;
+  winner_name: string | null;
+  strategy_type_id: string;
+  instrument_id: string;
+  winner_mode: string | null;
+  profit_factor: number | string | null;
+  max_drawdown: number | string | null;
+  best_session: string | null;
+  session_verdict_kind: string | null;
+  session_grid_version: number | string | null;
+  session_oos_pvalue: number | string | null;
+  oos_trade_count: number | string | null;
+  trades_per_tradeable_day: number | string | null;
+  news_safe: boolean | null;
+  news_pct_pnl: number | string | null;
+  contract_compatible: boolean | null;
+  eval_score: number | string | null;
+  pa_score: number | string | null;
+  account_size: number | string | null;
+  ft_graduated_eval_at: string | Date | null;
+  ft_graduated_pa_at: string | Date | null;
+  ft_forward_score_eval: number | string | null;
+  ft_forward_score_pa: number | string | null;
+  ft_sim_trade_count: number | string | null;
+  ft_status: string | null;
+  live_seat_count: number | string | null;
+  current_grid_version: number | string | null;
+  stale_session: boolean | null;
+  gate_session: GateStatus;
+  gate_daily: GateStatus;
+  gate_forward_test: GateStatus;
+  gate_execution_verified: GateStatus;
+  gate_news_safe: GateStatus;
+  gate_contract_compatible: GateStatus;
+}
+
+export interface CandidateGates {
+  session: {
+    best_session: string | null;
+    verdict: string | null;
+    p_value: number | null;
+    oos_count: number | null;
+    grid_version: number | null;
+    stale: boolean | null;
+    status: GateStatus;
+  };
+  daily: {
+    tpd: number | null;
+    passes: boolean;
+    status: GateStatus;
+  };
+  forward_test: {
+    graduated_eval: boolean;
+    graduated_pa: boolean;
+    forward_score_eval: number | null;
+    forward_score_pa: number | null;
+    sim_trade_count: number | null;
+    status: GateStatus;
+  };
+  // Tri-state by design: null = never deployed (no live seat, deployed-subset
+  // only); true = at least one execution_verified seat; false = deployed but
+  // not yet verified (pending) or failed/quarantined.
+  execution_verified: boolean | null;
+  news_safe: boolean | null;
+  contract_compatible: boolean | null;
+}
+
+export interface CandidateEntry {
+  winner_id: string;
+  firm: string;
+  winner_name: string | null;
+  strategy_type_id: string;
+  instrument_id: string;
+  winner_mode: string | null;
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  eval_score: number | null;
+  pa_score: number | null;
+  account_size: number | null;
+  live_seat_count: number;
+  current_grid_version: number | null;
+  gates: CandidateGates;
+}
+
+/** Coerce a possibly-stringified numeric (postgres.js NUMERIC/int8) to number|null. */
+function num(v: number | string | null | undefined): number | null {
+  if (v === null || v === undefined) return null;
+  const n = typeof v === 'number' ? v : Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Coerce live_seat_count to a non-negative integer (view casts ::integer, COALESCE 0). */
+function intOr0(v: number | string | null | undefined): number {
+  const n = num(v);
+  return n === null ? 0 : Math.trunc(n);
+}
+
+/**
+ * Map a `candidate_leaderboard` view row to the structured candidate entry with
+ * the per-gate `gates` object specified in #772.
+ *
+ * Gate statuses come straight from the view's derived `gate_*` columns (#771) —
+ * we do NOT re-derive them here, so the API and the DB agree by construction.
+ */
+export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
+  const execStatus = row.gate_execution_verified;
+  return {
+    winner_id: row.winner_id,
+    firm: row.firm,
+    winner_name: row.winner_name,
+    strategy_type_id: row.strategy_type_id,
+    instrument_id: row.instrument_id,
+    winner_mode: row.winner_mode,
+    profit_factor: num(row.profit_factor),
+    max_drawdown: num(row.max_drawdown),
+    eval_score: num(row.eval_score),
+    pa_score: num(row.pa_score),
+    account_size: num(row.account_size),
+    live_seat_count: intOr0(row.live_seat_count),
+    current_grid_version: num(row.current_grid_version),
+    gates: {
+      session: {
+        best_session: row.best_session,
+        verdict: row.session_verdict_kind,
+        p_value: num(row.session_oos_pvalue),
+        oos_count: num(row.oos_trade_count),
+        grid_version: num(row.session_grid_version),
+        stale: row.stale_session,
+        status: row.gate_session,
+      },
+      daily: {
+        tpd: num(row.trades_per_tradeable_day),
+        passes: row.gate_daily === 'passed',
+        status: row.gate_daily,
+      },
+      forward_test: {
+        graduated_eval: row.ft_graduated_eval_at != null,
+        graduated_pa: row.ft_graduated_pa_at != null,
+        forward_score_eval: num(row.ft_forward_score_eval),
+        forward_score_pa: num(row.ft_forward_score_pa),
+        sim_trade_count: num(row.ft_sim_trade_count),
+        status: row.gate_forward_test,
+      },
+      // null when never deployed ('not_scored'); else true iff a verified seat.
+      execution_verified: execStatus === 'not_scored' ? null : execStatus === 'passed',
+      news_safe: row.news_safe,
+      contract_compatible: row.contract_compatible,
+    },
+  };
+}
+
+/**
+ * Gate-aware sort whitelist. Keys are the `sort` query values; values are the
+ * raw `candidate_leaderboard` column names. Identifiers are emitted via
+ * postgres.js `sql(col)` (escaped) — never string-interpolated.
+ */
+export const CANDIDATE_SORT_COLUMNS: Record<string, string> = {
+  pa_score: 'pa_score',
+  eval_score: 'eval_score',
+  profit_factor: 'profit_factor',
+  max_drawdown: 'max_drawdown',
+  trades_per_tradeable_day: 'trades_per_tradeable_day',
+  tpd: 'trades_per_tradeable_day',
+  session_oos_pvalue: 'session_oos_pvalue',
+  oos_trade_count: 'oos_trade_count',
+  live_seat_count: 'live_seat_count',
+  winner_name: 'winner_name',
+};
+
+export const DEFAULT_CANDIDATE_SORT = 'pa_score';
