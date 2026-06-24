@@ -270,15 +270,21 @@ export default function AboutStrategy({ winner }: AboutStrategyProps) {
         )}
       </div>
 
-      {/* V5 Scoring Breakdown */}
+      {/* V5 Scoring Breakdown — #774: framed as the discovery stage of the gate
+          pipeline, not the strategy's whole story. */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">
         <button
           onClick={() => toggleSection('apex')}
           className="w-full flex items-center justify-between p-4 hover:bg-ralph-bg/50 transition-colors"
         >
-          <h3 className="text-sm font-semibold text-ralph-text">
-            V5 Scoring Breakdown
-          </h3>
+          <div className="flex flex-col items-start">
+            <h3 className="text-sm font-semibold text-ralph-text">
+              Discovery Scoring (V5)
+            </h3>
+            <span className="text-[11px] text-ralph-muted/70">
+              How this strategy was first surfaced — one stage of the gate pipeline.
+            </span>
+          </div>
           <span className="text-ralph-muted text-xs">
             {expandedSection === 'apex' ? '−' : '+'}
           </span>
