@@ -112,7 +112,7 @@ export default function GatePipeline({
     n === null || n === undefined ? '—' : n.toFixed(digits);
 
   const verdictCertifies = session.verdict === 'discovered';
-  const firmNote = firmCount && firmCount > 1 ? ` · across ${firmCount} firms` : '';
+  const firmNote = firmCount && firmCount > 1 ? `across ${firmCount} firms` : '';
 
   return (
     <div className="bg-ralph-card border border-ralph-border rounded-lg p-5">
@@ -196,7 +196,7 @@ export default function GatePipeline({
         <Stage title="News-Safe" status={boolGateStatus(gates.news_safe)}>
           <div className="flex flex-wrap items-center">
             {boolChip('News-safe', gates.news_safe)}
-            {firmNote && <span className="text-[11px] text-ralph-muted/60">{firmNote.replace(' · ', '')}</span>}
+            {firmNote && <span className="text-[11px] text-ralph-muted/60">{firmNote}</span>}
           </div>
         </Stage>
 
@@ -204,7 +204,7 @@ export default function GatePipeline({
         <Stage title="Contract-Compatible" status={boolGateStatus(gates.contract_compatible)} isLast>
           <div className="flex flex-wrap items-center">
             {boolChip('Compatible', gates.contract_compatible)}
-            {firmNote && <span className="text-[11px] text-ralph-muted/60">{firmNote.replace(' · ', '')}</span>}
+            {firmNote && <span className="text-[11px] text-ralph-muted/60">{firmNote}</span>}
           </div>
         </Stage>
       </div>

@@ -82,6 +82,7 @@ export default function ExplorerDetailPage() {
 
   async function loadData() {
     setLoading(true);
+    setGateData(null); // reset so a prior winner's pipeline doesn't flash on nav
     try {
       const [winnerData, refinementData, accountsData] = await Promise.all([
         api.winner(id),
@@ -105,7 +106,13 @@ export default function ExplorerDetailPage() {
       // winner has candidate rows (only those with winner_firm_scores).
       api.candidateLeaderboard({ winner_id: id, account_size: 50000, limit: 50 })
         .then((res) => setGateData(deriveWinnerGates(res.candidates)))
-        .catch(() => setGateData(null));
+        .catch((err) => {
+          // Distinguish a real endpoint outage from a winner with no candidate
+          // rows: both render the "not available yet" notice, but only the former
+          // should leave a trace. Mirrors the outer loadData console.error.
+          console.error('Failed to load gate pipeline:', err);
+          setGateData(null);
+        });
     } catch (error) {
       console.error('Failed to load winner:', error);
     } finally {
