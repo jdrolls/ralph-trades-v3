@@ -104,7 +104,11 @@ INSERT INTO runs(id, profit_factor, max_drawdown) VALUES
  ('aaaaaaaa-0000-0000-0000-000000000004', 1.60, 1100),
  ('aaaaaaaa-0000-0000-0000-000000000005', 1.40, 1300),
  ('aaaaaaaa-0000-0000-0000-000000000006', 1.90, 950),
- ('aaaaaaaa-0000-0000-0000-000000000007', 3.00, 800);
+ ('aaaaaaaa-0000-0000-0000-000000000007', 3.00, 800),
+ ('aaaaaaaa-0000-0000-0000-000000000008', 1.20, 1600),
+ ('aaaaaaaa-0000-0000-0000-000000000009', 2.20, 700),
+ ('aaaaaaaa-0000-0000-0000-000000000010', 1.70, 1250),
+ ('aaaaaaaa-0000-0000-0000-000000000011', 2.40, 850);
 
 INSERT INTO winners (
   id, name, status, run_id, winner_mode, strategy_type_id, instrument_id,
@@ -131,7 +135,19 @@ INSERT INTO winners (
   'RTH', 'discovered', 3, 0.050, 32, 1.20),
  ('77777777-7777-7777-7777-777777777777', 'disqualified candidate', 'disqualified',
   'aaaaaaaa-0000-0000-0000-000000000007', 'eval', 15, 'GC.v.0',
-  'RTH', 'discovered', 3, 0.060, 20, 1.30);
+  'RTH', 'discovered', 3, 0.060, 20, 1.30),
+ ('88888888-8888-8888-8888-888888888888', 'failed gates candidate', 'validated',
+  'aaaaaaaa-0000-0000-0000-000000000008', 'eval', 16, 'MGC.v.0',
+  'RTH', 'fdr_rejected', 3, 0.070, 18, 0.75),
+ ('99999999-9999-9999-9999-999999999999', 'graduated forward candidate', 'validated',
+  'aaaaaaaa-0000-0000-0000-000000000009', 'pa', 17, 'SI.v.0',
+  'RTH', 'discovered', 3, 0.080, 45, 1.40),
+ ('aaaaaaaa-1111-1111-1111-111111111111', 'execution pending candidate', 'validated',
+  'aaaaaaaa-0000-0000-0000-000000000010', 'eval', 18, 'HG.v.0',
+  'RTH', 'discovered', 3, 0.090, 28, 1.15),
+ ('bbbbbbbb-2222-2222-2222-222222222222', 'active bench tie-break candidate', 'validated',
+  'aaaaaaaa-0000-0000-0000-000000000011', 'pa', 19, 'PL.v.0',
+  'RTH', 'discovered', 3, 0.100, 36, 1.35);
 
 INSERT INTO winner_firm_scores (
   winner_id, firm, news_safe, news_pct_pnl, contract_compatible, eval_score, pa_score
@@ -142,12 +158,20 @@ INSERT INTO winner_firm_scores (
  ('44444444-4444-4444-4444-444444444444', 'apex', true, 0.04, true, 65, 90),
  ('55555555-5555-5555-5555-555555555555', 'apex', true, NULL, true, 40, 60),
  ('66666666-6666-6666-6666-666666666666', 'apex', NULL, NULL, true, 55, 600),
- ('77777777-7777-7777-7777-777777777777', 'apex', true, 0.01, true, 100, 1000);
+ ('77777777-7777-7777-7777-777777777777', 'apex', true, 0.01, true, 100, 1000),
+ ('88888888-8888-8888-8888-888888888888', 'apex', false, 0.55, false, 35, 50),
+ ('99999999-9999-9999-9999-999999999999', 'apex', true, 0.02, NULL, 75, 800),
+ ('aaaaaaaa-1111-1111-1111-111111111111', 'apex', true, 0.03, true, 58, 95),
+ ('bbbbbbbb-2222-2222-2222-222222222222', 'apex', true, 0.04, true, 82, 850);
 
 INSERT INTO live_strategies(id, winner_id, sim_account_id, execution_status, execution_verified_at, is_enabled, role) VALUES
  (1, '33333333-3333-3333-3333-333333333333', 301, 'pending', NULL, false, 'bench'),
  (2, '33333333-3333-3333-3333-333333333333', 302, 'exec_failed', NULL, false, 'bench'),
- (3, '33333333-3333-3333-3333-333333333333', 303, 'execution_verified', '2026-06-20 10:00:00', true, 'live');
+ (3, '33333333-3333-3333-3333-333333333333', 303, 'execution_verified', '2026-06-20 10:00:00', true, 'live'),
+ (4, '88888888-8888-8888-8888-888888888888', 401, 'exec_failed', NULL, false, 'bench'),
+ (5, '88888888-8888-8888-8888-888888888888', 402, 'quarantined', NULL, false, 'bench'),
+ (6, 'aaaaaaaa-1111-1111-1111-111111111111', 501, 'pending', NULL, false, 'bench'),
+ (7, 'aaaaaaaa-1111-1111-1111-111111111111', 502, 'verifying', NULL, false, 'bench');
 SELECT setval(pg_get_serial_sequence('live_strategies','id'), 100);
 
 INSERT INTO forward_test_bench(
@@ -155,10 +179,13 @@ INSERT INTO forward_test_bench(
   forward_score_eval, forward_score_pa, sim_trade_count, status, retire_reason
 ) VALUES
  ('33333333-3333-3333-3333-333333333333', '2026-06-10 00:00:00', NULL, NULL, 12.5, 100.5, 18, 'testing', NULL),
- ('33333333-3333-3333-3333-333333333333', '2026-06-20 00:00:00', '2026-06-21 00:00:00', NULL, 99.9, 999.9, 99, 'retired', 'clone retired');
+ ('33333333-3333-3333-3333-333333333333', '2026-06-20 00:00:00', '2026-06-21 00:00:00', NULL, 99.9, 999.9, 99, 'retired', 'clone retired'),
+ ('99999999-9999-9999-9999-999999999999', '2026-06-15 00:00:00', '2026-06-18 00:00:00', NULL, 88.8, 888.8, 64, 'graduated', NULL),
+ ('bbbbbbbb-2222-2222-2222-222222222222', '2026-06-12 00:00:00', NULL, NULL, 44.4, 444.4, 31, 'testing', NULL),
+ ('bbbbbbbb-2222-2222-2222-222222222222', '2026-06-22 00:00:00', NULL, NULL, 11.1, 111.1, 7, 'failed', 'failed shadow row');
 SELECT setval(pg_get_serial_sequence('forward_test_bench','id'), 100);
 SQL
-ok "minimal schema + seed loaded (7 winners, 7 firm scores, 3 live rows, 2 bench rows)"
+ok "minimal schema + seed loaded (11 winners, 11 firm scores, 7 live rows, 5 bench rows)"
 
 # ── AC1: migration applies cleanly, including its structural self-verify ──
 docker exec -e PGPASSWORD="$PW" -i "$CONTAINER" psql -U postgres -d "$DB" -v ON_ERROR_STOP=1 < "$MIG" >/dev/null 2>&1 || die "AC1 — migration did not run clean"
@@ -282,5 +309,229 @@ BEGIN
 END $$;
 SQL
 ok "AC6 — news_safe NULL maps to gate_news_safe=not_scored"
+
+# ── Gate coverage: session verdict arms ──
+psql_db >/dev/null <<'SQL' || die "gate_session — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_session INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '55555555-5555-5555-5555-555555555555';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'NULL session_verdict_kind expected gate_session=not_scored, got %', actual;
+  END IF;
+
+  SELECT gate_session INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '22222222-2222-2222-2222-222222222222';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'fresh discovered session expected gate_session=passed, got %', actual;
+  END IF;
+
+  SELECT gate_session INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '44444444-4444-4444-4444-444444444444';
+  IF actual IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 'stale discovered session expected gate_session=pending, got %', actual;
+  END IF;
+
+  SELECT gate_session INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '88888888-8888-8888-8888-888888888888';
+  IF actual IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'fdr_rejected session expected gate_session=failed, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_session — NULL => not_scored, fresh discovered => passed, stale discovered => pending, fdr_rejected => failed"
+
+# ── Gate coverage: daily activity arms ──
+psql_db >/dev/null <<'SQL' || die "gate_daily — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_daily INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '88888888-8888-8888-8888-888888888888';
+  IF actual IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'trades_per_tradeable_day < 1.0 expected gate_daily=failed, got %', actual;
+  END IF;
+
+  SELECT gate_daily INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '22222222-2222-2222-2222-222222222222';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'trades_per_tradeable_day >= 1.0 expected gate_daily=passed, got %', actual;
+  END IF;
+
+  SELECT gate_daily INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '55555555-5555-5555-5555-555555555555';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'NULL trades_per_tradeable_day expected gate_daily=not_scored, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_daily — <1.0 => failed, >=1.0 => passed, NULL => not_scored"
+
+# ── Gate coverage: forward-test arms ──
+psql_db >/dev/null <<'SQL' || die "gate_forward_test — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_forward_test INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '99999999-9999-9999-9999-999999999999';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'graduated bench row expected gate_forward_test=passed, got %', actual;
+  END IF;
+
+  SELECT gate_forward_test INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '33333333-3333-3333-3333-333333333333';
+  IF actual IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 'non-graduated bench row expected gate_forward_test=pending, got %', actual;
+  END IF;
+
+  SELECT gate_forward_test INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '22222222-2222-2222-2222-222222222222';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'missing bench row expected gate_forward_test=not_scored, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_forward_test — graduated => passed, active non-graduated => pending, no bench row => not_scored"
+
+# ── Gate coverage: contract compatibility arms ──
+psql_db >/dev/null <<'SQL' || die "gate_contract_compatible — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_contract_compatible INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '22222222-2222-2222-2222-222222222222';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'contract_compatible true expected gate_contract_compatible=passed, got %', actual;
+  END IF;
+
+  SELECT gate_contract_compatible INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '88888888-8888-8888-8888-888888888888';
+  IF actual IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'contract_compatible false expected gate_contract_compatible=failed, got %', actual;
+  END IF;
+
+  SELECT gate_contract_compatible INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '99999999-9999-9999-9999-999999999999';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'contract_compatible NULL expected gate_contract_compatible=not_scored, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_contract_compatible — true => passed, false => failed, NULL => not_scored"
+
+# ── Gate coverage: news safety arms ──
+psql_db >/dev/null <<'SQL' || die "gate_news_safe — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_news_safe INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '22222222-2222-2222-2222-222222222222';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'news_safe true expected gate_news_safe=passed, got %', actual;
+  END IF;
+
+  SELECT gate_news_safe INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '88888888-8888-8888-8888-888888888888';
+  IF actual IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'news_safe false expected gate_news_safe=failed, got %', actual;
+  END IF;
+
+  SELECT gate_news_safe INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '66666666-6666-6666-6666-666666666666';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'news_safe NULL expected gate_news_safe=not_scored, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_news_safe — true => passed, false => failed, NULL => not_scored"
+
+# ── Gate coverage: execution verification arms ──
+psql_db >/dev/null <<'SQL' || die "gate_execution_verified — all arms"
+DO $$
+DECLARE
+  actual text;
+BEGIN
+  SELECT gate_execution_verified INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '33333333-3333-3333-3333-333333333333';
+  IF actual IS DISTINCT FROM 'passed' THEN
+    RAISE EXCEPTION 'execution_verified seat expected gate_execution_verified=passed, got %', actual;
+  END IF;
+
+  SELECT gate_execution_verified INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '88888888-8888-8888-8888-888888888888';
+  IF actual IS DISTINCT FROM 'failed' THEN
+    RAISE EXCEPTION 'all failed/quarantined seats expected gate_execution_verified=failed, got %', actual;
+  END IF;
+
+  SELECT gate_execution_verified INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = 'aaaaaaaa-1111-1111-1111-111111111111';
+  IF actual IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 'all pending/verifying seats expected gate_execution_verified=pending, got %', actual;
+  END IF;
+
+  SELECT gate_execution_verified INTO actual
+    FROM candidate_leaderboard
+   WHERE winner_id = '55555555-5555-5555-5555-555555555555';
+  IF actual IS DISTINCT FROM 'not_scored' THEN
+    RAISE EXCEPTION 'no live seats expected gate_execution_verified=not_scored, got %', actual;
+  END IF;
+END $$;
+SQL
+ok "gate_execution_verified — verified => passed, failed/quarantined => failed, pending/verifying => pending, no seats => not_scored"
+
+# ── FIX 1: selected_ftb prefers active bench row over newer failed row ──
+psql_db >/dev/null <<'SQL' || die "selected_ftb — active row beats newer failed row"
+DO $$
+DECLARE
+  actual_status text;
+  actual_gate text;
+  actual_score numeric;
+  actual_trades integer;
+BEGIN
+  SELECT ft_status, gate_forward_test, ft_forward_score_eval, ft_sim_trade_count
+    INTO actual_status, actual_gate, actual_score, actual_trades
+    FROM candidate_leaderboard
+   WHERE winner_id = 'bbbbbbbb-2222-2222-2222-222222222222';
+
+  IF actual_status IS DISTINCT FROM 'testing' THEN
+    RAISE EXCEPTION 'active bench tie-break expected ft_status=testing, got %', actual_status;
+  END IF;
+  IF actual_gate IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 'active non-graduated bench row expected gate_forward_test=pending, got %', actual_gate;
+  END IF;
+  IF actual_score IS DISTINCT FROM 44.4 THEN
+    RAISE EXCEPTION 'active bench tie-break expected ft_forward_score_eval=44.4, got %', actual_score;
+  END IF;
+  IF actual_trades IS DISTINCT FROM 31 THEN
+    RAISE EXCEPTION 'active bench tie-break expected ft_sim_trade_count=31, got %', actual_trades;
+  END IF;
+END $$;
+SQL
+ok "selected_ftb — active bench row beats newer failed row and drives gate_forward_test"
 
 echo "═══ ALL $PASS CHECKS PASSED ═══"
