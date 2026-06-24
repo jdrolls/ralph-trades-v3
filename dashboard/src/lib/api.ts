@@ -189,6 +189,21 @@ export interface Winner {
   best_session?: string | null;
   session_scored_at?: string | null;
   session_grid_version?: number | null;
+
+  // #772 Candidate gate evidence (wave 2/5 of #769). Raw per-winner gate columns
+  // surfaced by the candidate_leaderboard view (#771); optional because the legacy
+  // /api/leaderboard CTE does not (yet) emit them. The candidate endpoint returns
+  // these structured under `gates` — see CandidateEntry.
+  session_verdict_kind?: string | null;
+  session_oos_pvalue?: number | null;
+  oos_trade_count?: number | null;
+  news_safe?: boolean | null;
+  contract_compatible?: boolean | null;
+  execution_status?: string | null;
+  ft_graduated_eval_at?: string | null;
+  ft_graduated_pa_at?: string | null;
+  ft_forward_score_eval?: number | null;
+  ft_forward_score_pa?: number | null;
 }
 
 export interface LeaderboardEntry extends Winner {
@@ -311,6 +326,13 @@ export interface Category {
   fresh_score_at: string | null;
   forward_score: number | null;
   recent_score: number | null;
+  // #772 forward-decl: the best winner's gate evidence + structured gates object.
+  // Optional — the /api/categories endpoint does NOT emit these today; the dashboard
+  // category↔candidate join (#769-C / #769-D) populates them. Declared here so the
+  // gate-rendering wave can consume Category without re-typing.
+  best_session?: string | null;
+  session_verdict_kind?: string | null;
+  gates?: CandidateGates;
 }
 
 export interface CategoryVariant {
@@ -365,6 +387,90 @@ export interface LeaderboardParams {
   max_profit_factor?: number;
   // V6: hide winners with stale (pre-Databento or NULL) fresh_score_at
   hide_stale?: boolean;
+}
+
+// ── #772 Candidate leaderboard (wave 2/5 of #769) ──────────────────────────
+// One row per (winner_id, firm) from the candidate_leaderboard view (#771).
+// Unlike Category, candidates are NOT collapsed to the category's top winner.
+export type GateStatus = 'passed' | 'pending' | 'failed' | 'not_scored';
+
+export interface CandidateGates {
+  session: {
+    best_session: string | null;
+    verdict: string | null; // session_verdict_kind
+    p_value: number | null; // session_oos_pvalue
+    oos_count: number | null; // oos_trade_count
+    grid_version: number | null; // session_grid_version
+    stale: boolean | null; // #771 stale_session flag
+    status: GateStatus;
+  };
+  daily: {
+    tpd: number | null; // trades_per_tradeable_day
+    passes: boolean;
+    status: GateStatus;
+  };
+  forward_test: {
+    graduated_eval: boolean;
+    graduated_pa: boolean;
+    forward_score_eval: number | null;
+    forward_score_pa: number | null;
+    sim_trade_count: number | null;
+    status: GateStatus;
+  };
+  // null = never deployed (deployed-subset only); true = an execution_verified
+  // seat exists; false = deployed but pending/failed.
+  execution_verified: boolean | null;
+  news_safe: boolean | null;
+  contract_compatible: boolean | null;
+}
+
+export interface CandidateEntry {
+  winner_id: string;
+  firm: string;
+  winner_name: string | null;
+  strategy_type_id: string;
+  instrument_id: string;
+  winner_mode: string | null;
+  profit_factor: number | null;
+  max_drawdown: number | null;
+  eval_score: number | null;
+  pa_score: number | null;
+  account_size: number | null;
+  live_seat_count: number;
+  current_grid_version: number | null;
+  gates: CandidateGates;
+}
+
+export interface CandidateLeaderboardParams {
+  limit?: number;
+  offset?: number;
+  strategy?: string;
+  instrument?: string;
+  firm?: string;
+  mode?: 'eval' | 'pa';
+  // Grain is (winner_id, firm, account_size). Defaults server-side to 50000 (one
+  // row per winner+firm); 'all' to see every size, or a number for a specific one.
+  account_size?: number | 'all';
+  // Per-gate filters (generalize the old min/max_trades_per_day + hide_stale).
+  ny_validated_only?: boolean; // session_verdict_kind='discovered' AND best_session='RTH'
+  execution_verified_only?: boolean;
+  graduated_only?: boolean;
+  news_safe_only?: boolean;
+  contract_compatible_only?: boolean;
+  min_tpd?: number;
+  // Gate-aware sort over raw candidate columns.
+  sort?:
+    | 'pa_score'
+    | 'eval_score'
+    | 'profit_factor'
+    | 'max_drawdown'
+    | 'trades_per_tradeable_day'
+    | 'tpd'
+    | 'session_oos_pvalue'
+    | 'oos_trade_count'
+    | 'live_seat_count'
+    | 'winner_name';
+  order?: 'asc' | 'desc';
 }
 
 // Issues #40 + #37: Today card rollup. Single round-trip that powers the
@@ -478,9 +584,33 @@ export const api = {
     fetchAPI<{ runs: Run[] } & PaginatedResponse<Run>>(`/api/leaderboard/phase2?limit=${limit}&offset=${offset}`),
   leaderboardPhase3: (limit = 25, offset = 0) => 
     fetchAPI<{ runs: Run[] } & PaginatedResponse<Run>>(`/api/leaderboard/phase3?limit=${limit}&offset=${offset}`),
-  leaderboardOverall: (limit = 25, offset = 0) => 
+  leaderboardOverall: (limit = 25, offset = 0) =>
     fetchAPI<{ runs: Run[] } & PaginatedResponse<Run>>(`/api/leaderboard/overall?limit=${limit}&offset=${offset}`),
-  
+
+  // #772 Candidate leaderboard — one row per (winner_id, firm), structured gates,
+  // per-gate filters + gate-aware sort. Does NOT collapse to category-best.
+  candidateLeaderboard: (params?: CandidateLeaderboardParams) => {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', String(params.limit));
+    if (params?.offset) searchParams.set('offset', String(params.offset));
+    if (params?.strategy) searchParams.set('strategy', params.strategy);
+    if (params?.instrument) searchParams.set('instrument', params.instrument);
+    if (params?.firm) searchParams.set('firm', params.firm);
+    if (params?.mode) searchParams.set('mode', params.mode);
+    if (params?.account_size !== undefined) searchParams.set('account_size', String(params.account_size));
+    if (params?.ny_validated_only) searchParams.set('ny_validated_only', 'true');
+    if (params?.execution_verified_only) searchParams.set('execution_verified_only', 'true');
+    if (params?.graduated_only) searchParams.set('graduated_only', 'true');
+    if (params?.news_safe_only) searchParams.set('news_safe_only', 'true');
+    if (params?.contract_compatible_only) searchParams.set('contract_compatible_only', 'true');
+    if (params?.min_tpd !== undefined) searchParams.set('min_tpd', String(params.min_tpd));
+    if (params?.sort) searchParams.set('sort', params.sort);
+    if (params?.order) searchParams.set('order', params.order);
+    return fetchAPI<{ candidates: CandidateEntry[] } & PaginatedResponse<CandidateEntry>>(
+      `/api/leaderboard/candidates?${searchParams}`
+    );
+  },
+
   // V3.4.2 Learning endpoints (V3.4.5: Enhanced with time filter support)
   scoreDistribution: (period?: '7d' | '30d' | '90d' | 'all') => 
     fetchAPI<{

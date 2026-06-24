@@ -10,6 +10,12 @@ import {
   assessFreshness,
   type FreshnessAssessment,
 } from '../lib/leaderboard-freshness';
+import {
+  toCandidateEntry,
+  CANDIDATE_SORT_COLUMNS,
+  DEFAULT_CANDIDATE_SORT,
+  type CandidateLeaderboardRow,
+} from '../lib/candidate-leaderboard';
 
 const router = new Hono();
 
@@ -698,6 +704,144 @@ router.get('/api/categories/firm/:firm', async (c) => {
   } catch (error) {
     console.error('Firm categories error:', error);
     return c.json({ categories: [], firm, phase, pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false } });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CANDIDATE LEADERBOARD (#772, wave 2/5 of #769)
+// One row per (winner_id, firm) from the read-only candidate_leaderboard view
+// (#771). Unlike /api/categories, this does NOT collapse a category to its one
+// top-scored winner — gate-validated non-category-leaders surface and rank.
+// Each entry carries a structured `gates` object; per-gate filters + gate-aware
+// sort let /FindStrategy (#769-E) consume this instead of bypassing to
+// winners ⋈ winner_firm_scores. Read-only, no auth (CF Access fronts it).
+// ═══════════════════════════════════════════════════════════════════════════
+router.get('/api/leaderboard/candidates', async (c) => {
+  // limit hard-capped at 200 so a candidate-grain surface (~100k+ rows) can't be
+  // dumped in one request; offset for pagination.
+  const limit = Math.min(Math.max(parseInt(c.req.query('limit') || '25'), 1), 200);
+  const offsetRaw = parseInt(c.req.query('offset') || '0');
+  const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+
+  // Identity filters
+  const strategy = c.req.query('strategy');
+  const instrument = c.req.query('instrument');
+  const firm = c.req.query('firm');
+  const mode = c.req.query('mode'); // winner_mode: 'eval' | 'pa'
+
+  // account_size — the candidate_leaderboard grain is one row per
+  // (winner_id, firm, account_size). Default to 50000 (the legacy firm-leaderboard
+  // convention) so the default grain is one row per (winner_id, firm); pass
+  // `account_size=all` to see every size, or an explicit size (e.g. 100000).
+  const accountSizeRaw = c.req.query('account_size');
+  const accountSize = ((): number | null => {
+    if (accountSizeRaw === 'all') return null;
+    if (accountSizeRaw === undefined || accountSizeRaw === '') return 50000;
+    // Number() (not parseInt) so '50000x'/'50000.5' reject to the default rather
+    // than silently truncating; require a positive integer.
+    const n = Number(accountSizeRaw);
+    return Number.isInteger(n) && n > 0 ? n : 50000;
+  })();
+
+  // Gate filters (booleans + min_tpd) — the per-gate generalization of the old
+  // min/max_trades_per_day + hide_stale pattern.
+  const nyValidatedOnly = c.req.query('ny_validated_only') === 'true';
+  const executionVerifiedOnly = c.req.query('execution_verified_only') === 'true';
+  const graduatedOnly = c.req.query('graduated_only') === 'true';
+  const newsSafeOnly = c.req.query('news_safe_only') === 'true';
+  const contractCompatibleOnly = c.req.query('contract_compatible_only') === 'true';
+  const minTpdRaw = c.req.query('min_tpd');
+  const minTpd = minTpdRaw !== undefined && minTpdRaw !== '' ? parseFloat(minTpdRaw) : null;
+
+  // Gate-aware sort — whitelist → escaped identifier (never interpolated).
+  const sortKey = c.req.query('sort') || DEFAULT_CANDIDATE_SORT;
+  // hasOwnProperty guard: a plain object literal inherits constructor/__proto__/
+  // toString, which would otherwise resolve to truthy non-strings, bypass the
+  // `|| DEFAULT` fallback, and reach sql(sortColumn) as a function.
+  const sortColumn = Object.prototype.hasOwnProperty.call(CANDIDATE_SORT_COLUMNS, sortKey)
+    ? CANDIDATE_SORT_COLUMNS[sortKey]
+    : CANDIDATE_SORT_COLUMNS[DEFAULT_CANDIDATE_SORT];
+  const sortOrder = c.req.query('order') === 'asc' ? sql`ASC` : sql`DESC`;
+
+  // Filter fragments — all values parameterized via tagged template.
+  const strategyFilter = strategy ? sql`AND strategy_type_id = ${strategy}` : sql``;
+  const instrumentFilter = instrument ? sql`AND instrument_id = ${instrument}` : sql``;
+  const firmFilter = firm ? sql`AND firm = ${firm}` : sql``;
+  const modeFilter = mode ? sql`AND winner_mode = ${mode}` : sql``;
+  const accountSizeFilter = accountSize !== null ? sql`AND account_size = ${accountSize}` : sql``;
+  // ny_validated_only: CURRENTLY NY/RTH-validated — discovered AND RTH AND not
+  // stale-grid. The stale_session check is load-bearing: without it this filter is
+  // strictly laxer than the view's gate_session (stale discovered => 'pending', not
+  // 'passed') and FindStrategy's passesNyGate (requires current grid version), so a
+  // stale-grid winner would surface on the deploy money path the gate is meant to block.
+  const nyFilter = nyValidatedOnly
+    ? sql`AND session_verdict_kind = 'discovered' AND best_session = 'RTH' AND stale_session IS FALSE`
+    : sql``;
+  const execFilter = executionVerifiedOnly ? sql`AND gate_execution_verified = 'passed'` : sql``;
+  const gradFilter = graduatedOnly ? sql`AND gate_forward_test = 'passed'` : sql``;
+  const newsFilter = newsSafeOnly ? sql`AND news_safe IS TRUE` : sql``;
+  const contractFilter = contractCompatibleOnly ? sql`AND contract_compatible IS TRUE` : sql``;
+  const minTpdFilter =
+    minTpd !== null && Number.isFinite(minTpd)
+      ? sql`AND trades_per_tradeable_day >= ${minTpd}`
+      : sql``;
+
+  try {
+    const rows = (await sql`
+      SELECT * FROM candidate_leaderboard
+      WHERE 1=1
+      ${strategyFilter}
+      ${instrumentFilter}
+      ${firmFilter}
+      ${modeFilter}
+      ${accountSizeFilter}
+      ${nyFilter}
+      ${execFilter}
+      ${gradFilter}
+      ${newsFilter}
+      ${contractFilter}
+      ${minTpdFilter}
+      ORDER BY ${sql(sortColumn)} ${sortOrder} NULLS LAST, winner_id ASC
+      LIMIT ${limit} OFFSET ${offset}
+    `) as unknown as CandidateLeaderboardRow[];
+
+    const countResult = await sql`
+      SELECT COUNT(*) as count FROM candidate_leaderboard
+      WHERE 1=1
+      ${strategyFilter}
+      ${instrumentFilter}
+      ${firmFilter}
+      ${modeFilter}
+      ${accountSizeFilter}
+      ${nyFilter}
+      ${execFilter}
+      ${gradFilter}
+      ${newsFilter}
+      ${contractFilter}
+      ${minTpdFilter}
+    `;
+    const total = parseInt(countResult[0].count);
+
+    const candidates = rows.map(toCandidateEntry);
+
+    return c.json({
+      candidates,
+      pagination: {
+        limit,
+        offset,
+        total,
+        page: Math.floor(offset / limit) + 1,
+        totalPages: Math.ceil(total / limit),
+        hasMore: offset + candidates.length < total,
+      },
+    });
+  } catch (error) {
+    console.error('Candidate leaderboard error:', error);
+    return c.json({
+      candidates: [],
+      pagination: { limit, offset, total: 0, page: 1, totalPages: 0, hasMore: false },
+      error: 'candidate_leaderboard view may not exist yet. Run migrate_2026-06-23_candidate_leaderboard.sql',
+    });
   }
 });
 
