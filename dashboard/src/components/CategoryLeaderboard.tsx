@@ -4,6 +4,7 @@ import { Category } from '@/lib/api';
 import CategoryRow from './CategoryRow';
 import CategoryExpanded from './CategoryExpanded';
 import VariantHeatIndicator from './VariantHeatIndicator';
+import GateChips, { SessionHint } from './GateChips';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 const STRATEGY_ICONS: Record<string, string> = {
@@ -293,6 +294,18 @@ export default function CategoryLeaderboard({
                     {category.best_winner_name}
                   </div>
                 )}
+
+                {/* #773 gate indicator (graceful no-op until the category↔candidate
+                    join populates gates / session columns) */}
+                {category.gates ? (
+                  <div className="mb-3" onClick={(e) => e.stopPropagation()}>
+                    <GateChips gates={category.gates} size="xs" />
+                  </div>
+                ) : (category.best_session || category.session_verdict_kind) ? (
+                  <div className="mb-3">
+                    <SessionHint bestSession={category.best_session} sessionVerdict={category.session_verdict_kind} size="xs" />
+                  </div>
+                ) : null}
 
                 {/* Labeled rows */}
                 <div className="space-y-2">
