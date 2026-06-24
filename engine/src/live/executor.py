@@ -3708,11 +3708,17 @@ class StrategyExecutor:
         instrument: str,
         db_pos: int,
         nt_pos: int,
+        suppress_telegram: bool = False,
     ) -> None:
         """V4.1.18 (issue #102): Telegram alert when DB and NinjaTrader positions disagree.
 
         Deduped by the caller (_last_mismatch_alert_sent) so this fires at most once
         per 5 minutes per strategy.
+
+        Issue #783: ``suppress_telegram`` drops only the Telegram PAGE while still
+        recording the audit row, for the benign DB-close-lag case (broker flat,
+        DB still open, explained by a recent broker exit fill). Same posture the
+        forward-test path already uses — keep the forensic trail, kill the noise.
         """
         # V4.1.40 (issue #239): Suppress position-mismatch alerts on forward-testing rows.
         if not _should_alert_for_strategy(strategy):
@@ -3730,6 +3736,19 @@ class StrategyExecutor:
                 follower_pos=None,
                 reason=f"db_pos={db_pos} nt_pos={nt_pos}",
                 action_taken="alert_skipped_forward_test",
+            )
+            return
+        # Issue #783: benign DB-close lag — keep the audit row, drop the page.
+        if suppress_telegram:
+            self._record_rejection_event(
+                event_type="position_mismatch",
+                strategy_id=strategy.id,
+                sim_account=strategy.broker_account_name,
+                instrument=instrument,
+                sim_pos=nt_pos,
+                follower_pos=None,
+                reason=f"db_pos={db_pos} nt_pos={nt_pos}",
+                action_taken="alert_suppressed_db_lag",
             )
             return
         from src.config import get_settings
@@ -3766,6 +3785,75 @@ class StrategyExecutor:
             follower_pos=None,
             reason=f"db_pos={db_pos} nt_pos={nt_pos}",
         )
+
+    def _had_recent_broker_fill(
+        self, account: str, base_symbol: str, db_pos: int, within_secs: int = 120
+    ) -> bool:
+        """Issue #783: True iff ``nt_executions`` has a CLOSING-side fill for this
+        account+instrument within the last ``within_secs`` — i.e. a fill that
+        plausibly closed THIS position (``db_pos``).
+
+        Distinguishes the benign DB-close lag (a fast exit fill left the broker
+        flat before the executor closed the DB row) from a genuinely unexpected
+        broker-side close. ``nt_executions`` is fed by the ralph-nt-webhook in
+        ~ms, so the broker fill lands here BEFORE the executor processes the exit
+        — which is exactly why the reconcile sweep can race it. ``nt_time`` is the
+        broker clock (TIMESTAMPTZ); the window is backed off to 120s to absorb
+        broker-clock skew (mirrors the 120s backoff in the exit-fill lookups).
+
+        Match-narrowing (Forge HIGH, #786 review): this gates a money-path PAGE
+        suppression, so the match must not be over-broad —
+          * SIDE: only a fill on the CLOSING side of ``db_pos`` counts (a long is
+            closed by a Sell → ``nt_executions.side='Short'``; a short by a Buy →
+            'Long'). An unrelated same-direction ENTRY fill no longer suppresses.
+          * COLLISION: if this (account, base) is a #708 exit-attribution
+            collision (≥2 seats share it), a neighbour's fill could be
+            misattributed — refuse to suppress (return False → PAGE), reusing the
+            same collision set the exit-fill lookup arms.
+
+        Fail-OPEN to alerting: any error (or no account) returns False so an
+        uncertain reconcile still PAGES — never silently swallows a real mismatch.
+        """
+        from datetime import timedelta
+        from sqlalchemy import text
+
+        if not account:
+            return False
+        # #708 collision guard: ambiguous attribution under shared seats → PAGE.
+        base_norm = base_symbol.replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        collisions = getattr(self, "_exit_attribution_collisions", set()) or set()
+        if (account.strip().lower(), base_norm) in collisions:
+            return False
+        # Closing side of db_pos: long (>0) closes via a Sell (side='Short');
+        # short (<0) closes via a Buy (side='Long').
+        closing_side = "Short" if db_pos > 0 else "Long"
+        try:
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=within_secs)
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT 1
+                        FROM nt_executions
+                        WHERE LOWER(account) = LOWER(:account)
+                          AND instrument LIKE :instr_like
+                          AND side = :closing_side
+                          AND nt_time >= :cutoff
+                        LIMIT 1
+                    """),
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "closing_side": closing_side,
+                        "cutoff": cutoff,
+                    },
+                ).fetchone()
+            return row is not None
+        except Exception as e:  # noqa: BLE001 — discriminant must never break reconcile
+            log.debug(
+                "recent_broker_fill_lookup_error: account=%s instr=%s error=%s",
+                account, base_symbol, str(e),
+            )
+            return False
 
     # ------------------------------------------------------------------
     # V4.1.28 (issue #102): Copy-trade follower divergence detection
@@ -3964,71 +4052,95 @@ class StrategyExecutor:
         """V4.1.28 (issue #102): Detect follower position divergence from sim.
 
         Returns a list of (follower_account, sim_pos, follower_pos) tuples
-        for every follower whose position disagrees with the sim master's
-        current_position. Empty list = no divergence (or no followers).
+        for every follower whose live broker net disagrees with the SIM
+        MASTER's live broker net. Empty list = no divergence (or no followers).
+
+        Issue #783: ``sim_pos`` is the sim master's LIVE BROKER net (read from
+        the same unfiltered CT ``/positions`` fetch), NOT the DB
+        ``current_position``. After a fast exit fill the DB ``current_position``
+        lags the real broker flat-state by 24-41s; comparing a follower's live
+        broker net against that stale DB value fired false-positive
+        ``follower_divergence`` alerts during the lag window. Comparing
+        broker-net to broker-net makes the DB lag irrelevant: if the sim master
+        and the follower agree at the broker, there is no real divergence
+        regardless of where the DB row sits. The genuine CRITICAL (sim flat at
+        broker, follower still open) is preserved — the two broker nets differ.
 
         Anti-flap: requires TWO consecutive divergent reads ~3s apart before
         reporting. Mirrors the V4.1.19 reconcile flat-confirmation pattern
         (executor.py:reconcile_db_pos_not_on_ct) and prevents false alerts
-        from transient CT lag where the follower's mirror momentarily reports
-        stale state during the copy-trade replication window.
+        from transient CT lag during the copy-trade replication window.
 
         CT REST `/positions` is unfiltered (gotcha #22) — single fetch
-        returns positions for ALL accounts. We filter client-side per
-        follower. Errors are swallowed with log.warning so a transient CT
-        failure NEVER propagates into the bracket-send or reconcile paths.
+        returns positions for ALL accounts (incl. the sim master). We filter
+        client-side per account. Errors are swallowed with log.warning so a
+        transient CT failure NEVER propagates into the bracket-send or
+        reconcile paths.
         """
         if not strategy.follower_accounts or self.broker != "crosstrade":
             return []
 
         instrument = strategy.live_instrument_id or strategy.instrument_id
         base_symbol = instrument.replace(".v.0", "")
-        sim_pos = strategy.current_position
+        sim_master = strategy.broker_account_name
 
-        async def _read_followers() -> dict[str, int]:
-            """Return {follower_account: net_pos} for this strategy's followers."""
+        async def _read_nets() -> Optional[tuple[int, dict[str, int]]]:
+            """Return (sim_master_net, {follower_account: net_pos}) from ONE
+            unfiltered fetch, or None on a CT read failure (distinct from the
+            all-flat case, which is a populated dict of zeros)."""
             try:
-                # Single unfiltered fetch — caller filters per-follower client-side.
-                positions = await self.ct_trader.get_positions()
+                # Single unfiltered fetch — caller filters per-account client-side.
+                # raise_on_degraded=True (#677): a malformed/204/error-envelope CT
+                # body must NOT normalize to [] here — an empty read would be
+                # mis-seen as "sim master + every follower flat" and could MASK a
+                # real divergence (the regression #783's broker-to-broker switch
+                # would otherwise introduce by dropping the DB backstop). On a
+                # degraded read we raise → return None → report NO divergence.
+                positions = await self.ct_trader.get_positions(raise_on_degraded=True)
             except Exception as e:
                 log.warning(
                     "follower_check_error: strategy_id=%d error=%s",
                     strategy.id, str(e),
                 )
-                return {}
+                return None
 
+            sim_net = 0
             by_follower: dict[str, int] = {acct: 0 for acct in strategy.follower_accounts}
             for pos in positions:
-                if pos.account_name not in by_follower:
-                    continue
                 pos_inst = pos.instrument.replace(" ", "").split(" ")[0]
-                if pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst):
+                if not (pos_inst.startswith(base_symbol) or base_symbol.startswith(pos_inst)):
+                    continue
+                if pos.account_name == sim_master:
+                    sim_net += pos.net_pos
+                elif pos.account_name in by_follower:
                     by_follower[pos.account_name] += pos.net_pos
-            return by_follower
+            return sim_net, by_follower
 
-        first_read = await _read_followers()
-        if not first_read:
+        first_read = await _read_nets()
+        if first_read is None:
             return []
+        sim_pos, first_followers = first_read
 
         candidates = [
-            (acct, pos) for acct, pos in first_read.items() if pos != sim_pos
+            (acct, pos) for acct, pos in first_followers.items() if pos != sim_pos
         ]
         if not candidates:
             return []
 
-        # Anti-flap: reconfirm divergent followers after a short sleep.
+        # Anti-flap: reconfirm divergent followers after a short sleep. Re-read
+        # BOTH the sim master and the followers (broker-to-broker, both live) so
+        # an in-flight replication that settles during the sleep clears.
         await asyncio.sleep(3.0)
-        second_read = await _read_followers()
-        if not second_read:
+        second_read = await _read_nets()
+        if second_read is None:
             # Couldn't reconfirm — be conservative, do not report. Next
             # poll cycle will try again.
             return []
+        sim_pos, second_followers = second_read
 
         divergences: list[tuple[str, int, int]] = []
-        # sim_pos may have changed during the 3s sleep — re-read for accuracy.
-        sim_pos = strategy.current_position
         for acct, _first_pos in candidates:
-            second_pos = second_read.get(acct, 0)
+            second_pos = second_followers.get(acct, 0)
             if second_pos != sim_pos:
                 divergences.append((acct, sim_pos, second_pos))
         return divergences
@@ -9272,13 +9384,40 @@ class StrategyExecutor:
                 "reconcile_mismatch: strategy_id=%d account=%s db_pos=%d nt_pos=%d nt_price=%.2f",
                 strategy.id, strategy.broker_account_name, db_pos, nt_pos, nt_price,
             )
+            # Issue #783: the dominant false positive is the benign DB-close lag —
+            # a fast exit fill leaves the broker flat (nt_pos==0) while the DB
+            # current_position hasn't been closed yet. PAGE-suppress (keep the
+            # audit row + warning log + the reconcile-close below) for THAT one
+            # case when a recent broker fill explains it. The dangerous orphan
+            # direction (db==0, nt!=0) and a genuine two-position disagreement
+            # always page; so does a broker-flat/DB-open state with NO recent
+            # fill (a genuinely unexpected close).
+            benign_db_lag = (
+                db_pos != 0
+                and nt_pos == 0
+                and self._had_recent_broker_fill(strategy.broker_account_name, base_symbol, db_pos)
+            )
             # V4.1.18 (issue #102): Alert on any position mismatch, deduped per strategy.
-            _now_t = _time_mod.monotonic()
-            if _now_t - self._last_mismatch_alert_sent.get(strategy.id, 0.0) > 300:
-                self._last_mismatch_alert_sent[strategy.id] = _now_t
-                asyncio.ensure_future(
-                    self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+            if benign_db_lag:
+                log.info(
+                    "reconcile_mismatch_suppressed_db_lag: strategy_id=%d db_pos=%d nt_pos=0 "
+                    "— recent broker fill, benign exit lag (#783)",
+                    strategy.id, db_pos,
                 )
+                # Keep the audit row, drop the page; do NOT bump the dedup timer
+                # so a later genuine mismatch can still alert promptly.
+                asyncio.ensure_future(
+                    self._notify_reconcile_mismatch(
+                        strategy, instrument, db_pos, nt_pos, suppress_telegram=True
+                    )
+                )
+            else:
+                _now_t = _time_mod.monotonic()
+                if _now_t - self._last_mismatch_alert_sent.get(strategy.id, 0.0) > 300:
+                    self._last_mismatch_alert_sent[strategy.id] = _now_t
+                    asyncio.ensure_future(
+                        self._notify_reconcile_mismatch(strategy, instrument, db_pos, nt_pos)
+                    )
 
             if db_pos != 0 and nt_pos == 0:
                 # DB thinks we have a position but NinjaTrader appears flat.
