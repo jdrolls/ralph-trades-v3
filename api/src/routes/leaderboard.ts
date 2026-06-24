@@ -734,12 +734,14 @@ router.get('/api/leaderboard/candidates', async (c) => {
   // convention) so the default grain is one row per (winner_id, firm); pass
   // `account_size=all` to see every size, or an explicit size (e.g. 100000).
   const accountSizeRaw = c.req.query('account_size');
-  const accountSize =
-    accountSizeRaw === 'all'
-      ? null
-      : accountSizeRaw !== undefined && accountSizeRaw !== '' && Number.isFinite(parseInt(accountSizeRaw))
-        ? parseInt(accountSizeRaw)
-        : 50000;
+  const accountSize = ((): number | null => {
+    if (accountSizeRaw === 'all') return null;
+    if (accountSizeRaw === undefined || accountSizeRaw === '') return 50000;
+    // Number() (not parseInt) so '50000x'/'50000.5' reject to the default rather
+    // than silently truncating; require a positive integer.
+    const n = Number(accountSizeRaw);
+    return Number.isInteger(n) && n > 0 ? n : 50000;
+  })();
 
   // Gate filters (booleans + min_tpd) — the per-gate generalization of the old
   // min/max_trades_per_day + hide_stale pattern.
@@ -753,7 +755,12 @@ router.get('/api/leaderboard/candidates', async (c) => {
 
   // Gate-aware sort — whitelist → escaped identifier (never interpolated).
   const sortKey = c.req.query('sort') || DEFAULT_CANDIDATE_SORT;
-  const sortColumn = CANDIDATE_SORT_COLUMNS[sortKey] || CANDIDATE_SORT_COLUMNS[DEFAULT_CANDIDATE_SORT];
+  // hasOwnProperty guard: a plain object literal inherits constructor/__proto__/
+  // toString, which would otherwise resolve to truthy non-strings, bypass the
+  // `|| DEFAULT` fallback, and reach sql(sortColumn) as a function.
+  const sortColumn = Object.prototype.hasOwnProperty.call(CANDIDATE_SORT_COLUMNS, sortKey)
+    ? CANDIDATE_SORT_COLUMNS[sortKey]
+    : CANDIDATE_SORT_COLUMNS[DEFAULT_CANDIDATE_SORT];
   const sortOrder = c.req.query('order') === 'asc' ? sql`ASC` : sql`DESC`;
 
   // Filter fragments — all values parameterized via tagged template.
@@ -762,9 +769,13 @@ router.get('/api/leaderboard/candidates', async (c) => {
   const firmFilter = firm ? sql`AND firm = ${firm}` : sql``;
   const modeFilter = mode ? sql`AND winner_mode = ${mode}` : sql``;
   const accountSizeFilter = accountSize !== null ? sql`AND account_size = ${accountSize}` : sql``;
-  // ny_validated_only: NY/RTH session edge that is currently 'discovered'.
+  // ny_validated_only: CURRENTLY NY/RTH-validated — discovered AND RTH AND not
+  // stale-grid. The stale_session check is load-bearing: without it this filter is
+  // strictly laxer than the view's gate_session (stale discovered => 'pending', not
+  // 'passed') and FindStrategy's passesNyGate (requires current grid version), so a
+  // stale-grid winner would surface on the deploy money path the gate is meant to block.
   const nyFilter = nyValidatedOnly
-    ? sql`AND session_verdict_kind = 'discovered' AND best_session = 'RTH'`
+    ? sql`AND session_verdict_kind = 'discovered' AND best_session = 'RTH' AND stale_session IS FALSE`
     : sql``;
   const execFilter = executionVerifiedOnly ? sql`AND gate_execution_verified = 'passed'` : sql``;
   const gradFilter = graduatedOnly ? sql`AND gate_forward_test = 'passed'` : sql``;

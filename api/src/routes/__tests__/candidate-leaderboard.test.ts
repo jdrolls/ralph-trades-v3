@@ -132,10 +132,17 @@ describe('GET /api/leaderboard/candidates — envelope + source (ISC-1)', () => 
 });
 
 describe('GET /api/leaderboard/candidates — per-gate filters (ISC-3)', () => {
-  test('ny_validated_only adds discovered + RTH predicate', async () => {
+  test('ny_validated_only adds discovered + RTH + NOT-stale predicate', async () => {
     await router.request('/api/leaderboard/candidates?ny_validated_only=true');
     expect(allSql()).toContain("session_verdict_kind = 'discovered'");
     expect(allSql()).toContain("best_session = 'RTH'");
+    // load-bearing: must NOT be laxer than FindStrategy's current-grid gate
+    expect(allSql()).toContain('stale_session IS FALSE');
+  });
+
+  test('contract_compatible_only filters contract_compatible IS TRUE', async () => {
+    await router.request('/api/leaderboard/candidates?contract_compatible_only=true');
+    expect(allSql()).toContain('contract_compatible IS TRUE');
   });
 
   test('execution_verified_only filters gate_execution_verified', async () => {
@@ -182,6 +189,14 @@ describe('GET /api/leaderboard/candidates — per-gate filters (ISC-3)', () => {
     expect(allVals()).not.toContain(50000);
   });
 
+  test('garbage / non-integer account_size rejects to the 50000 default', async () => {
+    for (const bad of ['abc', '50000x', '0', '-5', '50000.5']) {
+      queryLog.length = 0;
+      await router.request(`/api/leaderboard/candidates?account_size=${bad}`);
+      expect(allVals()).toContain(50000);
+    }
+  });
+
   test('identity filters parameterize their values (no interpolation)', async () => {
     await router.request('/api/leaderboard/candidates?firm=bulenox&strategy=orb&instrument=YM.v.0&mode=pa');
     expect(allVals()).toContain('bulenox');
@@ -201,5 +216,27 @@ describe('GET /api/leaderboard/candidates — gate-aware sort whitelist', () => 
     await router.request("/api/leaderboard/candidates?sort=pa_score;DROP TABLE winners");
     expect(identifierLog).toContain('pa_score');
     expect(identifierLog).not.toContain('pa_score;DROP TABLE winners');
+  });
+
+  test('prototype keys do not bypass the whitelist (hasOwnProperty guard)', async () => {
+    for (const proto of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      identifierLog.length = 0;
+      const res = await router.request(`/api/leaderboard/candidates?sort=${proto}`);
+      expect(res.status).toBe(200);
+      // resolves to the default column identifier, never an inherited function
+      expect(identifierLog).toContain('pa_score');
+      for (const id of identifierLog) expect(typeof id).toBe('string');
+    }
+  });
+
+  test('order direction fragment flips ASC/DESC', async () => {
+    // the sort-direction fragment is its own stub call (q exactly 'ASC'/'DESC'),
+    // distinct from the always-present `winner_id ASC` tiebreak in the main query.
+    await router.request('/api/leaderboard/candidates?order=asc');
+    expect(queryLog.some((e) => e.q === 'ASC')).toBe(true);
+    queryLog.length = 0;
+    await router.request('/api/leaderboard/candidates'); // default desc
+    expect(queryLog.some((e) => e.q === 'DESC')).toBe(true);
+    expect(queryLog.some((e) => e.q === 'ASC')).toBe(false);
   });
 });
