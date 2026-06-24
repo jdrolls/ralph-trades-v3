@@ -231,6 +231,29 @@ def test_unparseable_record_none_value_skipped():
     assert malformed == 1
 
 
+def test_none_timestamp_skipped_not_inserted():
+    """A None timestamp passes _normalize_bar_start_utc unchanged (no raise) —
+    it must still be skipped, not sent as bar_start_utc=NULL to abort the batch
+    on TIMESTAMPTZ NOT NULL (Forge re-verify residual)."""
+    records = [
+        _good_bar(datetime(2026, 6, 24, 18, 0), close=2.50),
+        {"timestamp": None, "open": 2.49, "high": 2.51, "low": 2.48, "close": 2.50, "volume": 10},
+        _good_bar(datetime(2026, 6, 24, 18, 2), close=2.52),
+    ]
+    fake_db, (attempted, affected, malformed) = _run_write(records)
+    assert attempted == 2 and affected == 2 and malformed == 1
+    written_minutes = {p["bar_start_utc"].minute for _s, p in fake_db.calls}
+    assert written_minutes == {0, 2}
+
+
+def test_non_datetime_timestamp_skipped():
+    bad = {"timestamp": "2026-06-24T18:00", "open": 2.49, "high": 2.51,
+           "low": 2.48, "close": 2.50, "volume": 10}  # string, not datetime
+    fake_db, (attempted, affected, malformed) = _run_write([bad])
+    assert fake_db.calls == []
+    assert malformed == 1
+
+
 # --------------------------------------------------------------------------
 # Diagnostic logging (issue's "step 1") — verified via caplog, not a mock
 # --------------------------------------------------------------------------

@@ -824,6 +824,12 @@ class IBKRFeed:
             # entirely BEFORE db.execute — no malformed row ever reaches the DB.
             try:
                 ts = self._normalize_bar_start_utc(rec["timestamp"])
+                # _normalize_bar_start_utc returns a None/non-datetime input
+                # UNCHANGED (no raise); a None ts would reach db.execute and trip
+                # bar_start_utc TIMESTAMPTZ NOT NULL — another mid-loop abort path.
+                # Force it into the parse-guard so it is skipped, not sent.
+                if not isinstance(ts, datetime):
+                    raise TypeError(f"timestamp not a datetime: {type(ts).__name__}")
                 o = float(rec["open"])
                 h = float(rec["high"])
                 l = float(rec["low"])
