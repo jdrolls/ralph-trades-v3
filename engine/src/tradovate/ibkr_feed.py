@@ -12,6 +12,7 @@ Architecture: IBKR provides data only. Tradovate handles order execution.
 
 import asyncio
 import logging
+import math
 import os
 import time as _time
 from collections import defaultdict
@@ -646,7 +647,7 @@ class IBKRFeed:
 
         try:
             with get_db() as db:
-                rows_attempted, rows_written = self._write_live_bars_rows(
+                rows_attempted, rows_written, rows_malformed = self._write_live_bars_rows(
                     db,
                     instrument_id,
                     records,
@@ -655,14 +656,16 @@ class IBKRFeed:
                 )
 
                 # Quiet log on the steady-state single-bar path; informative on
-                # historical batches and on any duplicate-drop deltas.
-                if source != "live" or rows_written != rows_attempted:
+                # historical batches, on any duplicate-drop deltas, and whenever
+                # a malformed-OHLC bar was skipped (issue #781) so the skip stays
+                # visible even on the otherwise-quiet live path.
+                if source != "live" or rows_written != rows_attempted or rows_malformed:
                     log.info(
                         "live_bars_written: instrument=%s source=%s "
-                        "attempted=%d written=%d duplicates=%d",
+                        "attempted=%d written=%d duplicates=%d malformed_skipped=%d",
                         instrument_id, source,
                         rows_attempted, rows_written,
-                        rows_attempted - rows_written,
+                        rows_attempted - rows_written, rows_malformed,
                     )
         except Exception as e:
             log.error(
@@ -687,6 +690,59 @@ class IBKRFeed:
                 return ts.replace(tzinfo=timezone.utc)
         return ts
 
+    @staticmethod
+    def _ohlc_violations(o: float, h: float, l: float, c: float) -> list[str]:
+        """Return the ``live_bars_ohlc_ordered`` CHECK predicates this bar breaks.
+
+        Mirrors ``engine/migrations/v5.2.4_live_bars.sql`` EXACTLY:
+            low <= open AND low <= close AND high >= open
+            AND high >= close AND high >= low
+        An empty list means the bar satisfies the ordering constraint. Pure
+        ordering only — finiteness/volume live in ``_live_bar_violations``.
+        """
+        bad: list[str] = []
+        if not (l <= o):
+            bad.append("low<=open")
+        if not (l <= c):
+            bad.append("low<=close")
+        if not (h >= o):
+            bad.append("high>=open")
+        if not (h >= c):
+            bad.append("high>=close")
+        if not (h >= l):
+            bad.append("high>=low")
+        return bad
+
+    @staticmethod
+    def _live_bar_violations(
+        o: float, h: float, l: float, c: float, volume: int
+    ) -> list[str]:
+        """Return EVERY ``live_bars`` CHECK predicate this bar breaks (empty == clean).
+
+        Covers the full CHECK surface of ``engine/migrations/v5.2.4_live_bars.sql``
+        so that NO malformed bar reaches ``db.execute`` (issue #781 — a bar that
+        passes ordering but violates a SIBLING CHECK, e.g. ``volume >= 0``, would
+        otherwise raise ``CheckViolation`` mid-loop and abort the whole batch,
+        the exact failure class this fix eliminates):
+          * ``live_bars_ohlc_ordered``  → :meth:`_ohlc_violations`
+          * ``live_bars_volume_nonneg`` → ``volume >= 0``
+          * a finiteness guard — an ``inf`` PASSES every ordering predicate but is
+            a garbage DOUBLE PRECISION the audit ledger must never store; ordering
+            comparisons on NaN/inf are meaningless, so finiteness is checked first.
+
+        ``live_bars_timeframe_known`` is NOT checked: ``timeframe`` is the
+        hardcoded module constant ``_LIVE_BARS_TIMEFRAME`` ('1m'), provably in
+        the allowed set, so a check would be dead code.
+        """
+        bad: list[str] = []
+        if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l) and math.isfinite(c)):
+            bad.append("nonfinite_ohlc")
+        else:
+            bad.extend(IBKRFeed._ohlc_violations(o, h, l, c))
+        if volume < 0:
+            bad.append("volume>=0")
+        return bad
+
     def _write_live_bars_rows(
         self,
         db,
@@ -694,7 +750,7 @@ class IBKRFeed:
         records: list[dict],
         executor_version: str,
         upsert: bool,
-    ) -> tuple[int, int]:
+    ) -> tuple[int, int, int]:
         """Write bar records to `live_bars`, reusing ONE column set + conflict key.
 
         Both the intraday original-print path (``upsert=False`` → ``DO NOTHING``)
@@ -702,7 +758,21 @@ class IBKRFeed:
         ``DO UPDATE``) funnel through here so they can NEVER diverge on the
         column list or the conflict-target columns.
 
-        Returns ``(rows_attempted, rows_affected)``.
+        A bar whose OHLC ordering violates the ``live_bars_ohlc_ordered`` CHECK
+        (issue #781 — the IBKR live feed occasionally emits an inverted/malformed
+        NG print) is SKIPPED with a loud ``WARNING`` carrying the offending
+        ``open/high/low/close`` + ``bar_start_utc``, rather than inserted raw.
+        Inserting it raw raises ``CheckViolation`` which aborts the WHOLE
+        ``get_db()`` transaction — dropping every valid sibling bar in the same
+        batch and logging only a bare ``ERROR`` with no values. Per-row skip
+        keeps the batch's good bars, makes the failure non-silent (greppable
+        token + counter), and does NOT fabricate a clamped bar into this audit
+        ledger (which is diffed against the parquet cache).
+
+        Returns ``(rows_attempted, rows_affected, rows_malformed)`` where
+        ``rows_attempted`` counts only the well-formed rows actually sent to the
+        DB (malformed-skipped rows are excluded so the duplicate delta stays
+        accurate) and ``rows_malformed`` is the count of skipped bad bars.
         """
         from sqlalchemy import text
 
@@ -745,19 +815,56 @@ class IBKRFeed:
 
         rows_attempted = 0
         rows_affected = 0
+        rows_malformed = 0
         for rec in records:
-            ts = self._normalize_bar_start_utc(rec["timestamp"])
+            # Issue #781: a single bad bar must NEVER abort the batch. A
+            # CheckViolation OR a parse error (None/missing key) raised mid-loop
+            # poisons the get_db() transaction and rolls back every valid sibling
+            # already written. So we PARSE then VALIDATE the full CHECK surface
+            # entirely BEFORE db.execute — no malformed row ever reaches the DB.
+            try:
+                ts = self._normalize_bar_start_utc(rec["timestamp"])
+                # _normalize_bar_start_utc returns a None/non-datetime input
+                # UNCHANGED (no raise); a None ts would reach db.execute and trip
+                # bar_start_utc TIMESTAMPTZ NOT NULL — another mid-loop abort path.
+                # Force it into the parse-guard so it is skipped, not sent.
+                if not isinstance(ts, datetime):
+                    raise TypeError(f"timestamp not a datetime: {type(ts).__name__}")
+                o = float(rec["open"])
+                h = float(rec["high"])
+                l = float(rec["low"])
+                c = float(rec["close"])
+                vol = int(rec["volume"])
+            except (KeyError, TypeError, ValueError, OverflowError) as e:
+                rows_malformed += 1
+                log.warning(
+                    "live_bars_unparseable_record_skipped: instrument=%s err=%s",
+                    instrument_id, e,
+                )
+                continue
+
+            violations = self._live_bar_violations(o, h, l, c, vol)
+            if violations:
+                rows_malformed += 1
+                log.warning(
+                    "live_bars_malformed_ohlc_skipped: instrument=%s "
+                    "bar_start_utc=%s open=%s high=%s low=%s close=%s volume=%s "
+                    "violated=%s",
+                    instrument_id, ts, o, h, l, c, vol, ",".join(violations),
+                )
+                continue
+
             result = db.execute(
                 stmt,
                 {
                     "instrument_id": instrument_id,
                     "timeframe": _LIVE_BARS_TIMEFRAME,
                     "bar_start_utc": ts,
-                    "open": float(rec["open"]),
-                    "high": float(rec["high"]),
-                    "low": float(rec["low"]),
-                    "close": float(rec["close"]),
-                    "volume": int(rec["volume"]),
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": vol,
                     "executor_version": executor_version,
                 },
             )
@@ -765,7 +872,7 @@ class IBKRFeed:
             if result.rowcount and result.rowcount > 0:
                 rows_affected += 1
 
-        return rows_attempted, rows_affected
+        return rows_attempted, rows_affected, rows_malformed
 
     @staticmethod
     def _now_utc_naive() -> datetime:
@@ -841,7 +948,7 @@ class IBKRFeed:
 
         try:
             with get_db() as db:
-                rows_attempted, rows_affected = self._write_live_bars_rows(
+                rows_attempted, rows_affected, rows_malformed = self._write_live_bars_rows(
                     db,
                     instrument_id,
                     records,
@@ -850,8 +957,8 @@ class IBKRFeed:
                 )
             log.info(
                 "live_bars_snapshot_written: instrument=%s source=%s "
-                "attempted=%d upserted=%d",
-                instrument_id, source, rows_attempted, rows_affected,
+                "attempted=%d upserted=%d malformed_skipped=%d",
+                instrument_id, source, rows_attempted, rows_affected, rows_malformed,
             )
         except Exception as e:
             log.error(
