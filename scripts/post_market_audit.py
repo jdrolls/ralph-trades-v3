@@ -2011,6 +2011,72 @@ def find_nt_csv_for_date(target_date: date) -> str | None:
     return os.path.join(nt_dir, best_fn)
 
 
+def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) -> int:
+    """Issue #784: re-run ONLY the NT CSV cross-reference for ``target_date``.
+
+    The nightly-batch audit runs its NT CSV cross-reference ~5 min after the
+    close, which races the NT Grid CSV copy (15:15 CT) + Syncthing propagation to
+    dora (~10-15 min after the 16:05-ET export). On a clean day the CSV simply is
+    not on dora yet when the batch looks, so the batch artifact carries a FALSE
+    ``AUDIT_CSV_SKIPPED=true``. The orchestrator runs ~2h later (22:00 UTC) when
+    the CSV is reliably present and calls THIS to upgrade the attestation without
+    re-running the expensive backtests.
+
+    Reuses the EXACT same functions the full audit's CSV layer uses
+    (``find_nt_csv_for_date`` → ``parse_nt_executions`` → ``cross_check_nt``) so
+    the recheck is faithful to the real consumer path, not a parallel
+    reimplementation. Emits exactly one machine-readable signal the orchestrator
+    parses:
+
+        AUDIT_CSV_RECHECK=present phantom=<n> race=<n> collisions=<n>
+        AUDIT_CSV_RECHECK=absent
+
+    Always returns 0: a recheck that finds no CSV (``absent``) just means the run
+    stays PARTIAL — it must never fail the orchestrator. A genuine error also
+    yields ``absent`` (fail toward staying PARTIAL, never a false upgrade).
+    """
+    print(f"NT CSV RECHECK — {target_date}")
+    try:
+        nt_csv_path = nt_csv_override or find_nt_csv_for_date(target_date)
+        if not (nt_csv_path and os.path.exists(nt_csv_path)):
+            print(f"  no CSV for {target_date} found (still absent) — staying PARTIAL")
+            print("AUDIT_CSV_RECHECK=absent")
+            return 0
+
+        db = SyncSessionLocal()
+        try:
+            strats, positions, orders, _bench = load_live_data(db, target_date)
+        finally:
+            db.close()
+
+        nt_execs = parse_nt_executions(nt_csv_path, target_date)
+        findings = cross_check_nt(strats, orders, positions, nt_execs)
+        phantom = [f for f in findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
+        race = [f for f in findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
+        collisions = [f for f in findings if f["kind"] == "F_BUG_ACCOUNT_COLLISION"]
+
+        print(f"  Source: {nt_csv_path}")
+        print(f"  NT executions for {target_date}: {len(nt_execs)}")
+        print(f"  Phantom DB fills (Ralph Filled, no NT exec): {len(phantom)}")
+        print(f"  Race-condition misses (NT exec, no Ralph row): {len(race)}")
+        for f in phantom[:10]:
+            print(f"    [PHANTOM] sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['ralph_time']}")
+        for f in race[:10]:
+            print(f"    [RACE]    sid={f['strategy_id']} {f['account']} {f['instrument']} @ {f['nt_time']}: {f['detail']}")
+        if collisions:
+            print(f"  ⚠ Account collisions: {len(collisions)}")
+
+        print(
+            f"AUDIT_CSV_RECHECK=present phantom={len(phantom)} "
+            f"race={len(race)} collisions={len(collisions)}"
+        )
+        return 0
+    except Exception as e:  # noqa: BLE001 — a recheck failure must never break the orchestrator
+        print(f"  recheck error: {e} — staying PARTIAL")
+        print("AUDIT_CSV_RECHECK=absent")
+        return 0
+
+
 def parse_nt_executions(csv_path: str, target_date: date) -> list:
     """V4.1.16: Parse NT execution rows for the target date.
 
@@ -3099,9 +3165,22 @@ def main() -> int:
                         help="Path to a NinjaTrader Grid CSV export. Default: auto-discover newest in ~/live/ninjatrader/backtests/.")
     parser.add_argument("--skip-nt-csv", action="store_true",
                         help="Skip NT CSV cross-reference even if a CSV is available.")
+    parser.add_argument("--nt-csv-recheck", action="store_true",
+                        help="Issue #784: re-run ONLY the NT CSV cross-reference for the date "
+                             "(no backtests). Used by the orchestrator ~2h after the nightly batch "
+                             "to upgrade a falsely-AUDIT_CSV_SKIPPED run once the CSV has synced.")
     args = parser.parse_args()
 
     target_date = date.fromisoformat(args.date) if args.date else date.today()
+
+    # Issue #784: consumer-side CSV re-check. The nightly-batch audit runs its NT
+    # CSV cross-reference ~5 min after the close, racing the NT Grid CSV
+    # copy+Syncthing (which lands ~10-15 min later) → a clean day is falsely
+    # AUDIT_CSV_SKIPPED. THIS path runs from the orchestrator ~2h later when the
+    # CSV is present, re-running ONLY the cheap CSV layer (no backtests).
+    if args.nt_csv_recheck:
+        return run_nt_csv_recheck(target_date, args.nt_csv)
+
     mode_label = "FULL (backtests)" if args.run_backtests else "LOG-BASED (fast)"
 
     print("=" * 80)
