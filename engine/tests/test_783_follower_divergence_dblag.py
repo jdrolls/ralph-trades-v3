@@ -138,6 +138,56 @@ async def test_ct_read_failure_returns_empty():
     assert result == []
 
 
+@pytest.mark.asyncio
+async def test_uses_raise_on_degraded():
+    """#786 HIGH-1: the CT read MUST pass raise_on_degraded=True so a degraded
+    body is not normalized to [] and mis-seen as confirmed all-flat."""
+    ex = _executor_for_followers([])
+    strat = _strategy(db_pos=1)
+    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+        await ex._check_follower_divergence(strat)
+    assert ex.ct_trader.get_positions.call_args.kwargs.get("raise_on_degraded") is True
+
+
+@pytest.mark.asyncio
+async def test_second_read_failure_returns_empty():
+    """First read diverges; the reconfirm read fails (degraded/raise) → conservative []
+    (Engineer LOW gap — second_read None branch)."""
+    first = [_pos("BX103090-06", "YM SEP25", 1)]
+    ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex.broker = "crosstrade"
+    ex.ct_trader = SimpleNamespace(
+        get_positions=AsyncMock(side_effect=[first, RuntimeError("CT degraded on recheck")])
+    )
+    strat = _strategy(db_pos=0)
+    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+        result = await ex._check_follower_divergence(strat)
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_multiple_follower_rows_accumulate():
+    """+= accumulation: two YM rows for the same follower net to +2 (Engineer LOW)."""
+    positions = [_pos("BX103090-06", "YM SEP25", 1), _pos("BX103090-06", "YM DEC25", 1)]
+    ex = _executor_for_followers([positions, positions])
+    strat = _strategy(db_pos=0)
+    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+        result = await ex._check_follower_divergence(strat)
+    assert result == [("BX103090-06", 0, 2)], result
+
+
+@pytest.mark.asyncio
+async def test_sim_master_not_double_counted_as_follower():
+    """elif guard: the sim master's own rows accumulate into sim_net only, never
+    into a follower bucket (Engineer LOW). sim=+2, follower flat → divergence."""
+    positions = [_pos("SimCT-Apex-1", "YM SEP25", 1), _pos("SimCT-Apex-1", "YM DEC25", 1)]
+    ex = _executor_for_followers([positions, positions])
+    strat = _strategy(db_pos=0)
+    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+        result = await ex._check_follower_divergence(strat)
+    assert result == [("BX103090-06", 2, 0)], result
+
+
 # --------------------------------------------------------------------------
 # Fix 2a: _had_recent_broker_fill discriminant
 # --------------------------------------------------------------------------
@@ -145,36 +195,66 @@ async def test_ct_read_failure_returns_empty():
 
 def _executor_for_db(fetchone_result):
     ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._exit_attribution_collisions = set()
     db = MagicMock()
     db.execute.return_value.fetchone.return_value = fetchone_result
     ctx = MagicMock()
     ctx.__enter__.return_value = db
     ctx.__exit__.return_value = False
-    return ex, ctx
+    return ex, ctx, db
 
 
 def test_had_recent_broker_fill_true_when_row_present():
-    ex, ctx = _executor_for_db((1,))
+    ex, ctx, _db = _executor_for_db((1,))
     with patch("src.live.executor.get_db", return_value=ctx):
-        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM") is True
+        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM", db_pos=1) is True
 
 
 def test_had_recent_broker_fill_false_when_no_row():
-    ex, ctx = _executor_for_db(None)
+    ex, ctx, _db = _executor_for_db(None)
     with patch("src.live.executor.get_db", return_value=ctx):
-        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM") is False
+        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM", db_pos=1) is False
 
 
 def test_had_recent_broker_fill_empty_account_false():
     ex = StrategyExecutor.__new__(StrategyExecutor)
-    assert ex._had_recent_broker_fill("", "YM") is False
+    ex._exit_attribution_collisions = set()
+    assert ex._had_recent_broker_fill("", "YM", db_pos=1) is False
 
 
 def test_had_recent_broker_fill_fails_open_on_error():
     """Any DB error → False → reconcile still PAGES (never silently swallow)."""
     ex = StrategyExecutor.__new__(StrategyExecutor)
+    ex._exit_attribution_collisions = set()
     with patch("src.live.executor.get_db", side_effect=RuntimeError("pg down")):
-        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM") is False
+        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM", db_pos=1) is False
+
+
+def test_had_recent_broker_fill_collision_refuses_to_suppress():
+    """#786 HIGH-2: an exit-attribution collision (≥2 seats share account+base)
+    makes the recent-fill attribution ambiguous → return False → PAGE."""
+    ex, ctx, db = _executor_for_db((1,))  # a row WOULD match...
+    ex._exit_attribution_collisions = {("simct-apex-1", "ym")}  # ...but it's a collision
+    with patch("src.live.executor.get_db", return_value=ctx):
+        assert ex._had_recent_broker_fill("SimCT-Apex-1", "YM.v.0", db_pos=1) is False
+    db.execute.assert_not_called()  # short-circuits before the query
+
+
+def test_had_recent_broker_fill_long_queries_short_closing_side():
+    """#786 HIGH-2: a long (db_pos>0) is closed by a Sell → side='Short'."""
+    ex, ctx, db = _executor_for_db((1,))
+    with patch("src.live.executor.get_db", return_value=ctx):
+        ex._had_recent_broker_fill("SimCT-Apex-1", "YM", db_pos=1)
+    params = db.execute.call_args.args[1]
+    assert params["closing_side"] == "Short"
+
+
+def test_had_recent_broker_fill_short_queries_long_closing_side():
+    ex, ctx, db = _executor_for_db((1,))
+    with patch("src.live.executor.get_db", return_value=ctx):
+        ex._had_recent_broker_fill("SimCT-Apex-1", "YM", db_pos=-1)
+    params = db.execute.call_args.args[1]
+    assert params["closing_side"] == "Long"
 
 
 # --------------------------------------------------------------------------
@@ -255,3 +335,18 @@ async def test_reconcile_orphan_always_pages():
     ex._notify_reconcile_mismatch.assert_called_once()
     assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") in (None, False)
     ex.ct_trader.flatten_position.assert_awaited_once()  # orphan gets flattened
+
+
+@pytest.mark.asyncio
+async def test_reconcile_two_position_disagreement_pages():
+    """#786/Engineer boundary: db=+1, nt=+2 (both open, disagree) is NOT a benign
+    db-lag (nt!=0) — it always pages and never even consults the recent-fill
+    discriminant (short-circuit on nt_pos==0)."""
+    strat = _strategy(db_pos=1, followers=())
+    positions = [_pos("SimCT-Apex-1", "YM SEP25", 2)]  # broker +2 vs DB +1
+    ex = _reconcile_executor(positions, recent_fill=True, strat=strat)
+    with patch("src.live.executor.asyncio.sleep", AsyncMock()):
+        await ex._reconcile_positions()
+    ex._notify_reconcile_mismatch.assert_called_once()
+    assert ex._notify_reconcile_mismatch.call_args.kwargs.get("suppress_telegram") in (None, False)
+    ex._had_recent_broker_fill.assert_not_called()  # short-circuited (nt_pos != 0)

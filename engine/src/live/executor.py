@@ -3787,10 +3787,11 @@ class StrategyExecutor:
         )
 
     def _had_recent_broker_fill(
-        self, account: str, base_symbol: str, within_secs: int = 120
+        self, account: str, base_symbol: str, db_pos: int, within_secs: int = 120
     ) -> bool:
-        """Issue #783: True iff ``nt_executions`` has a fill for this
-        account+instrument within the last ``within_secs``.
+        """Issue #783: True iff ``nt_executions`` has a CLOSING-side fill for this
+        account+instrument within the last ``within_secs`` — i.e. a fill that
+        plausibly closed THIS position (``db_pos``).
 
         Distinguishes the benign DB-close lag (a fast exit fill left the broker
         flat before the executor closed the DB row) from a genuinely unexpected
@@ -3800,6 +3801,16 @@ class StrategyExecutor:
         broker clock (TIMESTAMPTZ); the window is backed off to 120s to absorb
         broker-clock skew (mirrors the 120s backoff in the exit-fill lookups).
 
+        Match-narrowing (Forge HIGH, #786 review): this gates a money-path PAGE
+        suppression, so the match must not be over-broad —
+          * SIDE: only a fill on the CLOSING side of ``db_pos`` counts (a long is
+            closed by a Sell → ``nt_executions.side='Short'``; a short by a Buy →
+            'Long'). An unrelated same-direction ENTRY fill no longer suppresses.
+          * COLLISION: if this (account, base) is a #708 exit-attribution
+            collision (≥2 seats share it), a neighbour's fill could be
+            misattributed — refuse to suppress (return False → PAGE), reusing the
+            same collision set the exit-fill lookup arms.
+
         Fail-OPEN to alerting: any error (or no account) returns False so an
         uncertain reconcile still PAGES — never silently swallows a real mismatch.
         """
@@ -3808,6 +3819,14 @@ class StrategyExecutor:
 
         if not account:
             return False
+        # #708 collision guard: ambiguous attribution under shared seats → PAGE.
+        base_norm = base_symbol.replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        collisions = getattr(self, "_exit_attribution_collisions", set()) or set()
+        if (account.strip().lower(), base_norm) in collisions:
+            return False
+        # Closing side of db_pos: long (>0) closes via a Sell (side='Short');
+        # short (<0) closes via a Buy (side='Long').
+        closing_side = "Short" if db_pos > 0 else "Long"
         try:
             cutoff = datetime.now(timezone.utc) - timedelta(seconds=within_secs)
             with get_db() as db:
@@ -3817,10 +3836,16 @@ class StrategyExecutor:
                         FROM nt_executions
                         WHERE LOWER(account) = LOWER(:account)
                           AND instrument LIKE :instr_like
+                          AND side = :closing_side
                           AND nt_time >= :cutoff
                         LIMIT 1
                     """),
-                    {"account": account, "instr_like": base_symbol + "%", "cutoff": cutoff},
+                    {
+                        "account": account,
+                        "instr_like": base_symbol + "%",
+                        "closing_side": closing_side,
+                        "cutoff": cutoff,
+                    },
                 ).fetchone()
             return row is not None
         except Exception as e:  # noqa: BLE001 — discriminant must never break reconcile
@@ -4065,7 +4090,13 @@ class StrategyExecutor:
             all-flat case, which is a populated dict of zeros)."""
             try:
                 # Single unfiltered fetch — caller filters per-account client-side.
-                positions = await self.ct_trader.get_positions()
+                # raise_on_degraded=True (#677): a malformed/204/error-envelope CT
+                # body must NOT normalize to [] here — an empty read would be
+                # mis-seen as "sim master + every follower flat" and could MASK a
+                # real divergence (the regression #783's broker-to-broker switch
+                # would otherwise introduce by dropping the DB backstop). On a
+                # degraded read we raise → return None → report NO divergence.
+                positions = await self.ct_trader.get_positions(raise_on_degraded=True)
             except Exception as e:
                 log.warning(
                     "follower_check_error: strategy_id=%d error=%s",
@@ -9364,7 +9395,7 @@ class StrategyExecutor:
             benign_db_lag = (
                 db_pos != 0
                 and nt_pos == 0
-                and self._had_recent_broker_fill(strategy.broker_account_name, base_symbol)
+                and self._had_recent_broker_fill(strategy.broker_account_name, base_symbol, db_pos)
             )
             # V4.1.18 (issue #102): Alert on any position mismatch, deduped per strategy.
             if benign_db_lag:
