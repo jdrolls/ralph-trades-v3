@@ -51,7 +51,10 @@ selected_ftb AS (
     FROM forward_test_bench ftb
     ORDER BY
         ftb.winner_id,
-        (ftb.status IS DISTINCT FROM 'retired') DESC,
+        -- Prefer a non-terminal (active) bench row over EITHER terminal state
+        -- ('retired' OR 'failed', per the bench_terminal_has_reason CHECK), NULL-safe,
+        -- so a newer 'failed' row never shadows an older still-active row.
+        (ftb.status IS DISTINCT FROM 'retired' AND ftb.status IS DISTINCT FROM 'failed') DESC,
         ftb.enrolled_at DESC
 ),
 base AS (
