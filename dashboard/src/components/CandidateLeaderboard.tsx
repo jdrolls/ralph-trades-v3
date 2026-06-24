@@ -184,7 +184,11 @@ export default function CandidateLeaderboard({
               <span className="text-ralph-muted">PF {fmtNum(c.profit_factor, 2)}</span>
               {c.live_seat_count > 0 && <span className="text-ralph-muted">{c.live_seat_count} seat{c.live_seat_count > 1 ? 's' : ''}</span>}
             </div>
-            <GateChips gates={c.gates} size="xs" />
+            {/* stopPropagation so tapping a chip (to read its tooltip) doesn't navigate,
+                matching the desktop table's gate cell. */}
+            <div onClick={(e) => e.stopPropagation()}>
+              <GateChips gates={c.gates} size="xs" />
+            </div>
           </div>
         ))}
       </div>

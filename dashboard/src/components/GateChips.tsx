@@ -106,7 +106,9 @@ export function describeGates(gates: CandidateGates): GateDescriptor[] {
 }
 
 function Chip({ label, status, tooltip, size }: { label: string; status: GateStatus; tooltip: string; size: 'xs' | 'sm' }) {
-  const s = STATUS_STYLE[status];
+  // Defensive: a malformed #772 join could deliver an unknown status string; render
+  // it gray (not_scored) rather than crashing the whole chip strip on `s.bg`.
+  const s = STATUS_STYLE[status] ?? STATUS_STYLE.not_scored;
   const sizing = size === 'xs' ? 'px-1.5 py-0.5 text-[10px] gap-1' : 'px-2 py-0.5 text-xs gap-1.5';
   return (
     <span

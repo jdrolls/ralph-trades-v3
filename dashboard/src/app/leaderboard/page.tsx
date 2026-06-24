@@ -133,6 +133,8 @@ export default function LeaderboardPage() {
   // #773 Candidate view state — gate-aware, backed by #772's candidate endpoint.
   const [candidates, setCandidates] = useState<CandidateEntry[]>([]);
   const [candidateFilters, setCandidateFilters] = useState<CandidateGateFilters>({});
+  // A failed candidate fetch must be visible, not render stale gate verdicts as current.
+  const [candidateError, setCandidateError] = useState(false);
   
   // Shared state
   const [loading, setLoading] = useState(true);
@@ -193,6 +195,7 @@ export default function LeaderboardPage() {
         });
         setCandidates(result.candidates);
         setTotal(result.pagination.total);
+        setCandidateError(false);
       } else if (viewMode === 'category' && selectedFirm !== 'apex') {
         // Firm-specific categories view
         const phaseForFirm = categoryPhase === '2' ? 'pa' : 'eval';
@@ -259,6 +262,12 @@ export default function LeaderboardPage() {
       }
     } catch (error) {
       console.error('Failed to load leaderboard:', error);
+      // Don't leave a stale candidate table looking current — a stale gate
+      // verdict is more misleading than a stale score. Clear + flag for a banner.
+      if (viewMode === 'candidate') {
+        setCandidates([]);
+        setCandidateError(true);
+      }
     } finally {
       setLoading(false);
     }
@@ -925,6 +934,11 @@ export default function LeaderboardPage() {
       {viewMode === 'candidate' ? (
         /* #773 Candidate view — gate-aware, one row per (winner_id, firm) */
         <>
+          {candidateError && !loading && (
+            <div className="bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg px-4 py-3 text-sm">
+              Failed to load candidates — the gate data shown may be out of date. Retry by changing a filter or refreshing.
+            </div>
+          )}
           <CandidateLeaderboard
             candidates={candidates}
             loading={loading}
