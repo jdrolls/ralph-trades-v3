@@ -2,15 +2,45 @@
 
 import { useEffect, useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate, FirmScoreCoverage } from '@/lib/api';
+import { api, LeaderboardEntry, Category, PropFirm, PropFarmCandidate, FirmScoreCoverage, CandidateEntry } from '@/lib/api';
 import DataTable, { Column } from '@/components/DataTable';
 import StatusBadge, { RefinementStatus } from '@/components/StatusBadge';
 import CategoryLeaderboard from '@/components/CategoryLeaderboard';
+import CandidateLeaderboard from '@/components/CandidateLeaderboard';
 import ScoreAgeBadge from '@/components/ScoreAgeBadge';
 
 type PhaseTab = 'all' | '1' | '2' | '3';
 type ProfitPeriod = '30' | '90' | '365';
-type ViewMode = 'category' | 'individual';
+// #773: 'candidate' surfaces the #772 candidate endpoint (one row per winner×firm,
+// gate-aware) alongside the legacy category-best and individual views.
+type ViewMode = 'category' | 'individual' | 'candidate';
+
+// #773 per-gate filter state for the candidate view. Maps 1:1 onto the
+// CandidateLeaderboardParams gate filters added in #772.
+interface CandidateGateFilters {
+  ny_validated_only?: boolean;
+  execution_verified_only?: boolean;
+  graduated_only?: boolean;
+  news_safe_only?: boolean;
+  contract_compatible_only?: boolean;
+  min_tpd?: number;
+}
+
+// Candidate-endpoint sort whitelist (#772). The shared sortConfig may hold a
+// category/individual key (e.g. optimization_score) that the candidate endpoint
+// rejects — fall back to pa_score when the active key is not candidate-valid.
+const CANDIDATE_SORT_KEYS = new Set([
+  'pa_score',
+  'eval_score',
+  'profit_factor',
+  'max_drawdown',
+  'trades_per_tradeable_day',
+  'tpd',
+  'session_oos_pvalue',
+  'oos_trade_count',
+  'live_seat_count',
+  'winner_name',
+]);
 type CategoryPhase = '1' | '2' | '3'; // V3.14.3: Removed 'combined'
 
 interface AdvancedFilters {
@@ -99,6 +129,12 @@ export default function LeaderboardPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
   const [categoryPhase, setCategoryPhase] = useState<CategoryPhase>('1'); // V3.14.3: Default to P1
+
+  // #773 Candidate view state — gate-aware, backed by #772's candidate endpoint.
+  const [candidates, setCandidates] = useState<CandidateEntry[]>([]);
+  const [candidateFilters, setCandidateFilters] = useState<CandidateGateFilters>({});
+  // A failed candidate fetch must be visible, not render stale gate verdicts as current.
+  const [candidateError, setCandidateError] = useState(false);
   
   // Shared state
   const [loading, setLoading] = useState(true);
@@ -141,7 +177,26 @@ export default function LeaderboardPage() {
         'avg_days': 'avg_days',
       };
 
-      if (viewMode === 'category' && selectedFirm !== 'apex') {
+      if (viewMode === 'candidate') {
+        // #773 Candidate view — one row per (winner_id, firm), gate-aware.
+        // Sort key must be candidate-valid (#772 whitelist); fall back to pa_score.
+        const candSort = CANDIDATE_SORT_KEYS.has(sortConfig.key)
+          ? (sortConfig.key as NonNullable<Parameters<typeof api.candidateLeaderboard>[0]>['sort'])
+          : 'pa_score';
+        const result = await api.candidateLeaderboard({
+          limit: pageSize,
+          offset: (page - 1) * pageSize,
+          strategy: filters.strategy || undefined,
+          instrument: filters.instrument || undefined,
+          firm: selectedFirm === 'apex' ? undefined : selectedFirm,
+          sort: candSort,
+          order: sortConfig.order,
+          ...candidateFilters,
+        });
+        setCandidates(result.candidates);
+        setTotal(result.pagination.total);
+        setCandidateError(false);
+      } else if (viewMode === 'category' && selectedFirm !== 'apex') {
         // Firm-specific categories view
         const phaseForFirm = categoryPhase === '2' ? 'pa' : 'eval';
         const result = await api.firmCategories({
@@ -207,10 +262,16 @@ export default function LeaderboardPage() {
       }
     } catch (error) {
       console.error('Failed to load leaderboard:', error);
+      // Don't leave a stale candidate table looking current — a stale gate
+      // verdict is more misleading than a stale score. Clear + flag for a banner.
+      if (viewMode === 'candidate') {
+        setCandidates([]);
+        setCandidateError(true);
+      }
     } finally {
       setLoading(false);
     }
-  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, selectedFirm]);
+  }, [viewMode, activeTab, page, filters, advancedFilters, sortConfig, profitPeriod, categoryPhase, showLegacy, hideStale, selectedFirm, candidateFilters]);
 
   useEffect(() => {
     loadData();
@@ -243,6 +304,13 @@ export default function LeaderboardPage() {
     });
     setPage(1);
   };
+
+  // #773 toggle a boolean per-gate filter for the candidate view.
+  const toggleCandidateFilter = (key: keyof CandidateGateFilters) => {
+    setCandidateFilters((prev) => ({ ...prev, [key]: prev[key] ? undefined : true }));
+    setPage(1);
+  };
+  const hasCandidateFilters = Object.values(candidateFilters).some((v) => v !== undefined);
 
   const handleAdvancedFilterChange = <K extends keyof AdvancedFilters>(
     key: K,
@@ -587,6 +655,20 @@ export default function LeaderboardPage() {
             </svg>
             Individual
           </button>
+          {/* #773 Candidate view — gate-aware, shows non-leaders the category collapse hid */}
+          <button
+            onClick={() => setViewMode('candidate')}
+            className={`px-4 py-2 text-sm rounded-md transition-colors flex items-center gap-2 ${
+              viewMode === 'candidate'
+                ? 'bg-ralph-card text-ralph-accent font-medium shadow-sm'
+                : 'text-ralph-muted hover:text-ralph-text'
+            }`}
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            Candidates
+          </button>
         </div>
         </div>
       </div>
@@ -710,6 +792,65 @@ export default function LeaderboardPage() {
         </div>
       </div>
 
+      {/* #773 Per-gate filters — only for candidate view. Generalises the old
+          min/max trades-per-day + hide-stale block into gate-aware toggles. */}
+      {viewMode === 'candidate' && (
+        <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-semibold text-ralph-text">Gate Filters</h3>
+            {hasCandidateFilters && (
+              <button
+                onClick={() => { setCandidateFilters({}); setPage(1); }}
+                className="text-xs text-ralph-accent hover:text-ralph-text"
+              >
+                Clear All
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {([
+              { key: 'ny_validated_only', label: 'NY-validated', tip: 'session_verdict_kind=discovered AND best_session=RTH AND not stale — the gate-validated winners the category-best view hides' },
+              { key: 'execution_verified_only', label: 'Execution-verified', tip: 'A live seat that passed execution verification exists' },
+              { key: 'graduated_only', label: 'Graduated', tip: 'Graduated forward-test (eval or PA)' },
+              { key: 'news_safe_only', label: 'News-safe', tip: 'Passes the news-safety gate' },
+              { key: 'contract_compatible_only', label: 'Contract-compatible', tip: 'Passes the contract-compatibility gate' },
+            ] as const).map((f) => {
+              const active = !!candidateFilters[f.key];
+              return (
+                <button
+                  key={f.key}
+                  onClick={() => toggleCandidateFilter(f.key)}
+                  title={f.tip}
+                  className={`px-3 py-1.5 text-xs rounded-full border transition-colors ${
+                    active
+                      ? 'bg-ralph-accent/20 text-ralph-accent border-ralph-accent/40 font-medium'
+                      : 'bg-ralph-bg text-ralph-muted border-ralph-border hover:text-ralph-text'
+                  }`}
+                >
+                  {active ? '✓ ' : ''}{f.label}
+                </button>
+              );
+            })}
+            <label className="flex items-center gap-1.5 text-xs text-ralph-muted ml-2">
+              <span className="uppercase tracking-wide">Min TPD</span>
+              <input
+                type="number"
+                min={0}
+                step={0.5}
+                value={candidateFilters.min_tpd ?? ''}
+                onChange={(e) => {
+                  const v = e.target.value ? parseFloat(e.target.value) : undefined;
+                  setCandidateFilters((prev) => ({ ...prev, min_tpd: Number.isFinite(v as number) ? v : undefined }));
+                  setPage(1);
+                }}
+                placeholder="0"
+                className="w-16 bg-ralph-bg border border-ralph-border rounded px-2 py-1 text-xs text-ralph-text focus:outline-none focus:ring-1 focus:ring-ralph-accent"
+              />
+            </label>
+          </div>
+        </div>
+      )}
+
       {/* Advanced Filters - only for individual view */}
       {viewMode === 'individual' && (
         <div className="bg-ralph-card border border-ralph-border rounded-lg p-4">
@@ -790,7 +931,48 @@ export default function LeaderboardPage() {
       )}
 
       {/* Table / Category View */}
-      {viewMode === 'category' && selectedFirm !== 'apex' ? (
+      {viewMode === 'candidate' ? (
+        /* #773 Candidate view — gate-aware, one row per (winner_id, firm) */
+        <>
+          {candidateError && !loading && (
+            <div className="bg-red-500/10 border border-red-500/30 text-red-400 rounded-lg px-4 py-3 text-sm">
+              Failed to load candidates — the gate data shown may be out of date. Retry by changing a filter or refreshing.
+            </div>
+          )}
+          <CandidateLeaderboard
+            candidates={candidates}
+            loading={loading}
+            page={page}
+            pageSize={pageSize}
+            sortConfig={sortConfig}
+            onSort={handleSort}
+          />
+          {totalPages > 1 && (
+            <div className="flex items-center justify-between px-4 py-3 bg-ralph-card border border-ralph-border rounded-lg">
+              <div className="text-sm text-ralph-muted">
+                Showing {(page - 1) * pageSize + 1} - {Math.min(page * pageSize, total)} of {total} candidates
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setPage(page - 1)}
+                  disabled={page <= 1}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Previous
+                </button>
+                <span className="text-sm text-ralph-muted">Page {page} of {totalPages}</span>
+                <button
+                  onClick={() => setPage(page + 1)}
+                  disabled={page >= totalPages}
+                  className="px-3 py-1 text-sm border border-ralph-border rounded hover:bg-ralph-bg disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </>
+      ) : viewMode === 'category' && selectedFirm !== 'apex' ? (
         /* Firm-specific categories table */
         <>
           <div className="bg-ralph-card border border-ralph-border rounded-lg overflow-hidden">

@@ -1,5 +1,7 @@
 'use client';
 
+import { SessionHint } from './GateChips';
+
 interface PhaseIndicatorsProps {
   phase1: boolean;
   phase2: boolean;
@@ -77,49 +79,55 @@ export default function PhaseIndicators({
   );
 }
 
-// Compact version for tables — V5.1: Shows winner mode
+// Compact version for tables — V5.1: Shows winner mode.
+// #773: optionally gate-aware — when bestSession/sessionVerdict are supplied
+// (derived from a winner's raw session columns) a compact session/NY-validation
+// hint is rendered alongside the EVAL/PA badge. Absent props → unchanged output.
 export function PhaseIndicatorsCompact({
   phase1,
   phase2,
   phase3,
   winnerMode,
+  bestSession,
+  sessionVerdict,
 }: {
   phase1: boolean;
   phase2: boolean;
   phase3: boolean;
   winnerMode?: string | null;
+  bestSession?: string | null;
+  sessionVerdict?: string | null;
 }) {
-  // V5.1: Prefer winner_mode if available
-  if (winnerMode) {
-    const modeConfig = {
-      eval: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
-      pa: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
+  // The legacy EVAL/PA/Edge badge — unchanged.
+  const modeBadge = (() => {
+    if (winnerMode) {
+      const modeConfig = {
+        eval: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
+        pa: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
+      };
+      const info = modeConfig[winnerMode as 'eval' | 'pa'] || modeConfig.eval;
+      return <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>{info.text}</span>;
+    }
+    const highestPhase = phase3 ? 3 : phase2 ? 2 : phase1 ? 1 : 0;
+    if (highestPhase === 0) {
+      return <span className="text-gray-600 text-xs">-</span>;
+    }
+    const labels = {
+      1: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
+      2: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
+      3: { class: 'bg-purple-900/30 text-purple-400', text: 'Edge' },
     };
-    const info = modeConfig[winnerMode as 'eval' | 'pa'] || modeConfig.eval;
-    return (
-      <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>
-        {info.text}
-      </span>
-    );
-  }
+    const info = labels[highestPhase as 1 | 2 | 3];
+    return <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>{info.text}</span>;
+  })();
 
-  // Legacy fallback
-  const highestPhase = phase3 ? 3 : phase2 ? 2 : phase1 ? 1 : 0;
-
-  if (highestPhase === 0) {
-    return <span className="text-gray-600 text-xs">-</span>;
-  }
-
-  const labels = {
-    1: { class: 'bg-blue-900/30 text-blue-400', text: 'Eval' },
-    2: { class: 'bg-green-900/30 text-green-400', text: 'PA' },
-    3: { class: 'bg-purple-900/30 text-purple-400', text: 'Edge' },
-  };
-  const info = labels[highestPhase as 1 | 2 | 3];
+  // No session evidence → preserve the exact legacy single-badge output.
+  if (!bestSession && !sessionVerdict) return modeBadge;
 
   return (
-    <span className={`text-xs px-2 py-0.5 rounded font-mono ${info.class}`}>
-      {info.text}
+    <span className="inline-flex items-center gap-1">
+      {modeBadge}
+      <SessionHint bestSession={bestSession} sessionVerdict={sessionVerdict} size="xs" />
     </span>
   );
 }

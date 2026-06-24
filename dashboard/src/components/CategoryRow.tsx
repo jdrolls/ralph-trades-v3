@@ -2,6 +2,7 @@
 
 import { Category } from '@/lib/api';
 import VariantHeatIndicator from './VariantHeatIndicator';
+import GateChips, { SessionHint } from './GateChips';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 const STRATEGY_ICONS: Record<string, string> = {
@@ -123,6 +124,18 @@ export default function CategoryRow({ category, rank, isExpanded, onToggle, phas
           <span className="text-zinc-600">·</span>
           <span className="text-zinc-500 text-sm">{category.timeframe}m</span>
         </div>
+        {/* #773 gate indicator for the category's best winner. Renders only when the
+            dashboard category↔candidate join has populated gates / session columns
+            (#769-C/#769-D); silent no-op today since /api/categories omits them. */}
+        {category.gates ? (
+          <div className="mt-1" onClick={(e) => e.stopPropagation()}>
+            <GateChips gates={category.gates} size="xs" />
+          </div>
+        ) : (category.best_session || category.session_verdict_kind) ? (
+          <div className="mt-1">
+            <SessionHint bestSession={category.best_session} sessionVerdict={category.session_verdict_kind} size="xs" />
+          </div>
+        ) : null}
       </td>
       
       {/* Best strategy name - hidden on smaller screens */}

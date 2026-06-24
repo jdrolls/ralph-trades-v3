@@ -113,6 +113,8 @@ export default function ExplorerPage() {
                   phase1={(winner.phase1_score ?? 0) >= 50}
                   phase2={(winner.phase2_score ?? 0) >= 30}
                   phase3={(winner.phase3_score ?? 0) >= 10}
+                  bestSession={winner.best_session}
+                  sessionVerdict={winner.session_verdict_kind}
                 />
                 <ScoreAgeBadge freshScoreAt={winner.fresh_score_at} size="xs" />
               </div>
