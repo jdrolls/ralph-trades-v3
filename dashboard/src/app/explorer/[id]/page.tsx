@@ -3,8 +3,9 @@
 import { useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig, WinnerFirmScore } from '@/lib/api';
+import { api, Winner, Run, SimAccountEntry, EnableStrategyConfig, WinnerFirmScore, CandidateEntry, CandidateGates } from '@/lib/api';
 import EnableLiveModal from '@/components/EnableLiveModal';
+import GatePipeline from '@/components/GatePipeline';
 import BestFirmRecommendation from '@/components/BestFirmRecommendation';
 import PhaseIndicators from '@/components/PhaseIndicators';
 import StatusBadge from '@/components/StatusBadge';
@@ -27,6 +28,35 @@ interface RefinementData {
 // Use relative URLs - Next.js rewrites proxy /api/* to the Hono API server
 const API_URL = '';
 
+// #774: the candidate endpoint returns one row per (winner, firm). Session edge,
+// daily frequency, forward-test graduation and execution-verified are winner-level
+// (identical across firm rows); news-safe and contract-compatible vary by firm. To
+// render ONE gate pipeline for the strategy, take the winner-level gates from the
+// first row and aggregate the firm-varying booleans to "true on at least one firm"
+// (true ranked above false above null/unknown). Returns null when the winner has no
+// candidate rows yet (no winner_firm_scores — e.g. a brand-new winner).
+function aggBool(vals: (boolean | null)[]): boolean | null {
+  if (vals.some((v) => v === true)) return true;
+  if (vals.some((v) => v === false)) return false;
+  return null;
+}
+
+function deriveWinnerGates(
+  entries: CandidateEntry[]
+): { gates: CandidateGates; firmCount: number } | null {
+  if (!entries.length) return null;
+  const base = entries[0].gates;
+  return {
+    gates: {
+      ...base,
+      execution_verified: aggBool(entries.map((e) => e.gates.execution_verified)),
+      news_safe: aggBool(entries.map((e) => e.gates.news_safe)),
+      contract_compatible: aggBool(entries.map((e) => e.gates.contract_compatible)),
+    },
+    firmCount: entries.length,
+  };
+}
+
 export default function ExplorerDetailPage() {
   const params = useParams();
   const router = useRouter();
@@ -39,6 +69,8 @@ export default function ExplorerDetailPage() {
   const [accounts, setAccounts] = useState<SimAccountEntry[]>([]);
   const [firmScores, setFirmScores] = useState<WinnerFirmScore[]>([]);
   const [firmScoresLoading, setFirmScoresLoading] = useState(false);
+  // #774: gate-pipeline data derived from #772's candidate gates object.
+  const [gateData, setGateData] = useState<{ gates: CandidateGates; firmCount: number } | null>(null);
   const [showEnableModal, setShowEnableModal] = useState(false);
   const [preselectedAccountId, setPreselectedAccountId] = useState<number | null>(null);
   const [isLive, setIsLive] = useState(false);
@@ -50,6 +82,7 @@ export default function ExplorerDetailPage() {
 
   async function loadData() {
     setLoading(true);
+    setGateData(null); // reset so a prior winner's pipeline doesn't flash on nav
     try {
       const [winnerData, refinementData, accountsData] = await Promise.all([
         api.winner(id),
@@ -67,6 +100,19 @@ export default function ExplorerDetailPage() {
         .then((scores) => setFirmScores(scores))
         .catch(() => setFirmScores([]))
         .finally(() => setFirmScoresLoading(false));
+
+      // #774: load the candidate gates for this winner (one row per firm at the
+      // default 50k grain). Non-blocking — the pipeline is additive, and not every
+      // winner has candidate rows (only those with winner_firm_scores).
+      api.candidateLeaderboard({ winner_id: id, account_size: 50000, limit: 50 })
+        .then((res) => setGateData(deriveWinnerGates(res.candidates)))
+        .catch((err) => {
+          // Distinguish a real endpoint outage from a winner with no candidate
+          // rows: both render the "not available yet" notice, but only the former
+          // should leave a trace. Mirrors the outer loadData console.error.
+          console.error('Failed to load gate pipeline:', err);
+          setGateData(null);
+        });
     } catch (error) {
       console.error('Failed to load winner:', error);
     } finally {
@@ -206,6 +252,20 @@ export default function ExplorerDetailPage() {
       {/* V6: Discovery vs Databento gap — shows what cleaning the data changed */}
       <DataTruthCard winner={winner} />
 
+      {/* #774: Gate Pipeline — the strategy's journey through the criteria we
+          currently gate on (session / daily / forward-test / exec-verified /
+          news / contract). First-class section; the legacy phase bars below are
+          demoted to the "Discovery" stage. Rendered only when the winner has
+          candidate gate data (no winner_firm_scores → quiet "not yet" notice). */}
+      {gateData ? (
+        <GatePipeline gates={gateData.gates} firmCount={gateData.firmCount} />
+      ) : (
+        <div className="bg-ralph-card border border-ralph-border/50 rounded-lg p-4 text-sm text-ralph-muted">
+          Gate pipeline not available yet — this winner has no firm-scored candidate
+          rows. It will appear once the multi-firm scorer runs.
+        </div>
+      )}
+
       {/* Issue #42: best firm recommendation — placed above Enable Live so the
           one-click deploy button is the first thing the operator sees. */}
       <BestFirmRecommendation
@@ -218,7 +278,19 @@ export default function ExplorerDetailPage() {
       />
 
       {/* Hero Score Card - Redesigned for Phase 4 */}
+      {/* #774: demoted to the "Discovery" stage of the gate pipeline above — the
+          legacy phase1/2/3 V5 scores are how the strategy was first surfaced, not
+          the whole story. */}
       <div className="bg-ralph-card border border-ralph-border rounded-lg p-6">
+        <div className="flex items-center gap-2 mb-4 pb-3 border-b border-ralph-border/30">
+          <span className="text-xs font-semibold uppercase tracking-wide text-ralph-muted">
+            Discovery Stage
+          </span>
+          <span className="text-[11px] text-ralph-muted/60">
+            Legacy V5 phase scores — how this strategy was first surfaced. See the Gate
+            Pipeline above for its current validation.
+          </span>
+        </div>
         <div className="flex flex-col lg:flex-row lg:items-center gap-6">
           {/* Score with context */}
           <div className="flex items-center gap-6">

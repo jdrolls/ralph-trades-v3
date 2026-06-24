@@ -447,6 +447,10 @@ export interface CandidateLeaderboardParams {
   strategy?: string;
   instrument?: string;
   firm?: string;
+  // #774: target a single winner's candidate rows (one per firm at the default
+  // account_size grain). The strategy-explorer detail page uses this to fetch the
+  // gates object for one strategy.
+  winner_id?: string;
   mode?: 'eval' | 'pa';
   // Grain is (winner_id, firm, account_size). Defaults server-side to 50000 (one
   // row per winner+firm); 'all' to see every size, or a number for a specific one.
@@ -596,6 +600,7 @@ export const api = {
     if (params?.strategy) searchParams.set('strategy', params.strategy);
     if (params?.instrument) searchParams.set('instrument', params.instrument);
     if (params?.firm) searchParams.set('firm', params.firm);
+    if (params?.winner_id) searchParams.set('winner_id', params.winner_id);
     if (params?.mode) searchParams.set('mode', params.mode);
     if (params?.account_size !== undefined) searchParams.set('account_size', String(params.account_size));
     if (params?.ny_validated_only) searchParams.set('ny_validated_only', 'true');

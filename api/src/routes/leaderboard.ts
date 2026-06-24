@@ -728,6 +728,12 @@ router.get('/api/leaderboard/candidates', async (c) => {
   const instrument = c.req.query('instrument');
   const firm = c.req.query('firm');
   const mode = c.req.query('mode'); // winner_mode: 'eval' | 'pa'
+  // winner_id — target a single winner's candidate rows (one per firm at the
+  // default account_size grain). Added for #774 (wave 4/5): the strategy-explorer
+  // detail page needs ONE winner's gates object, and a (strategy,instrument) pair
+  // can fan out to thousands of candidate rows, so client-side targeting is
+  // infeasible. Additive, read-only, parameterized — mirrors firmFilter.
+  const winnerId = c.req.query('winner_id');
 
   // account_size — the candidate_leaderboard grain is one row per
   // (winner_id, firm, account_size). Default to 50000 (the legacy firm-leaderboard
@@ -767,6 +773,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
   const strategyFilter = strategy ? sql`AND strategy_type_id = ${strategy}` : sql``;
   const instrumentFilter = instrument ? sql`AND instrument_id = ${instrument}` : sql``;
   const firmFilter = firm ? sql`AND firm = ${firm}` : sql``;
+  const winnerFilter = winnerId ? sql`AND winner_id = ${winnerId}` : sql``;
   const modeFilter = mode ? sql`AND winner_mode = ${mode}` : sql``;
   const accountSizeFilter = accountSize !== null ? sql`AND account_size = ${accountSize}` : sql``;
   // ny_validated_only: CURRENTLY NY/RTH-validated — discovered AND RTH AND not
@@ -793,6 +800,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${strategyFilter}
       ${instrumentFilter}
       ${firmFilter}
+      ${winnerFilter}
       ${modeFilter}
       ${accountSizeFilter}
       ${nyFilter}
@@ -811,6 +819,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
       ${strategyFilter}
       ${instrumentFilter}
       ${firmFilter}
+      ${winnerFilter}
       ${modeFilter}
       ${accountSizeFilter}
       ${nyFilter}
