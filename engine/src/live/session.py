@@ -219,6 +219,7 @@ SESSION_GRID_NAMES: tuple[str, ...] = tuple(SESSION_GRID.keys())
 #        the whole candidate block (a separate --bh-fdr finalizer pass). The per-winner verdict
 #        records session_oos_pvalue, so the vintage bumps to force a re-score that populates it.
 SESSION_GRID_VERSION: int = 3
+# Keep in sync with current_session_grid_version() in scripts/migrate_2026-06-23_candidate_leaderboard.sql.
 
 _DEFAULT_TRADING_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
