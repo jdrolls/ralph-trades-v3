@@ -17,7 +17,8 @@ av = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(av)
 
 
-def _contributors(matched_each=10, t1_each=10, t0_each=0, regimes_each=1, count=3):
+def _contributors(matched_each=10, t1_each=10, t0_each=0, regimes_each=1, count=3,
+                  execution_status="execution_verified"):
     return [
         {
             "seat_id": i + 1,
@@ -26,6 +27,7 @@ def _contributors(matched_each=10, t1_each=10, t0_each=0, regimes_each=1, count=
             "t1": t1_each,
             "t2": max(matched_each - t1_each - t0_each, 0),
             "regimes": regimes_each,
+            "execution_status": execution_status,
         }
         for i in range(count)
     ]
@@ -89,6 +91,7 @@ def test_pool_archetype_evidence_clears_floor_verified_and_regimes_max_not_sum()
     assert pooled["pooled_matched"] == 21
     assert pooled["distinct_seats"] == 3
     assert pooled["pooled_regimes"] == 1
+    assert pooled["verified_seats"] == 3
 
 
 def test_pool_archetype_evidence_less_than_20_matched_unverified():
@@ -111,10 +114,25 @@ def test_pool_archetype_evidence_t0_fatal_hides_in_pool_unverified():
     assert "every contributor t0==0" in pooled["reason"]
 
 
-def test_pool_archetype_evidence_t1_rate_below_threshold_unverified():
-    pooled = av.pool_archetype_evidence(_contributors(matched_each=10, t1_each=8, count=3))
+def test_pool_archetype_evidence_fewer_than_three_verified_unverified():
+    # All other floors clear (>=20 matched, 3 distinct seats, regimes, t0==0); only
+    # 2 of 3 contributors carry the persisted 'execution_verified' verdict, so the
+    # #736 verified-seats floor (>=3) is the sole failing check.
+    contributors = _contributors(matched_each=10, t1_each=10, t0_each=0, count=3)
+    contributors[2]["execution_status"] = "verifying"
+    pooled = av.pool_archetype_evidence(contributors)
     assert pooled["status"] == "archetype_unverified"
-    assert "pooled t1_rate" in pooled["reason"]
+    assert "verified seats" in pooled["reason"]
+    assert pooled["verified_seats"] == 2
+
+
+def test_pool_archetype_evidence_low_t1_rate_still_verified_when_three_verified():
+    # #736 demotion proof: a low pooled_t1_rate (~0.5) no longer blocks verification
+    # once 3 contributors are execution_verified; t1_rate is recorded as a diagnostic only.
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=10, t1_each=5, t0_each=0, count=3))
+    assert pooled["status"] == "archetype_verified", pooled["reason"]
+    assert pooled["pooled_t1_rate"] == 0.5
+    assert pooled["verified_seats"] == 3
 
 
 def test_decide_inheritance_full_pass():
