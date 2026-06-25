@@ -164,22 +164,28 @@ def _args(strategy_id=None, limit=None):
 
 
 def _build_cohort(db):
-    # 3 bench seats forming a verifiable MNQ archetype (>=20 matched, >=3 seats,
-    # t1_rate 1.0, every t0==0); 1 lone gold bench seat whose archetype cannot
-    # clear the >=3-distinct-seats floor (post-#473 it runs the NORMAL inheritance
-    # logic and lands on "archetype not verified", NOT a gold gate); 1 LIVE seat
-    # (must be excluded by the bench-only _load_seats filter).
+    # 4 bench seats forming a verifiable MNQ archetype: the #736 gate requires >=3
+    # contributors with a persisted 'execution_verified' verdict (seats 2,3,4), while
+    # decide_inheritance requires the inheritance CANDIDATE's own status be
+    # 'verifying'/'pending' — so seat 1 stays 'verifying' and is the candidate that
+    # reaches inherit_execution_verified. The archetype thus has 4 distinct seats,
+    # pooled_matched 40, verified_seats 3. Plus 1 lone gold bench seat whose archetype
+    # cannot clear the >=3-distinct-seats floor (post-#473 it runs the NORMAL
+    # inheritance logic and lands on "archetype not verified", NOT a gold gate); and
+    # 1 LIVE seat (must be excluded by the bench-only _load_seats filter).
     winners = [
         _winner("w-mnq-1", "MNQ.v.0"),
         _winner("w-mnq-2", "MNQ.v.0"),
         _winner("w-mnq-3", "MNQ.v.0"),
+        _winner("w-mnq-4", "MNQ.v.0"),
         _winner("w-gold-1", "GC.v.0"),
         _winner("w-live-1", "ES.v.0"),
     ]
     seats = [
-        _seat(1, "w-mnq-1"),
-        _seat(2, "w-mnq-2"),
-        _seat(3, "w-mnq-3"),
+        _seat(1, "w-mnq-1"),  # inheritance candidate: stays 'verifying'
+        _seat(2, "w-mnq-2", execution_status="execution_verified"),
+        _seat(3, "w-mnq-3", execution_status="execution_verified"),
+        _seat(4, "w-mnq-4", execution_status="execution_verified"),
         _seat(10, "w-gold-1", matched=8, t1=8),
         _seat(99, "w-live-1", role="live"),  # excluded
     ]
@@ -187,20 +193,24 @@ def _build_cohort(db):
 
 
 def _build_gold_verifiable_cohort(db):
-    # 3 gold bench seats sharing one archetype that clears every pooled floor
-    # (>=20 matched, >=3 seats, t1_rate 1.0, every t0==0) with each seat's own
-    # evidence past the inherit floor. Post-#473 these gold seats run the normal
-    # inheritance logic and reach inherit_execution_verified exactly as a non-gold
-    # archetype would — gold is still flagged gold_gated for observability only.
+    # 4 gold bench seats sharing one archetype that clears every pooled floor:
+    # the #736 gate needs >=3 contributors with a persisted 'execution_verified'
+    # verdict (seats 202,203,204), and decide_inheritance needs the candidate's own
+    # status be 'verifying'/'pending' — so seat 201 stays 'verifying' and is the
+    # inheritance candidate that reaches inherit_execution_verified. Post-#473 the
+    # gold flag is observability-only and no longer short-circuits the verdict, so the
+    # 201 candidate inherits exactly as a non-gold archetype would.
     winners = [
         _winner("w-gc-1", "GC.v.0"),
         _winner("w-gc-2", "GC.v.0"),
         _winner("w-gc-3", "GC.v.0"),
+        _winner("w-gc-4", "GC.v.0"),
     ]
     seats = [
-        _seat(201, "w-gc-1"),
-        _seat(202, "w-gc-2"),
-        _seat(203, "w-gc-3"),
+        _seat(201, "w-gc-1"),  # inheritance candidate: stays 'verifying'
+        _seat(202, "w-gc-2", execution_status="execution_verified"),
+        _seat(203, "w-gc-3", execution_status="execution_verified"),
+        _seat(204, "w-gc-4", execution_status="execution_verified"),
     ]
     _seed(db, winners, seats)
 
@@ -209,7 +219,7 @@ def test_load_seats_returns_only_bench(db):
     _build_cohort(db)
     seats = av._load_seats(db, _args())
     ids = sorted(av._row_get(s, "id") for s in seats)
-    assert ids == [1, 2, 3, 10], "role='live' seat 99 must be excluded; only bench rows load"
+    assert ids == [1, 2, 3, 4, 10], "role='live' seat 99 must be excluded; only bench rows load"
 
 
 def test_load_seats_limit_and_strategy_filters(db):
@@ -225,18 +235,19 @@ def test_build_shadow_rows_pools_and_runs_normal_logic_for_gold(db):
     rows, pooled_by_key, skipped = av._build_shadow_rows(seats)
 
     assert skipped == 0
-    assert len(rows) == 4  # 3 MNQ + 1 gold; live seat already filtered out
+    assert len(rows) == 5  # 4 MNQ + 1 gold; live seat already filtered out
 
     by_id = {r["live_strategy_id"]: r for r in rows}
 
-    # The 3 MNQ seats share one archetype that clears every floor.
-    mnq_keys = {by_id[i]["archetype_key"] for i in (1, 2, 3)}
+    # The 4 MNQ seats share one archetype that clears every floor, including the #736
+    # verified-seats floor (seats 2,3,4 are execution_verified).
+    mnq_keys = {by_id[i]["archetype_key"] for i in (1, 2, 3, 4)}
     assert len(mnq_keys) == 1
     mnq_key = mnq_keys.pop()
     assert pooled_by_key[mnq_key]["status"] == "archetype_verified", pooled_by_key[mnq_key]["reason"]
     assert by_id[1]["archetype_status"] == "archetype_verified"
-    assert by_id[1]["pooled_matched"] == 30
-    assert by_id[1]["distinct_seats"] == 3
+    assert by_id[1]["pooled_matched"] == 40
+    assert by_id[1]["distinct_seats"] == 4
 
     # The lone gold seat is STILL flagged gold_gated (observability preserved), but post-#473
     # it is no longer short-circuited on that flag — it runs the normal inheritance logic and
@@ -246,8 +257,13 @@ def test_build_shadow_rows_pools_and_runs_normal_logic_for_gold(db):
     assert by_id[10]["inherit_reason"] == "archetype not verified"
     assert "gold" not in by_id[10]["inherit_reason"]
 
-    # MNQ seats are inheritance candidates (verifying + edge_validated + own evidence clears floor).
+    # Seat 1 stays 'verifying' (edge_validated + own evidence clears floor) so it is the
+    # inheritance candidate that inherits the verified archetype's verdict.
     assert by_id[1]["inherited_status"] == "inherit_execution_verified"
+    # An already-execution_verified contributor (seat 2) is NOT itself an inheritance
+    # candidate — decide_inheritance gates that branch out by design.
+    assert by_id[2]["inherited_status"] == "not_inherited"
+    assert by_id[2]["inherit_reason"] == "seat status execution_verified not an inheritance candidate"
 
 
 def test_build_shadow_rows_gold_archetype_inherits_when_floors_clear(db):
@@ -259,20 +275,30 @@ def test_build_shadow_rows_gold_archetype_inherits_when_floors_clear(db):
     rows, pooled_by_key, skipped = av._build_shadow_rows(seats)
 
     assert skipped == 0
-    assert len(rows) == 3
+    assert len(rows) == 4
 
     by_id = {r["live_strategy_id"]: r for r in rows}
-    gc_keys = {by_id[i]["archetype_key"] for i in (201, 202, 203)}
+    gc_keys = {by_id[i]["archetype_key"] for i in (201, 202, 203, 204)}
     assert len(gc_keys) == 1
     gc_key = gc_keys.pop()
     assert pooled_by_key[gc_key]["status"] == "archetype_verified", pooled_by_key[gc_key]["reason"]
 
-    for sid in (201, 202, 203):
+    # All 4 gold seats share the verified archetype and stay gold_gated for observability.
+    for sid in (201, 202, 203, 204):
         assert by_id[sid]["gold_gated"] is True, "gold flag is still recorded for observability"
         assert by_id[sid]["instrument_root"] == "GC"
         assert by_id[sid]["archetype_status"] == "archetype_verified"
-        assert by_id[sid]["inherited_status"] == "inherit_execution_verified"
-        assert "would inherit" in by_id[sid]["inherit_reason"]
+
+    # The 'verifying' candidate (201) inherits the verdict through the DB path, exactly as a
+    # non-gold archetype would — proving gold no longer short-circuits inheritance.
+    assert by_id[201]["inherited_status"] == "inherit_execution_verified"
+    assert "would inherit" in by_id[201]["inherit_reason"]
+
+    # The execution_verified contributors (202,203,204) are not themselves inheritance
+    # candidates — decide_inheritance gates that branch out by design.
+    for sid in (202, 203, 204):
+        assert by_id[sid]["inherited_status"] == "not_inherited"
+        assert by_id[sid]["inherit_reason"] == "seat status execution_verified not an inheritance candidate"
 
 
 def test_insert_shadow_rows_persists_round_trip(db):
@@ -284,12 +310,12 @@ def test_insert_shadow_rows_persists_round_trip(db):
     db.commit()
 
     total = db.execute(text("SELECT count(*) FROM archetype_shadow_verdicts")).scalar()
-    assert total == 4
+    assert total == 5
 
     verified = db.execute(text(
         "SELECT count(*) FROM archetype_shadow_verdicts WHERE archetype_status='archetype_verified'"
     )).scalar()
-    assert verified == 3  # one row per MNQ seat in the verified archetype
+    assert verified == 4  # one row per MNQ seat in the verified archetype (4 seats)
 
     gold = db.execute(text(
         "SELECT instrument_root FROM archetype_shadow_verdicts WHERE gold_gated = 1"
@@ -337,8 +363,9 @@ def test_full_main_path_is_money_safe_noop(db, monkeypatch):
         "SELECT id, execution_status FROM live_strategies ORDER BY id"
     )).fetchall()
     # Nothing in the shadow path mutates live_strategies — verify it is untouched.
+    # Snapshot equals exactly what _build_cohort SEEDED (seats 2,3,4 are execution_verified).
     assert statuses_before == [
-        (1, "verifying"), (2, "verifying"), (3, "verifying"),
-        (10, "verifying"), (99, "verifying"),
+        (1, "verifying"), (2, "execution_verified"), (3, "execution_verified"),
+        (4, "execution_verified"), (10, "verifying"), (99, "verifying"),
     ]
     assert av.INHERITANCE_ENABLED is False

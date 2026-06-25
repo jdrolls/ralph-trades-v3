@@ -196,13 +196,24 @@ def pool_archetype_evidence(contributors) -> dict:
         )
         every_contributor_t0_zero = (not any_contributor_t0) and bool(eligible)
         pooled_t1_rate = (pooled_t1 / pooled_matched) if pooled_matched > 0 else 0.0
+        # #736: count contributors whose persisted per-seat verdict is the
+        # 'execution_verified' literal set by execution_verify.decide_execution_verdict
+        # (scripts/execution_verify.py:807/814). This realized-P&L dimension replaces the
+        # abandoned pooled_t1_rate>=0.90 gate; pooled_t1_rate is retained below as a
+        # recorded diagnostic only.
+        verified_seats = sum(
+            1
+            for c in eligible
+            if (str(c.get("execution_status")) if isinstance(c, dict) else None)
+            == "execution_verified"
+        )
 
         checks = [
             (pooled_matched >= ARCHETYPE_MIN_MATCHED, f"pooled matched {pooled_matched} >= {ARCHETYPE_MIN_MATCHED}"),
             (pooled_regimes >= ARCHETYPE_MIN_REGIMES, f"pooled regimes {pooled_regimes} >= {ARCHETYPE_MIN_REGIMES}"),
             (distinct_seats >= MIN_DISTINCT_SEATS_M, f"distinct seats {distinct_seats} >= {MIN_DISTINCT_SEATS_M}"),
             (every_contributor_t0_zero, "every contributor t0==0"),
-            (pooled_t1_rate >= ARCHETYPE_T1_RATE, f"pooled t1_rate {pooled_t1_rate:.3f} >= {ARCHETYPE_T1_RATE}"),
+            (verified_seats >= MIN_DISTINCT_SEATS_M, f"verified seats {verified_seats} >= {MIN_DISTINCT_SEATS_M} (#736 execution_verified)"),
         ]
         status = "archetype_verified" if all(ok for ok, _ in checks) else "archetype_unverified"
         if status == "archetype_verified":
@@ -220,6 +231,7 @@ def pool_archetype_evidence(contributors) -> dict:
             "distinct_seats": distinct_seats,
             "every_contributor_t0_zero": every_contributor_t0_zero,
             "pooled_t1_rate": pooled_t1_rate,
+            "verified_seats": verified_seats,
             "status": status,
             "reason": reason,
         }
@@ -233,6 +245,7 @@ def pool_archetype_evidence(contributors) -> dict:
             "distinct_seats": 0,
             "every_contributor_t0_zero": False,
             "pooled_t1_rate": 0.0,
+            "verified_seats": 0,
             "status": "archetype_unverified",
             "reason": f"archetype unverified: pooling error {exc}",
         }
