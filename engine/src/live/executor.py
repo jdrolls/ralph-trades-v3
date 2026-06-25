@@ -7043,6 +7043,62 @@ class StrategyExecutor:
                 {"oid": order_db_id, "qty": quantity, "price": price},
             )
 
+    def _record_fill_detection_metrics(
+        self,
+        *,
+        order_db_id: int,
+        strategy_id: int,
+        instrument: str,
+        detect_method: str,
+        detect_lag_s: float,
+        db_poll_count: int,
+        lag_from_placed_s: float,
+        fill_source: str,
+    ) -> None:
+        """#751: persist the #654 AC-3 detection telemetry per fast-poll entry fill.
+
+        Mirrors the `fast_poll_entry_fill_detected` journal line into the
+        `fill_detection_metrics` table (keyed by live_order_id) so the
+        db-vs-ct_rest distribution can be queried from SQL and joined to fills,
+        instead of scraping the finite-retention journal.
+
+        Best-effort and NON-FATAL: instrumentation must never break order
+        dispatch, so every failure is swallowed (logged at warning). The caller
+        has already logged the detection, so a lost row degrades only the
+        analytics surface, never execution.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                db.execute(
+                    text("""
+                        INSERT INTO fill_detection_metrics (
+                            live_order_id, strategy_id, instrument, detect_method,
+                            detect_lag_s, db_poll_count, lag_from_placed_s, fill_source
+                        ) VALUES (
+                            :oid, :sid, :instrument, :method,
+                            :lag, :polls, :lag_placed, :source
+                        )
+                    """),
+                    {
+                        "oid": order_db_id,
+                        "sid": strategy_id,
+                        "instrument": instrument,
+                        "method": detect_method,
+                        "lag": detect_lag_s,
+                        "polls": db_poll_count,
+                        "lag_placed": lag_from_placed_s,
+                        "source": fill_source,
+                    },
+                )
+        except Exception as e:  # noqa: BLE001 — never let instrumentation break dispatch
+            log.warning(
+                "fill_detection_metrics_write_error: strategy_id=%s order_db_id=%s "
+                "method=%s error=%s — detection telemetry not persisted (journal line still emitted)",
+                strategy_id, order_db_id, detect_method, str(e), exc_info=True,
+            )
+
     def _create_position(self, strategy: LiveStrategy, order_info: dict, fill_price: float) -> None:
         """Create a live_positions record for an opened position.
 
@@ -7547,6 +7603,17 @@ class StrategyExecutor:
                         _detect_elapsed, _fp_tick + 1, _lag_from_placed, fill_source,
                         _db_poll_count,
                     )
+                    # #751: persist the AC-3 detection telemetry (best-effort, non-fatal).
+                    self._record_fill_detection_metrics(
+                        order_db_id=pending["order_db_id"],
+                        strategy_id=strategy.id,
+                        instrument=instrument,
+                        detect_method="db",
+                        detect_lag_s=_detect_elapsed,
+                        db_poll_count=_db_poll_count,
+                        lag_from_placed_s=_lag_from_placed,
+                        fill_source=fill_source,
+                    )
                     try:
                         _bft = self._lookup_broker_fill_time(
                             account, base_symbol, action, pending["placed_at"],
@@ -7623,6 +7690,17 @@ class StrategyExecutor:
                 strategy.id, instrument, book_price,
                 _detect_elapsed, _fp_tick, _lag_from_placed, fill_source,
                 _db_poll_count,
+            )
+            # #751: persist the AC-3 detection telemetry (best-effort, non-fatal).
+            self._record_fill_detection_metrics(
+                order_db_id=pending["order_db_id"],
+                strategy_id=strategy.id,
+                instrument=instrument,
+                detect_method="ct_rest",
+                detect_lag_s=_detect_elapsed,
+                db_poll_count=_db_poll_count,
+                lag_from_placed_s=_lag_from_placed,
+                fill_source=fill_source,
             )
             try:
                 _bft = self._lookup_broker_fill_time(
