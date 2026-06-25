@@ -869,3 +869,37 @@ no-op on the running fleet (no outage). Currently-live rows are marked `grandfat
 `scripts/migrate_2026-06-07_ft_p1_hardening.sql` (#492 P1 hardening)
 **Pre-apply probe:** `scripts/probe_485_pre_state.sql` (AC8)
 **Test:** `scripts/__tests__/migrate_ft_verification_pipeline.test.sh` (ephemeral postgres:16; 45 checks)
+
+### `fill_detection_metrics` - Fast-poll entry-fill detection telemetry (issue #751)
+
+Append-only instrumentation table — one row per `fast_poll_entry_fill_detected` event in
+`engine/src/live/executor.py`. Persists the #654 AC-3 detection telemetry (`detect_method`,
+`detect_lag_s`, `db_poll_count`) to SQL so the db-vs-ct_rest distribution is queryable and
+joinable to fills/fidelity tables instead of being scraped from the finite-retention journal.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `id` | bigserial | Primary key |
+| `detected_at` | timestamp | When the fill was detected (`NOT NULL DEFAULT NOW()`) |
+| `live_order_id` | integer | Join key (un-enforced FK) — equals `live_orders.id` / `live_fills.live_order_id` (the entry order whose fill was detected) |
+| `strategy_id` | integer | `live_strategies.id` of the detecting seat |
+| `instrument` | varchar | Instrument id |
+| `detect_method` | varchar | Which detection path won — `CHECK IN ('db', 'ct_rest')` (the #654 two paths) |
+| `detect_lag_s` | double precision | Seconds from fast-poll start to detection (#654 `detect_lag_s`) |
+| `db_poll_count` | integer | Number of 200 ms DB checks before detection (#654 `db_poll_count`) |
+| `lag_from_placed_s` | double precision | Seconds from the order's `placed_at` to detection (`-1.0` when uncomputable) |
+| `fill_source` | varchar | Fill-price provenance tag (`book` / `ct_suspect` / ...) for context |
+
+**Indexes:**
+- `idx_fill_detection_metrics_detected_at` — INDEX(`detected_at` DESC) — time-window AC-3 distribution scans
+- `idx_fill_detection_metrics_order` — INDEX(`live_order_id`) — join to fills / orders
+- `idx_fill_detection_metrics_strategy` — INDEX(`strategy_id`) — per-strategy analysis
+
+**Design posture:** Pure instrumentation — no money-path behavior. Written best-effort by the
+executor (wrapped, never raises) *after* the detection is already logged, so a write failure
+cannot affect order booking. Append-only (no UPDATE/DELETE; no existing table altered) and
+**deliberately no FK constraint** so the write stays decoupled from the `live_orders` lifecycle
+(matching the `l3_fidelity_events` / `archetype_shadow_verdicts` append-only-audit style).
+Idempotent (`CREATE TABLE / INDEX IF NOT EXISTS`); forward-looking only (no backfill).
+
+**Migration:** `scripts/migrate_2026-06-25_fill_detection_metrics.sql`
