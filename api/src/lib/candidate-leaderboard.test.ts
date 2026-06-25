@@ -40,6 +40,13 @@ const deployedRow: CandidateLeaderboardRow = {
   eval_score: '88.5',
   pa_score: '91.2',
   account_size: 50000,
+  // #780 display metrics — strings mirror postgres.js float8/numeric serialization;
+  // scored_at supplied as a Date to mirror postgres.js timestamp deserialization.
+  eval_pass_rate: '0.92',
+  pa_survival_rate: '0.83',
+  eval_avg_days: '4.1',
+  pa_avg_cycles: '2.6',
+  scored_at: new Date('2026-06-23T14:05:00Z'),
   ft_graduated_eval_at: '2026-05-22T00:00:00Z',
   ft_graduated_pa_at: '2026-06-01T00:00:00Z',
   ft_forward_score_eval: '0.74',
@@ -79,6 +86,12 @@ const undeployedStaleRow: CandidateLeaderboardRow = {
   eval_score: null,
   pa_score: null,
   account_size: '100000',
+  // #780 display metrics — null when the winner was never scored for this firm.
+  eval_pass_rate: null,
+  pa_survival_rate: null,
+  eval_avg_days: null,
+  pa_avg_cycles: null,
+  scored_at: null,
   ft_graduated_eval_at: null,
   ft_graduated_pa_at: null,
   ft_forward_score_eval: null,
@@ -131,6 +144,32 @@ describe('toCandidateEntry — structured gates object (ISC-2)', () => {
     expect(e.account_size).toBe(50000);
     expect(e.live_seat_count).toBe(2);
     expect(typeof e.pa_score).toBe('number');
+  });
+});
+
+describe('toCandidateEntry — #780 display metrics', () => {
+  test('pass_rate / avg_days coerced to numbers; scored_at to ISO string', () => {
+    const e = toCandidateEntry(deployedRow);
+    expect(e.eval_pass_rate).toBe(0.92);
+    expect(e.pa_survival_rate).toBe(0.83);
+    expect(e.eval_avg_days).toBe(4.1);
+    expect(e.pa_avg_cycles).toBe(2.6);
+    expect(e.scored_at).toBe('2026-06-23T14:05:00.000Z');
+    expect(typeof e.eval_pass_rate).toBe('number');
+  });
+
+  test('null when the winner was never scored for the firm', () => {
+    const e = toCandidateEntry(undeployedStaleRow);
+    expect(e.eval_pass_rate).toBeNull();
+    expect(e.pa_survival_rate).toBeNull();
+    expect(e.eval_avg_days).toBeNull();
+    expect(e.pa_avg_cycles).toBeNull();
+    expect(e.scored_at).toBeNull();
+  });
+
+  test('scored_at accepts a string timestamp (fixture/json form) and normalizes to ISO', () => {
+    const e = toCandidateEntry({ ...deployedRow, scored_at: '2026-06-23 14:05:00' });
+    expect(e.scored_at).toBe(new Date('2026-06-23 14:05:00').toISOString());
   });
 });
 

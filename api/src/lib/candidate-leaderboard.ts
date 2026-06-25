@@ -40,6 +40,12 @@ export interface CandidateLeaderboardRow {
   eval_score: number | string | null;
   pa_score: number | string | null;
   account_size: number | string | null;
+  // #780: display-only scoring metrics for FindStrategy's NY-tier display.
+  eval_pass_rate: number | string | null;
+  pa_survival_rate: number | string | null;
+  eval_avg_days: number | string | null;
+  pa_avg_cycles: number | string | null;
+  scored_at: string | Date | null;
   ft_graduated_eval_at: string | Date | null;
   ft_graduated_pa_at: string | Date | null;
   ft_forward_score_eval: number | string | null;
@@ -100,6 +106,13 @@ export interface CandidateEntry {
   eval_score: number | null;
   pa_score: number | null;
   account_size: number | null;
+  // #780: display-only scoring metrics (FindStrategy NY-tier display + #766
+  // scored_at staleness badge). NOT used by selection or deploy SQL.
+  eval_pass_rate: number | null;
+  pa_survival_rate: number | null;
+  eval_avg_days: number | null;
+  pa_avg_cycles: number | null;
+  scored_at: string | null;
   live_seat_count: number;
   current_grid_version: number | null;
   gates: CandidateGates;
@@ -116,6 +129,17 @@ function num(v: number | string | null | undefined): number | null {
 function intOr0(v: number | string | null | undefined): number {
   const n = num(v);
   return n === null ? 0 : Math.trunc(n);
+}
+
+/**
+ * Coerce a timestamp (postgres.js returns `timestamp` as a Date, or a string in
+ * fixtures) to an ISO-8601 string, or null. Used for the #780 scored_at badge.
+ */
+function tsIso(v: string | Date | null | undefined): string | null {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
 /**
@@ -139,6 +163,12 @@ export function toCandidateEntry(row: CandidateLeaderboardRow): CandidateEntry {
     eval_score: num(row.eval_score),
     pa_score: num(row.pa_score),
     account_size: num(row.account_size),
+    // #780: display-only scoring metrics.
+    eval_pass_rate: num(row.eval_pass_rate),
+    pa_survival_rate: num(row.pa_survival_rate),
+    eval_avg_days: num(row.eval_avg_days),
+    pa_avg_cycles: num(row.pa_avg_cycles),
+    scored_at: tsIso(row.scored_at),
     live_seat_count: intOr0(row.live_seat_count),
     current_grid_version: num(row.current_grid_version),
     gates: {
