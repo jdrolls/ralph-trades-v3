@@ -1091,7 +1091,22 @@ def _load_winners(db, args, grid_version: int):
         # --rescore forces every eligible winner (deterministic re-score; resumable via
         # the per-winner chunk commits below).
         where = ("WHERE discovery_data_end IS NOT NULL AND parameters IS NOT NULL "
-                 "AND status != 'archived'")
+                 "AND status != 'archived'"
+                 # #788: an inactive instrument (instruments.active=false) can never be deployed
+                 # — it has no ApexPhaseSimulator.INSTRUMENT_CONFIG entry and 0 live_strategies, so
+                 # run_full_backtest returns {"error": "No instrument config for X"} → a permanent
+                 # ERROR-defer (is_error_defer=True). ERROR-defers are NEVER backed off, so such
+                 # winners jam the eligible head-of-line forever, burn a full backtest every pass,
+                 # and fire the false "systemic backtest/config/data break" alarm (88 MBT orphans).
+                 # Scoring best_session for an undeployable instrument is pointless — exclude them,
+                 # the natural sibling of the status!='archived' filter above. Key on the PRIMARY
+                 # KEY instruments.id (== winners.instrument_id, same '.v.0' shape), NOT the base
+                 # symbol: instruments.symbol is non-unique (only id is PK), so a future active +
+                 # inactive row sharing one base symbol would drop the ACTIVE winner too (Forge
+                 # cross-vendor MED, #789). id is structurally unique → collision-proof. NOT IN
+                 # (not a JOIN, id is NOT NULL → no NOT-IN-NULL trap); reactivating an instrument
+                 # (active=true) re-includes its winners.
+                 " AND instrument_id NOT IN (SELECT id FROM instruments WHERE active = false)")
         params: dict = {}
         if not args.rescore:
             where += (" AND (session_scored_at IS NULL "
