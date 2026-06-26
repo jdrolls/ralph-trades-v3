@@ -1999,7 +1999,7 @@ async function retirePredicate(
 //    the separate `assertNotLiveOnRealAccount` check at enroll-time.
 // Code IS canonical; PRD §9 reconciled in this commit too.
 
-async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
+export async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
   // on either phase, with enough trades and enough time to be a real signal (not noise).
   // Race-protection clause inlined verbatim per L916-925; opts.firm filter parameterized per L1314.
@@ -2015,6 +2015,18 @@ async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetireP
        AND (forward_score_pa < 0.40 OR forward_score_eval < 0.40)
        AND sim_trade_count >= 15
        AND (CURRENT_DATE - enrolled_at::date) >= 7
+       -- #798 AC#4: forward_score is PERFORMANCE — the backtest owns it, and graduation is now keyed
+       -- to execution fidelity, not forward_score. RETIRE_DECAY runs BEFORE GRADUATE in the cycle
+       -- order (UPDATE→RETIRE→ENROLL→ROTATE→GRADUATE), so an execution_verified seat with a low/negative
+       -- forward_score (observed live: 2 of 4 verified seats) would be decay-evicted before it graduates.
+       -- Exclude execution_verified seats from performance-decay eviction; quarantine/DLL fail-paths are
+       -- fidelity/rule failures and are intentionally NOT guarded (a quarantined seat must still fail).
+       AND NOT EXISTS (
+             SELECT 1 FROM live_strategies ls
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
+                AND ls.execution_status = 'execution_verified'
+           )
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -3945,12 +3957,24 @@ async function rotateFirm(
   if (total < cfg.target_bench_size) return;
 
   // Find the worst testing row.
+  // #798 AC#4 — ROTATE runs BEFORE GRADUATE in the same cycle (L5009 order). With the volume floor
+  // gone, graduation is keyed to the bench seat's execution_verified verdict, and forward_score_pa
+  // (the rotation sort key) is no longer a graduation criterion — so a fidelity-verified, graduation-
+  // eligible seat could sort as "worst" and be rotated out THIS cycle before GRADUATE runs. Exclude
+  // execution_verified seats from the rotation candidate pool so rotation never evicts a seat whose
+  // fidelity verdict is proven and about to graduate.
   const worst = await sql<{ id: number; sim_account_id: number; forward_score_pa: number | null; winner_id: string }[]>`
     SELECT id, sim_account_id, forward_score_pa, winner_id
     FROM forward_test_bench
     WHERE firm = ${cfg.firm}
       AND status = 'testing'
       AND verification_pin = false
+      AND NOT EXISTS (
+            SELECT 1 FROM live_strategies ls
+             WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+               AND ls.role = 'bench'
+               AND ls.execution_status = 'execution_verified'
+          )
     ORDER BY forward_score_pa ASC NULLS LAST
     LIMIT 1
   `;
@@ -4003,6 +4027,14 @@ async function rotateFirm(
        WHERE id = ${w.id}
          AND status = 'testing'
          AND verification_pin = false
+         -- #798 AC#4 (belt-and-suspenders): never rotate out an execution_verified seat,
+         -- even if it was selected before becoming verified mid-run. Mirrors the worst-row exclusion.
+         AND NOT EXISTS (
+               SELECT 1 FROM live_strategies ls
+                WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                  AND ls.role = 'bench'
+                  AND ls.execution_status = 'execution_verified'
+             )
          AND NOT EXISTS (
                SELECT 1 FROM live_positions lp
                  JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -4077,11 +4109,22 @@ async function graduatePhase(
   }
 }
 
-async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
-  // PRD §9 GRADUATE_EVAL — analogous to GRADUATE_PA at L949-958, swap forward_score_pa for forward_score_eval.
-  // Note: PRD §9 GRADUATE_PA explicitly gates on `quarantine_events = 0` only; dll_breaches is NOT in the spec
-  // (the inline scaffold note adds it; PRD wins per Principle 1). The session-eligibility ratio guard is included
-  // because PRD §9 GRADUATE_PA includes it and §8.5 says GRADUATE_EVAL is "analogous". Race-protection inline.
+export async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // #798 — forward test is PURE EXECUTION FIDELITY, not performance/volume re-validation.
+  // The backtest owns expectancy/DD/win-rate; the only thing live/sim can add that the backtest
+  // cannot is proof that the live execution path reproduces the backtest's fills. Therefore the
+  // two performance clauses are DELETED:
+  //   - `forward_score_eval >= 0.70`                              (perf re-score the backtest owns)
+  //   - `sim_trade_count >= GREATEST(20, CEIL(6*expected_weekly_trades))`  (volume floor — the wall:
+  //     0/212 rows ever cleared it; sim accumulates ~5× below backtest ewt and rotation evicts first)
+  // Graduation is now keyed to PROVEN execution fidelity: the bench seat's execution_verify.py
+  // verdict (`live_strategies.execution_status = 'execution_verified'`), which is per-instrument+
+  // strategy, scenario-covering (min_matched paired round-trips: entry/SL/TP/multi-lot exit, t0==0
+  // divergence + realized-P&L band), and already NOT calendar-gated. Same seat join the race-guard
+  // below uses (ls.sim_account_id = bench seat, role='bench'). Design decision (#798 AC#1):
+  // gate_forward_test is REDEFINED (kept as a distinct LATCHED graduation milestone), not collapsed
+  // into the rolling gate_execution_verified. The only genuinely-fidelity legacy clauses are kept:
+  // session coverage (did it trade its eligible session) and quarantine_events = 0.
   // Status widened to IN ('testing','graduated') to mirror GRADUATE_PA per §8.5 independent-phase rule —
   // a PA-first graduation must not permanently block eval-graduation (Engineer audit 2026-05-15).
   return sql<{ bench_row_id: number }[]>`
@@ -4090,12 +4133,13 @@ async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ benc
            graduated_eval_at = COALESCE(graduated_eval_at, now())
      WHERE status IN ('testing', 'graduated')
        AND graduated_eval_at IS NULL
-       AND forward_score_eval >= 0.70
-       AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
-       -- #488 FT-pipeline P5 cutover: the >= 14-day calendar clause is DROPPED.
-       -- Graduation is now evidence-gated (trade-count + session coverage); the
-       -- per-row live PROMOTION gate (edge_validated AND execution_verified) lives
-       -- in promotePhase() / the auto-bump loop, not here. (PRD §4, §8.3.)
+       -- #798: graduate on proven execution fidelity, NOT performance/volume.
+       AND EXISTS (
+             SELECT 1 FROM live_strategies ls
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
+                AND ls.execution_status = 'execution_verified'
+           )
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -4111,23 +4155,27 @@ async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise<{ benc
   `;
 }
 
-async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
-  // PRD §9 GRADUATE_PA — verbatim from L949-958. Per §8.5 "single seat scores both phases", a row
-  // already in status='graduated' (because eval graduated) may also need PA graduation; the
-  // `graduated_pa_at IS NULL` guard ensures idempotency. Status widened to include 'graduated' to
-  // honor §8.5 independent-phase graduation; this is the only deviation from §9's literal `status='testing'`.
+export async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{ bench_row_id: number }[]> {
+  // #798 — see predicateGraduateEval for the full rationale. PA graduation is keyed to the SAME
+  // proven-execution-fidelity verdict (the verdict is per-seat, not per-phase). The two performance
+  // clauses (`forward_score_pa >= 0.70`, `sim_trade_count >= 6*expected_weekly_trades`) are DELETED;
+  // graduation now requires the bench seat's `execution_status = 'execution_verified'`, plus the
+  // genuinely-fidelity session-coverage and quarantine clauses. Per §8.5 "single seat scores both
+  // phases", a row already 'graduated' (eval) may also need PA graduation; `graduated_pa_at IS NULL`
+  // ensures idempotency. Status widened to include 'graduated' to honor §8.5 independent-phase graduation.
   return sql<{ bench_row_id: number }[]>`
     UPDATE forward_test_bench
        SET status = 'graduated',
            graduated_pa_at = COALESCE(graduated_pa_at, now())
      WHERE status IN ('testing', 'graduated')
        AND graduated_pa_at IS NULL
-       AND forward_score_pa >= 0.70
-       AND sim_trade_count >= GREATEST(20, CEIL(6 * expected_weekly_trades))
-       -- #488 FT-pipeline P5 cutover: the >= 14-day calendar clause is DROPPED.
-       -- Graduation is now evidence-gated (trade-count + session coverage); the
-       -- per-row live PROMOTION gate (edge_validated AND execution_verified) lives
-       -- in promotePhase() / the auto-bump loop, not here. (PRD §4, §8.3.)
+       -- #798: graduate on proven execution fidelity, NOT performance/volume.
+       AND EXISTS (
+             SELECT 1 FROM live_strategies ls
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
+                AND ls.execution_status = 'execution_verified'
+           )
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -4643,6 +4691,14 @@ export async function applyAutoBumpEvictions(
          WHERE id = ${benchRowId}
            AND status = 'testing'
            AND verification_pin = false
+           -- #798 AC#4: the auto-bump eviction path must also never retire an execution_verified
+           -- seat — a graduation-eligible seat selected for eviction here defers (rowcount 0 below).
+           AND NOT EXISTS (
+                 SELECT 1 FROM live_strategies ls
+                  WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                    AND ls.role = 'bench'
+                    AND ls.execution_status = 'execution_verified'
+               )
            AND NOT EXISTS (
                  SELECT 1 FROM live_positions lp
                    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
