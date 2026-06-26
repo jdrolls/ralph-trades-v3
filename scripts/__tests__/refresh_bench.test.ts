@@ -660,4 +660,55 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
+
+  test('CRITICAL: does NOT graduate winner B on a PRIOR winner A stale verified row on a reused seat', async () => {
+    // Regression for the winner-blind EXISTS bug (Engineer CRITICAL + Forge HIGH, prod-confirmed):
+    // bench seats are reused under UNIQUE(winner_id, sim_account_id); disable keeps execution_status.
+    // Seat the CURRENT occupant (winner B, ENABLED) as only 'verifying', and add a PRIOR winner A row
+    // (DISABLED) carrying a stale 'execution_verified' on the SAME sim_account_id. A winner-blind join
+    // would match A's verdict and graduate B with no fidelity verdict of its own. The winner+is_enabled
+    // scoped join must NOT graduate B. (This test FAILS on the winner-blind join, passes on the fix.)
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId, saId } = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'verifying', fwd: 0.95, trades: 500, ageDays: 20 }); // winner B: enabled, NOT verified
+      // Prior winner A on the SAME seat: disabled, but still carries execution_verified.
+      const runA = await tx<{ id: string }[]>`
+        INSERT INTO runs (id, parameters, parameter_hash, backtest_start, backtest_end)
+        VALUES (gen_random_uuid(), '{}'::jsonb, 'hA_' || gen_random_uuid()::text,
+                NOW() - INTERVAL '120 days', NOW() - INTERVAL '90 days') RETURNING id
+      `;
+      const wA = await tx<{ id: string }[]>`
+        INSERT INTO winners (id, run_id, strategy_type_id, instrument_id, parameters, net_profit,
+                             trials_at_discovery, status, validated_at, phase1_score, phase2_score)
+        VALUES (gen_random_uuid(), ${runA[0].id}, 'test_798_A', 'NQ.v.0', '{}'::jsonb, 500, 100,
+                'validated', NOW() - INTERVAL '80 days', 0.85, 0.85) RETURNING id
+      `;
+      await tx`
+        INSERT INTO live_strategies (winner_id, sim_account_id, is_enabled, role, execution_status, execution_verified_at)
+        VALUES (${wA[0].id}, ${saId}, false, 'bench', 'execution_verified', ${new Date()})
+      `;
+      const graduated = await mod.predicateGraduateEval(tx as never, { firm: 'apex' } as never);
+      expect(graduated.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
+      expect(row[0].status).toBe('testing');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('PA graduation: predicateGraduatePa graduates a verified seat (parity with eval predicate)', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      const { benchId } = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'execution_verified', fwd: 0.20, trades: 5, ageDays: 20 });
+      const graduated = await mod.predicateGraduatePa(tx as never, { firm: 'apex' } as never);
+      expect(graduated.map((r) => r.bench_row_id)).toContain(benchId);
+      const row = await tx<{ status: string; graduated_pa_at: Date | null }[]>`
+        SELECT status, graduated_pa_at FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0].status).toBe('graduated');
+      expect(row[0].graduated_pa_at).not.toBeNull();
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
 });

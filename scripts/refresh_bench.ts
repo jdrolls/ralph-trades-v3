@@ -1999,6 +1999,29 @@ async function retirePredicate(
 //    the separate `assertNotLiveOnRealAccount` check at enroll-time.
 // Code IS canonical; PRD §9 reconciled in this commit too.
 
+// #798 — shared correlated predicate fragment: "the bench seat's CURRENT winner has a LIVE
+// execution_verify verdict of execution_verified". Graduation uses `AND ${benchSeatVerified(sql)}`;
+// every pre-graduate eviction guard uses `AND NOT ${benchSeatVerified(sql)}`.
+//
+// MUST be scoped by winner_id AND is_enabled, NOT just sim_account_id (Engineer CRITICAL + Forge HIGH
+// on PR #799, prod-confirmed): live_strategies is UNIQUE on (winner_id, sim_account_id) and bench seats
+// are REUSED — disable keeps execution_status, and execution_verify writes the verdict per ls.id and
+// never clears it. A prior winner A's disabled-but-still-execution_verified row on a reused sim_account_id
+// would otherwise (a) let a freshly-enrolled winner B GRADUATE on A's stale cross-winner verdict with no
+// fidelity verdict of its own, and (b) falsely PROTECT B from every eviction guard. Scoping to the seat's
+// CURRENT enabled winner reads only THIS winner's live verdict. Correlates to the outer `forward_test_bench`
+// (every call site is an UPDATE/SELECT on forward_test_bench, unaliased).
+function benchSeatVerified(sql: Sql) {
+  return sql`EXISTS (
+        SELECT 1 FROM live_strategies ls
+         WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+           AND ls.role = 'bench'
+           AND ls.winner_id = forward_test_bench.winner_id
+           AND ls.is_enabled = true
+           AND ls.execution_status = 'execution_verified'
+      )`;
+}
+
 export async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
   // PRD §9 RETIRE_DECAY. testing/graduated row whose forward score has collapsed below 0.40
   // on either phase, with enough trades and enough time to be a real signal (not noise).
@@ -2021,12 +2044,7 @@ export async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<
        -- forward_score (observed live: 2 of 4 verified seats) would be decay-evicted before it graduates.
        -- Exclude execution_verified seats from performance-decay eviction; quarantine/DLL fail-paths are
        -- fidelity/rule failures and are intentionally NOT guarded (a quarantined seat must still fail).
-       AND NOT EXISTS (
-             SELECT 1 FROM live_strategies ls
-              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND ls.role = 'bench'
-                AND ls.execution_status = 'execution_verified'
-           )
+       AND NOT ${benchSeatVerified(sql)}
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -2055,6 +2073,11 @@ async function predicateRetireTimeout(sql: Sql, opts: CliOptions): Promise<Retir
        -- Verification-pinned rows are operator-managed and inert to daily retire predicates.
        AND verification_pin = false
        AND (CURRENT_DATE - enrolled_at::date) > 60
+       -- #798 AC#4: the #798 guards remove decay/rotate eviction pressure from execution_verified seats,
+       -- so a verified seat that crosses 60d (e.g. transiently failing the kept session-coverage clause)
+       -- could be timeout-retired before it graduates — re-creating the exact aged-backlog hazard #798
+       -- targets (RETIRE runs before GRADUATE). Exclude execution_verified seats from timeout too.
+       AND NOT ${benchSeatVerified(sql)}
        AND NOT EXISTS (
              SELECT 1 FROM live_positions lp
                JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -3969,12 +3992,7 @@ async function rotateFirm(
     WHERE firm = ${cfg.firm}
       AND status = 'testing'
       AND verification_pin = false
-      AND NOT EXISTS (
-            SELECT 1 FROM live_strategies ls
-             WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-               AND ls.role = 'bench'
-               AND ls.execution_status = 'execution_verified'
-          )
+      AND NOT ${benchSeatVerified(sql)}
     ORDER BY forward_score_pa ASC NULLS LAST
     LIMIT 1
   `;
@@ -4029,12 +4047,7 @@ async function rotateFirm(
          AND verification_pin = false
          -- #798 AC#4 (belt-and-suspenders): never rotate out an execution_verified seat,
          -- even if it was selected before becoming verified mid-run. Mirrors the worst-row exclusion.
-         AND NOT EXISTS (
-               SELECT 1 FROM live_strategies ls
-                WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                  AND ls.role = 'bench'
-                  AND ls.execution_status = 'execution_verified'
-             )
+         AND NOT ${benchSeatVerified(tx as unknown as Sql)}
          AND NOT EXISTS (
                SELECT 1 FROM live_positions lp
                  JOIN live_strategies ls ON lp.live_strategy_id = ls.id
@@ -4134,12 +4147,7 @@ export async function predicateGraduateEval(sql: Sql, opts: CliOptions): Promise
      WHERE status IN ('testing', 'graduated')
        AND graduated_eval_at IS NULL
        -- #798: graduate on proven execution fidelity, NOT performance/volume.
-       AND EXISTS (
-             SELECT 1 FROM live_strategies ls
-              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND ls.role = 'bench'
-                AND ls.execution_status = 'execution_verified'
-           )
+       AND ${benchSeatVerified(sql)}
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -4170,12 +4178,7 @@ export async function predicateGraduatePa(sql: Sql, opts: CliOptions): Promise<{
      WHERE status IN ('testing', 'graduated')
        AND graduated_pa_at IS NULL
        -- #798: graduate on proven execution fidelity, NOT performance/volume.
-       AND EXISTS (
-             SELECT 1 FROM live_strategies ls
-              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                AND ls.role = 'bench'
-                AND ls.execution_status = 'execution_verified'
-           )
+       AND ${benchSeatVerified(sql)}
        AND sim_eligible_session_count > 0
        AND (sim_eligible_session_count::numeric / GREATEST(sim_session_count, 1)) >= 0.70
        AND quarantine_events = 0
@@ -4693,12 +4696,7 @@ export async function applyAutoBumpEvictions(
            AND verification_pin = false
            -- #798 AC#4: the auto-bump eviction path must also never retire an execution_verified
            -- seat — a graduation-eligible seat selected for eviction here defers (rowcount 0 below).
-           AND NOT EXISTS (
-                 SELECT 1 FROM live_strategies ls
-                  WHERE ls.sim_account_id = forward_test_bench.sim_account_id
-                    AND ls.role = 'bench'
-                    AND ls.execution_status = 'execution_verified'
-               )
+           AND NOT ${benchSeatVerified(sql)}
            AND NOT EXISTS (
                  SELECT 1 FROM live_positions lp
                    JOIN live_strategies ls ON lp.live_strategy_id = ls.id
