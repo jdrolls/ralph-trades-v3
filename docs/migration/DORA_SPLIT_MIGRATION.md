@@ -1,7 +1,7 @@
 # Dora → ralph-live + ralph-discovery Migration (PRD + Runbook)
 
-> **Status:** Planned — execute on first market-closed window (CME closed Sat 16:00 CT → Sun 17:00 CT is the ideal flat-book window).
-> **Author:** Jonathan + Dora · **Created:** 2026-06-13
+> **Status:** Phase 0 COMPLETE (2026-06-27) — both boxes provisioned, hardened, and meshed; **Gate 0 passed**. Phase 1 (stand up ralph-discovery) in progress. Money-path cutover (Phase 2) still pending a market-closed flat-book window (CME closed Sat 16:00 CT → Sun 17:00 CT).
+> **Author:** Jonathan + Dora · **Created:** 2026-06-13 · **Updated:** 2026-06-27 (ralph-live → OVH VPS-4; Netcup annual term chosen; prices corrected after Hetzner's June 15 2026 CPX increase)
 > **One-line:** Retire the single oversubscribed `dora` VPS; split its workload onto two purpose-built boxes — `ralph-live` (US, money path) and `ralph-discovery` (EU, research) — then delete dora.
 >
 > **Deploy plane (per #743):** code reaches every box via **`git pull --ff-only`** only — Syncthing is NOT in the ralph code path. When this split executes, `ralph-live` and `ralph-discovery` each get an SSH git remote and pull `origin/main`; only host-local **data** (parquets) may move host→host (rsync over Tailscale). Do not reintroduce Syncthing as a code carrier.
@@ -54,7 +54,7 @@ Then **decommission dora.**
                                       ▼
    live IBKR feed   ┌─────────────────────────────────────┐      order webhooks
    ───────────────► │  ralph-live  (US — Ashburn/Hillsboro)│ ───────────────────►  CrossTrade (US SaaS)
-                    │  Hetzner CPX41 · 8 vCPU · 16 GB      │                              │
+                    │  OVH VPS-4 · 8 vCore · 24 GB · US    │                              │
                     │                                      │                              ▼
                     │  • ralph-live executor + heartbeat   │                    ┌──────────────────────┐
                     │  • IBKR Gateway (user ibg) + VNC     │                    │ NinjaTrader (Chicago) │
@@ -98,14 +98,41 @@ Then **decommission dora.**
 
 | Box | Provider / Plan | Specs | Region | Price | Setup |
 |---|---|---|---|---|---|
-| **ralph-discovery** | **Netcup RS 4000 G12** (12-month term) | 12 dedicated EPYC 9645 (Zen5) cores · 32 GB DDR5 ECC · 1 TB NVMe | EU (Nuremberg or Vienna) | **€33.54/mo net** (~$37) | **€0** |
-| **ralph-live** | **Hetzner Cloud CPX41** | 8 vCPU (shared AMD) · 16 GB · 240 GB NVMe | **US — Ashburn VA or Hillsboro OR** | ~$33–37/mo | none |
+| **ralph-discovery** | **Netcup RS 4000 G12** (12-month term — **annual chosen 2026-06-27**) | 12 dedicated EPYC 9645 (Zen5) cores · 32 GB DDR5 ECC · 1 TB NVMe | EU (Nuremberg or Vienna) | **€33.54/mo net** (~$37) | **€0** |
+| **ralph-live** | **OVH Cloud VPS-4** (monthly) | 8 vCore · 24 GB · 200 GB NVMe | **US — Vint Hill VA (Ashburn metro) or Hillsboro OR** | **$27.50/mo** (verified 2026-06-27) | none |
+
+> **Why ralph-live is OVH, not Hetzner (so future-me doesn't "fix" it back):** the original plan named **Hetzner CPX41 (~$33–37/mo)**. Hetzner's **June 15, 2026 price adjustment raised the CPX line +144–176%** — the current equivalent (CPX42, 8 vCPU/16 GB) is now **~$70/mo**, double the estimate. OVH's US VPS-4 delivers **more RAM (24 GB vs 16 GB)** in the same US regions for **$27.50/mo** monthly with no setup fee. ralph-live is not CPU-bound (executor is latency-tolerant, ~3.5 s round-trips), so shared vCPU is fine on the money path.
 
 **Sizing notes:**
-- `ralph-live` hosts Postgres (51 GB) + IBKR Gateway (java ~1.5 GB) + executor + API + dashboard + webhook + ~12 timers. **16 GB RAM (CPX41) is the comfortable pick.** Budget-minimum is **CPX31** (4 vCPU / 8 GB / 160 GB, ~$18–22) — workable but tight with Postgres + java; only if cost-cutting. Shared vCPU is fine here (none of it is CPU-bound; steal doesn't hurt a mostly-idle, latency-tolerant workload).
-- `ralph-discovery` is where dedicated cores matter — do **not** substitute a shared-vCPU box here or you re-create the steal problem.
+- `ralph-live` hosts Postgres (51 GB) + IBKR Gateway (java ~1.5 GB) + executor + API + dashboard + webhook + ~12 timers. **OVH VPS-4's 24 GB RAM is comfortable** for Postgres + java. Shared vCPU is fine here (none of it is CPU-bound; steal doesn't hurt a mostly-idle, latency-tolerant workload). If OVH VPS-4 is ever unavailable in a US region, a ~16 GB US box from any reputable provider works — the requirement is US-region + uptime + isolation, not raw cores.
+- `ralph-discovery` is where dedicated cores matter — do **not** substitute a shared-vCPU box here (e.g. Contabo's oversubscribed vCPUs) or you re-create the steal problem. Netcup RS dedicated EPYC cores are the pick; the **annual term was chosen 2026-06-27** to hedge rising compute costs (~16% cheaper than monthly, €0 setup) — accepted tradeoff vs the month-to-month bail option.
 
-**Cost reality:** ~$52–67/mo total vs dora's $38.39 today. This is **+$14–29/mo** for ~4× research throughput **and** a US-isolated money path. (The only cheaper path was consolidating everything onto one EU box (~$37) — rejected for money-path safety: real orders shouldn't ride a transatlantic link or share CPU with a backtest swarm.)
+**Cost reality:** ~$37 (Netcup annual) + $27.50 (OVH monthly) ≈ **~$64.50/mo total** vs dora's $38.39 today. This is **+~$26/mo** for ~4× research throughput **and** a US-isolated money path. (The only cheaper path was consolidating everything onto one EU box (~$37) — rejected for money-path safety: real orders shouldn't ride a transatlantic link or share CPU with a backtest swarm.)
+
+---
+
+## 2.1 As-Built — Phase 0 (recorded 2026-06-27)
+
+> Provisioning, hardening, and Tailscale mesh are done. Ground truth for the two boxes:
+
+| | ralph-live | ralph-discovery |
+|---|---|---|
+| Provider / plan | OVH VPS-4 (monthly, $27.50) | Netcup RS 4000 G12 (**annual**) |
+| OS as provisioned | **Ubuntu 26.04** (resolute) | **Debian 13** (trixie) |
+| CPU / RAM / disk | 8 vCore / 22 GiB / 191 G free | 12 dedicated EPYC 9645 / 31 GiB / 965 G free |
+| Public IP | 135.148.42.225 | 159.195.139.71 |
+| Tailscale IP | 100.92.182.40 | 100.127.125.6 |
+| SSH | key-only (`sshd_config.d/00-ralph-hardening.conf`; password auth OFF) | key-only (same) |
+| sudo | NOPASSWD (user `ubuntu`) | root |
+
+- **dora** stays on the tailnet at `100.82.174.29` (parquet source + DB host until the Phase 3 cutover).
+- **Mac** `~/.ssh/config` has `ralph-live` / `ralph-discovery` aliases (Tailscale IPs; public IPs kept as fallback).
+- Cross-box link verified: discovery→live `tailscale ping` = **94 ms direct** (transatlantic RTT — as the architecture budgets for: local parquet, only batched DB metadata crosses the link).
+- Base packages on both: git, curl, build-essential, rsync, ca-certificates, **Tailscale 1.98.4**.
+- **Python pin (decision 2026-06-27):** system interpreters are 3.14 (live) / 3.13 (discovery); dora's engine runs **3.12.3** (`requires-python >=3.11`). We **pin Python 3.12 via `uv`** on both — numerical parity with dora's backtests + ML-wheel availability. Do NOT build the venv on the system interpreter.
+- **OS divergence accepted:** the runbook originally specified "Ubuntu 24.04 on both"; actual is Ubuntu 26.04 / Debian 13. Proceeding as-is — the engine is venv-based and OS-agnostic; re-imaging for parity was judged not worth the rebuild.
+
+**Gate 0: PASSED** — `ssh ralph-live` + `ssh ralph-discovery` succeed key-only; both on Tailscale; sudo works; cross-box link verified.
 
 ---
 
@@ -158,7 +185,7 @@ NinjaTrader 8, NT Copier, CrossTrade routing, the `CopyDailyNTGridCsv` task. **O
 > Run top-to-bottom. Phases 0–1 carry **zero money-path risk** (do anytime). Phase 2 is the careful one — **flat book only**. Each phase ends with a validation gate that must pass before proceeding.
 
 ### Phase 0 — Provision (no risk, do first)
-- [ ] Buy **Netcup RS 4000 G12** (EU) and **Hetzner CPX41** (US Ashburn/Hillsboro). Choose Ubuntu 24.04 LTS on both.
+- [ ] Buy **Netcup RS 4000 G12** (EU, annual term) and **OVH Cloud VPS-4** (US Vint Hill/Hillsboro, monthly). Choose Ubuntu 24.04 LTS on both.
 - [ ] Record the public IPs. On each box, create a non-root sudo user matching dora (`administrator`) and an `ibg` user on ralph-live.
 - [ ] Install Tailscale on both, bring up, set hostnames:
       `sudo tailscale up --hostname ralph-discovery` / `--hostname ralph-live`
