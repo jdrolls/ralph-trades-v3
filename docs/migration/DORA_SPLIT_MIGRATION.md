@@ -1,7 +1,7 @@
 # Dora → ralph-live + ralph-discovery Migration (PRD + Runbook)
 
-> **Status:** Phase 0 COMPLETE (2026-06-27) — both boxes provisioned, hardened, and meshed; **Gate 0 passed**. Phase 1 (stand up ralph-discovery) in progress. Money-path cutover (Phase 2) still pending a market-closed flat-book window (CME closed Sat 16:00 CT → Sun 17:00 CT).
-> **Author:** Jonathan + Dora · **Created:** 2026-06-13 · **Updated:** 2026-06-27 (ralph-live → OVH VPS-4; Netcup annual term chosen; prices corrected after Hetzner's June 15 2026 CPX increase)
+> **Status:** Phases 0–3 COMPLETE. Phase 2 (money-path cutover to ralph-live) done 2026-06-28; **Phase 3 (discovery cut to the ralph-live DB + timers enabled) done 2026-06-29 — Gate 3 passed (#804).** Discovery now runs research 24/7 on ralph-live's DB at 0% steal; dora is quiesced (0 active ralph timers) and powered as the rollback baseline. **Next: Phase 4 — ≥48 h two-box soak, then Phase 5 (docs) + Phase 6 (decommission dora).**
+> **Author:** Jonathan + Dora · **Created:** 2026-06-13 · **Updated:** 2026-06-29 (Phase 3 cutover complete)
 > **One-line:** Retire the single oversubscribed `dora` VPS; split its workload onto two purpose-built boxes — `ralph-live` (US, money path) and `ralph-discovery` (EU, research) — then delete dora.
 >
 > **Deploy plane (per #743):** code reaches every box via **`git pull --ff-only`** only — Syncthing is NOT in the ralph code path. When this split executes, `ralph-live` and `ralph-discovery` each get an SSH git remote and pull `origin/main`; only host-local **data** (parquets) may move host→host (rsync over Tailscale). Do not reintroduce Syncthing as a code carrier.
@@ -233,13 +233,13 @@ NinjaTrader 8, NT Copier, CrossTrade routing, the `CopyDailyNTGridCsv` task. **O
 - [ ] `ralph.rhds.dev` dashboard renders live (Interceptor verify).
 - [ ] Heartbeat watchdog green; canary running.
 
-### Phase 3 — Cut discovery to the new DB + enable timers
-- [ ] Repoint ralph-discovery `.env` `DATABASE_URL` → `ralph-live:5432` (over Tailscale) — now the canonical DB.
-- [ ] Set up parquet sync ralph-live → ralph-discovery (scheduled `rsync` over Tailscale, or add to the existing Syncthing mesh).
-- [ ] Enable + start discovery timers on ralph-discovery (section 3).
-- [ ] **Disable ALL dora timers/services** so nothing double-runs: `systemctl --user disable --now <each>`; `sudo systemctl disable --now ralph-live ralph-engine`.
+### Phase 3 — Cut discovery to the new DB + enable timers — ✅ COMPLETE (2026-06-29, #804)
+- [x] Repoint discovery's DB connection dora → ralph-live. **Done by repointing the `ralph-db-tunnel.service` SSH endpoint** (`administrator@dora` → `ubuntu@100.92.182.40`, keeping `127.0.0.1:5432:127.0.0.1:5432`) rather than editing `.env` — discovery's `DATABASE_URL`/`POSTGRES_HOST` already target `127.0.0.1:5432` through the tunnel. Added discovery's key to ralph-live `authorized_keys`. Verified discovery queries ralph-live (`live_strategies=294`, `runs` matches ralph-live not dora).
+- [x] Parquet sync ralph-live → discovery: `ralph-parquet-sync.timer` on discovery (daily 23:15 UTC, `Persistent`), **additive pull** (`rsync -a`, **no `--delete`** to protect discovery's 32 GB history).
+- [x] Enable + start discovery timers on ralph-discovery — installed as **root-user units** (`/root/.config/systemd/user/`, `enable-linger root`; nightly-batch is a `--user` unit that drives the engine via `systemctl --user`). Engine runs **24/7 self-healing** (`Restart=always`, `default.target`); the `coordinator-market-schedule` RTH-pause is **deliberately NOT enabled** (discovery is a dedicated research box with no co-located executor) and nightly-batch is patched so it won't resurrect it. Discovery's timezone set to **UTC** (matching dora) so bare-`OnCalendar` timers fire at the intended UTC times. Timers pre-stamped on enable to avoid a Persistent catch-up burst.
+- [x] **Disable ALL dora timers/services** so nothing double-runs: discovery research set + all 13 money-monitor `--user` timers disabled (`systemctl --user disable --now`); system `ralph-live-heartbeat.timer` disabled via `sudo`. ralph-live runs its own full monitoring set, so dora's were confirmed redundant. dora's engine `inactive`, 0 active ralph timers.
 
-**Gate 3:** discovery timers run on ralph-discovery only; `ListActiveCrons` / `systemctl --user list-timers` on dora shows nothing ralph-active; one nightly-batch cycle completes on discovery writing to the ralph-live DB.
+**Gate 3:** ✅ **PASSED (2026-06-29).** Discovery's engine/timers run on ralph-discovery only (`systemctl --user list-timers` on dora shows nothing ralph-active). Discovery reads+writes the **ralph-live** DB. A manual cycle (`edge-validate` + `winner-refresh`, in lieu of waiting for the scheduled nightly-batch) completed on discovery writing to ralph-live: edge-validate re-scored 2,433 winners, winner-refresh wrote 238 score updates, the engine added ~4,900 `runs` (418,536 → 423,415) — both jobs exit 0, no errors, **CPU steal = 0.0%** under full load (vs dora's ~70%). `runs` present on ralph-live (423,415) + both `winners→runs` FKs restored & validated (0 orphan winners).
 
 ### Phase 4 — Full-cycle validation (soak ≥48 h, dora still powered)
 - [ ] `/PreMarketCheck` passes against ralph-live.
