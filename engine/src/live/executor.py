@@ -6768,6 +6768,63 @@ class StrategyExecutor:
             )
         return 0.0
 
+    def _lookup_matched_entry_fill_price(self, position_id: int, quantity: int) -> float:
+        """#814: the BROKER's real entry fill price for a SPECIFIC position, resolved
+        by ``nt_executions.matched_position_id`` (the reconciler/linker's EXACT
+        per-position attribution) — NOT a ±120s time window.
+
+        Used by ``_close_position`` to re-resolve the realized entry against the real
+        traded-contract fill. The time-window ``_lookup_broker_entry_fill_price`` is
+        correct at ENTRY time (the fill is too fresh to be linked yet), but re-running
+        it at CLOSE time would pick the earliest same-side fill in ``opened_at ± 120s``
+        and so could book a PRIOR rapid-re-entry trip's fill, or a NEIGHBOR seat's fill
+        on a shared sim account (PR #815 Forge CRITICAL). By close the entry fill has
+        had the whole position lifetime to be linked, so the matched_position_id anchor
+        is available and contamination-proof.
+
+        Quantity-weighted (``SUM(price*qty)/SUM(qty)``) across the entry's partials,
+        falling back to ``AVG(price)`` then 0.0. Returns 0.0 when no entry-side fill is
+        matched to this position (a fast round-trip that closed before the reconciler
+        linked the entry) or on any error — the caller then keeps the booked
+        ``avg_entry_price``. Fail-safe: never raises into the close path.
+        """
+        from sqlalchemy import text
+
+        if not position_id:
+            return 0.0
+        # nt_executions.side is the broker fill side (Long/Short); the entry side
+        # matches the position direction.
+        entry_side = "Long" if quantity > 0 else "Short"
+        try:
+            with get_db() as db:
+                agg = db.execute(
+                    text("""
+                        SELECT
+                          SUM(price * COALESCE(quantity, 0)) AS pq,
+                          SUM(COALESCE(quantity, 0))         AS q,
+                          AVG(price)                         AS avg_price,
+                          COUNT(*)                           AS n
+                        FROM nt_executions
+                        WHERE matched_position_id = :pid
+                          AND side = :side
+                          AND price IS NOT NULL
+                    """),
+                    {"pid": position_id, "side": entry_side},
+                ).fetchone()
+            if agg is None or not agg.n:
+                return 0.0
+            if agg.q is not None and float(agg.q) > 0 and agg.pq is not None:
+                return float(agg.pq) / float(agg.q)
+            if agg.avg_price is not None:
+                return float(agg.avg_price)
+            return 0.0
+        except Exception as e:  # noqa: BLE001 — entry-fill lookup must never break the close
+            log.debug(
+                "matched_entry_fill_price_lookup_error: pos_id=%s error=%s",
+                position_id, str(e),
+            )
+        return 0.0
+
     def _lookup_broker_fill_price_since(
         self, account: str, base_symbol: str, action: str, since_ts,
     ) -> float:
@@ -9089,30 +9146,50 @@ class StrategyExecutor:
         # path where _frame_consistent_move bypasses the entry_v0_mark basis, so the
         # stored avg_entry_price is NOT a basis anchor here and overriding it for the
         # realized leg cannot introduce a frame mix (the .v.0+basis exit paths keep
-        # the stored entry untouched and frame-consistent). Reuses the #570-hardened
-        # _lookup_broker_entry_fill_price (order_id-anchored, quantity-weighted,
-        # ±120s). Fail-safe mirrors #473: once a real broker entry fill is found
-        # (> 0) it is ALWAYS booked (band only gates the divergence audit row); any
-        # error or no-fill keeps avg_entry_price — can only improve fidelity, never
-        # block a close. Does NOT mutate the stored avg_entry_price (the close UPDATE
-        # writes only realized_pnl/current_price), so historical basis is preserved.
+        # the stored entry untouched and frame-consistent).
+        #
+        # ATTRIBUTION (PR #815 Forge CRITICAL): resolve the entry fill by
+        # nt_executions.matched_position_id == this position's id — the reconciler's
+        # EXACT per-position attribution — NOT a ±120s time window. The time-window
+        # _lookup_broker_entry_fill_price (used at ENTRY time, where the fill is too
+        # fresh to be linked) would, when re-run at CLOSE time, pick the EARLIEST
+        # same-side fill in opened_at±120s and so could book a prior rapid-re-entry
+        # trip's fill, or a NEIGHBOR seat's fill on a shared sim account (copy_master).
+        # The entry fill has had the whole position lifetime to be linked, so the
+        # matched_position_id anchor is available and contamination-proof here.
+        #
+        # Fail-safe mirrors #473: once a real broker entry fill is found (> 0) it is
+        # ALWAYS booked — the divergence audit is wrapped in its OWN try so an audit
+        # raise can never skip the override (Forge HIGH). A no-fill (fast round-trip
+        # closed before the reconciler linked the entry) or any error keeps
+        # avg_entry_price — can only improve fidelity, never block a close. Does NOT
+        # mutate the stored avg_entry_price (the close UPDATE writes only
+        # realized_pnl/current_price), so historical basis is preserved.
         entry_source = "booked"
         if exit_source == "broker":
             try:
-                _instr = strategy.live_instrument_id or strategy.instrument_id
-                _base = _instr.replace(".v.0", "").replace(" ", "").split(" ")[0]
-                _entry_action = "Buy" if quantity > 0 else "Sell"
-                broker_entry = self._lookup_broker_entry_fill_price(
-                    strategy.broker_account_name, _base, _entry_action,
-                    getattr(pos, "opened_at", None),
+                broker_entry = self._lookup_matched_entry_fill_price(pos.id, quantity)
+            except Exception as e:  # noqa: BLE001 — entry re-resolution must never break the close
+                log.warning(
+                    "entry_fill_resolve_error: strategy_id=%d error=%s — keeping booked "
+                    "avg_entry_price (#814)",
+                    strategy.id, str(e), exc_info=True,
                 )
-                if broker_entry > 0:
+                broker_entry = 0.0
+            if broker_entry > 0:
+                # Book the real fill FIRST (#473 LOW-1 pattern): the audit below must
+                # never be able to downgrade the decision back to the stale CT entry.
+                _booked_entry = entry_price
+                entry_price = broker_entry
+                entry_source = "broker"
+                try:
+                    _instr = strategy.live_instrument_id or strategy.instrument_id
                     _sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
                     _band = (
                         2.0 * _sl_ticks * strategy.tick_size
                         if _sl_ticks > 0 else 0.005 * broker_entry
                     )
-                    if abs(broker_entry - entry_price) > _band:
+                    if abs(broker_entry - _booked_entry) > _band:
                         # WARNING mirrors #473's exit divergence line: the booked CT
                         # entry materially diverged from the real fill, so the old
                         # realized P&L was a frame-mix phantom. Logged + audited, not
@@ -9121,24 +9198,22 @@ class StrategyExecutor:
                             "entry_fill_booked_vs_broker_divergence: strategy_id=%d instrument=%s "
                             "booked=%.4f broker=%.4f band=%.4f — re-resolving realized entry to real "
                             "traded-contract fill (#814)",
-                            strategy.id, _instr, entry_price, broker_entry, _band,
+                            strategy.id, _instr, _booked_entry, broker_entry, _band,
                         )
                         self._record_rejection_event(
                             event_type="entry_fill_booked_broker_divergence",
                             strategy_id=strategy.id,
                             sim_account=strategy.broker_account_name,
                             instrument=_instr,
-                            reason=f"booked={entry_price:.4f} broker={broker_entry:.4f} band={_band:.4f}",
+                            reason=f"booked={_booked_entry:.4f} broker={broker_entry:.4f} band={_band:.4f}",
                             action_taken="booked_broker_entry_price_realized",
                         )
-                    entry_price = broker_entry
-                    entry_source = "broker"
-            except Exception as e:  # noqa: BLE001 — entry re-resolution must never break the close
-                log.warning(
-                    "entry_fill_resolve_error: strategy_id=%d error=%s — keeping booked "
-                    "avg_entry_price (#814)",
-                    strategy.id, str(e), exc_info=True,
-                )
+                except Exception as _audit_e:  # noqa: BLE001 — diagnostics must never drop the override
+                    log.warning(
+                        "entry_fill_divergence_audit_error: strategy_id=%d error=%s — still "
+                        "booking broker entry (#814)",
+                        strategy.id, str(_audit_e),
+                    )
 
         # #577: observe-only fabricated-flat diagnostic. If the exit price came from a
         # non-fill source ("passed") AND it landed ~equal to the entry (within half a

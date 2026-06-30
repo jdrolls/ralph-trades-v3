@@ -261,7 +261,7 @@ def test_close_reresolves_entry_to_broker_fill_when_exit_broker():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715) as lk, \
+         patch.object(ex, "_lookup_matched_entry_fill_price", return_value=59.715) as lk, \
          patch.object(ex, "_record_rejection_event") as rec, \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)  # passed mark irrelevant — exit is patched
@@ -270,9 +270,8 @@ def test_close_reresolves_entry_to_broker_fill_when_exit_broker():
     assert abs(params["rpnl"] - (-800.0)) > 1.0    # NOT the CT-frame phantom
     assert abs(strat.total_pnl - (-450.0)) < 1e-6
     lk.assert_called_once()
-    # qty=+2 -> entry action "Buy"; SI base symbol derived from "SI.v.0".
-    assert lk.call_args.args[2] == "Buy"
-    assert lk.call_args.args[1] == "SI"
+    # resolved by (position_id, quantity) — matched_position_id anchor, not a window.
+    assert lk.call_args.args == (6819, 2)
     rec.assert_not_called()                         # within band -> no audit noise
 
 
@@ -287,7 +286,7 @@ def test_close_reresolves_entry_to_broker_fill_for_short_position():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.79, "broker")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715) as lk, \
+         patch.object(ex, "_lookup_matched_entry_fill_price", return_value=59.715) as lk, \
          patch.object(ex, "_record_rejection_event"), \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)
@@ -295,7 +294,7 @@ def test_close_reresolves_entry_to_broker_fill_for_short_position():
     assert abs(params["rpnl"] - (-750.0)) < 1e-6   # real-frame, signed for short
     assert abs(params["rpnl"] - (-400.0)) > 1.0    # NOT the CT-frame number
     assert abs(strat.total_pnl - (-750.0)) < 1e-6
-    assert lk.call_args.args[2] == "Sell"          # qty<0 -> Sell entry side
+    assert lk.call_args.args == (6820, -2)         # (position_id, signed qty)
 
 
 def test_close_entry_divergence_beyond_band_is_audited():
@@ -307,7 +306,7 @@ def test_close_entry_divergence_beyond_band_is_audited():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715), \
+         patch.object(ex, "_lookup_matched_entry_fill_price", return_value=59.715), \
          patch.object(ex, "_record_rejection_event") as rec, \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)
@@ -328,7 +327,7 @@ def test_close_keeps_booked_entry_when_no_broker_entry_fill():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=0.0), \
+         patch.object(ex, "_lookup_matched_entry_fill_price", return_value=0.0), \
          patch.object(ex, "_record_rejection_event") as rec, \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)
@@ -339,7 +338,7 @@ def test_close_keeps_booked_entry_when_no_broker_entry_fill():
 
 def test_close_does_not_reresolve_entry_when_exit_not_broker():
     """Gating: when the exit is NOT a real broker fill (.v.0+basis 'passed' path),
-    the entry is NOT re-resolved (avoids a frame mix) — _lookup_broker_entry_fill_price
+    the entry is NOT re-resolved (avoids a frame mix) — _lookup_matched_entry_fill_price
     is never called and the booked avg_entry_price stands."""
     ex = _executor()
     strat = _si_strategy(sl_ticks=63)
@@ -347,7 +346,7 @@ def test_close_does_not_reresolve_entry_when_exit_not_broker():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.71, "passed")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price") as lk, \
+         patch.object(ex, "_lookup_matched_entry_fill_price") as lk, \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)
     lk.assert_not_called()
@@ -365,13 +364,92 @@ def test_close_entry_reresolve_fail_safe_on_lookup_error():
     cm, db = _close_db_for(pos)
     with patch("src.live.executor.get_db", return_value=cm), \
          patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
-         patch.object(ex, "_lookup_broker_entry_fill_price", side_effect=RuntimeError("db down")), \
+         patch.object(ex, "_lookup_matched_entry_fill_price", side_effect=RuntimeError("db down")), \
          patch.object(ex, "_record_rejection_event"), \
          patch.object(ex, "_save_strategy_state"):
         ex._close_position(strat, 99.99)
     params = _update_params(db)
     # Fail-safe keeps avg_entry_price 59.75 -> -$800, close still booked.
     assert abs(params["rpnl"] - (-800.0)) < 1e-6
+
+
+def test_close_books_broker_entry_even_if_audit_raises():
+    """PR #815 Forge HIGH: once the broker entry fill is found (>0) it MUST be booked;
+    a raise in the divergence audit can only drop the log, never skip the override back
+    to the stale CT entry (the exact phantom #814 fixes, worst when divergence is
+    largest). sl_ticks=2 -> band 0.02 < the 0.035 gap -> audit path is taken."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=2)
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
+         patch.object(ex, "_lookup_matched_entry_fill_price", return_value=59.715), \
+         patch.object(ex, "_record_rejection_event", side_effect=RuntimeError("audit down")), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    params = _update_params(db)
+    assert abs(params["rpnl"] - (-450.0)) < 1e-6   # override applied despite audit raise
+
+
+# ---------------------------------------------------------------------------
+# #814 — _lookup_matched_entry_fill_price: EXACT per-position attribution by
+# matched_position_id, not a ±120s window (PR #815 Forge CRITICAL fix).
+# ---------------------------------------------------------------------------
+
+def test_matched_entry_fill_quantity_weighted_by_position_id():
+    """Resolves by matched_position_id + entry side, quantity-weighted. Long pos 6819:
+    SUM(price*qty)=119.43, SUM(qty)=2 -> 59.715. The query is keyed on the position id
+    (exact attribution) — never a time window, so no prior-trip / neighbor-seat leak."""
+    ex = _executor()
+    agg = SimpleNamespace(pq=119.43, q=2, avg_price=59.715, n=1)
+    cm, db = _patched_db(agg)
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_matched_entry_fill_price(6819, 2)
+    assert abs(price - 59.715) < 1e-9
+    # The bound params prove the query is keyed on THIS position id (matched
+    # attribution), not a time window. (Asserting the SQL text() body is avoided —
+    # a sibling test mocks sqlalchemy, so the in-method `text` is a MagicMock under
+    # suite-collection pollution; the source SQL is covered by the isolated run.)
+    params = db.execute.call_args.args[1]
+    assert params["pid"] == 6819           # anchored to THIS position, not a window
+    assert params["side"] == "Long"        # qty>0 -> entry side Long
+
+
+def test_matched_entry_fill_short_side_and_avg_fallback():
+    """qty<0 -> entry side 'Short'; when SUM(qty) is 0/None, fall back to AVG(price)."""
+    ex = _executor()
+    agg = SimpleNamespace(pq=None, q=0, avg_price=59.715, n=2)
+    cm, db = _patched_db(agg)
+    with patch("src.live.executor.get_db", return_value=cm):
+        price = ex._lookup_matched_entry_fill_price(6820, -2)
+    assert abs(price - 59.715) < 1e-9
+    assert db.execute.call_args.args[1]["side"] == "Short"
+
+
+def test_matched_entry_fill_no_match_returns_zero():
+    """No entry-side fill matched to this position (fast round-trip not yet linked)
+    -> 0.0, so the caller keeps the booked avg_entry_price."""
+    ex = _executor()
+    agg = SimpleNamespace(pq=None, q=None, avg_price=None, n=0)
+    cm, _db = _patched_db(agg)
+    with patch("src.live.executor.get_db", return_value=cm):
+        assert ex._lookup_matched_entry_fill_price(6819, 2) == 0.0
+
+
+def test_matched_entry_fill_fail_safe_on_db_error():
+    """Any DB error -> 0.0, never raises into the close path."""
+    ex = _executor()
+    cm = MagicMock()
+    cm.__enter__.side_effect = RuntimeError("db down")
+    with patch("src.live.executor.get_db", return_value=cm):
+        assert ex._lookup_matched_entry_fill_price(6819, 2) == 0.0
+
+
+def test_matched_entry_fill_zero_position_id_returns_zero():
+    """A falsy position id short-circuits to 0.0 (defensive)."""
+    ex = _executor()
+    assert ex._lookup_matched_entry_fill_price(0, 2) == 0.0
 
 
 def test_close_position_no_open_position_is_noop():
