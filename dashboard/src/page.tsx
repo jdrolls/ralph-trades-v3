@@ -5,7 +5,7 @@ import { api, Winner } from '@/lib/api';
 
 function DownloadButton({ type, id, runId }: { type: string; id: string; runId?: string }) {
   const getUrl = () => {
-    const base = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+    const base = process.env.NEXT_PUBLIC_API_URL || ''; // relative → same-origin /api rewrite
     switch(type) {
       case 'csv': return `${base}/api/trades/${runId}`;
       case 'cs': return `${base}/api/export/ninjascript/${id}`;

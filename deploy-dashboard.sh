@@ -25,8 +25,10 @@ echo "Building production bundle..."
 
 # Start production server (bind to localhost — cloudflared tunnels via http://localhost:3000)
 echo "Starting production server..."
+# NEXT_PUBLIC_API_URL intentionally unset: the client bundle uses a relative
+# base and the same-origin /api rewrite (next.config.js) proxies to the
+# co-located API on localhost:4000 — host-agnostic, works behind the tunnel.
 HOSTNAME='127.0.0.1' \
-  NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' \
   nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
 
 sleep 3
@@ -34,7 +36,7 @@ sleep 3
 # Verify
 if lsof -i :3000 > /dev/null 2>&1; then
     echo "✓ Dashboard deployed successfully on port 3000"
-    echo "  URL: http://69.30.247.103:3000"
+    echo "  URL: https://ralph.rhds.dev"
 else
     echo "✗ Dashboard failed to start. Check /tmp/ralph-dashboard.log"
     tail -20 /tmp/ralph-dashboard.log

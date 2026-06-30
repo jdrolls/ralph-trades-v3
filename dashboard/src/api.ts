@@ -2,7 +2,11 @@
  * Ralph Trades V3 - API Client
  */
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+// Default to a relative base so browser requests hit the same-origin `/api/*`
+// rewrite in next.config.js (→ http://localhost:4000), making the dashboard
+// host-agnostic behind the Cloudflare tunnel. All callers are client components,
+// so an absolute origin is never needed (and would point at the viewer's host).
+const API_URL = process.env.NEXT_PUBLIC_API_URL || '';
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${endpoint}`, {

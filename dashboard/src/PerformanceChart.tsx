@@ -26,7 +26,7 @@ export default function PerformanceChart() {
       if (!winner) return;
 
       try {
-        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000'}/api/trades/${winner.run_id}`);
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || ''}/api/trades/${winner.run_id}`);
         const text = await res.text();
         
         // Parse CSV simple

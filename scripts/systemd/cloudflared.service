@@ -1,0 +1,36 @@
+# Cloudflare Tunnel for ralph.rhds.dev — runs on RALPH-LIVE (co-located with the
+# dashboard + API + Postgres after the dora→ralph-live split, issues #804/#809/#810).
+#
+# Replaces the manual `setsid nohup cloudflared ... &` process started during the
+# 2026-06-29 interim cutover, which does NOT survive a ralph-live reboot. With this
+# unit enabled, a reboot brings ralph.rhds.dev back automatically.
+#
+# Tunnel:      9a77d8e7-7451-4fe7-b5b3-ac9cea95d93e  (ingress: ralph.rhds.dev → localhost:3000)
+# Config:      /home/ubuntu/.cloudflared/config.yml
+# Credentials: /home/ubuntu/.cloudflared/9a77d8e7-7451-4fe7-b5b3-ac9cea95d93e.json
+#
+# Install on ralph-live (needs sudo there — system-level unit):
+#   sudo cp ~/live/ralph-trades-v3/scripts/systemd/cloudflared.service /etc/systemd/system/cloudflared.service
+#   sudo systemctl daemon-reload
+#   # stop the manual process first so the tunnel isn't double-registered:
+#   pkill -f 'cloudflared .*tunnel .*run'
+#   sudo systemctl enable --now cloudflared
+#   systemctl status cloudflared    # expect: active (running), 4 edge connections registered
+#
+# Verify ralph.rhds.dev still serves live data afterward (Interceptor screenshot).
+
+[Unit]
+Description=Cloudflare Tunnel (ralph.rhds.dev -> localhost:3000 ralph dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate --config /home/ubuntu/.cloudflared/config.yml tunnel run
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

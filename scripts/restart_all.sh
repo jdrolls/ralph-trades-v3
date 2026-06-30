@@ -31,8 +31,8 @@ echo "Starting Dashboard..."
 cd ~/live/ralph-trades-v3/dashboard
 echo "Building dashboard (production)..."
 ~/.bun/bin/bun run build
-NEXT_PUBLIC_API_URL='http://69.30.247.103:4000' \
-  nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
+# NEXT_PUBLIC_API_URL intentionally unset — relative base + same-origin /api rewrite (host-agnostic).
+nohup ~/.bun/bin/bun run start > /tmp/ralph-dashboard.log 2>&1 &
 DASH_PID=$!
 echo "Dashboard started (PID: $DASH_PID)"
 
@@ -56,5 +56,5 @@ echo "=== STATS ==="
 curl -s http://localhost:4000/api/stats | python3 -m json.tool
 echo ""
 echo "All services started successfully!"
-echo "Dashboard: http://69.30.247.103:3000"
-echo "API: http://69.30.247.103:4000"
+echo "Dashboard: https://ralph.rhds.dev"
+echo "API: http://localhost:4000 (public via https://ralph.rhds.dev/api)"
