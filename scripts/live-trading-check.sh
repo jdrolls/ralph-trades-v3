@@ -1387,47 +1387,103 @@ fi
 
 
 # ============================================================
-# 9b. Timer-health check (issue #349)
+# 9b. Timer-health check (issue #349, hardened by #806)
 # ============================================================
-# Critical user-systemd timers that, if missing or disabled, surface as silent
-# operational gaps days later (parquet staleness, missed audits). We do NOT
-# auto-fix here — re-enabling a deliberately-disabled timer would clobber an
-# operator decision. We only alert.
+# Critical user-systemd timers that, if missing/disabled OR enabled-but-never-
+# started, surface as silent operational gaps days later (parquet staleness,
+# missed audits, fills that never reconcile). We do NOT auto-fix here —
+# re-enabling/starting a deliberately-stopped timer would clobber an operator
+# decision. We only alert.
 #
-# Membership rule: a timer earns a slot in this list when its absence has been
-# observed (or is likely) to silently degrade live trading or its audit trail.
+# This check runs on whatever host invokes it (the EXECUTOR host) and inspects
+# that host's `--user` timers. Post dora→ralph-live split (#804/#805) that host
+# is ralph-live, so ralph-live's reconciler/parity timers ARE the monitored set
+# (issue #806 AC#3). The `<executor-host>` placeholder in remedies below is
+# whichever host the check ran on.
+#
+# TWO distinct failure modes, each a distinct CRITICAL with its own remedy:
+#   (A) NOT ENABLED   — is-enabled != "enabled" (disabled / missing unit). The
+#                       timer won't survive reboot.            Fix: enable --now
+#   (B) ENABLED BUT INACTIVE — is-enabled == "enabled" but is-active != "active":
+#                       enabled at boot yet never `start`ed, so it is functionally
+#                       DEAD and fires nothing. This is the exact #806 bug —
+#                       `ralph-nt-reconciler.timer` was enabled-but-inactive after
+#                       the host migration, so fills round-tripped into
+#                       nt_executions but never reconciled. is-enabled alone passes
+#                       it; only is-active catches it.          Fix: start
+#
+# Membership rule: a timer earns a slot when its absence/death has been observed
+# (or is likely) to silently degrade live trading or its audit trail.
 #   - ralph-daily-ibkr-backfill.timer  (issue #349) — Mon-Fri parquet refresh
 #   - ralph-sunday-ibkr-backfill.timer (issue #181) — weekly 365-day re-baseline
 #   - ralph-live-eval.timer            (V4.0 daily live-vs-backtest comparison)
 #   - ralph-winner-reeval.timer        (V4.0 nightly winner-degradation check)
+#   - ralph-nt-reconciler.timer        (issue #806) — reconcile nt_executions /60s
+#   - ralph-fill-parity-check.timer    (issue #806/#352) — fill-parity audit
 # Intentionally NOT in this list: ralph-data-refresh.timer — RETIRED by #371
 # (disabled + unit files removed on 2026-06-05). The Tradovate REST path had no
 # market-data entitlement and wrote 0 bars nightly; bars come from IBKR backfill.
-TIMER_HEALTH_DETAIL=""
-TIMER_HEALTH_BAD=0
+
+# classify_timer_health <is-enabled-state> <is-active-state> → one verdict token:
+#   "OK"               — enabled AND active (started); nothing to alert
+#   "NOT_ENABLED"      — is-enabled != "enabled" (mode A)
+#   "ENABLED_INACTIVE" — enabled but is-active != "active" (mode B, the #806 bug)
+# NB: a healthy enabled `.timer` waiting for its next elapse reports is-active
+# == "active"; only a never-started (or crashed) timer reports "inactive". So
+# the is-active check is the precise "was it ever started?" assertion.
+# KEEP THE TOKEN CONTRACT IN SYNC with scripts/__tests__/live_trading_check_timer_health.test.sh
+# (that harness extracts + sources THIS function and drives it with fixtures).
+classify_timer_health() {
+    local enabled="${1:-missing}" active="${2:-inactive}"
+    if [[ "$enabled" != "enabled" ]]; then
+        echo "NOT_ENABLED"
+    elif [[ "$active" != "active" ]]; then
+        echo "ENABLED_INACTIVE"
+    else
+        echo "OK"
+    fi
+}
+
+TIMER_NOTENABLED_DETAIL=""
+TIMER_NOTENABLED_BAD=0
+TIMER_DEAD_DETAIL=""
+TIMER_DEAD_BAD=0
 CRITICAL_TIMERS=(
     "ralph-daily-ibkr-backfill.timer"
     "ralph-sunday-ibkr-backfill.timer"
     "ralph-live-eval.timer"
     "ralph-winner-reeval.timer"
+    "ralph-nt-reconciler.timer"
+    "ralph-fill-parity-check.timer"
 )
 for T in "${CRITICAL_TIMERS[@]}"; do
     # user_systemctl wraps the cron/sudo XDG_RUNTIME_DIR dance from Section 0.
-    # is-enabled returns:
-    #   "enabled"        — fine
-    #   "disabled"       — operator-disabled, surface as alert
-    #   "static"         — not relevant for our timers (they all have [Install])
-    #   "" / non-zero    — unit file missing entirely, surface as alert
-    T_STATE=$(user_systemctl is-enabled "$T" 2>/dev/null || echo "missing")
-    T_STATE="${T_STATE:-missing}"
-    if [[ "$T_STATE" != "enabled" ]]; then
-        TIMER_HEALTH_DETAIL="${TIMER_HEALTH_DETAIL}  ${T}: ${T_STATE}\n"
-        TIMER_HEALTH_BAD=$((TIMER_HEALTH_BAD + 1))
-    fi
+    # is-enabled returns: "enabled" (fine) / "disabled" / "static" / "" (missing).
+    # is-active  returns: "active" (started, incl. a timer waiting to elapse) /
+    #                     "inactive" (never started — the #806 bug) / "failed".
+    T_ENABLED=$(user_systemctl is-enabled "$T" 2>/dev/null || echo "missing")
+    T_ENABLED="${T_ENABLED:-missing}"
+    T_ACTIVE=$(user_systemctl is-active "$T" 2>/dev/null || echo "inactive")
+    T_ACTIVE="${T_ACTIVE:-inactive}"
+    case "$(classify_timer_health "$T_ENABLED" "$T_ACTIVE")" in
+        NOT_ENABLED)
+            TIMER_NOTENABLED_DETAIL="${TIMER_NOTENABLED_DETAIL}  ${T}: ${T_ENABLED}\n"
+            TIMER_NOTENABLED_BAD=$((TIMER_NOTENABLED_BAD + 1))
+            ;;
+        ENABLED_INACTIVE)
+            TIMER_DEAD_DETAIL="${TIMER_DEAD_DETAIL}  ${T}: enabled but ${T_ACTIVE} (never started — fires nothing)\n"
+            TIMER_DEAD_BAD=$((TIMER_DEAD_BAD + 1))
+            ;;
+    esac
 done
 
-if [[ "$TIMER_HEALTH_BAD" -gt 0 ]]; then
-    ALERTS="${ALERTS}Critical user-systemd timers not enabled (${TIMER_HEALTH_BAD}):\n${TIMER_HEALTH_DETAIL}Fix: ssh dora; systemctl --user enable --now <timer-name>\n"
+if [[ "$TIMER_NOTENABLED_BAD" -gt 0 ]]; then
+    ALERTS="${ALERTS}Critical user-systemd timers not enabled (${TIMER_NOTENABLED_BAD}):\n${TIMER_NOTENABLED_DETAIL}Fix: ssh <executor-host>; systemctl --user enable --now <timer-name>\n"
+    ALL_OK=false
+fi
+
+if [[ "$TIMER_DEAD_BAD" -gt 0 ]]; then
+    ALERTS="${ALERTS}CRITICAL: user-systemd timers ENABLED BUT INACTIVE — enabled at boot yet never started, functionally dead (${TIMER_DEAD_BAD}):\n${TIMER_DEAD_DETAIL}Fix: ssh <executor-host>; systemctl --user start <timer-name>\n"
     ALL_OK=false
 fi
 
