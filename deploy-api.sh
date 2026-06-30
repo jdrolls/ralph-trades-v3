@@ -28,7 +28,7 @@ sleep 2
 # Verify
 if lsof -i :4000 > /dev/null 2>&1; then
     echo "✓ API deployed successfully on port 4000"
-    echo "  URL: http://69.30.247.103:4000"
+    echo "  URL: http://localhost:4000 (public via https://ralph.rhds.dev/api)"
     echo ""
     echo "Quick health check:"
     curl -s http://localhost:4000/api/stats | head -1
