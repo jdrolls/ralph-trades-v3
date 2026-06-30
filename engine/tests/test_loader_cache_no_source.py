@@ -102,3 +102,26 @@ def test_nonexistent_nt_dir_returns_empty(tmp_path):
     """Missing nt_exports dir -> empty (unchanged early return)."""
     ldr = _loader_with_nt_dir(tmp_path / "missing")
     assert ldr._load_from_nt_exports("MCL").empty
+
+
+def test_txt_source_present_uses_fresh_cache_fast_path(tmp_path):
+    """Regression for the moved-up cache_dir/cache_path assignments (#813): when a
+    .txt source file IS present and the cache parquet is FRESHER than it, the existing
+    fast cache-hit path still fires and returns the cached frame — i.e. the `matches`
+    non-empty branch is unchanged by this fix."""
+    import os
+
+    nt = tmp_path / "nt_exports"
+    nt.mkdir()
+    # A .txt source so `matches` is non-empty (content irrelevant on the fast path).
+    txt = nt / "MCL_06-26_1min.txt"
+    txt.write_text("20260630 133000;1.0;1.0;1.0;59.7;10\n")
+    _write_cache_parquet(nt, "MCL", rows=5)
+    cache_path = nt / "cache" / "MCL_stitched.parquet"
+    # Cache strictly newer than the source -> freshness check takes the fast cache hit.
+    os.utime(txt, (1_000_000, 1_000_000))
+    os.utime(cache_path, (2_000_000, 2_000_000))
+    ldr = _loader_with_nt_dir(nt)
+    out = ldr._load_from_nt_exports("MCL")
+    assert not out.empty
+    assert len(out) == 5  # the 5-row cached frame, NOT a stitch of the 1-row txt
