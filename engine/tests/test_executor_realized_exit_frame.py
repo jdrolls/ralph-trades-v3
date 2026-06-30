@@ -211,6 +211,147 @@ def test_close_position_books_real_frame_realized_pnl_for_gold():
     assert abs(params["rpnl"] - (-2340.0)) > 1.0
 
 
+# ---------------------------------------------------------------------------
+# #814 — entry-leg realized-frame fix: re-resolve the ENTRY against the real
+# broker fill at close when the EXIT is a real broker fill (sibling of #473).
+# ---------------------------------------------------------------------------
+
+def _si_strategy(sl_ticks=63):
+    """SI (silver) seat 348 on SimCT-Bulenox-3 — the materialized #814 case."""
+    return SimpleNamespace(
+        id=348,
+        broker_account_name="SimCT-Bulenox-3",
+        live_instrument_id="SI.v.0",
+        instrument_id="SI.v.0",
+        parameters={"sl_ticks": sl_ticks, "tp_ticks": 0},
+        tick_size=0.005,
+        point_value=5000.0,
+        daily_pnl=0.0,
+        total_pnl=0.0,
+    )
+
+
+def _close_db_for(pos):
+    db = MagicMock()
+    db.execute.return_value.fetchone.return_value = pos
+    db.execute.return_value.rowcount = 1
+    cm = MagicMock()
+    cm.__enter__.return_value = db
+    cm.__exit__.return_value = False
+    return cm, db
+
+
+def _update_params(db):
+    update_calls = [
+        c for c in db.execute.call_args_list
+        if "rpnl" in (c.args[1] if len(c.args) > 1 else {})
+    ]
+    assert update_calls, "expected an UPDATE live_positions call with rpnl params"
+    return update_calls[-1].args[1]
+
+
+def test_close_reresolves_entry_to_broker_fill_when_exit_broker():
+    """The materialized #814 case: SI seat 348, booked CT entry 59.75, real broker
+    entry fill 59.715, real broker exit 59.67, qty=2, point_value=5000.
+    realized = (59.67 - 59.715) * 2 * 5000 = -$450 (NOT the -$800 the CT entry gave).
+    0.035 gap < band (2*63*0.005 = 0.63) -> entry still re-resolved, NO audit row."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=63)
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715) as lk, \
+         patch.object(ex, "_record_rejection_event") as rec, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)  # passed mark irrelevant — exit is patched
+    params = _update_params(db)
+    assert abs(params["rpnl"] - (-450.0)) < 1e-6   # both legs in the real frame
+    assert abs(params["rpnl"] - (-800.0)) > 1.0    # NOT the CT-frame phantom
+    assert abs(strat.total_pnl - (-450.0)) < 1e-6
+    lk.assert_called_once()
+    # qty=+2 -> entry action "Buy"; SI base symbol derived from "SI.v.0".
+    assert lk.call_args.args[2] == "Buy"
+    assert lk.call_args.args[1] == "SI"
+    rec.assert_not_called()                         # within band -> no audit noise
+
+
+def test_close_entry_divergence_beyond_band_is_audited():
+    """A booked-vs-broker entry gap beyond the band (tight sl_ticks) writes the
+    observe-only divergence audit row, but STILL books the real broker entry."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=2)  # band = 2*2*0.005 = 0.02 < the 0.035 gap
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715), \
+         patch.object(ex, "_record_rejection_event") as rec, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    params = _update_params(db)
+    assert abs(params["rpnl"] - (-450.0)) < 1e-6
+    rec.assert_called_once()
+    assert rec.call_args.kwargs["event_type"] == "entry_fill_booked_broker_divergence"
+    assert rec.call_args.kwargs["action_taken"] == "booked_broker_entry_price_realized"
+
+
+def test_close_keeps_booked_entry_when_no_broker_entry_fill():
+    """Fail-safe: no matching broker entry fill (0.0) -> keep avg_entry_price.
+    realized = (59.67 - 59.75) * 2 * 5000 = -$800 — unchanged legacy behaviour for a
+    seat with no nt_executions entry row (never blocks/alters a non-CT close)."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=63)
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=0.0), \
+         patch.object(ex, "_record_rejection_event") as rec, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    params = _update_params(db)
+    assert abs(params["rpnl"] - (-800.0)) < 1e-6
+    rec.assert_not_called()
+
+
+def test_close_does_not_reresolve_entry_when_exit_not_broker():
+    """Gating: when the exit is NOT a real broker fill (.v.0+basis 'passed' path),
+    the entry is NOT re-resolved (avoids a frame mix) — _lookup_broker_entry_fill_price
+    is never called and the booked avg_entry_price stands."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=63)
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.71, "passed")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price") as lk, \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    lk.assert_not_called()
+    params = _update_params(db)
+    # entry stays 59.75: (59.71 - 59.75) * 2 * 5000 = -$400.
+    assert abs(params["rpnl"] - (-400.0)) < 1e-6
+
+
+def test_close_entry_reresolve_fail_safe_on_lookup_error():
+    """The entry re-resolution must NEVER raise into the close path: a lookup error
+    keeps the booked avg_entry_price and the close still completes."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=63)
+    pos = SimpleNamespace(id=6819, quantity=2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.67, "broker")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price", side_effect=RuntimeError("db down")), \
+         patch.object(ex, "_record_rejection_event"), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    params = _update_params(db)
+    # Fail-safe keeps avg_entry_price 59.75 -> -$800, close still booked.
+    assert abs(params["rpnl"] - (-800.0)) < 1e-6
+
+
 def test_close_position_no_open_position_is_noop():
     ex = _executor()
     strat = _gold_strategy()

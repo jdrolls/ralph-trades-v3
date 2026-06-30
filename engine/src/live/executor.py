@@ -9074,6 +9074,72 @@ class StrategyExecutor:
             entry_price=entry_price,
         )
 
+        # #814: entry-leg sibling of #473. The entry was booked at entry time (#461,
+        # _resolve_entry_fill_price) from the CrossTrade price when the async
+        # NinjaTrader fill had not yet landed in nt_executions (classification
+        # matched_position_backfill) — and avg_entry_price is NEVER re-resolved
+        # afterwards. By close the real traded-contract entry fill IS matched to this
+        # position, so booking realized P&L against the stale CT-frame avg_entry_price
+        # mixed it with the #473 real broker EXIT fill (SI seat 348 on 2026-06-30:
+        # booked -$800 from CT entry 59.75 vs -$450 truth from broker entry 59.715).
+        #
+        # When the EXIT resolved to a real broker fill, re-resolve the ENTRY against
+        # the authoritative broker entry fill too, so realized P&L books BOTH legs in
+        # the same real (broker) frame. Gated to exit_source == "broker": that is the
+        # path where _frame_consistent_move bypasses the entry_v0_mark basis, so the
+        # stored avg_entry_price is NOT a basis anchor here and overriding it for the
+        # realized leg cannot introduce a frame mix (the .v.0+basis exit paths keep
+        # the stored entry untouched and frame-consistent). Reuses the #570-hardened
+        # _lookup_broker_entry_fill_price (order_id-anchored, quantity-weighted,
+        # ±120s). Fail-safe mirrors #473: once a real broker entry fill is found
+        # (> 0) it is ALWAYS booked (band only gates the divergence audit row); any
+        # error or no-fill keeps avg_entry_price — can only improve fidelity, never
+        # block a close. Does NOT mutate the stored avg_entry_price (the close UPDATE
+        # writes only realized_pnl/current_price), so historical basis is preserved.
+        entry_source = "booked"
+        if exit_source == "broker":
+            try:
+                _instr = strategy.live_instrument_id or strategy.instrument_id
+                _base = _instr.replace(".v.0", "").replace(" ", "").split(" ")[0]
+                _entry_action = "Buy" if quantity > 0 else "Sell"
+                broker_entry = self._lookup_broker_entry_fill_price(
+                    strategy.broker_account_name, _base, _entry_action,
+                    getattr(pos, "opened_at", None),
+                )
+                if broker_entry > 0:
+                    _sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
+                    _band = (
+                        2.0 * _sl_ticks * strategy.tick_size
+                        if _sl_ticks > 0 else 0.005 * broker_entry
+                    )
+                    if abs(broker_entry - entry_price) > _band:
+                        # WARNING mirrors #473's exit divergence line: the booked CT
+                        # entry materially diverged from the real fill, so the old
+                        # realized P&L was a frame-mix phantom. Logged + audited, not
+                        # paged (expected whenever the entry raced the async fill).
+                        log.warning(
+                            "entry_fill_booked_vs_broker_divergence: strategy_id=%d instrument=%s "
+                            "booked=%.4f broker=%.4f band=%.4f — re-resolving realized entry to real "
+                            "traded-contract fill (#814)",
+                            strategy.id, _instr, entry_price, broker_entry, _band,
+                        )
+                        self._record_rejection_event(
+                            event_type="entry_fill_booked_broker_divergence",
+                            strategy_id=strategy.id,
+                            sim_account=strategy.broker_account_name,
+                            instrument=_instr,
+                            reason=f"booked={entry_price:.4f} broker={broker_entry:.4f} band={_band:.4f}",
+                            action_taken="booked_broker_entry_price_realized",
+                        )
+                    entry_price = broker_entry
+                    entry_source = "broker"
+            except Exception as e:  # noqa: BLE001 — entry re-resolution must never break the close
+                log.warning(
+                    "entry_fill_resolve_error: strategy_id=%d error=%s — keeping booked "
+                    "avg_entry_price (#814)",
+                    strategy.id, str(e), exc_info=True,
+                )
+
         # #577: observe-only fabricated-flat diagnostic. If the exit price came from a
         # non-fill source ("passed") AND it landed ~equal to the entry (within half a
         # tick) on a non-zero-qty close, the real exit fill was very likely missing/late
@@ -9175,8 +9241,8 @@ class StrategyExecutor:
             self._save_strategy_state(strategy)
 
             log.info(
-                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f exit_source=%s",
-                strategy.id, entry_price, exit_price, realized_pnl, exit_source,
+                "position_closed: strategy_id=%d entry=%.2f exit=%.2f pnl=%.2f entry_source=%s exit_source=%s",
+                strategy.id, entry_price, exit_price, realized_pnl, entry_source, exit_source,
             )
 
         # #564: loud alarm + best-effort suspect MARK, AFTER the critical close
