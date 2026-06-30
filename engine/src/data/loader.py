@@ -500,13 +500,36 @@ class DataLoader:
         pattern = f"{symbol}_*_1min.txt"
         matches = list(self.nt_exports_dir.glob(pattern))
 
-        if not matches:
-            return pd.DataFrame()
-
-        # V3.8.2: Check parquet cache first
+        # V3.8.2: parquet cache path (also the IBKR-backfill output path).
         cache_dir = self.nt_exports_dir / "cache"
         cache_path = cache_dir / f"{symbol}_stitched.parquet"
 
+        # #813: No NinjaTrader .txt source files present (e.g. ralph-live post-#743,
+        # where the NT exports were Syncthing-only and are no longer in the code
+        # path). scripts/ibkr_backfill.py writes the stitched parquet DIRECTLY to
+        # cache/ — its own docstring calls it "the parquet cache used by the engine's
+        # DataLoader". With no source files there is nothing newer to invalidate the
+        # cache against, so load the backfill-produced cache parquet directly.
+        # Without this the freshly-filled cache is unreachable on ralph-live and
+        # rebacktest_winners.py fails data_not_found for every symbol (#813).
+        if not matches:
+            if cache_path.exists():
+                try:
+                    df = pd.read_parquet(cache_path)
+                    log.info(
+                        "parquet_cache_hit_no_source",
+                        symbol=symbol,
+                        rows=len(df),
+                        cache_file=cache_path.name,
+                    )
+                    return df
+                except Exception as e:
+                    log.warning(
+                        "parquet_cache_read_failed", symbol=symbol, error=str(e),
+                    )
+            return pd.DataFrame()
+
+        # V3.8.2: Check parquet cache first
         if cache_path.exists():
             try:
                 # Check if cache is fresh (newer than all source files)
