@@ -60,12 +60,14 @@ def _evaluate(row, threshold):
     """Classify a candidate position. PURE (no DB) — unit-testable.
 
     Returns (status, true_pnl, diff) where status is one of:
-      'divergent'       — |true - stored| > threshold and safe to correct
-      'ok'              — within threshold
-      'skip_no_fills'   — entry and/or exit leg not matched to this position yet
-      'skip_sanity'     — stored prices + point_value do NOT reproduce stored_pnl
-                          (cannot trust the point_value) — DEFER
-      'skip_degenerate' — missing qty / point_value / stored_pnl, or qty 0
+      'divergent'        — |true - stored| > threshold and safe to correct
+      'ok'               — within threshold
+      'skip_no_fills'    — entry and/or exit leg not matched to this position yet
+      'skip_qty_mismatch'— matched-fill quantities don't sum to the position's contract
+                           count on each leg (partial / over-matched linkage) — DEFER
+      'skip_sanity'      — stored prices + point_value do NOT reproduce stored_pnl
+                           (cannot trust the point_value) — DEFER
+      'skip_degenerate'  — missing qty / point_value / stored_pnl, or qty 0
     """
     qty = _row_get(row, "quantity")
     pv = _row_get(row, "point_value")
@@ -74,6 +76,8 @@ def _evaluate(row, threshold):
     stored_exit = _row_get(row, "stored_exit")
     real_entry = _row_get(row, "real_entry")
     real_exit = _row_get(row, "real_exit")
+    entry_qty = _row_get(row, "real_entry_qty")
+    exit_qty = _row_get(row, "real_exit_qty")
 
     if qty in (None, 0) or pv in (None, 0) or stored_pnl is None:
         return ("skip_degenerate", None, None)
@@ -86,6 +90,17 @@ def _evaluate(row, threshold):
 
     qty = float(qty)
     pv = float(pv)
+    abs_qty = abs(qty)
+
+    # Quantity-attribution guard (PR #817 Forge HIGH): the matched fills on EACH leg
+    # must sum to exactly the position's contract count. Otherwise a partial /
+    # over-matched linkage yields a weighted price over the WRONG contract count that we
+    # then multiply by the FULL position quantity — a wrong realized_pnl that would pass
+    # the price sanity gate. DEFER (never correct) on any per-leg quantity mismatch.
+    if (entry_qty is None or exit_qty is None
+            or abs(float(entry_qty)) != abs_qty or abs(float(exit_qty)) != abs_qty):
+        return ("skip_qty_mismatch", None, None)
+
     stored_pnl_r = round(float(stored_pnl), 2)
 
     # Sanity: the booked prices + this point_value must reproduce the booked
@@ -95,7 +110,13 @@ def _evaluate(row, threshold):
     if abs(stored_pnl_r - expected_stored) > SANITY_EPS_USD:
         return ("skip_sanity", None, None)
 
-    true_pnl = round((float(real_exit) - float(real_entry)) * qty * pv, 2)
+    # Round the matched-fill prices to the precision actually WRITTEN (run() writes
+    # round(real_*, 6)); computing true_pnl from the same rounded prices makes the
+    # corrected row self-consistent, so a re-run reproduces stored_pnl exactly and
+    # classifies 'ok' rather than skip_sanity (PR #817 Forge LOW — exact idempotency).
+    re_price = round(float(real_entry), 6)
+    rx_price = round(float(real_exit), 6)
+    true_pnl = round((rx_price - re_price) * qty * pv, 2)
     diff = round(true_pnl - stored_pnl_r, 2)
     if abs(diff) > threshold:
         return ("divergent", true_pnl, diff)
@@ -128,13 +149,23 @@ def _load_candidates(db, args):
                (SELECT SUM(price * quantity) / NULLIF(SUM(quantity), 0)
                   FROM nt_executions
                  WHERE matched_position_id = lp.id
-                   AND side = CASE WHEN lp.quantity > 0 THEN 'Long' ELSE 'Short' END
+                   AND LOWER(side) = CASE WHEN lp.quantity > 0 THEN 'long' ELSE 'short' END
                    AND price IS NOT NULL) AS real_entry,
+               (SELECT SUM(quantity)
+                  FROM nt_executions
+                 WHERE matched_position_id = lp.id
+                   AND LOWER(side) = CASE WHEN lp.quantity > 0 THEN 'long' ELSE 'short' END
+                   AND price IS NOT NULL) AS real_entry_qty,
                (SELECT SUM(price * quantity) / NULLIF(SUM(quantity), 0)
                   FROM nt_executions
                  WHERE matched_position_id = lp.id
-                   AND side = CASE WHEN lp.quantity > 0 THEN 'Short' ELSE 'Long' END
-                   AND price IS NOT NULL) AS real_exit
+                   AND LOWER(side) = CASE WHEN lp.quantity > 0 THEN 'short' ELSE 'long' END
+                   AND price IS NOT NULL) AS real_exit,
+               (SELECT SUM(quantity)
+                  FROM nt_executions
+                 WHERE matched_position_id = lp.id
+                   AND LOWER(side) = CASE WHEN lp.quantity > 0 THEN 'short' ELSE 'long' END
+                   AND price IS NOT NULL) AS real_exit_qty
           FROM live_positions lp
           JOIN instruments i ON i.symbol = lp.contract_symbol
          WHERE {' AND '.join(where)}
@@ -174,8 +205,8 @@ def run(db, args):
 
     rows = _load_candidates(db, args)
     counts = {
-        "examined": 0, "divergent": 0, "corrected": 0,
-        "ok": 0, "skip_no_fills": 0, "skip_sanity": 0, "skip_degenerate": 0,
+        "examined": 0, "divergent": 0, "corrected": 0, "ok": 0,
+        "skip_no_fills": 0, "skip_qty_mismatch": 0, "skip_sanity": 0, "skip_degenerate": 0,
     }
     for row in rows:
         counts["examined"] += 1
