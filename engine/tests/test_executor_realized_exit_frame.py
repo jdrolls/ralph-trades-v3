@@ -276,6 +276,28 @@ def test_close_reresolves_entry_to_broker_fill_when_exit_broker():
     rec.assert_not_called()                         # within band -> no audit noise
 
 
+def test_close_reresolves_entry_to_broker_fill_for_short_position():
+    """SHORT seat (qty=-2 -> entry action 'Sell'): the broker-entry override fires
+    and the signed realized P&L is computed in the real frame. booked entry 59.75,
+    broker entry 59.715, broker exit 59.79 ->
+    (59.79 - 59.715) * -2 * 5000 = -$750 (NOT the -$400 the CT entry 59.75 gave)."""
+    ex = _executor()
+    strat = _si_strategy(sl_ticks=63)
+    pos = SimpleNamespace(id=6820, quantity=-2, avg_entry_price=59.75, opened_at=None)
+    cm, db = _close_db_for(pos)
+    with patch("src.live.executor.get_db", return_value=cm), \
+         patch.object(ex, "_resolve_exit_fill_price", return_value=(59.79, "broker")), \
+         patch.object(ex, "_lookup_broker_entry_fill_price", return_value=59.715) as lk, \
+         patch.object(ex, "_record_rejection_event"), \
+         patch.object(ex, "_save_strategy_state"):
+        ex._close_position(strat, 99.99)
+    params = _update_params(db)
+    assert abs(params["rpnl"] - (-750.0)) < 1e-6   # real-frame, signed for short
+    assert abs(params["rpnl"] - (-400.0)) > 1.0    # NOT the CT-frame number
+    assert abs(strat.total_pnl - (-750.0)) < 1e-6
+    assert lk.call_args.args[2] == "Sell"          # qty<0 -> Sell entry side
+
+
 def test_close_entry_divergence_beyond_band_is_audited():
     """A booked-vs-broker entry gap beyond the band (tight sl_ticks) writes the
     observe-only divergence audit row, but STILL books the real broker entry."""
