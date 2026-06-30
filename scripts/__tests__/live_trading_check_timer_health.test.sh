@@ -6,11 +6,13 @@
 # migration, so fills round-tripped into nt_executions but never reconciled).
 #
 # Unlike the older gate harnesses that COPY a snippet, this test EXTRACTS the real
-# classify_timer_health() function from live-trading-check.sh and sources it, so it
-# exercises the production logic itself — it cannot silently drift from the script.
-# It also drives the full per-timer loop with a stubbed user_systemctl to prove the
-# two distinct alert classes (NOT_ENABLED vs ENABLED_INACTIVE) render with the right
-# remedy verbs (`enable --now` vs `start`).
+# classify_timer_health() AND render_timer_health_alerts() functions from
+# live-trading-check.sh and sources them, so the verdict logic AND the operator-
+# facing alert strings (remedy verbs `enable --now` vs `start`, the "ENABLED BUT
+# INACTIVE" label, the "functionally dead (N)" count) are the production strings —
+# a wording change in the script breaks these tests instead of drifting uncaught.
+# The per-timer loop tally is reproduced in-test (simple integer counting) but the
+# string rendering it feeds is the sourced production function.
 #
 # Run: bash scripts/__tests__/live_trading_check_timer_health.test.sh
 # Exit 0 on pass, 1 on any assertion failure.
@@ -63,6 +65,17 @@ fi
 eval "$FN_SRC"
 if ! declare -F classify_timer_health >/dev/null; then
     echo "FATAL: extracted classify_timer_health did not define the function"
+    exit 1
+fi
+
+RENDER_SRC="$(awk '/^render_timer_health_alerts\(\) \{/{c=1} c{print} /^\}/{if(c){c=0; exit}}' "$TARGET")"
+if [[ -z "$RENDER_SRC" ]]; then
+    echo "FATAL: render_timer_health_alerts() not found in $TARGET — function renamed/removed?"
+    exit 1
+fi
+eval "$RENDER_SRC"
+if ! declare -F render_timer_health_alerts >/dev/null; then
+    echo "FATAL: extracted render_timer_health_alerts did not define the function"
     exit 1
 fi
 
@@ -125,18 +138,15 @@ run_loop() {
                 TIMER_NOTENABLED_DETAIL="${TIMER_NOTENABLED_DETAIL}  ${T}: ${T_ENABLED}\n"
                 TIMER_NOTENABLED_BAD=$((TIMER_NOTENABLED_BAD + 1)) ;;
             ENABLED_INACTIVE)
-                TIMER_DEAD_DETAIL="${TIMER_DEAD_DETAIL}  ${T}: enabled but ${T_ACTIVE} (never started — fires nothing)\n"
+                TIMER_DEAD_DETAIL="${TIMER_DEAD_DETAIL}  ${T}: enabled but ${T_ACTIVE} (never started or crashed — fires nothing)\n"
                 TIMER_DEAD_BAD=$((TIMER_DEAD_BAD + 1)) ;;
         esac
     done
-    if [[ "$TIMER_NOTENABLED_BAD" -gt 0 ]]; then
-        ALERTS="${ALERTS}Critical user-systemd timers not enabled (${TIMER_NOTENABLED_BAD}):\n${TIMER_NOTENABLED_DETAIL}Fix: ssh <executor-host>; systemctl --user enable --now <timer-name>\n"
-        ALL_OK=false
-    fi
-    if [[ "$TIMER_DEAD_BAD" -gt 0 ]]; then
-        ALERTS="${ALERTS}CRITICAL: user-systemd timers ENABLED BUT INACTIVE — enabled at boot yet never started, functionally dead (${TIMER_DEAD_BAD}):\n${TIMER_DEAD_DETAIL}Fix: ssh <executor-host>; systemctl --user start <timer-name>\n"
-        ALL_OK=false
-    fi
+    # Render via the SOURCED production function — the alert strings under test
+    # are the script's own, not a copy.
+    local FRAG
+    FRAG="$(render_timer_health_alerts "$TIMER_NOTENABLED_BAD" "$TIMER_NOTENABLED_DETAIL" "$TIMER_DEAD_BAD" "$TIMER_DEAD_DETAIL")"
+    if [[ -n "$FRAG" ]]; then ALERTS="${ALERTS}${FRAG}"; ALL_OK=false; fi
     printf '%s\n---ALLOK=%s\n' "$ALERTS" "$ALL_OK"
 }
 
@@ -179,6 +189,21 @@ OUT="$(run_loop)"
 assert_contains     "names the disabled timer"          "ralph-winner-reeval.timer: disabled" "$OUT"
 assert_contains     "not-enabled remedy is enable --now" "systemctl --user enable --now"      "$OUT"
 assert_not_contains "no spurious enabled-inactive alert" "ENABLED BUT INACTIVE"               "$OUT"
+
+# ---------------------------------------------------------------------------
+# Test 5 — direct assertions on the SOURCED render_timer_health_alerts(): pins the
+# production remedy verbs + labels so a wording change in the script breaks here.
+# ---------------------------------------------------------------------------
+printf '\nTest 5 — sourced renderer pins production alert wording\n'
+DEAD_OUT="$(render_timer_health_alerts 0 "" 2 "  ralph-nt-reconciler.timer: enabled but inactive\n")"
+assert_contains "dead-class label is production string"   "ENABLED BUT INACTIVE"               "$DEAD_OUT"
+assert_contains "dead-class remedy verb is 'start'"        "systemctl --user start <timer-name>" "$DEAD_OUT"
+assert_contains "dead-class count interpolates"            "functionally dead (2)"               "$DEAD_OUT"
+NE_OUT="$(render_timer_health_alerts 1 "  ralph-live-eval.timer: disabled\n" 0 "")"
+assert_contains "not-enabled remedy verb is 'enable --now'" "systemctl --user enable --now"      "$NE_OUT"
+assert_not_contains "not-enabled frag has no start remedy"  "user start"                          "$NE_OUT"
+EMPTY_OUT="$(render_timer_health_alerts 0 "" 0 "")"
+assert_eq "all-healthy renders empty fragment"             ""                                    "$EMPTY_OUT"
 
 # ---------------------------------------------------------------------------
 printf '\n=========================================\n'

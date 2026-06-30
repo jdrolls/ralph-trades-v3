@@ -1444,6 +1444,23 @@ classify_timer_health() {
     fi
 }
 
+# render_timer_health_alerts <notenabled_bad> <notenabled_detail> <dead_bad> <dead_detail>
+# Pure builder of the ALERTS fragment for both timer-health failure classes. The
+# remedy verbs (`enable --now` vs `start`) and the "ENABLED BUT INACTIVE" label
+# are the operator's entire action signal, so this is sourced+asserted by the
+# test harness — the verbs/labels cannot silently drift from what tests pin.
+render_timer_health_alerts() {
+    local notenabled_bad="${1:-0}" notenabled_detail="$2" dead_bad="${3:-0}" dead_detail="$4"
+    local out=""
+    if [[ "$notenabled_bad" -gt 0 ]]; then
+        out="${out}Critical user-systemd timers not enabled (${notenabled_bad}):\n${notenabled_detail}Fix: ssh <executor-host>; systemctl --user enable --now <timer-name>\n"
+    fi
+    if [[ "$dead_bad" -gt 0 ]]; then
+        out="${out}CRITICAL: user-systemd timers ENABLED BUT INACTIVE — enabled at boot yet never started, functionally dead (${dead_bad}):\n${dead_detail}Fix: ssh <executor-host>; systemctl --user start <timer-name>\n"
+    fi
+    printf '%s' "$out"
+}
+
 TIMER_NOTENABLED_DETAIL=""
 TIMER_NOTENABLED_BAD=0
 TIMER_DEAD_DETAIL=""
@@ -1465,25 +1482,29 @@ for T in "${CRITICAL_TIMERS[@]}"; do
     T_ENABLED="${T_ENABLED:-missing}"
     T_ACTIVE=$(user_systemctl is-active "$T" 2>/dev/null || echo "inactive")
     T_ACTIVE="${T_ACTIVE:-inactive}"
+    if [[ "$(classify_timer_health "$T_ENABLED" "$T_ACTIVE")" == "ENABLED_INACTIVE" ]]; then
+        # Confirm re-query before alerting: is-enabled answers from the on-disk
+        # symlink, but is-active needs a live user-manager/dbus query — a momentary
+        # hiccup can read a HEALTHY timer as inactive. One confirm cuts the
+        # transient false-CRITICAL without masking a genuinely dead timer.
+        T_ACTIVE=$(user_systemctl is-active "$T" 2>/dev/null || echo "inactive")
+        T_ACTIVE="${T_ACTIVE:-inactive}"
+    fi
     case "$(classify_timer_health "$T_ENABLED" "$T_ACTIVE")" in
         NOT_ENABLED)
             TIMER_NOTENABLED_DETAIL="${TIMER_NOTENABLED_DETAIL}  ${T}: ${T_ENABLED}\n"
             TIMER_NOTENABLED_BAD=$((TIMER_NOTENABLED_BAD + 1))
             ;;
         ENABLED_INACTIVE)
-            TIMER_DEAD_DETAIL="${TIMER_DEAD_DETAIL}  ${T}: enabled but ${T_ACTIVE} (never started — fires nothing)\n"
+            TIMER_DEAD_DETAIL="${TIMER_DEAD_DETAIL}  ${T}: enabled but ${T_ACTIVE} (never started or crashed — fires nothing)\n"
             TIMER_DEAD_BAD=$((TIMER_DEAD_BAD + 1))
             ;;
     esac
 done
 
-if [[ "$TIMER_NOTENABLED_BAD" -gt 0 ]]; then
-    ALERTS="${ALERTS}Critical user-systemd timers not enabled (${TIMER_NOTENABLED_BAD}):\n${TIMER_NOTENABLED_DETAIL}Fix: ssh <executor-host>; systemctl --user enable --now <timer-name>\n"
-    ALL_OK=false
-fi
-
-if [[ "$TIMER_DEAD_BAD" -gt 0 ]]; then
-    ALERTS="${ALERTS}CRITICAL: user-systemd timers ENABLED BUT INACTIVE — enabled at boot yet never started, functionally dead (${TIMER_DEAD_BAD}):\n${TIMER_DEAD_DETAIL}Fix: ssh <executor-host>; systemctl --user start <timer-name>\n"
+TIMER_ALERTS_FRAGMENT="$(render_timer_health_alerts "$TIMER_NOTENABLED_BAD" "$TIMER_NOTENABLED_DETAIL" "$TIMER_DEAD_BAD" "$TIMER_DEAD_DETAIL")"
+if [[ -n "$TIMER_ALERTS_FRAGMENT" ]]; then
+    ALERTS="${ALERTS}${TIMER_ALERTS_FRAGMENT}"
     ALL_OK=false
 fi
 
