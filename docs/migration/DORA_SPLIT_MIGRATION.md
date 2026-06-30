@@ -226,10 +226,28 @@ NinjaTrader 8, NT Copier, CrossTrade routing, the `CopyDailyNTGridCsv` task. **O
 - [ ] Repoint the `cloudflared` tunnel (`ralph.rhds.dev`) config to ralph-live; start it.
 - [ ] **Cutover:** `ssh dora 'sudo systemctl stop ralph-live'` → `ssh ralph-live 'sudo systemctl start ralph-live'`. (Brief gap is safe at flat book.)
 - [ ] Start the rest of the ralph-live units (webhook, reconciler, threshold-monitor, balance, parity, canary, stats-refresh, api, dashboard, backfill).
+  - [ ] **Use `enable --now`, never bare `enable`, for every interval `--user` timer** (issue #806). `enable` alone wires the boot symlink but does NOT start the timer — it stays `enabled` yet `inactive` (fires nothing) until the next reboot. `enable --now` enables AND starts in one step. This is exactly how `ralph-nt-reconciler.timer` went dead after the #805 cutover: fills round-tripped into `nt_executions` but never reconciled. Concretely, for **each** interval timer (esp. `ralph-nt-reconciler.timer` and `ralph-fill-parity-check.timer`):
+    ```bash
+    ssh ralph-live 'systemctl --user enable --now ralph-nt-reconciler.timer ralph-fill-parity-check.timer \
+                       ralph-eval-threshold-monitor.timer ralph-prop-farm-balance.timer \
+                       ralph-canary-live-strategies.timer ralph-stats-refresh.timer \
+                       ralph-daily-ibkr-backfill.timer'
+    ```
+  - [ ] **Post-step assertion — every started timer is actually `active`** (issue #806). Bare `is-enabled` would pass a never-started timer; assert `is-active`:
+    ```bash
+    ssh ralph-live 'for t in ralph-nt-reconciler.timer ralph-fill-parity-check.timer \
+                            ralph-eval-threshold-monitor.timer ralph-prop-farm-balance.timer \
+                            ralph-canary-live-strategies.timer ralph-stats-refresh.timer \
+                            ralph-daily-ibkr-backfill.timer; do
+        printf "%-40s %s\n" "$t" "$(systemctl --user is-active "$t")"
+      done'
+    # EVERY line must read `active`. Any `inactive` → `systemctl --user start <timer>` and re-check.
+    ```
 
 **Gate 2 (run `/PreMarketCheck` equivalents):**
 - [ ] Executor log shows clean startup: IBKR connected, contracts qualified, strategies + follower accounts loaded, `NRestarts=0`.
 - [ ] Fire a **test fill** (or wait for the first live signal) → confirm it lands in `nt_executions` via `ralph-nt-webhook` on ralph-live.
+- [ ] **Reconciler/parity timers are `active` AND reconciling** (issue #806): `systemctl --user is-active ralph-nt-reconciler.timer ralph-fill-parity-check.timer` both `active`; the test fill's `nt_executions` row gets `classification`/`matched_position_id`/`reconciled_at` populated within ~2 reconciler cycles (≤2 min). An `enabled & inactive` timer is functionally dead — `live-trading-check.sh` Section 9b now flags this as a distinct CRITICAL, but assert it here too at bring-up.
 - [ ] `ralph.rhds.dev` dashboard renders live (Interceptor verify).
 - [ ] Heartbeat watchdog green; canary running.
 
