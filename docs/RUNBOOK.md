@@ -9,7 +9,7 @@ This runbook documents operational procedures for Ralph Trades V3. Use this as t
 
 | Action | Command |
 |--------|---------|
-| SSH to VPS | `ssh dora` |
+| SSH to VPS | `ssh ralph-live` (money path) · `ssh ralph-discovery` (engine) |
 | Check if running | `ps aux \| grep coordinator \| grep -v grep` |
 | **Health Check** | See "Health Check" below |
 | Start engine | `systemctl --user start ralph-engine` |
@@ -38,16 +38,16 @@ Before investigating any performance issue, verify system health:
 ```bash
 # Check process count (should be 13: 1 coordinator + 5 eval + 7 PA)
 # V5.1.3: Worker count is dynamic (memory-aware scaling may adjust)
-ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+ssh ralph-discovery "ps aux | grep coordinator | grep -v grep | wc -l"
 
 # Check cgroup memory (should be < 24 GB budget)
-ssh dora "awk '{printf \"%.1f GB\n\", \$1/1024/1024/1024}' /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.current"
+ssh ralph-discovery "awk '{printf \"%.1f GB\n\", \$1/1024/1024/1024}' /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/ralph-engine.service/memory.current"
 
 # Check recent throughput (should be ~150-250 runs/hour with 12 workers)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) as runs FROM runs WHERE run_timestamp > NOW() - INTERVAL '3 hours' GROUP BY hour ORDER BY hour DESC;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) as runs FROM runs WHERE run_timestamp > NOW() - INTERVAL '3 hours' GROUP BY hour ORDER BY hour DESC;\""
 
 # Check API is responding
-ssh dora "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_today}'"
+ssh ralph-live "curl -s http://localhost:4000/api/stats | jq '{total_runs, runs_today}'"
 ```
 
 **If process count varies:** V5.1.3 memory-aware scaling adjusts worker count automatically. Check `memory_pressure` or `memory_headroom` log entries in `engine.log`.
@@ -60,13 +60,13 @@ Use separate SSH commands — chaining with `&&` fails because `systemctl stop` 
 
 ```bash
 # Step 1: Stop (may take 60-90s, systemd handles SIGKILL on timeout)
-ssh dora "systemctl --user stop ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine"
 
 # Step 2: Start
-ssh dora "systemctl --user start ralph-engine"
+ssh ralph-discovery "systemctl --user start ralph-engine"
 
 # Step 3: Verify (wait for workers to fork)
-sleep 10 && ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+sleep 10 && ssh ralph-discovery "ps aux | grep coordinator | grep -v grep | wc -l"
 # Expect: 17 (1 coordinator + 16 workers)
 ```
 
@@ -78,23 +78,23 @@ After any restart, verify these items:
 
 ```bash
 # 1. Check processes running (should see coordinator + workers)
-ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+ssh ralph-discovery "ps aux | grep coordinator | grep -v grep | wc -l"
 # Expected: 17 (1 coordinator + 16 workers)
 
 # 2. Check strategy count loaded
-ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep loaded_strategy_types"
+ssh ralph-discovery "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep loaded_strategy_types"
 # Expected: loaded_strategy_types count=15 (or current count)
 
 # 3. Check runs are executing
-ssh dora "tail -20 ~/live/ralph-trades-v3/engine/engine.log | grep run_started"
+ssh ralph-discovery "tail -20 ~/live/ralph-trades-v3/engine/engine.log | grep run_started"
 # Expected: Recent run_started entries
 
 # 4. Check for errors
-ssh dora "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep -i error"
+ssh ralph-discovery "tail -50 ~/live/ralph-trades-v3/engine/engine.log | grep -i error"
 # Expected: No critical errors
 
 # 5. Check for duplicate services (CRITICAL - prevents zombie issue)
-ssh dora "sudo systemctl status ralph-engine 2>/dev/null | head -3 || echo 'System service not found (good)'"
+ssh ralph-discovery "sudo systemctl status ralph-engine 2>/dev/null | head -3 || echo 'System service not found (good)'"
 # Expected: "System service not found" OR "inactive (dead)"
 ```
 
@@ -104,14 +104,14 @@ ssh dora "sudo systemctl status ralph-engine 2>/dev/null | head -3 || echo 'Syst
 
 **User-level Systemd (Standard Method)**
 ```bash
-ssh dora "systemctl --user restart ralph-engine"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
 ```
 
 **Manual Fallback (if systemd fails)**
 ```bash
 # Kill stray coordinators first, then let systemd start cleanly
-ssh dora 'pkill -u administrator -f "src.coordinator"; true'
-ssh dora 'systemctl --user start ralph-engine'
+ssh ralph-discovery 'pkill -u root -f "src.coordinator"; true'
+ssh ralph-discovery 'systemctl --user start ralph-engine'
 ```
 
 > **⚠️ NEVER use `nohup` to start the engine manually** — processes started outside systemd escape
@@ -130,7 +130,7 @@ ssh dora 'systemctl --user start ralph-engine'
 ## Stopping Engine
 
 ```bash
-ssh dora "systemctl --user stop ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine"
 ```
 
 ---
@@ -139,16 +139,16 @@ ssh dora "systemctl --user stop ralph-engine"
 
 ```bash
 # Check if running
-ssh dora "systemctl --user status ralph-engine | head -10"
+ssh ralph-discovery "systemctl --user status ralph-engine | head -10"
 
 # Check logs (recent)
-ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | tail -30"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '5 minutes ago' | tail -30"
 
 # Check for errors
-ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'error\|exception' | head -10"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'error\|exception' | head -10"
 
 # Check run completion rate
-ssh dora "journalctl --user -u ralph-engine --since '1 minute ago' | grep 'run_completed' | wc -l"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '1 minute ago' | grep 'run_completed' | wc -l"
 ```
 
 ---
@@ -161,9 +161,11 @@ ssh dora "journalctl --user -u ralph-engine --since '1 minute ago' | grep 'run_c
 
 **Fix:**
 ```bash
-ssh dora "systemctl --user stop ralph-engine && \
-  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
-  systemctl --user start ralph-engine"
+# Cross-host: the engine runs on ralph-discovery, but the DB (and psql) live on ralph-live.
+# TRUNCATE on ralph-live directly (-h 127.0.0.1); stop/start the engine on ralph-discovery.
+ssh ralph-discovery "systemctl --user stop ralph-engine"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'TRUNCATE optimizer_state;'"
+ssh ralph-discovery "systemctl --user start ralph-engine"
 ```
 
 ### Bandit Weights Not Recording (0 rows)
@@ -249,10 +251,10 @@ After a restart, check if the new config is in use:
 
 ```bash
 # Check config value in Python
-ssh dora "cd ~/live/ralph-trades-v3/engine && .venv/bin/python3 -c 'from src.config import get_settings; s = get_settings(); print(f\"winner_min_profit_factor = {s.winner_min_profit_factor}\")'"
+ssh ralph-discovery "cd ~/live/ralph-trades-v3/engine && .venv/bin/python3 -c 'from src.config import get_settings; s = get_settings(); print(f\"winner_min_profit_factor = {s.winner_min_profit_factor}\")'"
 
 # Check failure reasons in recent runs (should NOT show old thresholds)
-ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT failure_reason, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '5 minutes' GROUP BY failure_reason LIMIT 10;\""
+ssh ralph-live "PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT failure_reason, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '5 minutes' GROUP BY failure_reason LIMIT 10;\""
 ```
 
 ### Common Mistake
@@ -280,13 +282,13 @@ When writing SQL migrations, use the **actual column names** from the schema:
 ### Run a Migration
 
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_XXX.sql"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_XXX.sql"
 ```
 
 ### Check Current Strategy Count
 
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'SELECT COUNT(*) FROM strategy_types WHERE active = true'"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'SELECT COUNT(*) FROM strategy_types WHERE active = true'"
 ```
 
 ---
@@ -373,7 +375,7 @@ After enabling refinement mode, verify workers are claiming unique winners:
 
 ```bash
 # Check in_progress count matches refinement workers
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status ORDER BY 1;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status ORDER BY 1;\""
 
 # Expected output in refinement mode (4 discovery + 12 refinement):
 #  completed   |   123
@@ -389,10 +391,10 @@ ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refin
 
 ```bash
 # Full refinement health check
-ssh dora "curl -s 'http://localhost:4000/api/refinement/stats' | jq ."
+ssh ralph-live "curl -s 'http://localhost:4000/api/refinement/stats' | jq ."
 
 # Check which winners are being refined
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name, strategy_type_id, instrument_id FROM winners WHERE refinement_status = 'in_progress';\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT name, strategy_type_id, instrument_id FROM winners WHERE refinement_status = 'in_progress';\""
 ```
 
 ---
@@ -415,7 +417,7 @@ V3.10 adds Numba indicator library, Apex early-exit, and prepares for data prelo
 **V3.10.2+ uses systemd.** Always use this procedure:
 
 ```bash
-ssh dora
+ssh ralph-discovery
 
 # 1. Stop the engine cleanly via systemd
 systemctl --user stop ralph-engine
@@ -465,7 +467,7 @@ V3.9 introduces Numba JIT compilation for 40x faster backtests. Special deployme
 ### First-Time V3.9 Deployment
 
 ```bash
-ssh dora
+ssh ralph-discovery
 cd ~/live/ralph-trades-v3
 
 # 1. Stop engine via systemd
@@ -562,7 +564,7 @@ echo '{"mode": "refinement", "discovery_workers": 4, "refinement_workers": 12}' 
 **Use systemd for production.** Manual nohup is deprecated.
 
 ```bash
-ssh dora
+ssh ralph-discovery
 
 # Standard start (16 workers)
 systemctl --user start ralph-engine
@@ -813,20 +815,20 @@ When you only have data for certain instruments, temporarily disable the others:
 
 ```bash
 # 1. Backup current active state
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 CREATE TABLE IF NOT EXISTS instruments_active_backup AS SELECT id, symbol, active FROM instruments;\""
 
 # 2. Deactivate all, then activate only the ones with data
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 UPDATE instruments SET active = FALSE;
 UPDATE instruments SET active = TRUE WHERE symbol IN ('NQ', 'MNQ', 'ES', 'MES', 'YM', 'MYM', 'RTY');\""
 
 # 3. Verify
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 SELECT id, symbol FROM instruments WHERE active = TRUE ORDER BY symbol;\""
 
 # 4. RESTART ENGINE (workers cache instruments at startup)
-ssh dora "systemctl --user restart ralph-engine"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
 ```
 
 ### Restore All Instruments
@@ -835,15 +837,15 @@ When you have data for all instruments again:
 
 ```bash
 # Option 1: Restore from backup table
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 UPDATE instruments i SET active = b.active FROM instruments_active_backup b WHERE i.id = b.id;\""
 
 # Option 2: Activate all
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 UPDATE instruments SET active = TRUE;\""
 
 # RESTART ENGINE
-ssh dora "systemctl --user restart ralph-engine"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
 ```
 
 **Current State (as of 2026-02-15):**
@@ -889,14 +891,14 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 **Deploy is git-only (issue #743).** Code reaches dora through a committed git ref — never rsync, never Syncthing. When deploying code changes:
 
 1. [ ] Land the change through the normal worktree → PR → merge flow (so it is on `origin/main`)
-2. [ ] Pull on dora: `ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"`
+2. [ ] Pull on each deploy target: `ssh ralph-live "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"` (money path) and, for engine changes, `ssh ralph-discovery "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"`
 3. [ ] If schema changes: run SQL migrations
 4. [ ] If schema changes: `TRUNCATE optimizer_state`
 5. [ ] If Python deps changed: `cd engine && source .venv/bin/activate && pip install -e ".[dev]"`
-6. [ ] **Rebuild & restart API**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"` (or `systemctl --user restart ralph-api`)
-7. [ ] **Rebuild & restart dashboard**: `ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"` (includes `bun run build`)
+6. [ ] **Rebuild & restart API**: `ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"` (or `systemctl --user restart ralph-api`)
+7. [ ] **Rebuild & restart dashboard**: `ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"` (includes `bun run build`)
 8. [ ] Restart engine if Python code changed: `systemctl --user restart ralph-engine`
-9. [ ] If live executor code changed: `ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'` (NOPASSWD works over SSH — use bare unit name, full path)
+9. [ ] If live executor code changed: `ssh ralph-live 'sudo -n /usr/bin/systemctl restart ralph-live'` (NOPASSWD works over SSH — use bare unit name, full path)
 10. [ ] Verify engine: `ps aux | grep coordinator | grep -v grep | wc -l` → expect 17
 11. [ ] Verify dashboard: visit ralph.rhds.dev and check version/features
 12. [ ] Verify API: `curl -s http://localhost:4000/api/stats | head`
@@ -906,7 +908,7 @@ PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "TRUNCATE optimizer_st
 - **`.env` is host-local and never propagated** — dora has its own production credentials (Tradovate API keys, etc.). `.env` is gitignored, so a `git pull` never touches it.
 - `bun` is NOT in PATH for non-interactive SSH — use `export PATH=$HOME/.bun/bin:$PATH` first
 - Dashboard changes are NOT visible until `bun run build` AND `systemctl --user restart ralph-dashboard` (handled by `deploy-dashboard.sh`)
-- **`--ff-only` guarantees** dora fast-forwards to the merged commit and never creates a divergent merge on the prod checkout. If it refuses, dora carries uncommitted/divergent code — `ssh dora "cd ~/live/ralph-trades-v3 && git status"` and salvage before forcing anything.
+- **`--ff-only` guarantees** the box fast-forwards to the merged commit and never creates a divergent merge on the prod checkout. If it refuses, the prod checkout carries uncommitted/divergent code — `ssh ralph-live "cd ~/live/ralph-trades-v3 && git status"` (or `ssh ralph-discovery ...` for the engine box) and salvage before forcing anything.
 
 ---
 
@@ -939,24 +941,24 @@ If the bandit has over-converged on one strategy/instrument (all winners are the
 
 ```bash
 # 1. Stop engine
-ssh dora "systemctl --user stop ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine"
 
 # 2. Check current bandit state (look for high alpha values)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 SELECT strategy_type_id, instrument_id, alpha, beta, total_trials 
 FROM bandit_weights ORDER BY alpha DESC LIMIT 10;\""
 
 # 3. Backup and reset to uniform priors
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 CREATE TABLE IF NOT EXISTS bandit_weights_backup_\$(date +%Y%m%d) AS SELECT * FROM bandit_weights;
 UPDATE bandit_weights SET alpha = 1.0, beta = 1.0, total_trials = 0, total_wins = 0;\""
 
 # 4. Mark winners as validated (prevents auto-refinement triggering)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 UPDATE winners SET robustness_validated = TRUE WHERE robustness_validated = FALSE;\""
 
 # 5. Set discovery mode
-ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
+ssh ralph-discovery "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
 {
   \"mode\": \"discovery\",
   \"discovery_workers\": 16,
@@ -966,10 +968,10 @@ ssh dora "cat > ~/live/ralph-trades-v3/engine/state/mode.json << 'EOF'
 EOF"
 
 # 6. Restart
-ssh dora "systemctl --user start ralph-engine"
+ssh ralph-discovery "systemctl --user start ralph-engine"
 
 # 7. Verify diversity (wait 60 seconds, then check)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"
 SELECT strategy_type_id, COUNT(DISTINCT instrument_id) as instruments, SUM(total_trials) as trials
 FROM bandit_weights WHERE total_trials > 0 GROUP BY strategy_type_id ORDER BY trials DESC;\""
 ```
@@ -1019,21 +1021,25 @@ POSTGRES_PASSWORD='ralph' python3 -m src.main
 
 ## Environment Reference
 
-| Component | Value |
-|-----------|-------|
-| VPS IP | 38.247.148.8 |
-| VPS Hostname | dora |
-| VPS Provider | DatabaseMart |
-| VPS Specs | 16 cores, 32GB RAM, 400GB SSD |
-| Project Path | ~/live/ralph-trades-v3 |
-| Python venv | engine/.venv |
-| Log File | engine/engine.log |
-| DB Host | localhost:5432 |
-| DB Name | ralph |
-| DB User | ralph |
-| DB Password | ralph |
-| Sudo Password | Ask Jonathan (stored in DORA memory) |
-| Tailscale IP | 100.82.174.29 |
+Since the dora split (#808) the workload runs on two boxes:
+
+| Component | ralph-live (money path) | ralph-discovery (research) |
+|-----------|-------------------------|----------------------------|
+| Role | Executor, API, dashboard, Postgres, IBKR gateway, NT webhook, cloudflared, money-path timers | Discovery `ralph-engine` (coordinator + 16 workers), scoring, FT pipeline, nightly batch |
+| SSH alias / user | `ssh ralph-live` / `ubuntu` | `ssh ralph-discovery` / `root` |
+| Tailscale IP | 100.92.182.40 | 100.127.125.6 |
+| Public IP (fallback) | 135.148.42.225 | 159.195.139.71 |
+| Region | US (Ashburn/Hillsboro) | EU (Netcup) |
+| Project Path | ~/live/ralph-trades-v3 (`/home/ubuntu/...`) | ~/live/ralph-trades-v3 (`/root/...`) |
+| Python venv | engine/.venv | engine/.venv |
+| DB Host | 127.0.0.1:5432 (Postgres local) | localhost:5432 via `ralph-db-tunnel` → ralph-live |
+| DB Name / User / Password | ralph / ralph / ralph | ralph / ralph / ralph (through the tunnel) |
+| systemd scope | `ralph-live.service` = system (journal readable **without** sudo); api/dashboard/webhook = ubuntu `--user` | `ralph-engine` + timers = root `--user` |
+| Sudo | restart-only sudoers rule for `ralph-live` | root |
+
+> **Legacy dora box** (retired; kept powered as the Phase-4/5 rollback baseline until Phase 6):
+> 38.247.148.8, DatabaseMart, 16c/32GB/400GB, Tailscale 100.82.174.29. Reach via `ssh dora-legacy`.
+> The interim `ssh dora`→ralph-live alias stays until Gate 5 sign-off (#808).
 
 ### Engine Configuration (V3.14+)
 
@@ -1102,13 +1108,13 @@ Key settings:
 
 ```bash
 # Full backup (takes 30-50 minutes, outputs ~12GB compressed)
-ssh dora "mkdir -p ~/live/backups && PGPASSWORD=ralph pg_dump -h localhost -U ralph ralph | gzip > ~/live/backups/ralph_backup_$(date +%Y%m%d_%H%M%S).sql.gz"
+ssh ralph-live "mkdir -p ~/live/backups && PGPASSWORD=ralph pg_dump -h 127.0.0.1 -U ralph ralph | gzip > ~/live/backups/ralph_backup_$(date +%Y%m%d_%H%M%S).sql.gz"
 
 # Check backup progress
-ssh dora "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
+ssh ralph-live "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
 ```
 
-**Note:** Since #743, **dora is off Syncthing** — DB backups written under `~/live/backups` on dora stay host-local and do NOT auto-sync to Mac/Jarvis. To pull a backup off dora, copy it explicitly: `rsync -avz dora:~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz ~/live/backups/`.
+**Note:** Since #743, **ralph-live is off Syncthing** — DB backups written under `~/live/backups` on ralph-live stay host-local and do NOT auto-sync to Mac/Jarvis. To pull a backup off ralph-live, copy it explicitly: `rsync -avz ralph-live:~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz ~/live/backups/`.
 
 ### Restore Procedure
 
@@ -1117,7 +1123,7 @@ ssh dora "ls -lh ~/live/backups/ralph_backup_*.sql.gz"
 systemctl --user stop ralph-engine
 
 # Restore (will take 30+ minutes)
-ssh dora "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSWORD=ralph psql -h localhost -U ralph ralph"
+ssh ralph-live "gunzip -c ~/live/backups/ralph_backup_YYYYMMDD_HHMMSS.sql.gz | PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph ralph"
 
 # Restart engine
 systemctl --user start ralph-engine
@@ -1133,14 +1139,14 @@ Two convenience scripts for restarting API and dashboard services after a `git p
 Kills the existing API process and restarts it. No build step needed (Bun runs TypeScript directly).
 
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
 ```
 
 ### deploy-dashboard.sh
 Kills the existing dashboard process, runs `bun run build` (~60s), then starts the production server.
 
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"
 ```
 
 **Note:** These scripts are alternatives to `systemctl --user restart ralph-api/ralph-dashboard`. Use them when you need to ensure the old process is killed before starting fresh.
@@ -1170,16 +1176,16 @@ The live executor runs enabled strategies against CrossTrade/NinjaTrader in real
 ```bash
 # Restart over SSH — NOPASSWD is configured for allowed verbs (restart, start, stop, is-active, show)
 # Use bare unit name — NO .service suffix (sudoers matches exact string "ralph-live")
-ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'
+ssh ralph-live 'sudo -n /usr/bin/systemctl restart ralph-live'
 
 # Check status (use is-active, not status — status requires tty)
-ssh dora 'sudo -n /usr/bin/systemctl is-active ralph-live'
+ssh ralph-live 'sudo -n /usr/bin/systemctl is-active ralph-live'
 
 # View recent logs (journalctl — NOT live-executor.log, which is stale since 2026-04-24)
-ssh dora 'journalctl -u ralph-live --since today --no-pager | tail -30'
+ssh ralph-live 'journalctl -u ralph-live --since today --no-pager | tail -30'
 
 # Check heartbeat (should show loop_age < 30s)
-ssh dora 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -3'
+ssh ralph-live 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -3'
 ```
 
 > **NOPASSWD sudoers note:** Allowed verbs over SSH are `is-active`, `show`, `restart`, `start`, `stop`.
@@ -1215,7 +1221,7 @@ UPDATE live_strategies SET is_enabled = true WHERE sim_account_id IN (...);
 **Hot-reload verification log sequence** (journalctl, within ~60s of the DB change):
 
 ```bash
-ssh dora 'journalctl -u ralph-live --since "2 minutes ago" --no-pager | grep -E "strategy_change_detected|follower_accounts_loaded|contract_resolved|strategies_reloaded"'
+ssh ralph-live 'journalctl -u ralph-live --since "2 minutes ago" --no-pager | grep -E "strategy_change_detected|follower_accounts_loaded|contract_resolved|strategies_reloaded"'
 ```
 
 Expect, in order:
@@ -1228,9 +1234,9 @@ Then assert the DB enabled-count matches the heartbeat `strategies=N`:
 
 ```bash
 # DB count
-cat /tmp/q.sql | ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph'   # SELECT count(*) FROM live_strategies WHERE is_enabled=true;
+cat /tmp/q.sql | ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph'   # SELECT count(*) FROM live_strategies WHERE is_enabled=true;
 # Heartbeat
-ssh dora 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -1'   # strategies=N must equal the DB count
+ssh ralph-live 'journalctl -u ralph-live --since "5 minutes ago" --no-pager | grep executor_heartbeat | tail -1'   # strategies=N must equal the DB count
 ```
 
 > **Mass-disable guard (optional, not yet built):** a runtime warn/block on bulk `is_enabled=false` flips against a running executor is tracked as a follow-up — it ties into the #381 audit canary and the unfiltered-UPDATE guardrail. Until it ships, this doctrine + gotcha #93 are the controls.
@@ -1440,17 +1446,17 @@ python ../scripts/retrospective_contract_sizing.py --limit 5000 --workers 5
 ```bash
 # Live executor is SYSTEM-LEVEL — use sudo -n (NOPASSWD configured for restart/start/stop/is-active/show)
 # ALWAYS use bare unit name (ralph-live, NOT ralph-live.service) and full systemctl path
-ssh dora 'sudo -n /usr/bin/systemctl restart ralph-live'
-ssh dora 'sudo -n /usr/bin/systemctl is-active ralph-live'
+ssh ralph-live 'sudo -n /usr/bin/systemctl restart ralph-live'
+ssh ralph-live 'sudo -n /usr/bin/systemctl is-active ralph-live'
 
 # Check executor process
-ssh dora "ps aux | grep 'src.live' | grep -v grep"
+ssh ralph-live "ps aux | grep 'src.live' | grep -v grep"
 
 # View logs (journalctl — live-executor.log is stale since 2026-04-24 systemd migration)
-ssh dora 'journalctl -u ralph-live --since today --no-pager | tail -30'
+ssh ralph-live 'journalctl -u ralph-live --since today --no-pager | tail -30'
 
 # Check recent signals and rejections
-ssh dora 'journalctl -u ralph-live --since "1 hour ago" --no-pager | grep -E "executing_signal|order_rejected"'
+ssh ralph-live 'journalctl -u ralph-live --since "1 hour ago" --no-pager | grep -E "executing_signal|order_rejected"'
 ```
 
 ### CrossTrade Troubleshooting
@@ -1551,9 +1557,9 @@ The contract is enforced in two places:
 Reading the audit log:
 ```bash
 # Did the post-market audit run today?
-ssh dora '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today'
+ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh post_market today'
 # Last 7 days of all check runs
-ssh dora '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
+ssh ralph-live '~/live/ralph-trades-v3/scripts/audit_runs_today.sh all 7'
 ```
 
 If the Mac-side reverse-check fires, the runbook is:
@@ -1561,7 +1567,7 @@ If the Mac-side reverse-check fires, the runbook is:
 2. Check `journalctl -u cron` (or equivalent) for the dora-side 22:00 UTC run.
 3. Check `/tmp/ralph-health.log` for any CRITICAL line at the 22:00 UTC mark.
 4. If none, the cron itself failed — restart cron / re-deploy `live-trading-check.sh`.
-5. Once recovered, manually re-run: `ssh dora 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
+5. Once recovered, manually re-run: `ssh ralph-live 'cd ~/live/ralph-trades-v3 && bash scripts/live-trading-check.sh'` with `INVOCATION_HOUR` close to 22 (or set `RALPH_INVOCATION_PHASE_OVERRIDE=post_market` for an out-of-window manual invocation).
 
 ### Enabled Live Strategies (Current)
 
@@ -1697,7 +1703,7 @@ fastest manual response is the CrossTrade `closeposition` webhook from
 the Ralph CLI:
 
 ```bash
-ssh dora
+ssh ralph-live
 cd ~/live/ralph-trades-v3
 source engine/.venv/bin/activate
 python3 -c "

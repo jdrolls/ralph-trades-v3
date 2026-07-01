@@ -24,7 +24,7 @@ fi
 
 SECRET="$RALPH_API_INTERNAL_SECRET"
 
-ssh dora bash -s -- "$SECRET" <<'REMOTE'
+ssh ralph-live bash -s -- "$SECRET" <<'REMOTE'
 set -euo pipefail
 SECRET="$1"
 API_UNIT="$HOME/.config/systemd/user/ralph-api.service"

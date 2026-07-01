@@ -34,7 +34,7 @@ and (3) run both formats on a sim seat. Then `--compare-by order_format` does th
 ────────────────────────────────────────────────────────────────────────────────────────────
 FETCHING DATA  (detect_lag_s lives only in the ralph-live journal, not the DB)
 ────────────────────────────────────────────────────────────────────────────────────────────
-  ssh dora "journalctl -u ralph-live --no-pager --since '14 days ago' \
+  ssh ralph-live "journalctl -u ralph-live --no-pager --since '14 days ago' \
             | grep fast_poll_entry_fill_detected" > detect_lag.log
   python3 analyze_detect_lag.py detect_lag.log
   python3 analyze_detect_lag.py detect_lag.log --compare-by detect_method   # db vs ct_rest

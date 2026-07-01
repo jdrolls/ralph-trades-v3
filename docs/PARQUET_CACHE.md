@@ -51,7 +51,7 @@ alert in `live-trading-check.sh`), the recovery command is the same as the
 weekly wrapper invokes:
 
 ```bash
-ssh dora
+ssh ralph-discovery
 cd ~/live/ralph-trades-v3/engine && source .venv/bin/activate
 python3 ../scripts/ibkr_backfill.py --days 90
 ```

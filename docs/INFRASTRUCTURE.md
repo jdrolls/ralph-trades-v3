@@ -2,24 +2,33 @@
 
 **Current Architecture (V5.1.1 - March 2026)**
 
-This document clarifies the distinction between the **Local Development Environment** and the **Production VPS (`dora`)**.
+This document clarifies the distinction between the **Local Development Environment** and the **Production VPS boxes** — `ralph-live` (money path: live executor, API, dashboard, Postgres) and `ralph-discovery` (research: discovery engine + discovery timers).
 
 ## Environments
 
 ### 1. Local Development (`/Users/jdrolls/live/ralph-trades-v3`)
 - **Purpose:** Coding, git management, script editing. Stays clean on `origin/main`; all work in worktrees off `origin/main` (at `~/ralph-worktrees/<branch>`).
-- **Deploy to VPS:** git-only (issue #743) — **merge to `main` → `git pull --ff-only origin main` on dora → restart services.** Syncthing is NOT in the ralph code path. (`~/live` is still Syncthing-mirrored to jarvis for backup, but that link never reaches dora.)
+- **Deploy to VPS:** git-only (issue #743) — **merge to `main` → `git pull --ff-only origin main` on each production box (`ralph-live` for money-path code, `ralph-discovery` for the engine) → restart services.** Syncthing is NOT in the ralph code path. (`~/live` is still Syncthing-mirrored to jarvis for backup, but that link never reaches the production boxes.)
 - **Database:** NO local database running by default
 - **Execution:** Do **not** run the engine here for production. Use VPS.
 
-### 2. Production VPS (`dora`)
-- **IP:** 38.247.148.8
-- **Path:** `/home/administrator/live/ralph-trades-v3`
-- **Purpose:** Running the Engine, API, Dashboard, and Database
+### 2. Production VPS boxes (`ralph-live` + `ralph-discovery`)
+
+The old single `dora` VPS was split into two boxes (issue #808):
+
+**`ralph-live` — the money path**
+- **SSH:** `ssh ralph-live` — **user `ubuntu`**, Tailscale IP `100.92.182.40`
+- **Path:** `/home/ubuntu/live/ralph-trades-v3` (i.e. `~/live/ralph-trades-v3`)
+- **Purpose:** Live executor (`ralph-live.service`), API, Dashboard, `cloudflared`, IBKR gateway/backfill, money-path monitoring timers, and **the one Postgres DB**
 - **Database:** Native PostgreSQL 16 (not Docker)
-  - **Port:** 5432 (localhost access only)
+  - **Port:** 5432 (loopback only — reach it with `-h 127.0.0.1`)
   - **User:** `ralph`
   - **Password:** `ralph`
+
+**`ralph-discovery` — research/discovery**
+- **SSH:** `ssh ralph-discovery` — **user `root`**, Tailscale IP `100.127.125.6`
+- **Path:** `/root/live/ralph-trades-v3` (i.e. `~/live/ralph-trades-v3`)
+- **Purpose:** Discovery coordinator + 16 workers (`ralph-engine.service`, a root **user** unit) and the discovery timers (nightly-batch, winner-refresh, edge-validate, firm-score, ft-funnel, etc.). Reads/writes the ralph-live DB over the `ralph-db-tunnel`; pulls parquet bars from ralph-live via `ralph-parquet-sync`.
 - **Runtime:**
   - **Python:** Virtual environment at `engine/.venv`
   - **Bun:** Installed at `~/.bun/bin/bun` (use full path in scripts)
@@ -29,7 +38,8 @@ This document clarifies the distinction between the **Local Development Environm
 
 ### Connecting to VPS
 ```bash
-ssh dora
+ssh ralph-live        # money path: executor, API, dashboard, DB
+# ssh ralph-discovery # research: discovery engine + timers
 cd live/ralph-trades-v3
 ```
 
@@ -104,7 +114,7 @@ journalctl --user -u ralph-dashboard -f
 
 #### V4.0 Timers
 ```bash
-# ralph-data-refresh.timer is RETIRED (issue #371) — disabled/removed on dora.
+# ralph-data-refresh.timer is RETIRED (issue #371) — disabled/removed on ralph-discovery.
 
 # Winner re-evaluation (runs daily at 23:30 UTC)
 systemctl --user status ralph-winner-reeval.timer
@@ -226,7 +236,7 @@ Internet → Cloudflare Access (JWT mint) → cloudflared (VPS) → localhost:30
 
 ### Required environment variables
 
-On dora's `~/.config/systemd/user/ralph-dashboard.service`:
+On ralph-live's `~/.config/systemd/user/ralph-dashboard.service`:
 
 ```ini
 Environment=CF_ACCESS_ENABLED=true
@@ -252,10 +262,10 @@ The same vars must be exported in the shell that runs `bun run build` (the prebu
 curl -sI https://ralph.rhds.dev/   # → HTTP/2 302, location=jdrolls.cloudflareaccess.com/cdn-cgi/access/login/...
 
 # Origin direct (bypasses CF): should reject with 401 when no JWT
-ssh dora 'curl -sI http://127.0.0.1:3000/'   # → HTTP/1.1 401 Unauthorized
+ssh ralph-live 'curl -sI http://127.0.0.1:3000/'   # → HTTP/1.1 401 Unauthorized
 
 # Origin with bogus JWT: should also reject with 401
-ssh dora "curl -sI -H 'Cf-Access-Jwt-Assertion: bogus' http://127.0.0.1:3000/"
+ssh ralph-live "curl -sI -H 'Cf-Access-Jwt-Assertion: bogus' http://127.0.0.1:3000/"
 ```
 
 ### Reference
@@ -288,7 +298,7 @@ The browser never sees the secret. Direct hits to `localhost:4000` (e.g., from a
 
 ### Required environment variables
 
-Add to **both** services on dora:
+Add to **both** services on ralph-live:
 
 `~/.config/systemd/user/ralph-api.service`:
 ```ini
@@ -315,15 +325,15 @@ The same `RALPH_API_INTERNAL_SECRET` must also be exported in the shell that run
 
 ```bash
 # Mutating with no auth — should 401
-ssh dora "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'content-type: application/json' -d '{}'"
+ssh ralph-live "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'content-type: application/json' -d '{}'"
 # → {"error":"unauthorized"}
 
 # Mutating with bogus bearer — should 401
-ssh dora "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'authorization: Bearer wrong' -H 'content-type: application/json' -d '{}'"
+ssh ralph-live "curl -s -X POST http://127.0.0.1:4000/api/engine/mode -H 'authorization: Bearer wrong' -H 'content-type: application/json' -d '{}'"
 # → {"error":"unauthorized"}
 
 # Read-only — should still 200 (unauthenticated GETs are intentional)
-ssh dora "curl -s http://127.0.0.1:4000/api/health"
+ssh ralph-live "curl -s http://127.0.0.1:4000/api/health"
 # → {"status":"ok",...}
 ```
 
@@ -333,7 +343,7 @@ ssh dora "curl -s http://127.0.0.1:4000/api/health"
 2. Update both systemd unit env directives
 3. Reload + restart both services in this order (API first so the dashboard never sees a window where it knows the new secret but the API still wants the old):
    ```bash
-   ssh dora 'systemctl --user daemon-reload && \
+   ssh ralph-live 'systemctl --user daemon-reload && \
              systemctl --user restart ralph-api && \
              systemctl --user restart ralph-dashboard'
    ```
@@ -370,14 +380,14 @@ async rewrites() {
 ### Managing the Tunnel
 
 ```bash
-# Check tunnel status
-ssh dora "systemctl status cloudflared"
+# Check tunnel status (cloudflared runs on ralph-live)
+ssh ralph-live "systemctl status cloudflared"
 
 # Restart tunnel
-ssh dora "sudo systemctl restart cloudflared"
+ssh ralph-live "sudo systemctl restart cloudflared"
 
 # View tunnel logs
-ssh dora "journalctl -u cloudflared -f"
+ssh ralph-live "journalctl -u cloudflared -f"
 ```
 
 ### Troubleshooting
@@ -426,8 +436,8 @@ Key files: `engine/src/crosstrade/` (auth, client, trading), `engine/src/live/ex
    - Use native PostgreSQL and process management
 
 2. **Do NOT run Python scripts locally if they need DB access**
-   - Scripts expect `localhost:5432`
-   - Run them on VPS: `ssh dora "cd ... && python3 ..."`
+   - Scripts expect `localhost:5432` (ralph-live: local Postgres; ralph-discovery: `ralph-db-tunnel`)
+   - Run them on the box: `ssh ralph-live "cd ... && python3 ..."` (money-path DB) or `ssh ralph-discovery` for engine scripts
 
 3. **Always rebuild dashboard after code changes**
    - Production builds cache aggressively

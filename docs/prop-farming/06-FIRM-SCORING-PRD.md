@@ -235,7 +235,7 @@ Dashboard shows sparkline of nightly throughput. Health check alerts if `unscore
 **Goal:** ground-truth the compute estimate before committing architecture.
 
 ```bash
-ssh dora 'cd ~/live/ralph-trades-v3/engine && \
+ssh ralph-discovery 'cd ~/live/ralph-trades-v3/engine && \
   time python ../scripts/score_winners_for_firms.py --top 20 --account-size 50000'
 ```
 

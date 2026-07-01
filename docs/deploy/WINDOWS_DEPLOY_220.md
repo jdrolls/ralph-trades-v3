@@ -160,7 +160,7 @@ ls -la ~/live/ninjatrader/backtests/ | grep "$(date +%Y-%m-%d)"
 
 **On dora (Syncthing target):**
 ```bash
-ssh dora 'ls -la ~/live/ninjatrader/backtests/ | grep "$(date +%Y-%m-%d)"'
+ssh ralph-live 'ls -la ~/live/ninjatrader/backtests/ | grep "$(date +%Y-%m-%d)"'
 ```
 
 You should also see the `GRID_EXPORT_DONE` log line in the NT Output tab

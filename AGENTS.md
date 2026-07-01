@@ -815,7 +815,8 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 | Data | VPS: `engine/data/nt_exports/` | N/A |
 
 **SSH Access:**
-- `ssh dora` — Linux VPS running ralph-engine / ralph-api / ralph-dashboard / ralph-live
+- `ssh ralph-live` — Linux VPS (money path): ralph-api / ralph-dashboard / ralph-live / IBKR / webhook / Postgres
+- `ssh ralph-discovery` — Linux VPS (research): ralph-engine discovery coordinator + 16 workers
 - `ssh nt-windows` — Windows NinjaTrader 8 host (Tailscale: `ninjatrader-jdr` 100.70.48.95). PowerShell 5.1 shell. Used for NT addon/runtime inspection, scheduled-task management, Syncthing config queries. See CLAUDE.md "Windows NinjaTrader Host" section and GOTCHAS.md #89 for paths and gotchas.
 
 **DB Connection:** `postgresql://ralph:ralph@localhost:5432/ralph`  
@@ -839,20 +840,22 @@ data = loader.get_multi_timeframe_data("NQ", ["1m", "5m", "15m", "60m"])
 
 ### Check Engine Status
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3 && cat engine/state/status.json | jq"
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && cat engine/state/status.json | jq"
 ```
 
 ### View Recent Winners
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT name, strategy_type_id, apex_potential_score FROM winners ORDER BY created_at DESC LIMIT 5;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT name, strategy_type_id, apex_potential_score FROM winners ORDER BY created_at DESC LIMIT 5;\""
 ```
 
 ### Deploy Changes
 ```bash
-# Deploy = git-only (issue #743): merge to main first, then pull + restart on dora.
+# Deploy = git-only (issue #743): merge to main first, then pull + restart on the target box.
 # Syncthing is NOT in the ralph code path; never rsync the working tree to prod.
-ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"   # restart services
+# Money-path services live on ralph-live; the discovery engine lives on ralph-discovery.
+ssh ralph-live "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"   # restart money-path services (engine restart in it now targets ralph-discovery)
 ```
 See the `deploy` skill and `docs/GIT_WORKFLOW.md` for the full procedure + verification.
 

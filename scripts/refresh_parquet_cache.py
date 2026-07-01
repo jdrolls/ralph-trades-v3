@@ -115,7 +115,7 @@ def main() -> int:
         print()
         if stale:
             print(f"STALE: {len(stale)}/{len(all_files)} files exceed {args.days:.1f}-day threshold")
-            print("Fix: ssh dora then: cd ~/live/ralph-trades-v3/engine && "
+            print("Fix: ssh ralph-discovery then: cd ~/live/ralph-trades-v3/engine && "
                   "source .venv/bin/activate && "
                   "python3 ../scripts/ibkr_backfill.py --days 90")
         else:
@@ -132,7 +132,7 @@ def main() -> int:
             f"⚠️ <b>Parquet Cache Stale</b> ({now_str})\n"
             f"{len(stale)}/{len(all_files)} files exceed {args.days:.1f}-day threshold:\n"
             f"{stale_lines}\n"
-            f"Fix: <code>ssh dora; cd ~/live/ralph-trades-v3/engine; "
+            f"Fix: <code>ssh ralph-discovery; cd ~/live/ralph-trades-v3/engine; "
             f"source .venv/bin/activate; python3 ../scripts/ibkr_backfill.py --days 90</code>"
         )
         if args.alert:

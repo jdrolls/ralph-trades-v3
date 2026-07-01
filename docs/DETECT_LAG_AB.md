@@ -20,7 +20,7 @@ documents the prerequisite to actually run the order-format A/B.
 `detect_lag_s` lives **only in the `ralph-live` journal** (not the DB). Fetch + analyze:
 
 ```bash
-ssh dora "journalctl -u ralph-live --no-pager --since '14 days ago' \
+ssh ralph-live "journalctl -u ralph-live --no-pager --since '14 days ago' \
           | grep fast_poll_entry_fill_detected" > detect_lag.log
 python3 engine/scripts/analyze_detect_lag.py detect_lag.log                       # baseline + order_format gate
 python3 engine/scripts/analyze_detect_lag.py detect_lag.log --compare-by detect_method   # db vs ct_rest A/B

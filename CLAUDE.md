@@ -12,9 +12,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Gotchas live in [docs/GOTCHAS.md](docs/GOTCHAS.md).** A condensed "blast-radius" subset is inline below; the full catalog (87+ entries, grouped by subsystem) is in `docs/GOTCHAS.md`. Read on demand when working in a specific subsystem.
 
-**Deploy parity (Mac ↔ dora) is monitored AND self-heals — assume it works, but check the log if a merge isn't live.** A **daily** Mac launchctl job (`com.jdrolls.parity-check`, 02:00 MT) runs `~/live/scripts/ralph-parity-selfheal.sh`, which calls the read-only `scripts/check-deploy-parity.sh` (hashes the canonical file set + asserts `HEAD == origin/main` on both hosts). On drift it **auto-pulls whichever host — dora or the Mac primary — is clean and cleanly behind origin/main** (`git pull --ff-only`), then re-verifies. **Telegram is exception-only now**: a single alert fires ONLY when an auto-pull can't restore parity (dirty/diverged tree, host unreachable, or still-mismatched after the pull). Success and auto-heal are silent — see `~/Library/Logs/ralph-parity-selfheal.log`. So if a recent merge isn't taking effect, first check whether the daily run already pulled it (the deploy plane is the more common culprit than the merge being wrong); a `🚨 [parity-selfheal]` Telegram means it couldn't and needs you. (Was every-30-min STARTING/OK/FAILED Telegram via `check-deploy-parity-cron.sh` until 2026-06-22; that wrapper is now superseded.) Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
+**Deploy parity (Mac ↔ ralph-live ↔ ralph-discovery) is monitored AND self-heals — assume it works, but check the log if a merge isn't live.** A **daily** Mac launchctl job (`com.jdrolls.parity-check`, 02:00 MT) runs `~/live/scripts/ralph-parity-selfheal.sh`, which calls the read-only `scripts/check-deploy-parity.sh` (hashes the canonical file set + asserts `HEAD == origin/main` on both hosts). On drift it **auto-pulls whichever host — ralph-live, ralph-discovery, or the Mac primary — is clean and cleanly behind origin/main** (`git pull --ff-only`), then re-verifies. **Telegram is exception-only now**: a single alert fires ONLY when an auto-pull can't restore parity (dirty/diverged tree, host unreachable, or still-mismatched after the pull). Success and auto-heal are silent — see `~/Library/Logs/ralph-parity-selfheal.log`. So if a recent merge isn't taking effect, first check whether the daily run already pulled it (the deploy plane is the more common culprit than the merge being wrong); a `🚨 [parity-selfheal]` Telegram means it couldn't and needs you. (Was every-30-min STARTING/OK/FAILED Telegram via `check-deploy-parity-cron.sh` until 2026-06-22; that wrapper is now superseded.) Full doc: [docs/DEPLOYMENT_PARITY.md](docs/DEPLOYMENT_PARITY.md). Issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17) for the receipts.
 
-**git is the single deploy plane for dora (issue #743).** dora reaches production code ONLY via `git pull` from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) — **Syncthing is not in the ralph code path.** Canonical deploy: **merge to `main` → `git pull --ff-only origin main` on dora → restart the affected services.** Keep the primary `~/live/ralph-trades-v3` checkout clean on `origin/main` (it is the deploy source + parity baseline), do ALL work in worktrees off `origin/main` (at `~/ralph-worktrees/<branch>`, outside the repo and `~/live`). An uncommitted edit in the primary does NOT deploy — if it isn't committed and merged, it isn't deployed. Worktree-local runtime/data (`engine/data/`, `engine/state/*.json`, `.env`) is gitignored, so `git pull` stays clean. The parity cron's git-state check (dora `HEAD == origin/main`, clean tree) is authoritative. Full rule: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md#git-is-the-single-deploy-plane--keep-the-primary-clean-work-in-worktrees). Issues [#743](https://github.com/jdrolls/ralph-trades-v3/issues/743), [#464](https://github.com/jdrolls/ralph-trades-v3/issues/464).
+**git is the single deploy plane for the VPS boxes (issue #743).** Both ralph-live (money path) and ralph-discovery (engine) reach production code ONLY via `git pull` from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) — **Syncthing is not in the ralph code path.** Canonical deploy: **merge to `main` → `git pull --ff-only origin main` on the target box (ralph-live for money-path services, ralph-discovery for the engine) → restart the affected services.** Keep the primary `~/live/ralph-trades-v3` checkout clean on `origin/main` (it is the deploy source + parity baseline), do ALL work in worktrees off `origin/main` (at `~/ralph-worktrees/<branch>`, outside the repo and `~/live`). An uncommitted edit in the primary does NOT deploy — if it isn't committed and merged, it isn't deployed. Worktree-local runtime/data (`engine/data/`, `engine/state/*.json`, `.env`) is gitignored, so `git pull` stays clean. The parity cron's git-state check (each box's `HEAD == origin/main`, clean tree) is authoritative. Full rule: [docs/GIT_WORKFLOW.md](docs/GIT_WORKFLOW.md#git-is-the-single-deploy-plane--keep-the-primary-clean-work-in-worktrees). Issues [#743](https://github.com/jdrolls/ralph-trades-v3/issues/743), [#464](https://github.com/jdrolls/ralph-trades-v3/issues/464).
 
 ## Build & Run Commands
 
@@ -104,24 +104,25 @@ Engine (Python) ──writes──> PostgreSQL <──reads── API (Bun/Hono)
 
 ```bash
 # SSH access
-ssh dora
+ssh ralph-live        # money path: DB, live executor, api, dashboard, IBKR, webhook
+ssh ralph-discovery   # discovery engine: coordinator + 16 workers
 
-# Engine control (user-level systemd - NO sudo)
+# Engine control (user-level systemd - NO sudo) — on ralph-discovery
 systemctl --user start ralph-engine
 systemctl --user stop ralph-engine
 systemctl --user restart ralph-engine
 journalctl --user -u ralph-engine -f
 
-# Health check (should show 17: 1 coordinator + 16 workers)
+# Health check (should show 17: 1 coordinator + 16 workers) — on ralph-discovery
 ps aux | grep coordinator | grep -v grep | wc -l
 
-# Database
-PGPASSWORD=ralph psql -h localhost -U ralph -d ralph
+# Database — on ralph-live
+PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph
 ```
 
 ## Windows NinjaTrader Host
 
-The Windows machine running NinjaTrader 8 (`ninjatrader-jdr` on Tailscale, 100.70.48.95) has persistent SSH access from both Mac and dora. Default shell over SSH is PowerShell 5.1. Use this for any NinjaScript / addon / NT runtime inspection or fix.
+The Windows machine running NinjaTrader 8 (`ninjatrader-jdr` on Tailscale, 100.70.48.95) has persistent SSH access from both Mac and ralph-live. Default shell over SSH is PowerShell 5.1. Use this for any NinjaScript / addon / NT runtime inspection or fix.
 
 ```bash
 # SSH access (PowerShell shell)
@@ -158,11 +159,11 @@ Cross-cutting rules that bite in nearly every session. The full catalog is in [d
 
 **#6 rsync `.env` exclude** — ALWAYS `--exclude '.env'`. VPS has different production credentials.
 
-**#8 + #25 Live Executor is System-Level** — `ralph-live.service` requires `sudo systemctl` (NOT `--user`). `ssh dora 'sudo systemctl restart ralph-live'` works passwordlessly (restart-only sudoers rule). `status`/`journalctl` still need a tty. Logs: `journalctl -u ralph-live -f`.
+**#8 + #25 Live Executor is System-Level** — `ralph-live.service` requires `sudo systemctl` (NOT `--user`). `ssh ralph-live 'sudo systemctl restart ralph-live'` works passwordlessly (restart-only sudoers rule). On ralph-live the journal now reads WITHOUT sudo: `ssh ralph-live 'journalctl -u ralph-live.service -f'`. Logs: `journalctl -u ralph-live -f`.
 
 **#12 Mode-Filtering is Critical (V5.1)** — EVERY DB query touching runs/bandits/optimizer_state MUST filter by `optimization_mode`/`mode`. Missing filter on `check_duplicate()` looped PA workers forever; missing on `count_trials()` broke exploration floors.
 
-**#7 + #54-57 Dashboard build flow** — Changes invisible until `bun run build` on VPS + restart. `bun` not in PATH for non-interactive SSH — prefix `export PATH=$HOME/.bun/bin:$PATH`. Pre-flight `pgrep` gate before `systemctl --user restart ralph-dashboard` to avoid half-built `.next/`. `pgrep -f` self-matches its argv — capture PID first, poll with `kill -0 $PID 2>/dev/null`. ESLint 6 transitive dep breaks build → use `./node_modules/.bin/next build --no-lint`. ssh-launched builds: `nohup ./node_modules/.bin/next build --no-lint > /tmp/build.log 2>&1 & echo "PID: $!"` — never `Bash run_in_background` (harness auto-backgrounds >15.1KB stdout and leaves orphaned bun on dora).
+**#7 + #54-57 Dashboard build flow** — Changes invisible until `bun run build` on VPS + restart. `bun` not in PATH for non-interactive SSH — prefix `export PATH=$HOME/.bun/bin:$PATH`. Pre-flight `pgrep` gate before `systemctl --user restart ralph-dashboard` to avoid half-built `.next/`. `pgrep -f` self-matches its argv — capture PID first, poll with `kill -0 $PID 2>/dev/null`. ESLint 6 transitive dep breaks build → use `./node_modules/.bin/next build --no-lint`. ssh-launched builds: `nohup ./node_modules/.bin/next build --no-lint > /tmp/build.log 2>&1 & echo "PID: $!"` — never `Bash run_in_background` (harness auto-backgrounds >15.1KB stdout and leaves orphaned bun on ralph-live).
 
 **#43 NEVER name variable `signal` inside `executor.py:run()`** — `import signal` is module-top for SIGTERM handler. Local `signal =` shadows stdlib → `UnboundLocalError` at every `signal.SIGTERM` ref, crash-loop invisible to watchdog. **Result variable MUST be `trade_signal`.**
 
@@ -192,23 +193,25 @@ Ralph is real-money trading code. Open PRs get a layered pre-merge review, then 
 
 ## Deployment
 
-**Deploy = git-only (issue #743).** Code reaches dora through a committed git ref, never rsync/Syncthing. Land your change through the normal worktree → PR → merge flow first, then:
+**Deploy = git-only (issue #743).** Code reaches the VPS boxes (ralph-live, ralph-discovery) through a committed git ref, never rsync/Syncthing. Land your change through the normal worktree → PR → merge flow first, then:
 
 ```bash
-# 1. Pull the merged main on dora (SSH remote git@github.com:jdrolls/ralph-trades-v3.git)
-ssh dora "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+# 1. Pull the merged main on each affected box (SSH remote git@github.com:jdrolls/ralph-trades-v3.git)
+ssh ralph-live "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"        # money-path services
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"   # discovery engine
 
 # 2. Restart the services your change touched — Option A: per-service deploy scripts (kill + restart)
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
-ssh dora "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-api.sh"
+ssh ralph-live "cd ~/live/ralph-trades-v3 && bash deploy-dashboard.sh"  # includes bun run build
 
-# Option B: Use systemd (restart all three user-level services)
-ssh dora "systemctl --user restart ralph-engine ralph-api ralph-dashboard"
+# Option B: Use systemd (user-level services — now split across two boxes)
+ssh ralph-live "systemctl --user restart ralph-api ralph-dashboard"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
 
 # Live executor (SYSTEM-LEVEL — requires sudo, must be run manually on VPS)
-# ssh dora then: sudo systemctl restart ralph-live
+# ssh ralph-live then: sudo systemctl restart ralph-live
 ```
 
 **V4.0 Scheduled Jobs:**

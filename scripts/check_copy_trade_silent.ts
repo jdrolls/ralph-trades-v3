@@ -18,9 +18,9 @@
  *   HAVING lifetime_fills = 0 OR last_fill_date < CURRENT_DATE - INTERVAL '7 days';
  *
  * Behavior:
- *   1. Run SQL against dora's `ralph` postgres. On Mac, wrap in `ssh dora`;
- *      on dora (cron path), run psql locally. Mirrors forward_test_weekly_digest.ts
- *      `os.hostname()` detection.
+ *   1. Run SQL against the `ralph` postgres (money-path DB on ralph-live), via
+ *      `ssh ralph-live` by default (set RALPH_LOCAL_PSQL=1 when running on ralph-live).
+ *      Mirrors forward_test_weekly_digest.ts.
  *   2. For each silent account, also probe how many fills its sim_master fired
  *      in the same window — context for the alert ("sim fired N, follower 0").
  *   3. POST single Telegram message per silent account (or one consolidated msg
@@ -52,7 +52,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { execSync } from 'node:child_process';
-import * as os from 'node:os';
 
 // ============================================================================
 // TYPES
@@ -130,8 +129,8 @@ function parseCli(argv: string[]): CliOpts {
  * Run a psql query on dora; return parsed JSON array. Empty array on failure
  * (caller treats this as fatal — exit 2).
  *
- * When running ON dora (cron path), use psql directly. When running from Mac
- * (smoke test), wrap in `ssh dora`. SQL is fed via stdin to avoid shell-quote
+ * Default to `ssh ralph-live` (the money-path DB host); set RALPH_LOCAL_PSQL=1 only
+ * when running ON ralph-live itself. SQL is fed via stdin to avoid shell-quote
  * escaping. The caller's query is wrapped in `SELECT json_agg(...)` so the
  * entire result set comes back as one parseable JSON token.
  *
@@ -140,13 +139,12 @@ function parseCli(argv: string[]): CliOpts {
  */
 function psqlOnDora(sql: string): { ok: boolean; rows: unknown[] } {
   const wrappedSql = `SELECT COALESCE(json_agg(t), '[]'::json) FROM (${sql}) t;`;
-  const isOnDora =
-    os.hostname() === 'dora' ||
-    os.hostname().startsWith('dora.') ||
-    process.env.RALPH_LOCAL_PSQL === '1';
-  const cmd = isOnDora
-    ? `PGPASSWORD=${process.env.PGPASSWORD || 'ralph'} psql -h localhost -U ralph -d ralph -A -t -X -q -f -`
-    : `ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -X -q -f -"`;
+  // DEFAULT to `ssh ralph-live` (the money-path DB host) — correct from Mac and from any
+  // box without a local psql client. Set RALPH_LOCAL_PSQL=1 only when running ON ralph-live.
+  const useLocalPsql = process.env.RALPH_LOCAL_PSQL === '1';
+  const cmd = useLocalPsql
+    ? `PGPASSWORD=${process.env.PGPASSWORD || 'ralph'} psql -h 127.0.0.1 -U ralph -d ralph -A -t -X -q -f -`
+    : `ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -A -t -X -q -f -"`;
   try {
     const out = execSync(cmd, {
       encoding: 'utf-8',

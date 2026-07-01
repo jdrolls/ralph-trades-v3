@@ -573,7 +573,7 @@ Groups winners by (strategy_type_id, instrument_id, base_timeframe) to reduce cl
 
 **To recreate:**
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_category_leaderboard.sql"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_category_leaderboard.sql"
 ```
 
 ---

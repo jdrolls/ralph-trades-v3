@@ -11,7 +11,7 @@
  *
  * This script:
  *   1. Dumps live `information_schema.columns` from dora's public schema
- *      (locally if running on dora; via `ssh dora` otherwise).
+ *      (locally if running on the box; via `ssh ralph-live` otherwise).
  *   2. Diffs the live dump against the committed snapshot file.
  *   3. On drift: POSTs Telegram alert with summary (N added, M removed, samples)
  *      and exits 1.

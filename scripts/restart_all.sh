@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ralph Trades V3 - Restart All Services
-# Usage: ssh dora "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
+# Usage: ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/restart_all.sh"
 
 set -e
 

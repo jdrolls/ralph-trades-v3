@@ -56,7 +56,9 @@ SSH_OPTS=(
   -o BatchMode=yes
 )
 
-DORA_HOST="${DORA_HOST:-dora}"
+# Post dora→ralph-live split (#808): scan the money-path box. DORA_* var names retained
+# for parity with check-deploy-parity.sh (self-heal wrapper output stays byte-stable).
+DORA_HOST="${DORA_HOST:-ralph-live}"
 REPO_LOCAL="${HOME}/live/ralph-trades-v3"
 REPO_DORA='~/live/ralph-trades-v3'   # literal $HOME on remote (single-quoted)
 
@@ -72,9 +74,9 @@ SCAN_DIRS=(
 #   .syncthing.*.tmp    — in-progress / stalled transfer temp targets
 # Expressed as a single `find ... \( -name A -o -name B \)` expression below.
 
-# Refuse to run on dora itself — this is a Mac-side check that ssh's to dora.
-if [[ "$(uname -n 2>/dev/null)" == dora* ]] || [[ "${HOSTNAME:-}" == dora* ]]; then
-  echo "REFUSE_RUN_ON_DORA: this script is Mac-side; it ssh's to dora itself." >&2
+# Refuse to run on a deploy box — this is a Mac-side check that ssh's to the box.
+if [[ "$(uname -s 2>/dev/null)" != "Darwin" ]]; then
+  echo "REFUSE_RUN_OFF_MAC: this script is Mac-side; it ssh's to the deploy box itself." >&2
   exit 2
 fi
 
