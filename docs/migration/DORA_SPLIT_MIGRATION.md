@@ -282,6 +282,23 @@ NinjaTrader 8, NT Copier, CrossTrade routing, the `CopyDailyNTGridCsv` task. **O
 
 #### Phase 6.0 — Neutralize the old stack FIRST (split-brain prevention, issue #809)
 
+> **🛑 TARGET THE REAL OLD BOX — NOT the `ssh dora` alias.** Post-migration (Phase 5)
+> `ssh dora` is an **interim alias that points at the LIVE `ralph-live` box**, and
+> the real old box is reached via a distinct host entry (e.g. `ssh dora-legacy`,
+> or its direct IP `38.247.148.8`, user `administrator`). Every command in this
+> section is destructive (`mask`, `pkill -9`, `crontab` rewrite). Running any of
+> them against `dora` would **mask the LIVE executor and no-op the LIVE
+> health-check — the split-brain inverted.** In the commands below, `<old-box>`
+> means the real decommissioned host, never the alias.
+>
+> **Pre-flight identity assertion — run this FIRST and confirm the output before ANY step:**
+> ```bash
+> ssh <old-box> 'echo "host=$(hostname) user=$(whoami)"; echo "ralph-live=$(sudo -n systemctl is-active ralph-live 2>/dev/null || echo unknown)"'
+> # Must be the OLD box (its hostname/administrator user), and its ralph-live must
+> # already be inactive/dead. If this shows the LIVE box (ralph-live's hostname,
+> # user ubuntu, ralph-live=active) — STOP: you are on the alias. Do NOT proceed.
+> ```
+
 > **Why this is step one.** A "stopped but not neutralized" old box will resurrect
 > itself. On **2026-06-29** the old dora `live-trading-check.sh` cron
 > (`sudo systemctl restart ralph-live` at each session open) restarted the

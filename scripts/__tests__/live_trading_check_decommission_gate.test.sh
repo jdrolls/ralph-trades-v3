@@ -85,10 +85,11 @@ RESTART_MARKER="$TMP/RESTART_CALLED"
 cat > "$TMP/stubs/sudo" <<STUB
 #!/usr/bin/env bash
 if [[ "\$*" == *"restart"* ]]; then echo "\$*" >> "$RESTART_MARKER"; fi
-# For \`sudo systemctl is-active ralph-live\` etc., return a benign "active" so the
-# non-gated path (Section 2) would NOT choose to restart anyway.
+# \`sudo systemctl is-active ralph-live\` returns RALPH_TEST_LIVE_ACTIVE (default
+# "active" so a non-gated run would NOT restart; Test 4 sets "inactive" to force
+# Section 2 into the restart branch and prove the marker mechanism is real).
 case "\$*" in
-  *is-active*) echo "active" ;;
+  *is-active*) echo "\${RALPH_TEST_LIVE_ACTIVE:-active}" ;;
   *MainPID*)   echo "1" ;;
 esac
 exit 0
@@ -153,6 +154,27 @@ OUT3="$(PATH="$TMP/stubs:$PATH" RALPH_DECOMMISSION_SENTINEL="$ALT" \
 assert_eq        "override: exit 0"                       "0"   "$RC3"
 assert_contains  "override: breadcrumb names alt path"    "$ALT" "$OUT3"
 assert_no_file   "override: no restart called"            "$RESTART_MARKER"
+
+# ---------------------------------------------------------------------------
+# Test 4 — NON-VACUITY: a non-gated run that reaches Section 2 DOES write the
+# restart marker. Without this, Test 1's "no marker" could pass even if the stub
+# never records anything. Provide a fake engine/.env so the script passes the
+# credential check and proceeds, and force ralph-live inactive so Section 2 calls
+# `sudo systemctl restart ralph-live` (recorded by the sudo stub).
+# ---------------------------------------------------------------------------
+printf '\nTest 4 — non-gated run reaching Section 2 DOES record a restart (marker is real)\n'
+printf 'TELEGRAM_BOT_TOKEN=x\nTELEGRAM_CHAT_ID=y\nCROSSTRADE_SECRET_KEY=z\n' > "$TMP/repo/engine/.env"
+rm -f "$TMP/repo/.ralph-decommissioned" "$RESTART_MARKER"
+OUT4="$(PATH="$TMP/stubs:$PATH" RALPH_TEST_LIVE_ACTIVE=inactive \
+        bash "$TMP/repo/scripts/live-trading-check.sh" 2>&1 || true)"
+assert_not_contains "not gated (no breadcrumb)"           "DECOMMISSIONED host" "$OUT4"
+if [[ -f "$RESTART_MARKER" ]] && grep -q "restart" "$RESTART_MARKER"; then
+    printf '  PASS  %s\n' "restart IS recorded when gate absent + ralph-live inactive"; PASS=$((PASS + 1))
+else
+    printf '  FAIL  %s\n        expected the sudo stub to record a restart in %s\n' \
+        "restart IS recorded when gate absent + ralph-live inactive" "$RESTART_MARKER"; FAIL=$((FAIL + 1))
+fi
+rm -f "$TMP/repo/engine/.env"
 
 # ---------------------------------------------------------------------------
 printf '\n=========================================\n'
