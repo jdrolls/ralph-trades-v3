@@ -8,7 +8,30 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(dirname "$SCRIPT_DIR")/engine"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 ENV_FILE="$ENGINE_DIR/.env"
+
+# ============================================================
+# 0. Decommissioned-host gate (issue #809) — defense-in-depth
+# ============================================================
+# After a host migration (dora → ralph-live/ralph-discovery), the OLD box must
+# never restart the executor again. This script's Section 2 runs
+# `sudo systemctl restart ralph-live`, so a stray/resurrected cron line on a
+# decommissioned host re-creates the 2026-06-29 split-brain (the old dora
+# executor flattened ralph-live's real trades as "orphans"). `systemctl disable`
+# does NOT block an explicit `restart`, so disabling the unit is not enough.
+#
+# A per-host sentinel file at the repo root marks the box dead. When present we
+# log ONE breadcrumb and no-op (exit 0) BEFORE any service action or Telegram
+# send — so nothing here can resurrect the stack. The sentinel is gitignored and
+# per-host, so a LIVE host (the Mac reverse-check writer, ralph-live) is never
+# gated. Override the path in tests via RALPH_DECOMMISSION_SENTINEL.
+DECOMMISSION_SENTINEL="${RALPH_DECOMMISSION_SENTINEL:-$REPO_ROOT/.ralph-decommissioned}"
+if [[ -f "$DECOMMISSION_SENTINEL" ]]; then
+    printf '[%s] DECOMMISSIONED host — live-trading-check.sh no-op, skipping all checks and service actions (sentinel: %s, issue #809)\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$DECOMMISSION_SENTINEL"
+    exit 0
+fi
 
 # Load credentials
 if [[ -f "$ENV_FILE" ]]; then

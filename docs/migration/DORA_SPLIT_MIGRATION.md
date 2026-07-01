@@ -279,6 +279,48 @@ NinjaTrader 8, NT Copier, CrossTrade routing, the `CopyDailyNTGridCsv` task. **O
 **Gate 5:** `grep -rni "ssh dora\|dora:~\|@dora" ` across both repos returns only intentional/historical references; the interim alias can be removed.
 
 ### Phase 6 — Decommission dora
+
+#### Phase 6.0 — Neutralize the old stack FIRST (split-brain prevention, issue #809)
+
+> **Why this is step one.** A "stopped but not neutralized" old box will resurrect
+> itself. On **2026-06-29** the old dora `live-trading-check.sh` cron
+> (`sudo systemctl restart ralph-live` at each session open) restarted the
+> decommissioned executor; dora then queried the shared CrossTrade sim accounts,
+> saw ralph-live's real open positions as "orphans," and **`reconcile_flattening_orphan`
+> force-flattened 3 opening trades** (~−$130, mislabeled as SL exits). `systemctl
+> disable` does **not** block an explicit `restart`, so disabling is not enough. Run
+> ALL of the following on the OLD box and verify zero processes BEFORE power-off.
+
+- [ ] **Stop + kill the escapee.** The executor escapes the systemd cgroup (gotcha #5), so `stop` alone leaves the python process alive:
+      ```bash
+      ssh -t <old-box> 'sudo systemctl stop ralph-live; sudo pkill -9 -f "src\.live"'
+      ```
+- [ ] **Mask the live unit** (defense-in-depth — a mask DOES block `restart`; `disable` does not). Needs a real sudo tty (not the passwordless allowlist):
+      ```bash
+      ssh -t <old-box> 'sudo systemctl mask --now ralph-live'
+      ```
+- [ ] **Relocate/remove the unit files** so they cannot be re-enabled by mistake. `ralph-live.service` is a **system** unit (`/etc/systemd/system/`, needs sudo); the discovery `ralph-engine.service` `--user` unit is relocated by moving the file (mask fails on a real file, only works on a symlink):
+      ```bash
+      ssh -t <old-box> 'sudo mv /etc/systemd/system/ralph-live.service /etc/systemd/system/ralph-live.service.DECOMMISSIONED; sudo systemctl daemon-reload'
+      # discovery unit (user): mv ~/.config/systemd/user/ralph-engine.service ~/.config/systemd/user/ralph-engine.service.DISABLED-<date>
+      ```
+- [ ] **Remove (not just comment) the cron resurrection lines.** Comments rot back in; delete them. Back up the crontab first:
+      ```bash
+      ssh <old-box> 'crontab -l > ~/crontab.backup.$(date +%Y%m%d-decommission); crontab -l | grep -v "live-trading-check.sh" | crontab -'
+      ```
+- [ ] **Drop the code-level backstop sentinel** so that even if a cron line or the unit ever comes back, `live-trading-check.sh` is a no-op on this host (issue #809 — the gate short-circuits before Section 2's `sudo systemctl restart ralph-live`). The sentinel is gitignored + per-host, so it never gates a live box:
+      ```bash
+      ssh <old-box> 'touch ~/live/ralph-trades-v3/.ralph-decommissioned'
+      ```
+- [ ] **Audit for OTHER resurrection vectors** — confirm no remaining cron/timer/script on the old box issues `systemctl start/restart ralph-*`:
+      ```bash
+      ssh <old-box> 'crontab -l | grep -vE "^\s*#" | grep -nE "ralph|systemctl|\.sh"; systemctl --user list-timers --all | grep -i ralph; grep -rlE "systemctl (restart|start).*ralph-(live|engine)" ~/live/scripts ~/live/ralph-trades-v3/scripts 2>/dev/null'
+      ```
+      (Read-only journalctl watchers like `gold-fill-watch.sh` do NOT restart anything — those are fine.)
+
+**Gate 6.0 — old stack neutralized:** on the old box, `sudo systemctl is-active ralph-live` = `inactive` AND `is-enabled` = `masked`; `ps -eo pid,cmd | grep -E "src[.]live|src[.]coordinator" | grep -v grep` = empty; `systemctl --user list-timers --all | grep -i ralph` = empty; the `live-trading-check.sh` cron lines are **gone** (not commented); `.ralph-decommissioned` present. Only after this passes → power off.
+
+#### Phase 6.1 — Delete
 - [ ] Final backup: `pg_dump` (sanity, even though DB already moved), `tar` of `~/live` + `/home`, snapshot the VPS if the provider supports it. Store off-box.
 - [ ] Power off dora; wait 24 h with everything green on the new boxes.
 - [ ] **Delete the dora VPS** at the provider; cancel billing.
