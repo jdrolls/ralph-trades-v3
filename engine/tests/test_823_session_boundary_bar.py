@@ -141,10 +141,15 @@ class TestSessionBoundaryBar:
         assert str(entries[0]["time"]).startswith("2026-07-01 13:15")
 
     def test_bar_closing_before_open_stays_excluded(self, monkeypatch):
-        """Guard against over-admission: a bar STARTING 13:00 CLOSES 13:15,
-        still before the 13:30 open → not live-entryable → must stay excluded.
-        The one-bucket lower-bound pad must not admit genuinely pre-open bars —
-        _signal_is_live_entryable (bar-close can_enter) is the precise gate."""
+        """Guard that the pad widens the lower bound by EXACTLY one bucket, no
+        more: a bar STARTING 13:00 (CLOSES 13:15, still before the 13:30 open)
+        sits two buckets before open, so it is excluded by the padded lower
+        bound itself (13:00 < session_start_dt - base_tf = 13:15) and never
+        reaches the entryability mask. Proves the pad does not over-widen to
+        admit genuinely pre-open bars. (The complementary case — a bar that
+        PASSES the bound but the can_enter mask REJECTS — occurs at the UPPER
+        near-close boundary and is covered by the classifier suite's
+        test_generate_signals_excludes_non_entryable_close_window, #685/#686.)"""
         entries, _note = _run_replay(monkeypatch, "2026-07-01 13:00:00")
         assert entries == [], f"pre-open bar must stay excluded, got {entries}"
 
