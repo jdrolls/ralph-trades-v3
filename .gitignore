@@ -160,3 +160,8 @@ engine/.venv-local/
 /deploy_apex_integration.sh
 /install-engine-service.sh
 /restart_all.sh
+
+# Per-host decommission sentinel (issue #809). Present ONLY on a decommissioned
+# old box (dora after migration) to make live-trading-check.sh a no-op there.
+# Must NEVER be committed — it is per-host and would gate a live host if deployed.
+/.ralph-decommissioned
