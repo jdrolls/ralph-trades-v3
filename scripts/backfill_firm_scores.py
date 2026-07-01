@@ -7,12 +7,12 @@ distinguishable from nightly sweeps. Intended to be kicked off in tmux
 on the VPS and left running for however many hours/days it takes.
 
 Typical usage:
-    ssh dora 'tmux new-session -d -s firm-backfill \
+    ssh ralph-discovery 'tmux new-session -d -s firm-backfill \
         "cd ~/live/ralph-trades-v3/engine && \
          ../scripts/run-firm-score.sh --max-hours 999 --run-mode backfill \
          2>&1 | tee ~/logs/firm-backfill-$(date +%Y%m%d).log"'
 
-Then `ssh dora 'tmux attach -t firm-backfill'` to watch.
+Then `ssh ralph-discovery 'tmux attach -t firm-backfill'` to watch.
 """
 import os
 import sys

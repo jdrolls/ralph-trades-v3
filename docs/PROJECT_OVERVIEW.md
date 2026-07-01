@@ -308,7 +308,7 @@ RALPH_PHASE3_WEIGHT=0.2   # Standard Phase 3
 - Recharts (visualization)
 
 #### 4. Database (PostgreSQL)
-**Location:** VPS (dora - 38.247.148.8)
+**Location:** VPS (ralph-live - 38.247.148.8)
 
 **Schema:**
 - 18 tables (runs, winners, instruments, strategies, etc.)
@@ -596,12 +596,12 @@ POSTGRES_PASSWORD='ralph' python3 -m src.coordinator --workers 16
 ### Deployment Commands
 
 ```bash
-# Full deployment
-ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
+# Full deployment (money-path services on ralph-live; engine restart targets ralph-discovery)
+ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/deploy.sh all"
 
 # Individual services (deprecated - use systemctl)
-ssh dora "systemctl --user restart ralph-engine"
-ssh dora "systemctl --user restart ralph-api"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
+ssh ralph-live "systemctl --user restart ralph-api"
 ```
 
 ---
@@ -612,7 +612,7 @@ ssh dora "systemctl --user restart ralph-api"
 |----------|----------|
 | **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
 | **API** | http://38.247.148.8:4000 |
-| **VPS SSH** | `ssh dora` |
+| **VPS SSH** | `ssh ralph-live` (money path) · `ssh ralph-discovery` (discovery engine) |
 | **GitHub** | https://github.com/jdrolls/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
 

@@ -51,14 +51,14 @@ V5 inverts the optimization objective: **optimize for risk-adjusted market edge 
 
 ```bash
 # Engine (user-level - NO sudo)
-ssh dora "systemctl --user status ralph-engine"
-ssh dora "journalctl --user -u ralph-engine -n 50"
+ssh ralph-discovery "systemctl --user status ralph-engine"
+ssh ralph-discovery "journalctl --user -u ralph-engine -n 50"
 
 # API/Dashboard (user-level)
-ssh dora "systemctl --user status ralph-api ralph-dashboard"
+ssh ralph-live "systemctl --user status ralph-api ralph-dashboard"
 
 # Live executor (system-level - requires sudo)
-# ssh dora then: sudo systemctl status ralph-live
+# ssh ralph-live then: sudo systemctl status ralph-live
 ```
 
 ### Local Development

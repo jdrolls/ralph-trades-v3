@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ralph Trades V3 - Deploy API Only
-# Usage: ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy-api.sh"
+# Usage: ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/deploy-api.sh"
 #
 # Use this script when you've only changed API code (Hono routes, handlers).
 # No build step required for Bun/TypeScript.

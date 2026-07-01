@@ -2,9 +2,9 @@
 V5.1.4: One-time migration to prune bloated optimizer_state pickles.
 
 Run with engine STOPPED to avoid race conditions:
-    ssh dora "systemctl --user stop ralph-engine"
-    ssh dora "cd ~/live/ralph-trades-v3/engine && .venv/bin/python ../scripts/prune_optimizer_states.py"
-    ssh dora "systemctl --user start ralph-engine"
+    ssh ralph-discovery "systemctl --user stop ralph-engine"
+    ssh ralph-discovery "cd ~/live/ralph-trades-v3/engine && .venv/bin/python ../scripts/prune_optimizer_states.py"
+    ssh ralph-discovery "systemctl --user start ralph-engine"
 
 Processes each row individually to avoid OOM on 252 MB+ pickles.
 Rows that fail to deserialize are deleted (worker will rebuild from runs).

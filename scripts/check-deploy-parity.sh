@@ -79,7 +79,10 @@ SSH_OPTS=(
   -o BatchMode=yes
 )
 
-DORA_HOST="${DORA_HOST:-dora}"
+# Post dora→ralph-live split (#808): the money-path deploy target is now ralph-live.
+# The DORA_* variable names are RETAINED (not renamed) so the Mac self-heal wrapper's
+# output parsing stays byte-stable; only the default host value moved to ralph-live.
+DORA_HOST="${DORA_HOST:-ralph-live}"
 REPO_LOCAL="${HOME}/live/ralph-trades-v3"
 REPO_DORA='~/live/ralph-trades-v3'   # literal $HOME on remote (single-quoted)
 
@@ -91,10 +94,11 @@ CANONICAL_FILES=(
   "services/nt-webhook/RalphFillsExporter.cs"
 )
 
-# Refuse to run on dora itself — this is a Mac-side check and ssh'ing to
-# self would either fail or compare a host against itself.
-if [[ "$(uname -n 2>/dev/null)" == dora* ]] || [[ "${HOSTNAME:-}" == dora* ]]; then
-  echo "REFUSE_RUN_ON_DORA: this script is Mac-side; dora runs nothing." >&2
+# Refuse to run on a deploy box — this is a Mac-side check and ssh'ing to
+# self would either fail or compare a host against itself. The deploy boxes
+# (ralph-live, ralph-discovery) are Linux; the Mac primary is Darwin.
+if [[ "$(uname -s 2>/dev/null)" != "Darwin" ]]; then
+  echo "REFUSE_RUN_OFF_MAC: this script is Mac-side; the deploy boxes run nothing." >&2
   exit 2
 fi
 
@@ -322,7 +326,7 @@ else
   # Four sub-cases, because a blind "safe fast-forward" is only honest when
   # dora is reachable AND its tree is clean AND no runtime file drifted:
   if [[ $DORA_BEHIND -eq 1 ]]; then
-    DEPLOY_CMD="ssh dora 'cd ~/live/ralph-trades-v3 && git pull --ff-only origin main'"
+    DEPLOY_CMD="ssh $DORA_HOST 'cd ~/live/ralph-trades-v3 && git pull --ff-only origin main'"
     echo ""
     if [[ "$ORIGIN_MAIN_SHA" == "origin_main_unresolved" ]]; then
       # Mac's own `git fetch origin main` failed → we have NO source of truth to
@@ -335,7 +339,7 @@ else
     elif [[ -n "$DORA_TRACKED_DIRTY" ]] && [[ "$DORA_TRACKED_DIRTY" != "ssh_failed" ]]; then
       # dora carries uncommitted tracked edits → a plain --ff-only may refuse.
       echo "  ⚠ dora has uncommitted tracked changes — resolve them BEFORE pulling (a plain --ff-only may refuse)."
-      echo "  Inspect: ssh dora 'cd ~/live/ralph-trades-v3 && git status'"
+      echo "  Inspect: ssh $DORA_HOST 'cd ~/live/ralph-trades-v3 && git status'"
     elif [[ $RUNTIME_DRIFT -eq 0 ]]; then
       # reachable + clean + no canonical/count drift → genuinely safe blind FF.
       echo "  Runtime-safe: no canonical engine file drifted — dora is HEAD-behind only (safe fast-forward)."

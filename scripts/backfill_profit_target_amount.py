@@ -19,9 +19,9 @@ Dry-run by default. Pass --apply to write.
 
 Usage:
     # Preview (no writes):
-    ssh dora 'cd ~/live/ralph-trades-v3 && python3 scripts/backfill_profit_target_amount.py'
+    ssh ralph-live 'cd ~/live/ralph-trades-v3 && python3 scripts/backfill_profit_target_amount.py'
     # Apply:
-    ssh dora 'cd ~/live/ralph-trades-v3 && python3 scripts/backfill_profit_target_amount.py --apply'
+    ssh ralph-live 'cd ~/live/ralph-trades-v3 && python3 scripts/backfill_profit_target_amount.py --apply'
 """
 
 import argparse

@@ -122,7 +122,7 @@ The backfill script has a complete mapping of all 38 Ralph instruments to IBKR s
 
 ### Step 2: Add IBKR Credentials to VPS .env
 
-SSH into VPS (`ssh dora`) and add to `~/live/ralph-trades-v3/engine/.env`:
+SSH into VPS (`ssh ralph-live`) and add to `~/live/ralph-trades-v3/engine/.env`:
 
 ```bash
 IBKR_USERNAME=your_ibkr_username

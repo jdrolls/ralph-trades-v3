@@ -257,16 +257,16 @@ Multiple zombie coordinator processes from incomplete restarts. When processes a
 **Diagnosis:**
 ```bash
 # Check process count (should be exactly 17)
-ssh dora "ps aux | grep coordinator | grep -v grep | wc -l"
+ssh ralph-discovery "ps aux | grep coordinator | grep -v grep | wc -l"
 
 # Check hourly throughput (should be ~250-350 runs/hour)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '6 hours' GROUP BY hour ORDER BY hour DESC;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT DATE_TRUNC('hour', run_timestamp) as hour, COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '6 hours' GROUP BY hour ORDER BY hour DESC;\""
 ```
 
 **Fix:**
 Use the atomic restart command:
 ```bash
-ssh dora "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine && pkill -9 -f 'src.coordinator' 2>/dev/null; sleep 3 && systemctl --user start ralph-engine"
 ```
 
 **Prevention:**
@@ -376,7 +376,7 @@ Each worker now atomically claims a unique winner. `SKIP LOCKED` ensures workers
 **Verification:**
 ```bash
 # Check in_progress count matches refinement workers (should be 12)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
 ```
 
 **Key Learning:**
@@ -432,9 +432,9 @@ When parameter schemas change (V3.8 added `base_timeframe`, V3.14 added `contrac
 **Fix:**
 ```bash
 # Stop engine, clear stale optimizer states, restart
-ssh dora "systemctl --user stop ralph-engine && \
-  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
-  systemctl --user start ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'TRUNCATE optimizer_state;'"
+ssh ralph-discovery "systemctl --user start ralph-engine"
 ```
 
 **Prevention:**
@@ -445,10 +445,10 @@ After ANY changes to strategy parameter schemas, you MUST:
 **Verification:**
 ```bash
 # Check for dimension errors (should be 0)
-ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
 
 # Check optimizer states loaded (should be 0 right after truncate)
-ssh dora "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
 ```
 
 ---
@@ -538,7 +538,7 @@ bandit_success = p1_viable or p2_viable or p3_viable
 
 After code fix, reset bandit weights:
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
 ```
 
 **Monitoring:**
@@ -784,18 +784,18 @@ When something goes wrong, check in order:
 
 3. **Is the database accessible?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c "SELECT 1;"
    ```
 
 4. **Are runs being saved?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \
      "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
    ```
 
 5. **What's the failure distribution?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \
      "SELECT failure_reason, COUNT(*) FROM runs 
       WHERE run_timestamp > NOW() - INTERVAL '5 minutes' 
       GROUP BY 1 ORDER BY 2 DESC;"

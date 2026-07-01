@@ -1,6 +1,6 @@
 #!/bin/bash
 # Ralph Trades V3 - Deploy Dashboard Only
-# Usage: ssh dora "bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh"
+# Usage: ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/deploy-dashboard.sh"
 #
 # Use this script when you've only changed dashboard code (React components, 
 # pages, styles). It rebuilds and restarts the Next.js production server.

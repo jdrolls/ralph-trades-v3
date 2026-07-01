@@ -556,26 +556,26 @@ Coordinator processes started outside systemd's cgroup tracking (via `nohup`, `r
 `ps aux | grep src.coordinator | wc -l` always shows N+1 (1 coordinator + N workers with same cmdline via fork). Check PPIDs to distinguish:
 ```bash
 # PPID=systemd = coordinator; PPID=coordinator_PID = worker. All same PPID = healthy.
-ssh dora "ps -o pid,ppid,cmd \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
+ssh ralph-discovery "ps -o pid,ppid,cmd \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
 ```
 
 **Diagnosis:**
 ```bash
 # Multiple different start dates = zombie coordinators (each has its own workers)
-ssh dora "ps aux | grep 'src.coordinator' | grep -v grep | awk '{print \$9, \$2}'"
+ssh ralph-discovery "ps aux | grep 'src.coordinator' | grep -v grep | awk '{print \$9, \$2}'"
 
 # API timing — live/strategies > 2s indicates DB contention from zombie workers
-ssh dora "time curl -s -o /dev/null -w '%{http_code} %{time_total}s' http://localhost:4000/api/live/strategies"
+ssh ralph-live "time curl -s -o /dev/null -w '%{http_code} %{time_total}s' http://localhost:4000/api/live/strategies"
 ```
 
 **Fix:**
 ```bash
 # Kill all stray coordinators (NEVER use && on engine stop — it can timeout silently)
-ssh dora 'pkill -u administrator -f "src.coordinator"'
+ssh ralph-discovery 'pkill -u root -f "src.coordinator"'
 # Wait, then restart cleanly (ExecStartPre in service file handles any remaining strays)
-ssh dora 'systemctl --user start ralph-engine'
+ssh ralph-discovery 'systemctl --user start ralph-engine'
 # Verify: 1 coordinator + 12 workers, all with same PPID
-ssh dora "ps -o pid,ppid \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
+ssh ralph-discovery "ps -o pid,ppid \$(pgrep -f src.coordinator | tr '\n' ' ') 2>/dev/null"
 ```
 
 **Prevention (structural — in place since 2026-04-16):**
@@ -687,7 +687,7 @@ Each worker now atomically claims a unique winner. `SKIP LOCKED` ensures workers
 **Verification:**
 ```bash
 # Check in_progress count matches refinement workers (should be 12)
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT refinement_status, COUNT(*) FROM winners GROUP BY refinement_status;\""
 ```
 
 **Key Learning:**
@@ -743,9 +743,9 @@ When parameter schemas change (V3.8 added `base_timeframe`, V3.14 added `contrac
 **Fix:**
 ```bash
 # Stop engine, clear stale optimizer states, restart
-ssh dora "systemctl --user stop ralph-engine && \
-  PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE optimizer_state;' && \
-  systemctl --user start ralph-engine"
+ssh ralph-discovery "systemctl --user stop ralph-engine"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'TRUNCATE optimizer_state;'"
+ssh ralph-discovery "systemctl --user start ralph-engine"
 ```
 
 **Prevention:**
@@ -756,10 +756,10 @@ After ANY changes to strategy parameter schemas, you MUST:
 **Verification:**
 ```bash
 # Check for dimension errors (should be 0)
-ssh dora "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '5 minutes ago' | grep -i 'dimension' | wc -l"
 
 # Check optimizer states loaded (should be 0 right after truncate)
-ssh dora "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
+ssh ralph-discovery "journalctl --user -u ralph-engine --since '2 minutes ago' | grep 'loaded_optimizer_states'"
 ```
 
 ---
@@ -849,7 +849,7 @@ bandit_success = p1_viable or p2_viable or p3_viable
 
 After code fix, reset bandit weights:
 ```bash
-ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
+ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c 'TRUNCATE bandit_weights;'"
 ```
 
 **Monitoring:**
@@ -1095,18 +1095,18 @@ When something goes wrong, check in order:
 
 3. **Is the database accessible?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c "SELECT 1;"
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c "SELECT 1;"
    ```
 
 4. **Are runs being saved?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \
      "SELECT COUNT(*) FROM runs WHERE run_timestamp > NOW() - INTERVAL '1 minute';"
    ```
 
 5. **What's the failure distribution?**
    ```bash
-   PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \
+   PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \
      "SELECT failure_reason, COUNT(*) FROM runs 
       WHERE run_timestamp > NOW() - INTERVAL '5 minutes' 
       GROUP BY 1 ORDER BY 2 DESC;"

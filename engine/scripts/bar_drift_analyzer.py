@@ -38,7 +38,7 @@ Live side:
 
 BT side:
     `engine/data/daily_bars/<YYYYMMDD>_<SYMBOL>.parquet` written by the
-    executor's per-day OHLCV exporter. Falls back to `ssh dora cat` if
+    executor's per-day OHLCV exporter. Falls back to `ssh ralph-live cat` if
     the file is not present locally.
 
 Acceptance criteria covered (ISC #1-8 from issue #309 body)
@@ -405,7 +405,7 @@ def fetch_bt_bars(
     """Load BT 1m bars for one MT session day.
 
     Returns (df, source_path_used, error_msg). Tries local first; if
-    not found, attempts `ssh dora cat <path>` and reads via BytesIO.
+    not found, attempts `ssh ralph-live cat <path>` and reads via BytesIO.
     Best-effort — caller should handle empty df.
     """
     symbol = _bt_symbol(instrument_id)
@@ -425,13 +425,13 @@ def fetch_bt_bars(
             df = _normalize_parquet_df(df, session_date_mt)
             return df, str(candidate), None
 
-    # Remote fallback: ssh dora cat <path>
+    # Remote fallback: ssh ralph-live cat <path>
     remote_path = f"~/live/ralph-trades-v3/engine/data/daily_bars/{fname}"
     try:
         import subprocess
         from io import BytesIO
         result = subprocess.run(
-            ["ssh", "dora", f"cat {remote_path}"],
+            ["ssh", "ralph-live", f"cat {remote_path}"],
             capture_output=True,
             timeout=30,
             check=False,

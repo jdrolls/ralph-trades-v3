@@ -127,7 +127,7 @@ floor`.
 ## Deploy
 
 1. Apply the migration on dora:
-   `git archive origin/main -- scripts/migrate_2026-06-16_instrument_sl_floor.sql | ssh dora 'tar -xO' | ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph'`
+   `git archive origin/main -- scripts/migrate_2026-06-16_instrument_sl_floor.sql | ssh ralph-live 'tar -xO' | ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph'`
    (additive view; zero live-trading behavior change on apply — nothing reads it until the
    guards run).
 2. Deploy `scripts/refresh_bench.ts` + `scripts/live-trading-check.sh` (git-only; no

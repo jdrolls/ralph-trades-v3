@@ -24,7 +24,7 @@
  * the dora schema-only dump (same fixture as refresh_bench.test.ts). To provision:
  *   docker run --rm -d --name ralph-test-pg -p 55432:5432 -e POSTGRES_PASSWORD=ralph \
  *               -e POSTGRES_USER=ralph -e POSTGRES_DB=ralph postgres:16
- *   ssh dora 'PGPASSWORD=ralph pg_dump -h localhost -U ralph -d ralph --schema-only --no-owner --no-acl' \
+ *   ssh ralph-live 'PGPASSWORD=ralph pg_dump -h 127.0.0.1 -U ralph -d ralph --schema-only --no-owner --no-acl' \
  *     | PGPASSWORD=ralph psql -h localhost -p 55432 -U ralph -d ralph -v ON_ERROR_STOP=0
  *   bun test scripts/__tests__/integration_promote_autobump.test.ts
  *

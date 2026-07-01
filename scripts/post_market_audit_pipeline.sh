@@ -9,15 +9,15 @@
 # Invoked by: cron `preExec` field in ~/live/config/dora/mobile/data/cron/jobs.json
 #
 # Pipeline steps (mirror Audit.md skill workflow, sandbox-safe variant):
-#   1. ssh dora "bash run_full_post_market_audit.sh $AUDIT_DATE" → AUDIT_OUTPUT
+#   1. ssh ralph-live "bash run_full_post_market_audit.sh $AUDIT_DATE" → AUDIT_OUTPUT
 #   2. Parse AUDIT_OUTPUT for STRATEGY_COUNT, TRADE_COUNT, CAT_F findings, CSV_SKIPPED
-#   3. Query dora DB for ORPHAN_COUNT + PHANTOM_COUNT (bench-cohort-excluded)
+#   3. Query ralph-live DB for ORPHAN_COUNT + PHANTOM_COUNT (bench-cohort-excluded)
 #   4. Compute BUG_COUNT + VERDICT (PASS / PARTIAL / FAIL)
 #   5. File a gh issue per Cat F finding (local Mac, gh CLI authed) — dedup-guarded
 #   6. Write MEMORY/REPORTS/post-market/$AUDIT_DATE.md (Mac-local fs write)
 #   7. ATTEST: ls verify the MEMORY file landed (loud-fail if missing)
 #   8. bash send_post_market_telegram.sh ... → Telegram notification
-#   9. ssh dora "log_audit_run.sh post_market cron $RESULT ..." → durable JSONL
+#   9. ssh ralph-live "log_audit_run.sh post_market cron $RESULT ..." → durable JSONL
 #
 # Sandbox detection: this script is designed to run from the Mac launchd /
 # DORA mobile-gateway cron `preExec` shell context — NOT from inside a
@@ -32,13 +32,13 @@
 #
 # Environment overrides (mainly for tests):
 #   PMAUDIT_AUDIT_CMD       command that emits the audit script output
-#                           (default: ssh dora "bash $REMOTE_AUDIT_SCRIPT $AUDIT_DATE")
+#                           (default: ssh ralph-live "bash $REMOTE_AUDIT_SCRIPT $AUDIT_DATE")
 #   PMAUDIT_GH_CMD          command used in place of `gh` (default: gh)
 #   PMAUDIT_TELEGRAM_CMD    command that sends Telegram (default: send_post_market_telegram.sh)
-#   PMAUDIT_LOG_CMD         command used to write JSONL on dora
-#                           (default: ssh dora "bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh ...")
+#   PMAUDIT_LOG_CMD         command used to write JSONL on ralph-live
+#                           (default: ssh ralph-live "bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh ...")
 #   PMAUDIT_DB_CMD          command that runs the orphan/phantom psql query
-#                           (default: ssh dora "PGPASSWORD=ralph psql ...")
+#                           (default: ssh ralph-live "PGPASSWORD=ralph psql ...")
 #   PMAUDIT_REPORT_DIR      where to write the MEMORY report
 #                           (default: $HOME/.claude/PAI/MEMORY/REPORTS/post-market)
 #   PMAUDIT_REPO            gh repo for issue filing (default: jdrolls/ralph-trades-v3)
@@ -117,29 +117,29 @@ REPORT_PATH="$REPORT_DIR/$AUDIT_DATE.md"
 # Default ssh/gh/telegram commands. Test harness overrides these via env vars.
 # IMPORTANT: each *_CMD value must be whitespace-tokenizable into argv form
 # (no embedded quoted args). `read -ra` splits on whitespace and treats quotes
-# as literal characters — `ssh dora "bash foo.sh"` would yield broken tokens.
+# as literal characters — `ssh ralph-live "bash foo.sh"` would yield broken tokens.
 # This is the post-#307 convention; the eval-reparse hazard #305 closed is the
 # same pattern we're locking out here.
-PMAUDIT_AUDIT_CMD_DEFAULT="ssh dora bash ~/live/ralph-trades-v3/scripts/run_full_post_market_audit.sh $AUDIT_DATE"
+PMAUDIT_AUDIT_CMD_DEFAULT="ssh ralph-live bash ~/live/ralph-trades-v3/scripts/run_full_post_market_audit.sh $AUDIT_DATE"
 PMAUDIT_AUDIT_CMD="${PMAUDIT_AUDIT_CMD:-$PMAUDIT_AUDIT_CMD_DEFAULT}"
 PMAUDIT_GH_CMD="${PMAUDIT_GH_CMD:-gh}"
 PMAUDIT_TELEGRAM_CMD="${PMAUDIT_TELEGRAM_CMD:-bash $SCRIPT_DIR/send_post_market_telegram.sh}"
-PMAUDIT_LOG_CMD_DEFAULT="ssh dora bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh"
+PMAUDIT_LOG_CMD_DEFAULT="ssh ralph-live bash ~/live/ralph-trades-v3/scripts/log_audit_run.sh"
 PMAUDIT_LOG_CMD="${PMAUDIT_LOG_CMD:-$PMAUDIT_LOG_CMD_DEFAULT}"
 
 # DB probe command. Receives SQL on stdin, returns two integers separated
 # by '|' on a single line: ORPHAN_COUNT|PHANTOM_COUNT.
 # Both are bench-cohort-excluded per Audit.md Step 3b/3c.
 #
-# Tokens form `ssh dora <env> psql <flags>` so stdin streams Mac → ssh →
-# dora psql, which reads SQL from stdin directly. Tests substitute a mock
+# Tokens form `ssh ralph-live <env> psql <flags>` so stdin streams Mac → ssh →
+# ralph-live psql, which reads SQL from stdin directly. Tests substitute a mock
 # (`bash /tmp/.../mock_db.sh`) that ignores stdin and echoes a canned
 # response. Replaces the pre-#305 design that wrapped SQL in `-c "..."`
 # and eval'd a constructed string — that path silently corrupted the
 # orphan/phantom counts because bash reparsed the multi-line SQL through
 # its own quoting machinery (newlines became command separators, `(`
 # opened a subshell, embedded single quotes broke alignment).
-PMAUDIT_DB_CMD_DEFAULT="ssh dora PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A"
+PMAUDIT_DB_CMD_DEFAULT="ssh ralph-live PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -t -A"
 PMAUDIT_DB_CMD="${PMAUDIT_DB_CMD:-$PMAUDIT_DB_CMD_DEFAULT}"
 
 log() {
@@ -152,16 +152,16 @@ abort() {
 }
 
 # ────────────────────────────────────────────────────────────────────────
-# Step 1 — Run the audit on dora, capture full stdout
+# Step 1 — Run the audit on ralph-live, capture full stdout
 # ────────────────────────────────────────────────────────────────────────
-log "step1: running audit on dora for $AUDIT_DATE"
+log "step1: running audit on ralph-live for $AUDIT_DATE"
 
 # Invoke audit command as argv — no eval reparse. `read -ra` splits
 # PMAUDIT_AUDIT_CMD on whitespace into a token array. Pre-#307 the script
 # eval'd `$PMAUDIT_AUDIT_CMD`, which silently re-interpreted any embedded
 # `;`, `(`, backtick, or single-quote in the constructed string (same
 # class of bug #305 fixed for DB_CMD). Default tokens form a clean
-# ssh-to-dora invocation; tests substitute `bash $TMPDIR/mock_audit.sh`.
+# ssh-to-ralph-live invocation; tests substitute `bash $TMPDIR/mock_audit.sh`.
 read -ra AUDIT_CMD_ARRAY <<<"$PMAUDIT_AUDIT_CMD"
 [[ ${#AUDIT_CMD_ARRAY[@]} -gt 0 ]] || abort "PMAUDIT_AUDIT_CMD is empty — refusing to silently fall through audit step"
 
@@ -239,7 +239,7 @@ log "parsed: strategies=$STRATEGY_COUNT trades=$TRADE_COUNT cat_f=$CAT_F_COUNT c
 # ────────────────────────────────────────────────────────────────────────
 # Step 3 — DB-side orphan + phantom counts (authoritative DB reconciler)
 # ────────────────────────────────────────────────────────────────────────
-log "step3: querying dora DB for orphan + phantom counts"
+log "step3: querying ralph-live DB for orphan + phantom counts"
 
 # Single SQL block returns "ORPHAN_COUNT|PHANTOM_COUNT" on one line.
 # Both queries exclude the bench cohort per Audit.md Step 3b/3c (F6).
@@ -275,11 +275,11 @@ SELECT orphans.c || '|' || phantoms.c FROM orphans, phantoms;"
 # constructed string; bash reparsed the multi-line WITH ... SELECT block
 # and produced silent failures whenever the inner string contained `(`,
 # newlines, or single quotes (which it always did). Default tokens
-# (`ssh dora PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -t -A`)
+# (`ssh ralph-live PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -t -A`)
 # form an ssh invocation that streams local stdin to remote psql.
 #
 # Override authors: PMAUDIT_DB_CMD must be whitespace-tokenizable. No
-# embedded quoted args like `ssh dora "psql -d foo bar"` — `read -ra`
+# embedded quoted args like `ssh ralph-live "psql -d foo bar"` — `read -ra`
 # splits on whitespace and treats quotes as literal characters.
 read -ra DB_CMD_ARRAY <<<"$PMAUDIT_DB_CMD"
 
@@ -607,11 +607,11 @@ if [[ "$REPORT_LANDED" != "true" && "$DRY_RUN" != "1" ]]; then
 fi
 
 # ────────────────────────────────────────────────────────────────────────
-# Step 9 — Durable JSONL audit log on dora (Audit.md Step 7b).
+# Step 9 — Durable JSONL audit log on ralph-live (Audit.md Step 7b).
 # ────────────────────────────────────────────────────────────────────────
 JSONL_LOGGED=false
 if [[ "$DRY_RUN" != "1" ]]; then
-  log "step9: appending JSONL audit log on dora"
+  log "step9: appending JSONL audit log on ralph-live"
 
   case "$VERDICT" in
     PASS)    JSONL_RESULT="pass" ;;

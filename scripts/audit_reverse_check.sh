@@ -21,8 +21,8 @@
 #   audit_reverse_check.sh --force             # send a "test alert" regardless of state
 #
 # Environment:
-#   DORA_HOST              ssh target              (default: dora)
-#   DORA_AUDIT_LOG         path on dora            (default: ~/live/ralph-trades-v3/logs/audit-runs.jsonl)
+#   DORA_HOST              ssh target              (default: ralph-live)
+#   DORA_AUDIT_LOG         path on ralph-live      (default: ~/live/ralph-trades-v3/logs/audit-runs.jsonl)
 #   DORA_AUDIT_HELPER      remote helper script    (default: ~/live/ralph-trades-v3/scripts/audit_runs_today.sh)
 #   PULSE_NOTIFY_URL       local DORA notify URL   (default: http://localhost:31337/notify)
 #   TELEGRAM_FALLBACK_BOT  if pulse unreachable, optional Telegram bot token (env)
@@ -36,7 +36,8 @@
 
 set -uo pipefail
 
-DORA_HOST="${DORA_HOST:-dora}"
+# Post dora→ralph-live split (#808): the post-market audit + its JSONL log live on ralph-live.
+DORA_HOST="${DORA_HOST:-ralph-live}"
 DORA_AUDIT_HELPER="${DORA_AUDIT_HELPER:-\$HOME/live/ralph-trades-v3/scripts/audit_runs_today.sh}"
 PULSE_NOTIFY_URL="${PULSE_NOTIFY_URL:-http://localhost:31337/notify}"
 

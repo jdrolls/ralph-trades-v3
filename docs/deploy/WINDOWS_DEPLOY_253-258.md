@@ -161,7 +161,7 @@ which is fine, it's defensive.
 ### 7. Run the lag query against dora (the canonical post-deploy check)
 
 ```bash
-ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c "
 SELECT account_name,
        EXTRACT(EPOCH FROM (MAX(received_at) - MAX(observed_at))) / 60 AS lag_min
 FROM nt_account_snapshots

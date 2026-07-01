@@ -14,7 +14,7 @@ That is a state-changing job path. A read-only forensics tool cannot faithfully
 reproduce that counterfactual, so this module does honest live-side analysis
 only and cross-references the already recorded #736 verdict fields verbatim.
 
-All database access is via a guarded `ssh dora ... psql ... -c "<select>"`
+All database access is via a guarded `ssh ralph-live ... psql ... -c "<select>"`
 transport. No ORM session is opened and no write-path verifier is imported.
 """
 from __future__ import annotations

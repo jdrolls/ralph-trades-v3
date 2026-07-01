@@ -22,7 +22,7 @@ Output is a:
 
 | ISC | Status |
 |-----|--------|
-| 1. Bar fetch (1m + HTF) for both sides | covered — live from `live_bars`, BT from per-day parquet, with `ssh dora cat` remote fallback |
+| 1. Bar fetch (1m + HTF) for both sides | covered — live from `live_bars`, BT from per-day parquet, with `ssh ralph-live cat` remote fallback |
 | 2. Per-bar Close delta + timestamp alignment + bar count | covered |
 | 3. EMA params from `winners.parameters` JSONB (not hardcoded) | covered — per-strategy-type adapter in `adapt_params()` |
 | 4. Crossover map per side | covered — `detect_crossovers()` mirrors `trend_mtf.generate_signals` |

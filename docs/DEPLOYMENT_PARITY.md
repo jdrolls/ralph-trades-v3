@@ -1,4 +1,4 @@
-# Deployment Parity Check (Mac ↔ dora)
+# Deployment Parity Check (Mac ↔ ralph-live ↔ ralph-discovery)
 
 Filed as part of issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/290) (2026-05-17).
 
@@ -6,7 +6,7 @@ Filed as part of issue [#290](https://github.com/jdrolls/ralph-trades-v3/issues/
 >
 > - **Schedule:** once **daily at 02:00 MT** (launchd `StartCalendarInterval`), not `StartInterval=1800`.
 > - **Entry point:** `~/live/scripts/ralph-parity-selfheal.sh` (operator wrapper, lives in the `jdrolls/live` repo — deliberately OUTSIDE this repo so editing it can't trip the Mac-primary parity baseline). It calls the unchanged read-only `scripts/check-deploy-parity.sh`.
-> - **Self-heal:** on drift, it auto-runs `git pull --ff-only origin main` on **whichever host (dora and/or the Mac primary) is clean and strictly behind origin/main**, then re-verifies. A dirty/diverged/unreachable host is NOT auto-pulled.
+> - **Self-heal:** on drift, it auto-runs `git pull --ff-only origin main` on **whichever host (ralph-live, ralph-discovery, and/or the Mac primary) is clean and strictly behind origin/main**, then re-verifies. A dirty/diverged/unreachable host is NOT auto-pulled.
 > - **Telegram is exception-only:** success and auto-heal are **silent** (logged to `~/Library/Logs/ralph-parity-selfheal.log`). Exactly ONE `🚨 [parity-selfheal]` message fires, and only when an auto-pull could not restore parity (dirty/diverged tree, host unreachable, origin/main unresolved, or still-mismatched after the pull). No more STARTING / OK spam.
 > - **The old wrapper** `scripts/check-deploy-parity-cron.sh` (every-30-min STARTING/OK/FAILED) is **superseded and no longer wired** to launchd. Left in-tree for now; safe to retire in a follow-up.
 > - The "## Telegram alert interpretation", "## Registering the cron", and cadence tables below still describe the old wrapper — treat them as historical until rewritten.
@@ -23,7 +23,7 @@ Two shell artifacts in `scripts/`:
 
 | File | Role |
 |------|------|
-| `scripts/check-deploy-parity.sh` | Read-only hash differ. Computes SHA-256 of N canonical files on Mac (local) and on dora (via `ssh dora "sha256sum ..."`). Exits 0 on full parity, 1 on any mismatch, 2 on operational error (missing local repo, refusing to run on dora itself). |
+| `scripts/check-deploy-parity.sh` | Read-only hash differ. Computes SHA-256 of N canonical files on Mac (local) and on ralph-live (via `ssh ralph-live "sha256sum ..."`). Exits 0 on full parity, 1 on any mismatch, 2 on operational error (missing local repo, refusing to run on ralph-live itself). |
 | `scripts/check-deploy-parity-cron.sh` | launchctl/cron wrapper. Posts a STARTING line to Telegram unconditionally so silence is itself a diagnostic signal. Runs the parity script via gotcha-#81-safe `\|\| EXIT_CODE=$?` pattern. Posts OK or FAILED line with details. |
 
 A stub-harness test (`scripts/test_check_deploy_parity.sh`) proves the wrapper handles every failure shape that matters. The set grew across PRs #291 / #296 / and the post-merge ultrareview hot-fix; rather than enumerate here (it goes stale fast), read the `run_case` invocations in the test file for the current canonical list. `bash scripts/test_check_deploy_parity.sh` prints `ALL_TESTS_PASS` when every case lands.
@@ -147,9 +147,9 @@ The wrapper sends four message shapes:
 | Shape | Meaning | Action |
 |-------|---------|--------|
 | `🔍 [parity-check] STARTING <timestamp>` | Wrapper started. Fires every run. | None — silence in this slot means the alarm itself is down (see fallback sentinel below). |
-| `✅ [parity-check] OK — Mac↔dora parity verified ...` | All canonical files hash-match. | None. |
-| `🚨 [parity-check] FAILED exit=<N> ...` | dora's git state diverged (HEAD ≠ origin/main or tracked-dirty), a content hash mismatched, or ssh failed. Body includes the per-check diff. | **Investigate git, not Syncthing (#743).** `ssh dora "cd ~/live/ralph-trades-v3 && git status && git log --oneline -1"` — if dora is behind, a deploy `git pull --ff-only origin main` was missed; if dora is tracked-dirty, salvage the un-gitted edit to a branch + PR. Re-run via `launchctl kickstart` after fixing. |
-| `🚨 [parity-check] HUNG exit=124 ...` | Parity script exceeded its 90s wall-clock budget. dora is likely unreachable or sshd is slow. | Check `ssh dora "true"` from Mac. If unreachable, the alarm is correctly reporting an infra problem — investigate the Tailscale + ssh path before chasing parity drift. |
+| `✅ [parity-check] OK — Mac↔ralph-live↔ralph-discovery parity verified ...` | All canonical files hash-match. | None. |
+| `🚨 [parity-check] FAILED exit=<N> ...` | A deploy host's git state diverged (HEAD ≠ origin/main or tracked-dirty), a content hash mismatched, or ssh failed. Body includes the per-check diff. | **Investigate git, not Syncthing (#743).** On whichever host the diff names, `ssh ralph-live` (or `ssh ralph-discovery`) `"cd ~/live/ralph-trades-v3 && git status && git log --oneline -1"` — if the host is behind, a deploy `git pull --ff-only origin main` was missed; if it is tracked-dirty, salvage the un-gitted edit to a branch + PR. Re-run via `launchctl kickstart` after fixing. |
+| `🚨 [parity-check] HUNG exit=124 ...` | Parity script exceeded its 90s wall-clock budget. A deploy host is likely unreachable or sshd is slow. | Check `ssh ralph-live "true"` (and `ssh ralph-discovery "true"`) from Mac. If unreachable, the alarm is correctly reporting an infra problem — investigate the Tailscale + ssh path before chasing parity drift. |
 
 The 90s wall-clock budget comes from `timeout 90 "$PARITY_SCRIPT"` in the wrapper (PR #291 review F2). Without it, a hung ssh would block the wrapper indefinitely under launchctl's `StartInterval=1800` semantics, accumulating parallel hung processes.
 
@@ -186,4 +186,4 @@ Run them together. The weekly audit gives you context; the continuous check give
 
 ## Operating model note (cross-reference)
 
-**As of issue #743, the operating model is git-only: dora deploys via `git pull --ff-only origin main` (SSH remote), and Syncthing is no longer in the ralph code path.** An older 2026-05-16 PAI memory entry said "dora deploys via Syncthing, not git" — that described the pre-#743 reality (and the #290 `.stignore` saga, where the engine subtree was silently excluded and Syncthing masqueraded as a working deploy path). That whole class of failure is gone: code reaches dora only through a committed git ref. This parity check's **git-state assertion** (dora `HEAD == origin/main`, clean tree) is now the load-bearing, authoritative alarm; the per-file content hashes are retained as cheap defense-in-depth.
+**As of issue #743, the operating model is git-only: both ralph-live and ralph-discovery deploy via `git pull --ff-only origin main` (SSH remote), and Syncthing is no longer in the ralph code path.** An older 2026-05-16 PAI memory entry said "dora deploys via Syncthing, not git" — that described the pre-#743 reality (and the #290 `.stignore` saga, where the engine subtree was silently excluded and Syncthing masqueraded as a working deploy path). That whole class of failure is gone: code reaches the VPS boxes only through a committed git ref. This parity check's **git-state assertion** (each box's `HEAD == origin/main`, clean tree) is now the load-bearing, authoritative alarm; the per-file content hashes are retained as cheap defense-in-depth.

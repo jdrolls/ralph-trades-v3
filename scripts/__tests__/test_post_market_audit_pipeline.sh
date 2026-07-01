@@ -294,27 +294,27 @@ assert "T4.db_probe_ok=true" "printf '%s' \"\$OUTPUT_4\" | grep -q '^db_probe_ok
 cleanup_tmp
 
 # ────────────────────────────────────────────────────────────────────────
-# Test 4b: real-dora DB integration (manual gate, RUN_LIVE_DB_TEST=1)
+# Test 4b: real ralph-live DB integration (manual gate, RUN_LIVE_DB_TEST=1)
 # ────────────────────────────────────────────────────────────────────────
 # Skipped by default. Exercises the actual production-style invocation
-# (no mock — uses the default `ssh dora PGPASSWORD=ralph psql ...` path).
+# (no mock — uses the default `ssh ralph-live PGPASSWORD=ralph psql ...` path).
 # The mock-based TEST 4 above covers the eval-quoting regression (#305);
 # this test covers the rest of the contract: the default invocation
-# actually reaches dora and returns a parseable `orphan|phantom` line.
+# actually reaches ralph-live and returns a parseable `orphan|phantom` line.
 #
 # Run manually:
 #   RUN_LIVE_DB_TEST=1 bash scripts/__tests__/test_post_market_audit_pipeline.sh
 #
 # Requirements:
-#   - `ssh dora` works without password (key auth)
-#   - dora's postgres is reachable at localhost with ralph/ralph
+#   - `ssh ralph-live` works without password (key auth)
+#   - ralph-live's postgres is reachable at 127.0.0.1 with ralph/ralph
 if [[ "${RUN_LIVE_DB_TEST:-0}" == "1" ]]; then
   echo
-  echo "=== TEST 4b: real-dora DB integration (gated by RUN_LIVE_DB_TEST=1) ==="
+  echo "=== TEST 4b: real ralph-live DB integration (gated by RUN_LIVE_DB_TEST=1) ==="
 
-  # Precondition: ssh dora reachable. If not, SKIP loudly — never silent-pass.
-  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 dora 'true' 2>/dev/null; then
-    echo "  SKIP  T4b: ssh dora unreachable — skipping to avoid silent pass"
+  # Precondition: ssh ralph-live reachable. If not, SKIP loudly — never silent-pass.
+  if ! ssh -o BatchMode=yes -o ConnectTimeout=5 ralph-live 'true' 2>/dev/null; then
+    echo "  SKIP  T4b: ssh ralph-live unreachable — skipping to avoid silent pass"
   else
     setup_tmp
     write_mock_audit SAMPLE_PASS_OUTPUT
@@ -340,7 +340,7 @@ if [[ "${RUN_LIVE_DB_TEST:-0}" == "1" ]]; then
   fi
 else
   echo
-  echo "=== TEST 4b: real-dora DB integration (SKIPPED — set RUN_LIVE_DB_TEST=1 to run) ==="
+  echo "=== TEST 4b: real ralph-live DB integration (SKIPPED — set RUN_LIVE_DB_TEST=1 to run) ==="
 fi
 
 # ────────────────────────────────────────────────────────────────────────
@@ -407,7 +407,7 @@ write_mock_audit SAMPLE_PASS_OUTPUT
 
 cat > "$TMPDIR/mock_db_fail.sh" <<'EOF'
 #!/usr/bin/env bash
-echo "ssh: connect to host dora: Connection refused" >&2
+echo "ssh: connect to host ralph-live: Connection refused" >&2
 exit 1
 EOF
 chmod +x "$TMPDIR/mock_db_fail.sh"

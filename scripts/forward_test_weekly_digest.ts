@@ -18,7 +18,7 @@
  *       • graduation count per firm
  *       • retirement count per firm (broken out by reason)
  *       • average gap_pct trend (or "insufficient data" if 0 retirements)
- *  4. Query LIVE `forward_test_bench` on dora via `ssh dora "psql ..."` for current
+ *  4. Query LIVE `forward_test_bench` (money-path DB on ralph-live) via `ssh ralph-live "psql ..."` for current
  *     bench state (current_testing / graduated / retired per firm + targets).
  *  5. POST single Telegram message (HTML, <1500 chars) via api.telegram.org.
  *  6. Write Markdown summary to ~/.pai/MEMORY/LEARNING/forward_test/weekly/<YYYY-MM-DD>.md.
@@ -40,7 +40,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { execSync } from 'node:child_process';
-import * as os from 'node:os';
 
 // ============================================================================
 // TYPES — mirror the on-disk schema of forward_test_learnings.jsonl as written
@@ -278,16 +277,14 @@ function aggregate(records: LearningRecord[]): AggregateResult {
 function psqlOnDora(sql: string): unknown[] {
   const wrappedSql = `SELECT COALESCE(json_agg(t), '[]'::json) FROM (${sql}) t;`;
   // -A unaligned, -t tuples-only, -X no .psqlrc, -q quiet. Read SQL from stdin.
-  // When running ON dora itself (cron path), use psql directly — there's no
-  // SSH key for dora→dora and the wrapping `ssh dora` would prompt for password
-  // and fail. When running from Mac (smoke test), wrap in SSH.
-  const isOnDora =
-    os.hostname() === 'dora' ||
-    os.hostname().startsWith('dora.') ||
-    process.env.RALPH_LOCAL_PSQL === '1';
-  const cmd = isOnDora
-    ? `PGPASSWORD=${process.env.PGPASSWORD || 'ralph'} psql -h localhost -U ralph -d ralph -A -t -X -q -f -`
-    : `ssh dora "PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -t -X -q -f -"`;
+  // The money-path DB lives on ralph-live. DEFAULT to `ssh ralph-live` — this is correct
+  // from the Mac (smoke test) AND from ralph-discovery, where this digest's timer runs and
+  // which has an ssh path to ralph-live but NO local psql client. Only when running ON
+  // ralph-live itself (DB + psql local; no self-ssh) set RALPH_LOCAL_PSQL=1 to go direct.
+  const useLocalPsql = process.env.RALPH_LOCAL_PSQL === '1';
+  const cmd = useLocalPsql
+    ? `PGPASSWORD=${process.env.PGPASSWORD || 'ralph'} psql -h 127.0.0.1 -U ralph -d ralph -A -t -X -q -f -`
+    : `ssh ralph-live "PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -A -t -X -q -f -"`;
   try {
     const out = execSync(cmd, {
       encoding: 'utf-8',

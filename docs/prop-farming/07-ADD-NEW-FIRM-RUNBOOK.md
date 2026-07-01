@@ -109,7 +109,7 @@ engine/migrations/add_{firm}_firm.sql
 
 Mirror the style of `add_lucid_firm.sql`. Apply on VPS:
 ```bash
-ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph \
+ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph \
   -f ~/live/ralph-trades-v3/engine/migrations/add_{firm}_firm.sql'
 ```
 
@@ -150,13 +150,13 @@ Available: rose, orange, indigo, pink, teal, yellow, lime.
 ### C.1 Deploy code
 
 ```bash
-rsync -avz --exclude '.env' --exclude 'node_modules' --exclude '.venv' \
-  --exclude '.next' --exclude '.git' --exclude '__pycache__' \
-  ~/live/ralph-trades-v3/ dora:~/live/ralph-trades-v3/
+# Deploy is git-only (#743): merge to main first, then pull on the boxes.
+ssh ralph-live "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
+ssh ralph-discovery "cd ~/live/ralph-trades-v3 && git fetch origin main -q && git pull --ff-only origin main"
 
-ssh dora "systemctl --user restart ralph-api ralph-dashboard"
-# Engine does NOT need restart for firm config changes —
-# the scorer loads firm_configs.py fresh each run.
+ssh ralph-live "systemctl --user restart ralph-api ralph-dashboard"
+# Engine does NOT need restart for firm config changes — the scorer loads
+# firm_configs.py fresh each run (picked up on ralph-discovery's next run).
 ```
 
 Verify API sees the new firm:
@@ -168,7 +168,7 @@ curl -s https://ralph.rhds.dev/api/firms | jq '.'
 ### C.2 Kick backfill manually (don't wait for nightly)
 
 ```bash
-ssh dora 'tmux new-session -d -s firm-backfill \
+ssh ralph-discovery 'tmux new-session -d -s firm-backfill \
   "cd ~/live/ralph-trades-v3/engine && \
    python ../scripts/score_winners_for_firms.py \
      --firm topstep \
@@ -180,7 +180,7 @@ Repeat for every account size the firm offers.
 
 For a full-universe backfill (all firms, all sizes, all winners):
 ```bash
-ssh dora 'tmux new-session -d -s firm-backfill-all \
+ssh ralph-discovery 'tmux new-session -d -s firm-backfill-all \
   "cd ~/live/ralph-trades-v3/engine && \
    python ../scripts/backfill_firm_scores.py 2>&1 | \
    tee ~/logs/firm-backfill-full.log"'
@@ -188,13 +188,13 @@ ssh dora 'tmux new-session -d -s firm-backfill-all \
 
 Watch progress:
 ```bash
-ssh dora 'tail -f ~/logs/topstep-backfill-50k.log'
+ssh ralph-discovery 'tail -f ~/logs/topstep-backfill-50k.log'
 ```
 
 ### C.3 Wait and verify
 
 ```bash
-ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c "
   SELECT
     firm,
     account_size,
@@ -220,7 +220,7 @@ Expected after backfill: `scored` equals `SELECT COUNT(*) FROM winners WHERE sta
 Pick 5 winners with strong Apex scores and a rule you know should matter for this firm (e.g., ORB strategies on Tradeify with 40% consistency — expect poor pass rates).
 
 ```bash
-ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -c "
+ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -c "
   SELECT w.id::text::varchar(8) AS id, st.name, w.instrument_id,
          w.apex_potential_score AS apex,
          wfs.eval_pass_rate AS {firm}_pass,
@@ -251,7 +251,7 @@ Confirm the firm's known "bad fits" actually score low — if an ORB strategy sc
 
 Watch the next nightly run's journal:
 ```bash
-ssh dora 'journalctl --user -u ralph-firm-score -f'
+ssh ralph-discovery 'journalctl --user -u ralph-firm-score -f'
 ```
 
 Expected first-run-after-add behavior: scorer finds 0 unscored rows for the new firm (backfill covered them), skips quickly, reports `scored=0, errors=0`.

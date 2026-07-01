@@ -173,7 +173,7 @@ if (( NEWEST_MTIME < SILENCE_EPOCH )); then
         MSG="${MSG}Threshold: ${SILENCE_DAYS}d%0A%0A"
         MSG="${MSG}Likely cause: sunday-ibkr-backfill.timer never fired OR Sunday backfill aborting before parquet write.%0A%0A"
         MSG="${MSG}Recovery:%0A"
-        MSG="${MSG}<code>ssh dora</code>%0A"
+        MSG="${MSG}<code>ssh ralph-live</code>%0A"
         MSG="${MSG}<code>cd ~/live/ralph-trades-v3/engine</code>%0A"
         MSG="${MSG}<code>source .venv/bin/activate</code>%0A"
         MSG="${MSG}<code>python3 ../scripts/ibkr_backfill.py --days 90</code>%0A%0A"

@@ -1,6 +1,6 @@
 # Verifying dashboard changes against real VPS data
 
-Notes for verifying frontend changes that consume `/api/*` endpoints, when production data lives on the VPS (`ssh dora`) and local Postgres is stale (12-table dev instance, see `feedback_local_db_is_stale_use_vps.md`).
+Notes for verifying frontend changes that consume `/api/*` endpoints, when production data lives on the VPS (`ssh ralph-live`) and local Postgres is stale (12-table dev instance, see `feedback_local_db_is_stale_use_vps.md`).
 
 > **Updated:** 2026-04-27
 
@@ -8,7 +8,7 @@ Notes for verifying frontend changes that consume `/api/*` endpoints, when produ
 
 ## The trap: full E2E through SSH tunnel doesn't work
 
-The natural instinct — run `bun run dev` locally, `ssh -L 4000:localhost:4000 dora` to point the dashboard at the real API, navigate via Browser, click around — fails. Pages hang on "Loading..." indefinitely:
+The natural instinct — run `bun run dev` locally, `ssh -L 4000:localhost:4000 ralph-live` to point the dashboard at the real API, navigate via Browser, click around — fails. Pages hang on "Loading..." indefinitely:
 
 - The runs table is 46 GB and the engine holds load average 5–6 most of the time.
 - Postgres `statement_timeout` is 10 s; many `/api/stats*` and `/api/learning/*` queries already brush against it under engine load.
@@ -27,7 +27,7 @@ Curl the endpoint via the dashboard proxy, write a small static HTML that render
 
 ```bash
 # Forward the API to localhost (background, persists for the session)
-ssh -L 4000:localhost:4000 -N -f dora
+ssh -L 4000:localhost:4000 -N -f ralph-live
 
 # Start the dashboard with auth disabled-by-trivial-password
 cd dashboard && RALPH_SITE_PASSWORD=test-local bun run dev &

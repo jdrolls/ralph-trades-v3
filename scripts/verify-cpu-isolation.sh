@@ -2,8 +2,8 @@
 # verify-cpu-isolation.sh — #681 acceptance harness: prove ralph-live holds >=1 core while a
 # synthetic full discovery-style load pegs user.slice. Run ON dora.
 #
-#   ssh dora "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
-#   ssh dora "ALLOW_PROD_STRESS=1 HOGS=32 THRESHOLD=0.90 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+#   ssh ralph-live "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+#   ssh ralph-live "ALLOW_PROD_STRESS=1 HOGS=32 THRESHOLD=0.90 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
 #
 # It spawns HOGS busy-loops as the invoking user (→ user.slice, the throttled side), RESTARTS
 # ralph-live (passwordless via the dora sudoers rule), samples ralph-live's cgroup CPU during
@@ -54,7 +54,7 @@ if [ "$ALLOW_PROD_STRESS" != "1" ]; then
 fi
 if [ "$SKIP_DB_CHECK" != "1" ]; then
   # FAIL-CLOSED on missing psql (Forge #742 re-verify CRITICAL): the documented invocation is
-  # non-interactive `ssh dora "..."`, and repo gotcha #7 documents tools dropping off the
+  # non-interactive `ssh ralph-live "..."`, and repo gotcha #7 documents tools dropping off the
   # non-interactive SSH PATH. A `&& command -v psql` short-circuit would SKIP the open-position
   # block when psql is absent and still peg cores + restart the executor — a side door. So a
   # missing psql is a hard refusal, sharing the psql-ERR fail-closed path.
@@ -62,7 +62,7 @@ if [ "$SKIP_DB_CHECK" != "1" ]; then
     echo "✗ psql not on PATH — cannot verify open positions before restarting the executor." >&2
     echo "  Set SKIP_DB_CHECK=1 ONLY if you have confirmed no open positions another way." >&2
     exit 1; }
-  OPEN="$(PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -tAc \
+  OPEN="$(PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -tAc \
           'SELECT COUNT(*) FROM live_positions WHERE closed_at IS NULL' 2>/dev/null || echo ERR)"
   if [ "$OPEN" = "ERR" ]; then
     echo "✗ could not query open positions (psql failed) — refusing to restart the executor blind." >&2

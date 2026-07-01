@@ -530,7 +530,7 @@ systemctl --user restart ralph-api
 |----------|----------|
 | **Dashboard** | http://38.247.148.8:3000 or https://ralph.rhds.dev |
 | **API** | http://38.247.148.8:4000 |
-| **VPS SSH** | `ssh dora` |
+| **VPS SSH** | `ssh ralph-live` (money path) · `ssh ralph-discovery` (discovery engine) |
 | **GitHub** | https://github.com/jdrolls/ralph-trades-v3 |
 | **Database** | `postgresql://ralph:ralph@localhost:5432/ralph` |
 

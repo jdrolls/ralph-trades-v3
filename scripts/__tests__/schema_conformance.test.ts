@@ -9,7 +9,7 @@
  * they shipped. Snapshot refresh cadence: weekly via cron — tracked in
  * FU-2026-05-22-SCHEMA-SNAPSHOT-CRON. Manual refresh:
  *
- *   ssh dora 'PGPASSWORD=ralph psql -h localhost -U ralph -d ralph -A -F"|" -t \
+ *   ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -A -F"|" -t \
  *     -c "SELECT table_name || ''|'' || column_name || ''|'' || data_type \
  *         FROM information_schema.columns WHERE table_schema=''public'' \
  *         ORDER BY table_name, column_name"' \

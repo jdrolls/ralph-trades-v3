@@ -44,17 +44,17 @@ Ralph Trades V3 is a **self-learning strategy discovery engine** that:
 
 ### Check Status
 ```bash
-ssh dora "curl -s http://localhost:4000/api/stats | python3 -m json.tool"
+ssh ralph-live "curl -s http://localhost:4000/api/stats | python3 -m json.tool"
 ```
 
 ### View Live Logs
 ```bash
-ssh dora "tail -f ~/live/ralph-trades-v3/engine/engine.log"
+ssh ralph-discovery "tail -f ~/live/ralph-trades-v3/engine/engine.log"
 ```
 
 ### Query Database
 ```bash
-ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph"
+ssh ralph-live "PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph"
 ```
 
 **Useful Queries:**
@@ -161,10 +161,10 @@ The live trading system uses IBKR for market data and CrossTrade (NinjaTrader we
 **Quick check:**
 ```bash
 # Is the live executor running?
-ssh dora "ps aux | grep src.live | grep -v grep"
+ssh ralph-live "ps aux | grep src.live | grep -v grep"
 
 # Recent live positions
-ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT * FROM live_positions ORDER BY opened_at DESC LIMIT 5;\""
+ssh ralph-live "PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -c \"SELECT * FROM live_positions ORDER BY opened_at DESC LIMIT 5;\""
 ```
 
 ---
@@ -175,12 +175,12 @@ ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -c \"SELECT * F
 **Cause:** JavaScript chunks returning 400 errors
 **Fix:** Rebuild dashboard via systemd:
 ```bash
-ssh dora "systemctl --user restart ralph-dashboard"
+ssh ralph-live "systemctl --user restart ralph-dashboard"
 ```
 
 Or manual rebuild:
 ```bash
-ssh dora "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && systemctl --user restart ralph-dashboard"
+ssh ralph-live "cd ~/live/ralph-trades-v3/dashboard && rm -rf .next && ~/.bun/bin/bun run build && systemctl --user restart ralph-dashboard"
 ```
 
 ### API returns 0 runs
@@ -197,17 +197,17 @@ WHERE apex_potential_score IS NULL;
 ### Engine stopped
 **Check status:**
 ```bash
-ssh dora "systemctl --user status ralph-engine"
+ssh ralph-discovery "systemctl --user status ralph-engine"
 ```
 
 **View logs:**
 ```bash
-ssh dora "journalctl --user -u ralph-engine -n 100"
+ssh ralph-discovery "journalctl --user -u ralph-engine -n 100"
 ```
 
 **Restart (user-level systemd):**
 ```bash
-ssh dora "systemctl --user restart ralph-engine"
+ssh ralph-discovery "systemctl --user restart ralph-engine"
 ```
 
 > **⚠️ Never use `sudo systemctl` for ralph-engine!** See KNOWN_ISSUES.md for why.
@@ -216,7 +216,7 @@ ssh dora "systemctl --user restart ralph-engine"
 **Cause:** Migration not run
 **Fix:**
 ```bash
-ssh dora "PGPASSWORD='ralph' psql -h localhost -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_v3-8_timeframe.sql"
+ssh ralph-live "PGPASSWORD='ralph' psql -h 127.0.0.1 -U ralph -d ralph -f ~/live/ralph-trades-v3/scripts/migrate_v3-8_timeframe.sql"
 ```
 
 ---

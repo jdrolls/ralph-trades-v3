@@ -66,7 +66,7 @@ ssh -t dora "sudo bash ~/live/ralph-trades-v3/scripts/apply-cpu-isolation.sh"
 # Verify the #681 acceptance (DESTRUCTIVE: pegs all cores + restarts the executor — run in a
 # maintenance window with market closed; refuses to run without the opt-in flag, and hard-blocks
 # if there are open live positions unless ALLOW_OPEN_POSITIONS=1):
-ssh dora "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
+ssh ralph-live "ALLOW_PROD_STRESS=1 bash ~/live/ralph-trades-v3/scripts/verify-cpu-isolation.sh"
 
 # Revert:
 ssh -t dora "sudo rm /etc/systemd/system/{user,system}.slice.d/50-ralph-cpu-isolation.conf && sudo systemctl daemon-reload"
