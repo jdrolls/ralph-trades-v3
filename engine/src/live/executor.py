@@ -320,6 +320,49 @@ def _compute_real_balance_stale(
     return (now - ts).total_seconds() > threshold_seconds
 
 
+# #829: a broker snapshot (nt_account_snapshots) older than this is treated as
+# STALE by the firm-floor breaker → BLOCK (fail-closed). NT publishes an
+# AccountItemUpdate snapshot every ~60s; 180s tolerates a couple of missed beats
+# but blocks a genuine outage. This is the DEFAULT; the live value is read from
+# settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
+NT_SNAPSHOT_STALENESS_SECONDS = 180.0
+
+
+def _compute_snapshot_stale(
+    observed_at: Optional[datetime],
+    now: datetime,
+    threshold_seconds: float = NT_SNAPSHOT_STALENESS_SECONDS,
+) -> bool:
+    """#829: decide whether an nt_account_snapshots row is STALE for the firm-floor breaker.
+
+    Pure, unit-testable. Freshness is computed as ``now − observed_at`` where
+    ``observed_at`` is the NT-side EMISSION timestamp of the snapshot (when NT
+    actually observed the account balance), NOT any DB-write/stored ``received_at``
+    or ``balance_updated_at`` stamp — a stored stamp can be refreshed without the
+    underlying data being current, which is exactly the staleness blind spot #829
+    fixes. Returns True (stale → the caller BLOCKS) whenever freshness cannot be
+    proven fresh, so the money-path gate fails CLOSED:
+
+    - ``observed_at is None`` (no snapshot / untimestamped) → True.
+    - tz-aware ``observed_at`` is normalized to naive UTC before comparison.
+    - a FUTURE-dated snapshot (``observed_at`` more than a small skew ahead of
+      ``now``) is suspect (clock skew / bad data) → True.
+    - otherwise True iff ``now − observed_at`` exceeds ``threshold_seconds``.
+
+    ``now`` must be naive UTC (callers pass ``datetime.utcnow()``).
+    """
+    if observed_at is None:
+        return True
+    ts = observed_at
+    if ts.tzinfo is not None:
+        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
+    age = (now - ts).total_seconds()
+    # Future-dated beyond a 60s skew tolerance → do not trust it.
+    if age < -60.0:
+        return True
+    return age > threshold_seconds
+
+
 def _derive_has_real_account(
     has_real_prop_account: bool,
     follower_accounts,
@@ -890,6 +933,13 @@ class LiveStrategy:
     real_account_size: Optional[float] = None
     real_firm: Optional[str] = None
     real_drawdown_type: Optional[str] = None
+    # #829: NT account_name of the most-at-risk prop_farm_accounts row (the SAME
+    # row that supplies real_hwm / real_firm above). This is the join key into
+    # nt_account_snapshots (keyed on account_name) for the fail-closed firm-floor
+    # snapshot breaker. None for bench seats or a real row with a NULL account_name
+    # (the #553 gap) — in which case no snapshot resolves and the breaker fails
+    # CLOSED (blocks) for that real seat.
+    real_account_name: Optional[str] = None
     # #476: when prop_farm_accounts.balance_updated_at was last stamped. Naive UTC
     # (mirrors the DB TIMESTAMP column). Drives the max_drawdown breaker's staleness
     # guard via _compute_real_balance_stale(); None → treated as STALE (fail-safe).
@@ -1100,6 +1150,15 @@ class StrategyExecutor:
         self._dark_watch_active: set[str] = set()  # instruments currently alerted-dark (ack-on-clear)
         self._dark_watch_last_check: float = 0.0   # monotonic of last watchdog pass (5-min throttle)
 
+        # #829: short-TTL cache for the firm-floor breaker's nt_account_snapshots
+        # read. Keyed on account_name → (monotonic_fetched_at, snapshot_or_None).
+        # A ~5s TTL keeps the read event-driven per entry attempt (≪ the 60s snapshot
+        # cadence, so a new snapshot is seen within ~5s of landing) without a DB
+        # round-trip on every single tick. Freshness is still computed from the
+        # snapshot's own observed_at, so the cache TTL never masks a stale feed.
+        self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
+        self._snapshot_cache_ttl_s: float = 5.0
+
         # Strategy type name cache (populated in load_strategies)
         self._strategy_names: dict[str, str] = {}  # strategy_type_id -> human name
 
@@ -1173,6 +1232,10 @@ class StrategyExecutor:
                            real_bal.firm AS real_firm,
                            real_bal.drawdown_type AS real_drawdown_type,
                            real_bal.balance_updated_at AS real_balance_updated_at,
+                           -- #829: NT account_name of the most-at-risk prop row —
+                           -- the join key into nt_account_snapshots for the
+                           -- fail-closed firm-floor snapshot breaker.
+                           real_bal.account_name AS real_account_name,
                            -- #516: profit target and account id surfaced ONLY
                            -- for status='eval' rows. NULL for every other
                            -- status so real_profit_target acts as the eval-seat
@@ -1236,7 +1299,7 @@ class StrategyExecutor:
                         SELECT pfa.id, pfa.current_balance, pfa.high_water_mark,
                                pfa.account_size, pfa.firm, pfa.drawdown_type,
                                pfa.balance_updated_at, pfa.profit_target_amount,
-                               pfa.status
+                               pfa.status, pfa.account_name
                         FROM prop_farm_accounts pfa
                         WHERE pfa.sim_account_id = sa.id
                           AND pfa.status IN (
@@ -1376,6 +1439,8 @@ class StrategyExecutor:
                 real_firm=row.real_firm,
                 real_drawdown_type=row.real_drawdown_type,
                 real_balance_updated_at=row.real_balance_updated_at,
+                # #829: NT account_name join key into nt_account_snapshots.
+                real_account_name=row.real_account_name,
                 # #388: carried cumulative P&L (defaults to 0).
                 historical_pnl=float(row.historical_pnl or 0),
                 # Heartbeat-safety + any other per-strategy cap: hydrate the
@@ -1681,6 +1746,71 @@ class StrategyExecutor:
         # reload checks so a DB correction clears stale validation failures
         # without forcing the heavy strategy reload / IBKR resubscribe path.
         await self._maybe_refresh_follower_accounts()
+
+    def _read_latest_account_snapshot(
+        self, account_name: Optional[str]
+    ) -> Optional[tuple[float, datetime]]:
+        """#829: latest nt_account_snapshots (balance, observed_at) for an account.
+
+        Returns ``(balance, observed_at)`` where ``balance`` is the more
+        conservative of cash_value / net_liquidation (equal at entry time, since
+        entries are flat-gated) and ``observed_at`` is the NT-side EMISSION
+        timestamp used for the NOW − observed_at freshness computation. Returns
+        ``None`` on a missing account_name, no snapshot row, or ANY error — the
+        caller treats None as "no fresh broker truth" → BLOCK (fail-closed), so a
+        DB hiccup can never silently open the gate.
+
+        A ~5s in-process cache (keyed on account_name) keeps this event-driven per
+        entry attempt without a per-tick DB round-trip; the cached value still
+        carries the real observed_at, so staleness is never masked by the cache.
+        """
+        if not account_name:
+            return None
+        key = str(account_name)
+        now_mono = _time_mod.monotonic()
+        cached = self._snapshot_cache.get(key)
+        if cached is not None and (now_mono - cached[0]) < self._snapshot_cache_ttl_s:
+            return cached[1]
+
+        from sqlalchemy import text
+
+        result: Optional[tuple[float, datetime]] = None
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text("""
+                        SELECT cash_value, net_liquidation, observed_at
+                        FROM nt_account_snapshots
+                        WHERE account_name = :acct
+                        ORDER BY observed_at DESC
+                        LIMIT 1
+                    """),
+                    {"acct": key},
+                ).fetchone()
+            if row is not None and row.observed_at is not None:
+                cash = float(row.cash_value) if row.cash_value is not None else None
+                netliq = (
+                    float(row.net_liquidation)
+                    if row.net_liquidation is not None
+                    else None
+                )
+                # Conservative equity: the lower of the two when both present (a
+                # losing open position pulls net_liquidation below cash_value; at
+                # entry time — flat — they are equal). NOT NULL in schema, but be
+                # defensive so a NULL never crashes the money-path read.
+                candidates = [v for v in (cash, netliq) if v is not None]
+                if candidates:
+                    result = (min(candidates), row.observed_at)
+        except Exception as exc:  # noqa: BLE001 — fail-closed: None → caller BLOCKS
+            log.warning(
+                "firm_floor_snapshot_read_failed: account=%s err=%s — treating as "
+                "no snapshot (breaker will BLOCK, fail-closed)",
+                key, exc,
+            )
+            result = None
+
+        self._snapshot_cache[key] = (now_mono, result)
+        return result
 
     def _read_follower_accounts_from_db(self, ids: list[int]) -> dict[int, list[str]]:
         """Read current follower account names for loaded live strategies."""
@@ -10395,6 +10525,58 @@ class StrategyExecutor:
                             )
                             _real_balance_stale = True
 
+                    # #829: firm-floor snapshot breaker inputs. Read the FRESH 60s
+                    # nt_account_snapshots broker truth ONLY for a real seat whose
+                    # per-seat DLL is inert (NULL/0) and only when the breaker is
+                    # armed — every other seat skips the read entirely (byte-identical).
+                    # The read is event-driven here (per entry attempt, ≪60s cadence);
+                    # freshness is computed as NOW − observed_at (the NT emission ts),
+                    # NOT any stored/write timestamp. Missing snapshot / unresolved
+                    # account_name → snapshot_balance None + snapshot_stale True →
+                    # can_trade BLOCKS (fail-closed).
+                    _has_real_account = _derive_has_real_account(
+                        strategy.has_real_prop_account,
+                        strategy.follower_accounts,
+                    )
+                    _snapshot_balance = None
+                    _snapshot_stale = None
+                    if self.risk.firm_floor_breaker_enabled and _has_real_account:
+                        _dll_inert = (
+                            strategy.daily_loss_limit is None
+                            or strategy.daily_loss_limit <= 0
+                        )
+                        if _dll_inert:
+                            try:
+                                _snap = self._read_latest_account_snapshot(
+                                    strategy.real_account_name
+                                )
+                            except Exception as _snap_exc:  # noqa: BLE001 — fail-closed
+                                log.warning(
+                                    "firm_floor_snapshot_lookup_failed: strategy_id=%d err=%s — BLOCK (fail-closed)",
+                                    strategy.id, _snap_exc,
+                                )
+                                _snap = None
+                            if _snap is not None:
+                                _snapshot_balance = _snap[0]
+                                try:
+                                    from src.config import get_settings as _get_settings
+                                    _max_age = float(
+                                        getattr(
+                                            _get_settings(),
+                                            "ralph_firm_floor_snapshot_max_age_seconds",
+                                            NT_SNAPSHOT_STALENESS_SECONDS,
+                                        )
+                                    )
+                                except Exception:  # noqa: BLE001 — safe default
+                                    _max_age = NT_SNAPSHOT_STALENESS_SECONDS
+                                _snapshot_stale = _compute_snapshot_stale(
+                                    _snap[1], datetime.utcnow(), _max_age
+                                )
+                            else:
+                                # No snapshot / unresolved account_name → fail closed.
+                                _snapshot_balance = None
+                                _snapshot_stale = True
+
                     can_trade, reason = self.risk.can_trade(
                         strategy_id=strategy.id,
                         current_position=strategy.current_position,
@@ -10438,6 +10620,11 @@ class StrategyExecutor:
                             strategy.has_real_prop_account,
                             strategy.follower_accounts,
                         ),
+                        # #829: fresh broker-truth firm-floor snapshot breaker inputs.
+                        # None/None when the breaker is disarmed or the seat is not a
+                        # real NULL-DLL seat → the gate is a no-op for that seat.
+                        snapshot_balance=_snapshot_balance,
+                        snapshot_stale=_snapshot_stale,
                     )
 
                     if not can_trade:

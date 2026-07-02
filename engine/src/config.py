@@ -294,6 +294,23 @@ class Settings(BaseSettings):
     ralph_data_refresh_time: str = Field(default="18:00")
     ralph_data_backfill_days: int = Field(default=365)
 
+    # #829: firm-floor snapshot breaker. When True, the live RiskManager gates
+    # NEW entries on real seats whose per-seat daily_loss_limit is NULL/0 against
+    # the FRESH 60s nt_account_snapshots broker truth (PR#209), failing CLOSED
+    # (missing/stale snapshot BLOCKS). Closes the composite-critical gap where
+    # such seats have no effective intraday account-floor protection in
+    # backtest-faithful mode (#247 unbuilt, #387 skipped in faithful, #476 on
+    # ~daily balances). Default OFF → byte-identical until explicitly armed, after
+    # live snapshot resolution is confirmed for every real NULL-DLL seat.
+    ralph_firm_floor_snapshot_breaker_enabled: bool = Field(default=False)
+    # #829: a broker snapshot older than this (NOW − observed_at, seconds) is
+    # treated as STALE by the firm-floor breaker → BLOCK (fail-closed). NT publishes
+    # every ~60s; 180s tolerates a couple of missed beats but blocks a genuine feed
+    # outage. Far tighter than any firm daily-reset boundary, so a cross-day-stale
+    # snapshot is always blocked (the #472/#629 boundary is owned by the EOD HWM
+    # ratchet in the daily balance pipeline, not by this intraday gate).
+    ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=180.0)
+
     # V4.0: Performance Monitoring
     ralph_winner_reeval_enabled: bool = Field(default=True)
     ralph_degradation_profit_threshold: float = Field(default=0.5)

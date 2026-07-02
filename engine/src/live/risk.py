@@ -28,6 +28,15 @@ log = logging.getLogger(__name__)
 # mask the durable record. The string remains for operator-facing _dbg_risk_reasons.
 MAX_DRAWDOWN_CIRCUIT_BREAKER_REASON = "max_drawdown_circuit_breaker"
 
+# #829: fallback worst-case single-trade loss (dollars) used ONLY by the
+# firm-floor snapshot breaker when the caller could not size a per-contract
+# worst case (no sl_ticks). It exists so the fail-CLOSED snapshot breaker still
+# keeps a real cushion in front of the firm trailing floor instead of degrading
+# to "block only once already at/through the floor" (which would be a residual
+# fail-open on a seat with no SL-derived sizing). All current live NULL-DLL
+# seats carry sl_ticks, so this is a belt-and-suspenders default, not the norm.
+FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS = 500.0
+
 
 def _post_unloaded_persistent_telegram(strategy_id: int, unmeasurable_for: float) -> None:
     """#576 ask 3: synchronous body of the persistent unloaded-balance Telegram
@@ -178,6 +187,40 @@ class RiskManager:
                 "(real_account_near_drawdown_floor, global_position_limit, "
                 "global_daily_loss_limit). Per-strategy gates still enforced."
             )
+        # #829: firm-floor snapshot breaker. The composite-critical gap the audit
+        # found is that for real seats whose per-seat DLL is NULL/0 (tradeify/
+        # bulenox/lucid/mffu/tradeday/blueguardian + Apex-intraday) there is NO
+        # effective intraday account-floor protection: the #247 order-time gate was
+        # never built, the #387 near-floor gate is SKIPPED in backtest-faithful mode
+        # (which prod runs), and the #476 real-balance breaker reads the ~daily
+        # balance feed (treated fresh for 4.5 days). This breaker closes that gap by
+        # blocking NEW entries for those seats when the FRESH 60s broker-truth
+        # snapshot (nt_account_snapshots, PR#209) shows the account at/near its firm
+        # trailing floor — and, unlike #387, it FAILS CLOSED: a missing or stale
+        # snapshot BLOCKS entries (never skips the gate). It runs in faithful mode
+        # too (real seats only), mirroring the #550b posture. The executor feeds it
+        # fresh snapshot equity + a freshness verdict computed as NOW − emission_ts
+        # (nt_account_snapshots.observed_at), read event-driven per entry attempt
+        # (≪ the 60s snapshot cadence).
+        #
+        # `is True` (not bool()) is deliberate: this arms a MONEY-PATH breaker that
+        # can halt live entries, so only an explicit real-True settings value may
+        # arm it — a stray truthy object (e.g. a MagicMock'd config in tests) must
+        # NOT silently enable it. Default OFF → byte-identical to prior behavior;
+        # armed via RALPH_FIRM_FLOOR_SNAPSHOT_BREAKER_ENABLED once live snapshot
+        # resolution is confirmed for every real NULL-DLL seat.
+        self._firm_floor_breaker_enabled: bool = (
+            getattr(get_settings(), "ralph_firm_floor_snapshot_breaker_enabled", False)
+            is True
+        )
+        # Throttle for the firm-floor breaker's block logging (per strategy).
+        self._last_firm_floor_log: dict[int, float] = {}
+        if self._firm_floor_breaker_enabled:
+            log.warning(
+                "risk_firm_floor_snapshot_breaker=ON — real seats with NULL/0 "
+                "daily_loss_limit are fail-CLOSED gated on fresh nt_account_snapshots "
+                "broker truth (missing/stale snapshot BLOCKS new entries)."
+            )
 
     def can_trade(
         self,
@@ -199,6 +242,8 @@ class RiskManager:
         contract_worst_case_loss: Optional[float] = None,
         real_balance_safety_buffer: float = 2.0,
         has_real_account: bool = False,
+        snapshot_balance: Optional[float] = None,
+        snapshot_stale: Optional[bool] = None,
     ) -> tuple[bool, str]:
         """Check if a strategy is allowed to trade.
 
@@ -574,6 +619,31 @@ class RiskManager:
         if deferred_floor_block:
             return False, "real_account_near_drawdown_floor"
 
+        # #829: firm-floor snapshot breaker (fail-CLOSED, faithful-mode-active).
+        # Placed AFTER the max_drawdown breaker chain so a genuine maxDD breach
+        # still disables + records the durable blowout_events cliff first; this
+        # softer new-entry block only applies to a seat that survived the chain.
+        # Targets real seats whose per-seat DLL floor is inert (NULL/0) — exactly
+        # the composite-critical gap. A fresh broker snapshot showing the account
+        # at/near its firm trailing floor blocks new entries; a missing or stale
+        # snapshot ALSO blocks (fail closed — we never trade a real account whose
+        # live equity we cannot currently measure). Non-latching soft block: the
+        # seat auto-recovers the instant a fresh, safe snapshot arrives.
+        if self._firm_floor_breaker_enabled and has_real_account:
+            _firm_floor_reason = self._firm_floor_snapshot_decision(
+                strategy_id=strategy_id,
+                daily_loss_limit=daily_loss_limit,
+                snapshot_balance=snapshot_balance,
+                snapshot_stale=snapshot_stale,
+                high_water_mark=high_water_mark,
+                firm=firm,
+                account_size=account_size,
+                contract_worst_case_loss=contract_worst_case_loss,
+                real_balance_safety_buffer=real_balance_safety_buffer,
+            )
+            if _firm_floor_reason:
+                return False, _firm_floor_reason
+
         # Global position limit (LIVE-ONLY — cross-fleet cap the backtest does
         # not model; skipped in backtest-faithful mode).
         if (
@@ -596,6 +666,135 @@ class RiskManager:
             return False, "global_daily_loss_limit"
 
         return True, ""
+
+    def _firm_floor_snapshot_decision(
+        self,
+        *,
+        strategy_id: int,
+        daily_loss_limit: Optional[float],
+        snapshot_balance: Optional[float],
+        snapshot_stale: Optional[bool],
+        high_water_mark: Optional[float],
+        firm: Optional[str],
+        account_size: Optional[float],
+        contract_worst_case_loss: Optional[float],
+        real_balance_safety_buffer: float,
+    ) -> str:
+        """#829: decide whether the firm-floor snapshot breaker blocks a NEW entry.
+
+        Returns a non-empty block reason string to BLOCK, or "" to allow (fall
+        through to the remaining gates). Only ever called for a real seat with the
+        breaker armed. Pure w.r.t. I/O (all inputs are supplied by the executor);
+        the DB read of the snapshot happens in the executor, and freshness is
+        computed there as NOW − nt_account_snapshots.observed_at (emission_ts).
+
+        FAIL-CLOSED contract (the whole point of #829 — the fleet's documented
+        bias is fail-OPEN: #387, #652, HFT-policy leg — this gate must not add
+        another fail-open path):
+          • DLL is a real positive floor  → return "" (a working per-seat DLL gate
+            already provides intraday protection; this breaker targets ONLY the
+            NULL/0-DLL gap, and staying out keeps DLL seats byte-identical).
+          • floor basis missing (hwm/firm/account_size None) → BLOCK. A real seat
+            reaches here only via use_real (balance + hwm both loaded), so a
+            missing firm/account_size is a genuine config hole on a real seat →
+            we do not trade an account whose floor we cannot size.
+          • no fresh snapshot (snapshot_balance None, or snapshot_stale is not
+            exactly False) → BLOCK. We never trade a real account whose live equity
+            we cannot currently measure.
+          • firm config lookup fails → BLOCK (opposite of #387's fail-open).
+          • fresh equity within `buffer × worst_case` of the firm trailing floor
+            (or at/through it) → BLOCK.
+          • otherwise → "" (allow).
+
+        Floor math: floor = high_water_mark − firm.trailing_drawdown. high_water_mark
+        is the prop_farm_accounts EOD high-water mark; every current NULL-DLL firm
+        is EOD-trailing (drawdown_type='eod'), so the floor is intraday-CONSTANT and
+        ratchets only at the firm's EOD boundary via the (separate) daily balance
+        pipeline — this intraday breaker therefore needs no within-day reset, and a
+        cross-day-stale snapshot is already blocked by the executor's freshness
+        threshold (≪ one trading day). That is how the #472/#629 daily-reset-boundary
+        caution is honored here: the reset boundary lives in the EOD HWM ratchet, and
+        the intraday gate only ever trusts current, fresh broker truth.
+        """
+        # A working per-seat DLL already provides an intraday floor — this breaker
+        # exists only to cover the NULL/0-DLL gap. Leave DLL seats byte-identical.
+        if daily_loss_limit is not None and daily_loss_limit > 0:
+            return ""
+
+        def _throttled_log(level_fn, msg: str, *args) -> None:
+            now = time.time()
+            last = self._last_firm_floor_log.get(strategy_id, 0)
+            if now - last >= 300:  # at most once per 5 minutes per strategy
+                level_fn(msg, *args)
+                self._last_firm_floor_log[strategy_id] = now
+
+        # Floor basis must be present. On a real seat that reached this point the
+        # balance/hwm loaded (use_real), so a missing firm/account_size/hwm is a
+        # config hole — fail CLOSED rather than skip.
+        if high_water_mark is None or firm is None or account_size is None:
+            _throttled_log(
+                log.error,
+                "🚨 firm_floor_config_missing: strategy_id=%d firm=%s account_size=%s hwm=%s "
+                "— real NULL-DLL seat missing firm-floor config; BLOCKING (fail-closed).",
+                strategy_id, firm, account_size, high_water_mark,
+            )
+            return "firm_floor_config_missing"
+
+        # Fresh broker equity is mandatory. Missing OR stale → BLOCK (fail closed).
+        if snapshot_balance is None:
+            _throttled_log(
+                log.error,
+                "🚨 firm_floor_no_snapshot: strategy_id=%d firm=%s — no fresh nt_account_snapshots "
+                "broker truth for a real NULL-DLL seat; BLOCKING new entries (fail-closed).",
+                strategy_id, firm,
+            )
+            return "firm_floor_no_snapshot"
+        if snapshot_stale is not False:
+            _throttled_log(
+                log.error,
+                "🚨 firm_floor_stale_snapshot: strategy_id=%d firm=%s snapshot_stale=%s — "
+                "stale/unknown-freshness broker snapshot for a real NULL-DLL seat; BLOCKING (fail-closed).",
+                strategy_id, firm, snapshot_stale,
+            )
+            return "firm_floor_stale_snapshot"
+
+        try:
+            from src.core.firm_configs import get_firm_config
+
+            cfg = get_firm_config(str(firm), int(account_size))
+            floor = float(high_water_mark) - float(cfg.trailing_drawdown)
+        except Exception as exc:  # noqa: BLE001 — fail CLOSED (opposite of #387)
+            _throttled_log(
+                log.error,
+                "🚨 firm_floor_config_error: strategy_id=%d firm=%s account_size=%s — "
+                "firm-config lookup failed; BLOCKING (fail-closed): %s",
+                strategy_id, firm, account_size, exc,
+            )
+            return "firm_floor_config_error"
+
+        # Size the cushion off the worst-case single-trade loss; fall back to a
+        # fixed dollar minimum so we never degrade to a zero-buffer (fail-open)
+        # "block only once already at the floor" check.
+        if contract_worst_case_loss is not None and contract_worst_case_loss > 0:
+            worst_case = float(contract_worst_case_loss)
+        else:
+            worst_case = FIRM_FLOOR_FALLBACK_WORST_CASE_DOLLARS
+        required = real_balance_safety_buffer * worst_case
+        distance = float(snapshot_balance) - floor
+
+        if distance <= required:
+            _throttled_log(
+                log.error,
+                "🚨 firm_floor_snapshot_breaker: strategy_id=%d firm=%s snapshot_balance=%.2f "
+                "floor=%.2f distance=%.2f buffer=%.2fx worst_case=%.2f required=%.2f "
+                "— real NULL-DLL seat at/near firm trailing floor on FRESH broker truth; "
+                "BLOCKING new entries.",
+                strategy_id, firm, float(snapshot_balance), floor, distance,
+                real_balance_safety_buffer, worst_case, required,
+            )
+            return "firm_floor_snapshot_breaker"
+
+        return ""
 
     def _clear_unloaded_tracking(self, strategy_id: int) -> None:
         """#550: forget a seat's unloaded-balance tracking once its real balance
@@ -641,3 +840,11 @@ class RiskManager:
         touching the private attribute. Default False → byte-identical behavior.
         """
         return self._backtest_faithful
+
+    @property
+    def firm_floor_breaker_enabled(self) -> bool:
+        """#829: public accessor for the firm-floor snapshot breaker arm state
+        (computed once at init). The executor reads this to decide whether to do
+        the per-entry-attempt nt_account_snapshots read at all — when OFF, no
+        snapshot read fires and behavior is byte-identical to the prior code."""
+        return self._firm_floor_breaker_enabled
