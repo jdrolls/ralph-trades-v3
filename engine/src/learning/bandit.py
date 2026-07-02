@@ -6,6 +6,7 @@ Selects which strategy type to test next, balancing:
 - Exploration: Try uncertain strategies to learn
 """
 
+import math
 import random
 import numpy as np
 from typing import Optional
@@ -55,6 +56,27 @@ class BanditArm:
         else:
             self.beta += 1.0
         self.total_trials += 1
+
+    def penalize(self, beta_increment: float) -> bool:
+        """Issue #838: apply a live-failure pseudo-count.
+
+        A graduated arm whose strategy dies in live trading (degradation /
+        exec-verify fail / blowout) increments the Beta *failure* mass WITHOUT
+        touching alpha, shifting the posterior toward failure. This is the
+        live->discovery feedback the backtest-only reward path never provided.
+
+        Defensive by construction (the guardrail: a bad/missing live signal must
+        never corrupt the arm): a non-finite or non-positive increment is a
+        graceful no-op, so a NaN/negative penalty can never NaN the posterior or
+        inflate the arm.
+
+        Returns True if the penalty was applied, False on a rejected signal.
+        """
+        if not math.isfinite(beta_increment) or beta_increment <= 0.0:
+            return False
+        self.beta += beta_increment
+        self.total_trials += 1
+        return True
 
 
 class ThompsonSampler:
@@ -217,6 +239,45 @@ class ThompsonSampler:
             new_alpha=arm.alpha,
             new_beta=arm.beta,
         )
+
+    def apply_live_failure(
+        self,
+        strategy_type_id: str,
+        instrument_id: str,
+        regime_id: int,
+        beta_increment: float,
+    ) -> bool:
+        """Issue #838: penalize an EXISTING arm after a live failure.
+
+        Unlike ``update``/``get_or_create_arm``, this deliberately does NOT
+        create a new arm: a live-failure verdict for a combo the search never
+        explored is meaningless and must not fabricate priors. If the arm is
+        unknown the call is a graceful no-op (returns False). This closes the
+        H12 live->discovery loop without ever corrupting untouched state.
+        """
+        key = self._get_key(strategy_type_id, instrument_id, regime_id)
+        arm = self.arms.get(key)
+        if arm is None:
+            log.debug(
+                "bandit_live_failure_unknown_arm",
+                strategy=strategy_type_id,
+                instrument=instrument_id,
+                regime=regime_id,
+            )
+            return False
+
+        applied = arm.penalize(beta_increment)
+        if applied:
+            log.info(
+                "bandit_live_failure_applied",
+                strategy=strategy_type_id,
+                instrument=instrument_id,
+                regime=regime_id,
+                beta_increment=beta_increment,
+                new_alpha=arm.alpha,
+                new_beta=arm.beta,
+            )
+        return applied
 
     def get_stats(self) -> dict:
         """Get summary statistics for all arms."""
