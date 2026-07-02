@@ -100,6 +100,7 @@ def run_backtest_numba(
     eta: float,
     eta_mult: np.ndarray,
     conservative_tp_fill: bool,
+    realistic_fill: bool = False,
 ) -> Tuple[
     np.ndarray,  # entry_indices
     np.ndarray,  # exit_indices
@@ -134,6 +135,19 @@ def run_backtest_numba(
             target with no slippage, preserving prior behavior byte-for-byte.
             See issue #494 (S8) — entries/stops/session exits already adverse;
             this closes the TP-optimistic gap behind an explicit flag.
+        realistic_fill: When True, model STOP-LOSS gap-through — if a bar OPENS
+            already beyond the resting stop (a true gap: overnight/session
+            reopen or a fast bar), the fill is anchored to that gapped open
+            (the worse price), not to the stop. Long fills at
+            min(stop, open)*(1 - impact); short at max(stop, open)*(1 + impact).
+            When False (default for every existing caller) the SL always fills
+            at stop*(1 ∓ impact), byte-identical to prior behavior. Issue #834
+            (H8): losses were tail-truncated because the fill was anchored to
+            the stop even when the bar traded far beyond it, overstating Apex
+            trailing-DD survival. TP realism is governed separately by
+            ``conservative_tp_fill``; the round-trip fee correction lives in
+            ``VectorizedBacktester.__init__`` (both flip together under the
+            ``realistic_fill`` master switch there).
 
     Returns:
         Tuple of result arrays and trade count
@@ -224,9 +238,20 @@ def run_backtest_numba(
             if current_low <= stop_price:
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                exit_price = stop_price * (1.0 - impact)
+                # #834 (H8): gap-through. If the bar OPENED below the stop, the
+                # fill is the gapped open (worse), not the resting stop.
+                if realistic_fill and opens[i] < stop_price:
+                    fill_ref = opens[i]
+                else:
+                    fill_ref = stop_price
+                exit_price = fill_ref * (1.0 - impact)
                 exit_reason = EXIT_SL
-                mae = sl_dist
+                # #834: under realistic_fill the true adverse excursion reaches
+                # the bar low (≥ sl_dist on any gap-through), so MAE tracks it.
+                if realistic_fill:
+                    mae = entry_price - current_low
+                else:
+                    mae = sl_dist
             elif current_high >= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
@@ -250,9 +275,20 @@ def run_backtest_numba(
             if current_high >= stop_price:
                 vol = volatility[i]
                 impact = eta * eta_mult[i] * vol
-                exit_price = stop_price * (1.0 + impact)
+                # #834 (H8): gap-through. If the bar OPENED above the stop, the
+                # fill is the gapped open (worse), not the resting stop.
+                if realistic_fill and opens[i] > stop_price:
+                    fill_ref = opens[i]
+                else:
+                    fill_ref = stop_price
+                exit_price = fill_ref * (1.0 + impact)
                 exit_reason = EXIT_SL
-                mae = sl_dist
+                # #834: under realistic_fill the true adverse excursion reaches
+                # the bar high (≥ sl_dist on any gap-through), so MAE tracks it.
+                if realistic_fill:
+                    mae = current_high - entry_price
+                else:
+                    mae = sl_dist
             elif current_low <= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
@@ -486,16 +522,50 @@ class VectorizedBacktester:
         """
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
-        self.fee = instrument_config.get("fee", 4.0)  # Round trip
+        # A configured `fee` is a PER-SIDE commission (apex.py INSTRUMENT_CONFIG,
+        # ES=1.55/side). The class fallback default 4.0 is a legacy ROUND-TRIP
+        # figure for unknown instruments — so it must NOT be doubled below.
+        _fee_provided = "fee" in instrument_config
+        raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get(
             "slippage_eta", 0.1
         )  # Volatility impact constant
-        # #494 (S8): adverse TP-exit slippage, OFF by default so every existing
-        # caller is byte-identical. Only edge_validate opts in (worst-case fill).
+        # #834 (H8): realistic_fill is the MASTER SWITCH for the conservative
+        # discovery fill/fee model. OFF (default) → byte-identical to prior
+        # behavior. When ON it flips three levers together (each still
+        # individually overridable): adverse TP fills (conservative_tp_fill),
+        # time-of-day slippage (tod_slippage), STOP-LOSS gap-through (threaded
+        # into the numba core), and a corrected ROUND-TRIP commission.
+        self.realistic_fill = bool(instrument_config.get("realistic_fill", False))
+        # #494 (S8): adverse TP-exit slippage. Defaults to the realistic_fill
+        # master switch so one flag flips the full profile; still overridable.
+        # Only edge_validate opted in historically (worst-case fill).
         self.conservative_tp_fill = bool(
-            instrument_config.get("conservative_tp_fill", False)
+            instrument_config.get("conservative_tp_fill", self.realistic_fill)
         )
-        self.tod_slippage = bool(instrument_config.get("tod_slippage", False))
+        self.tod_slippage = bool(
+            instrument_config.get("tod_slippage", self.realistic_fill)
+        )
+        # #834 (H8): fee correction. INSTRUMENT_CONFIG.fee (apex.py) is a
+        # PER-SIDE commission (ES=1.55/side), but the P&L loop subtracts `fee`
+        # ONCE per round-trip → ~⅓ of the true RT cost, flipping marginal
+        # scalpers positive at the PF 1.05 floor. Under realistic_fill we charge
+        # both legs plus an optional exchange+NFA adder (default 0.0 — the exact
+        # per-side exchange/NFA figure is a broker-statement reconciliation
+        # tracked in #834 and left as a config knob so it is not fabricated).
+        # OFF: fee is used verbatim (byte-identical to prior behavior).
+        if self.realistic_fill:
+            per_side_extra = float(
+                instrument_config.get("fee_exchange_nfa_per_side", 0.0)
+            )
+            if _fee_provided:
+                # configured per-side commission → charge both legs (+ adder/side)
+                self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            else:
+                # 4.0 fallback is already round-trip → don't double it
+                self.fee = float(raw_fee) + per_side_extra * 2.0
+        else:
+            self.fee = raw_fee
         self.symbol = instrument_config.get("symbol")
 
         # V3.9: Performance timing (optional debug)
@@ -629,6 +699,7 @@ class VectorizedBacktester:
             float(self.eta),
             eta_mult,
             bool(self.conservative_tp_fill),
+            bool(self.realistic_fill),
         )
 
         t_numba = time.perf_counter()
@@ -712,12 +783,28 @@ class VectorizedBacktesterLegacy:
     def __init__(self, instrument_config: Dict[str, Any]):
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
-        self.fee = instrument_config.get("fee", 4.0)
+        _fee_provided = "fee" in instrument_config
+        raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get("slippage_eta", 0.1)
-        # #494 (S8): mirror the primary engine's adverse-TP flag (OFF by default).
+        # #834 (H8): mirror the primary engine's realistic_fill master switch
+        # (OFF by default → byte-identical). See VectorizedBacktester.__init__.
+        self.realistic_fill = bool(instrument_config.get("realistic_fill", False))
+        # #494 (S8): mirror the primary engine's adverse-TP flag; defaults to the
+        # realistic_fill master switch (OFF by default), still overridable.
         self.conservative_tp_fill = bool(
-            instrument_config.get("conservative_tp_fill", False)
+            instrument_config.get("conservative_tp_fill", self.realistic_fill)
         )
+        # #834 (H8): round-trip fee correction — mirror the primary engine.
+        if self.realistic_fill:
+            per_side_extra = float(
+                instrument_config.get("fee_exchange_nfa_per_side", 0.0)
+            )
+            if _fee_provided:
+                self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            else:
+                self.fee = float(raw_fee) + per_side_extra * 2.0
+        else:
+            self.fee = raw_fee
         # #598: tod_slippage is primary-path-only; legacy Python fallback does not apply it.
 
     def run(
@@ -824,9 +911,15 @@ class VectorizedBacktesterLegacy:
                 if current_low <= stop_price:
                     vol = volatility[i]
                     impact = self.eta * vol
-                    exit_price = stop_price * (1 - impact)
+                    # #834 (H8): gap-through — fill at gapped open if bar opened
+                    # below the stop, else at the resting stop.
+                    if self.realistic_fill and opens[i] < stop_price:
+                        fill_ref = opens[i]
+                    else:
+                        fill_ref = stop_price
+                    exit_price = fill_ref * (1 - impact)
                     exit_reason = "SL"
-                    mae = sl_dist
+                    mae = (entry_price - current_low) if self.realistic_fill else sl_dist
                 elif current_high >= target_price:
                     if self.conservative_tp_fill:
                         vol = volatility[i]
@@ -850,9 +943,15 @@ class VectorizedBacktesterLegacy:
                 if current_high >= stop_price:
                     vol = volatility[i]
                     impact = self.eta * vol
-                    exit_price = stop_price * (1 + impact)
+                    # #834 (H8): gap-through — fill at gapped open if bar opened
+                    # above the stop, else at the resting stop.
+                    if self.realistic_fill and opens[i] > stop_price:
+                        fill_ref = opens[i]
+                    else:
+                        fill_ref = stop_price
+                    exit_price = fill_ref * (1 + impact)
                     exit_reason = "SL"
-                    mae = sl_dist
+                    mae = (current_high - entry_price) if self.realistic_fill else sl_dist
                 elif current_low <= target_price:
                     if self.conservative_tp_fill:
                         vol = volatility[i]
