@@ -20,7 +20,8 @@ Covers the four mandated design constraints:
 import logging
 import sys
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -346,3 +347,91 @@ class TestDecisionMethodDirect:
             real_balance_safety_buffer=2.0,
         )
         assert reason == ""
+
+    def test_firm_config_error_fails_closed(self):
+        """get_firm_config raising (unknown/misconfigured firm) → BLOCK, opposite
+        of #387's fail-open. Verifies the config_error branch explicitly."""
+        rm = _armed_rm()
+        with patch(
+            "src.core.firm_configs.get_firm_config", side_effect=RuntimeError("boom")
+        ):
+            reason = rm._firm_floor_snapshot_decision(
+                strategy_id=1,
+                daily_loss_limit=0.0,
+                snapshot_balance=53000.0,
+                snapshot_stale=False,
+                high_water_mark=HWM,
+                firm="some_unknown_firm",
+                account_size=float(ACCOUNT_SIZE),
+                contract_worst_case_loss=500.0,
+                real_balance_safety_buffer=2.0,
+            )
+        assert reason == "firm_floor_config_error"
+
+
+# ---------------------------------------------------------------------------
+# _read_latest_account_snapshot — the load-bearing broker-truth DB read.
+# Exercised via the unbound method on a minimal fake self (the real __init__ is
+# heavy); get_db is patched with a fake context manager. Every error path must
+# degrade to None → the breaker BLOCKS (fail-closed).
+# ---------------------------------------------------------------------------
+
+class TestReadLatestAccountSnapshot:
+
+    def _fake_self(self):
+        from src.live.executor import StrategyExecutor
+        fake = SimpleNamespace(_snapshot_cache={}, _snapshot_cache_ttl_s=5.0)
+        return StrategyExecutor._read_latest_account_snapshot, fake
+
+    def _ctx(self, row):
+        class _DB:
+            def execute(self, *a, **k):
+                return SimpleNamespace(fetchone=lambda: row)
+        class _Ctx:
+            def __enter__(self):
+                return _DB()
+            def __exit__(self, *a):
+                return False
+        return _Ctx()
+
+    def test_none_account_name_returns_none(self):
+        method, fake = self._fake_self()
+        assert method(fake, None) is None
+        assert method(fake, "") is None
+
+    def test_row_returns_min_of_cash_and_netliq(self):
+        method, fake = self._fake_self()
+        obs = datetime.utcnow()
+        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48200.0, observed_at=obs)
+        with patch("src.live.executor.get_db", return_value=self._ctx(row)):
+            result = method(fake, "TDFY123")
+        # conservative equity = min(cash, netliq); observed_at passed through.
+        assert result == (48200.0, obs)
+
+    def test_no_row_returns_none(self):
+        method, fake = self._fake_self()
+        with patch("src.live.executor.get_db", return_value=self._ctx(None)):
+            assert method(fake, "TDFY123") is None
+
+    def test_db_exception_returns_none_fail_closed(self):
+        method, fake = self._fake_self()
+        with patch("src.live.executor.get_db", side_effect=RuntimeError("db down")):
+            # Any error → None (caller treats None as no snapshot → BLOCK).
+            assert method(fake, "TDFY123") is None
+
+    def test_null_observed_at_returns_none(self):
+        method, fake = self._fake_self()
+        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48200.0, observed_at=None)
+        with patch("src.live.executor.get_db", return_value=self._ctx(row)):
+            assert method(fake, "TDFY123") is None
+
+    def test_cache_hit_skips_db(self):
+        method, fake = self._fake_self()
+        obs = datetime.utcnow()
+        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48500.0, observed_at=obs)
+        with patch("src.live.executor.get_db", return_value=self._ctx(row)) as gdb:
+            first = method(fake, "TDFY123")
+            # second call within TTL must NOT hit the DB again.
+            second = method(fake, "TDFY123")
+        assert first == second == (48500.0, obs)
+        assert gdb.call_count == 1
