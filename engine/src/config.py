@@ -167,6 +167,17 @@ class Settings(BaseSettings):
         description="Weight for strategy-level prior in hierarchical bandit (0-1)",
     )
 
+    # Issue #838 (H12): live->discovery feedback. A graduated arm that fails live
+    # (degradation / exec-verify fail / blowout) increments its Beta failure mass
+    # by this many pseudo-counts. "Hard" but bounded: a live failure is a much
+    # stronger real-world signal than one backtest pass (which adds +1.0 alpha),
+    # so ~5 backtest-equivalents of failure mass meaningfully counteracts an arm
+    # inflated by the biased in-sample backtest without swamping the posterior.
+    ralph_live_failure_beta_penalty: float = Field(
+        default=5.0,
+        description="Issue #838: Beta pseudo-counts added to a graduated bandit arm on a live-failure verdict (degradation). Larger than a single backtest reward, but bounded so it does not swamp the posterior.",
+    )
+
     # V3.15.1: Walk-Forward Validation
     # After a candidate passes all quality gates, re-run backtest on unseen data.
     # If OOS profit factor is below threshold, reject winner as overfitted.

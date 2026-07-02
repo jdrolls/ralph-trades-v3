@@ -250,6 +250,22 @@ async def run_daily_reeval() -> dict:
         summary["total"], summary["degraded"],
     )
 
+    # Issue #838 (H12): close the live->discovery loop. Now that today's
+    # degradation verdicts are written, feed them back into the bandit priors.
+    # Best-effort: a feedback failure must never sink the re-eval run.
+    try:
+        from src.jobs.live_feedback import apply_live_feedback
+
+        feedback = apply_live_feedback()
+        summary["live_feedback"] = feedback
+        log.info(
+            "daily_reeval_live_feedback: applied=%s unmapped=%s",
+            feedback.get("applied"), feedback.get("skipped_unmapped"),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.error("daily_reeval_live_feedback_error: %s", e)
+        summary["live_feedback"] = {"error": str(e)}
+
     return summary
 
 
