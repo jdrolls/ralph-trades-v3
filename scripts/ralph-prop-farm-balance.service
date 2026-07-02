@@ -4,7 +4,7 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=/home/ubuntu/live/ralph-trades-v3/engine
 # Per issue #201: empty `Environment=POSTGRES_PORT=` (and friends) overrode
 # values from EnvironmentFile, causing connections to localhost:<empty> and
 # the timer's silent failures from 2026-04-26 onward. EnvironmentFile is
@@ -12,9 +12,9 @@ WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
 # since it isn't in .env. Note `EnvironmentFile=` (no leading `-`) — we
 # WANT the unit to fail if .env is missing rather than silently use empty
 # strings, which is the failure mode this fix targets.
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=/home/administrator/live/ralph-trades-v3/engine/.env
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python /home/administrator/live/ralph-trades-v3/scripts/update_prop_farm_balances.py
+Environment=PYTHONPATH=/home/ubuntu/live/ralph-trades-v3/engine
+EnvironmentFile=/home/ubuntu/live/ralph-trades-v3/engine/.env
+ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python /home/ubuntu/live/ralph-trades-v3/scripts/update_prop_farm_balances.py
 TimeoutStartSec=300
 StandardOutput=journal
 StandardError=journal

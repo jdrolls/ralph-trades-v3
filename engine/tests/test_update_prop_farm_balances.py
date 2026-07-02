@@ -248,6 +248,38 @@ def test_detect_breach_unknown_firm_no_breach(upfb):
 
 
 # ---------------------------------------------------------------------------
+# #839 (H5) — unknown firm/size is DETECTED (alarmed), not silently exempt
+# ---------------------------------------------------------------------------
+
+def test_firm_breach_floor_known_true_for_mapped_firm(upfb):
+    assert upfb.firm_breach_floor_known("apex", 50000) is True
+    assert upfb.firm_breach_floor_known("bulenox", 50000) is True
+
+
+def test_firm_breach_floor_known_false_for_unknown_firm(upfb):
+    # A typo'd firm ('apx') or unmapped size must be reported as UNKNOWN so the
+    # main loop alarms instead of silently exempting the row from auto-blow.
+    assert upfb.firm_breach_floor_known("apx", 50000) is False
+    assert upfb.firm_breach_floor_known("does_not_exist", 50000) is False
+    assert upfb.firm_breach_floor_known("goat", 25000) is False  # size unmapped
+
+
+def test_alarm_unknown_firm_exempt_sends_loud_alert(upfb, monkeypatch):
+    # The alarm fires a 🚨 Telegram distinct from the routine skip/unmeasurable
+    # tokens, naming the firm/size so a typo is diagnosable.
+    sent: list[str] = []
+    monkeypatch.setattr(upfb, "send_telegram", lambda m, no: sent.append(m))
+    args = SimpleNamespace(dry_run=False, no_telegram=False)
+    row = {"id": 77, "account_name": "TYPO-ACCT", "firm": "apx", "account_size": 50000}
+
+    upfb.alarm_unknown_firm_exempt(row, args)
+    assert len(sent) == 1
+    assert "UNKNOWN" in sent[0]
+    assert "apx" in sent[0]
+    assert "EXEMPT from auto-blow" in sent[0]
+
+
+# ---------------------------------------------------------------------------
 # apply_safety_guards
 # ---------------------------------------------------------------------------
 
@@ -297,12 +329,16 @@ def _stub_session_for_strategies(open_counts: list[int], enabled: list[bool] | N
 
 
 def test_handle_breach_refuses_on_open_positions(upfb, monkeypatch):
-    # Open position present → refuse, no DB writes for blow/disable.
+    # #839 (H5): open position present → account status NOT flipped (refused),
+    # BUT the FLAT seats on the breached master are disabled NOW to stop new
+    # copies into a dead account. Only the open-position seat is deferred.
+    # ids: 101 (open=1, deferred), 102 (open=0/flat, disabled).
     sess = _stub_session_for_strategies([1, 0])
     sent: list[str] = []
     monkeypatch.setattr(upfb, "send_telegram", lambda m, no: sent.append(m))
     monkeypatch.setattr(upfb, "mark_account_blown", MagicMock())
-    monkeypatch.setattr(upfb, "disable_strategy", MagicMock())
+    disabled_calls: list[int] = []
+    monkeypatch.setattr(upfb, "disable_strategy", lambda s, sid: disabled_calls.append(sid))
     args = SimpleNamespace(dry_run=False, no_telegram=False)
 
     row = {
@@ -313,10 +349,56 @@ def test_handle_breach_refuses_on_open_positions(upfb, monkeypatch):
     }
     outcome, disabled = upfb.handle_breach(sess, row, Decimal("47000"), "test-breach", args)
     assert outcome == "refused_open"
-    assert disabled == []
+    # Account NOT flipped to blown (gotcha #83 defers while a position is open).
     assert upfb.mark_account_blown.call_count == 0
-    assert upfb.disable_strategy.call_count == 0
+    # Flat seat 102 disabled now; open seat 101 NEVER disabled (gotcha #83).
+    assert disabled == [102]
+    assert disabled_calls == [102]
+    assert 101 not in disabled_calls
     assert any("AUTO-BLOWN REFUSED" in m for m in sent)
+    assert any("flat seats disabled" in m for m in sent)
+
+
+def test_handle_breach_refuse_all_open_disables_nothing(upfb, monkeypatch):
+    # #839 (H5): every seat on the master has an open position → nothing is
+    # safe to disable (gotcha #83); refuse with no disables, defer all.
+    sess = _stub_session_for_strategies([1, 2])
+    sent: list[str] = []
+    monkeypatch.setattr(upfb, "send_telegram", lambda m, no: sent.append(m))
+    monkeypatch.setattr(upfb, "mark_account_blown", MagicMock())
+    disabled_calls: list[int] = []
+    monkeypatch.setattr(upfb, "disable_strategy", lambda s, sid: disabled_calls.append(sid))
+    args = SimpleNamespace(dry_run=False, no_telegram=False)
+
+    row = {
+        "id": 99, "account_name": "TEST-ALL-OPEN", "firm": "apex", "sim_account_id": 26,
+    }
+    outcome, disabled = upfb.handle_breach(sess, row, Decimal("47000"), "test-breach", args)
+    assert outcome == "refused_open"
+    assert disabled == []
+    assert disabled_calls == []
+    assert upfb.mark_account_blown.call_count == 0
+    assert any("no flat seats to disable" in m for m in sent)
+
+
+def test_handle_breach_refuse_dry_run_no_disable_writes(upfb, monkeypatch):
+    # #839 (H5): dry-run reports the flat seats it WOULD disable but issues no
+    # disable_strategy writes.
+    sess = _stub_session_for_strategies([1, 0])
+    sent: list[str] = []
+    monkeypatch.setattr(upfb, "send_telegram", lambda m, no: sent.append(m))
+    monkeypatch.setattr(upfb, "mark_account_blown", MagicMock())
+    disabled_calls: list[int] = []
+    monkeypatch.setattr(upfb, "disable_strategy", lambda s, sid: disabled_calls.append(sid))
+    args = SimpleNamespace(dry_run=True, no_telegram=False)
+
+    row = {
+        "id": 99, "account_name": "TEST-DRY", "firm": "apex", "sim_account_id": 26,
+    }
+    outcome, disabled = upfb.handle_breach(sess, row, Decimal("47000"), "test-breach", args)
+    assert outcome == "refused_open"
+    assert disabled == [102]        # reported as would-disable
+    assert disabled_calls == []     # but no actual write in dry-run
 
 
 def test_handle_breach_disables_clean_strategies(upfb, monkeypatch):

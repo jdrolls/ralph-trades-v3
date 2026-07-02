@@ -12,7 +12,7 @@ import { authMiddleware } from '../middleware/auth';
 import {
   computeDrawdownRemaining,
   computeDrawdownConsumedPct,
-  deriveSeatLimits,
+  deriveConservativeSeatLimits,
 } from '../lib/firm-rules';
 import { filterBacktestWindow } from '../lib/backtest-window';
 
@@ -388,23 +388,32 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
   let resolvedMaxDrawdown = bodyHasMaxDrawdown ? body.max_drawdown ?? null : null;
 
   if (!bodyHasDailyLossLimit || !bodyHasMaxDrawdown) {
-    // Funded-FIRST account choice, matching the #565 migration's chosen-PFA
-    // ordering: funded statuses (NOT eval/blown/closed) beat eval, eval beats
-    // terminal, newest within a tier. Firm is lowercased to match the engine
-    // convention (#565 review / Forge C2 + M11).
-    const seatFirmRows = await sql<SeatFirmLimitsRow[]>`
+    // #839 (H6) — per-follower risk enforcement. A sim master can fan out
+    // (CrossTrade → NT Copier) to MULTIPLE funded followers; the pre-#839 path
+    // derived limits from a SINGLE funded-first row (LIMIT 1), so a second,
+    // tighter follower was invisible to the breaker. We now read EVERY
+    // non-terminal follower on this master (the SAME status set the runtime
+    // real-balance breaker uses in executor.py's real_bal LATERAL — funded/eval
+    // tiers, excluding terminal blown/closed) and derive the MOST CONSERVATIVE
+    // (tightest) limit across all of them. This can only ever TIGHTEN the seat
+    // vs. the old single-row choice (fail-closed); a single-follower master is
+    // byte-identical to the prior behavior. Firm is lowercased to match the
+    // engine convention (#565 review / Forge C2 + M11).
+    const followerRows = await sql<SeatFirmLimitsRow[]>`
       SELECT lower(firm) AS firm, account_size, apex_trail_type
       FROM prop_farm_accounts
       WHERE sim_account_id = ${sim_account_id}
+        AND status IN ('eval','eval_passed','pa_pending','pa_active','funded','payout_received')
       ORDER BY (status NOT IN ('eval','blown','closed')) DESC,
                (status = 'eval') DESC,
                id DESC
-      LIMIT 1
     `;
-    const seatFirm = seatFirmRows[0] ?? null;
-    const derivedLimits = seatFirm === null
-      ? { dailyLossLimit: null, maxDrawdown: null }
-      : deriveSeatLimits(seatFirm.firm, seatFirm.account_size, seatFirm.apex_trail_type);
+    const followers = followerRows.map((r) => ({
+      firm: r.firm,
+      accountSize: r.account_size,
+      apexTrailType: r.apex_trail_type,
+    }));
+    const derivedLimits = deriveConservativeSeatLimits(followers);
 
     if (!bodyHasDailyLossLimit) {
       resolvedDailyLossLimit = derivedLimits.dailyLossLimit;
@@ -413,21 +422,34 @@ router.post('/api/live/strategies/:winnerId/enable', async (c) => {
       resolvedMaxDrawdown = derivedLimits.maxDrawdown;
     }
 
-    // #565 review (silent-failure H2): never let a derivation dead-end pass
+    // #565/#839 review (silent-failure H2): never let a derivation dead-end pass
     // silently. Alarm-grade greppable tokens — PostMarketCheck / Gate 9b are
     // the standing backstops, this is the at-enable signal.
-    if (seatFirm === null) {
+    if (followers.length === 0) {
       console.error('🚨 seat_enable_no_prop_farm_account', {
         winnerId, sim_account_id,
-        note: 'no PFA row for this sim — limits land NULL (paper seat semantics)',
+        note: 'no non-terminal PFA row for this sim — limits land NULL (paper seat semantics)',
       });
-    } else if (!bodyHasMaxDrawdown && derivedLimits.maxDrawdown === null) {
-      console.error('🚨 seat_enabled_without_max_drawdown', {
-        winnerId, sim_account_id,
-        firm: seatFirm.firm, account_size: seatFirm.account_size,
-        apex_trail_type: seatFirm.apex_trail_type,
-        note: 'derivation produced NULL maxDD for a PFA-linked seat — breaker disarmed',
-      });
+    } else {
+      // #839 (H6): alarm if the CHOSEN (conservative) maxDD is null OR if ANY
+      // funded follower on this master derived a NULL maxDD — that follower's
+      // real-account breaker would be DISARMED even though another follower may
+      // have armed the seat. The tightest limit is stored; the disarmed
+      // follower still needs an operator to set its limit.
+      if (!bodyHasMaxDrawdown && derivedLimits.maxDrawdown === null) {
+        console.error('🚨 seat_enabled_without_max_drawdown', {
+          winnerId, sim_account_id,
+          followers: derivedLimits.perFollower,
+          note: 'conservative derivation produced NULL maxDD across all followers — breaker disarmed',
+        });
+      } else if (derivedLimits.anyMaxDrawdownNull) {
+        console.error('🚨 seat_follower_without_max_drawdown', {
+          winnerId, sim_account_id,
+          chosenMaxDrawdown: derivedLimits.maxDrawdown,
+          followers: derivedLimits.perFollower,
+          note: 'a funded follower on this master derived NULL maxDD — its real-account breaker is DISARMED; set a max_drawdown for that follower',
+        });
+      }
     }
   }
 

@@ -13,6 +13,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   APEX_EOD_DAILY_LOSS_LIMIT,
   deriveSeatLimits,
+  deriveConservativeSeatLimits,
   FIRM_DAILY_LOSS_LIMIT,
   FIRM_PROFIT_TARGET,
   FIRM_TRAILING_DRAWDOWN,
@@ -182,5 +183,71 @@ describe('deriveSeatLimits (#565 / #470)', () => {
       dailyLossLimit: null,
       maxDrawdown: null,
     });
+  });
+});
+
+describe('deriveConservativeSeatLimits (#839 / H6 per-follower risk)', () => {
+  test('no followers → NULL limits, empty diagnostics', () => {
+    expect(deriveConservativeSeatLimits([])).toEqual({
+      dailyLossLimit: null,
+      maxDrawdown: null,
+      perFollower: [],
+      anyMaxDrawdownNull: false,
+    });
+  });
+
+  test('single follower is identical to deriveSeatLimits', () => {
+    const single = deriveConservativeSeatLimits([
+      { firm: 'apex', accountSize: 50000, apexTrailType: 'eod' },
+    ]);
+    const base = deriveSeatLimits('apex', 50000, 'eod');
+    expect(single.dailyLossLimit).toBe(base.dailyLossLimit);
+    expect(single.maxDrawdown).toBe(base.maxDrawdown);
+    expect(single.anyMaxDrawdownNull).toBe(false);
+  });
+
+  test('multiple funded followers → TIGHTEST (smallest non-null) limits win', () => {
+    // apex 50k eod: DLL 1000, maxDD 2000.  bulenox 100k: DLL null, maxDD 3000.
+    // goat 50k: DLL 1250, maxDD 2000.  Tightest DLL = 1000, tightest maxDD = 2000.
+    const merged = deriveConservativeSeatLimits([
+      { firm: 'apex', accountSize: 50000, apexTrailType: 'eod' },
+      { firm: 'bulenox', accountSize: 100000, apexTrailType: null },
+      { firm: 'goat', accountSize: 50000, apexTrailType: null },
+    ]);
+    expect(merged.dailyLossLimit).toBe(1000);
+    expect(merged.maxDrawdown).toBe(2000);
+    expect(merged.anyMaxDrawdownNull).toBe(false);
+  });
+
+  test('a tighter second follower is NO LONGER invisible to the breaker', () => {
+    // The pre-#839 funded-first LIMIT-1 choice would have stored the FIRST
+    // follower's looser maxDD (apex 100k = 3000), ignoring the tighter apex 50k
+    // (2000). Conservative merge now stores 2000 → the tight follower is enforced.
+    const merged = deriveConservativeSeatLimits([
+      { firm: 'apex', accountSize: 100000, apexTrailType: 'eod' }, // maxDD 3000
+      { firm: 'apex', accountSize: 50000, apexTrailType: 'eod' },  // maxDD 2000 (tighter)
+    ]);
+    expect(merged.maxDrawdown).toBe(2000);
+  });
+
+  test('null-maxDD follower does not loosen the merge but IS surfaced', () => {
+    // 'topstep' is unmapped → maxDD null. The armed follower (apex 50k, maxDD
+    // 2000) still sets the seat, and anyMaxDrawdownNull flags the disarmed one.
+    const merged = deriveConservativeSeatLimits([
+      { firm: 'apex', accountSize: 50000, apexTrailType: 'eod' },
+      { firm: 'topstep', accountSize: 50000, apexTrailType: null },
+    ]);
+    expect(merged.maxDrawdown).toBe(2000);
+    expect(merged.anyMaxDrawdownNull).toBe(true);
+  });
+
+  test('all followers unmapped → NULL limits, anyMaxDrawdownNull true', () => {
+    const merged = deriveConservativeSeatLimits([
+      { firm: 'topstep', accountSize: 50000, apexTrailType: null },
+      { firm: 'does_not_exist', accountSize: 99999, apexTrailType: null },
+    ]);
+    expect(merged.dailyLossLimit).toBeNull();
+    expect(merged.maxDrawdown).toBeNull();
+    expect(merged.anyMaxDrawdownNull).toBe(true);
   });
 });
