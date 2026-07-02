@@ -154,6 +154,41 @@ def test_fail_closed_insufficient_data(monkeypatch):
     assert info["reason"] == "insufficient_data"
 
 
+def test_fail_closed_data_load_error(monkeypatch):
+    strat = _FakeStrategy(lambda data, p: _signals_on(data.index))
+    monkeypatch.setattr(main_mod, "get_strategy", lambda _: strat)
+
+    class _RaisingLoader:
+        def get_data(self, symbol):
+            raise RuntimeError("parquet read failed")
+        def get_multi_timeframe_data(self, symbol, tfs):
+            raise RuntimeError("parquet read failed")
+
+    eng = RalphEngine.__new__(RalphEngine)
+    eng.settings = _fake_settings()
+    eng.data_loader = _RaisingLoader()
+    eng.missing_data_blacklist = {}
+    eng._wfv_total = 0
+    eng._wfv_error_rejects = 0
+    eng._wfv_alarm_fired = False
+    passed, info = eng.walk_forward_validate(ST, INST, {"base_timeframe": "1m"})
+    assert passed is False
+    assert info["reason"] == "data_load_error"
+    assert eng._wfv_error_rejects == 1  # classified as an error-reject (alarms)
+
+
+def test_boundary_none_short_data_is_benign(monkeypatch):
+    # 1-row frame -> _compute_holdout_boundary returns None -> reject, but BENIGN
+    # (must not inflate the error-reject alarm on short-history symbols).
+    strat = _FakeStrategy(lambda data, p: _signals_on(data.index))
+    monkeypatch.setattr(main_mod, "get_strategy", lambda _: strat)
+    eng = _engine(_make_1m(1))
+    passed, info = eng.walk_forward_validate(ST, INST, {"base_timeframe": "1m"})
+    assert passed is False
+    assert info["reason"] == "insufficient_data"
+    assert eng._wfv_total == 1 and eng._wfv_error_rejects == 0  # benign, not error
+
+
 def test_fail_closed_signal_error(monkeypatch):
     def raising_sig(data, p):
         raise RuntimeError("indicator blew up")

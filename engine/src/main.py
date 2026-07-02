@@ -1135,7 +1135,12 @@ class RalphEngine:
         # truncation in run_backtest. Bars AT-OR-AFTER it are the true OOS holdout.
         boundary = self._compute_holdout_boundary(instrument["symbol"])
         if boundary is None:
-            return False, {"reason": "insufficient_data", "total_bars": len(df)}, True
+            # Data too short to define a split — reject (fail-closed) but classify
+            # as BENIGN (is_error_reject=False), consistent with the sub-100-bar
+            # branch below. A genuine loader failure is already alarmed by the
+            # data_load_error path above; this branch is dominated by short-history
+            # symbols, so counting it toward the error-rate alarm would cry wolf.
+            return False, {"reason": "insufficient_data", "total_bars": len(df)}, False
 
         # Sanity on split sizes (need warmup in-sample AND enough OOS bars).
         oos_mask = df.index >= boundary
@@ -1159,8 +1164,14 @@ class RalphEngine:
 
         # C2/#828: reindex signals to the 1m index BEFORE slicing (the reindex
         # present in run_backtest but missing here). Assert alignment so a non-1m
-        # frame can't silently produce an empty/misaligned OOS set.
-        signals = self._align_signals_to_index(signals, df.index)
+        # frame can't silently produce an empty/misaligned OOS set. Guard the
+        # reindex itself (a duplicate-label index raises) so we fail-closed with a
+        # reject rather than crashing the worker.
+        try:
+            signals = self._align_signals_to_index(signals, df.index)
+        except Exception as e:
+            log.warning("wfv_signal_reindex_error", error=str(e), base_tf=base_tf)
+            return False, {"reason": "signal_alignment_error"}, True
         if len(signals) != len(df):
             log.warning(
                 "wfv_signal_alignment_error",
