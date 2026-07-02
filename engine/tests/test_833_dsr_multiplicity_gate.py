@@ -19,7 +19,11 @@ previously passed, while genuine edges found in few cell trials survive.
 
 import math
 
-from src.learning.dsr import deflated_sharpe_ratio, get_dsr_confidence
+from src.learning.dsr import (
+    deflated_sharpe_ratio,
+    dsr_gate_verdict,
+    get_dsr_confidence,
+)
 
 
 # A trial count representative of the always-on global counter after the engine
@@ -89,6 +93,41 @@ class TestCellScopedGateHasSelectivePower:
         # And the gate verdict actually flips across the range.
         assert deflated_by_trials[0] > 0
         assert deflated_by_trials[-1] <= 0
+
+
+class TestGateVerdictHelper:
+    """dsr_gate_verdict is the exact reject/accept decision save_winner uses."""
+
+    def test_disabled_flag_never_rejects(self):
+        # Backward-safe safety property: with the gate OFF the verdict is ALWAYS
+        # None (accept), even for a candidate that would flunk when armed. This
+        # is what keeps the default-OFF rollout from changing any behavior.
+        assert dsr_gate_verdict(False, observed_sharpe=1.8, cell_trials=5_000) is None
+        assert dsr_gate_verdict(False, observed_sharpe=-2.0, cell_trials=5_000) is None
+        assert dsr_gate_verdict(False, observed_sharpe=1.8, cell_trials=1) is None
+
+    def test_armed_rejects_overfit(self):
+        # Armed + over-fit (Sharpe found after drilling the cell 5000×) → reject
+        # (returns the cell-scoped DSRResult, deflated_sharpe <= 0).
+        verdict = dsr_gate_verdict(True, observed_sharpe=1.8, cell_trials=5_000)
+        assert verdict is not None
+        assert verdict.deflated_sharpe <= 0
+
+    def test_armed_accepts_genuine(self):
+        # Armed + genuine edge in few cell trials → accept (None).
+        assert dsr_gate_verdict(True, observed_sharpe=1.8, cell_trials=10) is None
+
+    def test_armed_first_in_cell_gets_benefit_of_doubt(self):
+        # cell_trials <= 1 is clamped to 1 → deflated == observed → positive
+        # Sharpe accepted rather than spuriously blocked on an empty cell.
+        assert dsr_gate_verdict(True, observed_sharpe=1.5, cell_trials=0) is None
+        assert dsr_gate_verdict(True, observed_sharpe=1.5, cell_trials=1) is None
+
+    def test_armed_rejects_negative_sharpe_first_in_cell(self):
+        # A non-positive Sharpe never clears the > 0 hurdle, even first-in-cell.
+        verdict = dsr_gate_verdict(True, observed_sharpe=-0.5, cell_trials=1)
+        assert verdict is not None
+        assert verdict.deflated_sharpe <= 0
 
 
 class TestGateWiringInvariants:
