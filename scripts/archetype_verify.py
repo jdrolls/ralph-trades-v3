@@ -47,7 +47,7 @@ else:
         file=sys.stderr,
     )
     DEFAULT_MIN_MATCHED = 20
-    DEFAULT_MIN_REGIMES = 1
+    DEFAULT_MIN_REGIMES = 2   # keep in sync with execution_verify.DEFAULT_MIN_REGIMES (#835)
     DEFAULT_T1_RATE_THRESHOLD = 0.90
     HARD_MIN_MATCHED = 2
 

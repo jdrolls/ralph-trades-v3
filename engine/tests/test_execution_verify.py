@@ -534,20 +534,23 @@ def test_defer_failsafe():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Verdict-gate calibration (issue #507): band 4->8, min_regimes 2->1, roll record-only,
-# real regime bars. Tuned from the dora full-cohort dry-run so execution_verified is reachable
-# for genuinely-faithful seats while divergent seats still fail/quarantine.
+# Verdict-gate calibration (issue #507 then #835): band 4->8, min_regimes 2->1->2 (RESTORED to 2
+# by #835/H9 — a single-regime verdict is a winner's-curse hazard), roll record-only, real regime
+# bars. Tuned so execution_verified is reachable for genuinely-faithful seats while divergent seats
+# still fail/quarantine.
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
 def test_default_calibration_constants():
-    # band widened 4->8; regime floor lowered 2->1; fidelity rate + matched/session floors kept.
+    # band widened 4->8; regime floor RESTORED to 2 (#835/H9); fidelity rate + matched/session kept.
     assert xv.DEFAULT_BAND_TICKS == 8
-    assert xv.DEFAULT_MIN_REGIMES == 1
+    assert xv.DEFAULT_MIN_REGIMES == 2   # #835 (H9): restored 1->2
     assert xv.DEFAULT_T1_RATE_THRESHOLD == 0.90
     assert xv.DEFAULT_MIN_MATCHED == 20
     assert xv.DEFAULT_MATCH_STALENESS_DAYS == 90
     assert xv.DEFAULT_MIN_SESSIONS == 3
+    # #835 (H9): the P&L-orthogonal fill-fidelity band defaults to the tick band.
+    assert xv.DEFAULT_MAX_FILL_DELTA_TICKS == float(xv.DEFAULT_BAND_TICKS)
 
 
 def test_roll_not_intersected_is_record_only_not_a_gate():
@@ -559,13 +562,16 @@ def test_roll_not_intersected_is_record_only_not_a_gate():
     assert status == "execution_verified", reason
 
 
-def test_min_regimes_one_allows_single_regime_window():
-    # A quiet window with a single regime (regimes=1) must be verifiable under the lowered floor.
+def test_min_regimes_parameter_gates_single_regime_window():
+    # The min_regimes PARAMETER governs the regime-diversity floor directly: an explicit floor of 1
+    # verifies a single-regime window; a floor of 2 (now the #835-restored DEFAULT) defers it. The
+    # production default is 2 (asserted in test_default_calibration_constants), so a single-regime
+    # window defers under the shipped configuration — this test pins the parameter's behavior.
     status, reason = xv.decide_execution_verdict(
         0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 1, 3, 0.20, 0.10,
     )
     assert status == "execution_verified", reason
-    # ...but min_regimes=2 (explicit, future stricter window) would still defer it.
+    # min_regimes=2 (the restored default) defers a single-regime window — the #835/H9 hazard fix.
     status2, _ = xv.decide_execution_verdict(
         0, 20, 0, 20, 1, 3, True, None, 20, 0.90, 2, 3, 0.20, 0.10,
     )
@@ -766,6 +772,120 @@ def test_legacy_t1_rate_gate_preserved_when_pnl_absent():
         coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50)
     assert status == "exec_failed"
     assert "T1 rate" in reason
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# P&L-ORTHOGONAL execution-fidelity gate (issue #835, H9 — winner's curse at the L2 gate)
+# ═══════════════════════════════════════════════════════════════════════════════
+#
+# The #736 realized-P&L gate is not a fidelity gate: net P&L is dominated by the market move, so a
+# seat with systematically sloppy fills verifies on a favorable streak and regresses live. #835
+# re-adds a P&L-orthogonal gate on the MEDIAN SIGNED per-leg fill delta (ticks, basis-corrected):
+# a consistently adverse fill CENTER fails even when net P&L clears the floor/fraction, while
+# symmetric copy-lag NOISE cancels in the median (so the #718/#736 noisy-but-faithful class stays
+# passing). Both must pass: economics AND fill faithfulness.
+
+
+def test_fill_fidelity_gate_fails_consistent_adverse_drift_despite_profit():
+    # The keystone H9 case: a NET-PROFITABLE seat (live 9 vs BT 10 = 90% capture, clears the #736
+    # floor + 0.70 fraction) whose EXIT fills drift consistently adverse (median +12 ticks) STILL
+    # exec_fails on the P&L-orthogonal fidelity gate — the winner's curse the P&L gate alone passes.
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, True, None, 20, 0.90, 2, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0, fidelity_fraction=0.70,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=12.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "adverse fill drift" in reason and "exit" in reason
+
+
+def test_fill_fidelity_gate_passes_unbiased_noisy_seat():
+    # #835 must NOT re-break #736: a seat with poor t1_rate (5/20, mostly T2 from wide per-trade
+    # slippage) but an UNBIASED center (median deltas ~0, symmetric copy-lag noise) still verifies.
+    # The median cancels the noise the old magnitude/rate gate wrongly failed (the 15m archetype).
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 2, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0, fidelity_fraction=0.70,
+        median_entry_fill_delta_ticks=0.5, median_exit_fill_delta_ticks=-1.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "execution_verified", reason
+
+
+def test_fill_fidelity_gate_fails_favorable_drift_beyond_band():
+    # A median that drifts FAVORABLE beyond the band (live fills systematically BETTER than modeled)
+    # is equally suspect — a sim/live price-frame or data anomaly, not real edge — and fails (±band).
+    status, reason = xv.decide_execution_verdict(
+        0, 20, 0, 20, 2, 3, True, None, 20, 0.90, 2, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0,
+        median_entry_fill_delta_ticks=-11.0, median_exit_fill_delta_ticks=0.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "entry" in reason
+
+
+def test_fill_fidelity_gate_skipped_when_medians_absent():
+    # Medians None (no scored pairs / legacy positional callers) -> gate skipped, P&L path
+    # unchanged. Keeps the pre-#835 positional API byte-compatible (never a false pass on absence).
+    status, reason = xv.decide_execution_verdict(
+        0, 5, 15, 20, 2, 3, True, None, 20, 0.90, 2, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0, fidelity_fraction=0.70)
+    assert status == "execution_verified", reason
+
+
+def test_fill_fidelity_gate_does_not_override_t0_quarantine():
+    # A fatal T0 quarantines BEFORE the fidelity gate — "a T0 never rides through" is unwaived even
+    # when a massive fill drift is also present.
+    status, _ = xv.decide_execution_verdict(
+        1, 19, 0, 20, 2, 3, True, None, 20, 0.90, 2, 3,
+        coverage=1.0, coverage_min=0.10, unmatched_live=0, unmatched_live_rate_max=0.50,
+        live_pnl=9.0, bt_pnl=10.0,
+        median_entry_fill_delta_ticks=0.0, median_exit_fill_delta_ticks=99.0,
+        max_fill_delta_ticks=8.0)
+    assert status == "quarantined"
+
+
+def test_accumulate_window_computes_adverse_fill_deltas_and_gate_fails():
+    # End-to-end: a long seat with exact entries but exits 12 ticks ADVERSE (live sells 3.0 below
+    # the modeled exit). accumulate_window produces median entry 0 / exit +12 ticks; net P&L clears
+    # the #736 gate (live 17 vs BT 20 = 85%) but the fidelity gate exec_fails it.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5017.0 + i) for i in range(20)]
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    assert acc["median_entry_fill_delta_ticks"] == 0.0
+    assert acc["median_exit_fill_delta_ticks"] == 12.0   # (5020 - 5017) / 0.25 = 12 ticks adverse
+    assert acc["live_pnl"] == 340.0 and acc["bt_pnl"] == 400.0   # 85% capture, clears 0.70 fraction
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], 2, 3, acc["roll_intersected"], acc["pnl_gap"],
+        20, 0.90, 1, 3, acc["coverage"], 0.10, acc["unmatched_live"], 0.50, None, 0, 1.0,
+        live_pnl=acc["live_pnl"], bt_pnl=acc["bt_pnl"],
+        median_entry_fill_delta_ticks=acc["median_entry_fill_delta_ticks"],
+        median_exit_fill_delta_ticks=acc["median_exit_fill_delta_ticks"],
+        max_fill_delta_ticks=8.0)
+    assert status == "exec_failed", reason
+    assert "adverse fill drift" in reason
+
+
+def test_accumulate_window_unbiased_seat_passes_fidelity_gate():
+    # The faithful comparison: exits only 2 ticks adverse (within the 8-tick band) -> median exit
+    # delta 2.0, all T1, verifies. Proves the gate separates faithful from divergent end-to-end.
+    tick = 0.25
+    pairs = [_pair("Buy", "Buy", 5000.0 + i, 5020.0 + i, 5000.0 + i, 5019.5 + i) for i in range(20)]
+    acc = xv.accumulate_window([_session(xv.date(2026, 1, 1), pairs, [5000, 5001])], 8, tick, 180, True)
+    assert acc["median_entry_fill_delta_ticks"] == 0.0
+    assert acc["median_exit_fill_delta_ticks"] == 2.0    # (5020 - 5019.5) / 0.25 = 2 ticks
+    assert acc["t1"] == 20 and acc["t2"] == 0
+    status, reason = xv.decide_execution_verdict(
+        acc["t0"], acc["t1"], acc["t2"], acc["matched"], 2, 3, acc["roll_intersected"], acc["pnl_gap"],
+        20, 0.90, 1, 3, acc["coverage"], 0.10, acc["unmatched_live"], 0.50, None, 0, 1.0,
+        live_pnl=acc["live_pnl"], bt_pnl=acc["bt_pnl"],
+        median_entry_fill_delta_ticks=acc["median_entry_fill_delta_ticks"],
+        median_exit_fill_delta_ticks=acc["median_exit_fill_delta_ticks"],
+        max_fill_delta_ticks=8.0)
+    assert status == "execution_verified", reason
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

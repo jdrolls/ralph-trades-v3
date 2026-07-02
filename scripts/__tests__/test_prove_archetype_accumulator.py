@@ -27,7 +27,7 @@ def _load(name, path):
 M = _load("prove_archetype_accumulator", os.path.join(SCRIPTS, "prove_archetype_accumulator.py"))
 
 
-def make_group(specs, run_at, key, sid_base=1, edge="edge_validated", exec_status="verifying", regimes=1):
+def make_group(specs, run_at, key, sid_base=1, edge="edge_validated", exec_status="verifying", regimes=2):
     """Build a faithful (key, run_at) group from per-seat (matched,t0,t1).
 
     Pooled values come from the gate's own recompute (so a faithful group is
