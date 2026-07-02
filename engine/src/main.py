@@ -38,6 +38,7 @@ from src.learning import (
     create_default_detector,
     quick_hurdle,
     deflated_sharpe_ratio,
+    dsr_gate_verdict,
     get_dsr_confidence,
     RefinementOptimizer,
     RefinementResult,
@@ -1321,8 +1322,23 @@ class RalphEngine:
         params: dict,
         result: dict,
         n_trials: int,
-    ):
-        """Save a winner to the database."""
+        cell_trials: int = 0,
+    ) -> bool:
+        """Save a winner to the database.
+
+        Returns True if the winner was persisted, False if it was rejected
+        (duplicate, sub-floor SL, or the issue-#833 DSR multiplicity gate) so
+        the caller does not miscount a rejected candidate as a WINNER_FOUND.
+
+        Args:
+            n_trials: GLOBAL trial counter at discovery. Persisted verbatim to
+                winners.trials_at_discovery (the bench forward-score denominator
+                in refresh_bench.ts) and used for the stored deflated_sharpe —
+                its scope/semantics are intentionally UNCHANGED by #833.
+            cell_trials: per-search-cell (strategy × instrument × regime) trial
+                count. Used ONLY for the #833 DSR rejection gate, never stored,
+                so the bench denominator is untouched when the gate is off.
+        """
 
         # Deduplication check
         if self.check_duplicate_winner(
@@ -1336,11 +1352,43 @@ class RalphEngine:
                 strategy=strategy_type["id"],
                 instrument=instrument["id"],
             )
-            return
+            return False
 
+        # Stored DSR — GLOBAL-scoped, semantics unchanged (backward-compatible
+        # with historical winners and the refresh_bench forward-score denominator).
         dsr_result = deflated_sharpe_ratio(
             observed_sharpe=result["sharpe_ratio"], n_trials=n_trials
         )
+
+        # Issue #833 (H7): real multiplicity REJECTION gate, staged behind a
+        # flag (default OFF). The old DSR was decorative — a 0.3-floored
+        # confidence multiplier on a score the winner gates never read, computed
+        # against the saturated GLOBAL counter (never rejected anything). The
+        # gate instead deflates the Sharpe by the expected max under the null
+        # over the candidate's OWN search cell (cell_trials): an overfit arm
+        # drilled thousands of times faces a large hurdle (deflated Sharpe goes
+        # negative → rejected), while a genuine edge found in few cell trials
+        # keeps a positive deflated Sharpe. Only the reject/accept decision is
+        # cell-scoped; nothing cell-scoped is persisted.
+        gate_dsr = dsr_gate_verdict(
+            self.settings.ralph_dsr_gate_enabled,
+            result["sharpe_ratio"],
+            cell_trials,
+        )
+        if gate_dsr is not None:
+            log.info(
+                "winner_rejected_dsr",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+                observed_sharpe=round(float(result["sharpe_ratio"]), 3),
+                cell_deflated_sharpe=round(float(gate_dsr.deflated_sharpe), 3),
+                cell_minimum_required=round(float(gate_dsr.minimum_required), 3),
+                cell_trials=int(cell_trials),
+                global_trials=int(n_trials),
+                is_significant=bool(gate_dsr.is_significant),
+                mode=self.mode,
+            )
+            return False
 
         # Convert numpy types
         clean_params = convert_numpy_types(params)
@@ -1388,7 +1436,7 @@ class RalphEngine:
                     min_sl_ticks=floor_min,
                     strategy_type=strategy_type["id"],
                 )
-                return
+                return False
 
             try:
                 realism_score, realism_penalty = compute_bar_range_realism_score(
@@ -1509,6 +1557,8 @@ class RalphEngine:
                 rule_version="v4.0",
             )
 
+        return True
+
     def update_bandit_in_db(
         self, strategy_type_id: str, instrument_id: str, regime_id: int, success: bool
     ):
@@ -1617,7 +1667,14 @@ class RalphEngine:
     def count_trials(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
     ) -> int:
-        """Count total trials for a strategy/instrument/regime combo."""
+        """Count total trials for a strategy/instrument/regime search cell.
+
+        Issue #833: this is the per-search-cell multiplicity family size used to
+        scope the DSR (deflated Sharpe) gate. Filtered by optimization_mode
+        (gotcha #12) so eval and PA drilling of the same cell are counted
+        independently — an eval winner should be deflated only by the eval
+        trials that hunted for it, not the PA ones.
+        """
         with get_db() as db:
             count = (
                 db.query(Run)
@@ -1625,6 +1682,7 @@ class RalphEngine:
                     Run.strategy_type_id == strategy_type_id,
                     Run.instrument_id == instrument_id,
                     Run.regime_id == regime_id,
+                    Run.optimization_mode == self.mode,
                 )
                 .count()
             )
@@ -2263,28 +2321,34 @@ class RalphEngine:
                                 )
 
                         if wfv_passed:
-                            self.save_winner(
+                            # Issue #833 (H7): global counter is persisted as-is;
+                            # cell_trials feeds ONLY the DSR multiplicity gate.
+                            saved = self.save_winner(
                                 run_id=run_id,
                                 strategy_type=strategy_type,
                                 instrument=instrument,
                                 params=params,
                                 result=result,
                                 n_trials=self.get_global_trials(),
+                                cell_trials=self.count_trials(
+                                    strategy_type_id, instrument["id"], regime_id
+                                ),
                             )
-                            self.winners_this_session += 1
-                            log.info(
-                                "WINNER_FOUND",
-                                strategy=strategy_type_id,
-                                instrument=instrument["id"],
-                                sharpe=round(v5["market_edge"]["sharpe"], 2),
-                                eval_pr=round(v5["eval"]["pass_rate_90d"], 3),
-                                pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
-                                pa_cycles=round(v5["pa"]["avg_payout_cycles"], 1),
-                                v5_score=round(v5["v5_score"], 1),
-                                wfv="passed"
-                                if self.settings.ralph_wfv_enabled
-                                else "disabled",
-                            )
+                            if saved:
+                                self.winners_this_session += 1
+                                log.info(
+                                    "WINNER_FOUND",
+                                    strategy=strategy_type_id,
+                                    instrument=instrument["id"],
+                                    sharpe=round(v5["market_edge"]["sharpe"], 2),
+                                    eval_pr=round(v5["eval"]["pass_rate_90d"], 3),
+                                    pa_survival=round(v5["pa"]["survival_rate_90d"], 3),
+                                    pa_cycles=round(v5["pa"]["avg_payout_cycles"], 1),
+                                    v5_score=round(v5["v5_score"], 1),
+                                    wfv="passed"
+                                    if self.settings.ralph_wfv_enabled
+                                    else "disabled",
+                                )
                     else:
                         log.debug(
                             "winner_rejected_v5",
@@ -2311,21 +2375,27 @@ class RalphEngine:
                             )
 
                     if wfv_passed:
-                        self.save_winner(
+                        # Issue #833 (H7): global counter is persisted as-is;
+                        # cell_trials feeds ONLY the DSR multiplicity gate.
+                        saved = self.save_winner(
                             run_id=run_id,
                             strategy_type=strategy_type,
                             instrument=instrument,
                             params=params,
                             result=result,
                             n_trials=self.get_global_trials(),
+                            cell_trials=self.count_trials(
+                                strategy_type_id, instrument["id"], regime_id
+                            ),
                         )
-                        self.winners_this_session += 1
-                        log.info(
-                            "WINNER_FOUND",
-                            strategy=strategy_type_id,
-                            instrument=instrument["id"],
-                            sharpe=sharpe,
-                        )
+                        if saved:
+                            self.winners_this_session += 1
+                            log.info(
+                                "WINNER_FOUND",
+                                strategy=strategy_type_id,
+                                instrument=instrument["id"],
+                                sharpe=sharpe,
+                            )
 
                 # 13. Pace - V3.4.3: Reduced sleep for higher throughput
                 sleep_seconds = self.settings.ralph_loop_sleep_ms / 1000.0

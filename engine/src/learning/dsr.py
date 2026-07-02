@@ -215,6 +215,40 @@ def deflated_sharpe_ratio(
     )
 
 
+def dsr_gate_verdict(
+    enabled: bool, observed_sharpe: float, cell_trials: int
+) -> Optional[DSRResult]:
+    """Issue #833 (H7): the multiplicity REJECTION decision for a winner.
+
+    The legacy DSR was decorative — a 0.3-floored confidence multiplier applied
+    to a score the winner gates never read, computed against the saturated
+    GLOBAL trial counter. This is a real gate: the observed Sharpe is deflated
+    by the expected maximum under the null over the candidate's OWN search cell
+    (``cell_trials``), and a non-positive deflated Sharpe means the edge is not
+    distinguishable from the best of ``cell_trials`` lucky draws.
+
+    Args:
+        enabled: whether the gate is armed (``settings.ralph_dsr_gate_enabled``).
+            When False this ALWAYS returns None — the backward-safe default, so
+            no winner is ever rejected by this path unless deliberately armed.
+        observed_sharpe: the candidate's Sharpe ratio.
+        cell_trials: number of trials drilled in this search cell (strategy ×
+            instrument × regime). Clamped to >= 1.
+
+    Returns:
+        The cell-scoped ``DSRResult`` when the winner should be REJECTED (gate
+        armed AND deflated Sharpe <= 0), else ``None`` (accept / gate off). The
+        result is returned on rejection so the caller can log the hurdle detail.
+    """
+    if not enabled:
+        return None
+
+    res = deflated_sharpe_ratio(
+        observed_sharpe=observed_sharpe, n_trials=max(int(cell_trials), 1)
+    )
+    return res if res.deflated_sharpe <= 0 else None
+
+
 def minimum_sharpe_required(
     n_trials: int, confidence: float = 0.95, sharpe_std: float = 1.0
 ) -> float:

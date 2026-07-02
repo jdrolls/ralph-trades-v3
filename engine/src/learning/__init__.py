@@ -5,6 +5,7 @@ from .bandit import ThompsonSampler, BanditArm, HierarchicalThompsonSampler
 from .bayesian import BayesianParamOptimizer, OptimizerCache
 from .dsr import (
     deflated_sharpe_ratio,
+    dsr_gate_verdict,
     minimum_sharpe_required,
     quick_hurdle,
     apply_dsr_confidence,
@@ -33,6 +34,7 @@ __all__ = [
     "BayesianParamOptimizer",
     "OptimizerCache",
     "deflated_sharpe_ratio",
+    "dsr_gate_verdict",
     "minimum_sharpe_required",
     "quick_hurdle",
     "apply_dsr_confidence",
