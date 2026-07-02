@@ -281,6 +281,47 @@ def test_reconcile_degraded_read_preserves_position(monkeypatch):
     assert ct.calls[0] is True, "reconcile first read must be strict"
 
 
+def test_reconcile_degraded_confirm_read_preserves_position(monkeypatch):
+    """First read flat but the CONFIRM read is degraded → the two-read protocol
+    must NOT book a phantom close; position preserved (the second raise_on_degraded
+    this PR adds)."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], _DEGRADED])  # first read flat, confirm read degraded
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert harness.close_position_calls == [], "degraded confirm read must not close the position"
+    assert strategy.current_position == 2
+    assert ct.calls == [True, True], "both reconcile reads must be strict"
+
+
+def test_reconcile_two_confirmed_flat_reads_close_position(monkeypatch):
+    """Positive path: db_pos!=0 and BOTH reads confirm flat → the DB position is
+    closed (the genuine-flat reconcile still works after the hardening)."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], []])  # first read flat, confirm read flat
+    harness = _ReconcileHarness(ct, strategy)
+    # give a bar so exit_price > 0 and _close_position fires
+    bars = MagicMock()
+    bars.empty = False
+    bars.iloc.__getitem__.return_value = {"Close": 100.0}
+    harness.md_feed.get_bars.return_value = bars
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert len(harness.close_position_calls) == 1, "two confirmed-flat reads must close the DB position"
+    assert strategy.current_position == 0
+
+
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-q"]))
