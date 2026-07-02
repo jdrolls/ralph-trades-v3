@@ -183,6 +183,20 @@ class Settings(BaseSettings):
         description="Minimum OOS profit factor to accept winner (lenient: strategy can degrade but must stay profitable)",
     )
 
+    # Issue #833: DSR multiplicity gate (H7).
+    # The DSR was decorative: a confidence multiplier floored at 0.3, computed
+    # against the GLOBAL trial counter (√(2·ln N) ≈ 5 expected max null Sharpe),
+    # so it saturated at the floor for every candidate and had zero selective
+    # power. This flag arms a REAL rejection gate: winner insertion requires the
+    # deflated Sharpe (observed − expected-max-under-null) > 0, with n_trials
+    # scoped to the SEARCH CELL (strategy × instrument × regime) rather than the
+    # global counter. Default OFF for staged rollout — arm deliberately once the
+    # dsr_confidence / deflated_sharpe distributions are confirmed on the box.
+    ralph_dsr_gate_enabled: bool = Field(
+        default=False,
+        description="Reject winners whose cell-scoped deflated Sharpe <= 0 (multiplicity correction, issue #833). Default OFF for staged rollout.",
+    )
+
     # V3.14: Fractional Contract Sizing
     ralph_contract_size_exploration: bool = Field(
         default=True,

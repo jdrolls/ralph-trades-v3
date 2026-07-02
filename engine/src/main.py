@@ -1338,9 +1338,35 @@ class RalphEngine:
             )
             return
 
+        # Issue #833 (H7): DSR is now scoped to the SEARCH CELL, not the global
+        # trial counter. Call sites pass n_trials = count_trials(cell), so
+        # deflated_sharpe = observed_sharpe − E[max null Sharpe over the cell's
+        # own trials]. This is what makes the correction meaningful: an overfit
+        # arm drilled thousands of times has a large expected-max hurdle (its
+        # deflated Sharpe goes negative), while a genuine edge found in few cell
+        # trials keeps a positive deflated Sharpe.
         dsr_result = deflated_sharpe_ratio(
             observed_sharpe=result["sharpe_ratio"], n_trials=n_trials
         )
+
+        # Issue #833 (H7): real multiplicity REJECTION gate (staged behind a
+        # flag). When armed, a winner must clear the deflated-Sharpe hurdle for
+        # its own search cell — a constant 0.3-floored multiplier had zero
+        # selective power (it never rejected anything). Default OFF so this is a
+        # deliberate arm once the deflated_sharpe distribution is confirmed live.
+        if self.settings.ralph_dsr_gate_enabled and dsr_result.deflated_sharpe <= 0:
+            log.info(
+                "winner_rejected_dsr",
+                strategy=strategy_type["id"],
+                instrument=instrument["id"],
+                observed_sharpe=round(float(result["sharpe_ratio"]), 3),
+                deflated_sharpe=round(float(dsr_result.deflated_sharpe), 3),
+                minimum_required=round(float(dsr_result.minimum_required), 3),
+                cell_trials=int(n_trials),
+                is_significant=bool(dsr_result.is_significant),
+                mode=self.mode,
+            )
+            return
 
         # Convert numpy types
         clean_params = convert_numpy_types(params)
@@ -1617,7 +1643,14 @@ class RalphEngine:
     def count_trials(
         self, strategy_type_id: str, instrument_id: str, regime_id: int
     ) -> int:
-        """Count total trials for a strategy/instrument/regime combo."""
+        """Count total trials for a strategy/instrument/regime search cell.
+
+        Issue #833: this is the per-search-cell multiplicity family size used to
+        scope the DSR (deflated Sharpe) gate. Filtered by optimization_mode
+        (gotcha #12) so eval and PA drilling of the same cell are counted
+        independently — an eval winner should be deflated only by the eval
+        trials that hunted for it, not the PA ones.
+        """
         with get_db() as db:
             count = (
                 db.query(Run)
@@ -1625,6 +1658,7 @@ class RalphEngine:
                     Run.strategy_type_id == strategy_type_id,
                     Run.instrument_id == instrument_id,
                     Run.regime_id == regime_id,
+                    Run.optimization_mode == self.mode,
                 )
                 .count()
             )
@@ -2269,7 +2303,11 @@ class RalphEngine:
                                 instrument=instrument,
                                 params=params,
                                 result=result,
-                                n_trials=self.get_global_trials(),
+                                # Issue #833 (H7): scope multiplicity to the
+                                # search cell, not the saturated global counter.
+                                n_trials=self.count_trials(
+                                    strategy_type_id, instrument["id"], regime_id
+                                ),
                             )
                             self.winners_this_session += 1
                             log.info(
@@ -2317,7 +2355,11 @@ class RalphEngine:
                             instrument=instrument,
                             params=params,
                             result=result,
-                            n_trials=self.get_global_trials(),
+                            # Issue #833 (H7): scope multiplicity to the search
+                            # cell, not the saturated global counter.
+                            n_trials=self.count_trials(
+                                strategy_type_id, instrument["id"], regime_id
+                            ),
                         )
                         self.winners_this_session += 1
                         log.info(
