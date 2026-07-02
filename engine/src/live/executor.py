@@ -2780,28 +2780,66 @@ class StrategyExecutor:
                 # older bar (return None, not continue).
                 _cand_is_long = bool(bar.get("entry_long", False))
                 if _sig_move_tol_ticks is not None:
+                    _cand_close = None
                     try:
                         _cand_close = float(_sig_ohlc.loc[bar_time, "Close"])
-                    except Exception:
-                        _cand_close = None
+                    except Exception as _e:
+                        # Fail-open (do NOT block a real entry on a lookup miss),
+                        # but do NOT do it SILENTLY: a frame/index/tz mismatch
+                        # that makes the signal-bar close unresolvable would
+                        # quietly disable the whole gate and let a chased entry
+                        # through. Surface it so a genuine wiring regression is
+                        # loud (Engineer review MEDIUM).
+                        log.warning(
+                            "stale_signal_close_lookup_failed: strategy_id=%d "
+                            "bar_time=%s base_tf=%s frame_is_dict=%s err=%s — "
+                            "adverse-move gate SKIPPED for this candidate (#837)",
+                            strategy.id, bar_time, base_tf, isinstance(data, dict), _e,
+                        )
                     _adv_ticks = _stale_signal_adverse_move_ticks(
                         _cand_close, _sig_now_price, _cand_is_long, strategy.tick_size
                     )
                     if _adv_ticks is not None and _adv_ticks > _sig_move_tol_ticks:
-                        # Greppable EXPECTED-MISS marker for PostMarketCheck: an
-                        # intentional fidelity reject, NOT a phantom divergence.
-                        log.info(
-                            "stale_signal_price_moved_reject: strategy_id=%d "
-                            "bar_time=%s bars_ago=%d action=%s signal_close=%.4f "
-                            "now_price=%.4f adverse_move_ticks=%.2f tol_ticks=%.2f "
-                            "sl_ticks=%d tp_ticks=%d move_k=%.3f",
-                            strategy.id, bar_time, bars_ago,
-                            "Buy" if _cand_is_long else "Sell",
-                            _cand_close if _cand_close is not None else float("nan"),
-                            _sig_now_price if _sig_now_price is not None else float("nan"),
-                            _adv_ticks, _sig_move_tol_ticks,
-                            _sig_sl_ticks, _sig_tp_ticks, _sig_move_k,
+                        # #837 review (Engineer, BLOCKING): the lookback window
+                        # overlaps 2-3 bars tick-to-tick, so a bar that stays the
+                        # freshest actionable signal across ticks (new bars arrive
+                        # but carry no signal) would re-emit this marker every
+                        # tick — and PMC counts every line, over-subtracting from
+                        # expected_but_not_emitted and MASKING genuine Category-I
+                        # divergences. Mirror #586's UNSEEN-only accounting: emit
+                        # the PMC marker ONCE, on the bar's FIRST sighting
+                        # (prev_watermark_naive is None on cold start, else the
+                        # bar is newer than the pre-advance watermark). The reject
+                        # itself (return None) is unconditional — we never enter
+                        # the chased trade, we just don't DOUBLE-COUNT it.
+                        _first_sighting = (
+                            prev_watermark_naive is None or bt > prev_watermark_naive
                         )
+                        if _first_sighting:
+                            # Greppable EXPECTED-MISS marker for PostMarketCheck:
+                            # an intentional fidelity reject, NOT a phantom
+                            # divergence.
+                            log.info(
+                                "stale_signal_price_moved_reject: strategy_id=%d "
+                                "bar_time=%s bars_ago=%d action=%s signal_close=%.4f "
+                                "now_price=%.4f adverse_move_ticks=%.2f tol_ticks=%.2f "
+                                "sl_ticks=%d tp_ticks=%d move_k=%.3f",
+                                strategy.id, bar_time, bars_ago,
+                                "Buy" if _cand_is_long else "Sell",
+                                _cand_close if _cand_close is not None else float("nan"),
+                                _sig_now_price if _sig_now_price is not None else float("nan"),
+                                _adv_ticks, _sig_move_tol_ticks,
+                                _sig_sl_ticks, _sig_tp_ticks, _sig_move_k,
+                            )
+                        else:
+                            # Re-seen chased bar — still refuse the entry, but at
+                            # DEBUG so PMC's per-line subtraction stays 1:1 with
+                            # distinct rejected signal bars.
+                            log.debug(
+                                "stale_signal_price_moved_reject_reseen: "
+                                "strategy_id=%d bar_time=%s (already counted)",
+                                strategy.id, bar_time,
+                            )
                         return None
 
                 if bar.get("entry_long", False):

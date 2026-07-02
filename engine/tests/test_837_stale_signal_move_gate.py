@@ -210,6 +210,24 @@ class TestWiringContracts:
             "stale_signal_price_moved_reject:"
         )
 
+    def test_reject_marker_is_dedup_gated_to_first_sighting(self):
+        # #837 review (BLOCKING, Forge+Engineer): the overlapping lookback window
+        # re-evaluates a lingering chased bar across ticks; without a dedup gate
+        # the marker re-emits each tick and PMC over-subtracts, masking real
+        # divergences (the #586 HIGH failure mode). The marker MUST be gated on
+        # first-sighting (prev_watermark_naive), while the reject (return None)
+        # stays unconditional.
+        src = inspect.getsource(StrategyExecutor.generate_signal)
+        gate_region = src[src.index("_adv_ticks is not None and _adv_ticks >"):]
+        assert "_first_sighting" in gate_region
+        assert "prev_watermark_naive is None or bt > prev_watermark_naive" in gate_region
+        # The INFO marker (the one PMC counts) is inside the first-sighting branch;
+        # a re-seen chased bar logs at DEBUG so PMC's per-line subtraction stays
+        # 1:1 with distinct rejected signal bars.
+        assert "stale_signal_price_moved_reject_reseen:" in gate_region
+        # Fail-open lookup miss is surfaced (not silent) — Engineer MEDIUM.
+        assert "stale_signal_close_lookup_failed:" in src
+
     def test_config_knob_present_with_default(self):
         from src import config
 
