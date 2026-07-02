@@ -757,8 +757,26 @@ class RalphEngine:
             # base_tf bars (e.g., 15m → N/15 entries), but the backtester
             # simulates on 1m bars (N entries). Reindex signals to 1m so
             # signal timestamps map to the correct 1m bars.
+            #
+            # #827: base_tf frames are now labelled at their CLOSE boundary
+            # (right edge, see loader.resample_to_timeframe). An exact-match
+            # reindex therefore lands a base_tf signal on the 1m bar AT the
+            # bucket close; the backtester's ``opens[i+1]`` entry is then the
+            # first 1m open after the HTF bar's data existed — causal, no
+            # look-ahead. (Left-labelled frames landed the signal at the bucket
+            # OPEN, so entry was up to 14 min early.)
             if len(signals) != len(df) and not df.empty:
                 signals = signals.reindex(df.index, fill_value=False)
+
+            # #827 AC: after alignment the signal frame must be 1:1 with the 1m
+            # frame the backtester runs over — a length mismatch means a
+            # misaligned (empty/partial) reindex that would silently mis-map
+            # signals to the wrong bars. Fail safe (caught below -> no winner).
+            if not df.empty:
+                assert len(signals) == len(df), (
+                    "signal/df length mismatch after 1m reindex: "
+                    f"{len(signals)} != {len(df)}"
+                )
 
             # 4. Run Backtest
             # V3.4.3 FIX: Support both tp_ticks/sl_ticks (new) and tp/sl (legacy)

@@ -124,7 +124,21 @@ class TrendMTFStrategy(BaseStrategy):
             htf_bullish_15m = close_15m > ema_15m
             htf_bearish_15m = close_15m < ema_15m
 
-            # Align 15m filter to 1m index using forward fill
+            # Align 15m filter to 1m index using forward fill.
+            #
+            # #827 (look-ahead fix): correctness here depends on df_15m being
+            # labelled at each bar's CLOSE boundary (right edge). In backtest,
+            # df_15m comes from loader.resample_to_timeframe, which now emits
+            # right-edge labels — so ``method='ffill'`` maps each 1m bar to the
+            # most recent 15m bar whose CLOSE has already occurred (label <= t):
+            # causal, no future trend state bleeding onto earlier 1m bars.
+            # (Left-edge labels stamped the bar at its OPEN, so the [09:00,09:15)
+            # trend state was ffilled onto 1m bars 09:00..09:14 — up to 14 min
+            # of look-ahead.) In live, df_15m comes from the executor's own
+            # resample; it is causal by a different mechanism (#578 drops the
+            # partial trailing bucket and the executor acts on the last COMPLETE
+            # bar at wall-clock). Do NOT add a manual +tf shift here: it would
+            # double-shift the backtest's already-right-labelled frame.
             htf_bullish = pd.Series(htf_bullish_15m, index=df_15m.index).reindex(
                 df_1m.index, method="ffill"
             )

@@ -268,8 +268,32 @@ def resample_to_timeframe(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 
     freq = TIMEFRAME_TO_FREQ[timeframe]
 
-    # Proper OHLCV aggregation
-    resampled = df.resample(freq).agg(
+    # Proper OHLCV aggregation.
+    #
+    # #827 (look-ahead fix): label the aggregated bar at the RIGHT edge of its
+    # window — its CLOSE boundary — instead of the pandas default left edge.
+    # A 15m bar covering [09:00, 09:15) only becomes *knowable* at 09:15:00,
+    # when the bucket closes. With the default ``label='left'`` it is stamped
+    # 09:00; downstream, the backtest reindexes base_tf signals onto the 1m
+    # index (main.py ~729) and enters at ``opens[i+1]`` (vectorized.py ~195),
+    # so a left-labelled 15m signal was entered at ~09:01 — up to 14 minutes
+    # BEFORE its data existed. The same left label fed ``trend_mtf``'s HTF
+    # ffill (trend_mtf.py ~128) forward-filled a bar's trend state onto the 1m
+    # bars that PRECEDED its close. Stamping at the right edge makes both paths
+    # causal: the signal lands on the 1m bar at/after the bucket close, so the
+    # ``opens[i+1]`` entry and the ffill only see completed HTF bars.
+    #
+    # ``closed='left'`` is kept deliberately (NOT closed='right'): it preserves
+    # the exact bucket membership — minutes [09:00..09:14] — used by the live
+    # executor's own resample (``df.resample(offset).agg(...)`` at
+    # executor.py:2280/2306, pandas defaults). So after this change the backtest
+    # and live see byte-identical HTF bar OHLC; only the timestamp moves. Using
+    # closed='right' would regroup minutes ([09:01..09:15]) and REINTRODUCE a
+    # backtest<->live divergence — the opposite of the goal. The live executor
+    # is already causal by a different mechanism (#578 partial-bucket drop +
+    # acting on the last complete bar at wall-clock), so it is left untouched:
+    # this is an engine/backtest-only change. See test_827_lookahead_bias.py.
+    resampled = df.resample(freq, label="right", closed="left").agg(
         {
             "Open": "first",
             "High": "max",
