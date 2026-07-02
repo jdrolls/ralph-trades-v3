@@ -474,12 +474,12 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             )
         if deferred_total:
             send_telegram(
-                "⚠️ Ralph AUTO-KILL DEFERRED (open position — #83, NOT orphaned)\n"
+                "⚠️ Ralph AUTO-KILL DEFERRED (seat NOT disabled — see reason)\n"
                 + "\n".join(
                     f"winner={w} seat={s}: {r}" for (w, s, r) in deferred_total
                 )
-                + "\nSeat still live with an open position — close it, then it "
-                "will be killed on the next run.",
+                + "\nMost commonly an OPEN position (#83 orphan guard) — the seat "
+                "was left live; close the position and it is killed on the next run.",
                 no_telegram,
             )
         if errors_total:
