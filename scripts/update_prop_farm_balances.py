@@ -298,6 +298,16 @@ def apply_safety_guards(row: dict, new_balance: Decimal) -> tuple[bool, Optional
 BREACH_EPSILON = Decimal("0.01")
 
 
+def firm_breach_floor_known(firm: str, account_size: int) -> bool:
+    """#839 (H5): True iff we can ground a trailing-DD floor for this firm/size.
+
+    When False the account is EXEMPT from auto-blow (detect_breach can only ever
+    return (False, None)) — a typo'd `firm` value or an unmapped `account_size`
+    would otherwise permanently and SILENTLY exempt a real account from
+    blown-detection. Callers alarm on False (never silently skip)."""
+    return get_firm_drawdown_floor(firm, account_size, None) is not None
+
+
 def detect_breach(
     firm: str,
     account_size: int,
@@ -424,6 +434,36 @@ def alarm_unmeasurable_account(row: dict, skip_reason: str, args: argparse.Names
     )
 
 
+def alarm_unknown_firm_exempt(row: dict, args: argparse.Namespace) -> None:
+    """#839 (H5): a non-terminal account whose firm/size we cannot map to a
+    trailing-DD floor is EXEMPT from auto-blow — detect_breach can never fire for
+    it. Pre-#839 this was a SILENT `return (False, None)`: a typo'd `firm`
+    (e.g. 'apx' for 'apex') or an unmapped `account_size` permanently exempted a
+    real account from blown-detection with zero signal.
+
+    This escalates LOUD (🚨 log + Telegram) every run until an operator fixes the
+    firm/size, so a dead account can no longer hide behind an unrecognized firm.
+    DISTINCT token from the routine ⚠️ [SKIP-STALE] and the #576
+    NULL-BALANCE-UNMEASURABLE alarm."""
+    account_id = row["id"]
+    account_name = row["account_name"]
+    firm = row["firm"]
+    account_size = row["account_size"]
+
+    logger.error(
+        "🚨 [UNKNOWN-FIRM-EXEMPT] #%s %s (firm=%r size=%s): firm/size does not map "
+        "to any trailing-DD floor — account is EXEMPT from auto-blow (blown-detection "
+        "cannot fire). Fix prop_farm_accounts.firm / account_size. (#839 H5)",
+        account_id, account_name, firm, account_size,
+    )
+    send_telegram(
+        f"🚨 Prop balance: {account_name} (firm={firm!r}, size={account_size}) has an "
+        f"UNKNOWN firm/size — it is EXEMPT from auto-blow (a typo'd firm silently "
+        f"disables blown-detection). Fix prop_farm_accounts.firm/account_size. (#839)",
+        args.no_telegram,
+    )
+
+
 def fetch_accounts(session) -> list[dict]:
     result = session.execute(ACCOUNTS_QUERY)
     return [dict(row._mapping) for row in result.fetchall()]
@@ -456,25 +496,53 @@ def handle_breach(
     open_strategies = [s for s in strategies if int(s.get("open_positions") or 0) > 0]
 
     if open_strategies:
-        # Gotcha #83 — never auto-disable a strategy with an open position.
-        # Refuse the auto-blown action, alert, and let the operator handle it.
+        # Gotcha #83 — never auto-disable a strategy WITH an open position (the
+        # executor would stop monitoring it → orphaned position). The account
+        # status is NOT flipped to 'blown' either, so pre-#839 the breached (dead)
+        # account kept RECEIVING NEW COPIES on its FLAT seats until an operator
+        # intervened (audit H5 / `refused_open` hole).
+        #
+        # #839 (H5): disable the FLAT seats on this breached master NOW — they
+        # have no open position, so disabling them is safe under gotcha #83 and
+        # stops fresh copies into a dead account immediately. Only the
+        # open-position seats are deferred for manual flatten. On the next run,
+        # once the open positions close, the full blown path flips the account.
+        flat_disabled: list[int] = []
+        if not args.dry_run:
+            for s in strategies:
+                if s.get("is_enabled") and int(s.get("open_positions") or 0) == 0:
+                    disable_strategy(session, s["id"])
+                    flat_disabled.append(int(s["id"]))
+        else:
+            for s in strategies:
+                if s.get("is_enabled") and int(s.get("open_positions") or 0) == 0:
+                    flat_disabled.append(int(s["id"]))
+
         details = ", ".join(
             f"strategy_id={s['id']} open={s['open_positions']}" for s in open_strategies
         )
+        if flat_disabled:
+            flat_text = "flat seats disabled now (stop new copies): " + ", ".join(
+                str(i) for i in flat_disabled
+            )
+        else:
+            flat_text = "no flat seats to disable"
+        prefix = "🧪 DRY-RUN " if args.dry_run else ""
         msg = (
-            f"⚠️ AUTO-BLOWN REFUSED — open positions on sim master\n"
+            f"{prefix}⚠️ AUTO-BLOWN REFUSED — open positions on sim master\n"
             f"Account: {account_name} ({firm})\n"
             f"Balance: {format_money(new_balance)}\n"
             f"Reason: {breach_reason}\n"
             f"Open: {details}\n"
-            f"Action: status NOT changed; flatten or close manually, then re-run."
+            f"{flat_text}\n"
+            f"Action: status NOT changed; flatten/close the open seats manually, then re-run to blow."
         )
         logger.warning(
-            "[REFUSE-BLOWN] #%s %s (%s): %s | open_strategies=%s",
-            account_id, account_name, firm, breach_reason, details,
+            "[REFUSE-BLOWN] #%s %s (%s): %s | open_strategies=%s | %s",
+            account_id, account_name, firm, breach_reason, details, flat_text,
         )
         send_telegram(msg, args.no_telegram)
-        return "refused_open", []
+        return "refused_open", flat_disabled
 
     # Safe to flip + disable.
     disabled: list[int] = []
@@ -532,6 +600,7 @@ def main() -> int:
 
     updated = 0
     unmeasurable = 0  # #576: NULL-balance rows this run could not populate (alarm-only)
+    unknown_firm = 0  # #839 (H5): rows exempt from auto-blow (unknown firm/size)
     skipped = 0
     blown = 0
     refused_open = 0
@@ -601,6 +670,15 @@ def main() -> int:
                         continue
 
                     new_balance = to_decimal(row["snap_cash_value"])
+
+                    # #839 (H5): if firm/size doesn't map to a trailing-DD floor,
+                    # this account is EXEMPT from auto-blow. Alarm LOUD rather than
+                    # silently exempting (a typo'd firm would otherwise permanently
+                    # hide a real account from blown-detection). Balance still
+                    # updates below — this is a detection alarm, not a skip.
+                    if not firm_breach_floor_known(firm, int(row["account_size"])):
+                        alarm_unknown_firm_exempt(row, args)
+                        unknown_firm += 1
 
                     # #398: trailing-aware breach — pass the stored high-water
                     # mark so the floor trails the account's peak (lock-capped),
@@ -673,8 +751,11 @@ def main() -> int:
                     )
                     continue
 
-            # Commit the batch only if we actually wrote anything.
-            if not args.dry_run and (updated > 0 or blown > 0):
+            # Commit the batch only if we actually wrote anything. #839 (H5):
+            # refused_open now disables the FLAT seats on a breached master, so a
+            # run that ONLY refused-open (no balance updates, no full blow) still
+            # has pending writes to persist.
+            if not args.dry_run and (updated > 0 or blown > 0 or refused_open > 0):
                 session.commit()
     except Exception as exc:
         logger.exception("Fatal error during prop balance update: %s", exc)
@@ -685,8 +766,9 @@ def main() -> int:
         return 1
 
     logger.info(
-        "Done: %d updated, %d unmeasurable, %d blown, %d refused-open, %d skipped, %d errors%s",
-        updated, unmeasurable, blown, refused_open, skipped, errors,
+        "Done: %d updated, %d unmeasurable, %d unknown-firm-exempt, %d blown, "
+        "%d refused-open, %d skipped, %d errors%s",
+        updated, unmeasurable, unknown_firm, blown, refused_open, skipped, errors,
         " (dry-run)" if args.dry_run else "",
     )
 
@@ -704,6 +786,8 @@ def main() -> int:
         )
         if unmeasurable:
             summary += f"\n🚨 Unmeasurable (NULL balance, #576): {unmeasurable}"
+        if unknown_firm:
+            summary += f"\n🚨 Unknown firm/size — EXEMPT from auto-blow (#839): {unknown_firm}"
         if skipped:
             summary += f"\nSkipped: {skipped}"
         if refused_open:

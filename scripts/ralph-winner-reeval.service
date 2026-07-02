@@ -4,9 +4,9 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.winner_reeval
+WorkingDirectory=/home/ubuntu/live/ralph-trades-v3/engine
+Environment=PYTHONPATH=/home/ubuntu/live/ralph-trades-v3/engine
+ExecStart=/home/ubuntu/live/ralph-trades-v3/engine/.venv/bin/python -m src.jobs.winner_reeval
 TimeoutStartSec=3600
 
 [Install]

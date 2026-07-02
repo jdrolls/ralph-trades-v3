@@ -260,3 +260,67 @@ export function deriveSeatLimits(
 
   return { dailyLossLimit, maxDrawdown };
 }
+
+export type SeatFollower = {
+  firm: string | null;
+  accountSize: number | null;
+  apexTrailType: string | null;
+};
+
+export type ConservativeSeatLimits = {
+  dailyLossLimit: number | null;
+  maxDrawdown: number | null;
+  // Per-follower derived limits, for diagnostics / logging.
+  perFollower: Array<
+    SeatFollower & { dailyLossLimit: number | null; maxDrawdown: number | null }
+  >;
+  // True when at least one funded follower derived a NULL maxDrawdown — that
+  // follower's #476 real-account breaker would be DISARMED. The alarm surface
+  // (seat-enable) should fire even if another follower armed the seat.
+  anyMaxDrawdownNull: boolean;
+};
+
+/**
+ * #839 (H6) — per-follower risk enforcement.
+ *
+ * A single sim master can fan out (CrossTrade → NT Copier) to MULTIPLE funded
+ * followers at different firms / account sizes. The pre-#839 seat-enable path
+ * derived DLL/maxDD from a SINGLE funded-first `prop_farm_accounts` row
+ * (`live.ts` LIMIT 1), so a second, TIGHTER follower on the same master was
+ * invisible to the breaker (audit H6 / `AUDIT_REPORT.md` §3, §5).
+ *
+ * This derives the MOST CONSERVATIVE (tightest, i.e. smallest non-null) limit
+ * across ALL supplied funded followers. The stored `live_strategies` limits
+ * then protect the tightest follower — the breaker can only ever be TIGHTENED
+ * vs. the old single-row choice, never loosened (fail-closed by construction).
+ *
+ * For a single follower this returns exactly `deriveSeatLimits` for that row
+ * (min of one value = that value) → byte-identical behavior in the common case.
+ * A follower whose derivation yields NULL maxDD does NOT loosen the merge (it
+ * is skipped by the min-non-null), but IS surfaced via `anyMaxDrawdownNull` so
+ * the caller can alarm on the disarmed follower.
+ */
+export function deriveConservativeSeatLimits(
+  followers: SeatFollower[],
+): ConservativeSeatLimits {
+  if (followers.length === 0) {
+    return { dailyLossLimit: null, maxDrawdown: null, perFollower: [], anyMaxDrawdownNull: false };
+  }
+
+  const perFollower = followers.map((f) => ({
+    ...f,
+    ...deriveSeatLimits(f.firm, f.accountSize, f.apexTrailType),
+  }));
+
+  const minNonNull = (vals: Array<number | null>): number | null => {
+    const nums = vals.filter((v): v is number => v !== null);
+    return nums.length > 0 ? Math.min(...nums) : null;
+  };
+
+  return {
+    dailyLossLimit: minNonNull(perFollower.map((p) => p.dailyLossLimit)),
+    maxDrawdown: minNonNull(perFollower.map((p) => p.maxDrawdown)),
+    perFollower,
+    anyMaxDrawdownNull: perFollower.some((p) => p.maxDrawdown === null),
+  };
+}
