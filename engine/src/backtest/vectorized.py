@@ -246,7 +246,12 @@ def run_backtest_numba(
                     fill_ref = stop_price
                 exit_price = fill_ref * (1.0 - impact)
                 exit_reason = EXIT_SL
-                mae = sl_dist
+                # #834: under realistic_fill the true adverse excursion reaches
+                # the bar low (≥ sl_dist on any gap-through), so MAE tracks it.
+                if realistic_fill:
+                    mae = entry_price - current_low
+                else:
+                    mae = sl_dist
             elif current_high >= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
@@ -278,7 +283,12 @@ def run_backtest_numba(
                     fill_ref = stop_price
                 exit_price = fill_ref * (1.0 + impact)
                 exit_reason = EXIT_SL
-                mae = sl_dist
+                # #834: under realistic_fill the true adverse excursion reaches
+                # the bar high (≥ sl_dist on any gap-through), so MAE tracks it.
+                if realistic_fill:
+                    mae = current_high - entry_price
+                else:
+                    mae = sl_dist
             elif current_low <= target_price:
                 if conservative_tp_fill:
                     vol = volatility[i]
@@ -512,7 +522,11 @@ class VectorizedBacktester:
         """
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
-        raw_fee = instrument_config.get("fee", 4.0)  # per-side commission (see below)
+        # A configured `fee` is a PER-SIDE commission (apex.py INSTRUMENT_CONFIG,
+        # ES=1.55/side). The class fallback default 4.0 is a legacy ROUND-TRIP
+        # figure for unknown instruments — so it must NOT be doubled below.
+        _fee_provided = "fee" in instrument_config
+        raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get(
             "slippage_eta", 0.1
         )  # Volatility impact constant
@@ -544,7 +558,12 @@ class VectorizedBacktester:
             per_side_extra = float(
                 instrument_config.get("fee_exchange_nfa_per_side", 0.0)
             )
-            self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            if _fee_provided:
+                # configured per-side commission → charge both legs (+ adder/side)
+                self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            else:
+                # 4.0 fallback is already round-trip → don't double it
+                self.fee = float(raw_fee) + per_side_extra * 2.0
         else:
             self.fee = raw_fee
         self.symbol = instrument_config.get("symbol")
@@ -764,6 +783,7 @@ class VectorizedBacktesterLegacy:
     def __init__(self, instrument_config: Dict[str, Any]):
         self.tick_size = instrument_config.get("tick_size", 0.25)
         self.point_value = instrument_config.get("point_value", 20.0)
+        _fee_provided = "fee" in instrument_config
         raw_fee = instrument_config.get("fee", 4.0)
         self.eta = instrument_config.get("slippage_eta", 0.1)
         # #834 (H8): mirror the primary engine's realistic_fill master switch
@@ -779,7 +799,10 @@ class VectorizedBacktesterLegacy:
             per_side_extra = float(
                 instrument_config.get("fee_exchange_nfa_per_side", 0.0)
             )
-            self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            if _fee_provided:
+                self.fee = (float(raw_fee) + per_side_extra) * 2.0
+            else:
+                self.fee = float(raw_fee) + per_side_extra * 2.0
         else:
             self.fee = raw_fee
         # #598: tod_slippage is primary-path-only; legacy Python fallback does not apply it.
@@ -896,7 +919,7 @@ class VectorizedBacktesterLegacy:
                         fill_ref = stop_price
                     exit_price = fill_ref * (1 - impact)
                     exit_reason = "SL"
-                    mae = sl_dist
+                    mae = (entry_price - current_low) if self.realistic_fill else sl_dist
                 elif current_high >= target_price:
                     if self.conservative_tp_fill:
                         vol = volatility[i]
@@ -928,7 +951,7 @@ class VectorizedBacktesterLegacy:
                         fill_ref = stop_price
                     exit_price = fill_ref * (1 + impact)
                     exit_reason = "SL"
-                    mae = sl_dist
+                    mae = (current_high - entry_price) if self.realistic_fill else sl_dist
                 elif current_low <= target_price:
                     if self.conservative_tp_fill:
                         vol = volatility[i]
