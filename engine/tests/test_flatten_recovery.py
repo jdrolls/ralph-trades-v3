@@ -1056,6 +1056,7 @@ async def test_reverify_routes_naked_sibling_confirmed():
 
     outcomes = await reverify_siblings_after_global_cancel(
         siblings=[sib], get_orders=trader.get_orders, on_naked=on_naked,
+        retry_sleep_s=0,
     )
     assert len(routed) == 1
     assert routed[0]["id"] == 90
@@ -1074,6 +1075,7 @@ async def test_reverify_leaves_bracketed_sibling_alone():
     outcomes = await reverify_siblings_after_global_cancel(
         siblings=[sib], get_orders=trader.get_orders,
         on_naked=lambda *a, **k: routed.append(a),
+        retry_sleep_s=0,
     )
     assert routed == []
     assert outcomes[0]["action"] == "stop_present"
@@ -1089,6 +1091,7 @@ async def test_reverify_skips_market_only_sibling():
     outcomes = await reverify_siblings_after_global_cancel(
         siblings=[sib], get_orders=trader.get_orders,
         on_naked=lambda *a, **k: routed.append(a),
+        retry_sleep_s=0,
     )
     assert routed == []
     assert trader.calls == []
@@ -1108,6 +1111,7 @@ async def test_reverify_get_orders_failure_pages_unconfirmed():
 
     outcomes = await reverify_siblings_after_global_cancel(
         siblings=[sib], get_orders=trader.get_orders, on_naked=on_naked,
+        retry_sleep_s=0,
     )
     assert len(routed) == 1
     assert routed[0]["confirmed_naked"] is False
@@ -1156,3 +1160,88 @@ async def test_run_orphan_recovery_skips_global_cancel_with_siblings(monkeypatch
     assert len(trader.place_order_calls) == 1
     assert strategy.current_position == 0
     assert any("orphan recovered" in t for t in harness.sent_telegrams)
+
+
+class _SeqOrdersTrader:
+    """get_orders returns the next scripted list per call (transient-lag sim)."""
+
+    def __init__(self, sequence):
+        self.sequence = list(sequence)
+        self.calls = 0
+
+    async def get_orders(self, account_name):
+        self.calls += 1
+        return self.sequence.pop(0) if self.sequence else []
+
+
+@pytest.mark.asyncio
+async def test_reverify_retries_absorb_transient_missing_stop():
+    """#831 (Forge HIGH): a first poll that transiently omits the Working STOP
+    must NOT confirm naked — the retry window sees the stop and leaves the
+    healthy sibling alone (protocol fidelity with _try_save_bracket_order_ids)."""
+    sib = _SiblingLike(strategy_id=94, account="SimCT-Apex-6")
+    # Poll 1: empty (transient). Poll 2: stop present.
+    trader = _SeqOrdersTrader([[], [_order("s", "MES JUN26", "stop")]])
+    routed: list = []
+    outcomes = await reverify_siblings_after_global_cancel(
+        siblings=[sib], get_orders=trader.get_orders,
+        on_naked=lambda *a, **k: routed.append(a),
+        retry_sleep_s=0,
+    )
+    assert trader.calls == 2, "must retry the poll before concluding naked"
+    assert routed == [], "a stop seen on retry means NOT naked — healthy sibling untouched"
+    assert outcomes[0]["action"] == "stop_present"
+
+
+@pytest.mark.asyncio
+async def test_reverify_confirms_naked_only_after_full_poll_window():
+    """#831: every poll empty across the whole window → confirmed_naked=True."""
+    sib = _SiblingLike(strategy_id=95, account="SimCT-Apex-7")
+    trader = _SeqOrdersTrader([[], [], []])
+    routed: list[dict] = []
+
+    def on_naked(strategy, instrument, *, reason, confirmed_naked):
+        routed.append({"confirmed_naked": confirmed_naked, "reason": reason})
+
+    await reverify_siblings_after_global_cancel(
+        siblings=[sib], get_orders=trader.get_orders, on_naked=on_naked,
+        poll_attempts=3, retry_sleep_s=0,
+    )
+    assert trader.calls == 3
+    assert len(routed) == 1
+    assert routed[0]["confirmed_naked"] is True
+    assert "3 polls" in routed[0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_reverifies_when_cancel_fires(monkeypatch):
+    """#831 (Engineer MED): when NO sibling is flagged, the global cancel fires
+    AND the post-cancel sibling re-verify net is invoked (fleet-strip detection)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=True,
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 0  # no siblings flagged → cancel fires
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert len(trader.cancel_calls) >= 1, "global cancel must fire when no siblings flagged"
+    assert getattr(harness, "reverify_calls", 0) >= 1, "re-verify net must run after a fired cancel"

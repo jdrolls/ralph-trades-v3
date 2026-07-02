@@ -201,6 +201,8 @@ async def reverify_siblings_after_global_cancel(
     siblings,
     get_orders,
     on_naked,
+    poll_attempts: int = 3,
+    retry_sleep_s: float = 0.5,
 ) -> list[dict]:
     """#831 pure re-verify core: after a GLOBAL cancelallorders stripped the
     fleet's stops, check each sibling seat and route confirmed-naked ones to the
@@ -221,8 +223,19 @@ async def reverify_siblings_after_global_cancel(
       - get_orders raises → confirmed_naked=False (page-only; never auto-flatten
         an unconfirmable, possibly-still-bracketed position).
 
+    Poll protocol (must match _try_save_bracket_order_ids, not just its matcher):
+      the fill-time path retries the CT /orders query poll_attempts × retry_sleep_s
+      to absorb transient CT REST indexing lag / incomplete pages. A single poll
+      here would let a momentary partial /orders read report a healthy sibling as
+      naked → (if ralph_auto_flatten_on_naked_bracket is on) flatten a HEALTHY
+      seat. So the re-verify retries with the SAME schedule: it only concludes
+      confirmed_naked after the full window still shows no Working STOP, and a
+      get_orders error retries before falling back to unconfirmed (page-only).
+      (#831 — Forge cross-vendor review: protocol fidelity, not just matcher.)
+
     Returns a per-seat outcome list for logging/assertion; never raises.
     """
+    attempts = max(1, int(poll_attempts))
     outcomes: list[dict] = []
     for sib in siblings:
         params = getattr(sib, "parameters", None) or {}
@@ -238,23 +251,43 @@ async def reverify_siblings_after_global_cancel(
         instrument = getattr(sib, "live_instrument_id", None) or getattr(sib, "instrument_id", "")
         base_symbol = (instrument or "").replace(".v.0", "")
 
-        try:
-            ct_orders = await get_orders(sib.broker_account_name)
-            _tp_id, sl_id = match_bracket_orders(ct_orders, base_symbol)
-            if sl_id is not None:
-                outcomes.append({"strategy_id": sib.id, "action": "stop_present"})
-                continue
-            confirmed_naked = True
-            reason = (
-                "global cancelallorders (orphan recovery) stripped this seat's "
-                "protective Working STOP; no stop on CT /orders re-verify (#831)"
-            )
-        except Exception as e:  # noqa: BLE001
-            confirmed_naked = False
-            reason = (
-                f"global cancelallorders (orphan recovery) fired; CT /orders re-verify "
-                f"FAILED for this seat ({e}) — bracket state unconfirmed (#831)"
-            )
+        confirmed_naked: Optional[bool] = None  # None until decided
+        reason = ""
+        stop_present = False
+        for attempt in range(attempts):
+            try:
+                ct_orders = await get_orders(sib.broker_account_name)
+                _tp_id, sl_id = match_bracket_orders(ct_orders, base_symbol)
+                if sl_id is not None:
+                    stop_present = True
+                    break
+                # No Working STOP this poll — retry the full window (mirrors the
+                # fill-time stop-leg retry) before concluding the seat is naked.
+                if attempt < attempts - 1:
+                    await asyncio.sleep(retry_sleep_s)
+                    continue
+                confirmed_naked = True
+                reason = (
+                    "global cancelallorders (orphan recovery) stripped this seat's "
+                    "protective Working STOP; no stop on CT /orders after "
+                    f"{attempts} polls (#831)"
+                )
+            except Exception as e:  # noqa: BLE001
+                if attempt < attempts - 1:
+                    await asyncio.sleep(retry_sleep_s)
+                    continue
+                # Cannot confirm after the full window — page-only, never
+                # auto-flatten an unconfirmable (possibly-still-bracketed) position.
+                confirmed_naked = False
+                reason = (
+                    f"global cancelallorders (orphan recovery) fired; CT /orders re-verify "
+                    f"FAILED for this seat after {attempts} polls ({e}) — bracket state "
+                    f"unconfirmed (#831)"
+                )
+
+        if stop_present:
+            outcomes.append({"strategy_id": sib.id, "action": "stop_present"})
+            continue
 
         try:
             on_naked(sib, instrument, reason=reason, confirmed_naked=confirmed_naked)
