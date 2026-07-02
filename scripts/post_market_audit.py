@@ -1354,6 +1354,18 @@ def parse_executor_logs(ssh_date_str, target_date=None):
         # Category I fidelity divergence. compute_signal_parity subtracts this
         # count as an EXPECTED-MISS class.
         "late_bucket_skip_by_strategy": defaultdict(int),
+        # Issue #837 — per-strategy count of actionable signals the executor
+        # rejected because the market had already run in the signal's favor past
+        # the bracket-scaled tolerance since the signal bar closed
+        # (`stale_signal_price_moved_reject` marker, emitted from
+        # generate_signal). The backtester enters at opens[i+1] the instant after
+        # the signal bar, so it WOULD have taken that trade; the live executor
+        # intentionally refuses to chase the already-run momentum (adverse
+        # selection). Same EXPECTED-MISS class as late_bucket_skip — without this
+        # evidence the gap inflates `expected_but_not_emitted` and surfaces as a
+        # phantom Category I fidelity divergence. compute_signal_parity subtracts
+        # this count too.
+        "stale_signal_move_reject_by_strategy": defaultdict(int),
         "_log_source_empty": False,
     }
 
@@ -1486,6 +1498,25 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                     print(
                         f"late_bucket_skipped_parse_miss: unparseable marker "
                         f"(missing strategy_id= or skipped_signals=): {line.strip()[:200]}",
+                        file=sys.stderr,
+                    )
+            elif "stale_signal_price_moved_reject" in line:
+                # Issue #837 — one actionable signal the executor rejected as a
+                # chased/stale entry (price ran past the bracket-scaled tolerance
+                # since the signal bar closed). Each marker line == one
+                # would-be-but-never-emitted trade; sum per strategy so
+                # compute_signal_parity can subtract them from
+                # expected_but_not_emitted (EXPECTED-MISS), mirroring
+                # late_bucket_skipped.
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["stale_signal_move_reject_by_strategy"][int(m.group(1))] += 1
+                else:
+                    # Malformed marker (producer reword dropping strategy_id)
+                    # must NOT silently no-op — it feeds a money-path subtraction.
+                    print(
+                        f"stale_signal_move_reject_parse_miss: unparseable marker "
+                        f"(missing strategy_id=): {line.strip()[:200]}",
                         file=sys.stderr,
                     )
             elif "ibkr_stale_bars_detected" in line:
@@ -2440,6 +2471,15 @@ def compute_signal_parity(
     # prices. They are subtracted from expected_but_not_emitted so they don't
     # surface as phantom Category I divergences.
     late_skip_counts = log_info.get("late_bucket_skip_by_strategy", {}) if log_info else {}
+    # Issue #837 — per-strategy count of actionable signals the executor rejected
+    # as chased/stale entries (price ran past the bracket-scaled tolerance since
+    # the signal bar closed). Same EXPECTED-MISS class as late_bucket_skip: the
+    # backtester would have taken the trade at opens[i+1], the live executor
+    # intentionally refused the adverse-selection fill. Subtracted from
+    # expected_but_not_emitted so it doesn't surface as a phantom divergence.
+    stale_move_reject_counts = (
+        log_info.get("stale_signal_move_reject_by_strategy", {}) if log_info else {}
+    )
 
     records: list[dict] = []
     for s in strats:
@@ -2450,6 +2490,7 @@ def compute_signal_parity(
         executed = len(pos_map.get(sid, []))
         backtest = bt_counts.get(sid) if run_backtests else None
         late_bucket_skips = int(late_skip_counts.get(sid, 0))
+        stale_move_rejects = int(stale_move_reject_counts.get(sid, 0))
 
         # max(...,0) defends against the rare case where a position was
         # opened from a stale signal carried across an executor restart
@@ -2463,10 +2504,12 @@ def compute_signal_parity(
         expected_but_not_emitted_raw = (
             max(backtest - emitted, 0) if isinstance(backtest, int) else 0
         )
-        # Subtract late-bucket skips (clamped ≥ 0) — these would-be-but-never-
-        # emitted trades are explained by the executor's late-bucket fail-safe.
+        # Subtract late-bucket skips AND #837 stale-signal move-rejects (clamped
+        # ≥ 0) — both are would-be-but-never-emitted trades explained by an
+        # intentional executor fail-safe (late-bucket discard / adverse-selection
+        # reject), not a fidelity divergence.
         expected_but_not_emitted = max(
-            expected_but_not_emitted_raw - late_bucket_skips, 0
+            expected_but_not_emitted_raw - late_bucket_skips - stale_move_rejects, 0
         )
 
         gates_raw = gate_counts.get(sid, {}) if gate_counts else {}
@@ -2553,6 +2596,9 @@ def compute_signal_parity(
             # late-bucket subtraction that produced the reported value above.
             "expected_but_not_emitted_raw": expected_but_not_emitted_raw,
             "late_bucket_skips": late_bucket_skips,
+            # #837 — EXPECTED-MISS observability: stale-signal move-rejects also
+            # subtracted (raw - late - stale_move = reported).
+            "stale_move_rejects": stale_move_rejects,
             "suppression_gates_fired": gates,
             "top_gate": top_gate,
             "data_fresh": data_fresh,                  # legacy bool
@@ -2612,6 +2658,9 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
         # late-bucket EXPECTED-MISS subtraction (adjusted gap 0) must still be
         # visible, else the subtraction is un-auditable.
         or r.get("late_bucket_skips", 0) > 0
+        # #837: same visibility guarantee for a row fully explained by a
+        # stale-signal move-reject EXPECTED-MISS subtraction.
+        or r.get("stale_move_rejects", 0) > 0
     ]
     if interesting:
         lines.append(
@@ -2887,6 +2936,7 @@ def write_signal_parity_jsonl(
                     "expected_but_not_emitted_raw", r["expected_but_not_emitted"]
                 ),
                 "late_bucket_skips": r.get("late_bucket_skips", 0),
+                "stale_move_rejects": r.get("stale_move_rejects", 0),
                 "signals_emitted_today": r["signals_emitted_today"],
                 "signals_executed_today": r["signals_executed_today"],
                 "backtest_signals_today": r["backtest_signals_today"],

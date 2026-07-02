@@ -522,6 +522,69 @@ _DEFAULT_STALE_FILL_MOVE_MULT = 1.5
 # config.Settings.ralph_stale_fill_abs_move_cap_usd's default. 0.0 disables it.
 _DEFAULT_STALE_FILL_ABS_MOVE_CAP_USD = 2800.0
 
+# #837: fallback for the bracket-scaled stale-signal adverse-move coefficient when
+# config can't be read. MUST mirror config.Settings.ralph_stale_signal_move_k's
+# default. <= 0 disables the gate entirely.
+_DEFAULT_STALE_SIGNAL_MOVE_K = 0.5
+
+
+def _stale_signal_move_tolerance_ticks(
+    sl_ticks: int, tp_ticks: int, k: float
+) -> Optional[float]:
+    """#837: bracket-scaled tolerance (in ticks) for how far the market may run
+    IN THE SIGNAL'S FAVOR, measured from the signal bar's close, before a
+    catch-up / stale entry is a materially different trade than the backtest's
+    ``opens[i+1]`` fill (adverse selection on already-run momentum).
+
+    Returns the TIGHTER of ``k * sl_ticks`` (bound the fraction of the stop the
+    late fill eats) and ``tp_ticks / 2`` (bound how much of the target has
+    already been given up). Scaling to the bracket keeps gap catch-up available
+    for slow, wide-bracket strategies while clamping fast, tight-bracket ones.
+
+    Returns ``None`` when the gate cannot / should not apply:
+      * ``k <= 0``            -> gate disabled by config,
+      * neither bracket set   -> a bracketless seat has nothing to scale to.
+    """
+    if k <= 0:
+        return None
+    bounds: list[float] = []
+    if sl_ticks and sl_ticks > 0:
+        bounds.append(k * float(sl_ticks))
+    if tp_ticks and tp_ticks > 0:
+        bounds.append(float(tp_ticks) / 2.0)
+    if not bounds:
+        return None
+    return min(bounds)
+
+
+def _stale_signal_adverse_move_ticks(
+    signal_close: float, current_price: float, is_long: bool, tick_size: float
+) -> Optional[float]:
+    """#837: SIGNED adverse move in ticks between the signal bar's close and the
+    price the executor would fill at now.
+
+    Positive => the market has already run IN THE SIGNAL'S DIRECTION (a long
+    signal whose price rose, a short whose price fell) — i.e. the late entry is
+    CHASING and eats into the trade's expectancy. Negative/zero => the market
+    moved against the signal (a strictly better entry than the backtest assumed)
+    or hasn't moved, which we never reject. Returns ``None`` when it cannot be
+    computed (bad tick_size / missing price).
+    """
+    if tick_size is None or tick_size <= 0:
+        return None
+    if signal_close is None or current_price is None:
+        return None
+    try:
+        delta = (
+            (float(current_price) - float(signal_close))
+            if is_long
+            else (float(signal_close) - float(current_price))
+        )
+    except (TypeError, ValueError):
+        return None
+    return delta / float(tick_size)
+
+
 # #570 (M1): exit-kind discriminant threaded into _close_position. The move-vs-
 # bracket physical-impossibility invariant holds for a BRACKET exit — a confirmed
 # round-trip whose exit is pinned to the bracket: the two paths that INFER a TP/SL
@@ -2570,6 +2633,39 @@ class StrategyExecutor:
             nt = nt.tz_convert("UTC").tz_localize(None)
         strategy._last_evaluated_bar_time = nt.to_pydatetime()
 
+        # #837: Bracket-scaled stale-signal adverse-move gate — resolve inputs
+        # once per tick. The 30-min max_age ceiling above bounds staleness by
+        # TIME, but a fast instrument can run a long way inside that window: the
+        # backtest entered at opens[i+1] the instant after the signal bar, while
+        # the executor market-enters NOW. We reject a candidate whose price has
+        # already run in the signal's favor past a bracket-scaled tolerance. The
+        # check itself is applied at the emit site below so it gates only the bar
+        # we would ACTUALLY trade (dedup-skipped bars must not consume it).
+        try:
+            from src.config import get_settings as _get_settings
+            _sig_move_k = float(
+                getattr(
+                    _get_settings(), "ralph_stale_signal_move_k",
+                    _DEFAULT_STALE_SIGNAL_MOVE_K,
+                )
+            )
+        except Exception:
+            _sig_move_k = _DEFAULT_STALE_SIGNAL_MOVE_K
+        _sig_sl_ticks = int(strategy.parameters.get("sl_ticks", 0) or 0)
+        _sig_tp_ticks = int(strategy.parameters.get("tp_ticks", 0) or 0)
+        _sig_move_tol_ticks = _stale_signal_move_tolerance_ticks(
+            _sig_sl_ticks, _sig_tp_ticks, _sig_move_k
+        )
+        # The OHLC frame the signals are indexed on (for the signal bar's close):
+        # single-TF -> `data` IS that frame; MTF -> signals are on the 1m frame.
+        _sig_ohlc = data.get("1m", df) if isinstance(data, dict) else data
+        # Current fill-reference price = the freshest completed 1m close (the best
+        # proxy for the market-now price the executor would fill at).
+        try:
+            _sig_now_price = float(df["Close"].iloc[-1])
+        except Exception:
+            _sig_now_price = None
+
         for i in range(len(recent) - 1, -1, -1):  # Most recent first
             bar_time = recent.index[i]
             # V4.1.42 (issue #271): Tz-strip the bar for comparison so the
@@ -2670,6 +2766,81 @@ class StrategyExecutor:
                             strategy.id, bar_time,
                         )
                         continue  # Skip this bar, try older bars in lookback
+
+                # #837: bracket-scaled stale-signal adverse-move gate. Reject this
+                # candidate if the market has already run in the signal's favor
+                # past min(k*sl_ticks, tp_ticks/2) since the signal bar closed —
+                # the backtest's opens[i+1] fill is no longer reachable, so
+                # entering at market now is a different, worse (chased) trade. A
+                # fresh signal (price hasn't moved), a move AGAINST the signal (a
+                # strictly better-than-backtest entry), or a bracketless seat
+                # (tolerance None -> nothing to scale to) always pass. This is the
+                # freshest actionable bar we would trade this tick; if it is
+                # chased we take no entry rather than reaching for an even-staler
+                # older bar (return None, not continue).
+                _cand_is_long = bool(bar.get("entry_long", False))
+                if _sig_move_tol_ticks is not None:
+                    _cand_close = None
+                    try:
+                        _cand_close = float(_sig_ohlc.loc[bar_time, "Close"])
+                    except Exception as _e:
+                        # Fail-open (do NOT block a real entry on a lookup miss),
+                        # but do NOT do it SILENTLY: a frame/index/tz mismatch
+                        # that makes the signal-bar close unresolvable would
+                        # quietly disable the whole gate and let a chased entry
+                        # through. Surface it so a genuine wiring regression is
+                        # loud (Engineer review MEDIUM).
+                        log.warning(
+                            "stale_signal_close_lookup_failed: strategy_id=%d "
+                            "bar_time=%s base_tf=%s frame_is_dict=%s err=%s — "
+                            "adverse-move gate SKIPPED for this candidate (#837)",
+                            strategy.id, bar_time, base_tf, isinstance(data, dict), _e,
+                        )
+                    _adv_ticks = _stale_signal_adverse_move_ticks(
+                        _cand_close, _sig_now_price, _cand_is_long, strategy.tick_size
+                    )
+                    if _adv_ticks is not None and _adv_ticks > _sig_move_tol_ticks:
+                        # #837 review (Engineer, BLOCKING): the lookback window
+                        # overlaps 2-3 bars tick-to-tick, so a bar that stays the
+                        # freshest actionable signal across ticks (new bars arrive
+                        # but carry no signal) would re-emit this marker every
+                        # tick — and PMC counts every line, over-subtracting from
+                        # expected_but_not_emitted and MASKING genuine Category-I
+                        # divergences. Mirror #586's UNSEEN-only accounting: emit
+                        # the PMC marker ONCE, on the bar's FIRST sighting
+                        # (prev_watermark_naive is None on cold start, else the
+                        # bar is newer than the pre-advance watermark). The reject
+                        # itself (return None) is unconditional — we never enter
+                        # the chased trade, we just don't DOUBLE-COUNT it.
+                        _first_sighting = (
+                            prev_watermark_naive is None or bt > prev_watermark_naive
+                        )
+                        if _first_sighting:
+                            # Greppable EXPECTED-MISS marker for PostMarketCheck:
+                            # an intentional fidelity reject, NOT a phantom
+                            # divergence.
+                            log.info(
+                                "stale_signal_price_moved_reject: strategy_id=%d "
+                                "bar_time=%s bars_ago=%d action=%s signal_close=%.4f "
+                                "now_price=%.4f adverse_move_ticks=%.2f tol_ticks=%.2f "
+                                "sl_ticks=%d tp_ticks=%d move_k=%.3f",
+                                strategy.id, bar_time, bars_ago,
+                                "Buy" if _cand_is_long else "Sell",
+                                _cand_close if _cand_close is not None else float("nan"),
+                                _sig_now_price if _sig_now_price is not None else float("nan"),
+                                _adv_ticks, _sig_move_tol_ticks,
+                                _sig_sl_ticks, _sig_tp_ticks, _sig_move_k,
+                            )
+                        else:
+                            # Re-seen chased bar — still refuse the entry, but at
+                            # DEBUG so PMC's per-line subtraction stays 1:1 with
+                            # distinct rejected signal bars.
+                            log.debug(
+                                "stale_signal_price_moved_reject_reseen: "
+                                "strategy_id=%d bar_time=%s (already counted)",
+                                strategy.id, bar_time,
+                            )
+                        return None
 
                 if bar.get("entry_long", False):
                     reason = f"entry_long (bars_ago={bars_ago})" if bars_ago > 0 else "entry_long"

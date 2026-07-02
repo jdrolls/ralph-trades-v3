@@ -98,6 +98,20 @@ class Settings(BaseSettings):
         default=2800.0,
         description="Second OR-gate: flag a bracket round-trip when per-contract |move| dollars exceed this AND exceed the bracket (0 disables)",
     )
+    # #837: bracket-scaled ceiling on how far the market may run IN THE SIGNAL'S
+    # FAVOR (measured from the signal bar's close) before a stale / catch-up
+    # entry is REJECTED at signal time. The 30-min staleness window (executor.py)
+    # let the executor market-enter on a signal whose bar closed up to ~25 min
+    # ago; the backtest entered at opens[i+1] immediately, so a run-away momentum
+    # signal filled far from the assumed price (adverse selection). We reject when
+    # the favorable adverse move exceeds min(this*sl_ticks, tp_ticks/2). Scaling
+    # to the bracket preserves gap catch-up for slow, wide-bracket strategies
+    # while clamping fast tight-bracket ones. 0 disables the gate. Mirror
+    # _DEFAULT_STALE_SIGNAL_MOVE_K in executor.py if you change this.
+    ralph_stale_signal_move_k: float = Field(
+        default=0.5,
+        description="#837: reject a stale/catch-up entry when the market has run in the signal's favor > min(this*sl_ticks, tp_ticks/2) ticks from the signal bar's close (0 disables)",
+    )
 
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(
