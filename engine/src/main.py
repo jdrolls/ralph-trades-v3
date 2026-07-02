@@ -228,6 +228,14 @@ class RalphEngine:
         self.winners_this_session = 0
         self.start_time = datetime.now()
 
+        # C2/#828: WFV fail-closed error-rate alarm counters (per worker process).
+        # Every WFV error path now rejects (fail-closed) instead of silently
+        # passing; these track the running error-reject fraction so a systemic
+        # break (a single raise fleet-wide that used to disable the gate) surfaces.
+        self._wfv_total = 0
+        self._wfv_error_rejects = 0
+        self._wfv_alarm_fired = False
+
         # V3.4.3: Parallel worker support
         self.worker_id: int = 0
         self.shutdown_event: Optional[any] = (
@@ -570,7 +578,13 @@ class RalphEngine:
             return None
         return float(row[0] or 0.0)
 
-    def run_backtest(self, strategy_type: dict, instrument: dict, params: dict) -> dict:
+    def run_backtest(
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+        holdout_boundary: Optional[pd.Timestamp] = None,
+    ) -> dict:
         """
         Run a REAL vectorized backtest using historical data.
 
@@ -644,6 +658,22 @@ class RalphEngine:
             # Single 1m timeframe (backward compatible)
             df = self.data_loader.get_data(instrument["symbol"])
             data = df  # Pass DataFrame directly for single-timeframe strategies
+
+        # C2/#828: Exclude the WFV holdout from the optimizer's objective. When a
+        # boundary is supplied, keep only bars strictly BEFORE it (train window) so
+        # optimizer.record() + winner metrics never see the OOS slice that WFV
+        # scores. Timestamp-keyed (shared with walk_forward_validate) so the split
+        # is identical across timeframes. No-op when holdout_boundary is None.
+        if holdout_boundary is not None and not df.empty:
+            df = df[df.index < holdout_boundary]
+            if isinstance(data, dict):
+                data = {
+                    tf: (frame[frame.index < holdout_boundary]
+                         if hasattr(frame, "index") else frame)
+                    for tf, frame in data.items()
+                }
+            else:
+                data = df
 
         if df.empty:
             log.warning("no_data_for_backtest", symbol=instrument["symbol"])
@@ -841,14 +871,23 @@ class RalphEngine:
         return signals
 
     def run_robust_backtest(
-        self, strategy_type: dict, instrument: dict, params: dict
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+        holdout_boundary: Optional[pd.Timestamp] = None,
     ) -> dict:
         """
         Run a robust backtest using Noise Injection (Plateau Selection).
         Tests params, params+5%, params-5% and averages the results.
+
+        C2/#828: holdout_boundary is threaded to every run_backtest call so the
+        robust (optimizer-objective) score is also computed train-only.
         """
         # 1. Base Run
-        base_result = self.run_backtest(strategy_type, instrument, params)
+        base_result = self.run_backtest(
+            strategy_type, instrument, params, holdout_boundary=holdout_boundary
+        )
         if not base_result or "sharpe_ratio" not in base_result:
             return base_result
 
@@ -873,8 +912,12 @@ class RalphEngine:
         if not has_jitter:
             return base_result
 
-        res_up = self.run_backtest(strategy_type, instrument, p_up)
-        res_down = self.run_backtest(strategy_type, instrument, p_down)
+        res_up = self.run_backtest(
+            strategy_type, instrument, p_up, holdout_boundary=holdout_boundary
+        )
+        res_down = self.run_backtest(
+            strategy_type, instrument, p_down, holdout_boundary=holdout_boundary
+        )
 
         # 3. Average Metrics
         s_base = base_result.get("sharpe_ratio", 0)
@@ -921,6 +964,79 @@ class RalphEngine:
 
         return base_result
 
+    @staticmethod
+    def _align_signals_to_index(signals, index):
+        """C2/#828: align a signal frame to a target (1m) index.
+
+        Single-TF strategies with base_tf != '1m' emit signals on base_tf bars
+        (N/k rows); the backtester simulates on the 1m index (N rows). Reindex so
+        signal timestamps map to the correct 1m bars, filling gaps False. Mirrors
+        the V5.1.4 reindex in run_backtest (line ~730) that was ABSENT in WFV — its
+        absence made ``signals.iloc[split_idx:]`` slice a base_tf-length frame with
+        a 1m-scale index, yielding an empty/misaligned OOS set for the ~88% non-1m
+        winner class. Returns the reindexed signals; caller asserts alignment.
+        """
+        if len(signals) != len(index):
+            signals = signals.reindex(index, fill_value=False)
+        return signals
+
+    def _compute_holdout_boundary(self, symbol: str):
+        """C2/#828: single source of truth for the train/holdout split boundary.
+
+        Returns the timezone-aware Timestamp of the 1m bar at ``train_pct`` through
+        the cached 1m series. ``run_backtest`` (train side) keeps bars strictly
+        BEFORE this; ``walk_forward_validate`` (OOS side) scores bars AT-OR-AFTER
+        it. Timestamp-keyed (not index-fraction) so the split is identical across
+        timeframes and between the optimizer's objective and the WFV gate. Returns
+        None when data is missing/too short so the caller fail-closes.
+        """
+        try:
+            df1m = self.data_loader.get_data(symbol)
+        except Exception:
+            return None
+        if df1m is None or df1m.empty:
+            return None
+        train_pct = self.settings.ralph_wfv_train_pct
+        split_idx = int(len(df1m) * train_pct)
+        if split_idx <= 0 or split_idx >= len(df1m):
+            return None
+        return df1m.index[split_idx]
+
+    def _record_wfv_outcome(self, is_error_reject: bool) -> None:
+        """C2/#828: track the WFV fail-closed error rate and emit a loud
+        systemic-break alarm when it exceeds the configured threshold.
+
+        Every WFV error path now REJECTS (fail-closed) instead of the old silent
+        ``return True``. A single ``raise`` in any signal/backtest helper fleet-wide
+        would previously disable the gate invisibly; now it rejects and, if it
+        happens at scale, this alarm fires (mirrors edge_validate's
+        ERROR_DEFER_ALARM_FRACTION). Latches once per worker process to avoid spam.
+        """
+        self._wfv_total += 1
+        if is_error_reject:
+            self._wfv_error_rejects += 1
+        if self._wfv_alarm_fired:
+            return
+        min_sample = self.settings.ralph_wfv_error_alarm_min_sample
+        frac_threshold = self.settings.ralph_wfv_error_defer_alarm_fraction
+        if self._wfv_total >= min_sample and (
+            self._wfv_error_rejects / self._wfv_total
+        ) > frac_threshold:
+            self._wfv_alarm_fired = True
+            log.error(
+                "wfv_error_reject_alarm",
+                error_rejects=self._wfv_error_rejects,
+                total=self._wfv_total,
+                fraction=round(self._wfv_error_rejects / self._wfv_total, 3),
+                threshold=frac_threshold,
+                message=(
+                    "WFV fail-closed on ERROR/uncomputable conditions above "
+                    "threshold — suspect a systemic break (loader/data/signal), "
+                    "NOT benign rejections. The gate is rejecting candidates it "
+                    "cannot evaluate; investigate before trusting this run."
+                ),
+            )
+
     def walk_forward_validate(
         self,
         strategy_type: dict,
@@ -928,19 +1044,44 @@ class RalphEngine:
         params: dict,
     ) -> tuple[bool, dict]:
         """
-        V3.15.1: Walk-Forward Validation (WFV).
+        V3.15.1 / C2 #828: Walk-Forward Validation (WFV) — the only pre-winner OOS
+        gate. Re-runs the backtest on the out-of-sample (OOS) holdout. Signals are
+        generated on the FULL dataset (indicators need warmup), but only the OOS
+        bars (AT-OR-AFTER the train/holdout boundary) are scored.
 
-        Re-runs the backtest on the out-of-sample (OOS) portion of the data.
-        Signals are generated on the FULL dataset (indicators need warmup),
-        but only the OOS bars are used for the backtest.
+        #828 hardening:
+          * FAIL-CLOSED: every error/uncomputable path now REJECTS (returns False)
+            instead of the old silent ``return True``; an error-rate alarm fires if
+            error-rejects exceed the configured fraction.
+          * NON-1m: signals are reindexed to the 1m index and length-asserted
+            before slicing, so a base_tf != 1m frame can't yield an empty/misaligned
+            OOS set (which used to fail-open via the exception path or auto-reject
+            via <5 trades).
+          * LEAKAGE: the OOS window is defined by the SAME boundary the discovery
+            loop uses to truncate the optimizer's objective (when
+            ``ralph_wfv_exclude_holdout_from_selection`` is on), so the holdout is
+            data the optimizer never selected on.
 
-        Args:
-            strategy_type: Strategy dict with 'id', 'name', 'parameter_schema'
-            instrument: Instrument dict with 'id', 'symbol'
-            params: The winning parameter set (including base_timeframe)
+        Returns (passed, info); info["reason"] labels rejections.
+        """
+        passed, info, is_error_reject = self._walk_forward_validate_inner(
+            strategy_type, instrument, params
+        )
+        self._record_wfv_outcome(is_error_reject)
+        return passed, info
 
-        Returns:
-            (passed, info) where info contains OOS metrics for logging
+    def _walk_forward_validate_inner(
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        params: dict,
+    ) -> tuple[bool, dict, bool]:
+        """Core WFV logic. Returns (passed, info, is_error_reject).
+
+        is_error_reject flags rejections stemming from an ERROR/uncomputable
+        condition (feeds the systemic-break alarm) vs a benign verdict-based
+        rejection. EVERY return is fail-closed on failure — no ``return True`` on
+        an uncomputable criterion.
         """
         train_pct = self.settings.ralph_wfv_train_pct
         min_pf = self.settings.ralph_wfv_oos_min_pf
@@ -949,8 +1090,8 @@ class RalphEngine:
         try:
             strategy = get_strategy(st_id)
         except ValueError:
-            # No registered strategy — can't validate, pass by default
-            return True, {"reason": "unregistered_strategy"}
+            # No registered strategy — cannot validate → FAIL-CLOSED (#828).
+            return False, {"reason": "unregistered_strategy"}, True
 
         # Use the same timeframe logic as run_backtest
         VALID_TIMEFRAMES = {"1m", "2m", "5m", "10m", "15m", "30m", "60m"}
@@ -970,37 +1111,72 @@ class RalphEngine:
         else:
             timeframes = [base_tf]
 
-        # Load data (uses cached data — near instant)
-        if len(timeframes) > 1 or base_tf != "1m":
-            all_tfs_needed = list(set(timeframes + ["1m"]))
-            data = self.data_loader.get_multi_timeframe_data(
-                instrument["symbol"], all_tfs_needed
+        # Load FULL data (uses cached data — near instant). WFV keeps the full
+        # window for signal warmup, then scores only the holdout slice.
+        try:
+            if len(timeframes) > 1 or base_tf != "1m":
+                all_tfs_needed = list(set(timeframes + ["1m"]))
+                data = self.data_loader.get_multi_timeframe_data(
+                    instrument["symbol"], all_tfs_needed
+                )
+                df = data.get("1m", pd.DataFrame())
+            else:
+                df = self.data_loader.get_data(instrument["symbol"])
+                data = df
+        except Exception as e:
+            log.warning("wfv_data_load_error", error=str(e))
+            return False, {"reason": "data_load_error"}, True
+
+        if df is None or df.empty:
+            # No data to validate on → FAIL-CLOSED (#828).
+            return False, {"reason": "no_data"}, True
+
+        # Boundary = single source of truth shared with the optimizer-objective
+        # truncation in run_backtest. Bars AT-OR-AFTER it are the true OOS holdout.
+        boundary = self._compute_holdout_boundary(instrument["symbol"])
+        if boundary is None:
+            return False, {"reason": "insufficient_data", "total_bars": len(df)}, True
+
+        # Sanity on split sizes (need warmup in-sample AND enough OOS bars).
+        oos_mask = df.index >= boundary
+        n_oos = int(oos_mask.sum())
+        n_train = int(len(df) - n_oos)
+        if n_train < 100 or n_oos < 100:
+            return (
+                False,
+                {"reason": "insufficient_data", "total_bars": len(df),
+                 "train_bars": n_train, "oos_bars": n_oos},
+                False,
             )
-            df = data.get("1m", pd.DataFrame())
-        else:
-            df = self.data_loader.get_data(instrument["symbol"])
-            data = df
 
-        if df.empty:
-            return True, {"reason": "no_data"}
-
-        # Split point: generate signals on FULL data, then slice OOS
-        split_idx = int(len(df) * train_pct)
-        if split_idx < 100 or (len(df) - split_idx) < 100:
-            return True, {"reason": "insufficient_data", "total_bars": len(df)}
-
-        # Generate signals on full data (indicators need warmup from IS period)
+        # Generate signals on FULL data (indicators need warmup from IS period).
         try:
             oos_params = params.copy()
-            # Don't let base_timeframe get popped
             signals = strategy.generate_signals(data, oos_params)
         except Exception as e:
             log.warning("wfv_signal_error", error=str(e))
-            return True, {"reason": "signal_error"}
+            return False, {"reason": "signal_error"}, True
 
-        # Slice to OOS only
-        oos_df = df.iloc[split_idx:]
-        oos_signals = signals.iloc[split_idx:]
+        # C2/#828: reindex signals to the 1m index BEFORE slicing (the reindex
+        # present in run_backtest but missing here). Assert alignment so a non-1m
+        # frame can't silently produce an empty/misaligned OOS set.
+        signals = self._align_signals_to_index(signals, df.index)
+        if len(signals) != len(df):
+            log.warning(
+                "wfv_signal_alignment_error",
+                signal_len=len(signals), df_len=len(df), base_tf=base_tf,
+            )
+            return False, {"reason": "signal_alignment_error"}, True
+
+        # Slice to OOS via the boolean mask (guarantees df/signals stay aligned).
+        oos_df = df[oos_mask]
+        oos_signals = signals[oos_mask]
+        if len(oos_df) != len(oos_signals) or oos_df.empty:
+            log.warning(
+                "wfv_oos_slice_error",
+                oos_df_len=len(oos_df), oos_signal_len=len(oos_signals),
+            )
+            return False, {"reason": "oos_slice_error"}, True
 
         # Get instrument config for backtester
         sym = instrument["symbol"]
@@ -1035,14 +1211,18 @@ class RalphEngine:
             trades_df = bt.run(oos_df, oos_signals, tp_ticks=tp, sl_ticks=sl)
         except Exception as e:
             log.warning("wfv_backtest_error", error=str(e))
-            return True, {"reason": "backtest_error"}
+            # Cannot compute OOS result → FAIL-CLOSED (#828).
+            return False, {"reason": "backtest_error"}, True
 
-        if trades_df.empty or len(trades_df) < 5:
-            # Too few OOS trades to judge — reject
-            return False, {
-                "reason": "too_few_oos_trades",
-                "oos_trades": len(trades_df) if not trades_df.empty else 0,
-            }
+        if trades_df is None or trades_df.empty or len(trades_df) < 5:
+            # Too few OOS trades to judge — reject (benign, not an error).
+            return (
+                False,
+                {"reason": "too_few_oos_trades",
+                 "oos_trades": 0 if trades_df is None or trades_df.empty else len(trades_df),
+                 "oos_bars": len(oos_df)},
+                False,
+            )
 
         # Calculate OOS profit factor
         winners = trades_df[trades_df["Profit"] > 0]["Profit"].sum()
@@ -1058,10 +1238,13 @@ class RalphEngine:
             "oos_win_rate": round(float((trades_df["Profit"] > 0).mean()), 3),
             "train_pct": train_pct,
             "min_pf": min_pf,
+            "holdout_excluded": bool(
+                self.settings.ralph_wfv_exclude_holdout_from_selection
+            ),
         }
 
-        passed = oos_pf >= min_pf and oos_profit > 0
-        return passed, info
+        passed = bool(oos_pf >= min_pf and oos_profit > 0)
+        return passed, info, False
 
     def save_run(
         self,
@@ -1816,6 +1999,20 @@ class RalphEngine:
                     log.debug("duplicate_reconciled", strategy=strategy_type_id, score=dup_score)
                     continue
 
+                # C2/#828: Exclude the WFV holdout from the optimizer's objective.
+                # Compute the train/holdout boundary once and truncate every
+                # scoring backtest to the training window, so the params the
+                # optimizer selects were NOT fit on the OOS slice WFV later scores.
+                # No-op (boundary=None) when the leakage fix is disabled.
+                holdout_boundary = None
+                if (
+                    self.settings.ralph_wfv_enabled
+                    and self.settings.ralph_wfv_exclude_holdout_from_selection
+                ):
+                    holdout_boundary = self._compute_holdout_boundary(
+                        instrument["symbol"]
+                    )
+
                 # 8. Run backtest - V3.4.3: TIERED EVALUATION
                 with RunContext(
                     strategy=strategy_type_id, instrument=instrument["id"]
@@ -1826,7 +2023,10 @@ class RalphEngine:
                     start_ms = datetime.now()
 
                     # STAGE 1: Quick single backtest (no jitter)
-                    result = self.run_backtest(strategy_type, instrument, params)
+                    result = self.run_backtest(
+                        strategy_type, instrument, params,
+                        holdout_boundary=holdout_boundary,
+                    )
 
                     # V3.4.3 FIX: Save failed runs instead of skipping
                     if not result or "sharpe_ratio" not in result:
@@ -1890,7 +2090,8 @@ class RalphEngine:
                         ):
                             # Promising - run robust backtest (3x with jitter)
                             result = self.run_robust_backtest(
-                                strategy_type, instrument, params
+                                strategy_type, instrument, params,
+                                holdout_boundary=holdout_boundary,
                             )
                             if not result or "sharpe_ratio" not in result:
                                 # V3.4.3 FIX: Save failed robust run
@@ -1959,7 +2160,8 @@ class RalphEngine:
                     else:
                         # Original behavior: always run robust
                         result = self.run_robust_backtest(
-                            strategy_type, instrument, params
+                            strategy_type, instrument, params,
+                            holdout_boundary=holdout_boundary,
                         )
                         if not result or "sharpe_ratio" not in result:
                             # V3.4.3 FIX: Save failed run

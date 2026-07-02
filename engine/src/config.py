@@ -182,6 +182,28 @@ class Settings(BaseSettings):
         default=0.8,
         description="Minimum OOS profit factor to accept winner (lenient: strategy can degrade but must stay profitable)",
     )
+    # C2/#828: Leakage fix. When True, the final (1 - train_pct) slice of data is
+    # held out of the optimizer's objective (the discovery-loop backtest that feeds
+    # optimizer.record + winner metrics is truncated to the training window), so
+    # WFV validates on data the optimizer never selected on — a genuine OOS gate.
+    # Set False to restore pre-#828 full-window selection (leaky WFV).
+    ralph_wfv_exclude_holdout_from_selection: bool = Field(
+        default=True,
+        description="C2/#828: hold the WFV OOS window out of the optimizer's objective",
+    )
+    # C2/#828: Fail-closed error-rate alarm. Every WFV error path now REJECTS
+    # (fail-closed) instead of the old silent `return True`. If more than this
+    # fraction of WFV evaluations fail-close on ERROR/uncomputable conditions
+    # (not benign verdicts), emit a loud systemic-break alarm. Mirrors
+    # edge_validate's ERROR_DEFER_ALARM_FRACTION.
+    ralph_wfv_error_defer_alarm_fraction: float = Field(
+        default=0.25,
+        description="C2/#828: WFV error-reject fraction that triggers a systemic-break alarm",
+    )
+    ralph_wfv_error_alarm_min_sample: int = Field(
+        default=20,
+        description="C2/#828: minimum WFV evaluations before the error-reject alarm can fire",
+    )
 
     # Issue #833: DSR multiplicity gate (H7).
     # The DSR was decorative: a confidence multiplier floored at 0.3, computed
