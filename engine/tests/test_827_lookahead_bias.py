@@ -68,8 +68,12 @@ from src.strategies.trend_mtf import TrendMTFStrategy  # noqa: E402
 # Synthetic-bar builders
 # ---------------------------------------------------------------------------
 
-# UTC morning hours -> ~09:00-11:00 ET: RTH, safely before the 16:59 ET session
-# close so no bar force-flattens (would confound the leak/no-leak comparison).
+# Synthetic series starts at 14:00 UTC (= 09:00 ET, in-session so the first
+# buckets are tradeable). The leakage test chains ~200 back-to-back 15m buckets
+# (~50h), so the series DOES span multiple sessions and the 16:59 ET
+# session-close force-flatten fires — but identically for the fixed and leaky
+# runs (same bars, same tp/sl), so it cancels in the net_fixed-vs-net_leaky
+# comparison and cannot bias the result.
 _START = pd.Timestamp("2026-03-02 14:00:00")  # a Monday
 _STEP = 2.0  # price move per 1m bar inside a bucket
 _BUCKET_MIN = 15
