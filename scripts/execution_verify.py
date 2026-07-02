@@ -59,12 +59,14 @@ DEFAULT_MIN_MATCHED = 20
 HARD_MIN_MATCHED = 2
 # PRD §13 tunable
 DEFAULT_T1_RATE_THRESHOLD = 0.90
-# PRD §13 tunable — regime-diversity floor. Lowered 2->1 (issue #507): over a quiet ~10-day
-# window the market legitimately stays in ONE regime (dora: all 11 well-covered ES seats classify
-# low_vol across 6 sessions even with real bars loaded), so requiring 2 made execution_verified
-# structurally unreachable. Regime is now RECORDED truthfully (real bars, see verify_seat) as a
-# diagnostic; a future window that spans regimes can raise this back via --min-regimes.
-DEFAULT_MIN_REGIMES = 1
+# PRD §13 tunable — regime-diversity floor. RESTORED 1->2 (issue #835, H9): a single-regime
+# verdict is a winner's-curse hazard — a sloppy-fill seat can verify on a quiet streak in ONE
+# vol regime and regress the moment conditions change. The #507 rationale for lowering to 1 (a
+# quiet ~10-day window stays in ONE regime) no longer applies: since #589 the evidence unit is
+# the most-recent min_matched pairs loaded over a 90-DAY staleness window, which spans multiple
+# regimes almost surely, so requiring 2 is reachable for genuinely-faithful seats. Regime is
+# still RECORDED truthfully (real bars, see verify_seat); --min-regimes can override per-run.
+DEFAULT_MIN_REGIMES = 2
 # PRD §13 tunable
 DEFAULT_MIN_SESSIONS = 3
 # PRD §13 tunable — basis-corrected fidelity band. Widened 4->8 (issue #507): on dora the FAITHFUL
@@ -128,6 +130,23 @@ DEFAULT_UNCOMPUTABLE_RATE_MAX = 0.50
 # is sign-invariant for the live-net-positive floor.
 DEFAULT_FIDELITY_FRACTION = 0.70   # live net P&L must be >= this x BT-counterfactual net P&L
 DEFAULT_MIN_LIVE_PNL = 0.0         # live net realized P&L must be strictly above this floor
+
+# PRD §10 S9 tunable (issue #835, H9) — P&L-ORTHOGONAL execution-fidelity gate. The #736 realized-
+# P&L gate alone is a winner's-curse hazard: a seat with systematically sloppy fills (consistent
+# adverse fill drift) still verifies if its matched trades happened to land in a favorable market
+# streak, because net P&L is dominated by the market move, not by the fill-vs-model deviation. This
+# gate measures the fills DIRECTLY, independent of trade outcome: the MEDIAN SIGNED per-fill delta
+# (adverse-oriented, basis-corrected, in ticks) over the scored matched set — one number per fill
+# leg (entry, exit). A faithful seat's fills are UNBIASED around the modeled fill (median ~0 ticks),
+# even one with wide per-trade slippage NOISE (the #718/#736 15m-archetype case a magnitude/rate
+# gate wrongly failed) — the median cancels symmetric noise and only trips on a CENTER that has
+# drifted adversely. Basis correction removes the market-frame offset (same correction #507's tick
+# band uses), so this measures slippage bias, not a sim/live price-frame offset. A seat whose median
+# fill sits beyond ±k ticks adverse (e.g. dora seat 221's 11-37t exits) exec_fails even if net
+# profitable. Set to the tick band (a per-fill faithful tolerance); the MEDIAN sitting a full band
+# off means the distribution's CENTER is adverse, not just its tails. Fail-CLOSED: exceeding the
+# band exec_fails; medians absent (no scored pairs / legacy positional callers) skip the gate.
+DEFAULT_MAX_FILL_DELTA_TICKS = float(DEFAULT_BAND_TICKS)   # |median signed per-leg fill delta| ticks
 
 # regime classifier thresholds (PRD §13 tunables)
 REGIME_HIGH_VOL_RET_STD = 0.0015   # std of 1m simple returns above this => high_vol
@@ -536,6 +555,14 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
     live_pnl_net = 0.0
     bt_pnl_net = 0.0
     pnl_scored = 0
+    # #835: P&L-orthogonal fill-fidelity samples — per-leg (entry, exit) SIGNED adverse fill delta
+    # in ticks, basis-corrected, over the SAME scored pairs that increment `matched`. Adverse-
+    # oriented (positive = the live fill was WORSE than the modeled fill for the trade's direction),
+    # so the median reflects a consistently adverse CENTER while symmetric copy-lag noise cancels
+    # (the #718 false-fail class the old magnitude/rate gate tripped on). Medianed per leg in
+    # _result; both None when no scored pairs (mirrors live_pnl/bt_pnl -> gate skipped).
+    entry_fill_deltas = []
+    exit_fill_deltas = []
 
     def _result(error_defer):
         # coverage = fraction of pairable backtest signals the live seat actually executed AND
@@ -552,6 +579,11 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
         live_pnl = live_pnl_net if pnl_scored > 0 else None
         bt_pnl = bt_pnl_net if pnl_scored > 0 else None
         pnl_gap = (live_pnl_net - bt_pnl_net) if pnl_scored > 0 else None
+        # #835: median SIGNED adverse fill delta (ticks) per leg over the scored set. None (not a
+        # fabricated 0.0) when a leg has no scored samples, so decide_execution_verdict skips the
+        # gate exactly as it skips the P&L gate — never a false pass on absent evidence.
+        median_entry_fill_delta_ticks = _median(entry_fill_deltas) if entry_fill_deltas else None
+        median_exit_fill_delta_ticks = _median(exit_fill_deltas) if exit_fill_deltas else None
         return {
             "t0": t0, "t1": t1, "t2": t2, "matched": matched,
             "unmatched_bt": unmatched_bt_total, "unmatched_live": unmatched_live_total,
@@ -560,6 +592,8 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
             "regimes": len(regimes_seen), "sessions": len(sessions_seen),
             "roll_intersected": bool(roll_intersected),
             "pnl_gap": pnl_gap, "live_pnl": live_pnl, "bt_pnl": bt_pnl,
+            "median_entry_fill_delta_ticks": median_entry_fill_delta_ticks,
+            "median_exit_fill_delta_ticks": median_exit_fill_delta_ticks,
             "error_defer": error_defer,
         }
 
@@ -672,6 +706,18 @@ def accumulate_window(sessions, band_ticks, tick_size, timing_tol_secs, roll_int
                 bt_pnl_net += (float(_bx) - float(_be)) * _bt_dir
                 live_pnl_net += (float(_lx) - float(_le)) * _live_dir
                 pnl_scored += 1
+                # #835: per-leg SIGNED adverse fill delta in ticks, basis-corrected (same frame
+                # correction classify_trade_tier's band uses). Adverse orientation: for the trade's
+                # direction a WORSE-than-modeled fill is positive. Entry — paying more (long) /
+                # receiving less (short) is adverse: _bt_dir * ((live_entry - basis) - bt_entry).
+                # Exit — selling for less (long) / buying back for more (short) is adverse:
+                # -_bt_dir * ((live_exit - basis) - bt_exit). Divided by tick_size -> ticks.
+                if _is_finite_number(tick_size) and float(tick_size) > 0.0:
+                    _ts = float(tick_size)
+                    entry_fill_deltas.append(
+                        _bt_dir * ((float(_le) - float(basis)) - float(_be)) / _ts)
+                    exit_fill_deltas.append(
+                        -_bt_dir * ((float(_lx) - float(basis)) - float(_bx)) / _ts)
             if tier == "T0":
                 t0 += 1
             elif tier == "T1":
@@ -716,7 +762,10 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                              matched_unscorable=0, uncomputable_rate_max=1.0,
                              live_pnl=None, bt_pnl=None,
                              fidelity_fraction=DEFAULT_FIDELITY_FRACTION,
-                             min_live_pnl=DEFAULT_MIN_LIVE_PNL) -> (str, str):
+                             min_live_pnl=DEFAULT_MIN_LIVE_PNL,
+                             median_entry_fill_delta_ticks=None,
+                             median_exit_fill_delta_ticks=None,
+                             max_fill_delta_ticks=DEFAULT_MAX_FILL_DELTA_TICKS) -> (str, str):
     """
     Convert accumulated fidelity counts into a fail-safe execution_status verdict.
 
@@ -778,6 +827,26 @@ def decide_execution_verdict(t0, t1, t2, matched, regimes, sessions, roll_inters
                     f"defer: unscorable paired rate {unscorable_rate:.3f} above max "
                     f"{uncomputable_rate_max:.3f} ({matched_unscorable} of {paired_total} paired "
                     f"trades single-leg/uncomputable — fill-linkage gap, cannot assess fidelity)")
+
+        # #835 (H9): P&L-ORTHOGONAL execution-fidelity gate — restores a fidelity check the #736
+        # realized-P&L gate cannot provide. The median SIGNED adverse fill delta (ticks) per leg is
+        # measured on the fills DIRECTLY, so a seat whose fills systematically drift adverse (the
+        # winner's-curse case: verifies on a favorable market streak while the fill process is
+        # sloppy) exec_fails even when net P&L clears the floor/fraction. Symmetric per-trade slip
+        # NOISE cancels in the median (the #718 false-fail class stays passing); only a drifted
+        # CENTER beyond ±max_fill_delta_ticks on EITHER leg fails. Runs alongside — not instead of —
+        # the P&L gate below (both must pass). Skipped when medians are absent (no scored pairs /
+        # legacy positional callers), mirroring the P&L gate's None-guard, so it never false-passes
+        # on missing evidence and keeps the old positional API byte-compatible. Fail-CLOSED.
+        for _leg, _median_delta in (("entry", median_entry_fill_delta_ticks),
+                                    ("exit", median_exit_fill_delta_ticks)):
+            if _median_delta is not None and abs(float(_median_delta)) > float(max_fill_delta_ticks):
+                return ("exec_failed",
+                        f"exec_failed: median {_leg} fill delta {float(_median_delta):+.2f} ticks "
+                        f"exceeds +/-{float(max_fill_delta_ticks):.2f} band over {matched} matched "
+                        f"trade(s) — consistent adverse fill drift (P&L-orthogonal fidelity; "
+                        f"entry {('n/a' if median_entry_fill_delta_ticks is None else format(float(median_entry_fill_delta_ticks), '+.2f'))}t "
+                        f"exit {('n/a' if median_exit_fill_delta_ticks is None else format(float(median_exit_fill_delta_ticks), '+.2f'))}t)")
 
         t1_rate = t1 / matched  # #736: DEMOTED to a recorded diagnostic (no longer a hard gate).
 
@@ -1517,9 +1586,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
                 "unmatched_live": len(unmapped_live),
             })
 
-        # issue #507 (F2 fail-safe): with min_regimes lowered to 1, a TOTAL regime-bar blackout
-        # (DataLoader failure / empty frame / missing Close / session-date misalignment) would
-        # otherwise degrade every scored session to low_vol and SILENTLY pass the regime gate.
+        # issue #507 (F2 fail-safe): a TOTAL regime-bar blackout (DataLoader failure / empty frame /
+        # missing Close / session-date misalignment) would otherwise degrade every scored session to
+        # a single degenerate low_vol bucket. Even with min_regimes restored to 2 (#835) this
+        # remains a hazard — a blackout collapses regime DIVERSITY to a fake 1, so a stricter floor
+        # would DEFER rather than silently pass, but a blackout is a DATA-INTEGRITY failure, not a
+        # true single-regime window, and must be surfaced loudly regardless of the floor value.
         # If sessions with matched pairs exist but NONE has >=2 real closes, that is a data-
         # integrity failure, not a verdict -> DEFER loudly (is_error_defer). A partial blackout
         # (>=1 scored session has real bars) proceeds normally.
@@ -1560,6 +1632,10 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             live_pnl=acc.get("live_pnl"), bt_pnl=acc.get("bt_pnl"),
             fidelity_fraction=getattr(args, "fidelity_fraction", DEFAULT_FIDELITY_FRACTION),
             min_live_pnl=getattr(args, "min_live_pnl", DEFAULT_MIN_LIVE_PNL),
+            # #835 (H9): P&L-orthogonal fill-fidelity gate. None medians (no scored pairs) skip it.
+            median_entry_fill_delta_ticks=acc.get("median_entry_fill_delta_ticks"),
+            median_exit_fill_delta_ticks=acc.get("median_exit_fill_delta_ticks"),
+            max_fill_delta_ticks=getattr(args, "max_fill_delta_ticks", DEFAULT_MAX_FILL_DELTA_TICKS),
         )
         return {
             "id": sid,
@@ -1585,6 +1661,12 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
             # seat passed/failed the realized-P&L gate (and so the fraction is auditable).
             "live_pnl": acc.get("live_pnl"),
             "bt_pnl": acc.get("bt_pnl"),
+            # #835 diagnostics (not persisted — no columns): median SIGNED adverse fill delta
+            # (ticks) per leg over the scored set. Surfaced so the dry-run verdict distribution
+            # shows WHY a seat passed/failed the P&L-orthogonal fidelity gate (and so a seat
+            # creeping toward the band is watchable before it trips — the #533 dead-gate class).
+            "median_entry_fill_delta_ticks": acc.get("median_entry_fill_delta_ticks"),
+            "median_exit_fill_delta_ticks": acc.get("median_exit_fill_delta_ticks"),
             # #590 diagnostics (not persisted): off-session unmatched entries excluded from the
             # coverage gap, and whether the live-session filter actually resolved for this seat.
             # main() aggregates these to WARN on a fleet-wide silent no-op (the #533 dead-gate
@@ -1934,6 +2016,13 @@ def _parse_args(argv=None):
                         help="#736 L2 realized-P&L gate: live net realized P&L (per-contract, "
                              "size-normalized) must be strictly ABOVE this floor (default 0.0 — "
                              "a net-negative seat exec_fails regardless of t1_rate)")
+    parser.add_argument("--max-fill-delta-ticks", type=float, default=DEFAULT_MAX_FILL_DELTA_TICKS,
+                        help="#835 (H9) L2 P&L-ORTHOGONAL fidelity gate: |median SIGNED adverse "
+                             "fill delta| (ticks, basis-corrected) on EITHER leg (entry/exit) must "
+                             "be within this band or the seat exec_fails — catches a sloppy-fill "
+                             "seat that verifies on a favorable market streak (winner's curse). "
+                             "Median cancels symmetric copy-lag noise; only a drifted center fails. "
+                             "Default = --band-ticks")
     parser.add_argument("--no-session-filter", action="store_true",
                         help="disable the #590 live-session filter on backtest entries (revert to "
                              "counting off-session backtest signals as unmatched_bt; for delta measurement)")
@@ -2184,6 +2273,7 @@ def main(argv=None):
           f"band_ticks={args.band_ticks} min_regimes={args.min_regimes} "
           f"fidelity_fraction={getattr(args, 'fidelity_fraction', DEFAULT_FIDELITY_FRACTION)} "
           f"min_live_pnl={getattr(args, 'min_live_pnl', DEFAULT_MIN_LIVE_PNL)} "
+          f"max_fill_delta_ticks={getattr(args, 'max_fill_delta_ticks', DEFAULT_MAX_FILL_DELTA_TICKS)} "
           f"cross_seat_fills={getattr(args, 'cross_seat_fills', False)} dry_run={args.dry_run}")
 
     results = []
