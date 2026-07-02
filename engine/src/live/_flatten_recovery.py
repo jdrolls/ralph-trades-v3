@@ -157,6 +157,153 @@ def _verify_flat(positions, base_symbol: str) -> bool:
     return True
 
 
+def match_bracket_orders(
+    ct_orders: list, base_symbol: str,
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (take_profit_order_id, stop_order_id) for base_symbol from CT /orders.
+
+    Single source of truth for "does this seat have a Working protective STOP?"
+    — used by executor._try_save_bracket_order_ids (fill-time capture) AND the
+    #831 post-cancel sibling re-verify. Keeping ONE matcher guarantees the
+    re-verify's naked-detection is byte-identical to the fill-time path (the
+    Verifier-Fidelity rule: replicate the real consumer's parse path exactly).
+
+    A CrossTrade /orders row looks like:
+        {"orderId": "<32-hex>", "instrument": "MES JUN26", "orderType": "stop"|"limit"|...}
+    Order IDs are 32-char hex UUID strings (issue #141) — returned as str.
+    Instrument matches when either token prefixes the other (handles ".v.0"
+    stripping and contract-month suffixes on both sides).
+    """
+    tp_id: Optional[str] = None
+    sl_id: Optional[str] = None
+    for o in ct_orders:
+        try:
+            o_inst = (o.get("instrument", "") or "").replace(" ", "").split(" ")[0]
+        except AttributeError:
+            continue
+        if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+            continue
+        o_type = (o.get("orderType", o.get("type", "")) or "").lower()
+        o_id = o.get("orderId") or o.get("id")
+        if not o_id:
+            continue
+        if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
+            tp_id = str(o_id)
+        elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
+            sl_id = str(o_id)
+        if tp_id and sl_id:
+            break
+    return tp_id, sl_id
+
+
+async def reverify_siblings_after_global_cancel(
+    *,
+    siblings,
+    get_orders,
+    on_naked,
+    poll_attempts: int = 3,
+    retry_sleep_s: float = 0.5,
+) -> list[dict]:
+    """#831 pure re-verify core: after a GLOBAL cancelallorders stripped the
+    fleet's stops, check each sibling seat and route confirmed-naked ones to the
+    #575 naked-bracket handler.
+
+    Dependency-injected so it is unit-testable without importing the executor:
+      siblings   : iterable of strategy-like objects exposing .id, .parameters,
+                   .live_instrument_id / .instrument_id, .broker_account_name
+      get_orders : async callable(account_name) -> list[dict]  (ct_trader.get_orders)
+      on_naked   : callable(strategy, instrument, reason, confirmed_naked) — the
+                   executor's _handle_naked_bracket (schedules page + gated flatten)
+
+    Rules (mirror _try_save_bracket_order_ids):
+      - Only bracket-intent seats (tp_ticks>0 AND sl_ticks>0) can be naked; a
+        market-only / signal_close seat legitimately has no Working stop → skip.
+      - No Working STOP on CT /orders → confirmed_naked=True (page + gated flatten).
+      - Stop present → survived / re-placed → nothing to do.
+      - get_orders raises → confirmed_naked=False (page-only; never auto-flatten
+        an unconfirmable, possibly-still-bracketed position).
+
+    Poll protocol (must match _try_save_bracket_order_ids, not just its matcher):
+      the fill-time path retries the CT /orders query poll_attempts × retry_sleep_s
+      to absorb transient CT REST indexing lag / incomplete pages. A single poll
+      here would let a momentary partial /orders read report a healthy sibling as
+      naked → (if ralph_auto_flatten_on_naked_bracket is on) flatten a HEALTHY
+      seat. So the re-verify retries with the SAME schedule: it only concludes
+      confirmed_naked after the full window still shows no Working STOP, and a
+      get_orders error retries before falling back to unconfirmed (page-only).
+      (#831 — Forge cross-vendor review: protocol fidelity, not just matcher.)
+
+    Returns a per-seat outcome list for logging/assertion; never raises.
+    """
+    attempts = max(1, int(poll_attempts))
+    outcomes: list[dict] = []
+    for sib in siblings:
+        params = getattr(sib, "parameters", None) or {}
+        try:
+            tp_ticks = int(params.get("tp_ticks", 0) or 0)
+            sl_ticks = int(params.get("sl_ticks", 0) or 0)
+        except (TypeError, ValueError):
+            tp_ticks = sl_ticks = 0
+        if not (tp_ticks > 0 and sl_ticks > 0):
+            outcomes.append({"strategy_id": getattr(sib, "id", None), "action": "skip_no_bracket"})
+            continue
+
+        instrument = getattr(sib, "live_instrument_id", None) or getattr(sib, "instrument_id", "")
+        base_symbol = (instrument or "").replace(".v.0", "")
+
+        confirmed_naked: Optional[bool] = None  # None until decided
+        reason = ""
+        stop_present = False
+        for attempt in range(attempts):
+            try:
+                ct_orders = await get_orders(sib.broker_account_name)
+                _tp_id, sl_id = match_bracket_orders(ct_orders, base_symbol)
+                if sl_id is not None:
+                    stop_present = True
+                    break
+                # No Working STOP this poll — retry the full window (mirrors the
+                # fill-time stop-leg retry) before concluding the seat is naked.
+                if attempt < attempts - 1:
+                    await asyncio.sleep(retry_sleep_s)
+                    continue
+                confirmed_naked = True
+                reason = (
+                    "global cancelallorders (orphan recovery) stripped this seat's "
+                    "protective Working STOP; no stop on CT /orders after "
+                    f"{attempts} polls (#831)"
+                )
+            except Exception as e:  # noqa: BLE001
+                if attempt < attempts - 1:
+                    await asyncio.sleep(retry_sleep_s)
+                    continue
+                # Cannot confirm after the full window — page-only, never
+                # auto-flatten an unconfirmable (possibly-still-bracketed) position.
+                confirmed_naked = False
+                reason = (
+                    f"global cancelallorders (orphan recovery) fired; CT /orders re-verify "
+                    f"FAILED for this seat after {attempts} polls ({e}) — bracket state "
+                    f"unconfirmed (#831)"
+                )
+
+        if stop_present:
+            outcomes.append({"strategy_id": sib.id, "action": "stop_present"})
+            continue
+
+        try:
+            on_naked(sib, instrument, reason=reason, confirmed_naked=confirmed_naked)
+        except Exception as e:  # noqa: BLE001 — a routing failure must not abort the sweep
+            log.error(
+                "reverify_sibling_route_failed: strategy_id=%s error=%s",
+                getattr(sib, "id", None), str(e),
+            )
+            outcomes.append({"strategy_id": sib.id, "action": "route_error", "error": str(e)})
+            continue
+        outcomes.append(
+            {"strategy_id": sib.id, "action": "routed_naked", "confirmed_naked": confirmed_naked}
+        )
+    return outcomes
+
+
 async def attempt_second_path_flatten(
     *,
     ct_trader,
@@ -165,6 +312,7 @@ async def attempt_second_path_flatten(
     counter_action: str,
     counter_qty: int,
     verify_sleep_s: float = 3.0,
+    sibling_open_positions: int = 0,
 ) -> tuple[bool, dict]:
     """Run the recovery sequence: cancelallorders + counter-direction market order.
 
@@ -187,13 +335,29 @@ async def attempt_second_path_flatten(
         If counter-trade also fails verification, the caller treats it as
         a manual-intervention scenario.
 
+    #831 — cancelallorders is GLOBAL and strips the FLEET's stops:
+        CrossTrade's cancelallorders cancels orders on ALL accounts (gotcha
+        #22; trading.py:416), and it is the only cancel command CT exposes —
+        there is no per-order / per-account cancel. Firing it here to prep
+        ONE quarantined seat's flatten strips every OTHER open seat's
+        protective Working TP/SL — funded PA followers included — with no
+        re-arm and no liveness check, so siblings ride naked until the next
+        session flatten (the #575 catastrophe, fleet-wide).
+
+        Prevention: when ``sibling_open_positions > 0`` (another seat holds
+        an open position that a global cancel would strip), SKIP the cancel
+        entirely. The counter-market step is a FRESH opposite MARKET order
+        through the standard order-entry pipeline — it does NOT depend on
+        the wedged bracket being cancelled (that rationale applies to the
+        primary ``closeposition`` opcode, not to a market entry), so skipping
+        the cancel costs the recovery nothing while protecting the fleet.
+
+        When ``sibling_open_positions == 0`` the cancel fires as before
+        (nothing to strip); ``detail["cancel_all_fired"]`` tells the caller
+        whether it fired so it can run the post-cancel sibling re-verify net
+        (covers the concurrent race where a sibling opens mid-sequence).
+
     Caveats:
-        - cancelallorders is GLOBAL per gotcha #22 — cancels orders on
-          ALL accounts, not just this one. Recovery only runs after the
-          primary path has already failed 3x + quarantine fired, so the
-          tradeoff is acceptable: we'd rather cancel pending entries on
-          other accounts than leave an open orphan unprotected. Other
-          strategies will re-place on the next signal bar.
         - place_order will be a fresh entry on NT if no position exists,
           but the caller verifies current_position != 0 before invoking.
     """
@@ -201,6 +365,8 @@ async def attempt_second_path_flatten(
         "cancel_all_attempted": False,
         "cancel_all_ok": None,
         "cancel_all_error": None,
+        "cancel_all_fired": False,
+        "cancel_all_skipped_reason": None,
         "counter_attempted": False,
         "counter_ok": None,
         "counter_error": None,
@@ -210,27 +376,58 @@ async def attempt_second_path_flatten(
 
     base_symbol = ct_instrument.replace(".v.0", "")
 
-    # Step 1: cancel any wedged bracket orders. Best-effort — failure here
-    # doesn't block the counter-trade attempt.
-    t0 = _time_mod.monotonic()
-    detail["cancel_all_attempted"] = True
-    try:
-        cancel_ok = await ct_trader.cancel_all_orders(
-            strategy.broker_account_name, ct_instrument,
+    # Step 1: clear this seat's wedged bracket orders — but ONLY when no other
+    # seat is exposed. cancelallorders is GLOBAL (#831): firing it strips the
+    # whole fleet's protective stops. Skip it when a sibling holds an open
+    # position; the counter-market below is a fresh MARKET order that does not
+    # need the cancel. Best-effort — a cancel failure doesn't block the counter.
+    if sibling_open_positions > 0:
+        detail["cancel_all_skipped_reason"] = (
+            f"global cancelallorders skipped to protect {sibling_open_positions} "
+            f"sibling seat(s) with open positions (#831)"
         )
-        detail["cancel_all_ok"] = bool(cancel_ok)
-    except Exception as e:
-        detail["cancel_all_error"] = str(e)
-    elapsed = int((_time_mod.monotonic() - t0) * 1000)
-    log_flatten_attempt(
-        strategy_id=strategy.id,
-        instrument=ct_instrument,
-        method="cancelallorders",
-        attempt=1,
-        success=bool(detail["cancel_all_ok"]),
-        elapsed_ms=elapsed,
-        send_error=detail["cancel_all_error"],
-    )
+        log.warning(
+            "orphan_recovery_cancel_skipped: strategy_id=%d account=%s instrument=%s "
+            "sibling_open_positions=%d — global cancelallorders would strip the fleet's stops; "
+            "proceeding with counter-market only (#831)",
+            strategy.id, strategy.broker_account_name, ct_instrument,
+            sibling_open_positions,
+        )
+        log_flatten_attempt(
+            strategy_id=strategy.id,
+            instrument=ct_instrument,
+            method="cancelallorders",
+            attempt=1,
+            success=False,
+            elapsed_ms=0,
+            send_error="skipped_to_protect_fleet",
+            extra={"sibling_open_positions": sibling_open_positions},
+        )
+    else:
+        t0 = _time_mod.monotonic()
+        detail["cancel_all_attempted"] = True
+        try:
+            cancel_ok = await ct_trader.cancel_all_orders(
+                strategy.broker_account_name, ct_instrument,
+            )
+            detail["cancel_all_ok"] = bool(cancel_ok)
+            detail["cancel_all_fired"] = True
+        except Exception as e:
+            detail["cancel_all_error"] = str(e)
+            # The webhook may have reached NT before the exception (fire-and-
+            # forget): treat the global cancel as fired so the caller still runs
+            # the sibling re-verify net rather than assuming nothing was stripped.
+            detail["cancel_all_fired"] = True
+        elapsed = int((_time_mod.monotonic() - t0) * 1000)
+        log_flatten_attempt(
+            strategy_id=strategy.id,
+            instrument=ct_instrument,
+            method="cancelallorders",
+            attempt=1,
+            success=bool(detail["cancel_all_ok"]),
+            elapsed_ms=elapsed,
+            send_error=detail["cancel_all_error"],
+        )
 
     # Short pause to let NT process the cancellation before we send the
     # counter-trade — same magnitude as the primary path's verify sleep.

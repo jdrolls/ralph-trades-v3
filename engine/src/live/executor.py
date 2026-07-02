@@ -53,6 +53,8 @@ from src.live._flatten_recovery import (
     format_recovery_exhausted_msg,
     format_recovery_success_msg,
     log_flatten_attempt,
+    match_bracket_orders,
+    reverify_siblings_after_global_cancel,
 )
 
 log = logging.getLogger(__name__)
@@ -5862,6 +5864,12 @@ class StrategyExecutor:
 
             recovery_attempts += 1
 
+            # #831: the second-path flatten fires a GLOBAL cancelallorders that
+            # would strip EVERY other seat's protective stops. Count sibling
+            # seats holding an open position so attempt_second_path_flatten can
+            # SKIP the global cancel when the fleet is exposed.
+            sibling_open = self._count_open_sibling_positions(strategy.id)
+
             # Counter-direction market order: opposite of current side, qty
             # equals abs(current_position). The executor stores LONG as +N
             # and SHORT as -N; counter is Sell for long, Buy for short.
@@ -5874,6 +5882,7 @@ class StrategyExecutor:
                     ct_instrument=ct_instrument,
                     counter_action=counter_action,
                     counter_qty=counter_qty,
+                    sibling_open_positions=sibling_open,
                 )
             except Exception as e:
                 log.error(
@@ -5882,6 +5891,22 @@ class StrategyExecutor:
                 )
                 detail = {"unexpected_error": str(e)}
                 ok = False
+
+            # #831: if the global cancel DID fire (no siblings were flagged at
+            # snapshot time, or a webhook that may already have reached NT), the
+            # fleet's stops were just stripped. Re-verify every loaded sibling's
+            # protective stop and route confirmed-naked seats through the #575
+            # naked-bracket machinery (page + gated flatten). Covers the
+            # concurrent race where a sibling opened mid-sequence. Best-effort —
+            # never let the net break the recovery loop.
+            if isinstance(detail, dict) and detail.get("cancel_all_fired"):
+                try:
+                    await self._reverify_fleet_brackets_after_global_cancel(strategy.id)
+                except Exception as e:  # noqa: BLE001
+                    log.error(
+                        "fleet_bracket_reverify_failed: strategy_id=%d error=%s",
+                        strategy.id, str(e),
+                    )
 
             last_detail = detail
             if ok:
@@ -5963,6 +5988,102 @@ class StrategyExecutor:
                 last_detail=last_detail,
             )
         )
+
+    def _count_open_sibling_positions(self, exclude_strategy_id: int) -> int:
+        """#831: count OPEN live_positions rows on strategies OTHER than this one.
+
+        Drives the skip decision in attempt_second_path_flatten: when any other
+        seat holds an open position, the GLOBAL cancelallorders would strip its
+        protective stop, so recovery skips the cancel. Counts raw DB rows
+        (loaded or not) — the global cancel strips a seat's stop regardless of
+        whether it is currently loaded in memory. Fail-safe: on a DB error,
+        return 1 so recovery ERRS TOWARD skipping the fleet-stripping cancel
+        rather than firing it blind.
+        """
+        from sqlalchemy import text
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    text(
+                        "SELECT COUNT(*) AS n FROM live_positions "
+                        "WHERE closed_at IS NULL AND live_strategy_id != :ex"
+                    ),
+                    {"ex": exclude_strategy_id},
+                ).fetchone()
+            return int(row.n) if row is not None else 0
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "count_open_sibling_positions_failed: exclude=%d error=%s — "
+                "assuming siblings exposed (skip global cancel) (#831)",
+                exclude_strategy_id, str(e),
+            )
+            return 1
+
+    async def _reverify_fleet_brackets_after_global_cancel(
+        self, exclude_strategy_id: int,
+    ) -> None:
+        """#831: after a global cancelallorders fires in orphan recovery, that
+        cancel strips the protective Working stop from EVERY account. Re-verify
+        each loaded sibling seat holding an open bracketed position and route any
+        confirmed-naked seat through the #575 _handle_naked_bracket machinery
+        (immediate page + gated emergency-flatten).
+
+        Scope: loaded siblings (self.strategies) with bracket-intent (tp_ticks>0
+        AND sl_ticks>0) and an open live_positions row — the actively-trading
+        seats a global cancel endangers. Prevention (skipping the cancel when
+        siblings are exposed) protects ALL seats; this net is defense-in-depth
+        for the loaded set and the concurrent race where a sibling opened between
+        the snapshot and a fired cancel.
+
+        Best-effort: a per-seat get_orders failure routes confirmed_naked=False
+        (page-only — never auto-flatten an unconfirmable, possibly-still-bracketed
+        position); nothing here raises into the recovery loop.
+        """
+        from sqlalchemy import text
+
+        try:
+            with get_db() as db:
+                rows = db.execute(
+                    text(
+                        "SELECT DISTINCT live_strategy_id FROM live_positions "
+                        "WHERE closed_at IS NULL AND live_strategy_id != :ex"
+                    ),
+                    {"ex": exclude_strategy_id},
+                ).fetchall()
+            open_ids = {r.live_strategy_id for r in rows}
+        except Exception as e:  # noqa: BLE001
+            log.error(
+                "fleet_bracket_reverify_query_failed: exclude=%d error=%s",
+                exclude_strategy_id, str(e),
+            )
+            return
+
+        siblings = [s for s in self.strategies if s.id in open_ids]
+        if not siblings:
+            return
+
+        log.warning(
+            "fleet_bracket_reverify_start: global cancelallorders fired for strategy_id=%d — "
+            "re-verifying %d sibling seat(s) for stripped protective stops (#831)",
+            exclude_strategy_id, len(siblings),
+        )
+
+        # Delegate to the dependency-injected pure core (unit-testable without
+        # the executor). It reuses match_bracket_orders (identical naked-detection
+        # as _try_save_bracket_order_ids) and routes confirmed-naked seats through
+        # _handle_naked_bracket (page + gated emergency-flatten).
+        outcomes = await reverify_siblings_after_global_cancel(
+            siblings=siblings,
+            get_orders=self.ct_trader.get_orders,
+            on_naked=self._handle_naked_bracket,
+        )
+        naked = [o for o in outcomes if o.get("action") == "routed_naked"]
+        if naked:
+            log.error(
+                "fleet_bracket_reverify_naked: global cancelallorders (strategy_id=%d) left "
+                "%d sibling seat(s) routed to naked-bracket response: %s (#831)",
+                exclude_strategy_id, len(naked), [o["strategy_id"] for o in naked],
+            )
 
     def _orphan_retry_due(self, strategy_id: int) -> bool:
         """V4.1.16: Throttled retry schedule for quarantined orphans.
@@ -7304,22 +7425,9 @@ class StrategyExecutor:
             # V4.1.25 (issue #141): CrossTrade order IDs are 32-char hex UUID strings,
             # not integers. Storing as str preserves them; live_positions.{stop,take_profit}_order_id
             # are TEXT as of migrate_v4-1-25_text_order_ids.sql.
-            tp_id: Optional[str] = None
-            sl_id: Optional[str] = None
-            for o in ct_orders:
-                o_inst = o.get("instrument", "").replace(" ", "").split(" ")[0]
-                if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
-                    continue
-                o_type = o.get("orderType", o.get("type", "")).lower()
-                o_id = o.get("orderId") or o.get("id")
-                if not o_id:
-                    continue
-                if o_type in ("limit", "take_profit", "takeprofit") and tp_id is None:
-                    tp_id = str(o_id)
-                elif o_type in ("stop", "stopmarket", "stop_market", "stoplimit", "stop_limit") and sl_id is None:
-                    sl_id = str(o_id)
-                if tp_id and sl_id:
-                    break
+            # #831: matching extracted to _flatten_recovery.match_bracket_orders so the
+            # post-cancel sibling re-verify uses the IDENTICAL naked-detection logic.
+            tp_id, sl_id = match_bracket_orders(ct_orders, base_symbol)
 
             # #575: the PROTECTIVE STOP is what bounds the loss, so the naked
             # condition keys on a missing Working STOP order (sl_id is None), NOT
