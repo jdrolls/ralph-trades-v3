@@ -330,6 +330,25 @@ class Settings(BaseSettings):
     ralph_degradation_profit_threshold: float = Field(default=0.5)
     ralph_degradation_sharpe_threshold: float = Field(default=0.5)
     ralph_degradation_auto_disable: bool = Field(default=False)
+    # H10 / #836: hard-degradation kill-switch. The auto-disable path
+    # (gated by ralph_degradation_auto_disable above, DEFAULT FALSE / inert) only
+    # fires when the daily re-backtest is SEVERELY degraded — far past the
+    # observe-only flag threshold — so it cannot kill a live seat on ordinary
+    # noise. A seat is hard-degraded when the re-backtest, over at least
+    # ralph_hard_degradation_min_trades trades, shows EITHER net profit collapsed
+    # below ralph_hard_degradation_profit_ratio of original, OR Sharpe at/below
+    # ralph_hard_degradation_sharpe_floor, OR Apex score below
+    # ralph_hard_degradation_apex_ratio of original. When
+    # ralph_hard_degradation_require_persistence is True (default) the seat must
+    # ALSO have carried the observe-only degradation_flag on the prior eval, so a
+    # single anomalous re-backtest never triggers a kill. Arming is a two-step,
+    # deliberate cutover: flip ralph_degradation_auto_disable to True (never done
+    # here). Mirrors the L3 monitor's staged l3_monitor_autodemote_enabled flag.
+    ralph_hard_degradation_profit_ratio: float = Field(default=0.25)
+    ralph_hard_degradation_sharpe_floor: float = Field(default=0.0)
+    ralph_hard_degradation_apex_ratio: float = Field(default=0.5)
+    ralph_hard_degradation_min_trades: int = Field(default=20)
+    ralph_hard_degradation_require_persistence: bool = Field(default=True)
 
     # CrossTrade API (replaces Tradovate for order execution)
     crosstrade_secret_key: str = Field(default="")

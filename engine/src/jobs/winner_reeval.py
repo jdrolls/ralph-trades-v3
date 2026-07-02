@@ -7,18 +7,164 @@ Compares current metrics to original and flags degradation.
 
 import asyncio
 import logging
+import os
 from datetime import datetime, date
 
+import requests
 from sqlalchemy import text
 
 from src.config import get_settings
-from src.database.connection import get_db
 from src.monitoring.degradation import (
     check_degradation,
+    check_hard_degradation,
     DegradationThresholds,
+    HardDegradationResult,
+    HardDegradationThresholds,
 )
 
 log = logging.getLogger(__name__)
+
+# Telegram config from environment (mirrors eval_threshold_monitor.py). No
+# parse_mode is set — a stray '<' in a strategy name or reason must never make
+# Telegram 400 and silently drop a money-path kill alert.
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_HTTP_TIMEOUT = 10
+
+
+def _get_db():
+    """Lazy DB accessor so unit tests can patch src.database.connection.get_db
+    (the FakeDB convention) without importing a real engine at module load."""
+    from src.database.connection import get_db
+    return get_db()
+
+
+def send_telegram(message: str, no_telegram: bool = False) -> None:
+    """POST to Telegram with HTTP-code branching (silent-failure prevention).
+
+    Mirrors ``eval_threshold_monitor.send_telegram`` — never trust
+    ``requests.post`` silently; log loudly on non-200. No parse_mode.
+    """
+    if no_telegram:
+        return
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        log.info("telegram_skipped: TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not configured")
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    try:
+        resp = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+            timeout=TELEGRAM_HTTP_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            log.error(
+                "telegram_send_non_200: status=%d body=%s",
+                resp.status_code, resp.text[:300],
+            )
+        else:
+            log.debug("telegram_send_ok")
+    except Exception as exc:
+        log.warning("telegram_send_exception: %s", exc)
+
+
+def should_hard_kill(
+    hard: HardDegradationResult,
+    was_degraded_before: bool,
+    settings,
+) -> bool:
+    """Decide whether a hard-degraded winner should be auto-killed.
+
+    The single, defense-in-depth gate for the money-path kill. Returns False
+    (inert) unless EVERY condition holds:
+
+      1. ``settings.ralph_degradation_auto_disable`` is True — the deliberate
+         arming flag. DEFAULT FALSE, so the whole kill path is a no-op until an
+         operator flips it. This is the primary staged-flag gate.
+      2. The latest re-backtest is hard-degraded (severe + evidence floor met).
+      3. If ``ralph_hard_degradation_require_persistence`` is True (default), the
+         seat ALSO carried the observe-only degradation_flag on the prior eval —
+         so a single anomalous re-backtest can never trigger a kill.
+    """
+    if not getattr(settings, "ralph_degradation_auto_disable", False):
+        return False
+    if not hard.is_hard:
+        return False
+    if getattr(settings, "ralph_hard_degradation_require_persistence", True):
+        return bool(was_degraded_before)
+    return True
+
+
+def _auto_disable_winner(db, winner_id: str, reason: str) -> dict:
+    """Orphan-safe (#83) auto-disable of every live seat for a winner.
+
+    Reuses the shared ``demote_live_strategy()`` SQL function — the SAME
+    lock-protected, open-position-guarded primitive the L3 monitor uses. That
+    function takes advisory lock 1163218053 and REFUSES to disable any seat that
+    holds an OPEN live_positions row (closed_at IS NULL), returning demoted=FALSE
+    and auditing a 'deferred_open_position' event. So a degraded seat with an
+    open position is NEVER silently orphaned here — it is deferred and surfaced
+    for the operator.
+
+    Returns {disabled: [ids], deferred: [(id, reason)], errors: [(id, err)]}.
+    """
+    result = {"winner_id": winner_id, "disabled": [], "deferred": [], "errors": []}
+
+    seats = db.execute(
+        text(
+            """
+            SELECT id FROM live_strategies
+             WHERE winner_id = :wid
+               AND role = 'live'
+               AND is_enabled = TRUE
+            """
+        ),
+        {"wid": winner_id},
+    ).fetchall()
+
+    for seat in seats:
+        sid = seat[0] if not hasattr(seat, "id") else seat.id
+        try:
+            row = db.execute(
+                text(
+                    "SELECT id, demoted, reason FROM demote_live_strategy("
+                    ":id, :ts, :vd, :rs, NULL, NULL, NULL, NULL, NULL, :actor)"
+                ),
+                {
+                    "id": sid,
+                    "ts": "quarantined",
+                    "vd": "hard_degradation",
+                    "rs": reason,
+                    "actor": "winner_reeval",
+                },
+            ).fetchone()
+            db.commit()
+            if row is not None and row[1]:
+                result["disabled"].append(sid)
+                log.warning(
+                    "winner_reeval_auto_kill: seat=%s winner=%s %s",
+                    sid, winner_id, row[2],
+                )
+            else:
+                # demoted=FALSE => #83 open-position defer OR concurrently-non-live.
+                defer_reason = row[2] if row is not None else "no-op (seat not live)"
+                result["deferred"].append((sid, defer_reason))
+                log.warning(
+                    "winner_reeval_auto_kill_deferred: seat=%s winner=%s %s",
+                    sid, winner_id, defer_reason,
+                )
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            result["errors"].append((sid, str(exc)))
+            log.error(
+                "winner_reeval_auto_kill_failed: seat=%s winner=%s err=%s",
+                sid, winner_id, exc,
+            )
+
+    return result
 
 
 async def reeval_winner(winner_id: str, settings=None) -> dict:
@@ -34,7 +180,7 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     """
     settings = settings or get_settings()
 
-    with get_db() as db:
+    with _get_db() as db:
         winner = db.execute(
             text("""
                 SELECT w.id, w.strategy_type_id, w.instrument_id, w.parameters,
@@ -134,12 +280,35 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "apex_score": float(winner.optimization_score or 0),
     }
 
-    # Check degradation
+    # Check degradation (observe-only flag) + hard degradation (kill trigger).
     degradation = check_degradation(original, current)
+    hard = check_hard_degradation(
+        original,
+        current,
+        HardDegradationThresholds(
+            profit_ratio=getattr(settings, "ralph_hard_degradation_profit_ratio", 0.25),
+            sharpe_floor=getattr(settings, "ralph_hard_degradation_sharpe_floor", 0.0),
+            apex_score_ratio=getattr(settings, "ralph_hard_degradation_apex_ratio", 0.5),
+            min_trades=getattr(settings, "ralph_hard_degradation_min_trades", 20),
+        ),
+    )
 
     # Store in winner_performance table
     today = date.today()
-    with get_db() as db:
+    with _get_db() as db:
+        # Prior degradation state (most recent eval BEFORE today) — used for
+        # transition alerts and the kill-path persistence guard.
+        prior = db.execute(
+            text("""
+                SELECT degradation_flag FROM winner_performance
+                WHERE winner_id = :wid AND eval_date < :today
+                ORDER BY eval_date DESC
+                LIMIT 1
+            """),
+            {"wid": winner_id, "today": today},
+        ).fetchone()
+        was_degraded_before = bool(prior[0]) if prior is not None else False
+
         db.execute(
             text("""
                 INSERT INTO winner_performance
@@ -204,17 +373,35 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "winner_id": winner_id,
         "current": current,
         "original": original,
+        "was_degraded_before": was_degraded_before,
         "degradation": {
             "is_degraded": degradation.is_degraded,
             "reasons": degradation.reasons,
             "metrics": degradation.metrics,
         },
+        "hard_degradation": {
+            "is_hard": hard.is_hard,
+            "reasons": hard.reasons,
+            "metrics": hard.metrics,
+        },
     }
 
 
-async def run_daily_reeval() -> dict:
-    """Re-evaluate all live-enabled winners."""
-    with get_db() as db:
+async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
+    """Re-evaluate all live-enabled winners.
+
+    Adds two H10/#836 behaviors on top of the observe-only re-backtest:
+
+      * Telegram on degradation_flag TRANSITIONS (a winner that was not degraded
+        on its prior eval and is now flagged) — degradation is no longer silent.
+      * A gated, orphan-safe AUTO-KILL: when ``ralph_degradation_auto_disable`` is
+        armed (DEFAULT FALSE / inert), every live seat of a hard-degraded winner
+        is disabled via ``demote_live_strategy()`` (which refuses to orphan an
+        open position, #83), with a Telegram alert on every kill and every defer.
+    """
+    settings = settings or get_settings()
+
+    with _get_db() as db:
         winners = db.execute(
             text("""
                 SELECT DISTINCT w.id
@@ -230,24 +417,102 @@ async def run_daily_reeval() -> dict:
 
     results = {}
     degraded = []
+    transitions = []   # newly-degraded this run (was not degraded before)
+    kill_candidates = []
 
     for wid in winner_ids:
-        result = await reeval_winner(wid)
+        result = await reeval_winner(wid, settings=settings)
         results[wid] = result
-        if result.get("degradation", {}).get("is_degraded"):
+        deg = result.get("degradation", {})
+        if deg.get("is_degraded"):
             degraded.append(wid)
+            if not result.get("was_degraded_before"):
+                transitions.append((wid, deg.get("reasons", [])))
+        hard = result.get("hard_degradation", {})
+        if should_hard_kill(
+            HardDegradationResult(
+                is_hard=bool(hard.get("is_hard")),
+                reasons=hard.get("reasons", []),
+                metrics=hard.get("metrics", {}),
+            ),
+            result.get("was_degraded_before", False),
+            settings,
+        ):
+            kill_candidates.append((wid, hard.get("reasons", [])))
+
+    # Telegram on degradation transitions (observe surface — no mutation).
+    for wid, reasons in transitions:
+        send_telegram(
+            "⚠️ Ralph degradation flag SET\n"
+            f"winner={wid}\n"
+            f"reasons: {'; '.join(reasons) if reasons else '(none)'}\n"
+            "(observe-only re-backtest; no seat disabled by this alert)",
+            no_telegram,
+        )
+
+    # Gated, orphan-safe auto-kill. Whole branch is inert unless the operator has
+    # armed ralph_degradation_auto_disable (default FALSE).
+    disabled_total = []
+    deferred_total = []
+    errors_total = []
+    if getattr(settings, "ralph_degradation_auto_disable", False) and kill_candidates:
+        with _get_db() as db:
+            for wid, reasons in kill_candidates:
+                reason = "hard degradation: " + (
+                    "; ".join(reasons) if reasons else "severe re-backtest degradation"
+                )
+                outcome = _auto_disable_winner(db, wid, reason)
+                disabled_total.extend([(wid, s) for s in outcome["disabled"]])
+                deferred_total.extend([(wid, s, r) for (s, r) in outcome["deferred"]])
+                errors_total.extend([(wid, s, e) for (s, e) in outcome["errors"]])
+
+        if disabled_total:
+            send_telegram(
+                "🚨 Ralph AUTO-KILL: live seat(s) DISABLED on hard degradation\n"
+                + "\n".join(f"winner={w} seat={s}" for (w, s) in disabled_total),
+                no_telegram,
+            )
+        if deferred_total:
+            send_telegram(
+                "⚠️ Ralph AUTO-KILL DEFERRED (open position — #83, NOT orphaned)\n"
+                + "\n".join(
+                    f"winner={w} seat={s}: {r}" for (w, s, r) in deferred_total
+                )
+                + "\nSeat still live with an open position — close it, then it "
+                "will be killed on the next run.",
+                no_telegram,
+            )
+        if errors_total:
+            send_telegram(
+                "❌ Ralph AUTO-KILL write FAILURE (seat NOT confirmed disabled)\n"
+                + "\n".join(
+                    f"winner={w} seat={s}: {e}" for (w, s, e) in errors_total
+                ),
+                no_telegram,
+            )
 
     summary = {
         "total": len(winner_ids),
         "evaluated": len(results),
         "degraded": len(degraded),
         "degraded_ids": degraded,
+        "transitions": len(transitions),
+        "auto_disable_armed": bool(
+            getattr(settings, "ralph_degradation_auto_disable", False)
+        ),
+        "kill_candidates": len(kill_candidates),
+        "auto_disabled": len(disabled_total),
+        "auto_deferred_open_position": len(deferred_total),
+        "auto_kill_errors": len(errors_total),
         "timestamp": datetime.utcnow().isoformat(),
     }
 
     log.info(
-        "daily_reeval_complete: total=%d degraded=%d",
-        summary["total"], summary["degraded"],
+        "daily_reeval_complete: total=%d degraded=%d transitions=%d armed=%s "
+        "killed=%d deferred=%d errors=%d",
+        summary["total"], summary["degraded"], summary["transitions"],
+        summary["auto_disable_armed"], summary["auto_disabled"],
+        summary["auto_deferred_open_position"], summary["auto_kill_errors"],
     )
 
     # Issue #838 (H12): close the live->discovery loop. Now that today's
@@ -275,6 +540,11 @@ def main():
 
     parser = argparse.ArgumentParser(description="Ralph V4 Winner Re-Evaluation")
     parser.add_argument("--winner-id", help="Re-evaluate a specific winner")
+    parser.add_argument(
+        "--no-telegram",
+        action="store_true",
+        help="Suppress Telegram alerts (job still evaluates and, if armed, disables).",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO)
@@ -282,7 +552,7 @@ def main():
     if args.winner_id:
         result = asyncio.run(reeval_winner(args.winner_id))
     else:
-        result = asyncio.run(run_daily_reeval())
+        result = asyncio.run(run_daily_reeval(no_telegram=args.no_telegram))
 
     print(result)
 
