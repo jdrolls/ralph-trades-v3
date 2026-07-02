@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Executor-level regression for #832 (H1): a degraded CrossTrade /positions
+read must NOT be treated as "confirmed flat".
+
+Two money-path consumers used to fail OPEN on a silently-degraded /positions
+body (204 / empty / {success:false} normalized to [] by client.get_positions):
+
+  1. _check_fills_crosstrade exit-detection: position-absence booked a
+     *computed* bracket exit and zeroed current_position while the broker still
+     held the position — double-exposure until the 300s reconcile, and the seat
+     freed to re-enter at double size.
+  2. _flatten_with_verify: a silent [] read counted as "verified flat", so a
+     flatten that never happened reported success.
+
+Fix: every consumer whose [] means "confirmed flat" now passes
+raise_on_degraded=True (a degraded body RAISES instead of reading flat), and the
+exit-detection path additionally requires a two-read confirmation (mirroring the
+reconcile path) before booking any bracket exit. A genuinely-flat (valid empty)
+read must still work.
+
+These bind the real StrategyExecutor methods to a minimal harness (the pattern
+used by test_flatten_recovery.py) so the production code path is exercised
+without IBKR / Tradovate / Postgres. Imports httpx via the crosstrade client ->
+run on the real engine venv.
+
+Run:  python3 -m pytest engine/tests/test_832_degraded_positions_fail_closed.py
+"""
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import MagicMock
+
+import pytest
+
+from src.crosstrade.client import CrossTradeAPIError
+from src.crosstrade.trading import PositionInfo
+from src.live import executor as ex_mod
+from src.live.executor import _EXIT_KIND_BRACKET
+
+_DEGRADED = "DEGRADED"
+
+
+class _ScriptedCT:
+    """CrossTrade trader stub honoring the real raise_on_degraded contract.
+
+    outcomes is a per-call script: a list[PositionInfo] is returned as-is; the
+    sentinel _DEGRADED reproduces a malformed body — it RAISES CrossTradeAPIError
+    when the caller passed raise_on_degraded=True (money-path callers), else
+    normalizes to [] (legacy default).
+    """
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls: list[bool] = []
+        self.flatten_calls: list[tuple[str, str]] = []
+
+    async def get_positions(self, account=None, raise_on_degraded=False):
+        self.calls.append(raise_on_degraded)
+        out = self.outcomes.pop(0) if self.outcomes else []
+        if out == _DEGRADED:
+            if raise_on_degraded:
+                raise CrossTradeAPIError("malformed /positions response (test)")
+            return []
+        return out
+
+    async def flatten_position(self, account, instrument):
+        self.flatten_calls.append((account, instrument))
+        return None
+
+
+def _pos(account="SimCT-Apex-1", instrument="MES SEP26", net_pos=2):
+    return PositionInfo(
+        account_name=account, instrument=instrument, net_pos=net_pos,
+        avg_price=100.0, unrealized_pnl=0.0,
+    )
+
+
+class _Strategy:
+    def __init__(self, *, strategy_id=56, position=2, account="SimCT-Apex-1",
+                 instrument="MES.v.0"):
+        self.id = strategy_id
+        self.current_position = position
+        self.broker_account_name = account
+        self.live_instrument_id = instrument
+        self.instrument_id = instrument
+        self.session = None
+        self.follower_accounts = None
+
+
+class _ExitHarness:
+    """Surface for StrategyExecutor._check_fills_crosstrade exit-detection loop."""
+
+    def __init__(self, ct_trader, strategy):
+        self.ct_trader = ct_trader
+        self.strategies = [strategy]
+        self._pending_orders = []
+        self._flatten_pending = set()
+        self.md_feed = MagicMock()
+        empty_bars = MagicMock()
+        empty_bars.empty = True
+        self.md_feed.get_bars.return_value = empty_bars
+        self.close_position_calls: list = []
+        self.save_state_calls: list = []
+
+    def _compute_bracket_exit_price(self, strategy, ibkr_close):
+        return (100.0, "test_bracket")  # positive so the booking path is exercised
+
+    def _close_position(self, strategy, exit_price, exit_kind):
+        self.close_position_calls.append((strategy.id, exit_price, exit_kind))
+
+    def _save_strategy_state(self, strategy):
+        self.save_state_calls.append(strategy.id)
+
+    async def _update_position_prices(self):
+        return None
+
+
+def _bind(method, harness):
+    return method.__get__(harness, type(harness))
+
+
+def _run_exit_check(harness, monkeypatch):
+    # Zero the confirmation sleep so the two-read protocol runs instantly.
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    check = _bind(ex_mod.StrategyExecutor._check_fills_crosstrade, harness)
+    asyncio.run(check())
+
+
+# ---------------------------------------------------------------------------
+# Exit-detection: the phantom-exit bug
+# ---------------------------------------------------------------------------
+
+
+def test_genuine_flat_still_books_exit(monkeypatch):
+    """Two confirming empty reads (real TP/SL fill) → exit booked as before."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], []])  # first read flat, confirm read flat
+    harness = _ExitHarness(ct, strategy)
+    _run_exit_check(harness, monkeypatch)
+
+    assert len(harness.close_position_calls) == 1, "genuine flat must still book the exit"
+    assert harness.close_position_calls[0][2] == _EXIT_KIND_BRACKET
+    assert strategy.current_position == 0
+    # Both reads must have been strict (fail-closed on degraded).
+    assert ct.calls == [True, True]
+
+
+def test_degraded_first_read_books_no_phantom_exit(monkeypatch):
+    """A degraded first read raises → position preserved, NO synthetic exit."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([_DEGRADED])
+    harness = _ExitHarness(ct, strategy)
+    _run_exit_check(harness, monkeypatch)
+
+    assert harness.close_position_calls == [], "degraded read must NOT book a phantom exit"
+    assert strategy.current_position == 2, "position must be preserved on a degraded read"
+
+
+def test_degraded_confirm_read_preserves_position(monkeypatch):
+    """First read flat but confirm read degraded → do NOT book; preserve."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], _DEGRADED])
+    harness = _ExitHarness(ct, strategy)
+    _run_exit_check(harness, monkeypatch)
+
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 2
+
+
+def test_flat_then_reappears_on_confirm_is_retracted(monkeypatch):
+    """CT-lag: first read flat, confirm shows the position → exit retracted."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], [_pos()]])
+    harness = _ExitHarness(ct, strategy)
+    _run_exit_check(harness, monkeypatch)
+
+    assert harness.close_position_calls == [], "a reappearing position must not book an exit"
+    assert strategy.current_position == 2
+
+
+def test_position_still_open_first_read_no_exit(monkeypatch):
+    """Baseline: broker still shows the position → no exit, no second read."""
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[_pos()]])
+    harness = _ExitHarness(ct, strategy)
+    _run_exit_check(harness, monkeypatch)
+
+    assert harness.close_position_calls == []
+    assert strategy.current_position == 2
+    assert ct.calls == [True], "still-open first read should not trigger a confirm read"
+
+
+# ---------------------------------------------------------------------------
+# Flatten-verify: the false-success bug
+# ---------------------------------------------------------------------------
+
+
+class _FlattenHarness:
+    def __init__(self, ct_trader):
+        self.ct_trader = ct_trader
+
+
+def _run_flatten_verify(ct, monkeypatch, tmp_path):
+    monkeypatch.setenv("RALPH_FLATTEN_RETRY_LOG", str(tmp_path / "flatten_retry.log"))
+    import src.live._flatten_recovery as fr
+    fr._RETRY_LOGGER = None
+    harness = _FlattenHarness(ct)
+    strategy = _Strategy(position=2)
+    method = _bind(ex_mod.StrategyExecutor._flatten_with_verify, harness)
+    return asyncio.run(method(strategy, "MES.v.0", retries=1, sleep_s=0))
+
+
+def test_flatten_verify_genuine_flat_reports_success(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[]])  # valid empty → confirmed flat
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is True
+    assert ct.calls == [True], "flatten-verify read must be strict"
+
+
+def test_flatten_verify_degraded_read_is_not_success(monkeypatch, tmp_path):
+    """A degraded read must NOT report a flatten that never happened as success."""
+    ct = _ScriptedCT([_DEGRADED])
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False, (
+        "degraded /positions must count as a verify FAILURE, not verified-flat"
+    )
+
+
+def test_flatten_verify_still_open_reports_failure(monkeypatch, tmp_path):
+    ct = _ScriptedCT([[_pos()]])
+    assert _run_flatten_verify(ct, monkeypatch, tmp_path) is False
+
+
+# ---------------------------------------------------------------------------
+# Reconcile first read: degraded body must preserve the position
+# ---------------------------------------------------------------------------
+
+
+class _ReconcileHarness:
+    def __init__(self, ct_trader, strategy):
+        self.ct_trader = ct_trader
+        self.broker = "crosstrade"
+        self.strategies = [strategy]
+        self._last_mismatch_alert_sent = {}
+        self.md_feed = MagicMock()
+        empty_bars = MagicMock()
+        empty_bars.empty = True
+        self.md_feed.get_bars.return_value = empty_bars
+        self.close_position_calls: list = []
+
+    def _had_recent_broker_fill(self, account, base_symbol, db_pos):
+        return False
+
+    async def _notify_reconcile_mismatch(self, *a, **k):
+        return None
+
+    def _close_position(self, strategy, exit_price, exit_kind):
+        self.close_position_calls.append((strategy.id, exit_kind))
+
+    def _save_strategy_state(self, strategy):
+        return None
+
+    async def _check_follower_divergence(self):
+        return None
+
+
+def test_reconcile_degraded_read_preserves_position(monkeypatch):
+    """db_pos!=0 and the reconcile read is degraded → warn+continue, no close."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([_DEGRADED])
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert harness.close_position_calls == [], "degraded reconcile read must not close the position"
+    assert strategy.current_position == 2
+    assert ct.calls[0] is True, "reconcile first read must be strict"
+
+
+def test_reconcile_degraded_confirm_read_preserves_position(monkeypatch):
+    """First read flat but the CONFIRM read is degraded → the two-read protocol
+    must NOT book a phantom close; position preserved (the second raise_on_degraded
+    this PR adds)."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], _DEGRADED])  # first read flat, confirm read degraded
+    harness = _ReconcileHarness(ct, strategy)
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert harness.close_position_calls == [], "degraded confirm read must not close the position"
+    assert strategy.current_position == 2
+    assert ct.calls == [True, True], "both reconcile reads must be strict"
+
+
+def test_reconcile_two_confirmed_flat_reads_close_position(monkeypatch):
+    """Positive path: db_pos!=0 and BOTH reads confirm flat → the DB position is
+    closed (the genuine-flat reconcile still works after the hardening)."""
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    strategy = _Strategy(position=2)
+    ct = _ScriptedCT([[], []])  # first read flat, confirm read flat
+    harness = _ReconcileHarness(ct, strategy)
+    # give a bar so exit_price > 0 and _close_position fires
+    bars = MagicMock()
+    bars.empty = False
+    bars.iloc.__getitem__.return_value = {"Close": 100.0}
+    harness.md_feed.get_bars.return_value = bars
+    method = _bind(ex_mod.StrategyExecutor._reconcile_positions, harness)
+    asyncio.run(method())
+
+    assert len(harness.close_position_calls) == 1, "two confirmed-flat reads must close the DB position"
+    assert strategy.current_position == 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(pytest.main([__file__, "-q"]))

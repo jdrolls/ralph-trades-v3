@@ -5272,8 +5272,15 @@ class StrategyExecutor:
                 )
             await asyncio.sleep(sleep_s)
             try:
+                # #832 (H1): a silently-degraded /positions body (204/empty/
+                # {success:false}) must NOT read as "verified flat". With
+                # raise_on_degraded it raises instead of normalizing to [],
+                # so the except-below treats it as a verify FAILURE (retry /
+                # return False) rather than reporting a flatten that never
+                # happened as success. Fail-closed.
                 ct_positions = await self.ct_trader.get_positions(
                     strategy.broker_account_name,
+                    raise_on_degraded=True,
                 )
                 still_open = any(
                     p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
@@ -8571,7 +8578,14 @@ class StrategyExecutor:
             base_symbol = instrument.replace(".v.0", "")
 
             try:
-                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+                # #832 (H1): raise_on_degraded so a malformed/empty /positions
+                # body raises instead of masquerading as "no position" (= flat).
+                # A degraded read must NEVER book a phantom exit while the broker
+                # still holds the position with live TP/SL — leave it for the
+                # next tick / the 300s reconcile backstop. Fail-closed.
+                ct_positions = await self.ct_trader.get_positions(
+                    strategy.broker_account_name, raise_on_degraded=True,
+                )
             except Exception:
                 continue
 
@@ -8584,7 +8598,42 @@ class StrategyExecutor:
                     break
 
             if not still_open:
-                # Position gone — TP or SL hit.
+                # Position appears gone — TP or SL hit. #832 (H1): a SINGLE
+                # /positions read showing flat is not enough to book a bracket
+                # exit. A transient (well-formed) empty or lagged body would
+                # zero a still-held position and free the seat to re-enter at
+                # double size. Confirm with a SECOND read (the same two-read
+                # protocol the reconcile path uses at :9608) before booking. If
+                # the confirm read shows the position — or is degraded/raises —
+                # preserve the position and let a later tick / the 300s
+                # reconcile resolve it. Fail-closed.
+                await asyncio.sleep(0.5)
+                try:
+                    ct_confirm = await self.ct_trader.get_positions(
+                        strategy.broker_account_name, raise_on_degraded=True,
+                    )
+                except Exception as _e:
+                    log.warning(
+                        "ct_exit_confirm_degraded: strategy_id=%d error=%s "
+                        "— preserving position, not booking exit",
+                        strategy.id, str(_e),
+                    )
+                    continue
+                confirm_open = False
+                for pos in ct_confirm:
+                    pos_instrument = pos.instrument.replace(" ", "").split(" ")[0]
+                    if pos_instrument.startswith(base_symbol) or base_symbol.startswith(pos_instrument):
+                        confirm_open = True
+                        break
+                if confirm_open:
+                    log.info(
+                        "ct_exit_flat_retracted: strategy_id=%d — position "
+                        "reappeared on confirm read (CT lag), exit not booked",
+                        strategy.id,
+                    )
+                    continue
+
+                # Both reads confirmed flat — TP or SL hit.
                 # V4.1.2: Compute exit price from known bracket levels instead of
                 # using IBKR bar close (which can be 2-15 ticks off).
                 bars = self.md_feed.get_bars(strategy.instrument_id, limit=1)
@@ -9544,7 +9593,13 @@ class StrategyExecutor:
             base_symbol = instrument.replace(".v.0", "")
 
             try:
-                ct_positions = await self.ct_trader.get_positions(strategy.broker_account_name)
+                # #832 (H1): raise_on_degraded so a malformed/empty body raises
+                # (→ warn + continue, position preserved) rather than reading as
+                # flat and driving the db_pos!=0 / nt_pos==0 phantom-close branch
+                # below on a degraded read. Fail-closed.
+                ct_positions = await self.ct_trader.get_positions(
+                    strategy.broker_account_name, raise_on_degraded=True,
+                )
             except Exception as e:
                 log.warning("reconcile_error: strategy_id=%d error=%s", strategy.id, str(e))
                 continue
@@ -9617,7 +9672,13 @@ class StrategyExecutor:
                 )
                 await asyncio.sleep(0.5)
                 try:
-                    ct_reconfirm = await self.ct_trader.get_positions(strategy.broker_account_name)
+                    # #832 (H1): degraded confirm read must preserve the position,
+                    # not fall through to the phantom close. raise_on_degraded so
+                    # a malformed body hits the except (position preserved) rather
+                    # than normalizing to [] and confirming a false flat.
+                    ct_reconfirm = await self.ct_trader.get_positions(
+                        strategy.broker_account_name, raise_on_degraded=True,
+                    )
                 except Exception as _e:
                     log.warning(
                         "reconcile_confirm_failed: strategy_id=%d error=%s — preserving position",
