@@ -86,11 +86,13 @@ def test_derive_archetype_key_same_axes_same_key_and_band_changes_key():
 
 
 def test_pool_archetype_evidence_clears_floor_verified_and_regimes_max_not_sum():
-    pooled = av.pool_archetype_evidence(_contributors(matched_each=7, t1_each=7, regimes_each=1, count=3))
+    # regimes pool by MAX not SUM: 3 contributors each covering 2 regimes -> pooled 2 (not 6),
+    # which also clears the #835-restored floor of 2 (ARCHETYPE_MIN_REGIMES mirrors execution_verify).
+    pooled = av.pool_archetype_evidence(_contributors(matched_each=7, t1_each=7, regimes_each=2, count=3))
     assert pooled["status"] == "archetype_verified", pooled["reason"]
     assert pooled["pooled_matched"] == 21
     assert pooled["distinct_seats"] == 3
-    assert pooled["pooled_regimes"] == 1
+    assert pooled["pooled_regimes"] == 2   # max(2,2,2)=2, NOT sum 6
     assert pooled["verified_seats"] == 3
 
 
@@ -129,7 +131,8 @@ def test_pool_archetype_evidence_fewer_than_three_verified_unverified():
 def test_pool_archetype_evidence_low_t1_rate_still_verified_when_three_verified():
     # #736 demotion proof: a low pooled_t1_rate (~0.5) no longer blocks verification
     # once 3 contributors are execution_verified; t1_rate is recorded as a diagnostic only.
-    pooled = av.pool_archetype_evidence(_contributors(matched_each=10, t1_each=5, t0_each=0, count=3))
+    pooled = av.pool_archetype_evidence(
+        _contributors(matched_each=10, t1_each=5, t0_each=0, regimes_each=2, count=3))
     assert pooled["status"] == "archetype_verified", pooled["reason"]
     assert pooled["pooled_t1_rate"] == 0.5
     assert pooled["verified_seats"] == 3
@@ -154,7 +157,8 @@ def test_decide_inheritance_gold_no_longer_blocks():
 
 
 def test_decide_inheritance_gold_matches_non_gold_verdict():
-    pooled = av.pool_archetype_evidence(_contributors(matched_each=7, t1_each=7, t0_each=0, count=3))
+    pooled = av.pool_archetype_evidence(
+        _contributors(matched_each=7, t1_each=7, t0_each=0, regimes_each=2, count=3))
     assert pooled["status"] == "archetype_verified"
     seat = _seat(matched=5, t0=0, t1=5)
     gold_status, gold_reason = av.decide_inheritance(seat, pooled["status"], True)

@@ -29,7 +29,7 @@ import sys, os, argparse, json, html
 # Used only to derive the human "N more trades / K more regimes" hint; the authoritative
 # blocker for sessions/coverage is the persisted live_strategies.fail_reason the scorer wrote.
 DEFAULT_MIN_MATCHED = 20
-DEFAULT_MIN_REGIMES = 1
+DEFAULT_MIN_REGIMES = 2   # keep in sync with execution_verify.DEFAULT_MIN_REGIMES (restored 1->2, #835)
 
 # Status -> funnel bucket.
 _VERIFIED = "verified"
