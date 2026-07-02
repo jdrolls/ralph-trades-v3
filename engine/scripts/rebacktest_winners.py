@@ -32,55 +32,29 @@ from database.models import Run, Winner
 from backtest.vectorized import VectorizedBacktester
 from core.apex import ApexPhaseSimulator
 from data.loader import DataLoader
+from strategies import get_strategy
 
 log = structlog.get_logger()
 
 
 def get_strategy_module(strategy_type_id: str):
-    """Import and return the strategy module."""
+    """Resolve a strategy instance via the canonical registry.
+
+    Delegates to ``strategies.get_strategy`` (STRATEGY_REGISTRY) — the exact same
+    loader the discovery engine uses (``src/main.py``) — so this re-validation
+    tool always stays in sync with the live strategy set. Previously this was a
+    hand-rolled if/elif chain that drifted out of sync (issue #855): it imported
+    the non-existent ``TrendStrategy`` and had no case for ``micro_scalp`` (and
+    other newer types), causing every winner to fail re-backtest.
+
+    Returns the strategy instance, or ``None`` if the type is unknown (mirrors the
+    previous contract so downstream ``strategy_not_found`` handling is unchanged).
+    """
     try:
-        if strategy_type_id == "mr":
-            from strategies.mr import MeanReversionStrategy
-
-            return MeanReversionStrategy()
-        elif strategy_type_id == "trend":
-            from strategies.trend import TrendStrategy
-
-            return TrendStrategy()
-        elif strategy_type_id == "orb":
-            from strategies.orb import ORBStrategy
-
-            return ORBStrategy()
-        elif strategy_type_id == "donchian":
-            from strategies.donchian import DonchianStrategy
-
-            return DonchianStrategy()
-        elif strategy_type_id == "keltner":
-            from strategies.keltner import KeltnerStrategy
-
-            return KeltnerStrategy()
-        elif strategy_type_id == "bb_squeeze":
-            from strategies.bb_squeeze import BBSqueezeStrategy
-
-            return BBSqueezeStrategy()
-        elif strategy_type_id == "stoch_pop":
-            from strategies.stoch_pop import StochasticPopStrategy
-
-            return StochasticPopStrategy()
-        elif strategy_type_id == "session_mom":
-            from strategies.session_mom import SessionMomentumStrategy
-
-            return SessionMomentumStrategy()
-        elif strategy_type_id == "va":
-            from strategies.va import ValueAreaStrategy
-
-            return ValueAreaStrategy()
-        else:
-            log.warning("unknown_strategy_type", strategy_type_id=strategy_type_id)
-            return None
-    except ImportError as e:
+        return get_strategy(strategy_type_id)
+    except ValueError as e:
         log.warning(
-            "strategy_import_failed", strategy_type_id=strategy_type_id, error=str(e)
+            "unknown_strategy_type", strategy_type_id=strategy_type_id, error=str(e)
         )
         return None
 
