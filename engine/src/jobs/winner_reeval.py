@@ -167,6 +167,172 @@ def _auto_disable_winner(db, winner_id: str, reason: str) -> dict:
     return result
 
 
+def _instrument_config_for(symbol: str):
+    """Backtester config for a symbol, sourced from the SAME table the discovery
+    engine and scripts/refresh_winner_scores.py use (ApexPhaseSimulator.INSTRUMENT_CONFIG).
+
+    Returns None when the symbol has no config — callers must treat that as a
+    real error, not a fabricated default, so a mis-typed instrument never silently
+    backtests with ES economics. Mirrors refresh_winner_scores.get_instrument_config.
+    """
+    from src.core.apex import ApexPhaseSimulator
+
+    base = symbol.split(".")[0]
+    cfg = ApexPhaseSimulator.INSTRUMENT_CONFIG.get(base, {})
+    if not cfg:
+        return None
+    try:
+        from src.config import SLIPPAGE_TIERS
+
+        eta = SLIPPAGE_TIERS.get("standard", 0.1)
+    except Exception:
+        eta = 0.1
+    return {
+        "tick_size": cfg["tick_value"] / cfg["point_value"],
+        "point_value": cfg["point_value"],
+        "fee": cfg["fee"],
+        "slippage_eta": eta,
+    }
+
+
+def run_reeval_backtest(
+    strategy_type_id,
+    instrument_id,
+    params,
+    base_timeframe,
+    contract_size,
+    loader=None,
+):
+    """Re-backtest a winner on current data + evaluate Apex phases.
+
+    The compute core of the nightly re-eval, kept DB-free and dependency-injectable
+    (``loader``) so it is unit-testable with fakes. Mirrors the proven path in
+    ``scripts/refresh_winner_scores.run_backtest_on_window`` (data load +
+    ``VectorizedBacktester``), ``src/main.py`` metric formulas, and
+    ``src.core.apex.evaluate_strategy_for_apex`` for phase pass rates.
+
+    Returns a ``current``-metrics dict on success, or ``{"error": <str>}`` on any
+    load/config/backtest failure (the caller records the error; it never raises so
+    one bad winner cannot zero the run). An empty trade set is a real, non-error
+    outcome and returns zeroed metrics.
+    """
+    import numpy as np
+
+    from src.strategies import STRATEGY_REGISTRY
+    from src.data.loader import DataLoader
+    from src.backtest.vectorized import VectorizedBacktester
+    from src.core.apex import evaluate_strategy_for_apex
+
+    strategy = STRATEGY_REGISTRY.get(strategy_type_id)
+    if not strategy:
+        return {"error": f"Strategy {strategy_type_id} not registered"}
+
+    symbol = str(instrument_id).split(".")[0]
+    inst_config = _instrument_config_for(symbol)
+    if inst_config is None:
+        return {"error": f"No instrument config for {symbol}"}
+
+    loader = loader or DataLoader()
+    params = dict(params or {})
+    params.pop("contract_size", None)
+    base_tf = base_timeframe or params.get("base_timeframe", "1m")
+
+    is_mtf = (
+        hasattr(strategy, "required_timeframes")
+        and len(strategy.required_timeframes) > 1
+    )
+    try:
+        if is_mtf or base_tf != "1m":
+            tfs = list(
+                set(
+                    (list(strategy.required_timeframes) if is_mtf else [base_tf])
+                    + ["1m"]
+                )
+            )
+            data = loader.get_multi_timeframe_data(symbol, tfs)
+            df_1m = data.get("1m") if isinstance(data, dict) else data
+        else:
+            df_1m = loader.get_data(symbol)
+            data = df_1m
+    except Exception as e:
+        return {"error": f"Data load failed: {e}"}
+
+    if df_1m is None or (hasattr(df_1m, "empty") and df_1m.empty):
+        return {"error": "No data available"}
+
+    try:
+        signals = strategy.generate_signals(data, params)
+    except Exception as e:
+        return {"error": f"Signal generation failed: {e}"}
+
+    # Reindex signals onto the 1m frame if the strategy returned a different length
+    # (mirrors main.py / refresh_winner_scores V5.1.4).
+    if hasattr(signals, "reindex") and len(signals) != len(df_1m):
+        signals = signals.reindex(df_1m.index, fill_value=False)
+
+    tp_ticks = int(params.get("tp_ticks", 40))
+    sl_ticks = int(params.get("sl_ticks", 20))
+    try:
+        bt = VectorizedBacktester(inst_config)
+        trades_df = bt.run(df_1m, signals, tp_ticks=tp_ticks, sl_ticks=sl_ticks)
+    except Exception as e:
+        return {"error": f"Backtest failed: {e}"}
+
+    if trades_df is None or trades_df.empty:
+        # No trades on current data is a legitimate outcome, not a failure.
+        return {
+            "net_profit": 0.0,
+            "sharpe_ratio": 0.0,
+            "max_drawdown": 0.0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "total_trades": 0,
+            "apex_score": 0.0,
+            "p1_pass_rate": 0.0,
+            "p2_pass_rate": 0.0,
+            "p3_pass_rate": 0.0,
+        }
+
+    # Raw metrics — same formulas as src/main.py:791-825 (the discovery engine).
+    profit = trades_df["Profit"]
+    net_profit = float(profit.sum())
+    win_rate = float((profit > 0).mean())
+    std = float(profit.std())
+    sharpe = float((profit.mean() / std) * np.sqrt(252 * 23)) if std != 0 else 0.0
+    cum = profit.cumsum()
+    max_drawdown = float(abs((cum - cum.cummax()).min()))
+    wins_sum = float(profit[profit > 0].sum())
+    losses_sum = float(abs(profit[profit < 0].sum()))
+    profit_factor = float(wins_sum / losses_sum) if losses_sum > 0 else 10.0
+    total_trades = int(len(trades_df))
+
+    # Apex phase pass rates. evaluate_strategy_for_apex needs CloseTime/Profit/MAE
+    # columns — all emitted by VectorizedBacktester.run. A failure here degrades to
+    # zeroed apex metrics (observe-only), never an error for the whole re-eval.
+    try:
+        apex = evaluate_strategy_for_apex(
+            trades_df, str(instrument_id), float(contract_size or 1.0)
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "reeval_apex_eval_failed: instrument=%s err=%s", instrument_id, e
+        )
+        apex = {}
+
+    return {
+        "net_profit": net_profit,
+        "sharpe_ratio": sharpe,
+        "max_drawdown": max_drawdown,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "total_trades": total_trades,
+        "apex_score": float(apex.get("potential_score", 0.0) or 0.0),
+        "p1_pass_rate": float((apex.get("phase1") or {}).get("pr90", 0.0) or 0.0),
+        "p2_pass_rate": float((apex.get("phase2") or {}).get("pr90", 0.0) or 0.0),
+        "p3_pass_rate": float((apex.get("phase3") or {}).get("pr365", 0.0) or 0.0),
+    }
+
+
 async def reeval_winner(winner_id: str, settings=None) -> dict:
     """Re-evaluate a single winner with latest data.
 
@@ -199,77 +365,18 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
     if not winner:
         return {"error": f"Winner {winner_id} not found"}
 
-    # Re-run backtest with current data
-    from src.strategies import STRATEGY_REGISTRY
-    from src.data.loader import DataLoader
-
-    strategy = STRATEGY_REGISTRY.get(winner.strategy_type_id)
-    if not strategy:
-        return {"error": f"Strategy {winner.strategy_type_id} not registered"}
-
-    loader = DataLoader()
-    timeframe = winner.base_timeframe or "1m"
-
-    try:
-        if hasattr(strategy, "required_timeframes") and len(
-            strategy.required_timeframes
-        ) > 1:
-            data = loader.load_multi_timeframe(
-                winner.instrument_id, strategy.required_timeframes
-            )
-        else:
-            data = loader.load(winner.instrument_id, timeframe)
-    except Exception as e:
-        return {"error": f"Data load failed: {e}"}
-
-    if data is None or (hasattr(data, "empty") and data.empty):
-        return {"error": "No data available"}
-
-    # Generate signals
-    params = winner.parameters or {}
-    try:
-        signals = strategy.generate_signals(data, params)
-    except Exception as e:
-        return {"error": f"Signal generation failed: {e}"}
-
-    # Run backtest
-    from src.backtest.vectorized import run_backtest
-
-    try:
-        bt_result = run_backtest(
-            data if not isinstance(data, dict) else data.get(timeframe, data),
-            signals,
-            params,
-            winner.instrument_id,
-            contract_size=winner.contract_size or 1.0,
-        )
-    except Exception as e:
-        return {"error": f"Backtest failed: {e}"}
-
-    # Run Apex simulation
-    from src.core.apex import run_apex_simulation
-
-    try:
-        apex_result = run_apex_simulation(
-            bt_result.get("trades", []),
-            winner.instrument_id,
-        )
-    except Exception as e:
-        apex_result = {}
-
-    # Compute current metrics
-    current = {
-        "net_profit": bt_result.get("net_profit", 0),
-        "sharpe_ratio": bt_result.get("sharpe_ratio", 0),
-        "max_drawdown": bt_result.get("max_drawdown", 0),
-        "win_rate": bt_result.get("win_rate", 0),
-        "profit_factor": bt_result.get("profit_factor", 0),
-        "total_trades": bt_result.get("total_trades", 0),
-        "apex_score": apex_result.get("optimization_score", 0),
-        "p1_pass_rate": apex_result.get("phase1_pr90", 0),
-        "p2_pass_rate": apex_result.get("phase2_pr90", 0),
-        "p3_pass_rate": apex_result.get("phase3_pr365", 0),
-    }
+    # Re-backtest on current data + evaluate Apex phases (real entry points —
+    # #865). run_reeval_backtest returns {"error": ...} on any failure and never
+    # raises, so a single bad winner cannot sink the nightly run.
+    current = run_reeval_backtest(
+        winner.strategy_type_id,
+        winner.instrument_id,
+        winner.parameters or {},
+        winner.base_timeframe,
+        winner.contract_size,
+    )
+    if "error" in current:
+        return {"error": current["error"]}
 
     # Original metrics
     original = {
@@ -419,10 +526,27 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     degraded = []
     transitions = []   # newly-degraded this run (was not degraded before)
     kill_candidates = []
+    eval_errors = []   # winners that produced NO winner_performance row this run
 
     for wid in winner_ids:
-        result = await reeval_winner(wid, settings=settings)
+        # Per-winner isolation: a raise here (or an {"error": ...} return) must not
+        # zero the whole run — #865, where every winner silently returned a
+        # swallowed compute error and the job still reported errors=0.
+        try:
+            result = await reeval_winner(wid, settings=settings)
+        except Exception as exc:  # noqa: BLE001
+            result = {"error": f"reeval raised: {exc}"}
+            log.error("winner_reeval_raised: winner=%s err=%s", wid, exc)
         results[wid] = result
+
+        # An error result means winner_performance got NOTHING for this winner.
+        # Surface it loudly and count it so a systemic dead-API / data outage can
+        # never again masquerade as a healthy 'errors=0' run.
+        if "error" in result:
+            eval_errors.append((wid, result["error"]))
+            log.error("winner_reeval_no_write: winner=%s error=%s", wid, result["error"])
+            continue
+
         deg = result.get("degradation", {})
         if deg.get("is_degraded"):
             degraded.append(wid)
@@ -439,6 +563,23 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             settings,
         ):
             kill_candidates.append((wid, hard.get("reasons", [])))
+
+    # A run where EVERY winner errored is the #865 signature — alert on it so the
+    # dead-pipeline state is never silent again.
+    if winner_ids and len(eval_errors) == len(winner_ids):
+        log.error(
+            "winner_reeval_ALL_FAILED: %d/%d winners produced no winner_performance "
+            "row — nightly degradation pipeline wrote NOTHING", len(eval_errors),
+            len(winner_ids),
+        )
+        send_telegram(
+            "🚨 Ralph winner_reeval: ALL "
+            f"{len(winner_ids)} winners failed to re-evaluate — "
+            "winner_performance wrote 0 rows this run. Degradation detection is "
+            "DEAD until fixed.\n"
+            f"first error: {eval_errors[0][1][:200]}",
+            no_telegram,
+        )
 
     # Telegram on degradation transitions (observe surface — no mutation).
     for wid, reasons in transitions:
@@ -493,7 +634,11 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
 
     summary = {
         "total": len(winner_ids),
-        "evaluated": len(results),
+        # evaluated = winners that actually wrote a winner_performance row (NOT
+        # len(results), which counts errored winners too — the #865 masking).
+        "evaluated": len(winner_ids) - len(eval_errors),
+        "eval_errors": len(eval_errors),
+        "eval_error_ids": [w for (w, _e) in eval_errors],
         "degraded": len(degraded),
         "degraded_ids": degraded,
         "transitions": len(transitions),
@@ -508,9 +653,10 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     }
 
     log.info(
-        "daily_reeval_complete: total=%d degraded=%d transitions=%d armed=%s "
-        "killed=%d deferred=%d errors=%d",
-        summary["total"], summary["degraded"], summary["transitions"],
+        "daily_reeval_complete: total=%d evaluated=%d eval_errors=%d degraded=%d "
+        "transitions=%d armed=%s killed=%d deferred=%d errors=%d",
+        summary["total"], summary["evaluated"], summary["eval_errors"],
+        summary["degraded"], summary["transitions"],
         summary["auto_disable_armed"], summary["auto_disabled"],
         summary["auto_deferred_open_position"], summary["auto_kill_errors"],
     )
