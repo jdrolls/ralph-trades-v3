@@ -33,6 +33,104 @@ from src.core.firm_configs import (
     score_winner_for_firm,
     get_firm_config,
 )
+# Issue #862 (audit epic #826, C1): the funded/PA candidate ranking source is
+# winner_firm_scores, which THIS job (and its sibling nightly writer
+# scripts/firm_score_worker.py) populates. Both historically ranked candidates by
+# the STORED winners.apex_potential_score — a score frozen at discovery that, for
+# pre-#827 winners, is look-ahead-INFLATED. The causal re-backtest already lands
+# honest metrics in winners.fresh_* (weekly via scripts/refresh_winner_scores.py);
+# both producers now RANK and GATE on those honest columns via the SHARED
+# fails_honest_floor predicate so neither can resurrect a loser the other demotes.
+# The canonical columns (apex_potential_score / profit_factor / sharpe_ratio) are
+# NOT touched — they stay as the historical discovery baseline.
+from src.core.honest_floor import (
+    fails_honest_floor,
+    DEFAULT_MIN_FRESH_PF,
+    DEFAULT_MIN_FRESH_SCORE,
+)
+
+
+def _demote_stale_losers(db, firms_to_score, args) -> int:
+    """Remove winner_firm_scores rows for winners that now FAIL the honest floor.
+
+    The selection gate above only stops WRITING new rows for losing winners; a
+    winner scored before its fresh re-backtest turned losing would keep a stale
+    winner_firm_scores row and stay a funded candidate (the "producer stops but the
+    consumer's state persists" trap). This sweep enforces the honest exclusion on
+    the EXISTING candidate set too.
+
+    Scope: the processed firms and the run's selection scope (--winner-id / --live /
+    batch) — but ALL account_sizes, because fresh_profit_factor is a property of the
+    strategy's own backtest, so a net-loser is a loser at every account size; its
+    rows are removed at 50K, 100K, etc. together (Forge MED-2, #862).
+
+    Uses the SAME ``fails_honest_floor`` predicate as selection, so the two agree by
+    construction. ``winner_firm_scores`` is a regenerable derived cache (a passing
+    winner is re-scored on the next run), so a scoped DELETE is reversible, not a
+    ledger mutation. Honors ``--dry-run`` (reports, deletes nothing). Returns the
+    number of rows deleted (0 in dry-run).
+    """
+    from sqlalchemy import bindparam
+
+    # The sweep's blast radius MATCHES the run's selection scope, so a narrow run
+    # never demotes out-of-scope rows: --winner-id sweeps only that winner; --live
+    # sweeps only live-enabled winners; the default batch run sweeps the whole
+    # firm candidate set. account_size is NOT scoped — a net-loser is removed at
+    # every size (a losing strategy is unfundable regardless of account size).
+    params = {"firms": list(firms_to_score)}
+    scope_sql = ""
+    if args.winner_id:
+        scope_sql = "AND w.id = :wid"
+        params["wid"] = args.winner_id
+    elif args.live:
+        scope_sql = ("AND EXISTS (SELECT 1 FROM live_strategies ls "
+                     "WHERE ls.winner_id = w.id AND ls.is_enabled = true)")
+
+    rows = db.execute(
+        text(f"""
+            SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id,
+                   w.fresh_score, w.fresh_profit_factor
+            FROM winners w
+            JOIN winner_firm_scores wfs ON wfs.winner_id = w.id
+            WHERE wfs.firm IN :firms
+              {scope_sql}
+        """).bindparams(bindparam("firms", expanding=True)),
+        params,
+    ).fetchall()
+
+    losers = [
+        r for r in rows
+        if fails_honest_floor(r[3], r[4], args.min_fresh_score, args.min_fresh_pf, args.require_fresh)
+    ]
+    if not losers:
+        return 0
+
+    loser_ids = [str(r[0]) for r in losers]
+    print(f"\nDEMOTION SWEEP: {len(losers)} already-scored winner(s) now fail the honest "
+          f"floor — removing their winner_firm_scores rows (scope: "
+          f"{', '.join(firms_to_score)}, all account sizes):")
+    for r in losers:
+        fs = f"{r[3]:.1f}" if r[3] is not None else "NULL"
+        fpf = f"{r[4]:.2f}" if r[4] is not None else "NULL"
+        print(f"  - {str(r[0])[:8]} {r[1]} {r[2]}: fresh_score={fs} fresh_pf={fpf}")
+
+    if args.dry_run:
+        print("  (dry-run — no rows deleted)")
+        return 0
+
+    deleted = db.execute(
+        text("""
+            DELETE FROM winner_firm_scores
+            WHERE winner_id::text IN :ids
+              AND firm IN :firms
+        """).bindparams(
+            bindparam("ids", expanding=True),
+            bindparam("firms", expanding=True),
+        ),
+        {"ids": loser_ids, "firms": list(firms_to_score)},
+    ).rowcount
+    print(f"  DEMOTED {deleted} winner_firm_scores row(s).")
+    return deleted
 
 
 def main():
@@ -43,6 +141,22 @@ def main():
     parser.add_argument("--account-size", type=int, default=50000, help="Account size to simulate (default: 50000)")
     parser.add_argument("--live", action="store_true", help="Only score live-enabled winners")
     parser.add_argument("--dry-run", action="store_true", help="Score but don't persist to DB")
+    # Issue #862 — honest fresh-score gate (audit epic #826, C1).
+    parser.add_argument(
+        "--min-fresh-pf", type=float, default=DEFAULT_MIN_FRESH_PF,
+        help=(f"Exclude winners whose causal fresh_profit_factor < this (default "
+              f"{DEFAULT_MIN_FRESH_PF}: net-losing strategies are never picked). 0 disables."),
+    )
+    parser.add_argument(
+        "--min-fresh-score", type=float, default=DEFAULT_MIN_FRESH_SCORE,
+        help=(f"Exclude winners whose fresh_score < this (default "
+              f"{DEFAULT_MIN_FRESH_SCORE}: OFF; the PF floor is the primary gate)."),
+    )
+    parser.add_argument(
+        "--require-fresh", action="store_true",
+        help=("Fail-closed: also exclude winners with NO honest fresh_score yet "
+              "(never causally re-scored). Default fail-open (they rank last)."),
+    )
     args = parser.parse_args()
 
     # Determine which firms to score
@@ -69,6 +183,9 @@ def main():
     print(f"  Firms: {', '.join(firms_to_score)}")
     print(f"  Account size: ${args.account_size:,}")
     print(f"  Top winners: {args.top}")
+    print(f"  Honest floor: fresh_pf >= {args.min_fresh_pf}"
+          + (f", fresh_score >= {args.min_fresh_score}" if args.min_fresh_score > 0 else "")
+          + (", require-fresh" if args.require_fresh else " (missing-fresh allowed, ranked last)"))
     print(f"  Mode: {'dry-run' if args.dry_run else 'persist'}")
     if args.winner_id:
         print(f"  Single winner: {args.winner_id}")
@@ -78,10 +195,15 @@ def main():
 
     with get_db() as db:
         # Get winners to score
+        # Issue #862: SELECT the honest fresh_* columns and RANK candidates
+        # fresh-first (NULLS LAST) with apex_potential_score as a stable tiebreak.
+        # The --top LIMIT therefore now keeps the honestly-best winners, not the
+        # look-ahead-inflated-best.
         if args.winner_id:
             query = text("""
                 SELECT w.id, w.strategy_type_id, w.instrument_id,
                        w.apex_potential_score, w.winner_mode,
+                       w.fresh_score, w.fresh_profit_factor, w.fresh_score_at,
                        st.name as strategy_name
                 FROM winners w
                 JOIN strategy_types st ON w.strategy_type_id = st.id
@@ -92,12 +214,13 @@ def main():
             query = text("""
                 SELECT DISTINCT w.id, w.strategy_type_id, w.instrument_id,
                        w.apex_potential_score, w.winner_mode,
+                       w.fresh_score, w.fresh_profit_factor, w.fresh_score_at,
                        st.name as strategy_name
                 FROM winners w
                 JOIN strategy_types st ON w.strategy_type_id = st.id
                 JOIN live_strategies ls ON ls.winner_id = w.id
                 WHERE ls.is_enabled = true AND w.status != 'archived'
-                ORDER BY w.apex_potential_score DESC
+                ORDER BY w.fresh_score DESC NULLS LAST, w.apex_potential_score DESC
                 LIMIT :lim
             """)
             result = db.execute(query, {"lim": args.top})
@@ -105,21 +228,65 @@ def main():
             query = text("""
                 SELECT w.id, w.strategy_type_id, w.instrument_id,
                        w.apex_potential_score, w.winner_mode,
+                       w.fresh_score, w.fresh_profit_factor, w.fresh_score_at,
                        st.name as strategy_name
                 FROM winners w
                 JOIN strategy_types st ON w.strategy_type_id = st.id
                 WHERE w.status != 'archived'
                   AND w.winner_mode IS NOT NULL
-                ORDER BY w.apex_potential_score DESC
+                ORDER BY w.fresh_score DESC NULLS LAST, w.apex_potential_score DESC
                 LIMIT :lim
             """)
             result = db.execute(query, {"lim": args.top})
 
-        winners = [dict(zip(result.keys(), row)) for row in result.fetchall()]
+        fetched = [dict(zip(result.keys(), row)) for row in result.fetchall()]
+
+        # Issue #862 honest-floor gate: partition the fetched set into winners that
+        # PASS the causal fresh floor (get scored) and those that FAIL (excluded from
+        # winner_firm_scores — a losing strategy is not a fundable candidate). The
+        # exact same predicate (fails_honest_floor) drives the demotion sweep below,
+        # so selection and demotion can never disagree.
+        winners = []
+        excluded = []
+        null_fresh_scored = 0
+        for w in fetched:
+            if fails_honest_floor(
+                w.get("fresh_score"), w.get("fresh_profit_factor"),
+                args.min_fresh_score, args.min_fresh_pf, args.require_fresh,
+            ):
+                excluded.append(w)
+            else:
+                winners.append(w)
+                if w.get("fresh_score") is None:
+                    null_fresh_scored += 1
+
         total = len(winners)
 
+        if excluded:
+            print(f"Honest floor EXCLUDED {len(excluded)} winner(s) from funded scoring "
+                  f"(losing/below-floor per causal re-backtest):")
+            for w in excluded:
+                fs = w.get("fresh_score")
+                fpf = w.get("fresh_profit_factor")
+                fs_s = f"{fs:.1f}" if fs is not None else "NULL"
+                fpf_s = f"{fpf:.2f}" if fpf is not None else "NULL"
+                print(f"  - {str(w['id'])[:8]} {w['strategy_name']} {w['instrument_id']}: "
+                      f"fresh_score={fs_s} fresh_pf={fpf_s}")
+        if null_fresh_scored and not args.require_fresh:
+            print(f"⚠ COVERAGE GAP: {null_fresh_scored} winner(s) scored with NO honest "
+                  f"fresh_score (never causally re-scored; ranked last). Run "
+                  f"refresh_winner_scores.py, or pass --require-fresh to exclude them.")
+
         if total == 0:
-            print("No winners found matching criteria.")
+            print("No eligible winners after the honest floor.")
+            # Still run the demotion sweep so already-scored losers are removed even
+            # when this run scores nothing new.
+            _demote_stale_losers(db, firms_to_score, args)
+            if not args.dry_run:
+                try:
+                    db.commit()
+                except Exception as e:
+                    print(f"\nWARNING: demotion-sweep commit failed: {e}")
             return
 
         print(f"Scoring {total} winners against {len(firms_to_score)} firm(s)...\n")
@@ -244,7 +411,11 @@ def main():
                         print(f"    DB upsert failed: {e}")
                         # Don't abort — continue scoring
 
-        # Commit all upserts
+        # Issue #862: enforce the honest floor on the EXISTING candidate set too —
+        # remove winner_firm_scores rows for winners that have since turned losing.
+        demoted = _demote_stale_losers(db, firms_to_score, args)
+
+        # Commit all upserts + the demotion sweep in one transaction.
         if not args.dry_run:
             try:
                 db.commit()
@@ -256,6 +427,9 @@ def main():
         print("SCORING SUMMARY")
         print(f"{'=' * 80}")
         print(f"  Winners scored: {total}")
+        print(f"  Excluded by honest floor: {len(excluded)}")
+        print(f"  Scored with no fresh score: {null_fresh_scored}")
+        print(f"  Demoted (winner_firm_scores rows removed): {demoted}")
         print(f"  Account size: ${args.account_size:,}")
         print()
 

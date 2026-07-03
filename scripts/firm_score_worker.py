@@ -45,6 +45,16 @@ from src.core.firm_configs import (
     get_firm_config,
     score_winner_all_firms_batched,
 )
+# Issue #862 (audit epic #826, C1): this nightly sweep is the SECOND producer of
+# winner_firm_scores. Without the honest floor it would re-INSERT (priority 0) every
+# net-losing winner that scripts/score_winners_for_firms.py demotes — resurrecting
+# losers as funded candidates within one cycle. It shares the exact same
+# fails_honest_floor predicate so the two producers can never disagree.
+from src.core.honest_floor import (
+    fails_honest_floor,
+    DEFAULT_MIN_FRESH_PF,
+    DEFAULT_MIN_FRESH_SCORE,
+)
 
 
 DEFAULT_ACCOUNT_SIZES = [50000, 100000]
@@ -125,7 +135,8 @@ def build_priority_queue(
 
     sql = f"""
         WITH winner_list AS (
-            SELECT w.id::text AS winner_id, w.apex_potential_score
+            SELECT w.id::text AS winner_id, w.apex_potential_score,
+                   w.fresh_score, w.fresh_profit_factor
             FROM winners w
             WHERE w.status != 'archived'
               AND w.winner_mode IS NOT NULL
@@ -137,7 +148,8 @@ def build_priority_queue(
             ) AS fs(firm, account_size)
         ),
         needed AS (
-            SELECT wl.winner_id, fs.firm, fs.account_size, wl.apex_potential_score
+            SELECT wl.winner_id, fs.firm, fs.account_size, wl.apex_potential_score,
+                   wl.fresh_score, wl.fresh_profit_factor
             FROM winner_list wl
             CROSS JOIN firm_sizes fs
         )
@@ -150,7 +162,7 @@ def build_priority_queue(
                       AND wfs.data_end_timestamp < {stale_sql} THEN 2
                  ELSE -1
                END AS priority,
-               n.apex_potential_score
+               n.apex_potential_score, n.fresh_score, n.fresh_profit_factor
         FROM needed n
         LEFT JOIN winner_firm_scores wfs
           ON wfs.winner_id::text = n.winner_id
@@ -169,7 +181,25 @@ def build_priority_queue(
         "current_version": CURRENT_SCORE_VERSION,
     }).fetchall()
 
-    return [(r[0], r[1], r[2], int(r[3])) for r in rows]
+    # Issue #862 honest floor: exclude net-losing winners (causal fresh_profit_factor
+    # < 1.0) from the funded scoring queue, using the SAME predicate as
+    # score_winners_for_firms.py so this nightly writer can't resurrect a demoted
+    # loser. Fail-open on missing fresh (default) — a never-re-scored winner is still
+    # scored — matching the batch job's default; the coverage-gap is logged.
+    # r[4]=apex_potential_score, r[5]=fresh_score, r[6]=fresh_profit_factor.
+    kept = [
+        r for r in rows
+        if not fails_honest_floor(
+            r[5], r[6], DEFAULT_MIN_FRESH_SCORE, DEFAULT_MIN_FRESH_PF, require_fresh=False
+        )
+    ]
+    excluded = len(rows) - len(kept)
+    if excluded:
+        print(f"[honest-floor] excluded {excluded}/{len(rows)} scoring target(s) "
+              f"(fresh_profit_factor < {DEFAULT_MIN_FRESH_PF}) — net-losers are not "
+              f"re-scored as funded candidates (#862)")
+
+    return [(r[0], r[1], r[2], int(r[3])) for r in kept]
 
 
 def upsert_score(
