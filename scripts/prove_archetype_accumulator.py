@@ -28,11 +28,28 @@ recomputed. The status recompute uses the stored ``pooled_regimes`` as a TRUSTED
 input — which still catches a status-vs-its-own-inputs inconsistency, but cannot
 catch a corrupted regime count itself. This limitation is surfaced as
 ``regime_coverage_audited: false`` so any future flip decision is made eyes-open.
+The #795 ``verified_seats`` input (per-seat ``seat_execution_status`` ==
+``execution_verified``) IS persisted and therefore fully recomputable — it is NOT
+part of the audit boundary (issue #871 task 3: no schema change needed).
 
-Fidelity rule (graduated FixIssue gotcha): the decision thresholds and the
-inheritance decision are IMPORTED from ``archetype_verify`` and exercised as the
-oracle — never re-implemented — so this gate cannot silently greenlight the exact
-drift it exists to catch.
+Criteria-epoch fidelity (issue #871): the producer's pooled-status RULE has changed
+over the shadow history, so a single fixed recompute rule cannot reproduce every
+stored verdict — a stored verdict is only reproducible with the rule IN FORCE at
+its ``run_at``. This gate is therefore EPOCH-AWARE: it judges each snapshot by the
+producer rule that wrote it (see ``_rule_for_run_at``). Two documented rule changes
+segment the history:
+
+  * ``EPOCH_795`` (#795, 2026-06-25): the pooled quality gate switched from
+    ``pooled_t1_rate >= ARCHETYPE_T1_RATE`` to ``verified_seats >= M`` (#736
+    execution_verified count); ``pooled_t1_rate`` was demoted to a diagnostic.
+  * ``EPOCH_835`` (#835, 2026-07-02): ``DEFAULT_MIN_REGIMES`` (the regime floor)
+    was raised 1 -> 2.
+
+The CURRENT-epoch branch uses the IMPORTED live constants + ``decide_inheritance``
+from ``archetype_verify`` as the oracle (verifier-fidelity: the current recompute
+cannot silently drift from the producer). The HISTORICAL branches carry the frozen,
+documented rule literals for their epoch — that is what "faithful to the rule at
+write time" means, and it is the point, not re-implementation of the current rule.
 """
 
 import argparse
@@ -74,6 +91,104 @@ THRESHOLDS = {
 DEFAULT_FP_SLO = 0.02
 DEFAULT_MIN_INHERIT_EVENTS = 20
 
+# --- Criteria-epoch machinery (issue #871) ---------------------------------
+# The producer's pooled-status RULE changed at these two deploys, so each stored
+# snapshot must be judged by the rule in force at its run_at (see module docstring).
+# run_at is a `timestamp WITHOUT time zone` column storing UTC, so these boundaries
+# are NAIVE UTC datetimes and every parsed run_at is normalized to naive-UTC before
+# comparison (avoids the tz-naive-vs-aware TypeError class). Boundaries are the PR
+# merge timestamps; discovery runs land ~20:xx UTC, comfortably clear of both
+# 22:58Z (#795) and 02:55Z (#835), so every real run partitions unambiguously
+# (validated against live data 2026-07-03).
+from datetime import datetime, timezone, date as _date  # noqa: E402
+
+EPOCH_795 = datetime(2026, 6, 25, 22, 58, 41)  # #795 merge: t1_rate gate -> verified_seats gate
+EPOCH_835 = datetime(2026, 7, 2, 2, 55, 45)    # #835 merge: DEFAULT_MIN_REGIMES 1 -> 2
+
+# Historical regime floor before #835 raised it. Frozen literal = the rule at write time.
+_LEGACY_MIN_REGIMES = 1
+
+# A pooled-status rule: which regime floor applies and which quality axis gates.
+# axis "t1_rate"        -> pooled_t1_rate >= ARCHETYPE_T1_RATE  (pre-#795)
+# axis "verified_seats" -> verified_seats >= MIN_DISTINCT_SEATS_M  (#795+, #736)
+_Rule = __import__("collections").namedtuple("_Rule", ["min_regimes", "axis", "epoch"])
+
+# Current epoch uses the IMPORTED live constant so it cannot drift from the producer.
+_CURRENT_RULE = _Rule(min_regimes=ARCHETYPE_MIN_REGIMES, axis="verified_seats", epoch="C(current)")
+
+
+def _parse_run_at(run_at):
+    """Normalize a shadow-row run_at to a NAIVE-UTC datetime, or None if unparseable.
+
+    Accepts datetime / date / ISO-ish str. An aware datetime is converted to UTC then
+    stripped to naive (the DB column is `timestamp WITHOUT time zone`, stored UTC).
+    Returns None for values that are not real timestamps (synthetic test sentinels
+    like "snap-000"); callers treat None as the legacy pre-#795 epoch.
+    """
+    if run_at is None:
+        return None
+    if isinstance(run_at, datetime):
+        dt = run_at
+    elif isinstance(run_at, _date):
+        dt = datetime(run_at.year, run_at.month, run_at.day)
+    elif isinstance(run_at, str):
+        s = run_at.strip()
+        dt = None
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
+                    "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(s.replace("Z", "").split("+")[0], fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _rule_for_run_at(run_at):
+    """Return the producer pooled-status rule in force at run_at (epoch-aware).
+
+    An unparseable run_at (synthetic sentinel) maps to the legacy pre-#795 epoch:
+    production run_at is always a real timestamp, so this only affects test fixtures
+    that operate in the historical t1_rate world.
+    """
+    dt = _parse_run_at(run_at)
+    if dt is None or dt < EPOCH_795:
+        return _Rule(min_regimes=_LEGACY_MIN_REGIMES, axis="t1_rate", epoch="A(pre-#795)")
+    if dt < EPOCH_835:
+        return _Rule(min_regimes=_LEGACY_MIN_REGIMES, axis="verified_seats", epoch="B(#795..#835)")
+    return _CURRENT_RULE
+
+
+def _status_from_rule(rec, regimes, rule):
+    """Apply one epoch's pooled-status rule to recomputed aggregates + trusted regimes.
+
+    Mirrors archetype_verify.pool_archetype_evidence's check list; matched/seats/t1
+    thresholds always use the imported live constants (unchanged across epochs), while
+    the regime floor and the quality axis come from `rule` (the two axes that #795/#835
+    versioned). The regime COUNT stays a TRUSTED stored input (audit boundary).
+    """
+    if rule.axis == "t1_rate":
+        quality_ok = rec["pooled_t1_rate"] >= ARCHETYPE_T1_RATE
+    else:
+        quality_ok = rec["verified_seats"] >= MIN_DISTINCT_SEATS_M
+    checks_pass = (
+        rec["pooled_matched"] >= ARCHETYPE_MIN_MATCHED
+        and regimes >= rule.min_regimes
+        and rec["distinct_seats"] >= MIN_DISTINCT_SEATS_M
+        and rec["every_contributor_t0_zero"]
+        and quality_ok
+    )
+    return "archetype_verified" if checks_pass else "archetype_unverified"
+
 # Group-level fields that MUST be identical across every seat-row of a (key, run_at)
 # group (the producer replicates them per row).
 _GROUP_FIELDS = (
@@ -112,15 +227,23 @@ def _coerce_required(row, violations, ctx):
 
 
 # --- Pure analysis ---------------------------------------------------------
-def recompute_pooled(seat_rows, stored_pooled_regimes):
+def recompute_pooled(seat_rows, stored_pooled_regimes, rule=None):
     """Independently recompute the pooled aggregates + status from contributor rows.
 
-    Mirrors archetype_verify.pool_archetype_evidence:181-207 EXACTLY, using the
-    IMPORTED thresholds. The regime COUNT is not recoverable per-seat, so the
-    regime axis uses the stored pooled_regimes as a trusted input (see module
-    docstring "Audit boundary"). Returns a dict with the recomputed pooled values
-    and status.
+    The AGGREGATE recompute (matched / t0 / t1 / distinct_seats / t1_rate /
+    verified_seats) is rule-INDEPENDENT — pure sums over the persisted seat columns.
+    The STATUS label is rule-DEPENDENT and epoch-versioned: `rule` selects which
+    producer pooled-status rule to apply (default = the CURRENT imported rule).
+    Callers that judge a stored snapshot pass ``_rule_for_run_at(run_at)`` so each
+    verdict is reproduced by the rule in force when it was written (issue #871).
+
+    The regime COUNT is not recoverable per-seat, so the regime axis uses the stored
+    pooled_regimes as a trusted input (module docstring "Audit boundary"). The #795
+    ``verified_seats`` input IS recoverable — counted here from the persisted
+    ``seat_execution_status``.
     """
+    if rule is None:
+        rule = _CURRENT_RULE
     eligible = [r for r in seat_rows if _i(r.get("seat_matched")) > 0]
     pooled_matched = sum(_i(r.get("seat_matched")) for r in eligible)
     pooled_t0 = sum(_i(r.get("seat_t0")) for r in eligible)
@@ -130,25 +253,25 @@ def recompute_pooled(seat_rows, stored_pooled_regimes):
     any_contributor_t0 = any(_i(r.get("seat_t0")) > 0 for r in seat_rows)
     every_contributor_t0_zero = (not any_contributor_t0) and bool(eligible)
     pooled_t1_rate = (pooled_t1 / pooled_matched) if pooled_matched > 0 else 0.0
+    # #795/#736: count eligible contributors whose persisted per-seat verdict is the
+    # 'execution_verified' literal — the recoverable input to the current status gate.
+    verified_seats = sum(
+        1 for r in eligible if r.get("seat_execution_status") == "execution_verified"
+    )
     regimes = _i(stored_pooled_regimes)
 
-    checks_pass = (
-        pooled_matched >= ARCHETYPE_MIN_MATCHED
-        and regimes >= ARCHETYPE_MIN_REGIMES
-        and distinct_seats >= MIN_DISTINCT_SEATS_M
-        and every_contributor_t0_zero
-        and pooled_t1_rate >= ARCHETYPE_T1_RATE
-    )
-    status = "archetype_verified" if checks_pass else "archetype_unverified"
-    return {
+    rec = {
         "pooled_matched": pooled_matched,
         "pooled_t0": pooled_t0,
         "pooled_t1": pooled_t1,
         "distinct_seats": distinct_seats,
         "pooled_t1_rate": pooled_t1_rate,
+        "verified_seats": verified_seats,
         "every_contributor_t0_zero": every_contributor_t0_zero,
-        "status": status,
     }
+    rec["status"] = _status_from_rule(rec, regimes, rule)
+    rec["rule_epoch"] = rule.epoch
+    return rec
 
 
 def _seat_dict(row):
@@ -188,7 +311,11 @@ def check_group(key, run_at, seat_rows):
         "pooled_t1_rate": _f(first.get("pooled_t1_rate")),
         "archetype_status": first.get("archetype_status"),
     }
-    rec = recompute_pooled(seat_rows, stored["pooled_regimes"])
+    # Judge the stored status by the producer rule IN FORCE at this snapshot's run_at
+    # (issue #871 criteria-epoch fidelity). The aggregate/value checks below are
+    # rule-independent and stay enforced over ALL history.
+    rule = _rule_for_run_at(run_at)
+    rec = recompute_pooled(seat_rows, stored["pooled_regimes"], rule)
 
     for field in ("pooled_matched", "pooled_t0", "pooled_t1", "distinct_seats"):
         if stored[field] != rec[field]:
@@ -196,7 +323,7 @@ def check_group(key, run_at, seat_rows):
     if abs(stored["pooled_t1_rate"] - rec["pooled_t1_rate"]) > 1e-6:
         violations.append({**ctx, "detail": f"pooled_t1_rate: stored={stored['pooled_t1_rate']} recomputed={rec['pooled_t1_rate']}"})
     if stored["archetype_status"] != rec["status"]:
-        violations.append({**ctx, "detail": f"archetype_status: stored={stored['archetype_status']} recomputed={rec['status']}"})
+        violations.append({**ctx, "detail": f"archetype_status: stored={stored['archetype_status']} recomputed={rec['status']} (rule epoch {rule.epoch})"})
 
     # Never-waive-t0 (S12): a verified group must have zero contributor seat_t0.
     if stored["archetype_status"] == "archetype_verified":
@@ -333,8 +460,10 @@ def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERI
     """Run the full proof. Returns a structured verdict dict (no side effects)."""
     fidelity_violations = []
     groups_checked = 0
+    epoch_group_counts = defaultdict(int)
     for (key, run_at), rows in group_rows(all_rows).items():
         groups_checked += 1
+        epoch_group_counts[_rule_for_run_at(run_at).epoch] += 1
         fidelity_violations.extend(check_group(key, run_at, rows))
 
     fp = analyze_fp_history(all_rows)
@@ -369,6 +498,9 @@ def prove(all_rows, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT_MIN_INHERI
         # Honest audit boundary: regime COUNT + pooled_t2 are not independently recomputable.
         "regime_coverage_audited": False,
         "pooled_t2_audited": False,
+        # Criteria-epoch fidelity (#871): each snapshot judged by the rule at its run_at.
+        "status_epoch_aware": True,
+        "status_rule_epochs": dict(epoch_group_counts),
         "fidelity_violations": fidelity_violations,
         "fidelity_pass": fidelity_pass,
         "latest_run_verified_keys": latest_verified,
@@ -404,6 +536,7 @@ def _print_human(verdict):
     print(f"thresholds: {verdict['thresholds']}")
     print(f"rows={verdict['total_rows']} groups_checked={verdict['groups_checked']}")
     print(f"audit boundary: regime_coverage_audited={verdict['regime_coverage_audited']} pooled_t2_audited={verdict['pooled_t2_audited']}")
+    print(f"status epoch-aware={verdict.get('status_epoch_aware')} groups-by-epoch={verdict.get('status_rule_epochs')}")
     print(f"fidelity_pass={verdict['fidelity_pass']} violations={len(verdict['fidelity_violations'])}")
     for v in verdict["fidelity_violations"][:25]:
         print(f"  FIDELITY VIOLATION [{v.get('key')} @ {v.get('run_at')}]: {v.get('detail')}")
@@ -427,6 +560,7 @@ def empty_verdict(allow_empty, fp_slo=DEFAULT_FP_SLO, min_inherit_events=DEFAULT
         "groups_checked": 0, "total_rows": 0, "thresholds": THRESHOLDS,
         "fp_slo": fp_slo, "min_inherit_events": min_inherit_events,
         "regime_coverage_audited": False, "pooled_t2_audited": False,
+        "status_epoch_aware": True, "status_rule_epochs": {},
         "fidelity_violations": [] if ok else [{"key": None, "run_at": None, "detail": "empty archetype_shadow_verdicts — no proof data (use --allow-empty to treat as benign)"}],
         "fidelity_pass": ok, "latest_run_verified_keys": 0,
         "verified_keys": [], "verified_contributor_instances": 0,

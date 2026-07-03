@@ -35,8 +35,13 @@ def make_group(specs, run_at, key, sid_base=1, edge="edge_validated", exec_statu
     decide_inheritance (so the re-derivation check passes by construction).
     Callers tamper a copy to force violations.
     """
-    seat_rows = [{"seat_matched": m, "seat_t0": t0, "seat_t1": t1} for (m, t0, t1) in specs]
-    rec = M.recompute_pooled(seat_rows, regimes)
+    # Include seat_execution_status so recompute_pooled can count verified_seats (the
+    # #795 axis input), and judge the group by the rule in force at its run_at (#871).
+    seat_rows = [
+        {"seat_matched": m, "seat_t0": t0, "seat_t1": t1, "seat_execution_status": exec_status}
+        for (m, t0, t1) in specs
+    ]
+    rec = M.recompute_pooled(seat_rows, regimes, M._rule_for_run_at(run_at))
     status = rec["status"]
     gold = M.instrument_root(key.split("|")[0]) in M.GOLD_GATED_ROOTS
     rows = []
@@ -219,6 +224,100 @@ def test_empty_history_fails_by_default():
     assert M.empty_verdict(allow_empty=False)["fidelity_pass"] is False
     assert M.empty_verdict(allow_empty=True)["fidelity_pass"] is True
     assert M.empty_verdict(allow_empty=False)["flip_authorized"] is False
+
+
+# --- Criteria-epoch fidelity (issue #871) ----------------------------------
+# Epoch run_at anchors — comfortably inside each producer-rule window (~20:xx UTC,
+# clear of the 22:58Z/#795 and 02:55Z/#835 merge boundaries), matching real runs.
+RUN_A = "2026-06-08 01:09:53.290151"  # epoch A: t1_rate gate, regime floor 1
+RUN_B = "2026-06-26 20:27:43.294512"  # epoch B: verified_seats gate, regime floor 1
+RUN_C = "2026-07-03 20:00:00.000000"  # epoch C: verified_seats gate, regime floor 2 (current)
+
+
+def test_epoch_map_boundaries():
+    # Boundary is inclusive on the newer epoch (>=). One second either side flips it.
+    assert M._rule_for_run_at("2026-06-25 22:58:40").epoch.startswith("A")
+    assert M._rule_for_run_at("2026-06-25 22:58:41").epoch.startswith("B")
+    assert M._rule_for_run_at("2026-07-02 02:55:44").epoch.startswith("B")
+    assert M._rule_for_run_at("2026-07-02 02:55:45").epoch.startswith("C")
+    # Unparseable sentinel -> legacy pre-#795 epoch (used only by synthetic fixtures).
+    assert M._rule_for_run_at("snap-000").epoch.startswith("A")
+
+
+def test_run_at_tz_normalization():
+    # tz-AWARE run_at must normalize to naive-UTC before comparison (tz-naive column).
+    from datetime import datetime, timezone, timedelta
+
+    aware_utc = datetime(2026, 6, 25, 23, 30, tzinfo=timezone.utc)  # after #795 -> epoch B
+    assert M._rule_for_run_at(aware_utc).epoch.startswith("B")
+    # 2026-06-25 19:30 in UTC-6 == 2026-06-26 01:30 UTC -> still epoch B (post-#795).
+    aware_mt = datetime(2026, 6, 25, 19, 30, tzinfo=timezone(timedelta(hours=-6)))
+    assert M._rule_for_run_at(aware_mt).epoch.startswith("B")
+    # naive datetime treated as UTC.
+    assert M._rule_for_run_at(datetime(2026, 6, 8, 1, 9)).epoch.startswith("A")
+
+
+def test_epoch_b_verified_seats_rule_no_violation():
+    # ES-shape: 3 execution_verified seats, low t1_rate (0.5), regime floor 1.
+    # Verifies under epoch B (verified_seats>=3) but would FAIL epoch A (t1_rate<0.90).
+    low_t1 = [(10, 0, 5), (10, 0, 5), (10, 0, 5)]  # pooled 30, t1_rate 0.5
+    rows_b = make_group(low_t1, RUN_B, KEY, exec_status="execution_verified", regimes=1)
+    assert rows_b[0]["archetype_status"] == "archetype_verified", "epoch B should verify on verified_seats"
+    assert M.check_group(KEY, RUN_B, rows_b) == []  # reproduced by its own epoch rule
+
+    # SAME shape at epoch A would NOT verify (t1_rate axis) — proves the axes differ.
+    rows_a = make_group(low_t1, RUN_A, KEY, exec_status="execution_verified", regimes=1)
+    assert rows_a[0]["archetype_status"] == "archetype_unverified"
+
+
+def test_epoch_regime_floor_bump_c_stricter():
+    # verified_seats satisfied, regime count == 1. Epoch B floor(1) verifies;
+    # epoch C floor(2) does NOT — proves the #835 regime bump is epoch-versioned.
+    seats = [(10, 0, 10), (10, 0, 10), (10, 0, 10)]
+    rows_b = make_group(seats, RUN_B, KEY, exec_status="execution_verified", regimes=1)
+    assert rows_b[0]["archetype_status"] == "archetype_verified"
+    rows_c = make_group(seats, RUN_C, KEY, exec_status="execution_verified", regimes=1)
+    assert rows_c[0]["archetype_status"] == "archetype_unverified", "epoch C regime floor is 2"
+    # regime count 2 at epoch C verifies again.
+    rows_c2 = make_group(seats, RUN_C, KEY, exec_status="execution_verified", regimes=2)
+    assert rows_c2[0]["archetype_status"] == "archetype_verified"
+    assert M.check_group(KEY, RUN_C, rows_c2) == []
+
+
+def test_epoch_aware_is_load_bearing_regression():
+    # The exact #871 bug: a snapshot written under an OLDER rule must NOT be flagged
+    # just because the CURRENT rule would judge it differently. We build a faithful
+    # epoch-A group (verified via t1_rate, regime=1) and a faithful epoch-B group
+    # (verified via verified_seats, regime=1); both must pass check_group. If the
+    # gate reverted to a single current-rule recompute, BOTH would flag (regime<2).
+    cl_a = make_group([(11, 0, 11), (11, 0, 11), (11, 0, 11)], RUN_A, KEY, regimes=1)  # t1_rate 1.0
+    assert cl_a[0]["archetype_status"] == "archetype_verified"
+    assert M.check_group(KEY, RUN_A, cl_a) == []
+
+    es_b = make_group(
+        [(200, 0, 150)] * 3 + [(5, 0, 3)] * 8, RUN_B, KEY,
+        exec_status="execution_verified", regimes=1,
+    )  # verified_seats=11, t1_rate<0.90
+    assert es_b[0]["archetype_status"] == "archetype_verified"
+    assert M.check_group(KEY, RUN_B, es_b) == []
+
+    # A REAL corruption is still caught within an epoch: tamper the epoch-B stored
+    # status and confirm the epoch-aware recompute flags it (effect, not artifact).
+    tampered = make_group([(200, 0, 150)] * 3, RUN_B, KEY, exec_status="execution_verified", regimes=1)
+    for r in tampered:
+        r["archetype_status"] = "archetype_unverified"
+    v = M.check_group(KEY, RUN_B, tampered)
+    assert any("archetype_status" in d["detail"] for d in v), v
+
+
+def test_prove_reports_epoch_breakdown():
+    rows = make_group([(10, 0, 10)] * 3, RUN_A, KEY, sid_base=8000)
+    rows += make_group([(10, 0, 10)] * 3, RUN_B, KEY, sid_base=8100, exec_status="execution_verified", regimes=1)
+    verdict = M.prove(rows)
+    assert verdict["status_epoch_aware"] is True
+    epochs = verdict["status_rule_epochs"]
+    assert sum(epochs.values()) == verdict["groups_checked"]
+    assert any(k.startswith("A") for k in epochs) and any(k.startswith("B") for k in epochs)
 
 
 if __name__ == "__main__":
