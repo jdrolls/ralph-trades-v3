@@ -158,6 +158,16 @@ RC=$(STUB_PSQL_OUT="2026-06-23T23:59:00|500000" run_wd)   # different scored_at,
 grep -q "Firm-scoring chain silent" "$TRANSCRIPT" && pass "T9 new outage fires (content-keyed, not file-existence)" || fail "T9 suppressed a NEW outage"
 [ "$(cat "$STATE_FILE9")" = "2026-06-23T23:59:00" ] && pass "T9 state advanced to new scored_at" || fail "T9 state not advanced"
 
+# ===== T10: blank psql stdout (exit 0) -> LOUD exit 1 with diagnostic, no false fire =====
+STATE_DIR="$WORK/state10"
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(STUB_PSQL_OUT="" run_wd)
+[ "$RC" != "0" ] && pass "T10 blank stdout -> non-zero exit" || fail "T10 expected non-zero exit"
+grep -qi "non-numeric staleness\|unexpected psql output" "$WORK/out.log" \
+    && pass "T10 loud diagnostic logged (not a silent red unit)" || fail "T10 silent exit (no diagnostic)"
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$BEFORE" = "$AFTER" ] && pass "T10 no false alert on blank stdout" || fail "T10 fired a false alert"
+
 echo ""
 echo "════════════════════════════════════════"
 echo "  PASS=$PASS  FAIL=$FAIL"

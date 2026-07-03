@@ -114,9 +114,13 @@ if ! ROW_RAW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT
 fi
 rm -f "$PSQL_ERR"
 
-# Parse ONLY the last non-empty stdout line. With -qAt the result is a single
-# "iso|seconds" line; the tail is defensive against any stray stdout noise.
-ROW=$(printf '%s\n' "$ROW_RAW" | grep -v '^[[:space:]]*$' | tail -n1)
+# Parse the last stdout line (tail, NOT grep|tail — a `grep -v` on all-blank
+# stdout returns 1 and, under pipefail, would abort this assignment BEFORE the
+# numeric-validation branch below fires its descriptive "impaired" log, turning a
+# would-be loud exit into a silent red unit). tail always exits 0; `$(...)` has
+# already stripped trailing newlines, so ROW_RAW carries no trailing blank line.
+# An empty ROW_RAW -> ROW="" -> the numeric check below loud-exits with a log.
+ROW=$(printf '%s\n' "$ROW_RAW" | tail -n1)
 MAX_SCORED_AT="${ROW%%|*}"
 SECONDS_STALE="${ROW##*|}"
 
