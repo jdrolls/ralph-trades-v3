@@ -376,6 +376,42 @@ def test_reeval_comparable_window_flags_real_degradation(monkeypatch):
     assert not db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
 
 
+def test_reeval_end_to_end_real_backtest_span_drives_guard(monkeypatch):
+    """The two halves wired together in ONE flow: the REAL run_reeval_backtest
+    computes data_days from a REAL 5-day frame, and that real span (not a canned
+    dict) drives the REAL reeval_winner guard to suppress against a 366-day
+    original. Closes the verified-by-coincidence gap of testing each half alone."""
+    _patch_registry(monkeypatch, _FakeStrategy(entry_idx=5))
+    # 5-day inclusive span (06-28 .. 07-02), the ralph-live thin-cache shape.
+    idx = pd.date_range("2026-06-28 14:00", "2026-07-02 14:00", freq="1min", tz="UTC")
+    base = 70.0 + np.arange(len(idx)) * 0.02
+    thin = pd.DataFrame(
+        {"Open": base, "High": base + 0.03, "Low": base - 0.005,
+         "Close": base + 0.01, "Volume": np.full(len(idx), 1000.0)},
+        index=idx,
+    )
+    # Wrap the REAL run_reeval_backtest so reeval_winner runs it with a fake loader
+    # (the only injection point) — everything else is the real compute + real guard.
+    _real = wr.run_reeval_backtest
+    monkeypatch.setattr(
+        wr, "run_reeval_backtest",
+        lambda st, inst, p, tf, cs: _real(st, inst, p, tf, cs, loader=_FakeLoader(thin)),
+    )
+    db = _ReevalFakeDB(_WinnerRow(original_window_days=366))
+    monkeypatch.setattr(wr, "_get_db", lambda: db)
+
+    result = asyncio.run(wr.reeval_winner("win-1", settings=_Settings()))
+
+    # The REAL backtest ran (real span measured) and the guard suppressed on it.
+    assert result["current_days"] == 5, result
+    assert result["original_days"] == 366
+    assert result["insufficient_comparable_data"] is True
+    assert result["degradation"]["is_degraded"] is False
+    assert result["hard_degradation"]["is_hard"] is False
+    assert db.insert_params["flag"] is False
+    assert db.insert_params["reason"].startswith(wr.INSUFFICIENT_COMPARABLE_PREFIX)
+
+
 # ==========================================================================
 # run_daily_reeval: suppressed winners excluded from transitions/kill + counted
 # ==========================================================================
