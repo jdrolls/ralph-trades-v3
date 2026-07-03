@@ -8,7 +8,12 @@
 
 set -euo pipefail
 
-REPO="/home/administrator/live/ralph-trades-v3"
+# Derive REPO from this script's own location so the wrapper is portable across
+# hosts/users (issue #822). The hardcoded /home/administrator path — the old
+# dora-legacy user — made `cd "${REPO}/engine"` fail under `set -e` every night
+# on ralph-discovery (which runs as root at /root/live/ralph-trades-v3),
+# silently killing the nightly firm-scoring chain since ~2026-06-09.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${REPO}/engine/.venv/bin/python"
 SCRIPT="${REPO}/scripts/firm_score_worker.py"
 

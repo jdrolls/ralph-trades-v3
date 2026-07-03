@@ -1,0 +1,15 @@
+[Unit]
+Description=Ralph winner_firm_scores Staleness Watchdog Timer (issue #822)
+
+[Timer]
+# Daily at 14:15 UTC. The firm-score sweep runs on ralph-discovery ~01:35 UTC
+# with an up-to-4h window (done by ~05:35), so a mid-day check reliably sees the
+# night's result. Slotted between prop-farm-balance (13:30) and the backfill
+# silent-watchdog (15:00) — no collision with other ralph-* timers.
+# Fires a single Telegram when winner_firm_scores.max(scored_at) is > 48h stale
+# (issue #822); clears on freshness recovery.
+OnCalendar=*-*-* 14:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

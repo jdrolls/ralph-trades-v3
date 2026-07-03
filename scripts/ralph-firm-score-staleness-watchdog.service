@@ -1,0 +1,18 @@
+[Unit]
+Description=Ralph winner_firm_scores Staleness Watchdog (issue #822)
+After=network.target
+
+[Service]
+Type=oneshot
+# Installed in the `--user` systemd manager on ralph-live (~/.config/systemd/user/),
+# where the winner_firm_scores table lives. Per issue #427: NO `User=` directive
+# in a --user unit (it fails the supplementary-groups syscall, status=216/GROUP).
+# Paths target ralph-live's checkout (/home/ubuntu/live/ralph-trades-v3) — the box
+# that runs this watchdog. Reads DB + Telegram creds from engine/.env.
+WorkingDirectory=/home/ubuntu/live/ralph-trades-v3
+EnvironmentFile=-/home/ubuntu/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/ubuntu/live/ralph-trades-v3/scripts/firm_score_staleness_watchdog.sh
+TimeoutStartSec=120
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,142 @@
+#!/bin/bash
+# Stub-harness for scripts/firm_score_staleness_watchdog.sh (issue #822).
+#
+# Drives the watchdog end-to-end with FAKE psql + curl so we exercise real
+# control flow under `set -e` without touching a DB or Telegram. Asserts the
+# behaviours the watchdog exists to guarantee:
+#   T1  stale > threshold                -> fires Telegram + writes state, exit 0
+#   T2  same scored_at again             -> dedup suppresses (no 2nd fire), exit 0
+#   T3  fresh                            -> no fire + clears state, exit 0
+#   T4  missing Telegram creds           -> exit 1 (loud, not silent)
+#   T5  psql query failure               -> exit != 0, NO false fire
+#   T6  empty winner_firm_scores table   -> exit 0, no fire
+#   T7  stale but Telegram HTTP != 200   -> exit 0, state NOT written (retry next run)
+#
+# Run on any host (macOS dev included): no real psql/curl/DB needed.
+
+set -uo pipefail
+
+WD_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/firm_score_staleness_watchdog.sh"
+WORK="$(mktemp -d)"
+BIN="$WORK/bin"; mkdir -p "$BIN"
+TRANSCRIPT="$WORK/telegram.txt"; : > "$TRANSCRIPT"
+
+PASS=0; FAIL=0
+pass() { echo "  ✅ $1"; PASS=$((PASS+1)); }
+fail() { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
+
+# --- fake curl: records the POSTed message, prints the http code (as -w does) ---
+cat > "$BIN/curl" <<'STUB'
+#!/bin/bash
+text=""
+prev=""
+for a in "$@"; do
+    case "$prev" in
+        --data-urlencode) text="$a" ;;
+    esac
+    prev="$a"
+done
+[ -n "$text" ] && echo "$text" >> "$STUB_TRANSCRIPT"
+echo "${STUB_CURL_HTTP:-200}"
+exit 0
+STUB
+chmod +x "$BIN/curl"
+
+# --- fake psql: emits $STUB_PSQL_OUT (or fails with $STUB_PSQL_RC) ---
+cat > "$BIN/psql" <<'STUB'
+#!/bin/bash
+if [ "${STUB_PSQL_RC:-0}" -ne 0 ]; then
+    echo "psql: could not connect to server (stub)" >&2
+    exit "${STUB_PSQL_RC}"
+fi
+echo "${STUB_PSQL_OUT}"
+exit 0
+STUB
+chmod +x "$BIN/psql"
+
+make_env() {  # $1 = env file path; include Telegram creds unless $2 == nocreds
+    local f="$1"
+    {
+        echo "POSTGRES_HOST=127.0.0.1"
+        echo "POSTGRES_PORT=5432"
+        echo "POSTGRES_USER=ralph"
+        echo "POSTGRES_PASSWORD=ralph"
+        echo "POSTGRES_DB=ralph"
+        if [ "${2:-}" != "nocreds" ]; then
+            echo "TELEGRAM_BOT_TOKEN=stub-token"
+            echo "TELEGRAM_CHAT_ID=stub-chat"
+        fi
+    } > "$f"
+}
+
+run_wd() {  # runs the watchdog with a shared env/state dir; captures rc + output
+    PATH="$BIN:$PATH" \
+    STUB_TRANSCRIPT="$TRANSCRIPT" \
+    RALPH_ENV_FILE="$ENV_FILE" \
+    RALPH_STATE_DIR="$STATE_DIR" \
+    RALPH_PSQL_BIN="$BIN/psql" \
+    bash "$WD_SCRIPT" > "$WORK/out.log" 2>&1
+    echo $?
+}
+
+# ============================ T1: stale -> fire ============================
+ENV_FILE="$WORK/env.ok"; make_env "$ENV_FILE"
+STATE_DIR="$WORK/state1"
+STATE_FILE="$STATE_DIR/firm-score-staleness-alerted-at"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="2026-06-09T01:35:00|864000" run_wd)   # 240h stale
+[ "$RC" = "0" ] && pass "T1 exit 0" || fail "T1 exit $RC (out: $(cat "$WORK/out.log"))"
+grep -q "Firm-scoring chain silent" "$TRANSCRIPT" && pass "T1 Telegram fired" || fail "T1 Telegram NOT fired"
+[ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE")" = "2026-06-09T01:35:00" ] \
+    && pass "T1 state file written with observed scored_at" || fail "T1 state file wrong/missing"
+
+# ==================== T2: same outage -> dedup suppress ====================
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(STUB_PSQL_OUT="2026-06-09T01:35:00|864000" run_wd)
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$RC" = "0" ] && pass "T2 exit 0" || fail "T2 exit $RC"
+[ "$BEFORE" = "$AFTER" ] && pass "T2 dedup: no second Telegram" || fail "T2 dedup FAILED (fired again)"
+grep -q "Suppressing" "$WORK/out.log" && pass "T2 logged suppression" || fail "T2 no suppression log"
+
+# ========================= T3: fresh -> clear state =========================
+RC=$(STUB_PSQL_OUT="2026-07-03T12:00:00|3600" run_wd)   # 1h stale
+[ "$RC" = "0" ] && pass "T3 exit 0" || fail "T3 exit $RC"
+[ ! -f "$STATE_FILE" ] && pass "T3 state file cleared on freshness" || fail "T3 state file NOT cleared"
+
+# ======================= T4: missing creds -> exit 1 =======================
+ENV_NOCREDS="$WORK/env.nocreds"; make_env "$ENV_NOCREDS" nocreds
+STATE_DIR="$WORK/state4"
+RC=$(ENV_FILE="$ENV_NOCREDS"; ENV_FILE="$ENV_NOCREDS" \
+     STUB_PSQL_OUT="2026-06-09T01:35:00|864000" \
+     bash -c 'PATH="'"$BIN"':$PATH" STUB_TRANSCRIPT="'"$TRANSCRIPT"'" RALPH_ENV_FILE="'"$ENV_NOCREDS"'" RALPH_STATE_DIR="'"$STATE_DIR"'" RALPH_PSQL_BIN="'"$BIN/psql"'" STUB_PSQL_OUT="2026-06-09T01:35:00|864000" bash "'"$WD_SCRIPT"'" >/dev/null 2>&1; echo $?')
+[ "$RC" = "1" ] && pass "T4 missing creds -> exit 1" || fail "T4 expected exit 1, got $RC"
+
+# ==================== T5: psql failure -> exit non-zero ====================
+ENV_FILE="$WORK/env.ok"; STATE_DIR="$WORK/state5"
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(STUB_PSQL_RC=2 STUB_PSQL_OUT="ignored" run_wd)
+[ "$RC" != "0" ] && pass "T5 psql failure -> exit $RC (non-zero)" || fail "T5 expected non-zero exit"
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$BEFORE" = "$AFTER" ] && pass "T5 no false Telegram on DB failure" || fail "T5 fired a false alert"
+
+# ===================== T6: empty table -> exit 0, no fire =====================
+STATE_DIR="$WORK/state6"
+BEFORE=$(wc -l < "$TRANSCRIPT")
+RC=$(STUB_PSQL_OUT="|-1" run_wd)
+[ "$RC" = "0" ] && pass "T6 empty table -> exit 0" || fail "T6 exit $RC"
+AFTER=$(wc -l < "$TRANSCRIPT")
+[ "$BEFORE" = "$AFTER" ] && pass "T6 no fire on empty table" || fail "T6 fired on empty table"
+
+# ============ T7: stale but Telegram HTTP 500 -> state NOT written ============
+STATE_DIR="$WORK/state7"
+STATE_FILE7="$STATE_DIR/firm-score-staleness-alerted-at"
+RC=$(STUB_CURL_HTTP=500 STUB_PSQL_OUT="2026-06-09T01:35:00|864000" run_wd)
+[ "$RC" = "0" ] && pass "T7 exit 0 (delivery failure is not fatal)" || fail "T7 exit $RC"
+[ ! -f "$STATE_FILE7" ] && pass "T7 failed delivery did NOT consume dedup slot" || fail "T7 wrote state despite failed delivery"
+grep -qi "NOT delivered\|FIRE-FAILED" "$WORK/out.log" && pass "T7 logged delivery failure" || fail "T7 no delivery-failure log"
+
+echo ""
+echo "════════════════════════════════════════"
+echo "  PASS=$PASS  FAIL=$FAIL"
+rm -rf "$WORK"
+[ "$FAIL" -eq 0 ] || exit 1
