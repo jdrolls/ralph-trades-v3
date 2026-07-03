@@ -17,6 +17,7 @@ from src.config import get_settings
 from src.monitoring.degradation import (
     check_degradation,
     check_hard_degradation,
+    DegradationResult,
     DegradationThresholds,
     HardDegradationResult,
     HardDegradationThresholds,
@@ -195,6 +196,77 @@ def _instrument_config_for(symbol: str):
     }
 
 
+def _window_days_from_index(df) -> int:
+    """Inclusive calendar-day span of a bar frame's datetime index.
+
+    Returns ``(last - first).days + 1`` (a 4-day cache like 06-28..07-02 → 5), or
+    0 when the span is not measurable (empty / non-datetime index). A 0 span makes
+    the comparability guard treat the window as insufficient — the safe direction,
+    since an unmeasurable window can never be trusted for an absolute-metric
+    comparison.
+    """
+    try:
+        idx = df.index
+        if idx is None or len(idx) == 0:
+            return 0
+        delta = idx[-1] - idx[0]
+        days = getattr(delta, "days", None)
+        if days is None:
+            return 0
+        return int(days) + 1
+    except Exception:  # noqa: BLE001 — a span we cannot measure is treated as 0.
+        return 0
+
+
+# Stable marker prefix so the insufficient-data verdict is greppable in
+# winner_performance.degradation_reason and never collides with a real reason.
+INSUFFICIENT_COMPARABLE_PREFIX = "insufficient_comparable_data"
+
+
+def assess_window_comparability(
+    current_days: int,
+    original_days: int,
+    min_ratio: float,
+) -> tuple[bool, str]:
+    """Decide whether a current re-backtest window is comparable to the original.
+
+    The degradation check compares ABSOLUTE metrics (net profit, Apex score) of the
+    current re-backtest against the winner's full-history discovery original — valid
+    ONLY when the current window spans a comparable LENGTH. This returns
+    ``(insufficient, reason)``:
+
+      * insufficient=True (comparison must be SUPPRESSED) when the original span is
+        unknown/non-positive (cannot judge → suppress, the safe direction), the
+        current span is unmeasurable (<= 0), or the current span is below
+        ``min_ratio`` of the original span.
+      * insufficient=False (comparison is trustworthy) otherwise — including when the
+        current window is LONGER than the original (a full-history box), so the guard
+        is a pass-through there and never over-suppresses real degradation.
+
+    ``reason`` carries the ``INSUFFICIENT_COMPARABLE_PREFIX`` marker when insufficient
+    and is empty otherwise.
+    """
+    cur = int(current_days or 0)
+    orig = int(original_days or 0)
+    if orig <= 0:
+        return True, (
+            f"{INSUFFICIENT_COMPARABLE_PREFIX}: original discovery window unknown "
+            f"(orig_days={orig}); cannot compare absolute metrics"
+        )
+    if cur <= 0:
+        return True, (
+            f"{INSUFFICIENT_COMPARABLE_PREFIX}: current re-backtest window "
+            f"unmeasurable (cur_days={cur}) vs original {orig}d"
+        )
+    if cur < min_ratio * orig:
+        return True, (
+            f"{INSUFFICIENT_COMPARABLE_PREFIX}: current re-backtest window {cur}d "
+            f"< {min_ratio:.0%} of original {orig}d — absolute-metric degradation "
+            f"comparison invalid (see #878)"
+        )
+    return False, ""
+
+
 def run_reeval_backtest(
     strategy_type_id,
     instrument_id,
@@ -260,6 +332,12 @@ def run_reeval_backtest(
     if df_1m is None or (hasattr(df_1m, "empty") and df_1m.empty):
         return {"error": "No data available"}
 
+    # #878: measure the current re-backtest's calendar-day span so the caller can
+    # gate the ABSOLUTE-metric degradation comparison on window comparability. On a
+    # box with only a thin data cache (ralph-live, ~4 days) this is tiny; on a box
+    # with full stitched history it spans the whole discovery window or more.
+    data_days = _window_days_from_index(df_1m)
+
     try:
         signals = strategy.generate_signals(data, params)
     except Exception as e:
@@ -291,6 +369,7 @@ def run_reeval_backtest(
             "p1_pass_rate": 0.0,
             "p2_pass_rate": 0.0,
             "p3_pass_rate": 0.0,
+            "data_days": data_days,
         }
 
     # Raw metrics — same formulas as src/main.py:791-825 (the discovery engine).
@@ -330,6 +409,7 @@ def run_reeval_backtest(
         "p1_pass_rate": float((apex.get("phase1") or {}).get("pr90", 0.0) or 0.0),
         "p2_pass_rate": float((apex.get("phase2") or {}).get("pr90", 0.0) or 0.0),
         "p3_pass_rate": float((apex.get("phase3") or {}).get("pr365", 0.0) or 0.0),
+        "data_days": data_days,
     }
 
 
@@ -354,7 +434,8 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
                        w.base_timeframe, w.contract_size,
                        r.max_drawdown, r.win_rate, r.profit_factor, r.total_trades,
                        r.apex_phase1_pr90, r.apex_phase2_pr90, r.apex_phase3_pr365,
-                       r.optimization_score
+                       r.optimization_score,
+                       r.backtest_start, r.backtest_end
                 FROM winners w
                 JOIN runs r ON r.id = w.run_id
                 WHERE w.id = :wid
@@ -399,6 +480,42 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
             min_trades=getattr(settings, "ralph_hard_degradation_min_trades", 20),
         ),
     )
+
+    # #878: comparable-data guard. The degradation verdicts above compare ABSOLUTE
+    # metrics (net profit, Apex score) of the current re-backtest to the winner's
+    # full-history discovery original — only valid when the current window spans a
+    # comparable LENGTH. When the current re-backtest window is materially shorter
+    # than the original discovery window (e.g. ralph-live's ~4-day cache vs a
+    # ~1-year discovery window, #813), the verdict is a data-window artifact, not
+    # real degradation. Mark it insufficient and NEUTRALIZE both the observe flag
+    # (no false transition Telegram, no bandit live-feedback contribution — both key
+    # off degradation_flag=TRUE) and the hard verdict (so arming auto-disable can
+    # never mass-kill a whole live book on thin data).
+    original_days = 0
+    bt_start = winner.backtest_start
+    bt_end = winner.backtest_end
+    if bt_start is not None and bt_end is not None:
+        try:
+            original_days = int((bt_end - bt_start).days) + 1
+        except Exception:  # noqa: BLE001
+            original_days = 0
+    current_days = int(current.get("data_days", 0) or 0)
+    insufficient, insufficient_reason = assess_window_comparability(
+        current_days,
+        original_days,
+        getattr(settings, "ralph_reeval_min_comparable_ratio", 0.9),
+    )
+    if insufficient:
+        degradation = DegradationResult(
+            is_degraded=False, reasons=[insufficient_reason], metrics=degradation.metrics
+        )
+        hard = HardDegradationResult(is_hard=False, reasons=[], metrics=hard.metrics)
+        log.info(
+            "winner_reeval_insufficient_comparable_data: winner_id=%s "
+            "current_days=%d original_days=%d min_ratio=%.2f",
+            winner_id, current_days, original_days,
+            getattr(settings, "ralph_reeval_min_comparable_ratio", 0.9),
+        )
 
     # Store in winner_performance table
     today = date.today()
@@ -481,6 +598,9 @@ async def reeval_winner(winner_id: str, settings=None) -> dict:
         "current": current,
         "original": original,
         "was_degraded_before": was_degraded_before,
+        "insufficient_comparable_data": insufficient,
+        "current_days": current_days,
+        "original_days": original_days,
         "degradation": {
             "is_degraded": degradation.is_degraded,
             "reasons": degradation.reasons,
@@ -527,6 +647,7 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
     transitions = []   # newly-degraded this run (was not degraded before)
     kill_candidates = []
     eval_errors = []   # winners that produced NO winner_performance row this run
+    insufficient = []  # #878: window too short vs original — verdict suppressed
 
     for wid in winner_ids:
         # Per-winner isolation: a raise here (or an {"error": ...} return) must not
@@ -546,6 +667,13 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             eval_errors.append((wid, result["error"]))
             log.error("winner_reeval_no_write: winner=%s error=%s", wid, result["error"])
             continue
+
+        # #878: a suppressed (insufficient-comparable-data) winner never sets the
+        # observe flag or a hard verdict, so it is intrinsically excluded from
+        # degraded/transitions/kill_candidates below AND from apply_live_feedback
+        # (which keys off degradation_flag=TRUE). Count it for the summary/log.
+        if result.get("insufficient_comparable_data"):
+            insufficient.append(wid)
 
         deg = result.get("degradation", {})
         if deg.get("is_degraded"):
@@ -579,6 +707,22 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
             "DEAD until fixed.\n"
             f"first error: {eval_errors[0][1][:200]}",
             no_telegram,
+        )
+
+    # #878: an all-insufficient run is the EXPECTED, SAFE state on a thin-data box
+    # (ralph-live's ~4-day cache vs full-history discovery originals) — degradation
+    # detection is correctly suppressed rather than mass-firing false positives. Log
+    # it clearly for observability, but do NOT Telegram-spam (it is expected until
+    # the box has full history, #813, or the job runs on ralph-discovery).
+    if winner_ids and len(insufficient) == (len(winner_ids) - len(eval_errors)) \
+            and insufficient:
+        log.warning(
+            "winner_reeval_ALL_INSUFFICIENT_COMPARABLE_DATA: %d/%d evaluated winners "
+            "had a re-backtest window too short vs their discovery original — "
+            "degradation verdicts SUPPRESSED (no alerts, no bandit feedback). "
+            "Expected on a thin-data box; give it full history (#813) or run on "
+            "ralph-discovery. See #878.",
+            len(insufficient), len(winner_ids) - len(eval_errors),
         )
 
     # Telegram on degradation transitions (observe surface — no mutation).
@@ -641,6 +785,8 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
         "eval_error_ids": [w for (w, _e) in eval_errors],
         "degraded": len(degraded),
         "degraded_ids": degraded,
+        "insufficient_comparable_data": len(insufficient),
+        "insufficient_comparable_data_ids": insufficient,
         "transitions": len(transitions),
         "auto_disable_armed": bool(
             getattr(settings, "ralph_degradation_auto_disable", False)
@@ -654,11 +800,13 @@ async def run_daily_reeval(settings=None, no_telegram: bool = False) -> dict:
 
     log.info(
         "daily_reeval_complete: total=%d evaluated=%d eval_errors=%d degraded=%d "
-        "transitions=%d armed=%s killed=%d deferred=%d errors=%d",
+        "insufficient_comparable_data=%d transitions=%d armed=%s killed=%d "
+        "deferred=%d errors=%d",
         summary["total"], summary["evaluated"], summary["eval_errors"],
-        summary["degraded"], summary["transitions"],
-        summary["auto_disable_armed"], summary["auto_disabled"],
-        summary["auto_deferred_open_position"], summary["auto_kill_errors"],
+        summary["degraded"], summary["insufficient_comparable_data"],
+        summary["transitions"], summary["auto_disable_armed"],
+        summary["auto_disabled"], summary["auto_deferred_open_position"],
+        summary["auto_kill_errors"],
     )
 
     # Issue #838 (H12): close the live->discovery loop. Now that today's

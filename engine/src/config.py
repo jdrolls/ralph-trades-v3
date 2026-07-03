@@ -350,6 +350,23 @@ class Settings(BaseSettings):
     ralph_hard_degradation_min_trades: int = Field(default=20)
     ralph_hard_degradation_require_persistence: bool = Field(default=True)
 
+    # #878: Comparable-data guard for winner_reeval degradation.
+    # The degradation check compares ABSOLUTE metrics (net profit, Apex score) of a
+    # current re-backtest to the winner's full-history discovery original. That
+    # comparison is only valid when the current re-backtest spans a window
+    # comparable in LENGTH to the original discovery window. Where the box caches
+    # only a thin slice (ralph-live holds ~4 days, #813), the current absolute net
+    # profit is a fraction of the original purely as a data-window artifact —
+    # profit_ratio≈0 for essentially every winner (100% false-positive degradation).
+    # When the current re-backtest's calendar-day span is below this fraction of the
+    # original discovery window, the row is marked ``insufficient_comparable_data``:
+    # degradation_flag stays FALSE, hard-degradation is forced OFF (so arming
+    # auto-disable can never mass-kill on thin data), and the transition Telegram +
+    # bandit live-feedback contribution are suppressed. Default 0.9 is deliberately
+    # conservative (favors suppression = safety); a box with full stitched history
+    # re-backtests a window >= the original, so the guard is a pass-through there.
+    ralph_reeval_min_comparable_ratio: float = Field(default=0.9)
+
     # CrossTrade API (replaces Tradovate for order execution)
     crosstrade_secret_key: str = Field(default="")
     crosstrade_webhook_url: str = Field(default="")
