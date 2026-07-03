@@ -49,6 +49,9 @@ if [ "${STUB_PSQL_RC:-0}" -ne 0 ]; then
     echo "psql: could not connect to server (stub)" >&2
     exit "${STUB_PSQL_RC}"
 fi
+# Optional stderr noise (server NOTICE/WARNING) — the watchdog must keep this OUT
+# of the data capture (regression guard for the 2>&1 fold bug).
+[ -n "${STUB_PSQL_STDERR:-}" ] && echo "${STUB_PSQL_STDERR}" >&2
 echo "${STUB_PSQL_OUT}"
 exit 0
 STUB
@@ -134,6 +137,26 @@ RC=$(STUB_CURL_HTTP=500 STUB_PSQL_OUT="2026-06-09T01:35:00|864000" run_wd)
 [ "$RC" = "0" ] && pass "T7 exit 0 (delivery failure is not fatal)" || fail "T7 exit $RC"
 [ ! -f "$STATE_FILE7" ] && pass "T7 failed delivery did NOT consume dedup slot" || fail "T7 wrote state despite failed delivery"
 grep -qi "NOT delivered\|FIRE-FAILED" "$WORK/out.log" && pass "T7 logged delivery failure" || fail "T7 no delivery-failure log"
+
+# ===== T8: psql stderr noise containing '|' must NOT break parse/dedup (Forge HIGH) =====
+STATE_DIR="$WORK/state8"
+STATE_FILE8="$STATE_DIR/firm-score-staleness-alerted-at"
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_STDERR="WARNING: idle | resetting" STUB_PSQL_OUT="2026-06-09T01:35:00|864000" run_wd)
+[ "$RC" = "0" ] && pass "T8 exit 0 despite stderr noise" || fail "T8 aborted on stderr noise (rc=$RC): $(cat "$WORK/out.log")"
+grep -q "Firm-scoring chain silent" "$TRANSCRIPT" && pass "T8 still fired (no missed alert on real outage)" || fail "T8 did NOT fire"
+[ -f "$STATE_FILE8" ] && [ "$(cat "$STATE_FILE8")" = "2026-06-09T01:35:00" ] \
+    && pass "T8 dedup key clean (stderr not folded into data)" || fail "T8 dedup key polluted/missing"
+
+# ===== T9: a NEW outage (different scored_at) while state exists must fire again =====
+STATE_DIR="$WORK/state9"
+STATE_FILE9="$STATE_DIR/firm-score-staleness-alerted-at"
+mkdir -p "$STATE_DIR"; echo "2026-06-01T01:00:00" > "$STATE_FILE9"   # prior alert (older outage)
+: > "$TRANSCRIPT"
+RC=$(STUB_PSQL_OUT="2026-06-23T23:59:00|500000" run_wd)   # different scored_at, still stale
+[ "$RC" = "0" ] && pass "T9 exit 0" || fail "T9 exit $RC"
+grep -q "Firm-scoring chain silent" "$TRANSCRIPT" && pass "T9 new outage fires (content-keyed, not file-existence)" || fail "T9 suppressed a NEW outage"
+[ "$(cat "$STATE_FILE9")" = "2026-06-23T23:59:00" ] && pass "T9 state advanced to new scored_at" || fail "T9 state not advanced"
 
 echo ""
 echo "════════════════════════════════════════"

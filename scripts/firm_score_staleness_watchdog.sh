@@ -96,18 +96,37 @@ send_telegram() {
 # --------------------------------------------------------------------------
 QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') FROM winner_firm_scores;"
 
-ROW=""
-if ! ROW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT_VAL" -U "$PGUSER_VAL" -d "$PGDB_VAL" -qAt -c "$QUERY" 2>&1); then
+# Capture stdout and stderr SEPARATELY. A `2>&1` capture would fold a psql
+# NOTICE/WARNING (server-side notice, connection teardown, async message) into
+# the data — and if that stderr text contains a '|', `${ROW##*|}` below yields a
+# non-numeric SECONDS_STALE, which under `set -u` aborts the arithmetic with an
+# "unbound variable" error (NO alert fires during a real outage) or pollutes the
+# content-keyed dedup slot. Keep stderr out of the data; log it only on failure.
+PSQL_ERR="$(mktemp "${TMPDIR:-/tmp}/firm-score-wd-err.XXXXXX")"
+ROW_RAW=""
+if ! ROW_RAW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT_VAL" -U "$PGUSER_VAL" -d "$PGDB_VAL" -qAt -c "$QUERY" 2>"$PSQL_ERR"); then
     # DB unreachable / query failed. We cannot distinguish "fresh" from "stale",
     # so do NOT fire a false alert — but exit non-zero so the unit shows red and
     # the operator notices the watchdog itself is impaired.
-    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: psql query failed: ${ROW}" >&2
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: psql query failed: $(cat "$PSQL_ERR" 2>/dev/null)" >&2
+    rm -f "$PSQL_ERR"
     exit 1
 fi
+rm -f "$PSQL_ERR"
 
+# Parse ONLY the last non-empty stdout line. With -qAt the result is a single
+# "iso|seconds" line; the tail is defensive against any stray stdout noise.
+ROW=$(printf '%s\n' "$ROW_RAW" | grep -v '^[[:space:]]*$' | tail -n1)
 MAX_SCORED_AT="${ROW%%|*}"
 SECONDS_STALE="${ROW##*|}"
-SECONDS_STALE="${SECONDS_STALE:--1}"
+
+# Validate numeric BEFORE any arithmetic. A non-numeric value means the query
+# returned something unexpected — treat it as watchdog-impaired (loud exit 1,
+# unit red) rather than aborting on `unbound variable` or firing a garbled alert.
+if ! [[ "$SECONDS_STALE" =~ ^-?[0-9]+$ ]]; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: unexpected psql output (non-numeric staleness): '${ROW}'" >&2
+    exit 1
+fi
 
 if [[ -z "$MAX_SCORED_AT" || "$SECONDS_STALE" == "-1" ]]; then
     # Empty table — no scores yet. Don't false-fire; just log.
