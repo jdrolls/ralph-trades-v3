@@ -49,13 +49,19 @@ EOF
 chmod +x "$STUB/ssh"
 : > "$WORK/ssh.log"
 
-REAL_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD)"
-OUT="$(cd "$REPO_ROOT" && PATH="$STUB:$PATH" bash "$SCRIPT" "$REAL_SHA" --dry-run 2>&1)"; RC=$?
+# Hermetic SHA: a real ANCESTOR commit that touches an OWNED service path, so
+# classification is deterministically service-bearing regardless of the branch
+# tip. (The PR's own tip is scripts-only → 'none' → would print no plan and this
+# test would be red on the very commit that introduces it — the Engineer/Anvil
+# HIGH.) `git log -n1 -- <paths>` from HEAD always finds a service ancestor.
+SVC_SHA="$(git -C "$REPO_ROOT" log --format=%H -n1 -- engine/ api/ dashboard/)"
+[ -n "$SVC_SHA" ] || die "Case1 — no service-bearing ancestor commit found"
+OUT="$(cd "$REPO_ROOT" && PATH="$STUB:$PATH" bash "$SCRIPT" "$SVC_SHA" --dry-run 2>&1)"; RC=$?
 [ "$RC" -eq 0 ] || die "Case1 — dry-run should exit 0 (got $RC)"
-echo "$OUT" | grep -q "classification:" || die "Case1 — dry-run must print classification"
+echo "$OUT" | grep -qE "classification: ralph" || die "Case1 — dry-run must classify a real service; got: $OUT"
 echo "$OUT" | grep -q "DRY-RUN complete" || die "Case1 — dry-run must print completion line"
 [ ! -s "$WORK/ssh.log" ] || die "Case1 — dry-run made ssh calls (must be ZERO): $(cat "$WORK/ssh.log")"
-ok "Case1 (AC1) — dry-run prints classification+plan, ZERO ssh mutations"
+ok "Case1 (AC1) — dry-run on a service-bearing SHA prints classification+plan, ZERO ssh"
 
 # From here on: source the script (main is guarded) and drive functions directly.
 resource
@@ -113,6 +119,20 @@ ralph_live_restart_safe && die "Case4f — unset CT/orders probes must FAIL CLOS
 [ "$BLOCK_REASON" = "crosstrade_not_flat_or_unverified" ] || die "Case4f — expected fail-closed crosstrade, got: $BLOCK_REASON"
 ok "Case4f — unset CrossTrade/orders probes FAIL CLOSED (money-path safe default)"
 
+# ── Case 4g (knowledge_652): a real CT probe returning []/empty (the degraded
+#    fail-OPEN shape) must NOT be trusted as flat — only literal FLAT passes. ──
+resource
+MERGE_SHA="deadbeef"; window_ok() { return 0; }; probe_db_open_positions() { echo 0; }
+AUTODEPLOY_ORDERS_CMD="echo 0"
+AUTODEPLOY_CT_CMD="printf []"          # degraded copier returns [] (fail-open shape)
+ralph_live_restart_safe && die "Case4g — CT '[]' (degraded) must block, not pass"
+[ "$BLOCK_REASON" = "crosstrade_not_flat_or_unverified" ] || die "Case4g — wrong reason: $BLOCK_REASON"
+AUTODEPLOY_CT_CMD="true"               # empty output, exit 0
+ralph_live_restart_safe && die "Case4g — empty CT output must block"
+AUTODEPLOY_CT_CMD="echo FLAT"          # genuine live-and-flat → the ONLY pass token
+ralph_live_restart_safe || die "Case4g — real FLAT + 0 orders must PASS (reason=$BLOCK_REASON)"
+ok "Case4g — CT '[]'/empty (degraded fail-open) blocks; only literal FLAT passes the copier gate"
+
 # ── Case 5 (session-awareness): window_safe_at across CT sessions ──
 resource
 ep() { TZ='America/Chicago' date -j -f '%Y-%m-%d %H:%M' "$1" +%s 2>/dev/null \
@@ -141,33 +161,54 @@ grep -qE '^QUEUED: outside_safe_window next_window=' "$WORK/q.out" \
   || die "Case6 — missing machine-readable QUEUED line; got: $(cat "$WORK/q.out")"
 ok "Case6 (AC4) — gated restart emits 'QUEUED: <reason> next_window=<ts>' (exit-42 path)"
 
-# ── Case 7 (AC2): SHA-assert failure aborts before any service is touched ──
+# ── Case 7 (AC2): SHA-assert (containment) failure aborts before any service ──
+# After pull, merge_sha is NOT reachable from HEAD (pull broke / wrong sha) →
+# rollback, service NEVER deployed. box_git fails the merge-base containment
+# probe but succeeds fetch/pull.
 resource
 MERGE_SHA="target999"
 : > "$WORK/service.log"; : > "$WORK/rollback.log"
-box_git() { return 0; }                                  # fetch/pull succeed
-_head_calls=0
-probe_remote_head() { _head_calls=$((_head_calls+1)); if [ "$_head_calls" -eq 1 ]; then echo "priorsha"; else echo "WRONGSHA"; fi; }
+box_git() { case "$*" in *merge-base*) return 1;; esac; return 0; }   # containment FAILS; fetch/pull ok
+probe_remote_head() { echo "priorsha"; }
 run_service_deploy() { echo "DEPLOY_CALLED $*" >> "$WORK/service.log"; }
 rollback_box() { echo "ROLLBACK $*" >> "$WORK/rollback.log"; }
 verify_web_service() { return 0; }
 deploy_web_service "ralph-api"; DRC=$?
-[ "$DRC" -ne 0 ] || die "Case7 — SHA mismatch must make deploy_web_service return non-zero (got $DRC)"
-[ ! -s "$WORK/service.log" ] || die "Case7 — service deploy ran despite SHA mismatch: $(cat "$WORK/service.log")"
-grep -q ROLLBACK "$WORK/rollback.log" || die "Case7 — rollback must fire on SHA mismatch"
-ok "Case7 (AC2) — SHA-assert failure → non-zero, rollback fired, service NEVER deployed"
+[ "$DRC" -ne 0 ] || die "Case7 — SHA-assert(containment) failure must return non-zero (got $DRC)"
+[ ! -s "$WORK/service.log" ] || die "Case7 — service deploy ran despite SHA-assert failure: $(cat "$WORK/service.log")"
+grep -q ROLLBACK "$WORK/rollback.log" || die "Case7 — rollback must fire on SHA-assert failure"
+ok "Case7 (AC2) — SHA-assert(containment) failure → non-zero, rollback fired, service NEVER deployed"
 
-# ── Case 8 (ISC-10): idempotency — already at SHA → verify-only, no pull ──
+# ── Case 7b (Anvil HIGH-2): origin advanced PAST merge_sha → HEAD still CONTAINS
+#    it → deploy proceeds, box is NOT rolled back to older code. ──
+resource
+MERGE_SHA="target999"
+: > "$WORK/service.log"; : > "$WORK/rollback.log"
+_mb=0
+# 1st merge-base (pre-pull idempotency) = not-yet-contained → proceed to pull;
+# 2nd (post-pull) = contained (HEAD advanced past merge_sha) → assert passes.
+box_git() { case "$*" in *merge-base*) _mb=$((_mb+1)); [ "$_mb" -ge 2 ] && return 0 || return 1;; esac; return 0; }
+probe_remote_head() { echo "newerhead"; }                # HEAD is ahead of merge_sha
+run_service_deploy() { echo "DEPLOY $*" >> "$WORK/service.log"; }
+rollback_box() { echo "ROLLBACK $*" >> "$WORK/rollback.log"; }
+verify_web_service() { return 0; }
+deploy_web_service "ralph-api"; DRC=$?
+[ "$DRC" -eq 0 ] || die "Case7b — advanced-origin deploy must succeed (got $DRC)"
+grep -q DEPLOY "$WORK/service.log" || die "Case7b — service must deploy when HEAD contains merge_sha"
+[ ! -s "$WORK/rollback.log" ] || die "Case7b — must NOT roll back to older code when origin advanced past merge_sha"
+ok "Case7b (Anvil HIGH-2) — origin advanced past merge_sha → containment passes, NO false rollback"
+
+# ── Case 8 (ISC-10): idempotency — box already CONTAINS merge_sha → verify-only ──
 resource
 : > "$WORK/boxgit.log"
 MERGE_SHA="samesha"
-box_git() { echo "BOXGIT $*" >> "$WORK/boxgit.log"; return 0; }
+box_git() { echo "BOXGIT $*" >> "$WORK/boxgit.log"; return 0; }   # merge-base→0 (contained)
 probe_remote_head() { echo "samesha"; }
 PRIOR_SHA=""
 pull_and_assert "ralph-live"; PRC=$?
-[ "$PRC" -eq 0 ] || die "Case8 — already-at-SHA pull_and_assert should return 0 (got $PRC)"
-grep -qE 'BOXGIT (fetch|pull)' "$WORK/boxgit.log" && die "Case8 — no fetch/pull must run when already at SHA: $(cat "$WORK/boxgit.log")"
-ok "Case8 (ISC-10) — already-at-SHA is verify-only (no fetch/pull mutation)"
+[ "$PRC" -eq 0 ] || die "Case8 — already-contained pull_and_assert should return 0 (got $PRC)"
+grep -qE 'BOXGIT (fetch|pull)' "$WORK/boxgit.log" && die "Case8 — no fetch/pull must run when already contained: $(cat "$WORK/boxgit.log")"
+ok "Case8 (ISC-10) — already-contained SHA is verify-only (no fetch/pull mutation)"
 
 # ── Case 9 (AC5): rollback restores prior SHA on a real bare/test repo ──
 resource

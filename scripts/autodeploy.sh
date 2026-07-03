@@ -257,11 +257,20 @@ classify_paths() {
   echo "$out"
 }
 
-# classify_services <merge_sha> — the target service tokens for a merge commit,
-# derived from its changed paths (git diff-tree → classify_paths).
+# classify_services <merge_sha> — the target service tokens for a commit,
+# derived from its changed paths. Uses the FIRST-PARENT diff (`<sha>^1..<sha>`)
+# so it is correct for BOTH squash-merge commits (single parent — the default
+# gh flow) AND true 2-parent merge commits (whose `git diff-tree` combined diff
+# is empty, which would silently classify "none" — Engineer HIGH). Falls back to
+# diff-tree for a parentless root commit. Guarded so a diff failure under set -e
+# yields an empty list (→ "none"), not an abort (Anvil LOW-1).
 classify_services() {
   local sha="$1" files
-  files="$(git diff-tree --no-commit-id --name-only -r "$sha" 2>/dev/null)"
+  if git rev-parse --verify -q "${sha}^1" >/dev/null 2>&1; then
+    files="$(git diff --name-only "${sha}^1" "$sha" 2>/dev/null)" || files=""
+  else
+    files="$(git diff-tree --no-commit-id --name-only -r "$sha" 2>/dev/null)" || files=""
+  fi
   printf '%s\n' "$files" | classify_paths
 }
 
@@ -308,9 +317,12 @@ pull_and_assert() {
   fi
   PRIOR_SHA="$prior"   # export to caller for rollback
 
-  # Idempotency: already at the target SHA → verify-only, no pull mutation.
-  if [ "$prior" = "$MERGE_SHA" ]; then
-    log "= [$host] already at $MERGE_SHA — verify-only (no pull)"
+  # Idempotency / already-ahead: if the box already CONTAINS the merge sha
+  # (HEAD == merge_sha, OR HEAD has advanced past it via a later merge),
+  # verify-only — no pull mutation. Containment, not equality: a box that is
+  # legitimately ahead of merge_sha is correctly deployed, never rolled back.
+  if box_git "$host" merge-base --is-ancestor "$MERGE_SHA" HEAD >/dev/null 2>&1; then
+    log "= [$host] already contains $MERGE_SHA (HEAD=$prior) — verify-only (no pull)"
     return 0
   fi
 
@@ -324,11 +336,21 @@ pull_and_assert() {
   ec=0
   head="$(probe_remote_head "$host")" || ec=$?
   if [ "$ec" -ne 0 ]; then log "✗ [$host] cannot read HEAD after pull"; return 1; fi
-  if [ "$head" != "$MERGE_SHA" ]; then
-    log "✗ [$host] SHA-assert FAILED: HEAD=$head expected=$MERGE_SHA"
+  # SHA-assert = CONTAINMENT: merge_sha must be an ancestor of (or equal to) the
+  # post-pull HEAD. Strict equality would false-fail — and then ROLL BACK the
+  # money-path box to OLDER code — whenever origin/main legitimately advanced
+  # past merge_sha between merge and deploy (a routine sequential FixIssue merge
+  # or the parity self-heal cron's own pull). Roll back only on a real failure:
+  # merge_sha NOT reachable from HEAD (pull broke / box diverged / wrong sha).
+  if ! box_git "$host" merge-base --is-ancestor "$MERGE_SHA" HEAD >/dev/null 2>&1; then
+    log "✗ [$host] SHA-assert FAILED: HEAD=$head does NOT contain expected=$MERGE_SHA"
     return 1
   fi
-  log "✓ [$host] pulled + SHA-assert OK (HEAD=$MERGE_SHA)"
+  if [ "$head" = "$MERGE_SHA" ]; then
+    log "✓ [$host] pulled + SHA-assert OK (HEAD=$MERGE_SHA)"
+  else
+    log "✓ [$host] pulled + SHA-assert OK (HEAD=$head contains $MERGE_SHA — origin advanced)"
+  fi
   return 0
 }
 
@@ -358,12 +380,17 @@ verify_web_service() {
     ssh "${SSH_OPTS[@]}" "$host" "curl -fsS $health" >/dev/null 2>&1 || ec=$?
     if [ "$ec" -ne 0 ]; then log "✗ [$host] health check failed: $health"; return 1; fi
   fi
-  # Journal error scan (best-effort; ERROR/Traceback in the last 60s fails).
+  # Journal error scan (ERROR/Traceback in the last 60s fails). If the journal
+  # ssh itself flakes we must NOT silently fall through to "healthy" (that would
+  # be fail-OPEN) — surface a loud WARN and rely on the authoritative is-active
+  # + health checks above, which already passed.
   ec=0
   local errs
   errs="$(ssh "${SSH_OPTS[@]}" "$host" \
     "journalctl --user -u $unit --since -60s --no-pager 2>/dev/null | grep -cE 'ERROR|Traceback' || true")" || ec=$?
-  if [ "$ec" -eq 0 ] && [ -n "$errs" ] && [ "$errs" != "0" ]; then
+  if [ "$ec" -ne 0 ]; then
+    log "⚠ [$host] $unit journal scan unavailable (ssh rc=$ec) — relying on is-active+health"
+  elif [ -n "$errs" ] && [ "$errs" != "0" ]; then
     log "✗ [$host] $unit: $errs ERROR/Traceback line(s) in journal (last 60s)"
     return 1
   fi
@@ -394,7 +421,11 @@ deploy_web_service() {
   if ! verify_web_service "$LIVE_HOST" "$unit" "$health"; then
     log "✗ [$service] verify failed — rolling back + redeploying prior"
     rollback_box "$LIVE_HOST" "$PRIOR_SHA"
-    run_service_deploy "$LIVE_HOST" "$script" || true
+    local rec=0
+    run_service_deploy "$LIVE_HOST" "$script" || rec=$?
+    if [ "$rec" -ne 0 ]; then
+      log "CRITICAL: [$service] prior-build redeploy FAILED (rc=$rec) during rollback — $service may be serving a stale/broken build; manual intervention required"
+    fi
     return 1
   fi
   log "✓ [$service] deployed + verified"
@@ -444,7 +475,11 @@ deploy_live() {
     if ! verify_ralph_live; then
       log "✗ [ralph-live] post-restart verify failed — rolling back"
       rollback_box "$LIVE_HOST" "$PRIOR_SHA"
-      restart_ralph_live || true
+      local rec=0
+      restart_ralph_live || rec=$?
+      if [ "$rec" -ne 0 ]; then
+        log "CRITICAL: [ralph-live] prior-code restart FAILED (rc=$rec) during rollback — the money-path executor may be DOWN; manual intervention required NOW"
+      fi
       return 1
     fi
     log "✓ [ralph-live] restarted + verified"
