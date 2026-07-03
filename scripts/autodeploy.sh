@@ -1,0 +1,580 @@
+#!/usr/bin/env bash
+# ssh command strings in this script intentionally expand local vars (REPO_LIVE,
+# $unit, $script, $health) on the CLIENT side before sending to the box — the
+# same ssh idiom the rest of the repo uses (check-deploy-parity.sh,
+# post_market_audit_pipeline.sh). Silence the client-side-expansion note.
+# shellcheck disable=SC2029
+# =============================================================================
+# autodeploy.sh — deterministic, idempotent per-service deploy+verify rails
+#
+# ONE deploy entrypoint for the autonomous FixIssue loop (issue #880). The
+# orchestrator (dora-cc IssueChain deploy stage) calls this instead of
+# hand-rolling ssh command chains. git is the SINGLE deploy plane (#743): code
+# reaches the boxes via `git pull --ff-only`, never rsync/Syncthing.
+#
+#   Usage:  scripts/autodeploy.sh <merge_sha> [--allow-restart] [--dry-run]
+#
+# Runs on the Mac orchestrator (has `ssh ralph-live` / `ssh ralph-discovery`).
+# Classifies the merge commit's changed paths → per-service rails:
+#   dashboard/**                                   -> ralph-dashboard (ralph-live)
+#   api/**                                         -> ralph-api       (ralph-live)
+#   engine/src/live|crosstrade|tradovate/**        -> ralph-live svc  (money path)
+#   engine/** (else)                               -> ralph-engine    (ralph-discovery)
+#   docs/** | *.md only                            -> no-op (docs-only)
+#
+# Deploy discipline:
+#   - pull --ff-only on the target box, assert HEAD == <merge_sha> (SHA-assert).
+#   - ralph-api / ralph-dashboard: run the box deploy script (build + restart),
+#     then verify (systemctl is-active + health curl + journal error scan).
+#   - ralph-engine: pull + SHA-assert; NO forced restart during the market-hours
+#     discovery pause — new code auto-loads on the next off-market start /
+#     nightly-batch (feedback_ralph_engine_deploy_relay_verify). Optional
+#     off-market restart only with --allow-restart.
+#   - ralph-live (money path): pull + SHA-assert. DEFAULT = hot-reload, NO
+#     restart (executor hot-reloads strategy config from DB within 60s —
+#     knowledge_executor_hot_reload_60s). Restart ONLY with --allow-restart AND
+#     ALL of: inside a CME-maintenance / weekend safe window, DB flat, CrossTrade
+#     copier live-and-flat (NOT []-on-degraded, knowledge_652_copier_liveness_probe),
+#     zero working orders. Otherwise exit 42 (queued) with the blocking reason.
+#
+# Exit codes:
+#   0   deployed + verified (or docs-only / hot-reload-verified / already-at-SHA)
+#   42  restart requested but gated by an unsafe window / non-flat account
+#   1   a verify failed and the box was rolled back to its prior SHA
+#
+# Gotcha #81: `set -euo pipefail` is on; every captured exit uses the
+# `EXIT_CODE=0; cmd || EXIT_CODE=$?` pattern — NEVER a bare `cmd; EXIT_CODE=$?`
+# (the shell aborts at set -e before the capture line).
+#
+# Testable seams (all overridable so the stub-harness can drive the gate/rollback
+# without touching a live box): box_git, probe_remote_head, probe_db_open_positions,
+# probe_crosstrade_flat, probe_working_orders, run_service_deploy,
+# restart_ralph_live, now_epoch, and the AUTODEPLOY_DB_CMD / AUTODEPLOY_CT_CMD /
+# AUTODEPLOY_ORDERS_CMD / AUTODEPLOY_LOG env knobs.
+# =============================================================================
+
+set -euo pipefail
+
+# ---- Configuration ---------------------------------------------------------
+# Tilde is intentionally NOT expanded locally — it must reach the remote box
+# unexpanded so $HOME resolves there (same as check-deploy-parity.sh's REPO_DORA).
+# shellcheck disable=SC2088
+REPO_LIVE='~/live/ralph-trades-v3'        # literal $HOME on the remote box
+LIVE_HOST="${AUTODEPLOY_LIVE_HOST:-ralph-live}"
+DISCOVERY_HOST="${AUTODEPLOY_DISCOVERY_HOST:-ralph-discovery}"
+
+# Read-only DB probe command (word-split with `read -ra`, like post_market_audit_pipeline.sh).
+# Default streams SQL over ssh to ralph-live psql. Override for tests.
+AUTODEPLOY_DB_CMD="${AUTODEPLOY_DB_CMD:-ssh ${LIVE_HOST} PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph -t -A}"
+
+# Optional real CrossTrade / working-orders probe commands. When UNSET the
+# corresponding flat-check FAILS CLOSED (blocks the restart → exit 42) — a
+# money-path-safe default: we never trust an unverified "flat", per the
+# fail-open warning in knowledge_652_copier_liveness_probe. Wire these to a
+# real liveness+positions probe (expected stdout: FLAT / NOTFLAT for CT; an
+# integer count for orders) to enable autonomous restarts.
+AUTODEPLOY_CT_CMD="${AUTODEPLOY_CT_CMD:-}"
+AUTODEPLOY_ORDERS_CMD="${AUTODEPLOY_ORDERS_CMD:-}"
+
+AUTODEPLOY_LOG="${AUTODEPLOY_LOG:-$HOME/Library/Logs/ralph-autodeploy.log}"
+
+SSH_OPTS=(-o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o BatchMode=yes)
+
+# Runtime flags (parsed in main).
+DRY_RUN=0
+ALLOW_RESTART=0
+MERGE_SHA=""
+
+# Global set by ralph_live_restart_safe when it blocks.
+BLOCK_REASON=""
+
+# ---- Logging ---------------------------------------------------------------
+log() {
+  local ts
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local line="[$ts] $*"
+  echo "$line"
+  # Best-effort logfile; never let a bad log path abort the deploy.
+  if [ -n "${AUTODEPLOY_LOG:-}" ]; then
+    mkdir -p "$(dirname "$AUTODEPLOY_LOG")" 2>/dev/null || true
+    echo "$line" >> "$AUTODEPLOY_LOG" 2>/dev/null || true
+  fi
+}
+
+# ---- Portable time helpers (BSD date on macOS, GNU date on Linux) -----------
+now_epoch() { date +%s; }
+
+# fmt_epoch <epoch> <strftime-fmt> — format an arbitrary epoch in America/Chicago.
+fmt_epoch() {
+  local epoch="$1" fmt="$2"
+  # GNU date first, then BSD date.
+  TZ='America/Chicago' date -d "@$epoch" +"$fmt" 2>/dev/null \
+    || TZ='America/Chicago' date -r "$epoch" +"$fmt" 2>/dev/null
+}
+
+# window_safe_at <epoch> — 0 if the CME/Globex account is in a safe restart
+# window at <epoch> (CT): the daily maintenance break (16:00–16:59 CT Sun–Thu
+# evenings, i.e. Mon–Thu top-of-session halt) OR the weekend (Fri 16:00 CT →
+# Sun 17:00 CT). A single "market closed" boolean is wrong for Globex — this is
+# per-session aware.
+window_safe_at() {
+  local epoch="$1" dow hour
+  dow="$(fmt_epoch "$epoch" %u)"    # 1=Mon .. 7=Sun
+  hour="$(fmt_epoch "$epoch" %H)"   # 00..23
+  # Guard against an unparseable epoch → treat as UNSAFE (fail-closed).
+  [[ "$dow" =~ ^[1-7]$ && "$hour" =~ ^[0-9]{2}$ ]] || return 1
+  hour=$((10#$hour))
+  # Weekend: Fri>=16:00, all Sat, Sun<17:00.
+  if { [ "$dow" -eq 5 ] && [ "$hour" -ge 16 ]; } \
+     || [ "$dow" -eq 6 ] \
+     || { [ "$dow" -eq 7 ] && [ "$hour" -lt 17 ]; }; then
+    return 0
+  fi
+  # Daily CME maintenance break 16:00–16:59 CT, Mon–Thu.
+  if [ "$dow" -ge 1 ] && [ "$dow" -le 4 ] && [ "$hour" -eq 16 ]; then
+    return 0
+  fi
+  return 1
+}
+
+window_ok() { window_safe_at "$(now_epoch)"; }
+
+# next_window_ts — ISO-8601 (CT) start of the next safe restart window. Steps
+# forward in 30-min increments (up to 7 days) to the first hour that satisfies
+# window_safe_at, rounded to the top of that hour.
+next_window_ts() {
+  local now step epoch
+  now="$(now_epoch)"
+  for step in $(seq 1 336); do
+    epoch=$(( now + step * 1800 ))
+    if window_safe_at "$epoch"; then
+      # Round down to the hour boundary for a clean window-start hint.
+      local mm; mm="$(fmt_epoch "$epoch" %M)"
+      epoch=$(( epoch - (10#$mm) * 60 ))
+      fmt_epoch "$epoch" '%Y-%m-%dT%H:00%z'
+      return 0
+    fi
+  done
+  echo "unknown"
+}
+
+# ---- Remote seams (overridable for tests) ----------------------------------
+# box_git <host> <git args...> — run `git <args>` in the repo on <host> via ssh.
+box_git() {
+  local host="$1"; shift
+  ssh "${SSH_OPTS[@]}" "$host" "cd $REPO_LIVE && git $*"
+}
+
+# probe_remote_head <host> — print the box's current HEAD sha.
+probe_remote_head() { box_git "$1" rev-parse HEAD; }
+
+# probe_db_open_positions — print the count of open live_positions, or "ERR"
+# (fail-closed → the gate blocks) if the query fails.
+probe_db_open_positions() {
+  local sql="SELECT count(*) FROM live_positions WHERE closed_at IS NULL;"
+  local out ec=0 dbc
+  read -ra dbc <<< "$AUTODEPLOY_DB_CMD"
+  out="$(printf '%s\n' "$sql" | "${dbc[@]}" 2>/dev/null)" || ec=$?
+  if [ "$ec" -ne 0 ]; then echo "ERR"; return 0; fi
+  echo "$out" | tr -d '[:space:]'
+}
+
+# probe_crosstrade_flat — 0 if the CrossTrade copier is LIVE and flat, 1
+# otherwise. FAILS CLOSED (returns 1) when AUTODEPLOY_CT_CMD is unset or does
+# not print exactly "FLAT" — we never trust a []-on-degraded flat.
+probe_crosstrade_flat() {
+  if [ -z "$AUTODEPLOY_CT_CMD" ]; then
+    return 1
+  fi
+  local out ec=0 ctc
+  read -ra ctc <<< "$AUTODEPLOY_CT_CMD"
+  out="$("${ctc[@]}" 2>/dev/null)" || ec=$?
+  if [ "$ec" -ne 0 ]; then return 1; fi
+  [ "$(echo "$out" | tr -d '[:space:]')" = "FLAT" ]
+}
+
+# probe_working_orders — print the count of working orders/brackets, or "ERR"
+# (fail-closed) when AUTODEPLOY_ORDERS_CMD is unset or the probe fails.
+probe_working_orders() {
+  if [ -z "$AUTODEPLOY_ORDERS_CMD" ]; then
+    echo "ERR"; return 0
+  fi
+  local out ec=0 oc
+  read -ra oc <<< "$AUTODEPLOY_ORDERS_CMD"
+  out="$("${oc[@]}" 2>/dev/null)" || ec=$?
+  if [ "$ec" -ne 0 ]; then echo "ERR"; return 0; fi
+  echo "$out" | tr -d '[:space:]'
+}
+
+# run_service_deploy <host> <deploy-script-relpath> — run a box deploy script
+# (build + restart) over ssh. bun is not on the non-interactive PATH (gotcha
+# #7/#54-57) so export it before invoking.
+run_service_deploy() {
+  local host="$1" script="$2"
+  ssh "${SSH_OPTS[@]}" "$host" \
+    "export PATH=\$HOME/.bun/bin:\$PATH && cd $REPO_LIVE && bash $script"
+}
+
+# restart_ralph_live — restart the system-level money-path executor. NOPASSWD
+# is scoped to the EXACT argv `/usr/bin/systemctl restart ralph-live` (full
+# path, NO .service suffix — gotcha #8/#25).
+restart_ralph_live() {
+  ssh "${SSH_OPTS[@]}" "$LIVE_HOST" "sudo -n /usr/bin/systemctl restart ralph-live"
+}
+
+# ---- Service classification ------------------------------------------------
+# classify_paths — read a newline-delimited changed-path list on stdin, print
+# the target service tokens (space-sep) / "docs-only" / "none". Pure (no git):
+# unit-testable with a synthetic file list.
+classify_paths() {
+  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 non_doc=0 seen=0
+  local f
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    seen=1
+    case "$f" in
+      docs/*|*.md) : ;;                        # documentation — no service
+      dashboard/*) want_dashboard=1; non_doc=1 ;;
+      api/*)       want_api=1;       non_doc=1 ;;
+      engine/src/live/*|engine/src/crosstrade/*|engine/src/tradovate/*)
+                   want_live=1;      non_doc=1 ;;
+      engine/*)    want_engine=1;    non_doc=1 ;;
+      *)           non_doc=1 ;;                 # other code — no owned service
+    esac
+  done
+
+  if [ "$seen" -eq 0 ]; then echo "none"; return 0; fi
+  if [ "$non_doc" -eq 0 ]; then echo "docs-only"; return 0; fi
+
+  local out=""
+  [ "$want_dashboard" -eq 1 ] && out+=" ralph-dashboard"
+  [ "$want_api" -eq 1 ]       && out+=" ralph-api"
+  [ "$want_live" -eq 1 ]      && out+=" ralph-live"
+  [ "$want_engine" -eq 1 ]    && out+=" ralph-engine"
+  # Trim; if only non-owned code changed, there is nothing to deploy.
+  out="$(echo "$out" | sed 's/^ *//;s/ *$//')"
+  [ -z "$out" ] && out="none"
+  echo "$out"
+}
+
+# classify_services <merge_sha> — the target service tokens for a merge commit,
+# derived from its changed paths (git diff-tree → classify_paths).
+classify_services() {
+  local sha="$1" files
+  files="$(git diff-tree --no-commit-id --name-only -r "$sha" 2>/dev/null)"
+  printf '%s\n' "$files" | classify_paths
+}
+
+# ---- ralph-live restart safety gate ----------------------------------------
+# ralph_live_restart_safe — 0 if it is safe to restart the money-path executor;
+# 1 (with BLOCK_REASON set) otherwise. Three flat-checks + the session window;
+# each independently blocks. FAILS CLOSED on any ambiguous / errored probe.
+ralph_live_restart_safe() {
+  BLOCK_REASON=""
+  if ! window_ok; then
+    BLOCK_REASON="outside_safe_window"
+    return 1
+  fi
+  local dbpos
+  dbpos="$(probe_db_open_positions)"
+  if [ "$dbpos" != "0" ]; then
+    BLOCK_REASON="db_open_positions=$dbpos"
+    return 1
+  fi
+  if ! probe_crosstrade_flat; then
+    BLOCK_REASON="crosstrade_not_flat_or_unverified"
+    return 1
+  fi
+  local orders
+  orders="$(probe_working_orders)"
+  if [ "$orders" != "0" ]; then
+    BLOCK_REASON="working_orders=$orders"
+    return 1
+  fi
+  return 0
+}
+
+# ---- Per-service deploy ----------------------------------------------------
+# pull_and_assert <host> — record prior SHA, pull --ff-only, assert HEAD ==
+# MERGE_SHA. Echoes the prior SHA on stdout for the caller's rollback record.
+# Returns 0 on match, 1 on any failure (caller rolls back).
+pull_and_assert() {
+  local host="$1" prior head
+  local ec=0
+  prior="$(probe_remote_head "$host")" || ec=$?
+  if [ "$ec" -ne 0 ] || [ -z "$prior" ]; then
+    log "✗ [$host] cannot read prior HEAD — aborting before any pull"
+    return 1
+  fi
+  PRIOR_SHA="$prior"   # export to caller for rollback
+
+  # Idempotency: already at the target SHA → verify-only, no pull mutation.
+  if [ "$prior" = "$MERGE_SHA" ]; then
+    log "= [$host] already at $MERGE_SHA — verify-only (no pull)"
+    return 0
+  fi
+
+  ec=0
+  box_git "$host" fetch origin main -q || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [$host] git fetch failed"; return 1; fi
+  ec=0
+  box_git "$host" pull --ff-only origin main || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [$host] git pull --ff-only failed"; return 1; fi
+
+  ec=0
+  head="$(probe_remote_head "$host")" || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [$host] cannot read HEAD after pull"; return 1; fi
+  if [ "$head" != "$MERGE_SHA" ]; then
+    log "✗ [$host] SHA-assert FAILED: HEAD=$head expected=$MERGE_SHA"
+    return 1
+  fi
+  log "✓ [$host] pulled + SHA-assert OK (HEAD=$MERGE_SHA)"
+  return 0
+}
+
+# rollback_box <host> <prior_sha> — hard-reset the box to its prior SHA (the
+# rollback path ONLY; never history rewrite on origin). Emits CRITICAL.
+rollback_box() {
+  local host="$1" prior="$2"
+  log "CRITICAL: rolling back $host to prior SHA $prior"
+  local ec=0
+  box_git "$host" reset --hard "$prior" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "CRITICAL: rollback reset FAILED on $host — manual intervention required"
+    return 1
+  fi
+  log "✓ [$host] rolled back to $prior"
+  return 0
+}
+
+# verify_web_service <host> <systemd-unit> <health-url|-> — is-active + health
+# curl + journal error scan. Returns 0 healthy, 1 unhealthy.
+verify_web_service() {
+  local host="$1" unit="$2" health="$3" ec=0
+  ssh "${SSH_OPTS[@]}" "$host" "systemctl --user is-active $unit" >/dev/null 2>&1 || ec=$?
+  if [ "$ec" -ne 0 ]; then log "✗ [$host] $unit not active"; return 1; fi
+  if [ "$health" != "-" ]; then
+    ec=0
+    ssh "${SSH_OPTS[@]}" "$host" "curl -fsS $health" >/dev/null 2>&1 || ec=$?
+    if [ "$ec" -ne 0 ]; then log "✗ [$host] health check failed: $health"; return 1; fi
+  fi
+  # Journal error scan (best-effort; ERROR/Traceback in the last 60s fails).
+  ec=0
+  local errs
+  errs="$(ssh "${SSH_OPTS[@]}" "$host" \
+    "journalctl --user -u $unit --since -60s --no-pager 2>/dev/null | grep -cE 'ERROR|Traceback' || true")" || ec=$?
+  if [ "$ec" -eq 0 ] && [ -n "$errs" ] && [ "$errs" != "0" ]; then
+    log "✗ [$host] $unit: $errs ERROR/Traceback line(s) in journal (last 60s)"
+    return 1
+  fi
+  log "✓ [$host] $unit healthy"
+  return 0
+}
+
+# deploy_web_service <service> — ralph-api or ralph-dashboard on ralph-live.
+deploy_web_service() {
+  local service="$1" script unit health
+  case "$service" in
+    ralph-api)       script="scripts/deploy-api.sh";       unit="ralph-api";       health="localhost:4000/api/health" ;;
+    ralph-dashboard) script="scripts/deploy-dashboard.sh"; unit="ralph-dashboard"; health="localhost:3000" ;;
+    *) log "✗ unknown web service: $service"; return 1 ;;
+  esac
+
+  PRIOR_SHA=""
+  if ! pull_and_assert "$LIVE_HOST"; then
+    [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  local ec=0
+  run_service_deploy "$LIVE_HOST" "$script" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "✗ [$service] deploy script failed — rolling back"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA"; return 1
+  fi
+  if ! verify_web_service "$LIVE_HOST" "$unit" "$health"; then
+    log "✗ [$service] verify failed — rolling back + redeploying prior"
+    rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    run_service_deploy "$LIVE_HOST" "$script" || true
+    return 1
+  fi
+  log "✓ [$service] deployed + verified"
+  return 0
+}
+
+# deploy_engine — discovery engine on ralph-discovery. Pull + SHA-assert; NO
+# forced restart during the market-hours pause. Optional off-market restart
+# with --allow-restart. Returns 0 (deferred restart is a normal success).
+deploy_engine() {
+  PRIOR_SHA=""
+  if ! pull_and_assert "$DISCOVERY_HOST"; then
+    [ -n "$PRIOR_SHA" ] && rollback_box "$DISCOVERY_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  if [ "$ALLOW_RESTART" -eq 1 ] && window_ok; then
+    local ec=0
+    ssh "${SSH_OPTS[@]}" "$DISCOVERY_HOST" "systemctl --user restart ralph-engine" || ec=$?
+    if [ "$ec" -ne 0 ]; then log "✗ [ralph-engine] restart failed"; return 1; fi
+    log "✓ [ralph-engine] restarted (off-market)"
+  else
+    log "= [ralph-engine] code deployed; restart deferred — new code loads on the next off-market start / nightly-batch"
+  fi
+  return 0
+}
+
+# deploy_live — money-path executor on ralph-live. Pull + SHA-assert. DEFAULT
+# hot-reload (no restart). Restart only with --allow-restart AND the safety
+# gate. Sets DEPLOY_QUEUED=1 (→ overall exit 42) when a restart is gated.
+deploy_live() {
+  PRIOR_SHA=""
+  if ! pull_and_assert "$LIVE_HOST"; then
+    [ -n "$PRIOR_SHA" ] && rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+    return 1
+  fi
+  if [ "$ALLOW_RESTART" -ne 1 ]; then
+    log "= [ralph-live] hot-reload path — code deployed, NO restart (executor hot-reloads config within 60s)"
+    return 0
+  fi
+  if ralph_live_restart_safe; then
+    local ec=0
+    restart_ralph_live || ec=$?
+    if [ "$ec" -ne 0 ]; then
+      log "✗ [ralph-live] restart failed — rolling back"
+      rollback_box "$LIVE_HOST" "$PRIOR_SHA"; return 1
+    fi
+    if ! verify_ralph_live; then
+      log "✗ [ralph-live] post-restart verify failed — rolling back"
+      rollback_box "$LIVE_HOST" "$PRIOR_SHA"
+      restart_ralph_live || true
+      return 1
+    fi
+    log "✓ [ralph-live] restarted + verified"
+    return 0
+  fi
+  # Gated: code is on the box, restart queued.
+  DEPLOY_QUEUED=1
+  local nw; nw="$(next_window_ts)"
+  echo "QUEUED: $BLOCK_REASON next_window=$nw"
+  log "QUEUED: ralph-live restart gated ($BLOCK_REASON) next_window=$nw"
+  return 0
+}
+
+# verify_ralph_live — system-level executor health after a restart.
+verify_ralph_live() {
+  local ec=0 state
+  state="$(ssh "${SSH_OPTS[@]}" "$LIVE_HOST" \
+    "sudo -n /usr/bin/systemctl show ralph-live -p ActiveState --value" 2>/dev/null)" || ec=$?
+  if [ "$ec" -ne 0 ] || [ "$state" != "active" ]; then
+    log "✗ [ralph-live] ActiveState=$state (expected active)"
+    return 1
+  fi
+  log "✓ [ralph-live] ActiveState=active"
+  return 0
+}
+
+# ---- Dry-run planning ------------------------------------------------------
+print_plan() {
+  local services="$1"
+  log "DRY-RUN plan for merge $MERGE_SHA (allow_restart=$ALLOW_RESTART)"
+  log "  classification: $services"
+  local svc
+  for svc in $services; do
+    case "$svc" in
+      ralph-dashboard|ralph-api)
+        log "  [$svc] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
+        log "         run_service_deploy $LIVE_HOST scripts/deploy-${svc#ralph-}.sh; verify is-active+health+journal" ;;
+      ralph-engine)
+        log "  [ralph-engine] would: box_git $DISCOVERY_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
+        if [ "$ALLOW_RESTART" -eq 1 ]; then
+          log "         --allow-restart set: restart ralph-engine iff off-market"
+        else
+          log "         no restart (loads on next off-market start / nightly-batch)"
+        fi ;;
+      ralph-live)
+        log "  [ralph-live] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
+        if [ "$ALLOW_RESTART" -eq 1 ]; then
+          local win="CLOSED(unsafe)"
+          window_ok && win="OPEN(safe)"
+          log "         --allow-restart set: window is currently $win; would then check db-flat + crosstrade-flat + working-orders; restart iff all pass, else exit 42"
+        else
+          log "         hot-reload path — NO restart (config hot-reloads within 60s)"
+        fi ;;
+    esac
+  done
+  log "DRY-RUN complete — zero ssh, zero mutations."
+}
+
+# ---- Main ------------------------------------------------------------------
+usage() {
+  echo "Usage: $0 <merge_sha> [--allow-restart] [--dry-run]" >&2
+  exit 2
+}
+
+main() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --allow-restart) ALLOW_RESTART=1 ;;
+      --dry-run)       DRY_RUN=1 ;;
+      -h|--help)       usage ;;
+      -*)              echo "unknown flag: $arg" >&2; usage ;;
+      *)
+        if [ -z "$MERGE_SHA" ]; then MERGE_SHA="$arg"; else echo "unexpected arg: $arg" >&2; usage; fi ;;
+    esac
+  done
+  [ -n "$MERGE_SHA" ] || usage
+
+  # Resolve/validate the SHA against the local repo (must be a known commit).
+  local ec=0 resolved
+  resolved="$(git rev-parse --verify "${MERGE_SHA}^{commit}" 2>/dev/null)" || ec=$?
+  if [ "$ec" -ne 0 ]; then
+    log "✗ merge sha not found in local repo: $MERGE_SHA"
+    exit 1
+  fi
+  MERGE_SHA="$resolved"
+
+  local services
+  services="$(classify_services "$MERGE_SHA")"
+
+  if [ "$services" = "docs-only" ]; then
+    log "docs-only change ($MERGE_SHA) — no service deploy needed."
+    exit 0
+  fi
+  if [ "$services" = "none" ]; then
+    log "no owned service changed by $MERGE_SHA — nothing to deploy."
+    exit 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    print_plan "$services"
+    exit 0
+  fi
+
+  log "deploying $MERGE_SHA → services: $services (allow_restart=$ALLOW_RESTART)"
+
+  DEPLOY_QUEUED=0
+  local failed=0 svc
+  for svc in $services; do
+    case "$svc" in
+      ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
+      ralph-engine)              deploy_engine       || failed=1 ;;
+      ralph-live)                deploy_live         || failed=1 ;;
+    esac
+  done
+
+  if [ "$failed" -eq 1 ]; then
+    log "✗ deploy FAILED — at least one service was rolled back."
+    exit 1
+  fi
+  if [ "${DEPLOY_QUEUED:-0}" -eq 1 ]; then
+    log "deploy partial — code on box(es), a ralph-live restart is queued (exit 42)."
+    exit 42
+  fi
+  log "✓ deploy complete + verified."
+  exit 0
+}
+
+# Guard so the stub-harness can `source` this file and drive individual
+# functions without running main.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi
