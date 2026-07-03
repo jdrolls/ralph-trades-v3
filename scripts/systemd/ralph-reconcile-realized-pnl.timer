@@ -1,0 +1,21 @@
+[Unit]
+Description=Ralph realized-P&L reconciler timer (Mon-Fri, after the nightly round-trip linker)
+
+[Timer]
+# Mon..Fri 23:15 UTC. Fires AFTER ralph-link-roundtrip.timer (22:35 UTC, up to a 1800s run →
+# worst-case ~23:05) so the nightly linker has backfilled matched_position_id on both legs,
+# and after ralph-execution-verify.timer (22:45 UTC). reconcile_realized_pnl.py recomputes
+# realized_pnl only for positions whose matched broker fills are fully linked — running it
+# before the linker would leave the entry leg unmatched and reconcile nothing. The time gap
+# IS the ordering — these are independent timers (the #497 producer pattern).
+#
+# Mon..Fri matches the linker cadence: no linker run on weekends means no fresh
+# matched_position_id to reconcile, so a weekend reconcile pass would be a no-op.
+#
+# Persistent=true catches up after a host-off window; reconcile is idempotent
+# (recompute-from-fills, corrects only divergent rows), so a catch-up run is safe.
+OnCalendar=Mon..Fri *-*-* 23:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

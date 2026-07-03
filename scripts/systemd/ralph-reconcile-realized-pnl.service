@@ -1,0 +1,19 @@
+[Unit]
+Description=Ralph — post-market realized-P&L reconciler (#818; corrects live_positions.realized_pnl from matched fills)
+After=network.target postgresql.service ralph-link-roundtrip.service
+# ralph-link-roundtrip.service ordering is an advisory hint (both are timer-triggered
+# oneshots; the real ordering is the 23:15-vs-22:35 UTC OnCalendar gap in the .timer).
+# reconcile is only valid after the linker backfills matched_position_id on both legs.
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+ExecStart=/bin/bash /home/administrator/live/ralph-trades-v3/scripts/reconcile-realized-pnl-wrapper.sh
+# 1200s outer cap; the wrapper's own `timeout` (RECONCILE_REALIZED_PNL_TIMEOUT, default 900s)
+# yields a clean 124 first. Reconciling a single day's closed cohort is fast; the cap is a
+# hung-DB backstop, not a real budget.
+TimeoutStartSec=1200
+
+[Install]
+WantedBy=default.target
