@@ -133,18 +133,22 @@ def _parse_run_at(run_at):
         dt = datetime(run_at.year, run_at.month, run_at.day)
     elif isinstance(run_at, str):
         s = run_at.strip()
+        # ISO first — fromisoformat honors +HH:MM / -HH:MM offsets and (via the Z swap)
+        # Zulu. Do NOT pre-strip the offset: truncating a POSITIVE offset would parse the
+        # value as naive-UTC and mis-epoch it near a boundary. strptime is the fallback for
+        # date-only / no-offset forms older Pythons' fromisoformat rejects.
         dt = None
-        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
-                    "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
-            try:
-                dt = datetime.strptime(s.replace("Z", "").split("+")[0], fmt)
-                break
-            except ValueError:
-                continue
-        if dt is None:
-            try:
-                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            except ValueError:
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S",
+                        "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(s, fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
                 return None
     else:
         return None
@@ -175,6 +179,14 @@ def _status_from_rule(rec, regimes, rule):
     thresholds always use the imported live constants (unchanged across epochs), while
     the regime floor and the quality axis come from `rule` (the two axes that #795/#835
     versioned). The regime COUNT stays a TRUSTED stored input (audit boundary).
+
+    LOAD-BEARING ASSUMPTION: only the regime floor (#835) and the quality axis (#795)
+    are epoch-versioned. ARCHETYPE_MIN_MATCHED and MIN_DISTINCT_SEATS_M are treated as
+    epoch-INVARIANT — if either had ever changed, historical snapshots would be
+    silently mis-judged. This is empirically safe: an un-modeled threshold change would
+    leave residual irreproducible verdicts, and the gate runs clean (0 violations across
+    all 1419 historical groups, 2026-07-03). Re-validate this assumption before adding a
+    new epoch if either constant changes; add its boundary to _rule_for_run_at.
     """
     if rule.axis == "t1_rate":
         quality_ok = rec["pooled_t1_rate"] >= ARCHETYPE_T1_RATE

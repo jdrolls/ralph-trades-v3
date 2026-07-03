@@ -257,6 +257,20 @@ def test_run_at_tz_normalization():
     assert M._rule_for_run_at(datetime(2026, 6, 8, 1, 9)).epoch.startswith("A")
 
 
+def test_offset_bearing_iso_string_epochs():
+    # Regression (Cato #873): a POSITIVE-offset ISO string must NOT have its offset
+    # truncated. 2026-06-25T23:30+06:00 == 17:30 UTC -> epoch A (before #795 22:58Z);
+    # the same wall-clock at -06:00 == 2026-06-26 05:30 UTC -> epoch B.
+    assert M._rule_for_run_at("2026-06-25T23:30:00+06:00").epoch.startswith("A")
+    assert M._rule_for_run_at("2026-06-25T23:30:00-06:00").epoch.startswith("B")
+    # Zulu suffix normalizes to UTC.
+    assert M._rule_for_run_at("2026-06-25T23:30:00Z").epoch.startswith("B")
+    # Naive/no-offset and date-only forms still parse (strptime fallback).
+    assert M._parse_run_at("2026-06-08 01:09:53.290151") is not None
+    assert M._parse_run_at("2026-06-08") is not None
+    assert M._parse_run_at("not-a-timestamp") is None
+
+
 def test_epoch_b_verified_seats_rule_no_violation():
     # ES-shape: 3 execution_verified seats, low t1_rate (0.5), regime floor 1.
     # Verifies under epoch B (verified_seats>=3) but would FAIL epoch A (t1_rate<0.90).
