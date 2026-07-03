@@ -333,12 +333,15 @@ def _cohort_role_clause(args) -> str:
 # same-side linked fills — is still selected; no linkable gap is ever skipped. This is the
 # "process only what isn't done" half of the issue's incremental/resumable fix; the chunked
 # commit in run() is the resumable half.
+# TRIM(LOWER(...)) mirrors _norm_side's `.strip().lower()` EXACTLY, so a whitespace-padded side
+# ('  Buy ') normalizes identically in SQL and Python — a match here is a strict subset of what
+# _norm_side calls a leg, so the clause can NEVER exclude a position that still needs a leg linked.
 _SINGLE_LEG_ONLY_CLAUSE = (
     "AND NOT ("
     "EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id "
-    "AND LOWER(ne.side) IN ('buy','long','b')) "
+    "AND TRIM(LOWER(ne.side)) IN ('buy','long','b')) "
     "AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id "
-    "AND LOWER(ne.side) IN ('sell','short','s')))"
+    "AND TRIM(LOWER(ne.side)) IN ('sell','short','s')))"
 )
 
 

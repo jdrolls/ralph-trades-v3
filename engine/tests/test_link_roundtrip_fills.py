@@ -387,8 +387,11 @@ class _FakeDB:
             # #868 single-leg-only filter: model the SQL that excludes COMPLETE positions (both a
             # buy- and a sell-normalized linked leg) when the real query carries it, so the
             # orchestration tests exercise the incremental cohort exactly as prod would. Keyed on
-            # the clause substring (same pattern as require_matched_order above).
-            if "LOWER(ne.side) IN ('buy','long','b')" in sql:
+            # BOTH bucket literals (wrapper-agnostic re TRIM/LOWER) so a typo/removal of either the
+            # buy OR the sell bucket in the real clause reverts this to no-filter and trips the
+            # exclusion tests below (closes the "sell-bucket typo passes" fidelity gap).
+            if "IN ('buy','long','b')" in sql:
+                assert "IN ('sell','short','s')" in sql, "single-leg clause lost its sell bucket"
                 rows = [pos for pos in rows
                         if not ({"buy", "sell"} <=
                                 {lk._norm_side(f.get("side")) for f in self._linked_for(pos["pos_id"])})]
@@ -661,6 +664,50 @@ def test_run_chunked_commit_flushes_progress():
     assert res["positions_completed"] == n
     assert res["applied_links"] == n
     assert res["commits"] >= 2            # >= 1 chunk commit + the final commit (not a single end commit)
+
+
+def test_single_leg_clause_locks_both_normalized_buckets():
+    # #868 (Forge fidelity LOW): lock the SQL constant so a typo/removal of EITHER normalized
+    # side bucket is caught by a direct assertion (the _FakeDB can't execute real SQL). TRIM
+    # mirrors _norm_side's .strip(); the NOT(buy-EXISTS AND sell-EXISTS) shape is the "complete"
+    # test.
+    c = lk._SINGLE_LEG_ONLY_CLAUSE
+    assert "TRIM(LOWER(ne.side)) IN ('buy','long','b')" in c
+    assert "TRIM(LOWER(ne.side)) IN ('sell','short','s')" in c
+    assert c.strip().startswith("AND NOT (")
+    assert c.count("EXISTS") == 2
+
+
+def test_load_target_positions_null_side_included():
+    # #868 edge: a linked fill with NULL side normalizes to neither bucket (LOWER(NULL)->NULL,
+    # _norm_side(None)->'') so the position is NOT complete -> stays IN the cohort (safe-include,
+    # consistent between SQL and Python). Locks the NULL-side behavior both reviewers noted untested.
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=7, quantity=-1, opened_at=O, closed_at=C)
+    anchors = {7: [_Row(id=940, account="SimCT-X", instrument="MNQ", side=None, nt_time=O)]}
+    db = _FakeDB([pos], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert [r["pos_id"] for r in rows] == [7]
+
+
+def test_run_chunked_commit_exact_boundary():
+    # #868 (Engineer LOW): exactly COMMIT_CHUNK_POSITIONS completions -> the chunk commit fires
+    # on the boundary AND the final commit runs -> commits == 2 (guards an off-by-one in the reset).
+    _require_real_sqlalchemy()
+    from datetime import timedelta
+    n = lk.COMMIT_CHUNK_POSITIONS
+    positions, anchors, cands = [], {}, []
+    for i in range(n):
+        off = timedelta(minutes=10 * i)
+        o_i, c_i, pid = O + off, C + off, 2000 + i
+        positions.append(_Row(pos_id=pid, quantity=-1, opened_at=o_i, closed_at=c_i))
+        anchors[pid] = [_Row(id=8000 + i, account="SimCT-X", instrument="MNQ", side="Short", nt_time=o_i)]
+        cands.append(_Row(id=9000 + i, side="Long", price=100.0, quantity=1, nt_time=c_i,
+                          account="SimCT-X", instrument="MNQ"))
+    db = _FakeDB(positions, anchors, cands)
+    res = lk.run(db, _Args(apply=True, live=True))
+    assert res["positions_completed"] == n
+    assert res["commits"] == 2            # one chunk commit ON the boundary + the final commit
 
 
 def test_run_small_cohort_single_commit():
