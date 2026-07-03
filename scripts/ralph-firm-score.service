@@ -4,7 +4,14 @@ After=network.target postgresql.service
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+# Paths point at ralph-discovery's checkout (/root/live/ralph-trades-v3) — the
+# only box that runs the firm-scoring sweep. The prior /home/administrator paths
+# (issue #822) referenced the decommissioned dora-legacy user; the deployed unit
+# on ralph-discovery had been hand-patched to /root but the git-tracked copy was
+# never updated, so a re-install from the repo would re-break the chain. The
+# run-firm-score.sh wrapper is now path-agnostic (derives its own REPO); these
+# absolute paths still need to be correct because systemd cannot derive them.
+WorkingDirectory=/root/live/ralph-trades-v3/engine
 # Explicit Environment= per CLAUDE.md gotcha #41 — EnvironmentFile alone
 # can silently fail to expose POSTGRES_* to child processes.
 Environment=POSTGRES_HOST=localhost
@@ -12,10 +19,10 @@ Environment=POSTGRES_PORT=5432
 Environment=POSTGRES_USER=ralph
 Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_DB=ralph
-Environment=PYTHONPATH=/home/administrator/live/ralph-trades-v3/engine
-EnvironmentFile=-/home/administrator/live/ralph-trades-v3/engine/.env
+Environment=PYTHONPATH=/root/live/ralph-trades-v3/engine
+EnvironmentFile=-/root/live/ralph-trades-v3/engine/.env
 # Wrapper applies nice + ionice for CPU politeness
-ExecStart=/home/administrator/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly
+ExecStart=/root/live/ralph-trades-v3/scripts/run-firm-score.sh --max-hours 4 --run-mode nightly
 # Hard ceiling: never run longer than 5 hours even if --max-hours slips
 TimeoutStartSec=18000
 StandardOutput=journal

@@ -1,0 +1,188 @@
+#!/bin/bash
+# winner_firm_scores Staleness Watchdog (issue #822)
+#
+# Fires a SINGLE Telegram alert when the firm-scoring chain has gone silent —
+# i.e. winner_firm_scores.max(scored_at) is older than STALE_HOURS (default 48h).
+# FindStrategy / /api/leaderboard/candidates read winner_firm_scores; when the
+# nightly firm-score sweep stops producing (issue #822: the run-firm-score.sh
+# wrapper `cd`-failed under set -e for ~3 weeks and nobody was paged), every
+# recommendation silently rots to weeks-stale scores. This watchdog makes that
+# failure LOUD.
+#
+# Mirrors scripts/backfill_silent_watchdog.sh (issue #223), which carries the
+# hard-won defenses from PR #229 review:
+#   - Telegram creds REQUIRED — a silent watchdog with no alert channel is not a
+#     watchdog; missing creds => exit non-zero so the unit shows red.
+#   - send_telegram gates on a confirmed HTTP 200 (%{http_code}); a failed
+#     delivery does NOT consume the dedup slot, so the next tick retries.
+#   - Dedup is keyed on the observed max(scored_at) CONTENT, not a state-file
+#     mtime (immune to NTP skew / manual touch / partial recovery).
+#   - State cleared when freshness returns, so the next outage fires anew.
+#
+# Runs on ralph-live (where the winner_firm_scores table lives), user systemd.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENGINE_DIR="${RALPH_ENGINE_DIR:-$SCRIPT_DIR/../engine}"
+ENV_FILE="${RALPH_ENV_FILE:-$ENGINE_DIR/.env}"
+STATE_DIR="${RALPH_STATE_DIR:-${HOME}/.ralph-state}"
+STATE_FILE="$STATE_DIR/firm-score-staleness-alerted-at"
+STALE_HOURS="${RALPH_FIRM_SCORE_STALE_HOURS:-48}"
+# psql binary is overridable so the stub-harness can inject a fake on PATH.
+PSQL_BIN="${RALPH_PSQL_BIN:-psql}"
+
+EXIT_CODE=0
+
+# Ensure state dir exists; if we can't write state we'd false-fire forever.
+mkdir -p "$STATE_DIR" || EXIT_CODE=$?
+if [[ "$EXIT_CODE" -ne 0 ]]; then
+    echo "FATAL: cannot create state dir $STATE_DIR (exit=$EXIT_CODE)" >&2
+    exit "$EXIT_CODE"
+fi
+
+# Load Telegram + Postgres credentials from engine/.env.
+TELEGRAM_BOT_TOKEN=""
+TELEGRAM_CHAT_ID=""
+PGHOST_VAL="127.0.0.1"
+PGPORT_VAL="5432"
+PGUSER_VAL="ralph"
+PGPASS_VAL="ralph"
+PGDB_VAL="ralph"
+if [[ -f "$ENV_FILE" ]]; then
+    TELEGRAM_BOT_TOKEN=$(grep '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)
+    TELEGRAM_CHAT_ID=$(grep '^TELEGRAM_CHAT_ID=' "$ENV_FILE" | cut -d= -f2- || true)
+    PGHOST_VAL=$(grep '^POSTGRES_HOST=' "$ENV_FILE" | cut -d= -f2- || echo "$PGHOST_VAL")
+    PGPORT_VAL=$(grep '^POSTGRES_PORT=' "$ENV_FILE" | cut -d= -f2- || echo "$PGPORT_VAL")
+    PGUSER_VAL=$(grep '^POSTGRES_USER=' "$ENV_FILE" | cut -d= -f2- || echo "$PGUSER_VAL")
+    PGPASS_VAL=$(grep '^POSTGRES_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || echo "$PGPASS_VAL")
+    PGDB_VAL=$(grep '^POSTGRES_DB=' "$ENV_FILE" | cut -d= -f2- || echo "$PGDB_VAL")
+fi
+# Fall back to sane defaults if the .env line was present-but-empty.
+PGHOST_VAL="${PGHOST_VAL:-127.0.0.1}"
+PGPORT_VAL="${PGPORT_VAL:-5432}"
+PGUSER_VAL="${PGUSER_VAL:-ralph}"
+PGPASS_VAL="${PGPASS_VAL:-ralph}"
+PGDB_VAL="${PGDB_VAL:-ralph}"
+
+if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+    echo "FATAL: Telegram creds missing/empty in $ENV_FILE — refusing to run a silent watchdog" >&2
+    exit 1
+fi
+
+# send_telegram returns 0 only on confirmed HTTP 200 delivery.
+send_telegram() {
+    local msg="$1"
+    local http_code
+    http_code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        -d chat_id="$TELEGRAM_CHAT_ID" \
+        -d parse_mode="HTML" \
+        --data-urlencode "text=${msg}" \
+        --max-time 30 2>/dev/null) || {
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: curl exit=$? — alert NOT delivered" >&2
+        return 1
+    }
+    if [[ "$http_code" != "200" ]]; then
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: Telegram HTTP $http_code — alert NOT delivered" >&2
+        return 1
+    fi
+    return 0
+}
+
+# --------------------------------------------------------------------------
+# 1. Query the freshest signal: winner_firm_scores.max(scored_at).
+#    Output: "<iso_scored_at>|<seconds_stale>". Empty iso => table has no rows.
+# --------------------------------------------------------------------------
+QUERY="SELECT COALESCE(to_char(max(scored_at), 'YYYY-MM-DD\"T\"HH24:MI:SS'), '') || '|' || COALESCE(EXTRACT(EPOCH FROM (now() - max(scored_at)))::bigint::text, '-1') FROM winner_firm_scores;"
+
+# Capture stdout and stderr SEPARATELY. A `2>&1` capture would fold a psql
+# NOTICE/WARNING (server-side notice, connection teardown, async message) into
+# the data — and if that stderr text contains a '|', `${ROW##*|}` below yields a
+# non-numeric SECONDS_STALE, which under `set -u` aborts the arithmetic with an
+# "unbound variable" error (NO alert fires during a real outage) or pollutes the
+# content-keyed dedup slot. Keep stderr out of the data; log it only on failure.
+PSQL_ERR="$(mktemp "${TMPDIR:-/tmp}/firm-score-wd-err.XXXXXX")"
+ROW_RAW=""
+if ! ROW_RAW=$(PGPASSWORD="$PGPASS_VAL" "$PSQL_BIN" -h "$PGHOST_VAL" -p "$PGPORT_VAL" -U "$PGUSER_VAL" -d "$PGDB_VAL" -qAt -c "$QUERY" 2>"$PSQL_ERR"); then
+    # DB unreachable / query failed. We cannot distinguish "fresh" from "stale",
+    # so do NOT fire a false alert — but exit non-zero so the unit shows red and
+    # the operator notices the watchdog itself is impaired.
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: psql query failed: $(cat "$PSQL_ERR" 2>/dev/null)" >&2
+    rm -f "$PSQL_ERR"
+    exit 1
+fi
+rm -f "$PSQL_ERR"
+
+# Parse the last stdout line (tail, NOT grep|tail — a `grep -v` on all-blank
+# stdout returns 1 and, under pipefail, would abort this assignment BEFORE the
+# numeric-validation branch below fires its descriptive "impaired" log, turning a
+# would-be loud exit into a silent red unit). tail always exits 0; `$(...)` has
+# already stripped trailing newlines, so ROW_RAW carries no trailing blank line.
+# An empty ROW_RAW -> ROW="" -> the numeric check below loud-exits with a log.
+ROW=$(printf '%s\n' "$ROW_RAW" | tail -n1)
+MAX_SCORED_AT="${ROW%%|*}"
+SECONDS_STALE="${ROW##*|}"
+
+# Validate numeric BEFORE any arithmetic. A non-numeric value means the query
+# returned something unexpected — treat it as watchdog-impaired (loud exit 1,
+# unit red) rather than aborting on `unbound variable` or firing a garbled alert.
+if ! [[ "$SECONDS_STALE" =~ ^-?[0-9]+$ ]]; then
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog ERROR: unexpected psql output (non-numeric staleness): '${ROW}'" >&2
+    exit 1
+fi
+
+if [[ -z "$MAX_SCORED_AT" || "$SECONDS_STALE" == "-1" ]]; then
+    # Empty table — no scores yet. Don't false-fire; just log.
+    echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: winner_firm_scores has no rows; nothing to compare. Skipping."
+    exit 0
+fi
+
+STALE_SECONDS_THRESHOLD=$((STALE_HOURS * 3600))
+HOURS_STALE=$((SECONDS_STALE / 3600))
+
+# --------------------------------------------------------------------------
+# 2. State-aware fire/clear (once per outage, keyed on max(scored_at) content).
+# --------------------------------------------------------------------------
+if (( SECONDS_STALE > STALE_SECONDS_THRESHOLD )); then
+    SHOULD_FIRE=true
+    if [[ -f "$STATE_FILE" ]]; then
+        ALERTED_FOR=$(cat "$STATE_FILE" 2>/dev/null || echo "")
+        # Same outage if the freshest scored_at hasn't advanced since we alerted.
+        if [[ "$ALERTED_FOR" == "$MAX_SCORED_AT" ]]; then
+            SHOULD_FIRE=false
+        fi
+    fi
+
+    if [[ "$SHOULD_FIRE" == "true" ]]; then
+        MSG="🚨 <b>Firm-scoring chain silent ${HOURS_STALE}h</b>%0A%0A"
+        MSG="${MSG}winner_firm_scores newest scored_at: ${MAX_SCORED_AT} UTC%0A"
+        MSG="${MSG}Threshold: ${STALE_HOURS}h%0A%0A"
+        MSG="${MSG}FindStrategy / leaderboard candidates read this table — every%0A"
+        MSG="${MSG}recommendation is now this stale (issue #822).%0A%0A"
+        MSG="${MSG}Likely cause: ralph-firm-score.service failing on ralph-discovery%0A"
+        MSG="${MSG}(check the nightly sweep), or its input feeds stale.%0A%0A"
+        MSG="${MSG}Recovery:%0A"
+        MSG="${MSG}<code>ssh ralph-discovery journalctl --user -u ralph-firm-score -n 40</code>%0A"
+        MSG="${MSG}<code>ssh ralph-discovery systemctl --user start ralph-firm-score</code>%0A%0A"
+        MSG="${MSG}This alert will not repeat until scored_at advances."
+        if send_telegram "$MSG"; then
+            echo "$MAX_SCORED_AT" > "$STATE_FILE"
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRED: stale ${HOURS_STALE}h (scored_at $MAX_SCORED_AT written to state file)"
+        else
+            echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog FIRE-FAILED: alert delivery failed; state file unchanged so next run will retry." >&2
+        fi
+    else
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: stale ${HOURS_STALE}h but already alerted for scored_at $MAX_SCORED_AT (state file matches). Suppressing."
+    fi
+else
+    # Fresh. Clear any prior alert state so the next outage fires anew.
+    if [[ -f "$STATE_FILE" ]]; then
+        rm -f "$STATE_FILE" || true
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: fresh (stale ${HOURS_STALE}h < ${STALE_HOURS}h); cleared state file."
+    else
+        echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') firm-score-watchdog: fresh (stale ${HOURS_STALE}h < ${STALE_HOURS}h). OK."
+    fi
+fi
+
+exit 0
