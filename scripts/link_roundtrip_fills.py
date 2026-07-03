@@ -20,6 +20,21 @@ fill (same account+instrument, opposite normalized side, within the position's
 time window) and link it. One-time backfill AND safe to run on cadence before
 `execution_verify`. The live `ralph-live` executor is NOT modified.
 
+Incremental + resumable (#868)
+------------------------------
+Only SINGLE-LEG positions (missing a side) are real work; a COMPLETE round-trip
+(both buy- and sell-normalized legs already linked) needs nothing. Earlier this
+loaded EVERY closed position with >=1 linked fill and skipped the complete ones
+in Python, re-scanning the whole ~2-month history (~4200 rows, ~99% complete)
+every night -> the N+1 loop + verify re-scan blew past the 900s nightly-batch
+budget and, because `run()` committed only once at the very end, the SIGTERM
+rolled back ALL progress (a zero-commit cliff, no execution_verified since
+2026-06-25). Two changes fix it WITHOUT raising the timeout (which would just
+move the cliff): (1) `_load_target_positions` excludes complete positions at the
+SQL layer (`_SINGLE_LEG_ONLY_CLAUSE`), collapsing the cohort ~4200 -> ~50; and
+(2) `run()` commits in chunks (`COMMIT_CHUNK_POSITIONS`) so a timed-out run keeps
+the links it already applied and the next run resumes on the remainder.
+
 Safety
 ------
 - DRY-RUN BY DEFAULT. Writes only with `--apply`.
@@ -83,6 +98,16 @@ CLOSE_TOL_SECS = 300
 MAX_LEG_DELTA_SECS = 120
 # A backfill that links 0 rows across a non-empty candidate cohort is suspicious;
 # surfaced as a WARN, not a hard failure (a fully-linked cohort is also 0 links).
+
+# Resumable chunked-commit granularity (#868). run() flushes progress every this-many
+# newly-completed positions (not just once at the end) so a mid-run SIGTERM — e.g. the 900s
+# nightly-batch per-job budget — keeps the links already applied instead of rolling back the
+# whole run (the zero-progress cliff). Each link is an idempotent scoped IS-NULL UPDATE, so a
+# resumed next run re-processes only the still-incomplete remainder. With the #868 single-leg
+# cohort filter the real cohort is small (~50), so this rarely fires today; it is the durability
+# floor for a large backlog (e.g. after a multi-day bench freeze) so a bigger cohort can never
+# reintroduce the all-or-nothing timeout cliff.
+COMMIT_CHUNK_POSITIONS = 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -298,9 +323,32 @@ def _cohort_role_clause(args) -> str:
     return "AND ls.role = 'bench' AND ls.execution_status IN ('pending','verifying')"
 
 
+# Incremental-cohort filter (#868). A closed round-trip is COMPLETE (needs no linking) once its
+# matched fills carry BOTH a buy-normalized and a sell-normalized side; only SINGLE-LEG positions
+# (missing one side) are real work for the linker. Excluding complete positions at the SQL layer
+# collapses the nightly cohort from the entire closed-position history (~4200 rows, ~99% already
+# complete, re-scanned every night -> the 900s nightly-batch timeout with ZERO progress committed)
+# to only the ~50 positions genuinely missing a leg. The side buckets mirror _norm_side EXACTLY
+# (buy/long/b vs sell/short/s) so a genuinely single-leg position — even one carrying two
+# same-side linked fills — is still selected; no linkable gap is ever skipped. This is the
+# "process only what isn't done" half of the issue's incremental/resumable fix; the chunked
+# commit in run() is the resumable half.
+# TRIM(LOWER(...)) mirrors _norm_side's `.strip().lower()` EXACTLY, so a whitespace-padded side
+# ('  Buy ') normalizes identically in SQL and Python — a match here is a strict subset of what
+# _norm_side calls a leg, so the clause can NEVER exclude a position that still needs a leg linked.
+_SINGLE_LEG_ONLY_CLAUSE = (
+    "AND NOT ("
+    "EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id "
+    "AND TRIM(LOWER(ne.side)) IN ('buy','long','b')) "
+    "AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id "
+    "AND TRIM(LOWER(ne.side)) IN ('sell','short','s')))"
+)
+
+
 def _load_target_positions(db, args):
     """Closed positions in the cohort that have >= 1 linked fill (so account/instrument
-    are derivable) but may be missing a leg."""
+    are derivable) AND are still missing a leg (#868 single-leg-only filter — complete
+    round-trips are excluded at the SQL layer so the nightly loop never re-scans them)."""
     from sqlalchemy import text
 
     role_clause = _cohort_role_clause(args)
@@ -321,6 +369,7 @@ def _load_target_positions(db, args):
             "JOIN live_strategies ls ON ls.id = lp.live_strategy_id "
             "WHERE lp.closed_at IS NOT NULL "
             "AND EXISTS (SELECT 1 FROM nt_executions ne WHERE ne.matched_position_id = lp.id) "
+            f"{_SINGLE_LEG_ONLY_CLAUSE} "
             f"{role_clause} {sid_clause} "
             "ORDER BY lp.opened_at" + limit_clause
         ),
@@ -410,6 +459,8 @@ def run(db, args):
     positions_completed = 0
     skipped_no_candidate = 0
     examined = 0
+    commits = 0
+    last_committed_completed = 0
 
     for prow in positions:
         examined += 1
@@ -458,8 +509,18 @@ def run(db, args):
                 applied += 1
         positions_completed += 1
 
+        # Resumable chunked commit (#868): flush every COMMIT_CHUNK_POSITIONS write-bearing
+        # positions so a mid-run timeout keeps the links already applied (idempotent scoped
+        # IS-NULL UPDATEs -> the next run resumes on the remainder), instead of the single
+        # end-of-loop commit whose SIGTERM rolls back the entire run.
+        if args.apply and (positions_completed - last_committed_completed) >= COMMIT_CHUNK_POSITIONS:
+            db.commit()
+            commits += 1
+            last_committed_completed = positions_completed
+
     if args.apply:
         db.commit()
+        commits += 1
 
     return {
         "examined": examined,
@@ -467,6 +528,7 @@ def run(db, args):
         "applied_links": applied,
         "positions_completed": positions_completed,
         "skipped_no_candidate": skipped_no_candidate,
+        "commits": commits,
     }
 
 
@@ -553,10 +615,13 @@ def main(argv=None):
             "SUMMARY "
             f"examined={result['examined']} planned_links={result['planned_links']} "
             f"applied_links={result['applied_links']} positions_completed={result['positions_completed']} "
-            f"skipped_no_candidate={result['skipped_no_candidate']}"
+            f"skipped_no_candidate={result['skipped_no_candidate']} commits={result['commits']}"
         )
         if result["examined"] > 0 and result["planned_links"] == 0:
-            print("WARN: 0 links planned across a non-empty cohort (already fully linked, or no candidates)")
+            # examined counts ONLY single-leg positions now (#868), so a non-zero examined with
+            # zero planned means every incomplete position lacks a linkable candidate (the #503
+            # no-ground-truth DEFER class), not "already fully linked" (those are excluded upstream).
+            print("WARN: 0 links planned across a non-empty single-leg cohort (no linkable candidates — DEFER)")
 
         ok = True
         if args.apply:

@@ -383,7 +383,19 @@ class _FakeDB:
         sql = " ".join(str(stmt).split())
         p = params or {}
         if "FROM live_positions lp" in sql:                      # _load_target_positions
-            return _Res(rows=list(self.positions))
+            rows = list(self.positions)
+            # #868 single-leg-only filter: model the SQL that excludes COMPLETE positions (both a
+            # buy- and a sell-normalized linked leg) when the real query carries it, so the
+            # orchestration tests exercise the incremental cohort exactly as prod would. Keyed on
+            # BOTH bucket literals (wrapper-agnostic re TRIM/LOWER) so a typo/removal of either the
+            # buy OR the sell bucket in the real clause reverts this to no-filter and trips the
+            # exclusion tests below (closes the "sell-bucket typo passes" fidelity gap).
+            if "IN ('buy','long','b')" in sql:
+                assert "IN ('sell','short','s')" in sql, "single-leg clause lost its sell bucket"
+                rows = [pos for pos in rows
+                        if not ({"buy", "sell"} <=
+                                {lk._norm_side(f.get("side")) for f in self._linked_for(pos["pos_id"])})]
+            return _Res(rows=rows)
         if "WHERE matched_position_id = :pid" in sql:            # _linked_fills
             return _Res(rows=self._linked_for(p["pid"]))
         if "matched_position_id IS NULL" in sql and sql.startswith("SELECT"):  # _candidate_fills
@@ -596,6 +608,118 @@ def test_verify_linkage_returns_false_on_db_error():
         def execute(self, *a, **k):
             raise RuntimeError("simulated DB connection drop")
     assert lk.verify_linkage(_BoomDB(), _Args(apply=True)) is False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #868 — incremental cohort (single-leg-only SQL filter) + resumable chunked commit.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_load_target_positions_excludes_complete_positions():
+    # #868 PRIMARY: a both-legs-linked (COMPLETE) round-trip is excluded at the SQL layer; only
+    # single-leg positions (real work) are loaded, so the nightly loop never re-scans the ~99%
+    # of history that is already fully linked (the cause of the 900s timeout).
+    _require_real_sqlalchemy()
+    complete = _Row(pos_id=1, quantity=-1, opened_at=O, closed_at=C)
+    single = _Row(pos_id=2, quantity=-1, opened_at=O, closed_at=C)
+    anchors = {
+        1: [_Row(id=901, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O),
+            _Row(id=902, account="SimCT-X", instrument="MNQ", side="Long", nt_time=C)],   # both legs
+        2: [_Row(id=903, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)],   # single leg
+    }
+    db = _FakeDB([complete, single], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert sorted(r["pos_id"] for r in rows) == [2]   # complete pos 1 excluded; single-leg pos 2 kept
+
+
+def test_load_target_positions_keeps_two_same_side_leg_as_single():
+    # #868 ISC: the predicate keys on DISTINCT NORMALIZED sides, not fill count. A 2-lot open filled
+    # in two Short executions (close leg still missing) is genuinely single-leg and MUST stay — a
+    # naive "COUNT(linked) >= 2 == complete" would wrongly drop it and permanently skip a real gap.
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=5, quantity=-2, opened_at=O, closed_at=C)
+    anchors = {5: [_Row(id=910, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O),
+                   _Row(id=911, account="SimCT-X", instrument="MNQ", side="short", nt_time=O)]}  # both sell-normalized
+    db = _FakeDB([pos], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert [r["pos_id"] for r in rows] == [5]
+
+
+def test_run_chunked_commit_flushes_progress():
+    # #868 RESUMABLE: with more completed positions than COMMIT_CHUNK_POSITIONS, run() commits
+    # mid-loop (>= chunk commit + final) so a mid-run timeout keeps applied links — not the single
+    # end-of-loop commit whose SIGTERM rolls back the whole run (the zero-progress cliff).
+    _require_real_sqlalchemy()
+    from datetime import timedelta
+    n = lk.COMMIT_CHUNK_POSITIONS + 5
+    positions, anchors, cands = [], {}, []
+    for i in range(n):
+        off = timedelta(minutes=10 * i)                       # space windows so each candidate is isolated
+        o_i, c_i, pid = O + off, C + off, 1000 + i
+        positions.append(_Row(pos_id=pid, quantity=-1, opened_at=o_i, closed_at=c_i))
+        anchors[pid] = [_Row(id=5000 + i, account="SimCT-X", instrument="MNQ", side="Short", nt_time=o_i)]
+        cands.append(_Row(id=6000 + i, side="Long", price=100.0, quantity=1, nt_time=c_i,
+                          account="SimCT-X", instrument="MNQ"))
+    db = _FakeDB(positions, anchors, cands)
+    res = lk.run(db, _Args(apply=True, live=True))
+    assert res["positions_completed"] == n
+    assert res["applied_links"] == n
+    assert res["commits"] >= 2            # >= 1 chunk commit + the final commit (not a single end commit)
+
+
+def test_single_leg_clause_locks_both_normalized_buckets():
+    # #868 (Forge fidelity LOW): lock the SQL constant so a typo/removal of EITHER normalized
+    # side bucket is caught by a direct assertion (the _FakeDB can't execute real SQL). TRIM
+    # mirrors _norm_side's .strip(); the NOT(buy-EXISTS AND sell-EXISTS) shape is the "complete"
+    # test.
+    c = lk._SINGLE_LEG_ONLY_CLAUSE
+    assert "TRIM(LOWER(ne.side)) IN ('buy','long','b')" in c
+    assert "TRIM(LOWER(ne.side)) IN ('sell','short','s')" in c
+    assert c.strip().startswith("AND NOT (")
+    assert c.count("EXISTS") == 2
+
+
+def test_load_target_positions_null_side_included():
+    # #868 edge: a linked fill with NULL side normalizes to neither bucket (LOWER(NULL)->NULL,
+    # _norm_side(None)->'') so the position is NOT complete -> stays IN the cohort (safe-include,
+    # consistent between SQL and Python). Locks the NULL-side behavior both reviewers noted untested.
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=7, quantity=-1, opened_at=O, closed_at=C)
+    anchors = {7: [_Row(id=940, account="SimCT-X", instrument="MNQ", side=None, nt_time=O)]}
+    db = _FakeDB([pos], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert [r["pos_id"] for r in rows] == [7]
+
+
+def test_run_chunked_commit_exact_boundary():
+    # #868 (Engineer LOW): exactly COMMIT_CHUNK_POSITIONS completions -> the chunk commit fires
+    # on the boundary AND the final commit runs -> commits == 2 (guards an off-by-one in the reset).
+    _require_real_sqlalchemy()
+    from datetime import timedelta
+    n = lk.COMMIT_CHUNK_POSITIONS
+    positions, anchors, cands = [], {}, []
+    for i in range(n):
+        off = timedelta(minutes=10 * i)
+        o_i, c_i, pid = O + off, C + off, 2000 + i
+        positions.append(_Row(pos_id=pid, quantity=-1, opened_at=o_i, closed_at=c_i))
+        anchors[pid] = [_Row(id=8000 + i, account="SimCT-X", instrument="MNQ", side="Short", nt_time=o_i)]
+        cands.append(_Row(id=9000 + i, side="Long", price=100.0, quantity=1, nt_time=c_i,
+                          account="SimCT-X", instrument="MNQ"))
+    db = _FakeDB(positions, anchors, cands)
+    res = lk.run(db, _Args(apply=True, live=True))
+    assert res["positions_completed"] == n
+    assert res["commits"] == 2            # one chunk commit ON the boundary + the final commit
+
+
+def test_run_small_cohort_single_commit():
+    # #868 regression: below the chunk threshold, run() still commits exactly once (no behavior
+    # change vs the historical single end-of-loop commit for the small real-world cohort).
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 1
+    assert res["commits"] == 1
 
 
 if __name__ == "__main__":
