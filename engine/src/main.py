@@ -1753,6 +1753,35 @@ class RalphEngine:
             except Exception:
                 pass  # fresh_score_at may not exist yet (pre-V4.1.9 schema)
 
+            # #869: Seed discovery_data_end with created_at — the OOS boundary that
+            # edge_validate re-scores strictly AFTER. This winner was just backtested
+            # against the current parquet cache (same fresh-by-construction logic as
+            # fresh_score_at above), so created_at is the conservative discovery-data
+            # end: it slightly OVERSHOOTS the true last bar → a smaller, fail-safe OOS
+            # window that never leaks in-sample data into OOS. Mirrors the 2026-06-06
+            # backfill migration's created_at fallback. WITHOUT this, every new winner
+            # gets NULL discovery_data_end and can NEVER edge-validate — the winner
+            # just piles up in the 'discovered' backlog as a permanent
+            # "NULL discovery_data_end" fail-safe defer (issue #869). The column is in
+            # the schema (added 2026-06-06), so a failure here is a real error, not a
+            # benign pre-schema case — log it loudly rather than silently swallow, or a
+            # regression to NULL boundaries recurs invisibly.
+            try:
+                db.execute(
+                    __import__("sqlalchemy").text(
+                        "UPDATE winners SET discovery_data_end = created_at "
+                        "WHERE id = :wid AND discovery_data_end IS NULL"
+                    ),
+                    {"wid": str(winner.id)},
+                )
+                db.commit()
+            except Exception as e:
+                log.warning(
+                    "discovery_data_end_seed_failed",
+                    winner_id=str(winner.id),
+                    error=str(e),
+                )
+
             log.info(
                 "winner_saved",
                 strategy=strategy_type["id"],
