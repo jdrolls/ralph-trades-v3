@@ -25,14 +25,16 @@ for _path in (_SCRIPTS, _ENGINE):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-for _prefix in ("numpy", "pandas", "sqlalchemy", "src", "score_winners_for_firms"):
+for _prefix in ("numpy", "pandas", "sqlalchemy", "src"):
     for _k in [k for k in list(sys.modules) if k == _prefix or k.startswith(_prefix + ".")]:
         if not isinstance(sys.modules[_k], _types.ModuleType):  # MagicMock, not a real module
             del sys.modules[_k]
 
 import pytest  # noqa: E402
 
-from score_winners_for_firms import (  # noqa: E402
+# The canonical single source shared by BOTH funded-candidate producers
+# (score_winners_for_firms.py and firm_score_worker.py), so they can never drift.
+from src.core.honest_floor import (  # noqa: E402
     fails_honest_floor,
     DEFAULT_MIN_FRESH_PF,
     DEFAULT_MIN_FRESH_SCORE,
@@ -80,10 +82,12 @@ def test_missing_fresh_is_fail_open_by_default():
 
 
 def test_require_fresh_is_fail_closed():
-    # --require-fresh: a winner with NO fresh_score is excluded (never pick the unverified).
+    # --require-fresh: a winner is excluded unless BOTH honest metrics are present
+    # (profitability unknown => never pick under fail-closed). (Forge/Engineer LOW.)
     assert fails_honest_floor(None, None, 0.0, 1.0, True) is True
     assert fails_honest_floor(None, 5.0, 0.0, 1.0, True) is True   # fresh_score None -> excluded
-    assert fails_honest_floor(30.0, 5.0, 0.0, 1.0, True) is False  # has fresh_score & winning -> kept
+    assert fails_honest_floor(30.0, None, 0.0, 1.0, True) is True  # fresh_pf None -> excluded (hardened)
+    assert fails_honest_floor(30.0, 5.0, 0.0, 1.0, True) is False  # both present & winning -> kept
 
 
 def test_score_floor_off_by_default_pf_only():

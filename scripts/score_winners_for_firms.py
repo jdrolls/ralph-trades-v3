@@ -33,52 +33,21 @@ from src.core.firm_configs import (
     score_winner_for_firm,
     get_firm_config,
 )
-
-
-# Issue #862 (audit epic #826, C1 completion): the funded/PA candidate ranking
-# source is winner_firm_scores, which THIS job populates. Historically it selected
-# and ranked candidates by the STORED winners.apex_potential_score — a score frozen
-# at discovery that, for pre-#827 winners, is look-ahead-INFLATED. The causal
-# re-backtest already lands honest metrics in winners.fresh_* (weekly via
-# scripts/refresh_winner_scores.py); this job now RANKS and GATES on those honest
-# columns so a strategy the causal engine says loses money can no longer be picked
-# for a funded seat. The canonical columns (apex_potential_score / profit_factor /
-# sharpe_ratio) are NOT touched — they stay as the historical discovery baseline.
-DEFAULT_MIN_FRESH_PF = 1.0    # exclude winners whose causal fresh_profit_factor < this (net-losing)
-DEFAULT_MIN_FRESH_SCORE = 0.0  # 0 => the fresh_score floor is OFF by default (PF floor is the gate)
-
-
-def fails_honest_floor(
-    fresh_score,
-    fresh_pf,
-    min_fresh_score: float,
-    min_fresh_pf: float,
-    require_fresh: bool,
-) -> bool:
-    """Return True if a winner must be EXCLUDED from funded scoring on honest metrics.
-
-    THE single honest-floor predicate — reused verbatim by both the candidate
-    SELECTION exclusion and the demotion sweep, so the two can never drift.
-
-    A winner is excluded when ANY holds:
-      * known-losing: a non-NULL causal ``fresh_profit_factor`` below ``min_fresh_pf``
-        (default 1.0 — the causal re-backtest says it loses money);
-      * below-floor: ``min_fresh_score`` > 0 and a non-NULL ``fresh_score`` below it;
-      * unverified (fail-closed only): ``require_fresh`` is set and there is NO
-        ``fresh_score`` yet (never honestly re-scored).
-
-    A winner with NULL fresh metrics is NOT excluded by default (fail-OPEN) — it is
-    merely ranked last (``ORDER BY fresh_score DESC NULLS LAST``) and the caller
-    surfaces a loud coverage-gap count so a stale re-score cadence is never silent.
-    Pass ``--require-fresh`` to make missing-fresh a hard exclusion instead.
-    """
-    if fresh_pf is not None and fresh_pf < min_fresh_pf:
-        return True
-    if min_fresh_score > 0 and fresh_score is not None and fresh_score < min_fresh_score:
-        return True
-    if require_fresh and fresh_score is None:
-        return True
-    return False
+# Issue #862 (audit epic #826, C1): the funded/PA candidate ranking source is
+# winner_firm_scores, which THIS job (and its sibling nightly writer
+# scripts/firm_score_worker.py) populates. Both historically ranked candidates by
+# the STORED winners.apex_potential_score — a score frozen at discovery that, for
+# pre-#827 winners, is look-ahead-INFLATED. The causal re-backtest already lands
+# honest metrics in winners.fresh_* (weekly via scripts/refresh_winner_scores.py);
+# both producers now RANK and GATE on those honest columns via the SHARED
+# fails_honest_floor predicate so neither can resurrect a loser the other demotes.
+# The canonical columns (apex_potential_score / profit_factor / sharpe_ratio) are
+# NOT touched — they stay as the historical discovery baseline.
+from src.core.honest_floor import (
+    fails_honest_floor,
+    DEFAULT_MIN_FRESH_PF,
+    DEFAULT_MIN_FRESH_SCORE,
+)
 
 
 def _demote_stale_losers(db, firms_to_score, args) -> int:
@@ -88,8 +57,12 @@ def _demote_stale_losers(db, firms_to_score, args) -> int:
     winner scored before its fresh re-backtest turned losing would keep a stale
     winner_firm_scores row and stay a funded candidate (the "producer stops but the
     consumer's state persists" trap). This sweep enforces the honest exclusion on
-    the EXISTING candidate set too — scoped to exactly the firms + account_size this
-    run processes, so it never touches an out-of-scope row.
+    the EXISTING candidate set too.
+
+    Scope: the processed firms and the run's selection scope (--winner-id / --live /
+    batch) — but ALL account_sizes, because fresh_profit_factor is a property of the
+    strategy's own backtest, so a net-loser is a loser at every account size; its
+    rows are removed at 50K, 100K, etc. together (Forge MED-2, #862).
 
     Uses the SAME ``fails_honest_floor`` predicate as selection, so the two agree by
     construction. ``winner_firm_scores`` is a regenerable derived cache (a passing
@@ -102,8 +75,9 @@ def _demote_stale_losers(db, firms_to_score, args) -> int:
     # The sweep's blast radius MATCHES the run's selection scope, so a narrow run
     # never demotes out-of-scope rows: --winner-id sweeps only that winner; --live
     # sweeps only live-enabled winners; the default batch run sweeps the whole
-    # firm+account_size candidate set (the intended global floor enforcement).
-    params = {"firms": list(firms_to_score), "acct": args.account_size}
+    # firm candidate set. account_size is NOT scoped — a net-loser is removed at
+    # every size (a losing strategy is unfundable regardless of account size).
+    params = {"firms": list(firms_to_score)}
     scope_sql = ""
     if args.winner_id:
         scope_sql = "AND w.id = :wid"
@@ -118,7 +92,7 @@ def _demote_stale_losers(db, firms_to_score, args) -> int:
                    w.fresh_score, w.fresh_profit_factor
             FROM winners w
             JOIN winner_firm_scores wfs ON wfs.winner_id = w.id
-            WHERE wfs.firm IN :firms AND wfs.account_size = :acct
+            WHERE wfs.firm IN :firms
               {scope_sql}
         """).bindparams(bindparam("firms", expanding=True)),
         params,
@@ -134,7 +108,7 @@ def _demote_stale_losers(db, firms_to_score, args) -> int:
     loser_ids = [str(r[0]) for r in losers]
     print(f"\nDEMOTION SWEEP: {len(losers)} already-scored winner(s) now fail the honest "
           f"floor — removing their winner_firm_scores rows (scope: "
-          f"{', '.join(firms_to_score)} @ ${args.account_size:,}):")
+          f"{', '.join(firms_to_score)}, all account sizes):")
     for r in losers:
         fs = f"{r[3]:.1f}" if r[3] is not None else "NULL"
         fpf = f"{r[4]:.2f}" if r[4] is not None else "NULL"
@@ -149,12 +123,11 @@ def _demote_stale_losers(db, firms_to_score, args) -> int:
             DELETE FROM winner_firm_scores
             WHERE winner_id::text IN :ids
               AND firm IN :firms
-              AND account_size = :acct
         """).bindparams(
             bindparam("ids", expanding=True),
             bindparam("firms", expanding=True),
         ),
-        {"ids": loser_ids, "firms": list(firms_to_score), "acct": args.account_size},
+        {"ids": loser_ids, "firms": list(firms_to_score)},
     ).rowcount
     print(f"  DEMOTED {deleted} winner_firm_scores row(s).")
     return deleted
