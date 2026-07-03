@@ -1764,8 +1764,11 @@ class RalphEngine:
             # just piles up in the 'discovered' backlog as a permanent
             # "NULL discovery_data_end" fail-safe defer (issue #869). The column is in
             # the schema (added 2026-06-06), so a failure here is a real error, not a
-            # benign pre-schema case — log it loudly rather than silently swallow, or a
-            # regression to NULL boundaries recurs invisibly.
+            # benign pre-schema case — log it at WARNING (surfaced in the engine
+            # journal) rather than silently swallow, or a regression to NULL
+            # boundaries recurs invisibly. Not failing the winner-save is intentional:
+            # a lost boundary is recoverable via the idempotent backfill, a lost
+            # winner is not.
             try:
                 db.execute(
                     __import__("sqlalchemy").text(

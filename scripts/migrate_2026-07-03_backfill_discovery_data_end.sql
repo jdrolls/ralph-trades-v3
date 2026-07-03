@@ -24,9 +24,27 @@
 -- forward-validation behavior, not a bug. Backfilling clears the false systemic-
 -- break alarm and lets those winners flow toward validation as OOS data arrives.
 --
--- APPLY (operator-gated, at deploy — this is a prod DB write):
+-- DEPLOY ORDERING (operator-gated — this is a prod DB write): apply this backfill
+-- and deploy the engine producer fix (engine/src/main.py) TOGETHER. Any winner the
+-- discovery engine creates in the gap between the two still gets a NULL boundary
+-- until the migration is re-run — harmless (idempotent + benign sub-N defer), but
+-- avoid the gap by pausing the discovery engine while applying:
+--   ssh ralph-discovery 'systemctl --user stop ralph-engine'
 --   ssh ralph-live 'PGPASSWORD=ralph psql -h 127.0.0.1 -U ralph -d ralph \
 --       -f ~/live/ralph-trades-v3/scripts/migrate_2026-07-03_backfill_discovery_data_end.sql'
+--   # then deploy the producer fix (git pull on ralph-discovery) and:
+--   ssh ralph-discovery 'systemctl --user start ralph-engine'
+-- Pausing the engine also removes a benign race: the self-verify COUNT is unscoped,
+-- so a winner committed by a concurrent engine run in the sub-second window before
+-- its own seed UPDATE commits could momentarily read as NULL and abort the txn — a
+-- clean, re-runnable rollback (never corruption), but avoided entirely when paused.
+--
+-- TZ NOTE: created_at (timestamptz) implicitly casts to discovery_data_end
+-- (timestamp without time zone) in the session TZ — IMMATERIAL to the multi-day OOS
+-- split (edge_validate splits on the calendar-day / exact-instant boundary), and
+-- IDENTICAL to the proven 2026-06-06 backfill path and the producer's
+-- `discovery_data_end = created_at` seed. Kept consistent with both rather than
+-- UTC-anchoring only this migration (which would diverge from the producer).
 -- ─────────────────────────────────────────────────────────────────────────
 
 BEGIN;
