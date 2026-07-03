@@ -383,7 +383,16 @@ class _FakeDB:
         sql = " ".join(str(stmt).split())
         p = params or {}
         if "FROM live_positions lp" in sql:                      # _load_target_positions
-            return _Res(rows=list(self.positions))
+            rows = list(self.positions)
+            # #868 single-leg-only filter: model the SQL that excludes COMPLETE positions (both a
+            # buy- and a sell-normalized linked leg) when the real query carries it, so the
+            # orchestration tests exercise the incremental cohort exactly as prod would. Keyed on
+            # the clause substring (same pattern as require_matched_order above).
+            if "LOWER(ne.side) IN ('buy','long','b')" in sql:
+                rows = [pos for pos in rows
+                        if not ({"buy", "sell"} <=
+                                {lk._norm_side(f.get("side")) for f in self._linked_for(pos["pos_id"])})]
+            return _Res(rows=rows)
         if "WHERE matched_position_id = :pid" in sql:            # _linked_fills
             return _Res(rows=self._linked_for(p["pid"]))
         if "matched_position_id IS NULL" in sql and sql.startswith("SELECT"):  # _candidate_fills
@@ -596,6 +605,74 @@ def test_verify_linkage_returns_false_on_db_error():
         def execute(self, *a, **k):
             raise RuntimeError("simulated DB connection drop")
     assert lk.verify_linkage(_BoomDB(), _Args(apply=True)) is False
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# #868 — incremental cohort (single-leg-only SQL filter) + resumable chunked commit.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def test_load_target_positions_excludes_complete_positions():
+    # #868 PRIMARY: a both-legs-linked (COMPLETE) round-trip is excluded at the SQL layer; only
+    # single-leg positions (real work) are loaded, so the nightly loop never re-scans the ~99%
+    # of history that is already fully linked (the cause of the 900s timeout).
+    _require_real_sqlalchemy()
+    complete = _Row(pos_id=1, quantity=-1, opened_at=O, closed_at=C)
+    single = _Row(pos_id=2, quantity=-1, opened_at=O, closed_at=C)
+    anchors = {
+        1: [_Row(id=901, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O),
+            _Row(id=902, account="SimCT-X", instrument="MNQ", side="Long", nt_time=C)],   # both legs
+        2: [_Row(id=903, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O)],   # single leg
+    }
+    db = _FakeDB([complete, single], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert sorted(r["pos_id"] for r in rows) == [2]   # complete pos 1 excluded; single-leg pos 2 kept
+
+
+def test_load_target_positions_keeps_two_same_side_leg_as_single():
+    # #868 ISC: the predicate keys on DISTINCT NORMALIZED sides, not fill count. A 2-lot open filled
+    # in two Short executions (close leg still missing) is genuinely single-leg and MUST stay — a
+    # naive "COUNT(linked) >= 2 == complete" would wrongly drop it and permanently skip a real gap.
+    _require_real_sqlalchemy()
+    pos = _Row(pos_id=5, quantity=-2, opened_at=O, closed_at=C)
+    anchors = {5: [_Row(id=910, account="SimCT-X", instrument="MNQ", side="Short", nt_time=O),
+                   _Row(id=911, account="SimCT-X", instrument="MNQ", side="short", nt_time=O)]}  # both sell-normalized
+    db = _FakeDB([pos], anchors, [])
+    rows = lk._load_target_positions(db, _Args(live=True))
+    assert [r["pos_id"] for r in rows] == [5]
+
+
+def test_run_chunked_commit_flushes_progress():
+    # #868 RESUMABLE: with more completed positions than COMMIT_CHUNK_POSITIONS, run() commits
+    # mid-loop (>= chunk commit + final) so a mid-run timeout keeps applied links — not the single
+    # end-of-loop commit whose SIGTERM rolls back the whole run (the zero-progress cliff).
+    _require_real_sqlalchemy()
+    from datetime import timedelta
+    n = lk.COMMIT_CHUNK_POSITIONS + 5
+    positions, anchors, cands = [], {}, []
+    for i in range(n):
+        off = timedelta(minutes=10 * i)                       # space windows so each candidate is isolated
+        o_i, c_i, pid = O + off, C + off, 1000 + i
+        positions.append(_Row(pos_id=pid, quantity=-1, opened_at=o_i, closed_at=c_i))
+        anchors[pid] = [_Row(id=5000 + i, account="SimCT-X", instrument="MNQ", side="Short", nt_time=o_i)]
+        cands.append(_Row(id=6000 + i, side="Long", price=100.0, quantity=1, nt_time=c_i,
+                          account="SimCT-X", instrument="MNQ"))
+    db = _FakeDB(positions, anchors, cands)
+    res = lk.run(db, _Args(apply=True, live=True))
+    assert res["positions_completed"] == n
+    assert res["applied_links"] == n
+    assert res["commits"] >= 2            # >= 1 chunk commit + the final commit (not a single end commit)
+
+
+def test_run_small_cohort_single_commit():
+    # #868 regression: below the chunk threshold, run() still commits exactly once (no behavior
+    # change vs the historical single end-of-loop commit for the small real-world cohort).
+    _require_real_sqlalchemy()
+    pos, anchors = _mk_short_pos_missing_close()
+    cand = _Row(id=700, side="Long", price=100.0, quantity=1, nt_time=C, account="SimCT-X", instrument="MNQ")
+    db = _FakeDB([pos], anchors, [cand])
+    res = lk.run(db, _Args(apply=True))
+    assert res["applied_links"] == 1
+    assert res["commits"] == 1
 
 
 if __name__ == "__main__":
