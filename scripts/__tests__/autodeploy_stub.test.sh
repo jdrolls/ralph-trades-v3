@@ -229,12 +229,35 @@ ok "Case9 (AC5) — rollback hard-resets the box to the prior SHA (verified on a
 
 # ── Case 10 (AC6): gotcha #81 — no bare `cmd; EXIT_CODE=$?` (or ec=$?) ──
 # Exclude full-line comments (the header documents the anti-pattern itself).
-BARE81="$(grep -nE ';[[:space:]]*(EXIT_CODE|ec)=\$\?' "$SCRIPT" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+BARE81="$(grep -nE ';[[:space:]]*(EXIT_CODE|ec|rec)=\$\?' "$SCRIPT" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
 if [ -n "$BARE81" ]; then
   echo "$BARE81"
   die "Case10 — bare 'cmd; VAR=\$?' capture found (gotcha #81 — use '|| VAR=\$?')"
 fi
 grep -q 'set -euo pipefail' "$SCRIPT" || die "Case10 — script must run under set -euo pipefail"
 ok "Case10 (AC6) — no bare exit-capture; set -euo pipefail present (gotcha #81 clean)"
+
+# ── Case 11 (regression lock, Anvil re-verify LOW): classify_services on a REAL
+#    2-parent `--no-ff` merge picks up the merged-in service (the Engineer-HIGH
+#    fix — diff-tree's combined diff is empty for merges; first-parent diff is not). ──
+resource
+MREPO="$WORK/mergerepo"; mkdir -p "$MREPO"
+git -C "$MREPO" init -q
+DEFB="$(git -C "$MREPO" symbolic-ref --short HEAD)"
+git -C "$MREPO" config user.email t@t; git -C "$MREPO" config user.name t
+mkdir -p "$MREPO/engine/src/live"; echo a > "$MREPO/engine/src/live/x.py"
+git -C "$MREPO" add .; git -C "$MREPO" commit -qm base
+git -C "$MREPO" checkout -q -b feat
+mkdir -p "$MREPO/api/src"; echo b > "$MREPO/api/src/r.ts"
+git -C "$MREPO" add .; git -C "$MREPO" commit -qm feat-api
+git -C "$MREPO" checkout -q "$DEFB"
+echo c >> "$MREPO/engine/src/live/x.py"; git -C "$MREPO" add .; git -C "$MREPO" commit -qm base-advance
+git -C "$MREPO" merge --no-ff -q -m "merge feat" feat
+MSHA="$(git -C "$MREPO" rev-parse HEAD)"
+[ "$(git -C "$MREPO" rev-list --parents -n1 "$MSHA" | wc -w | tr -d ' ')" -ge 3 ] || die "Case11 — setup: not a 2-parent merge"
+[ "$(git -C "$MREPO" diff-tree --no-commit-id --name-only -r "$MSHA" | wc -l | tr -d ' ')" -eq 0 ] || die "Case11 — setup: expected empty diff-tree on the merge (the bug's precondition)"
+CLS="$(cd "$MREPO" && classify_services "$MSHA")"
+[ "$CLS" = "ralph-api" ] || die "Case11 — true-merge classify should be 'ralph-api' (merged-in service), got '$CLS'"
+ok "Case11 — classify_services on a real --no-ff merge → correct service (diff-tree would give 'none')"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
