@@ -23,7 +23,15 @@ set -euo pipefail
 EXIT_CODE=0
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
-BUN_BIN="${BUN_BIN:-/home/administrator/.bun/bin/bun}"
+# Resolve bun: an explicit BUN_BIN (unit EnvironmentFile / .env) wins; otherwise
+# fall back to the first `bun` on PATH. The old hardcoded default was dora's home
+# (/home/administrator/.bun/bin/bun), which does not exist on ralph-discovery where
+# bun lives at /root/.bun/bin/bun — so this unit exited 127 every fire after the
+# dora cutover (same #867 bug fixed in forward-test-bench-refresh-wrapper.sh; this
+# sibling was missed, issue #882). `|| true` keeps `command -v` from tripping
+# `set -e` when bun is absent; the fail-loud guard below (after send_tg is
+# defined) reports it instead of a bare 127.
+BUN_BIN="${BUN_BIN:-$(command -v bun || true)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -67,6 +75,19 @@ send_tg() {
             ;;
     esac
 }
+
+# Fail loud if bun could not be resolved (issue #882, sibling of #867). The old
+# hardcoded /home/administrator/.bun/bin/bun exited 127 with no actionable signal
+# on ralph-discovery. Name the host and the missing binary so the failure is
+# self-explaining instead of a bare 127. Placed after send_tg is defined so the
+# abort can reach Telegram.
+if [ -z "${BUN_BIN}" ] || [ ! -x "${BUN_BIN}" ]; then
+    _host="$(hostname 2>/dev/null || echo unknown-host)"
+    _msg="🚨 forward-test-weekly-digest ABORTED on ${_host}: bun not found (BUN_BIN='${BUN_BIN}' unset/not-executable and no 'bun' on PATH). Install bun or set BUN_BIN in the unit EnvironmentFile (.env)."
+    send_tg "${_msg}"
+    echo "${_msg}" >&2
+    exit 127
+fi
 
 send_tg "🪑 forward-test-weekly-digest STARTING ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
 
