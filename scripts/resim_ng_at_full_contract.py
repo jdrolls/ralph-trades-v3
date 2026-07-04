@@ -194,14 +194,17 @@ def resim_winner(engine: RalphEngine, winner: dict, dry_run: bool = False):
                 status, winner_mode, refinement_status,
                 apex_pass_rate, apex_phase, apex_potential_score,
                 net_profit, sharpe_ratio,
-                created_at
+                created_at, discovery_data_end
             ) VALUES (
                 :id, :run_id, :strategy_type_id, :instrument_id,
                 :name, CAST(:parameters AS jsonb), :base_timeframe,
                 'discovered', 'pa', 'pending',
                 :apex_pass_rate, :apex_phase, :apex_potential_score,
                 :net_profit, :sharpe_ratio,
-                NOW()
+                -- #876: seed discovery_data_end = created_at so this out-of-band
+                -- insert can edge-validate (mirrors save_winner's #869 seed);
+                -- without it the winner gets a NULL boundary and never validates.
+                NOW(), NOW()
             )
         """), {
             "id": winner_id,

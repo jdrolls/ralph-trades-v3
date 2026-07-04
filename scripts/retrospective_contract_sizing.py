@@ -335,6 +335,22 @@ def create_winner_from_analysis(
         db.add(winner)
         db.commit()
 
+        # #876: seed discovery_data_end = created_at (mirrors save_winner's #869
+        # seed). discovery_data_end is not an ORM-mapped column, so it must be a
+        # raw UPDATE after the insert. Without it this out-of-band winner gets a
+        # NULL boundary and can never edge-validate — it just sits in the
+        # 'discovered' backlog behind the fail-safe NULL-boundary defer. The
+        # idempotent backfill migration re-run would also fix it, but seeding
+        # here keeps the script self-contained.
+        db.execute(
+            text(
+                "UPDATE winners SET discovery_data_end = created_at "
+                "WHERE id = :wid AND discovery_data_end IS NULL"
+            ),
+            {"wid": str(winner.id)},
+        )
+        db.commit()
+
         return str(winner.id)
 
 

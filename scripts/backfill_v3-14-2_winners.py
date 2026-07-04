@@ -96,12 +96,15 @@ def backfill_winners():
                     id, run_id, strategy_type_id, instrument_id, parameters,
                     net_profit, sharpe_ratio, profit_factor,
                     apex_phase, apex_pass_rate, apex_potential_score, 
-                    contract_size, base_timeframe, created_at
+                    contract_size, base_timeframe, created_at, discovery_data_end
                 ) VALUES (
                     :id, :run_id, :strategy_type_id, :instrument_id, CAST(:parameters AS jsonb),
                     :net_profit, :sharpe_ratio, :profit_factor,
                     :apex_phase, :apex_pass_rate, :apex_potential_score,
-                    :contract_size, :base_timeframe, :created_at
+                    -- #876: seed discovery_data_end = created_at (reuse the same bind)
+                    -- so this out-of-band insert can edge-validate; a NULL boundary
+                    -- would leave it stuck in the 'discovered' backlog (issue #869).
+                    :contract_size, :base_timeframe, :created_at, :created_at
                 )
             """)
             
