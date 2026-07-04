@@ -62,10 +62,10 @@ const FUNDED_RANKING_MODE =
 //
 // The apex branch of /api/categories/firm reads directly from `winners` (Apex is
 // the native discovery target; winner_firm_scores has zero apex rows by design).
-// Historically it surfaced best_winner_id/best_winner_name/best_score via
-// ARRAY_AGG ordered by `apex_potential_score DESC` — the stored, look-ahead
-// INFLATED discovery score — so the "best winner" surfaced per category could be
-// a net-losing look-ahead loser (causal fresh_profit_factor < 1.0).
+// Historically it surfaced best_winner_id/best_winner_name via ARRAY_AGG ordered
+// by `apex_potential_score DESC` — the stored, look-ahead INFLATED discovery
+// score — so the "best winner" surfaced per category could be a net-losing
+// look-ahead loser (causal fresh_profit_factor < 1.0).
 //
 // This flag ranks the per-category best winner by the honest causal `fresh_score`
 // (fresh_pf < 1.0 ⟺ net_profit < 0 ⟹ fresh_score = 0, so net-losers sink last),
@@ -597,14 +597,25 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const apexSortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
 
     // Issue #866 — how the representative "best winner" is picked WITHIN each
-    // category. `fresh` ranks by honest causal fresh_score (apex tiebreak);
-    // `legacy` reproduces the prior apex-only order. Because a category's top-apex
-    // winner has apex == MAX(apex), the legacy expression makes every ARRAY_AGG[1]
-    // and best_score below byte-identical to the pre-#866 query.
+    // category.
+    //  fresh (default): honest 3-tier rank that mirrors #862's floor —
+    //    (1) demote known net-losers (causal fresh_profit_factor < 1.0) to a LAST
+    //        tier via a CASE, so a net-loser only surfaces when the whole category
+    //        is net-losers (the display analog of #862 EXCLUDING them);
+    //    (2) within a tier, rank by honest fresh_score DESC NULLS LAST — so
+    //        positive-scored > unscored(NULL) > known-losers;
+    //    (3) apex_potential_score DESC as tiebreak.
+    //  legacy: prior apex-only order (rollback).
+    // Both fragments end in `w.id DESC` so every ARRAY_AGG below (name/id/fresh_*)
+    // resolves an exact tie to the SAME physical row — deterministic coherence.
+    // best_score stays MAX(apex) (a category-level aggregate, see below), so this
+    // ordering never affects the category's displayed score, only which winner is
+    // surfaced. In legacy mode the winner pick reduces to apex_potential_score DESC
+    // (the pre-#866 order) plus the deterministic id tiebreak.
     const bestWinnerOrder =
       APEX_CATEGORY_RANKING === 'fresh'
-        ? sql`w.fresh_score DESC NULLS LAST, ${apexScoreCol} DESC NULLS LAST`
-        : sql`${apexScoreCol} DESC NULLS LAST`;
+        ? sql`(CASE WHEN w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END) ASC, w.fresh_score DESC NULLS LAST, ${apexScoreCol} DESC NULLS LAST, w.id DESC`
+        : sql`${apexScoreCol} DESC NULLS LAST, w.id DESC`;
 
     try {
       const categories = await sql`
@@ -613,10 +624,11 @@ router.get('/api/categories/firm/:firm', async (c) => {
           w.instrument_id,
           r.base_timeframe as timeframe,
           COUNT(*) as variant_count,
-          -- best_score is the SURFACED best winner's apex score (kept on the apex
-          -- scale so it stays comparable with avg_score/pass rates and the category
-          -- ordering). In legacy mode this equals MAX(apex_potential_score).
-          (ARRAY_AGG(${apexScoreCol} ORDER BY ${bestWinnerOrder}))[1] as best_score,
+          -- best_score is the CATEGORY-level peak apex score (a MAX aggregate,
+          -- always > 0 per the HAVING). Unchanged from pre-#866 and independent of
+          -- which winner is surfaced, so it can never render NULL/nonpositive; the
+          -- surfaced winner's own honest quality is exposed via best_winner_fresh_*.
+          MAX(${apexScoreCol}) as best_score,
           AVG(${apexScoreCol}) as avg_score,
           AVG(${apexPassRateCol}) as avg_pass_rate,
           MAX(${apexPassRateCol}) as best_pass_rate,
