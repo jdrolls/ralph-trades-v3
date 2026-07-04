@@ -1840,7 +1840,8 @@ def test_entry_in_live_session_failsafe_keeps_unclassifiable(real_session):
 
 
 def test_resolve_live_session_defaults_to_rth(real_session, real_pandas):
-    # best_session=None → fallback to get_session_config(session_start, session_end) → RTH default
+    # #593 executor-mirror: NULL session columns → get_session_config(None, None) → RTH default,
+    # exactly as the executor constructs strategy.session (best_session is irrelevant).
     seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": None}
     sess = xv._resolve_live_session(seat)
     assert sess is not None
@@ -1850,48 +1851,67 @@ def test_resolve_live_session_defaults_to_rth(real_session, real_pandas):
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False
 
 
-def test_resolve_live_session_globex_returns_none(real_session):
-    # #664: GLOBEX → session_name_to_config returns None (24/5, no window filter)
-    # The caller treats keying_session=None as "no filter" (count all BT entries).
+def test_resolve_live_session_globex_mirrors_executor_rth(real_session, real_pandas):
+    # #593 (the core regression): the live executor NEVER reads best_session — it builds the
+    # session from session_start/session_end with a NULL→RTH default. So a GLOBEX-winner seat with
+    # NULL session columns is RTH-gated LIVE, and this resolver must mirror that (NOT return None /
+    # "no filter, 24/5" as #664 did — that treated overnight backtest entries the live seat never
+    # takes as in-session, crushing coverage). Assert executor-mirror: RTH config, overnight OUT.
     seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "GLOBEX"}
-    result = xv._resolve_live_session(seat)
-    assert result is None, "GLOBEX seat must resolve to None (no session filter)"
+    sess = xv._resolve_live_session(seat)
+    assert sess is not None, "GLOBEX seat with NULL session cols must mirror the executor's RTH default, not None"
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True   # 10:00 ET in RTH
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False   # 03:00 ET overnight — OUT
 
 
-def test_resolve_live_session_rth_explicit_best_session(real_session, real_pandas):
-    # #664: best_session='RTH' → session_name_to_config returns RTH SessionConfig (same as default,
-    # but now driven by best_session rather than NULL session_start/session_end fallback).
-    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "RTH"}
+def test_resolve_live_session_best_session_does_not_override_columns(real_session, real_pandas):
+    # #593: best_session must NOT override the session columns — the executor ignores best_session
+    # entirely. A seat with explicit RTH columns (09:30-16:00) but best_session='GLOBEX' (like the
+    # real seat 337) resolves to RTH, matching the executor, so overnight entries stay OUT.
+    from datetime import time as _time
+    seat = {"session_start": _time(9, 30), "session_end": _time(16, 0),
+            "trading_days": "Mon,Tue,Wed,Thu,Fri", "best_session": "GLOBEX"}
     sess = xv._resolve_live_session(seat)
     assert sess is not None
     pd = real_pandas
     mon = xv.date(2026, 6, 8)
-    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True   # 10:00 ET in RTH
-    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False   # 03:00 ET outside RTH
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 11)), sess) is True   # 11:00 ET in RTH
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 2)), sess) is False   # 02:00 ET overnight — OUT
 
 
-def test_resolve_live_session_asia_returns_wrap_config(real_session, real_pandas):
-    # #664: best_session='ASIA' → session_name_to_config returns wrap-aware SessionConfig(19:00→04:00).
-    # Cross-midnight: entries from 19:00 onward AND before 04:00 the next morning are in-session.
-    seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "ASIA"}
+def test_resolve_live_session_asia_columns_return_wrap_config(real_session, real_pandas):
+    # #593 executor-mirror: an ASIA seat is enrolled with populated session columns (19:00→04:00 —
+    # confirmed on real seat 358), and the executor reads THOSE. get_session_config is wrap-aware,
+    # so the resolver returns the overnight SessionConfig from the columns (not from best_session).
+    from datetime import time as _time
+    seat = {"session_start": _time(19, 0), "session_end": _time(4, 0),
+            "trading_days": "Mon,Tue,Wed,Thu,Fri", "best_session": "ASIA"}
     sess = xv._resolve_live_session(seat)
-    assert sess is not None, "ASIA seat must resolve to a SessionConfig (not None)"
+    assert sess is not None, "ASIA seat with populated wrap columns must resolve to a SessionConfig (not None)"
     pd = real_pandas
     mon = xv.date(2026, 6, 8)
     # 20:00 ET (= 00:00 UTC next day) — in ASIA window (after 19:00 ET)
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 20)), sess) is True
     # 03:00 ET next morning — in ASIA window (before 04:00 ET close)
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is True
-    # 10:00 ET — outside ASIA window (04:00–19:00 ET gap)
+    # 10:00 ET — OUTSIDE the overnight window (proves it is the wrap config, not RTH)
     assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is False
 
 
-def test_resolve_live_session_unknown_best_session_failsafe(real_session):
-    # #664: an unknown/unrecognized best_session name raises in session_name_to_config;
-    # the outer except catches it and returns None (fail-safe, no-filter).
+def test_resolve_live_session_ignores_best_session_value(real_session, real_pandas):
+    # #593: best_session is NOT consulted (the executor never reads it), so even a garbage
+    # best_session name cannot affect resolution — the seat resolves purely from its session
+    # columns (NULL→RTH here). This is strictly safer than #664, where a typo'd best_session
+    # changed the verifier's session; now it is inert, matching the executor.
     seat = {"session_start": None, "session_end": None, "trading_days": None, "best_session": "INVALID_FUTURE_SESSION"}
-    result = xv._resolve_live_session(seat)
-    assert result is None, "Unknown best_session name must fail-safe to None (no filter), not crash"
+    sess = xv._resolve_live_session(seat)
+    assert sess is not None, "best_session value must be inert — seat resolves from columns (RTH default)"
+    pd = real_pandas
+    mon = xv.date(2026, 6, 8)
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 10)), sess) is True   # RTH, garbage best_session ignored
+    assert xv._entry_in_live_session(pd.Timestamp(_et_to_utc_str(mon, 3)), sess) is False
 
 
 def test_resolve_live_session_failsafe_returns_none(monkeypatch):
