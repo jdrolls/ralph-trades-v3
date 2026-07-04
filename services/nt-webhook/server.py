@@ -6,7 +6,10 @@ writes them into nt_account_snapshots so prop-farm balance updates run off
 broker truth, not sim-master P&L (gotcha #83). Also receives /order_update
 POSTs (issue #752) — NT OrderUpdate state transitions — and writes them into
 nt_order_events so the entry-fill → bracket-stop placement gap is measured
-directly.
+directly. Also receives /tick_heartbeat POSTs (issue #571 Ask #2) — per-instrument
+market-data liveness heartbeats from the NT sim-master — and writes them into
+nt_tick_heartbeats so the executor can detect a FROZEN NT feed before a stale
+fill is booked.
 
 Bind: tailscale IP only (reachable from tailnet peers, not public internet).
 Auth: Bearer token in Authorization header.
@@ -87,6 +90,20 @@ RETURNING id
 
 ORDER_REQUIRED_FIELDS = ("order_id", "account", "instrument", "order_state", "timestamp")
 
+# /tick_heartbeat — issue #571 Ask #2 (stale-fill PREVENTION). Persists a
+# per-instrument market-data liveness heartbeat from the NT sim-master so the
+# executor can detect a FROZEN NT feed (stale ticks) BEFORE a stale fill is
+# booked. Append-only time series (like /account_snapshot); the consumer reads
+# DISTINCT ON (instrument) ORDER BY last_tick_utc DESC within a recent window.
+HEARTBEAT_INSERT_SQL = """
+INSERT INTO nt_tick_heartbeats
+    (instrument, last_tick_utc, tick_count, source, raw_json)
+VALUES (%s, %s, %s, %s, %s)
+RETURNING id
+"""
+
+HEARTBEAT_REQUIRED_FIELDS = ("instrument", "last_tick_utc")
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ralph-nt-webhook/1.0"
@@ -106,6 +123,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/order_update":
             self._handle_order_update()
+            return
+        if self.path == "/tick_heartbeat":
+            self._handle_tick_heartbeat()
             return
         self._send(404, {"error": "not found"})
 
@@ -328,6 +348,65 @@ class Handler(BaseHTTPRequestHandler):
                 payload["order_state"],
             )
             self._send(200, {"status": "duplicate"})
+
+    def _handle_tick_heartbeat(self):
+        """Issue #571 Ask #2 — accept an NT per-instrument market-data liveness
+        heartbeat and append to nt_tick_heartbeats. No dedup: heartbeats are a
+        time series; the executor reads DISTINCT ON (instrument) ORDER BY
+        last_tick_utc DESC within a recent window. Shares the /fills Bearer
+        secret. Mirrors /account_snapshot's numeric-cast-and-reject posture."""
+        if not self._check_auth():
+            return
+        payload, ok = self._read_json_body()
+        if not ok:
+            return
+
+        missing = [f for f in HEARTBEAT_REQUIRED_FIELDS if f not in payload]
+        if missing:
+            self._send(400, {"error": f"missing fields: {missing}"})
+            return
+
+        # tick_count is optional BIGINT; reject non-integer outright so a bad
+        # payload fails fast instead of silently storing garbage (mirrors the
+        # other endpoints). None/absent is allowed.
+        try:
+            tick_count = int(payload["tick_count"]) if payload.get("tick_count") is not None else None
+        except (TypeError, ValueError) as e:
+            self._send(400, {"error": f"bad numeric field: {e}"})
+            return
+
+        source = payload.get("source")
+
+        try:
+            with psycopg2.connect(DB_DSN) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        HEARTBEAT_INSERT_SQL,
+                        (
+                            payload["instrument"],
+                            payload["last_tick_utc"],
+                            tick_count,
+                            source,
+                            Json(payload),
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+        except Exception:
+            log.exception("heartbeat_insert_failed")
+            self._send(500, {"error": "heartbeat insert failed"})
+            return
+
+        inserted_id = row[0] if row is not None else None
+        log.info(
+            "heartbeat_stored: id=%s instrument=%s last_tick_utc=%s tick_count=%s source=%s",
+            inserted_id,
+            payload["instrument"],
+            payload["last_tick_utc"],
+            tick_count,
+            source,
+        )
+        self._send(200, {"status": "stored", "id": inserted_id})
 
     def _send(self, status, body):
         payload_bytes = json.dumps(body).encode()

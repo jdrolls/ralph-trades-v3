@@ -1180,6 +1180,11 @@ class StrategyExecutor:
         # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
         self._last_mismatch_alert_sent: dict[int, float] = {}
 
+        # #571 Ask #2: roots whose NT tick clock is currently suspected FROZEN
+        # (observe-only). Populated by _check_stale_ticks each recovery cycle;
+        # reserved for a FUTURE entry-gate consumer (default-OFF, not wired here).
+        self._stale_tick_suspect_roots: set[str] = set()
+
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
         self._last_follower_alert_sent: dict[tuple[int, str], float] = {}
@@ -5207,6 +5212,160 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_instrument_dark_failed: %s", str(e))
+
+    async def _check_stale_ticks(self) -> None:
+        """#571 Ask #2 — observe-only stale-tick PREVENTION (NT data-health).
+
+        Compare the NT sim-master's per-instrument market-data liveness clock
+        (nt_tick_heartbeats.last_tick_utc, exported by RalphTickHeartbeatExporter)
+        against the executor's OWN live IBKR bar freshness. When NT's tick clock
+        for an instrument is frozen (older than the threshold) WHILE the IBKR feed
+        for it is proven-live, the NT feed is suspect and any fill it produces may
+        be stale (the 2026-06-10/06-11 GC incident class). Fire an observe-only
+        alarm — this does NOT gate or disable anything (entry-gating is a deferred
+        follow-up per #571). The pure decision lives in stale_tick_detector so it
+        unit-tests without the executor stack.
+
+        FAIL-SAFE (ISC-4): a MISSING NT heartbeat is UNKNOWN, never stale — an
+        empty heartbeat table (before the NT addon is deployed) yields ZERO
+        alarms. Only a heartbeat that EXISTS and is old, with a proven-fresh IBKR
+        reference, alarms.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        if not getattr(settings, "ralph_stale_tick_detection_enabled", True):
+            return
+        if not self.strategies:
+            return
+
+        nt_threshold = float(getattr(settings, "ralph_stale_tick_nt_threshold_seconds", 60.0))
+        ibkr_fresh_max = float(getattr(settings, "ralph_stale_tick_ibkr_fresh_max_age_seconds", 60.0))
+
+        # 1) IBKR reference freshness per live-seat instrument (executor's own feed).
+        #    Only instruments with a ready feed contribute — an un-ready seat has no
+        #    reference to attribute NT staleness against.
+        ibkr_last_bar_utc: dict[str, Optional[datetime]] = {}
+        for s in self.strategies:
+            inst = s.instrument_id
+            if inst in ibkr_last_bar_utc:
+                continue
+            ts: Optional[datetime] = None
+            try:
+                if self.md_feed.is_ready(inst):
+                    # get_bars returns a pd.DataFrame indexed by a UTC-naive
+                    # DatetimeIndex (NOT a list of dicts). include_in_progress=True
+                    # gives the freshest (current) tick — correct for a liveness
+                    # watchdog per get_bars' docstring; the default excludes the
+                    # in-progress bar and would make the IBKR reference up to 60s
+                    # staler than reality, weakening freshness detection.
+                    df = self.md_feed.get_bars(inst, limit=1, include_in_progress=True)
+                    if df is not None and not df.empty:
+                        last_ts = df.index[-1]
+                        ts = last_ts.to_pydatetime() if isinstance(last_ts, pd.Timestamp) else last_ts
+            except Exception as e:
+                log.debug("stale_tick_ibkr_bar_probe_failed: instrument=%s err=%s", inst, str(e))
+                ts = None
+            ibkr_last_bar_utc[inst] = ts
+
+        if not ibkr_last_bar_utc:
+            return
+
+        # 2) Latest NT heartbeat per instrument (bounded to a recent window so the
+        #    scan stays cheap and a long-dead heartbeat can't masquerade as live).
+        nt_last_tick_utc: dict[str, Optional[datetime]] = {}
+        try:
+            from sqlalchemy import text  # local import, per this file's DB-method convention
+            with get_db() as db:
+                rows = db.execute(
+                    text(
+                        """
+                        SELECT DISTINCT ON (instrument) instrument, last_tick_utc
+                        FROM nt_tick_heartbeats
+                        WHERE received_at > NOW() - INTERVAL '10 minutes'
+                        ORDER BY instrument, last_tick_utc DESC
+                        """
+                    )
+                ).fetchall()
+            for row in rows:
+                nt_last_tick_utc[row.instrument] = row.last_tick_utc
+        except Exception as e:
+            # No heartbeat data (table absent / empty / query error) → nothing to
+            # attribute. Fail-safe silence: never fabricate a stale finding.
+            log.debug("stale_tick_heartbeat_query_failed: %s", str(e))
+            return
+
+        # 3) Pure detection.
+        from src.live.stale_tick_detector import detect_stale_ticks
+
+        findings = detect_stale_ticks(
+            now_utc=datetime.now(timezone.utc),
+            ibkr_last_bar_utc=ibkr_last_bar_utc,
+            nt_last_tick_utc=nt_last_tick_utc,
+            nt_stale_threshold_s=nt_threshold,
+            ibkr_fresh_max_age_s=ibkr_fresh_max,
+        )
+        if not findings:
+            # Clear any prior suspect set — the feed recovered.
+            self._stale_tick_suspect_roots = set()
+            return
+
+        # Expose the suspect roots for a FUTURE entry-gate consumer (default-OFF,
+        # not wired to the entry path in this PR — the deferred #571 follow-up).
+        self._stale_tick_suspect_roots = {f.root for f in findings}
+
+        from src.live._alert_dedup import should_fire
+
+        for f in findings:
+            log.warning(
+                "stale_tick_suspect: root=%s instrument=%s nt_last_tick_age=%.0fs "
+                "ibkr_bar_age=%.0fs threshold=%.0fs",
+                f.root, f.instrument_id, f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
+            )
+            try:
+                # Dedup per root so a persistent freeze pages once per window, not
+                # every 30s recovery tick. should_fire is async — MUST be awaited
+                # (an un-awaited coroutine is always truthy => dedup bypassed).
+                if await should_fire("stale_tick_suspect", f.root, window_minutes=30):
+                    await self._notify_stale_tick_suspect(f, nt_threshold)
+            except Exception as e:
+                log.warning("stale_tick_notify_failed: root=%s err=%s", f.root, str(e))
+
+    async def _notify_stale_tick_suspect(self, finding, nt_threshold_s: float) -> None:
+        """#571 Ask #2 — observe-only Telegram alarm for a suspected FROZEN NT feed.
+
+        Fires when the NT sim-master's tick clock for an instrument is stale while
+        the executor's own IBKR feed is live — the stale-fill PREVENTION signal.
+        Observe-only: this does NOT gate, disable, or flatten anything. Fail-open:
+        a creds miss or POST failure logs and returns (the log.warning in
+        _check_stale_ticks is the durable record). Data-health alarm — sent
+        regardless of forward-test suppression, like _notify_bar_export_short /
+        _notify_ibkr_stuck.
+        """
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            f"🚨 <b>Ralph Stale-Tick Suspect: {finding.root}</b>\n\n"
+            f"NT master last tick: {finding.nt_last_tick_age_s:.0f}s ago "
+            f"(threshold {nt_threshold_s:.0f}s)\n"
+            f"IBKR feed for {finding.instrument_id}: live "
+            f"({finding.ibkr_bar_age_s:.0f}s old)\n"
+            f"NT market-data feed may be FROZEN — fills on {finding.root} risk "
+            f"being stale. Check the NT chart / data subscription on nt-windows.\n"
+            f"(observe-only — no auto-disable; #571)"
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}
+                )
+        except Exception as e:
+            log.warning("telegram_stale_tick_suspect_failed: %s", str(e))
 
     async def _notify_bar_export_short(self, instrument: str, last_bar, gap_minutes: int) -> None:
         """V4.1.17: Telegram alert when daily bar export has a mid-session gap.
@@ -11713,6 +11872,15 @@ class StrategyExecutor:
                                 await self._recover_stale_instrument(instrument_id)
                 except Exception as e:
                     log.error("ibkr_staleness_check_error: %s", str(e))
+
+                # #571 Ask #2: stale-tick PREVENTION (NT data-health). Detect a
+                # FROZEN NT sim-master feed (NT tick clock old while IBKR is live)
+                # and fire an observe-only alarm BEFORE a stale fill is booked.
+                # Wrapped so a failure here never breaks feed recovery.
+                try:
+                    await self._check_stale_ticks()
+                except Exception as e:
+                    log.error("stale_tick_check_error: %s", str(e))
 
                 # V4.1.10: Stuck-reconnect detection and alerting.
                 # The IBKRFeed's own self-healing (auto-restart gateway at 5

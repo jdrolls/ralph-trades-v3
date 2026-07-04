@@ -113,6 +113,28 @@ class Settings(BaseSettings):
         description="#837: reject a stale/catch-up entry when the market has run in the signal's favor > min(this*sl_ticks, tp_ticks/2) ticks from the signal bar's close (0 disables)",
     )
 
+    # #571 Ask #2 (stale-fill PREVENTION, NT data-health). Observe-only stale-tick
+    # detector: the NT sim-master exports a per-instrument market-data liveness
+    # heartbeat (last_tick_utc) via /tick_heartbeat -> nt_tick_heartbeats; the
+    # executor compares the NT tick age against its OWN live IBKR bar freshness and
+    # fires a stale_tick_suspect alarm when NT is frozen while IBKR is live. This is
+    # DETECTION + ALARM only — entry-gating is a deferred follow-up ("only later
+    # gates entries once the alarm has proven itself"). Fail-safe: a MISSING
+    # heartbeat is UNKNOWN (never stale), so an empty table before the NT addon is
+    # deployed produces ZERO alarms.
+    ralph_stale_tick_detection_enabled: bool = Field(
+        default=True,
+        description="#571: enable the observe-only stale-tick detector (NT tick-clock frozen while IBKR live -> stale_tick_suspect alarm). Detection/alarm only; no entry-gating.",
+    )
+    ralph_stale_tick_nt_threshold_seconds: float = Field(
+        default=60.0,
+        description="#571: fire stale_tick_suspect when the NT master's last tick for an instrument is older than this (seconds) while the IBKR feed for it is live",
+    )
+    ralph_stale_tick_ibkr_fresh_max_age_seconds: float = Field(
+        default=60.0,
+        description="#571: the IBKR reference bar must be younger than this (seconds) to attribute an NT freeze — else IBKR may itself be quiet/halted and we cannot blame NT",
+    )
+
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(
         default=True, description="Enable timeframe as hyperparameter"
