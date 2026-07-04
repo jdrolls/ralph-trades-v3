@@ -84,6 +84,16 @@ def test_gate_no_refined_result_fails_closed():
     assert info["reason"] == "no_refined_result"
 
 
+def test_gate_no_refined_result_fails_closed_even_when_wfv_disabled():
+    """The no-refined-result guard is unconditional: with WFV DISABLED and no
+    valid grid backtest, still do NOT mint 'validated' — nothing was refined.
+    Pins the check ordering (None-check precedes the wfv_disabled short-circuit)."""
+    eng = _engine(ralph_wfv_enabled=False)
+    promote, info = eng._refinement_wfv_gate(ST, INST, None)
+    assert promote is False
+    assert info["reason"] == "no_refined_result"
+
+
 def test_gate_wfv_pass_promotes():
     eng = _engine()
     eng.walk_forward_validate = lambda *a, **k: (True, {"reason": "ok", "oos_pf": 1.4})

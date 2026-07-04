@@ -1106,16 +1106,20 @@ class RalphEngine:
         the #828 leakage class on the secondary (refinement) path.
 
         Returns (promote, info):
-          * WFV disabled              -> (True,  {"reason": "wfv_disabled"})  (legacy)
           * no valid refined result   -> (False, {"reason": "no_refined_result"})
+          * WFV disabled              -> (True,  {"reason": "wfv_disabled"})  (legacy)
           * WFV enabled + best_params -> walk_forward_validate(best_params) verdict
+
+        The no-refined-result check comes FIRST so "nothing was refined -> never
+        mint 'validated'" holds unconditionally, even when WFV is disabled (strict
+        fail-closed symmetry — there is nothing to promote regardless of the gate).
         """
-        if not self.settings.ralph_wfv_enabled:
-            return True, {"reason": "wfv_disabled"}
         if best_params is None:
             # No grid point produced a valid backtest — nothing to OOS-validate, so
             # there is nothing to promote. Fail-closed (do not mint 'validated').
             return False, {"reason": "no_refined_result"}
+        if not self.settings.ralph_wfv_enabled:
+            return True, {"reason": "wfv_disabled"}
         return self.walk_forward_validate(strategy_type, instrument, best_params)
 
     def _walk_forward_validate_inner(
