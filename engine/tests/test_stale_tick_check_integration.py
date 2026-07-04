@@ -1,0 +1,151 @@
+"""Integration tests for the executor's _check_stale_ticks seam (#571 Ask #2).
+
+The pure detector is covered by test_stale_tick_detector.py; this file covers the
+ORCHESTRATION seam in executor._check_stale_ticks where the two blocking bugs in
+PR #902's first cut lived and where the isolated tests could not reach:
+  * the `text(...)` SQL builder must be imported (else NameError, swallowed by the
+    method's broad except -> feature silently dead every recovery cycle), and
+  * `should_fire` is async and MUST be awaited (an un-awaited coroutine is always
+    truthy -> dedup fully bypassed).
+
+Requires the real executor import (ib_async) — runs on the VPS venv.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+
+pytest.importorskip("ib_async")
+pd = pytest.importorskip("pandas")
+
+from src.live import executor as ex_mod  # noqa: E402
+from src.live.executor import StrategyExecutor  # noqa: E402
+
+
+def _bars_df(last_bar_utc):
+    """Replicate the REAL md_feed.get_bars() return shape: a pd.DataFrame indexed
+    by a UTC-naive DatetimeIndex (NOT a list of dicts). Using the true shape is
+    load-bearing — a list-of-dicts stub would pass even against the broken
+    `if bars: bars[-1].get(...)` extraction (Verifier-Fidelity)."""
+    idx = pd.DatetimeIndex([pd.Timestamp(last_bar_utc).tz_localize(None)])
+    return pd.DataFrame(
+        {"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [1]},
+        index=idx,
+    )
+
+
+def _make_executor(strategies, md_bars):
+    ex = object.__new__(StrategyExecutor)
+    ex.strategies = strategies
+    ex._stale_tick_suspect_roots = set()
+    md = mock.MagicMock()
+    md.is_ready.return_value = True
+    # md_bars maps instrument_id -> last IBKR bar UTC datetime; return the real
+    # DataFrame shape get_bars produces (empty DataFrame when absent).
+    md.get_bars.side_effect = lambda inst, limit=1, include_in_progress=False: (
+        _bars_df(md_bars[inst]) if inst in md_bars and md_bars[inst] is not None
+        else pd.DataFrame()
+    )
+    ex.md_feed = md
+    return ex
+
+
+def _fake_get_db(rows):
+    @contextlib.contextmanager
+    def _cm():
+        db = mock.MagicMock()
+        db.execute.return_value.fetchall.return_value = rows
+        yield db
+    return _cm
+
+
+def _row(instrument, last_tick_utc):
+    return SimpleNamespace(instrument=instrument, last_tick_utc=last_tick_utc)
+
+
+def _run(ex, rows, *, should_fire_ret=True, get_db=None):
+    notify = mock.AsyncMock()
+    ex._notify_stale_tick_suspect = notify
+    sf = mock.AsyncMock(return_value=should_fire_ret)
+    gdb = get_db if get_db is not None else _fake_get_db(rows)
+    with mock.patch.object(ex_mod, "get_db", gdb), \
+         mock.patch("src.live._alert_dedup.should_fire", sf):
+        asyncio.run(ex._check_stale_ticks())
+    return notify, sf
+
+
+def test_stale_nt_fires_once_and_awaits_dedup():
+    # The CRITICAL + HIGH regression guard: firing the alarm at all proves text()
+    # resolved (no swallowed NameError); sf.await_count == 1 proves should_fire was
+    # AWAITED, not left as a truthy coroutine.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    notify, sf = _run(ex, rows)
+    assert notify.await_count == 1
+    assert sf.await_count == 1                     # proves the await (async should_fire)
+    assert ex._stale_tick_suspect_roots == {"GC"}
+    (finding, _thresh) = notify.await_args.args
+    assert finding.root == "GC"
+
+
+def test_dedup_suppresses_second_fire():
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    notify, sf = _run(ex, rows, should_fire_ret=False)  # dedup says "already fired"
+    assert notify.await_count == 0                 # suppressed
+    assert sf.await_count == 1                      # but the dedup WAS consulted+awaited
+    assert ex._stale_tick_suspect_roots == {"GC"}   # suspect set still tracked
+
+
+def test_fresh_heartbeat_no_alarm():
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    rows = [_row("GC 06-26", now - timedelta(seconds=10))]  # fresh NT tick
+    notify, sf = _run(ex, rows)
+    assert notify.await_count == 0
+    assert ex._stale_tick_suspect_roots == set()
+
+
+def test_empty_heartbeats_failsafe_no_alarm():
+    # Fail-safe seam: empty nt_tick_heartbeats (addon not deployed) -> zero alarms.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+    notify, sf = _run(ex, rows=[])
+    assert notify.await_count == 0
+    assert ex._stale_tick_suspect_roots == set()
+
+
+def test_db_query_failure_is_failsafe_silent():
+    # A DB error must not crash the recovery loop and must not fire an alarm.
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0")],
+        {"GC.v.0": now - timedelta(seconds=5)},
+    )
+
+    @contextlib.contextmanager
+    def _boom():
+        raise RuntimeError("db down")
+        yield  # pragma: no cover
+
+    notify, sf = _run(ex, rows=[], get_db=_boom)
+    assert notify.await_count == 0  # no crash, no alarm

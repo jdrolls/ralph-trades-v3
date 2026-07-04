@@ -5252,10 +5252,16 @@ class StrategyExecutor:
             ts: Optional[datetime] = None
             try:
                 if self.md_feed.is_ready(inst):
-                    bars = self.md_feed.get_bars(inst, limit=1)
-                    if bars:
-                        last = bars[-1]
-                        ts = last.get("timestamp") if isinstance(last, dict) else None
+                    # get_bars returns a pd.DataFrame indexed by a UTC-naive
+                    # DatetimeIndex (NOT a list of dicts). include_in_progress=True
+                    # gives the freshest (current) tick — correct for a liveness
+                    # watchdog per get_bars' docstring; the default excludes the
+                    # in-progress bar and would make the IBKR reference up to 60s
+                    # staler than reality, weakening freshness detection.
+                    df = self.md_feed.get_bars(inst, limit=1, include_in_progress=True)
+                    if df is not None and not df.empty:
+                        last_ts = df.index[-1]
+                        ts = last_ts.to_pydatetime() if isinstance(last_ts, pd.Timestamp) else last_ts
             except Exception as e:
                 log.debug("stale_tick_ibkr_bar_probe_failed: instrument=%s err=%s", inst, str(e))
                 ts = None
@@ -5268,6 +5274,7 @@ class StrategyExecutor:
         #    scan stays cheap and a long-dead heartbeat can't masquerade as live).
         nt_last_tick_utc: dict[str, Optional[datetime]] = {}
         try:
+            from sqlalchemy import text  # local import, per this file's DB-method convention
             with get_db() as db:
                 rows = db.execute(
                     text(
@@ -5316,8 +5323,9 @@ class StrategyExecutor:
             )
             try:
                 # Dedup per root so a persistent freeze pages once per window, not
-                # every 30s recovery tick.
-                if should_fire("stale_tick_suspect", f.root, window_minutes=30):
+                # every 30s recovery tick. should_fire is async — MUST be awaited
+                # (an un-awaited coroutine is always truthy => dedup bypassed).
+                if await should_fire("stale_tick_suspect", f.root, window_minutes=30):
                     await self._notify_stale_tick_suspect(f, nt_threshold)
             except Exception as e:
                 log.warning("stale_tick_notify_failed: root=%s err=%s", f.root, str(e))
