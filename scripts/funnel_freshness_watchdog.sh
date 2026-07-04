@@ -16,10 +16,16 @@
 #
 # The issue names a "linker completion timestamp"; the round-trip linker
 # (scripts/link_roundtrip_fills.py) has NO dedicated linked_at column — it stamps
-# nt_executions.matched_position_id (untimed) and the 60s reconciler stamps
-# nt_executions.reconciled_at. reconciled_at is therefore the DB-observable
-# recency signal for "fills are still being linked/reconciled", i.e. linker-stage
-# liveness. (Documented choice — see ISA `## Decisions`.)
+# nt_executions.matched_position_id (untimed). reconciled_at is set by TWO writers,
+# both `WHERE ... AND reconciled_at IS NULL` (once-per-row): the 60s executor
+# reconciler on the primary leg AND the round-trip linker on the opposite leg.
+# So max(reconciled_at) measures TOTAL fill-linkage liveness (does ANY linking
+# still happen), NOT round-trip-linker-only liveness — during active trading the
+# 60s reconciler keeps it fresh even if the round-trip linker alone is frozen.
+# It therefore fires only when ALL fill-linking dies (which is what starves
+# exec-verify of fresh data). The stage is labelled "Fill-linkage" for honesty;
+# a dedicated oldest-unlinked-opposite-leg signal is the follow-up for
+# round-trip-linker-only coverage. (Documented choice — see ISA `## Decisions`.)
 #
 # Mirrors scripts/firm_score_staleness_watchdog.sh (#822) and
 # scripts/backfill_silent_watchdog.sh (#223), inheriting the PR #229 defenses:
@@ -167,7 +173,7 @@ stage_label() {
         bench_enroll)  echo "Bench enroll (forward_test_bench.enrolled_at)" ;;
         exec_verify)   echo "Execution-verify (live_strategies.execution_verified_at)" ;;
         edge_validate) echo "Edge-validate (winners.edge_validated_at)" ;;
-        linker)        echo "Round-trip linker (nt_executions.reconciled_at)" ;;
+        linker)        echo "Fill-linkage (nt_executions.reconciled_at)" ;;
         *)             echo "$1" ;;
     esac
 }
@@ -185,7 +191,7 @@ stage_recovery() {
         bench_enroll)  echo "ssh ralph-discovery systemctl --user start forward-test-bench-refresh" ;;
         exec_verify)   echo "ssh ralph-live sudo -n /usr/bin/systemctl start ralph-live-eval" ;;
         edge_validate) echo "ssh ralph-discovery systemctl --user start ralph-edge-validate" ;;
-        linker)        echo "ssh ralph-live journalctl -u ralph-link-roundtrip -n 40" ;;
+        linker)        echo "ssh ralph-live journalctl -u ralph-live -n 60  # ALL fill-linking stopped (60s reconciler + round-trip linker)" ;;
         *)             echo "(no recovery hint)" ;;
     esac
 }
@@ -244,9 +250,16 @@ while IFS= read -r line; do
             MSG="${MSG}Check:%0A<code>${RECOVERY}</code>%0A%0A"
             MSG="${MSG}This alert will not repeat until this stage advances."
             if send_telegram "$MSG"; then
-                echo "$MAX_TS" > "$STATE_FILE"
                 FIRED=$((FIRED + 1))
-                log "FIRED for $STAGE: stale ${HOURS_STALE}h (max_ts $MAX_TS written to state file)"
+                # Guard the dedup write: under `set -e` a bare `echo > file` failure
+                # would abort the whole loop and skip remaining stale stages this run.
+                # A failed write only means the dedup slot isn't recorded → the next
+                # daily run re-fires (a duplicate alert, tolerable) — never a crash.
+                if echo "$MAX_TS" > "$STATE_FILE"; then
+                    log "FIRED for $STAGE: stale ${HOURS_STALE}h (max_ts $MAX_TS written to state file)"
+                else
+                    err "FIRED for $STAGE but state-file write failed ($STATE_FILE) — next run may duplicate this alert."
+                fi
             else
                 err "FIRE-FAILED for $STAGE: alert delivery failed; state file unchanged so next run retries."
             fi
