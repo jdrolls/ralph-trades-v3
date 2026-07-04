@@ -196,6 +196,31 @@ def match_bracket_orders(
     return tp_id, sl_id
 
 
+def orders_for_instrument(ct_orders: list, base_symbol: str) -> list[str]:
+    """Return ALL working-order IDs on CT /orders that match base_symbol.
+
+    Sibling of match_bracket_orders: that returns the FIRST tp + FIRST sl (bracket
+    identity); this returns EVERY matching order id — used by the #841
+    recovered-seat leftover-leg net, where any resting order (a leftover TP limit
+    OR a leftover SL stop) is a phantom-re-entry hazard on a now-flat seat, and the
+    operator page needs the full list. Uses the identical instrument-match rule as
+    match_bracket_orders (either token prefixes the other), so the two agree on
+    which rows belong to the seat.
+    """
+    ids: list[str] = []
+    for o in ct_orders:
+        try:
+            o_inst = (o.get("instrument", "") or "").replace(" ", "").split(" ")[0]
+        except AttributeError:
+            continue
+        if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+            continue
+        o_id = o.get("orderId") or o.get("id")
+        if o_id:
+            ids.append(str(o_id))
+    return ids
+
+
 async def reverify_siblings_after_global_cancel(
     *,
     siblings,
@@ -302,6 +327,181 @@ async def reverify_siblings_after_global_cancel(
             {"strategy_id": sib.id, "action": "routed_naked", "confirmed_naked": confirmed_naked}
         )
     return outcomes
+
+
+async def clear_recovered_seat_leftover_legs(
+    *,
+    strategy,
+    ct_instrument: str,
+    get_orders,
+    siblings_exposed,
+    cancel_all_orders,
+    on_unclearable,
+    on_naked_reverify=None,
+    poll_attempts: int = 3,
+    retry_sleep_s: float = 0.5,
+) -> dict:
+    """#841 pure core: after a recovered seat's flatten where the GLOBAL cancel was
+    SKIPPED (to protect the fleet, #831), the recovering seat's OWN wedged TP/SL
+    legs may still be resting. On a now-flat quarantined seat a later fill of a
+    leftover leg = phantom re-entry. CrossTrade exposes no per-order/per-account
+    cancel — only the global cancelallorders — so this net:
+
+      1. reads the recovering seat's own working orders and detects leftover legs
+         (orders_for_instrument on its own CT /orders);
+      2. no leftover → clean, nothing to do;
+      3. leftover present AND a sibling is STILL exposed (DB or broker) NOW → cannot
+         safely global-cancel (it would strip the sibling's protective stop); PAGE
+         the operator with the leftover order IDs + a manual-cancel instruction
+         (the capability-honest degrade);
+      4. leftover present AND no sibling exposed NOW → the global cancel is safe
+         (nothing to strip): fire it, run the fleet re-verify net (a sibling could
+         open in the race), then re-verify the seat's legs cleared; if they persist
+         after the poll window, page.
+
+    Dependency-injected so it is unit-testable without the executor:
+      strategy         : LiveStrategy-like (.id, .broker_account_name)
+      get_orders       : async callable(account_name) -> list[dict]
+      siblings_exposed : async callable() -> int  (re-check DB+broker sibling-open NOW)
+      cancel_all_orders: async callable(account_name, instrument_id) -> bool
+      on_unclearable   : callable(strategy, instrument, order_ids, reason) — page
+      on_naked_reverify: optional async callable() — fleet re-verify after a fired cancel
+
+    Returns an outcome dict (for logging/assertion); never raises.
+    """
+    account = strategy.broker_account_name
+    base_symbol = ct_instrument.replace(".v.0", "")
+    outcome: dict = {
+        "checked": False,
+        "leftover_order_ids": [],
+        "action": None,
+        "error": None,
+    }
+
+    # 1. Read the recovering seat's OWN working orders. A read failure must not be
+    #    treated as "clean" — page for visibility (never assume a flat seat has no
+    #    dangling entry-capable order).
+    try:
+        ct_orders = await get_orders(account)
+    except Exception as e:  # noqa: BLE001
+        outcome["error"] = str(e)
+        outcome["action"] = "paged_unconfirmed"
+        reason = (
+            f"could not read own CT /orders after recovery ({e}); leftover bracket "
+            f"legs on {account} UNCONFIRMED — a resting leg could re-enter the flat seat (#841)"
+        )
+        try:
+            on_unclearable(strategy, ct_instrument, [], reason=reason)
+        except Exception as ce:  # noqa: BLE001
+            log.error("leftover_leg_page_failed: strategy_id=%s error=%s",
+                      getattr(strategy, "id", None), str(ce))
+        return outcome
+
+    outcome["checked"] = True
+    leftover = orders_for_instrument(ct_orders, base_symbol)
+    outcome["leftover_order_ids"] = leftover
+    if not leftover:
+        outcome["action"] = "clean"
+        return outcome
+
+    # 2. Leftover legs present. Can we safely clear them via the GLOBAL cancel?
+    #    Re-check sibling exposure NOW (DB + broker). Fail-safe: any error →
+    #    assume exposed → do NOT fire the fleet-stripping cancel.
+    try:
+        exposed = int(await siblings_exposed())
+    except Exception as e:  # noqa: BLE001
+        log.warning("leftover_leg_sibling_recheck_failed: strategy_id=%s error=%s — "
+                    "assuming exposed, will not global-cancel (#841)",
+                    getattr(strategy, "id", None), str(e))
+        exposed = 1
+
+    if exposed > 0:
+        # Cannot global-cancel without stripping a sibling's stop. Page the
+        # operator with the specific leftover order IDs — capability-honest degrade.
+        outcome["action"] = "paged_unclearable"
+        reason = (
+            f"recovered seat has leftover bracket leg(s) {leftover} that could re-enter "
+            f"the now-flat seat, but {exposed} sibling seat(s) still hold an open position "
+            f"— a global cancelallorders would strip their protective stops, so it is NOT "
+            f"safe to clear automatically. Manually cancel these orders in NinjaTrader (#841)."
+        )
+        log.error(
+            "recovered_seat_leftover_legs_unclearable: strategy_id=%s account=%s "
+            "instrument=%s leftover=%s sibling_exposed=%d (#841)",
+            getattr(strategy, "id", None), account, ct_instrument, leftover, exposed,
+        )
+        try:
+            on_unclearable(strategy, ct_instrument, leftover, reason=reason)
+        except Exception as ce:  # noqa: BLE001
+            log.error("leftover_leg_page_failed: strategy_id=%s error=%s",
+                      getattr(strategy, "id", None), str(ce))
+        return outcome
+
+    # 3. No sibling exposed → the global cancel is safe (no open sibling position =
+    #    no protective stop to strip; at worst it drops pending entry orders, which
+    #    re-arm next signal). Fire it to clear the recovering seat's leftover legs.
+    log.warning(
+        "recovered_seat_leftover_legs_clearing: strategy_id=%s account=%s instrument=%s "
+        "leftover=%s no sibling exposed → firing (now-safe) global cancelallorders (#841)",
+        getattr(strategy, "id", None), account, ct_instrument, leftover,
+    )
+    try:
+        await cancel_all_orders(account, ct_instrument)
+    except Exception as e:  # noqa: BLE001
+        outcome["error"] = str(e)
+        # The webhook may still have reached NT (fire-and-forget) — fall through to
+        # the re-verify poll to learn whether the legs actually cleared.
+
+    # 3b. Fleet re-verify net: a sibling could have opened between the exposure
+    #     re-check and the fired cancel (the same concurrent race #831 guards).
+    if on_naked_reverify is not None:
+        try:
+            await on_naked_reverify()
+        except Exception as e:  # noqa: BLE001
+            log.error("leftover_leg_fleet_reverify_failed: strategy_id=%s error=%s",
+                      getattr(strategy, "id", None), str(e))
+
+    # 4. Re-verify the recovering seat's legs actually cleared. Poll the same
+    #    window shape the fill-time / sibling re-verify uses to absorb CT REST lag.
+    attempts = max(1, int(poll_attempts))
+    still: list[str] = leftover
+    for attempt in range(attempts):
+        try:
+            ct_orders = await get_orders(account)
+            still = orders_for_instrument(ct_orders, base_symbol)
+        except Exception as e:  # noqa: BLE001
+            outcome["error"] = str(e)
+            still = leftover  # unconfirmed — keep last known
+        if not still:
+            break
+        if attempt < attempts - 1:
+            await asyncio.sleep(retry_sleep_s)
+
+    if still:
+        outcome["action"] = "still_present_after_cancel"
+        outcome["leftover_order_ids"] = still
+        reason = (
+            f"fired global cancelallorders to clear leftover leg(s) on the recovered "
+            f"seat, but {still} still show on CT /orders after {attempts} polls — a "
+            f"resting leg could re-enter the flat seat. Manually cancel in NinjaTrader (#841)."
+        )
+        log.error(
+            "recovered_seat_leftover_legs_persist: strategy_id=%s account=%s "
+            "instrument=%s still=%s (#841)",
+            getattr(strategy, "id", None), account, ct_instrument, still,
+        )
+        try:
+            on_unclearable(strategy, ct_instrument, still, reason=reason)
+        except Exception as ce:  # noqa: BLE001
+            log.error("leftover_leg_page_failed: strategy_id=%s error=%s",
+                      getattr(strategy, "id", None), str(ce))
+    else:
+        outcome["action"] = "cleared_via_global_cancel"
+        log.warning(
+            "recovered_seat_leftover_legs_cleared: strategy_id=%s account=%s instrument=%s (#841)",
+            getattr(strategy, "id", None), account, ct_instrument,
+        )
+    return outcome
 
 
 async def attempt_second_path_flatten(
@@ -491,6 +691,37 @@ async def attempt_second_path_flatten(
     )
 
     return bool(detail["verified_flat"]), detail
+
+
+def format_recovered_seat_leftover_msg(
+    *,
+    strategy_name,
+    strategy_id: int,
+    instrument: str,
+    account: str,
+    order_ids: list,
+    reason: str,
+) -> str:
+    """#841 single-shot Telegram body when a recovered seat's leftover bracket
+    legs could not be auto-cleared — either a sibling was still exposed (so a
+    global cancel would strip its stop), the /orders read failed, or the legs
+    persisted after a fired global cancel. CrossTrade exposes no per-order cancel,
+    so this asks the operator to cancel the specific orders in NinjaTrader.
+    """
+    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    ids = ", ".join(str(o) for o in order_ids) if order_ids else "(unconfirmed)"
+    return (
+        "⚠️ <b>Ralph recovered-seat leftover legs</b>\n\n"
+        f"Strategy: {strategy_name} (id={strategy_id})\n"
+        f"Instrument: {instrument}\n"
+        f"Account: {account}\n"
+        f"Leftover order IDs: {ids}\n"
+        f"At: {ts}\n\n"
+        f"{reason}\n\n"
+        "The seat is FLAT and quarantine cleared, but a resting leg could re-enter "
+        "it. CrossTrade has no per-order cancel — manually cancel the listed orders "
+        "in NinjaTrader (Orders tab)."
+    )
 
 
 def build_recovery_backoff(window_minutes: int) -> list[int]:

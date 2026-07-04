@@ -270,15 +270,31 @@ class CrossTradeClient:
                 f"{type(result).__name__} {str(result)[:200]}")
         return []
 
-    async def get_orders(self, account: Optional[str] = None) -> list[dict]:
-        """Get active orders."""
+    async def get_orders(self, account: Optional[str] = None,
+                         raise_on_degraded: bool = False) -> list[dict]:
+        """Get active orders.
+
+        raise_on_degraded (#841): mirrors get_positions' #677 guard. When True, a
+        successful response whose body is neither a list nor a dict carrying an
+        'orders' key — a 204 / empty body, a null, or an error envelope — RAISES
+        CrossTradeAPIError instead of normalizing to []. Without this a degraded
+        /orders read masquerades as 'no working orders', so a consumer that treats
+        [] as 'no resting bracket legs' (the #841 recovered-seat leftover-leg net)
+        silently fails OPEN and leaves a resting leg uncleared. Default False
+        preserves every existing caller byte-for-byte."""
         if account:
             result = await self.get(f"/orders?account={account}")
         else:
             result = await self.get("/orders")
         if isinstance(result, dict) and "orders" in result:
             return result["orders"]
-        return result if isinstance(result, list) else []
+        if isinstance(result, list):
+            return result
+        if raise_on_degraded:
+            raise CrossTradeAPIError(
+                f"malformed /orders response (no 'orders' key, not a list): "
+                f"{type(result).__name__} {str(result)[:200]}")
+        return []
 
     async def get_order_status(self, order_id: str) -> dict:
         """Get status of a specific order."""

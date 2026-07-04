@@ -498,14 +498,20 @@ class CrossTradeTrader:
             )
         return positions
 
-    async def get_orders(self, account_name: Optional[str] = None) -> list[dict]:
+    async def get_orders(self, account_name: Optional[str] = None,
+                         raise_on_degraded: bool = False) -> list[dict]:
         """Get active/working orders via CrossTrade REST API.
 
         Returns raw order dicts — structure is pass-through since the CrossTrade
         orders schema is not fully documented. Filter client-side by account_name.
         Raises on network/parse failure (let callers handle).
+
+        raise_on_degraded (#841): forwarded to client.get_orders — when True a
+        malformed/204/error body RAISES instead of normalizing to [] (so a degraded
+        read fail-CLOSES rather than reporting 'no working orders'). Default False
+        preserves every existing caller.
         """
-        raw = await self.client.get_orders()
+        raw = await self.client.get_orders(raise_on_degraded=raise_on_degraded)
         if not isinstance(raw, list):
             raw = [raw] if raw else []
         if account_name:

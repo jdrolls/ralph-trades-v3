@@ -50,6 +50,8 @@ from src.crosstrade.trading import CrossTradeTrader
 from src.live._flatten_recovery import (
     attempt_second_path_flatten,
     build_recovery_backoff,
+    clear_recovered_seat_leftover_legs,
+    format_recovered_seat_leftover_msg,
     format_recovery_exhausted_msg,
     format_recovery_success_msg,
     log_flatten_attempt,
@@ -6065,6 +6067,26 @@ class StrategyExecutor:
         recovery_attempts = 0
         recovered = False
         recovery_method: Optional[str] = None
+        # #841 HIGH-1: set once any iteration SKIPS the global cancel (fleet
+        # protection). While set, the recovering seat's own bracket legs may still
+        # rest, so a NON-recovered flat exit (operator clear, external flatten, a
+        # leftover leg itself filling) must still clear/page them — the recovered
+        # block below only covers the recover-here path.
+        cancel_skipped = False
+
+        async def _clear_leftover_before_flat_exit() -> None:
+            # Idempotent safety net: a no-op read when there are no leftover legs.
+            # Only meaningful once a cancel was skipped this run. Best-effort — never
+            # blocks the flat-exit return.
+            if not cancel_skipped:
+                return
+            try:
+                await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
+            except Exception as e:  # noqa: BLE001
+                log.error(
+                    "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
+                    strategy.id, str(e),
+                )
 
         from sqlalchemy import text
 
@@ -6118,6 +6140,7 @@ class StrategyExecutor:
                     # see the cleared state too.
                     strategy.orphan_quarantined_at = db_quarantined
                     strategy.current_position = db_position
+                    await _clear_leftover_before_flat_exit()
                     return
                 # Sync the in-memory side so the counter-trade math below
                 # uses the freshest position we have.
@@ -6129,12 +6152,14 @@ class StrategyExecutor:
                     "orphan_recovery_aborted_cleared: strategy_id=%d",
                     strategy.id,
                 )
+                await _clear_leftover_before_flat_exit()
                 return
             if strategy.current_position == 0:
                 log.info(
                     "orphan_recovery_aborted_flat: strategy_id=%d",
                     strategy.id,
                 )
+                await _clear_leftover_before_flat_exit()
                 return
 
             # V4.1.37 hardening (PR #228 review, CRITICAL #2 belt-and-braces):
@@ -6145,8 +6170,14 @@ class StrategyExecutor:
             # open a fresh OPPOSITE position. Abort instead of trading.
             base_symbol = ct_instrument.replace(".v.0", "")
             try:
+                # #841: fail-CLOSED — a degraded /positions read must NOT be treated
+                # as 'broker flat' (it would abandon a real orphan on a false-flat,
+                # contradicting the V4.1.16 lesson the except-branch below cites).
+                # raise_on_degraded=True → a degraded read RAISES → the except falls
+                # through to the recovery attempt instead of aborting. Mirrors the
+                # strict mode threaded into the #841 sibling-count broker reads.
                 broker_positions = await self.ct_trader.get_positions(
-                    strategy.broker_account_name,
+                    strategy.broker_account_name, raise_on_degraded=True,
                 )
                 broker_open = False
                 for p in broker_positions:
@@ -6160,6 +6191,7 @@ class StrategyExecutor:
                         "account=%s instrument=%s — broker shows no open position",
                         strategy.id, strategy.broker_account_name, ct_instrument,
                     )
+                    await _clear_leftover_before_flat_exit()
                     return
             except Exception as e:
                 # If we cannot query the broker, fall through to the
@@ -6176,7 +6208,17 @@ class StrategyExecutor:
             # would strip EVERY other seat's protective stops. Count sibling
             # seats holding an open position so attempt_second_path_flatten can
             # SKIP the global cancel when the fleet is exposed.
-            sibling_open = self._count_open_sibling_positions(strategy.id)
+            # #841: the DB live_positions count misses a sibling that FILLED on the
+            # broker but is not yet booked (sub-second fast-poll window) — combine it
+            # with a broker /positions (all accounts, unfiltered) count so a
+            # filled-but-unbooked sibling still triggers the skip. max() preserves
+            # each side's fail-safe: either returns >=1 on its own query error → skip.
+            sibling_open = max(
+                self._count_open_sibling_positions(strategy.id),
+                await self._count_open_sibling_positions_broker(
+                    strategy.broker_account_name
+                ),
+            )
 
             # Counter-direction market order: opposite of current side, qty
             # equals abs(current_position). The executor stores LONG as +N
@@ -6199,6 +6241,11 @@ class StrategyExecutor:
                 )
                 detail = {"unexpected_error": str(e)}
                 ok = False
+
+            # #841 HIGH-1: once any attempt SKIPS the global cancel, the seat's own
+            # bracket legs may still rest → arm the flat-exit leftover net.
+            if isinstance(detail, dict) and detail.get("cancel_all_skipped_reason"):
+                cancel_skipped = True
 
             # #831: if the global cancel DID fire (no siblings were flagged at
             # snapshot time, or a webhook that may already have reached NT), the
@@ -6249,6 +6296,24 @@ class StrategyExecutor:
                 "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
                 strategy.id, recovery_method, recovery_attempts,
             )
+            # #841: when the GLOBAL cancel did NOT confirm success, the recovering
+            # seat's own wedged TP/SL legs may still be resting. On a now-flat
+            # quarantined seat a later fill of a leftover leg = phantom re-entry.
+            # Clear them if the fleet is now safe to global-cancel, else page
+            # (CrossTrade exposes no per-order cancel). Gate on cancel_all_ok NOT
+            # being True — covers the SKIP path (never attempted → None) AND the
+            # FIRE path where the cancel webhook errored/was rejected (fired but
+            # cancel_all_ok False/None → legs may remain). A confirmed-ok fired
+            # cancel (cancel_all_ok is True) already cleared this seat's own legs →
+            # net skipped. Best-effort; never let the net break recovery-success.
+            if isinstance(last_detail, dict) and last_detail.get("cancel_all_ok") is not True:
+                try:
+                    await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
+                except Exception as e:  # noqa: BLE001
+                    log.error(
+                        "recovered_seat_leftover_leg_net_failed: strategy_id=%d error=%s",
+                        strategy.id, str(e),
+                    )
             # V4.1.40 (issue #239): Suppress orphan-recovery success alert on
             # forward-testing rows. The log line above is the audit trail.
             if not _should_alert_for_strategy(strategy):
@@ -6327,6 +6392,46 @@ class StrategyExecutor:
             )
             return 1
 
+    async def _count_open_sibling_positions_broker(
+        self, exclude_account_name: str,
+    ) -> int:
+        """#841: count broker-OPEN positions on accounts OTHER than the recovering
+        seat's, from CrossTrade /positions (all accounts, unfiltered).
+
+        Closes the DB-vs-broker TOCTOU in the skip decision: a sibling that FILLED
+        on the broker but is not yet booked to live_positions (sub-second fast-poll
+        window) counts as 0 in _count_open_sibling_positions → the global cancel
+        would fire and strip its stop. Broker /positions is the ground truth, so
+        combining the two (max) closes the window.
+
+        CrossTrade's ?account= filter is broken, so get_positions(None) returns
+        EVERY account's open positions; PositionInfo already drops flat (qty==0)
+        rows. Counts DISTINCT other accounts holding an open position. Fail-safe:
+        on a query error return 1 so recovery ERRS TOWARD skipping the
+        fleet-stripping cancel, mirroring the DB counter's posture.
+
+        raise_on_degraded=True (#841/#677) is CRITICAL here: without it a degraded
+        /positions read (204/null/error-envelope) normalizes to [] — NOT an
+        exception — so the count would be 0 and the fail-safe never fires, letting
+        the global cancel strip a live sibling's stop. With it, a degraded read
+        RAISES → the except below returns 1 (skip).
+        """
+        try:
+            positions = await self.ct_trader.get_positions(None, raise_on_degraded=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "count_open_sibling_positions_broker_failed: exclude_account=%s error=%s — "
+                "assuming siblings exposed (skip global cancel) (#841)",
+                exclude_account_name, str(e),
+            )
+            return 1
+        other_accounts = {
+            p.account_name
+            for p in positions
+            if getattr(p, "net_pos", 0) != 0 and p.account_name != exclude_account_name
+        }
+        return len(other_accounts)
+
     async def _reverify_fleet_brackets_after_global_cancel(
         self, exclude_strategy_id: int,
     ) -> None:
@@ -6366,7 +6471,50 @@ class StrategyExecutor:
             )
             return
 
-        siblings = [s for s in self.strategies if s.id in open_ids]
+        # #841: the DB open_ids set misses a sibling that FILLED on the broker but
+        # is not yet booked to live_positions (the same TOCTOU the skip decision
+        # closes). Union in loaded siblings whose BROKER account+instrument holds an
+        # open position so a filled-but-unbooked sibling still gets re-verified for a
+        # stripped stop. Key on account AND instrument (not account alone): a FLAT
+        # loaded seat sharing a broker account with a DIFFERENT open seat must NOT be
+        # dragged in — the #831 re-verify would then report the flat seat
+        # confirmed-naked and, with auto-flatten on, closeposition against the open
+        # sibling's REAL position. raise_on_degraded=True (#677): a degraded
+        # /positions read RAISES (→ fall back to the DB set) instead of silently
+        # returning [] and shrinking coverage below the #831 DB-only set.
+        broker_open: list = []
+        try:
+            positions = await self.ct_trader.get_positions(None, raise_on_degraded=True)
+            broker_open = [p for p in positions if getattr(p, "net_pos", 0) != 0]
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "fleet_bracket_reverify_broker_query_failed: exclude=%d error=%s — "
+                "re-verifying DB-booked siblings only (#841)",
+                exclude_strategy_id, str(e),
+            )
+
+        def _broker_has_open(seat) -> bool:
+            seat_instr = (
+                getattr(seat, "live_instrument_id", None)
+                or getattr(seat, "instrument_id", "")
+                or ""
+            )
+            seat_base = seat_instr.replace(".v.0", "")
+            for p in broker_open:
+                if p.account_name != seat.broker_account_name:
+                    continue
+                p_inst = (getattr(p, "instrument", "") or "").replace(" ", "").split(" ")[0]
+                # Same prefix rule as the pure-core matcher (handles ".v.0" strip
+                # + contract-month suffixes on either side).
+                if p_inst.startswith(seat_base) or seat_base.startswith(p_inst):
+                    return True
+            return False
+
+        siblings = [
+            s for s in self.strategies
+            if s.id != exclude_strategy_id
+            and (s.id in open_ids or _broker_has_open(s))
+        ]
         if not siblings:
             return
 
@@ -6391,6 +6539,98 @@ class StrategyExecutor:
                 "fleet_bracket_reverify_naked: global cancelallorders (strategy_id=%d) left "
                 "%d sibling seat(s) routed to naked-bracket response: %s (#831)",
                 exclude_strategy_id, len(naked), [o["strategy_id"] for o in naked],
+            )
+
+    async def _clear_recovered_seat_leftover_legs(
+        self, strategy: LiveStrategy, ct_instrument: str,
+    ) -> None:
+        """#841 executor wiring for clear_recovered_seat_leftover_legs.
+
+        After a recovered seat's flatten where the GLOBAL cancel was SKIPPED to
+        protect the fleet (#831), the recovering seat's own wedged TP/SL legs may
+        still be resting; on a now-flat seat a later fill = phantom re-entry.
+        CrossTrade has no per-order cancel — so clear via the now-safe global cancel
+        when no sibling is exposed, else page the operator. Best-effort; the pure
+        core never raises. Injects the same DB+broker sibling re-check the skip
+        decision uses (#841 TOCTOU close) and the #831 fleet re-verify net.
+        """
+        exclude_account = strategy.broker_account_name
+
+        async def _siblings_exposed() -> int:
+            return max(
+                self._count_open_sibling_positions(strategy.id),
+                await self._count_open_sibling_positions_broker(exclude_account),
+            )
+
+        def _on_unclearable(strat, instrument, order_ids, *, reason) -> None:
+            self._notify_recovered_seat_leftover(strat, instrument, order_ids, reason)
+
+        async def _fleet_reverify() -> None:
+            await self._reverify_fleet_brackets_after_global_cancel(strategy.id)
+
+        async def _get_orders_fail_closed(account_name):
+            # #841 CRITICAL: fail-CLOSED read. A degraded /orders body normalizes to
+            # [] without raise_on_degraded, so the leftover net would see 'no legs'
+            # and declare the seat clean while a resting leg still rests (silent
+            # phantom re-entry). raise_on_degraded=True RAISES → the pure core pages
+            # 'unconfirmed' instead of assuming clean.
+            return await self.ct_trader.get_orders(account_name, raise_on_degraded=True)
+
+        outcome = await clear_recovered_seat_leftover_legs(
+            strategy=strategy,
+            ct_instrument=ct_instrument,
+            get_orders=_get_orders_fail_closed,
+            siblings_exposed=_siblings_exposed,
+            cancel_all_orders=self.ct_trader.cancel_all_orders,
+            on_unclearable=_on_unclearable,
+            on_naked_reverify=_fleet_reverify,
+        )
+        log.info(
+            "recovered_seat_leftover_leg_net_done: strategy_id=%d action=%s leftover=%s (#841)",
+            strategy.id, outcome.get("action"), outcome.get("leftover_order_ids"),
+        )
+
+    def _notify_recovered_seat_leftover(
+        self, strategy: LiveStrategy, instrument: str, order_ids: list, reason: str,
+    ) -> None:
+        """#841: single-shot operator page for leftover bracket legs on a recovered
+        seat that could not be auto-cleared. Suppressed (log-only) on forward-test
+        rows, mirroring the recovery-success/exhausted alerts. Schedules the
+        telegram as a background task (mirrors _handle_naked_bracket) so it never
+        blocks the recovery path, and never raises into the caller.
+        """
+        log.error(
+            "recovered_seat_leftover_legs_page: strategy_id=%d account=%s instrument=%s "
+            "order_ids=%s reason=%s (#841)",
+            strategy.id, strategy.broker_account_name, instrument, order_ids, reason,
+        )
+        if not _should_alert_for_strategy(strategy):
+            log.debug(
+                "telegram_suppressed_forward_test: alert=leftover_legs strategy_id=%d account=%s",
+                strategy.id, strategy.broker_account_name,
+            )
+            return
+        strategy_name = self._strategy_names.get(
+            strategy.strategy_type_id, strategy.strategy_type_id
+        )
+        msg = format_recovered_seat_leftover_msg(
+            strategy_name=strategy_name,
+            strategy_id=strategy.id,
+            instrument=instrument,
+            account=strategy.broker_account_name,
+            order_ids=list(order_ids),
+            reason=reason,
+        )
+        try:
+            _task = asyncio.create_task(self._send_telegram(msg))
+            self._naked_bracket_tasks.add(_task)
+            _task.add_done_callback(self._naked_bracket_tasks.discard)
+        except RuntimeError as e:
+            # No running loop (sync unit-test context). The ERROR log above is the
+            # durable record; the telegram is best-effort.
+            log.warning(
+                "leftover_legs_page_schedule_failed: strategy_id=%d error=%s",
+                strategy.id, str(e),
             )
 
     def _orphan_retry_due(self, strategy_id: int) -> bool:

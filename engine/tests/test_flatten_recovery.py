@@ -39,10 +39,13 @@ from src.crosstrade.trading import OrderResult, PositionInfo
 from src.live._flatten_recovery import (
     attempt_second_path_flatten,
     build_recovery_backoff,
+    clear_recovered_seat_leftover_legs,
+    format_recovered_seat_leftover_msg,
     format_recovery_exhausted_msg,
     format_recovery_success_msg,
     log_flatten_attempt,
     match_bracket_orders,
+    orders_for_instrument,
     reverify_siblings_after_global_cancel,
 )
 
@@ -105,6 +108,7 @@ class _StubCTTrader:
         self.cancel_calls: list[tuple[str, str]] = []
         self.place_order_calls: list[dict] = []
         self.get_positions_calls: list[str | None] = []
+        self.get_positions_raise_on_degraded: list[bool] = []
 
     async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
         self.cancel_calls.append((account_name, instrument_id))
@@ -124,8 +128,10 @@ class _StubCTTrader:
             raise self.place_order_raises
         return self.place_order_result
 
-    async def get_positions(self, account_name: str | None = None) -> list[PositionInfo]:
+    async def get_positions(self, account_name: str | None = None,
+                            raise_on_degraded: bool = False) -> list[PositionInfo]:
         self.get_positions_calls.append(account_name)
+        self.get_positions_raise_on_degraded.append(raise_on_degraded)
         if self.get_positions_raises is not None:
             raise self.get_positions_raises
         if not self.positions_sequence:
@@ -627,6 +633,15 @@ class _DriveExecutor:
 
     async def _reverify_fleet_brackets_after_global_cancel(self, exclude_strategy_id) -> None:
         self.reverify_calls = getattr(self, "reverify_calls", 0) + 1
+
+    # #841 surface: _run_orphan_recovery now also consults the broker sibling
+    # count (TOCTOU close) and runs the recovered-seat leftover-leg net on the
+    # SKIP path. Defaults keep legacy behaviour (no broker siblings).
+    async def _count_open_sibling_positions_broker(self, exclude_account_name) -> int:
+        return getattr(self, "_sibling_broker_count", 0)
+
+    async def _clear_recovered_seat_leftover_legs(self, strategy, ct_instrument) -> None:
+        self.leftover_net_calls = getattr(self, "leftover_net_calls", 0) + 1
 
 
 def _bind(method, harness):
@@ -1156,10 +1171,57 @@ async def test_run_orphan_recovery_skips_global_cancel_with_siblings(monkeypatch
     assert trader.cancel_calls == [], "global cancel must be skipped when siblings are open"
     # Re-verify net does not run when the cancel was skipped.
     assert getattr(harness, "reverify_calls", 0) == 0
+    # #841: the recovered-seat leftover-leg net MUST run on the SKIP path (the
+    # seat's own wedged bracket was never cancelled → phantom-re-entry hazard).
+    assert getattr(harness, "leftover_net_calls", 0) == 1, (
+        "leftover-leg net must run when the global cancel was skipped (#841)"
+    )
     # Recovery still succeeded via the counter-market.
     assert len(trader.place_order_calls) == 1
     assert strategy.current_position == 0
     assert any("orphan recovered" in t for t in harness.sent_telegrams)
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_broker_arm_alone_triggers_skip(monkeypatch):
+    """#841 R2: when the DB sibling count is 0 but the BROKER count is >0 (a sibling
+    filled on the broker, not yet booked to live_positions), max(db, broker) must
+    still SKIP the global cancel — the exact TOCTOU R2 closes. Proves the broker
+    term is load-bearing (a mutant dropping it would fire the fleet-stripping cancel)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=True,
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 0         # DB sees no sibling…
+    harness._sibling_broker_count = 2  # …but the broker does → skip must still fire
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert trader.cancel_calls == [], (
+        "broker-only sibling exposure must skip the global cancel (R2 TOCTOU)"
+    )
+    assert getattr(harness, "reverify_calls", 0) == 0, "no fired cancel → no re-verify"
+    # Skip path → leftover-leg net runs (cancel_all_ok is not True).
+    assert getattr(harness, "leftover_net_calls", 0) == 1
+    assert strategy.current_position == 0, "still recovers via the counter-market"
 
 
 class _SeqOrdersTrader:
@@ -1245,3 +1307,588 @@ async def test_run_orphan_recovery_reverifies_when_cancel_fires(monkeypatch):
 
     assert len(trader.cancel_calls) >= 1, "global cancel must fire when no siblings flagged"
     assert getattr(harness, "reverify_calls", 0) >= 1, "re-verify net must run after a fired cancel"
+    # #841: on the FIRE path with a CONFIRMED-OK cancel (cancel_all_ok=True) the
+    # seat's own legs were already cleared → the leftover-leg net must NOT run.
+    assert getattr(harness, "leftover_net_calls", 0) == 0, (
+        "leftover-leg net must NOT run when the global cancel confirmed success (#841)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_leftover_net_on_fire_path_cancel_failed(monkeypatch):
+    """#841: on the FIRE path where the global cancel was attempted but did NOT
+    confirm success (cancel_all_ok False — webhook error/rejected), the recovering
+    seat's own legs may still rest → the leftover-leg net MUST run (gate is
+    cancel_all_ok is-not-True, not fired-vs-skipped)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=False,  # cancel webhook returns not-ok → cancel_all_ok=False
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 0  # no siblings flagged → cancel is attempted (fired)
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert len(trader.cancel_calls) >= 1, "cancel is attempted when no siblings flagged"
+    assert getattr(harness, "leftover_net_calls", 0) == 1, (
+        "leftover-leg net MUST run when the fired cancel did not confirm success (#841)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_leftover_net_on_broker_flat_exit_after_skip(monkeypatch):
+    """#841 HIGH-1: a prior iteration SKIPS the global cancel (sibling exposed),
+    its counter-market does not verify flat, then a LATER iteration finds the seat
+    flat via the broker-precheck (the counter finally filled, or a leftover leg
+    filled). The seat's own bracket legs from the skipped cancel may still rest →
+    the leftover-leg net MUST run on that non-recovered flat exit (not only in the
+    recovered block)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=True,
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[
+            [open_pos],   # iter1 broker-precheck → open
+            [open_pos],   # iter1 attempt verify → still open → ok=False
+            [],           # iter2 broker-precheck → FLAT → broker-flat exit
+        ],
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 2  # sibling exposed → skip the global cancel each attempt
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert trader.cancel_calls == [], "global cancel stays skipped (sibling exposed)"
+    assert getattr(harness, "leftover_net_calls", 0) >= 1, (
+        "leftover-leg net MUST run on the broker-flat exit after a prior skip (#841 HIGH-1)"
+    )
+
+
+# ===========================================================================
+# #841 — orphan-recovery residuals
+#   R1: recovered-seat leftover legs after a SKIPPED global cancel
+#   R2: DB-vs-broker sibling TOCTOU (skip decision + re-verify enumeration)
+# ===========================================================================
+
+
+def _pos(account: str, net_pos: int = 1, instrument: str = "MES JUN26"):
+    """Pollution-immune position stub for the #841 broker-side tests.
+
+    The sibling test_bar_export_alert.py does `sys.modules.setdefault(
+    "src.crosstrade.trading", MagicMock())` at import, so under full-suite
+    collection the module-top `PositionInfo` import can resolve to a MagicMock —
+    turning _make_position into a MagicMock factory whose `.account_name`/`.net_pos`/
+    `.instrument` are auto-mocks, not real values. The code under test only reads
+    those attributes, so a SimpleNamespace is a faithful, pollution-immune stand-in
+    (graduated sibling-pollution gotcha: don't depend on a polluted module-top
+    symbol for fixture construction). instrument is a REAL NT-format string so the
+    account+instrument union keying (HIGH-2) isn't matched by an empty-string prefix.
+    """
+    from types import SimpleNamespace
+    return SimpleNamespace(account_name=account, net_pos=net_pos, instrument=instrument)
+
+
+# ---- orders_for_instrument (leftover-leg detection matcher, R1) ----
+
+
+def test_orders_for_instrument_returns_all_matching_ids():
+    orders = [
+        _order("aaa", "M2K SEP26", "limit"),
+        _order("bbb", "M2K SEP26", "stop"),
+        _order("ccc", "NQ JUN26", "stop"),
+    ]
+    assert orders_for_instrument(orders, "M2K") == ["aaa", "bbb"]
+
+
+def test_orders_for_instrument_empty_when_flat():
+    assert orders_for_instrument([], "MES") == []
+    assert orders_for_instrument([_order("x", "NQ JUN26", "stop")], "MES") == []
+
+
+def test_orders_for_instrument_prefix_match_both_directions():
+    # "MESU5" and base "MES" — either token prefixes the other.
+    assert orders_for_instrument([_order("s", "MESU5", "stop")], "MES") == ["s"]
+
+
+# ---- format_recovered_seat_leftover_msg (R1 page body) ----
+
+
+def test_leftover_msg_lists_order_ids_and_manual_instruction():
+    msg = format_recovered_seat_leftover_msg(
+        strategy_name="ORB",
+        strategy_id=56,
+        instrument="M2K.v.0",
+        account="SimCT-Apex-1",
+        order_ids=["aaa", "bbb"],
+        reason="two sibling seats still exposed",
+    )
+    assert "id=56" in msg
+    assert "aaa, bbb" in msg
+    assert "no per-order cancel" in msg
+    assert "NinjaTrader" in msg
+
+
+def test_leftover_msg_unconfirmed_ids():
+    msg = format_recovered_seat_leftover_msg(
+        strategy_name="ORB", strategy_id=56, instrument="M2K.v.0",
+        account="SimCT-Apex-1", order_ids=[], reason="orders read failed",
+    )
+    assert "(unconfirmed)" in msg
+
+
+# ---- clear_recovered_seat_leftover_legs (pure DI core, R1) ----
+
+
+class _LeftoverStrategy:
+    def __init__(self, *, strategy_id=56, account="SimCT-Apex-1"):
+        self.id = strategy_id
+        self.broker_account_name = account
+
+
+class _LeftoverTrader:
+    """get_orders returns scripted per-call lists; cancel_all_orders is a spy."""
+
+    def __init__(self, *, orders_sequence, cancel_ok=True, cancel_raises=None):
+        self.orders_sequence = list(orders_sequence)
+        self.cancel_ok = cancel_ok
+        self.cancel_raises = cancel_raises
+        self.get_orders_calls = 0
+        self.cancel_calls: list = []
+
+    async def get_orders(self, account_name):
+        self.get_orders_calls += 1
+        return self.orders_sequence.pop(0) if self.orders_sequence else []
+
+    async def cancel_all_orders(self, account_name, instrument_id):
+        self.cancel_calls.append((account_name, instrument_id))
+        if self.cancel_raises is not None:
+            raise self.cancel_raises
+        return self.cancel_ok
+
+
+@pytest.mark.asyncio
+async def test_leftover_clean_when_no_resting_orders():
+    """R1: recovered seat has NO leftover legs → clean, no cancel, no page."""
+    strat = _LeftoverStrategy()
+    trader = _LeftoverTrader(orders_sequence=[[]])  # /orders shows nothing for us
+
+    async def siblings_exposed():
+        return 3  # even if exposed, nothing to clear
+
+    paged: list = []
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda *a, **k: paged.append(a), retry_sleep_s=0,
+    )
+    assert outcome["action"] == "clean"
+    assert trader.cancel_calls == []
+    assert paged == []
+
+
+@pytest.mark.asyncio
+async def test_leftover_pages_when_sibling_still_exposed():
+    """R1: leftover legs present AND a sibling still exposed → do NOT global-cancel;
+    page the operator with the leftover order IDs (capability-honest degrade)."""
+    strat = _LeftoverStrategy()
+    legs = [_order("aaa", "M2K SEP26", "limit"), _order("bbb", "M2K SEP26", "stop")]
+    trader = _LeftoverTrader(orders_sequence=[legs])
+    paged: list = []
+
+    async def siblings_exposed():
+        return 2
+
+    def on_unclearable(strategy, instrument, order_ids, *, reason):
+        paged.append({"ids": order_ids, "reason": reason})
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders, on_unclearable=on_unclearable,
+        retry_sleep_s=0,
+    )
+    assert outcome["action"] == "paged_unclearable"
+    assert trader.cancel_calls == [], "must NOT global-cancel while a sibling is exposed"
+    assert len(paged) == 1
+    assert paged[0]["ids"] == ["aaa", "bbb"]
+
+
+@pytest.mark.asyncio
+async def test_leftover_safe_clear_when_no_sibling_exposed():
+    """R1: leftover legs present AND no sibling exposed → fire the (now-safe)
+    global cancel, run fleet re-verify, re-verify legs cleared, no page."""
+    strat = _LeftoverStrategy()
+    legs = [_order("aaa", "M2K SEP26", "stop")]
+    # poll1 (detect) → legs; poll2 (post-cancel re-verify) → cleared.
+    trader = _LeftoverTrader(orders_sequence=[legs, []])
+    paged: list = []
+    reverified: list = []
+
+    async def siblings_exposed():
+        return 0
+
+    async def fleet_reverify():
+        reverified.append(True)
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda *a, **k: paged.append(a),
+        on_naked_reverify=fleet_reverify, retry_sleep_s=0,
+    )
+    assert outcome["action"] == "cleared_via_global_cancel"
+    assert len(trader.cancel_calls) == 1
+    assert reverified == [True], "fleet re-verify net runs after a fired cancel"
+    assert paged == []
+
+
+@pytest.mark.asyncio
+async def test_leftover_safe_clear_cancel_raise_falls_through_to_reverify():
+    """R1: on the safe-clear (no-sibling) path, a cancel_all_orders EXCEPTION must
+    NOT abort — the webhook may still have reached NT, so fall through to the
+    re-verify poll (which then confirms the legs cleared)."""
+    strat = _LeftoverStrategy()
+    legs = [_order("aaa", "M2K SEP26", "stop")]
+    # detect → legs; post-cancel re-verify poll → cleared.
+    trader = _LeftoverTrader(
+        orders_sequence=[legs, []], cancel_raises=RuntimeError("webhook 503"),
+    )
+    paged: list = []
+
+    async def siblings_exposed():
+        return 0
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda *a, **k: paged.append(a), retry_sleep_s=0,
+    )
+    assert len(trader.cancel_calls) == 1, "cancel was attempted"
+    assert outcome["error"] == "webhook 503", "the cancel error is recorded, not swallowed silently"
+    assert outcome["action"] == "cleared_via_global_cancel", "re-verify confirms the legs cleared"
+    assert paged == []
+
+
+@pytest.mark.asyncio
+async def test_leftover_pages_when_legs_persist_after_cancel():
+    """R1: fired the global cancel but the legs STILL show after the poll window →
+    page (a resting leg could still re-enter the flat seat)."""
+    strat = _LeftoverStrategy()
+    legs = [_order("aaa", "M2K SEP26", "stop")]
+    # detect → legs; then every re-verify poll still shows them.
+    trader = _LeftoverTrader(orders_sequence=[legs, legs, legs, legs])
+    paged: list = []
+
+    async def siblings_exposed():
+        return 0
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda s, i, ids, *, reason: paged.append(ids),
+        poll_attempts=3, retry_sleep_s=0,
+    )
+    assert outcome["action"] == "still_present_after_cancel"
+    assert len(trader.cancel_calls) == 1
+    assert paged and paged[0] == ["aaa"]
+
+
+@pytest.mark.asyncio
+async def test_leftover_pages_when_get_orders_fails():
+    """R1: cannot read the seat's own /orders → page unconfirmed, never assume clean."""
+    strat = _LeftoverStrategy()
+
+    class _RaisingTrader:
+        def __init__(self):
+            self.cancel_calls: list = []
+
+        async def get_orders(self, account_name):
+            raise RuntimeError("CT REST 500")
+
+        async def cancel_all_orders(self, account_name, instrument_id):
+            self.cancel_calls.append((account_name, instrument_id))
+            return True
+
+    trader = _RaisingTrader()
+    paged: list = []
+
+    async def siblings_exposed():
+        return 0
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda *a, **k: paged.append(a), retry_sleep_s=0,
+    )
+    assert outcome["action"] == "paged_unconfirmed"
+    assert trader.cancel_calls == [], "never global-cancel on an unconfirmed read"
+    assert len(paged) == 1
+
+
+@pytest.mark.asyncio
+async def test_leftover_sibling_recheck_failure_fails_safe_to_page():
+    """R1: leftover legs present but the sibling re-check raises → fail-safe to NOT
+    firing the fleet-stripping cancel (page instead)."""
+    strat = _LeftoverStrategy()
+    legs = [_order("aaa", "M2K SEP26", "stop")]
+    trader = _LeftoverTrader(orders_sequence=[legs])
+    paged: list = []
+
+    async def siblings_exposed():
+        raise RuntimeError("db down")
+
+    outcome = await clear_recovered_seat_leftover_legs(
+        strategy=strat, ct_instrument="M2K.v.0",
+        get_orders=trader.get_orders, siblings_exposed=siblings_exposed,
+        cancel_all_orders=trader.cancel_all_orders,
+        on_unclearable=lambda *a, **k: paged.append(a), retry_sleep_s=0,
+    )
+    assert outcome["action"] == "paged_unclearable"
+    assert trader.cancel_calls == []
+    assert len(paged) == 1
+
+
+# ---- _count_open_sibling_positions_broker (R2 skip-decision TOCTOU) ----
+
+
+class _BrokerCountHarness:
+    def __init__(self, ct_trader):
+        self.ct_trader = ct_trader
+
+
+@pytest.mark.asyncio
+async def test_broker_sibling_count_excludes_own_account():
+    """R2: counts DISTINCT other accounts holding an open broker position;
+    queries get_positions(None) — all accounts, unfiltered."""
+    from src.live import executor as ex_mod
+    positions = [
+        _pos("SimCT-Apex-1", 2),   # recovering seat's own
+        _pos("SimCT-Apex-2", 1),   # sibling A
+        _pos("SimCT-Apex-3", -1),  # sibling B
+    ]
+    trader = _StubCTTrader(positions_sequence=[positions])
+    h = _BrokerCountHarness(trader)
+    method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
+    assert await method("SimCT-Apex-1") == 2
+    assert trader.get_positions_calls == [None], "must query all accounts (unfiltered)"
+    # #841 CRITICAL: must fail-CLOSE on a degraded read (raise_on_degraded=True),
+    # else a 204/null body normalizes to [] and the fail-safe never fires.
+    assert trader.get_positions_raise_on_degraded == [True]
+
+
+@pytest.mark.asyncio
+async def test_broker_sibling_count_zero_when_only_own_account_open():
+    """R2: only the recovering seat's own account is open → 0 exposed siblings."""
+    from src.live import executor as ex_mod
+    trader = _StubCTTrader(
+        positions_sequence=[[_pos("SimCT-Apex-1", 2)]],
+    )
+    h = _BrokerCountHarness(trader)
+    method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
+    assert await method("SimCT-Apex-1") == 0
+
+
+@pytest.mark.asyncio
+async def test_broker_sibling_count_fail_safe_returns_one():
+    """R2 fail-safe: a broker query error errs TOWARD skip (returns 1)."""
+    from src.live import executor as ex_mod
+    trader = _StubCTTrader(get_positions_raises=RuntimeError("CT down"))
+    h = _BrokerCountHarness(trader)
+    method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
+    assert await method("SimCT-Apex-1") == 1
+
+
+# ---- _reverify_fleet_brackets_after_global_cancel broker union (R2) ----
+
+
+class _ReverifyDB:
+    """DB stub whose execute().fetchall() returns scripted DISTINCT-id rows."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def execute(self, _stmt, params=None):
+        return _ReverifyResult(self.rows)
+
+
+class _ReverifyResult:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+
+class _ReverifyDBCtx:
+    def __init__(self, db):
+        self._db = db
+
+    def __enter__(self):
+        return self._db
+
+    def __exit__(self, *a):
+        return None
+
+
+class _IdRow:
+    def __init__(self, live_strategy_id):
+        self.live_strategy_id = live_strategy_id
+
+
+class _ReverifyTrader:
+    def __init__(self, *, positions, orders_by_account, positions_raises=None):
+        self._positions = positions
+        self._orders_by_account = orders_by_account
+        self._positions_raises = positions_raises
+        self.get_orders_calls: list = []
+
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
+        if self._positions_raises is not None:
+            raise self._positions_raises
+        return self._positions
+
+    async def get_orders(self, account_name, raise_on_degraded=False):
+        self.get_orders_calls.append(account_name)
+        return self._orders_by_account.get(account_name, [])
+
+
+class _ReverifyHarness:
+    def __init__(self, ct_trader, strategies):
+        self.ct_trader = ct_trader
+        self.strategies = strategies
+        self.naked_calls: list = []
+
+    def _handle_naked_bracket(self, strategy, instrument, reason, confirmed_naked):
+        self.naked_calls.append(
+            {"id": strategy.id, "confirmed_naked": confirmed_naked}
+        )
+
+
+@pytest.mark.asyncio
+async def test_reverify_includes_filled_but_unbooked_broker_sibling(monkeypatch):
+    """R2: a sibling FILLED on the broker but not yet booked to live_positions
+    (empty DB set) is still enumerated for re-verify via the broker /positions
+    union, and its stripped stop → routed naked."""
+    from src.live import executor as ex_mod
+
+    async def _instant(*_a, **_k):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+    sib = _SiblingLike(strategy_id=90, account="SimCT-Apex-2")
+    trader = _ReverifyTrader(
+        positions=[_pos("SimCT-Apex-2", 1)],
+        orders_by_account={"SimCT-Apex-2": []},  # stop stripped → naked
+    )
+    h = _ReverifyHarness(trader, strategies=[sib])
+    # DB DISTINCT query returns NOTHING (the sibling isn't booked yet).
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _ReverifyDBCtx(_ReverifyDB(rows=[])))
+    method = _bind(
+        ex_mod.StrategyExecutor._reverify_fleet_brackets_after_global_cancel, h,
+    )
+    await method(56)  # recovering seat id=56, different account
+    assert len(h.naked_calls) == 1, "the broker-open unbooked sibling must be re-verified"
+    assert h.naked_calls[0]["id"] == 90
+    assert h.naked_calls[0]["confirmed_naked"] is True
+
+
+@pytest.mark.asyncio
+async def test_reverify_broker_query_failure_falls_back_to_db_set(monkeypatch):
+    """R2: a broker /positions failure must not reduce coverage — the DB-booked
+    siblings are still re-verified (never fewer than #831 covered)."""
+    from src.live import executor as ex_mod
+
+    async def _instant(*_a, **_k):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+    sib = _SiblingLike(strategy_id=91, account="SimCT-Apex-3")
+    trader = _ReverifyTrader(
+        positions=[], orders_by_account={"SimCT-Apex-3": []},
+        positions_raises=RuntimeError("CT down"),
+    )
+    h = _ReverifyHarness(trader, strategies=[sib])
+    # DB set DOES include sib 91 (booked).
+    monkeypatch.setattr(
+        ex_mod, "get_db", lambda: _ReverifyDBCtx(_ReverifyDB(rows=[_IdRow(91)])),
+    )
+    method = _bind(
+        ex_mod.StrategyExecutor._reverify_fleet_brackets_after_global_cancel, h,
+    )
+    await method(56)
+    assert len(h.naked_calls) == 1, "DB-booked sibling still re-verified when broker read fails"
+    assert h.naked_calls[0]["id"] == 91
+
+
+@pytest.mark.asyncio
+async def test_reverify_broker_union_keys_on_account_AND_instrument(monkeypatch):
+    """#841 HIGH-2: the broker union must key on account AND instrument, not account
+    alone. A FLAT loaded seat sharing a broker account with an OPEN seat on a
+    DIFFERENT instrument must NOT be dragged into the re-verify — otherwise the
+    #831 core reports the flat seat confirmed-naked → (auto-flatten on) closeposition
+    against the sibling's REAL position. DB set is empty, so account-only keying
+    would enumerate the flat seat; account+instrument keying must not."""
+    from src.live import executor as ex_mod
+
+    async def _instant(*_a, **_k):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+    # Flat seat: account SimCT-Apex-8, instrument NQ. Broker shows an open position
+    # on the SAME account but a DIFFERENT instrument (MES) — belongs to another seat.
+    flat_seat = _SiblingLike(strategy_id=92, account="SimCT-Apex-8", instrument="NQ.v.0")
+    trader = _ReverifyTrader(
+        # Open broker position on the SAME account but a DIFFERENT instrument (MES),
+        # belonging to another seat. Would look naked if the flat NQ seat were
+        # wrongly enumerated by account-only keying.
+        positions=[_pos("SimCT-Apex-8", 1, instrument="MES JUN26")],
+        orders_by_account={"SimCT-Apex-8": []},
+    )
+    h = _ReverifyHarness(trader, strategies=[flat_seat])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _ReverifyDBCtx(_ReverifyDB(rows=[])))
+    method = _bind(
+        ex_mod.StrategyExecutor._reverify_fleet_brackets_after_global_cancel, h,
+    )
+    await method(56)
+    assert h.naked_calls == [], (
+        "a flat seat sharing an account but on a DIFFERENT instrument must NOT be "
+        "enumerated (account+instrument keying, not account alone)"
+    )
