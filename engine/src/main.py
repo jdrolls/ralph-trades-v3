@@ -1088,6 +1088,40 @@ class RalphEngine:
         self._record_wfv_outcome(is_error_reject)
         return passed, info
 
+    def _refinement_wfv_gate(
+        self,
+        strategy_type: dict,
+        instrument: dict,
+        best_params: Optional[dict],
+    ) -> tuple[bool, dict]:
+        """C2 follow-up (#848): OOS gate for refined params before promotion.
+
+        The refinement loop re-optimizes params over a dense grid; its scoring
+        backtests are truncated to the training window (holdout_boundary), exactly
+        like the discovery loop. This gate mirrors the discovery loop's winner gate
+        (walk_forward_validate before save_winner): the refined BEST params must
+        pass WFV — scored on the holdout the refinement backtests were truncated
+        away from — or refinement must NOT promote ``status='validated'`` / write
+        ``refined_run_id``. Before #848 refinement could not fail WFV, re-opening
+        the #828 leakage class on the secondary (refinement) path.
+
+        Returns (promote, info):
+          * no valid refined result   -> (False, {"reason": "no_refined_result"})
+          * WFV disabled              -> (True,  {"reason": "wfv_disabled"})  (legacy)
+          * WFV enabled + best_params -> walk_forward_validate(best_params) verdict
+
+        The no-refined-result check comes FIRST so "nothing was refined -> never
+        mint 'validated'" holds unconditionally, even when WFV is disabled (strict
+        fail-closed symmetry — there is nothing to promote regardless of the gate).
+        """
+        if best_params is None:
+            # No grid point produced a valid backtest — nothing to OOS-validate, so
+            # there is nothing to promote. Fail-closed (do not mint 'validated').
+            return False, {"reason": "no_refined_result"}
+        if not self.settings.ralph_wfv_enabled:
+            return True, {"reason": "wfv_disabled"}
+        return self.walk_forward_validate(strategy_type, instrument, best_params)
+
     def _walk_forward_validate_inner(
         self,
         strategy_type: dict,
@@ -2845,9 +2879,26 @@ class RalphEngine:
                         db.commit()
                     continue
 
+                # C2 follow-up (#828/#848): Exclude the WFV holdout from the
+                # refinement optimizer's objective, mirroring the discovery loop.
+                # Compute the train/holdout boundary once per winner (not per grid
+                # point — no per-iteration re-fetch) and truncate every refinement
+                # scoring backtest to the training window, so the refined params are
+                # NOT selected on the OOS slice WFV re-scores below. No-op
+                # (boundary=None) when the leakage fix is disabled.
+                holdout_boundary = None
+                if (
+                    self.settings.ralph_wfv_enabled
+                    and self.settings.ralph_wfv_exclude_holdout_from_selection
+                ):
+                    holdout_boundary = self._compute_holdout_boundary(
+                        instrument["symbol"]
+                    )
+
                 # 4. Run backtests on grid
                 results = []
                 best_run_id = None
+                best_params = None
                 best_score = -float("inf")
 
                 for i, params in enumerate(grid):
@@ -2858,8 +2909,11 @@ class RalphEngine:
                         f"Refining {winner['name']}: {i + 1}/{len(grid)}"
                     )
 
-                    # Run backtest
-                    result = self.run_backtest(strategy_type, instrument, params)
+                    # Run backtest (train-only when the leakage fix is enabled)
+                    result = self.run_backtest(
+                        strategy_type, instrument, params,
+                        holdout_boundary=holdout_boundary,
+                    )
 
                     if not result or "sharpe_ratio" not in result:
                         continue
@@ -2893,6 +2947,7 @@ class RalphEngine:
                     # Track best and save to DB
                     if score > best_score:
                         best_score = score
+                        best_params = params
 
                         # Save refinement run to DB
                         run_id = self.save_run(
@@ -2933,6 +2988,24 @@ class RalphEngine:
                 original_score = winner.get("sharpe_ratio", 0) or 0
                 analysis = optimizer.analyze_results(results, original_score)
 
+                # C2 follow-up (#848): OOS-gate the refined params before promoting.
+                # Refinement re-optimized params over the grid (train-only when the
+                # leakage fix is on); the winning refined params must pass the same
+                # walk_forward_validate holdout gate the discovery loop applies, or
+                # we do NOT promote status='validated' / write refined_run_id. This
+                # closes the leakage-class the #828 fix left open on this path
+                # (refined params selected on the holdout with no OOS re-validation).
+                refined_promote, refined_wfv_info = self._refinement_wfv_gate(
+                    strategy_type, instrument, best_params
+                )
+                if not refined_promote:
+                    log.info(
+                        "refinement_rejected_wfv",
+                        winner_id=winner["id"],
+                        name=winner["name"],
+                        **refined_wfv_info,
+                    )
+
                 # 6. Update winner with refinement results
                 improvement_pct = (
                     float(analysis.improvement_pct)
@@ -2945,7 +3018,6 @@ class RalphEngine:
                         "refinement_status": "completed",
                         "robustness_validated": True,
                         "robustness_completed_at": sa_func.now(),
-                        "status": "validated",
                         "sensitivity_scores": analysis.sensitivity,
                         "robustness_score": float(analysis.robustness_score)
                         if analysis.robustness_score is not None
@@ -2954,8 +3026,14 @@ class RalphEngine:
                         "refined_improvement_pct": improvement_pct,
                     }
 
-                    if best_run_id:
-                        update_data["refined_run_id"] = best_run_id
+                    # Promote to 'validated' + adopt the refined run ONLY when the
+                    # refined params passed the OOS WFV gate (or WFV is disabled).
+                    # On a WFV rejection the winner keeps its prior status/params —
+                    # refinement ran to completion but could not clear the holdout.
+                    if refined_promote:
+                        update_data["status"] = "validated"
+                        if best_run_id:
+                            update_data["refined_run_id"] = best_run_id
 
                     db.query(Winner).filter(Winner.id == winner["id"]).update(
                         update_data
@@ -2970,6 +3048,10 @@ class RalphEngine:
                     improvement_pct=round(improvement_pct, 2),
                     robustness=round(analysis.robustness_score, 3),
                     critical_params=analysis.critical_params,
+                    wfv="passed"
+                    if refined_promote and self.settings.ralph_wfv_enabled
+                    else ("rejected" if not refined_promote else "disabled"),
+                    promoted=refined_promote,
                     worker_id=getattr(self, "worker_id", 0),
                 )
 
