@@ -6170,8 +6170,14 @@ class StrategyExecutor:
             # open a fresh OPPOSITE position. Abort instead of trading.
             base_symbol = ct_instrument.replace(".v.0", "")
             try:
+                # #841: fail-CLOSED — a degraded /positions read must NOT be treated
+                # as 'broker flat' (it would abandon a real orphan on a false-flat,
+                # contradicting the V4.1.16 lesson the except-branch below cites).
+                # raise_on_degraded=True → a degraded read RAISES → the except falls
+                # through to the recovery attempt instead of aborting. Mirrors the
+                # strict mode threaded into the #841 sibling-count broker reads.
                 broker_positions = await self.ct_trader.get_positions(
-                    strategy.broker_account_name,
+                    strategy.broker_account_name, raise_on_degraded=True,
                 )
                 broker_open = False
                 for p in broker_positions:
