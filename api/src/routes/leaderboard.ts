@@ -57,6 +57,30 @@ const FUNDED_RANKING_MODE =
     ? 'legacy'
     : 'firm_table';
 
+// Issue #866 — Apex-native category best-winner honest ranking (read-side sibling
+// of #862's funded-picker honest floor).
+//
+// The apex branch of /api/categories/firm reads directly from `winners` (Apex is
+// the native discovery target; winner_firm_scores has zero apex rows by design).
+// Historically it surfaced best_winner_id/best_winner_name/best_score via
+// ARRAY_AGG ordered by `apex_potential_score DESC` — the stored, look-ahead
+// INFLATED discovery score — so the "best winner" surfaced per category could be
+// a net-losing look-ahead loser (causal fresh_profit_factor < 1.0).
+//
+// This flag ranks the per-category best winner by the honest causal `fresh_score`
+// (fresh_pf < 1.0 ⟺ net_profit < 0 ⟹ fresh_score = 0, so net-losers sink last),
+// with `apex_potential_score` as the tiebreak and NULLS LAST — mirroring #862.
+// Category ORDERING and membership stay on MAX(apex_potential_score): Apex is the
+// native discovery target, so which categories appear (and in what order) is
+// intentionally unchanged; only the representative winner picked WITHIN a category
+// becomes honest.
+//   fresh (default) → best-winner ranked by fresh_score DESC, apex tiebreak
+//   legacy          → prior apex_potential_score-only ranking (byte-identical rollback)
+const APEX_CATEGORY_RANKING =
+  (process.env.RALPH_APEX_CATEGORY_RANKING ?? 'fresh') === 'legacy'
+    ? 'legacy'
+    : 'fresh';
+
 router.get('/api/leaderboard', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
@@ -572,6 +596,16 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const apexSortExpr = apexSortExprMap[sort] || apexSortExprMap['score'];
     const apexSortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
 
+    // Issue #866 — how the representative "best winner" is picked WITHIN each
+    // category. `fresh` ranks by honest causal fresh_score (apex tiebreak);
+    // `legacy` reproduces the prior apex-only order. Because a category's top-apex
+    // winner has apex == MAX(apex), the legacy expression makes every ARRAY_AGG[1]
+    // and best_score below byte-identical to the pre-#866 query.
+    const bestWinnerOrder =
+      APEX_CATEGORY_RANKING === 'fresh'
+        ? sql`w.fresh_score DESC NULLS LAST, ${apexScoreCol} DESC NULLS LAST`
+        : sql`${apexScoreCol} DESC NULLS LAST`;
+
     try {
       const categories = await sql`
         SELECT
@@ -579,13 +613,19 @@ router.get('/api/categories/firm/:firm', async (c) => {
           w.instrument_id,
           r.base_timeframe as timeframe,
           COUNT(*) as variant_count,
-          MAX(${apexScoreCol}) as best_score,
+          -- best_score is the SURFACED best winner's apex score (kept on the apex
+          -- scale so it stays comparable with avg_score/pass rates and the category
+          -- ordering). In legacy mode this equals MAX(apex_potential_score).
+          (ARRAY_AGG(${apexScoreCol} ORDER BY ${bestWinnerOrder}))[1] as best_score,
           AVG(${apexScoreCol}) as avg_score,
           AVG(${apexPassRateCol}) as avg_pass_rate,
           MAX(${apexPassRateCol}) as best_pass_rate,
           AVG(${apexDaysCol}) as avg_days,
-          (ARRAY_AGG(w.name ORDER BY ${apexScoreCol} DESC NULLS LAST))[1] as best_winner_name,
-          (ARRAY_AGG(w.id ORDER BY ${apexScoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
+          (ARRAY_AGG(w.name ORDER BY ${bestWinnerOrder}))[1] as best_winner_name,
+          (ARRAY_AGG(w.id ORDER BY ${bestWinnerOrder}))[1]::text as best_winner_id,
+          -- honest causal metrics of the SURFACED best winner (null when unscored)
+          (ARRAY_AGG(w.fresh_score ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_score,
+          (ARRAY_AGG(w.fresh_profit_factor ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_pf,
           MAX(w.fresh_score_at) as last_scored,
           MAX(w.fresh_data_end) as fresh_data_end,
           COUNT(*) as compatible_count
