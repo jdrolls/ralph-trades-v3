@@ -1262,10 +1262,48 @@ async def test_run_orphan_recovery_reverifies_when_cancel_fires(monkeypatch):
 
     assert len(trader.cancel_calls) >= 1, "global cancel must fire when no siblings flagged"
     assert getattr(harness, "reverify_calls", 0) >= 1, "re-verify net must run after a fired cancel"
-    # #841: on the FIRE path the seat's own legs were already cleared by the
-    # global cancel → the leftover-leg net must NOT run.
+    # #841: on the FIRE path with a CONFIRMED-OK cancel (cancel_all_ok=True) the
+    # seat's own legs were already cleared → the leftover-leg net must NOT run.
     assert getattr(harness, "leftover_net_calls", 0) == 0, (
-        "leftover-leg net must NOT run when the global cancel fired (#841)"
+        "leftover-leg net must NOT run when the global cancel confirmed success (#841)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_leftover_net_on_fire_path_cancel_failed(monkeypatch):
+    """#841: on the FIRE path where the global cancel was attempted but did NOT
+    confirm success (cancel_all_ok False — webhook error/rejected), the recovering
+    seat's own legs may still rest → the leftover-leg net MUST run (gate is
+    cancel_all_ok is-not-True, not fired-vs-skipped)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=False,  # cancel webhook returns not-ok → cancel_all_ok=False
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[[open_pos], []],  # precheck open, verify flat → success
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 0  # no siblings flagged → cancel is attempted (fired)
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert len(trader.cancel_calls) >= 1, "cancel is attempted when no siblings flagged"
+    assert getattr(harness, "leftover_net_calls", 0) == 1, (
+        "leftover-leg net MUST run when the fired cancel did not confirm success (#841)"
     )
 
 

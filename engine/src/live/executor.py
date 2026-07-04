@@ -6261,14 +6261,17 @@ class StrategyExecutor:
                 "orphan_recovery_succeeded: strategy_id=%d method=%s attempts=%d",
                 strategy.id, recovery_method, recovery_attempts,
             )
-            # #841: when the GLOBAL cancel was SKIPPED to protect the fleet (#831),
-            # the recovering seat's own wedged TP/SL legs were never cancelled. On a
-            # now-flat quarantined seat a later fill of a leftover leg = phantom
-            # re-entry. Clear them if the fleet is now safe to global-cancel, else
-            # page (CrossTrade exposes no per-order cancel). Only runs on the SKIP
-            # path — a FIRED cancel already cleared this seat's own legs. Best-effort;
-            # never let the net break the recovery-success path.
-            if isinstance(last_detail, dict) and last_detail.get("cancel_all_fired") is False:
+            # #841: when the GLOBAL cancel did NOT confirm success, the recovering
+            # seat's own wedged TP/SL legs may still be resting. On a now-flat
+            # quarantined seat a later fill of a leftover leg = phantom re-entry.
+            # Clear them if the fleet is now safe to global-cancel, else page
+            # (CrossTrade exposes no per-order cancel). Gate on cancel_all_ok NOT
+            # being True — covers the SKIP path (never attempted → None) AND the
+            # FIRE path where the cancel webhook errored/was rejected (fired but
+            # cancel_all_ok False/None → legs may remain). A confirmed-ok fired
+            # cancel (cancel_all_ok is True) already cleared this seat's own legs →
+            # net skipped. Best-effort; never let the net break recovery-success.
+            if isinstance(last_detail, dict) and last_detail.get("cancel_all_ok") is not True:
                 try:
                     await self._clear_recovered_seat_leftover_legs(strategy, ct_instrument)
                 except Exception as e:  # noqa: BLE001
