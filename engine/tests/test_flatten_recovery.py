@@ -1276,6 +1276,22 @@ async def test_run_orphan_recovery_reverifies_when_cancel_fires(monkeypatch):
 # ===========================================================================
 
 
+def _pos(account: str, net_pos: int = 1):
+    """Pollution-immune position stub for the #841 broker-side tests.
+
+    The sibling test_bar_export_alert.py does `sys.modules.setdefault(
+    "src.crosstrade.trading", MagicMock())` at import, so under full-suite
+    collection the module-top `PositionInfo` import can resolve to a MagicMock —
+    turning _make_position into a MagicMock factory whose `.account_name`/`.net_pos`
+    are auto-mocks, not real values. The code under test only reads those two
+    attributes, so a SimpleNamespace is a faithful, pollution-immune stand-in
+    (graduated sibling-pollution gotcha: don't depend on a polluted module-top
+    symbol for fixture construction).
+    """
+    from types import SimpleNamespace
+    return SimpleNamespace(account_name=account, net_pos=net_pos)
+
+
 # ---- orders_for_instrument (leftover-leg detection matcher, R1) ----
 
 
@@ -1527,9 +1543,9 @@ async def test_broker_sibling_count_excludes_own_account():
     queries get_positions(None) — all accounts, unfiltered."""
     from src.live import executor as ex_mod
     positions = [
-        _make_position("SimCT-Apex-1", "M2K SEP26", 2),   # recovering seat's own
-        _make_position("SimCT-Apex-2", "MES JUN26", 1),   # sibling A
-        _make_position("SimCT-Apex-3", "NQ JUN26", -1),   # sibling B
+        _pos("SimCT-Apex-1", 2),   # recovering seat's own
+        _pos("SimCT-Apex-2", 1),   # sibling A
+        _pos("SimCT-Apex-3", -1),  # sibling B
     ]
     trader = _StubCTTrader(positions_sequence=[positions])
     h = _BrokerCountHarness(trader)
@@ -1543,7 +1559,7 @@ async def test_broker_sibling_count_zero_when_only_own_account_open():
     """R2: only the recovering seat's own account is open → 0 exposed siblings."""
     from src.live import executor as ex_mod
     trader = _StubCTTrader(
-        positions_sequence=[[_make_position("SimCT-Apex-1", "M2K SEP26", 2)]],
+        positions_sequence=[[_pos("SimCT-Apex-1", 2)]],
     )
     h = _BrokerCountHarness(trader)
     method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
@@ -1639,7 +1655,7 @@ async def test_reverify_includes_filled_but_unbooked_broker_sibling(monkeypatch)
 
     sib = _SiblingLike(strategy_id=90, account="SimCT-Apex-2")
     trader = _ReverifyTrader(
-        positions=[_make_position("SimCT-Apex-2", "MES JUN26", 1)],
+        positions=[_pos("SimCT-Apex-2", 1)],
         orders_by_account={"SimCT-Apex-2": []},  # stop stripped → naked
     )
     h = _ReverifyHarness(trader, strategies=[sib])
