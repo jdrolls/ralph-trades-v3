@@ -313,7 +313,26 @@ def generate_signals_for_strategy(
     # is therefore not a live-tradeable missed entry; including it false-flags
     # F_BUG_EXTRA_TRADES when live correctly stops opening new positions near the
     # close (#685/#686).
-    broad_session = signals[(signals.index >= session_start_dt) & (signals.index < session_end_dt)]
+    #
+    # #823: the broad-window LOWER bound must key off the signal bar's CLOSE, not
+    # its start-label. A base-tf bar is labelled at its START (left-labelled
+    # resample), but the signal is only actionable — and the executor only enters
+    # (signal_close) — once the bar CLOSES (start + base_tf). A bar that STARTS one
+    # bucket before session open yet CLOSES at/after open is a legitimate live
+    # entry, which _signal_is_live_entryable (below, evaluated at bar close)
+    # already confirms. Comparing the start-label directly against session_start_dt
+    # dropped that boundary bar BEFORE the precise entryability check could keep
+    # it, yielding a false BT=0 and mislabelling a legitimately-executed live trade
+    # as F_BUG_PHANTOM_TRADES (strat 227 stoch_pop MGC 2026-07-01: the day's only
+    # signal was the 13:15 UTC bar closing at 13:30 = RTH open). Pad the lower
+    # bound by one base-tf bucket and let _signal_is_live_entryable make the precise
+    # bar-close decision. The UPPER bound is unchanged — the near-close trim above
+    # is intentional (#685/#686).
+    tf_lower_pad = pd.Timedelta(minutes=TF_MINUTES.get(base_tf, 1))
+    broad_session = signals[
+        (signals.index >= session_start_dt - tf_lower_pad)
+        & (signals.index < session_end_dt)
+    ]
     entryable_mask = [
         _signal_is_live_entryable(ts, session, base_tf) for ts in broad_session.index
     ]
