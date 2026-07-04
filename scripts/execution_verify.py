@@ -1342,23 +1342,30 @@ def _resolve_live_session(seat):
     `unmatched_bt` and depress coverage (issue #590: 13-65% of backtest entries on mature
     bench seats fall outside the live session; filtering to the live window ~doubles coverage).
 
-    #664: prefer session_name_to_config(best_session) when the seat's winner has a known
-    session name. This is the only path that correctly handles GLOBEX (returns None = no
-    filter, 24/5) and ASIA (returns the wrap-aware SessionConfig). Falling back to
-    get_session_config(session_start, session_end) when best_session is absent preserves
-    the pre-#664 behavior for seats that were enrolled before the backfill migration.
+    EXECUTOR-MIRROR INVARIANT (issue #593). The verifier's session MUST equal the executor's.
+    The executor builds `strategy.session` via `get_session_config(session_start, session_end,
+    trading_days)` with a NULL->RTH (09:30-16:00 ET) default (executor.py:1395-1397, 1771-1772)
+    and NEVER reads `winners.best_session` — best_session is aspirational discovery metadata
+    consumed only by `session_deploy_gate.py` for firm deploy-legality, NOT the live entry gate.
+    #664 made this resolver prefer `session_name_to_config(best_session)`, which returns None
+    (no filter, 24/5) for `best_session='GLOBEX'`. That DIVERGED from the executor: a
+    GLOBEX-winner seat with NULL/RTH session columns is RTH-gated LIVE (confirmed 2026-07-03 —
+    such seats open positions only 09:30-16:00 ET, zero overnight) while this resolver treated
+    it as 24/5, so the overnight backtest counterfactual entries the live seat structurally
+    never takes stayed in `unmatched_bt` and crushed coverage (issue #593 — the residual #590
+    was built to remove, re-introduced for the GLOBEX cohort: GLOBEX seats coverage ~0.19-0.41
+    vs RTH/ASIA seats ~0.75-1.00). Mirror the executor by resolving from the session COLUMNS,
+    not best_session. `get_session_config` is wrap-aware for populated windows (ASIA
+    19:00->04:00 keeps the overnight SessionConfig), so it covers every case the executor covers.
 
     Fail-safe: any import/resolve failure returns None so the caller SKIPS filtering and
     preserves the pre-#590 (no-filter) behavior — it never raises and never wrongly drops.
     """
     try:
-        from src.live.session import get_session_config, session_name_to_config  # type: ignore
-        best_session = _row_get(seat, "best_session")
-        if best_session is not None:
-            # session_name_to_config returns None for GLOBEX (no filter) and a SessionConfig
-            # for windowed sessions (RTH/ASIA/NY_EXT/OVERLAP/LONDON). Raises on unknown names
-            # so a typo-in-DB doesn't silently fall through to RTH.
-            return session_name_to_config(best_session)
+        from src.live.session import get_session_config  # type: ignore
+        # Executor-mirror: session_start/session_end/trading_days with NULL->RTH default,
+        # exactly as executor.py constructs strategy.session. Do NOT consult best_session —
+        # the executor doesn't, so neither can the fidelity check (issue #593).
         return get_session_config(
             _row_get(seat, "session_start"),
             _row_get(seat, "session_end"),
@@ -1368,7 +1375,7 @@ def _resolve_live_session(seat):
         # Surface the swallowed cause (matching this file's _load_session_closes WARN precedent)
         # so a systematic regression (bad import / changed signature) is not invisible. The
         # fail-safe (no filter) is preserved; main()'s fleet-wide no-op WARN is the aggregate signal.
-        print(f"WARN: #590/#664 live-session resolve failed for seat {_row_get(seat, 'id')}: {exc} "
+        print(f"WARN: #590/#593 live-session resolve failed for seat {_row_get(seat, 'id')}: {exc} "
               f"— session filter SKIPPED (unmatched_bt reverts to pre-#590)")
         return None
 
@@ -1482,10 +1489,11 @@ def compute_seat_verdict(seat, args, slippage_eta) -> dict:
         # session-START trading date via the ONE shared helper so a cross-midnight session's legs
         # land in the SAME _map_bt_to_live bucket and pair. Byte-identical to the prior naive .date()
         # keying for NON-WRAP sessions / a None (resolve-failure) session.
-        # #664: session_name_to_config(best_session) now supplies the wrap-aware SessionConfig
-        # directly, so the ASIA wrap IS detected via best_session='ASIA' alone — session_start/
-        # session_end no longer need to be populated for keying to work (though #664 enrollment
-        # populates them anyway for executor parity).
+        # #593: _resolve_live_session now mirrors the executor (get_session_config from the
+        # session COLUMNS, not best_session), so a cross-midnight ASIA seat's wrap is detected
+        # from populated session_start/session_end (19:00/04:00) — the same values the executor
+        # reads. A seat whose session columns are NULL keys/gates as RTH in BOTH the executor
+        # and here (executor parity), regardless of best_session.
         # session.py is pure stdlib; lazy import mirrors _resolve_live_session and keeps load depless.
         from src.live.session import session_date as _session_date_key
 
@@ -1837,8 +1845,9 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
         "parameters": _row_get(seat, "parameters"),
         # #590: thread the seat's live session window so compute_seat_verdict can filter the
         # backtest counterfactual to entries the live executor could actually take.
-        # #664: also thread best_session so _resolve_live_session can use session_name_to_config
-        # directly (avoids RTH default when session_start/session_end are NULL for GLOBEX etc.).
+        # best_session is threaded for diagnostics only — #593 stopped _resolve_live_session
+        # from consulting it (the executor never does), so session resolution now derives
+        # solely from session_start/session_end/trading_days (executor-mirror invariant).
         "session_start": _row_get(seat, "session_start"),
         "session_end": _row_get(seat, "session_end"),
         "trading_days": _row_get(seat, "trading_days"),
