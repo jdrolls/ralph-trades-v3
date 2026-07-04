@@ -9073,14 +9073,33 @@ class StrategyExecutor:
             if strategy.session and not strategy.session.is_active():
                 # Check CT to see if a real position actually opened (requires flatten)
                 try:
-                    ct_check = await self.ct_trader.get_positions(strategy.broker_account_name)
+                    # #846 (H1 residual): raise_on_degraded so a malformed/empty
+                    # /positions body RAISES instead of normalizing to [] (= a
+                    # false "no position"). See the except-branch below.
+                    ct_check = await self.ct_trader.get_positions(
+                        strategy.broker_account_name, raise_on_degraded=True,
+                    )
                     post_session_ct_pos = any(
                         p.instrument.replace(" ", "").split(" ")[0].startswith(base_symbol)
                         or base_symbol.startswith(p.instrument.replace(" ", "").split(" ")[0])
                         for p in ct_check
                     )
-                except Exception:
-                    post_session_ct_pos = False
+                except Exception as e:
+                    # #846: fail-CLOSED. A degraded/failed read must NOT discard
+                    # the pending order as "no position" — a position that opened
+                    # at the session boundary during a degraded read would be left
+                    # un-flattened outside RTH, and (no DB position is created) it
+                    # is invisible to the db_pos!=0 reconcile path — only the
+                    # db_pos==0/nt_pos!=0 orphan-flatten branch could later recover
+                    # it. Treat "cannot confirm flat" as "position may exist" →
+                    # flatten. A flatten of a genuinely-flat account is a harmless
+                    # no-op at the broker.
+                    log.warning(
+                        "post_session_ct_check_degraded: strategy_id=%d instrument=%s "
+                        "error=%s — cannot confirm flat, flattening fail-closed",
+                        strategy.id, instrument, str(e),
+                    )
+                    post_session_ct_pos = True
 
                 if post_session_ct_pos:
                     log.warning(
@@ -9169,8 +9188,15 @@ class StrategyExecutor:
                     # phantom positions across s49/s54/s59/s65 with zero broker
                     # executions in the NinjaTrader CSV.
                     try:
+                        # #846 (H1 residual): raise_on_degraded so a malformed/
+                        # empty /positions body RAISES instead of normalizing to
+                        # [] — which would discard a genuinely-filled order as a
+                        # never-executed phantom. A degraded read hits the except
+                        # → leave pending another tick (fail-safe); the 300s
+                        # reconcile orphan-flatten branch backstops a real
+                        # untracked fill.
                         ct_recheck = await self.ct_trader.get_positions(
-                            strategy.broker_account_name,
+                            strategy.broker_account_name, raise_on_degraded=True,
                         )
                     except Exception as e:
                         log.warning(
