@@ -108,6 +108,7 @@ class _StubCTTrader:
         self.cancel_calls: list[tuple[str, str]] = []
         self.place_order_calls: list[dict] = []
         self.get_positions_calls: list[str | None] = []
+        self.get_positions_raise_on_degraded: list[bool] = []
 
     async def cancel_all_orders(self, account_name: str, instrument_id: str) -> bool:
         self.cancel_calls.append((account_name, instrument_id))
@@ -127,8 +128,10 @@ class _StubCTTrader:
             raise self.place_order_raises
         return self.place_order_result
 
-    async def get_positions(self, account_name: str | None = None) -> list[PositionInfo]:
+    async def get_positions(self, account_name: str | None = None,
+                            raise_on_degraded: bool = False) -> list[PositionInfo]:
         self.get_positions_calls.append(account_name)
+        self.get_positions_raise_on_degraded.append(raise_on_degraded)
         if self.get_positions_raises is not None:
             raise self.get_positions_raises
         if not self.positions_sequence:
@@ -1349,6 +1352,51 @@ async def test_run_orphan_recovery_leftover_net_on_fire_path_cancel_failed(monke
     )
 
 
+@pytest.mark.asyncio
+async def test_run_orphan_recovery_leftover_net_on_broker_flat_exit_after_skip(monkeypatch):
+    """#841 HIGH-1: a prior iteration SKIPS the global cancel (sibling exposed),
+    its counter-market does not verify flat, then a LATER iteration finds the seat
+    flat via the broker-precheck (the counter finally filled, or a leftover leg
+    filled). The seat's own bracket legs from the skipped cancel may still rest →
+    the leftover-leg net MUST run on that non-recovered flat exit (not only in the
+    recovered block)."""
+    from src.live import executor as ex_mod
+
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+
+    open_pos = _make_position("SimCT-Apex-1", "M2K SEP26", 2)
+    trader = _StubCTTrader(
+        cancel_ok=True,
+        place_order_result=OrderResult(order_id=0, status="Sent"),
+        positions_sequence=[
+            [open_pos],   # iter1 broker-precheck → open
+            [open_pos],   # iter1 attempt verify → still open → ok=False
+            [],           # iter2 broker-precheck → FLAT → broker-flat exit
+        ],
+    )
+    harness = _DriveExecutor(trader)
+    harness._sibling_count = 2  # sibling exposed → skip the global cancel each attempt
+
+    stub_db = _StubDB(rows=[
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+        _DBRow(orphan_quarantined_at=datetime.now(), current_position=2),
+    ])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _StubDBCtx(stub_db))
+
+    strategy = _LiveStrategyLike(strategy_id=56, position=2, account="SimCT-Apex-1")
+    strategy.orphan_quarantined_at = datetime.now()
+
+    run_recovery = _bind(ex_mod.StrategyExecutor._run_orphan_recovery, harness)
+    await run_recovery(strategy, "M2K.v.0")
+
+    assert trader.cancel_calls == [], "global cancel stays skipped (sibling exposed)"
+    assert getattr(harness, "leftover_net_calls", 0) >= 1, (
+        "leftover-leg net MUST run on the broker-flat exit after a prior skip (#841 HIGH-1)"
+    )
+
+
 # ===========================================================================
 # #841 — orphan-recovery residuals
 #   R1: recovered-seat leftover legs after a SKIPPED global cancel
@@ -1356,20 +1404,21 @@ async def test_run_orphan_recovery_leftover_net_on_fire_path_cancel_failed(monke
 # ===========================================================================
 
 
-def _pos(account: str, net_pos: int = 1):
+def _pos(account: str, net_pos: int = 1, instrument: str = "MES JUN26"):
     """Pollution-immune position stub for the #841 broker-side tests.
 
     The sibling test_bar_export_alert.py does `sys.modules.setdefault(
     "src.crosstrade.trading", MagicMock())` at import, so under full-suite
     collection the module-top `PositionInfo` import can resolve to a MagicMock —
-    turning _make_position into a MagicMock factory whose `.account_name`/`.net_pos`
-    are auto-mocks, not real values. The code under test only reads those two
-    attributes, so a SimpleNamespace is a faithful, pollution-immune stand-in
+    turning _make_position into a MagicMock factory whose `.account_name`/`.net_pos`/
+    `.instrument` are auto-mocks, not real values. The code under test only reads
+    those attributes, so a SimpleNamespace is a faithful, pollution-immune stand-in
     (graduated sibling-pollution gotcha: don't depend on a polluted module-top
-    symbol for fixture construction).
+    symbol for fixture construction). instrument is a REAL NT-format string so the
+    account+instrument union keying (HIGH-2) isn't matched by an empty-string prefix.
     """
     from types import SimpleNamespace
-    return SimpleNamespace(account_name=account, net_pos=net_pos)
+    return SimpleNamespace(account_name=account, net_pos=net_pos, instrument=instrument)
 
 
 # ---- orders_for_instrument (leftover-leg detection matcher, R1) ----
@@ -1660,6 +1709,9 @@ async def test_broker_sibling_count_excludes_own_account():
     method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
     assert await method("SimCT-Apex-1") == 2
     assert trader.get_positions_calls == [None], "must query all accounts (unfiltered)"
+    # #841 CRITICAL: must fail-CLOSE on a degraded read (raise_on_degraded=True),
+    # else a 204/null body normalizes to [] and the fail-safe never fires.
+    assert trader.get_positions_raise_on_degraded == [True]
 
 
 @pytest.mark.asyncio
@@ -1728,12 +1780,12 @@ class _ReverifyTrader:
         self._positions_raises = positions_raises
         self.get_orders_calls: list = []
 
-    async def get_positions(self, account_name=None):
+    async def get_positions(self, account_name=None, raise_on_degraded=False):
         if self._positions_raises is not None:
             raise self._positions_raises
         return self._positions
 
-    async def get_orders(self, account_name):
+    async def get_orders(self, account_name, raise_on_degraded=False):
         self.get_orders_calls.append(account_name)
         return self._orders_by_account.get(account_name, [])
 
@@ -1804,3 +1856,39 @@ async def test_reverify_broker_query_failure_falls_back_to_db_set(monkeypatch):
     await method(56)
     assert len(h.naked_calls) == 1, "DB-booked sibling still re-verified when broker read fails"
     assert h.naked_calls[0]["id"] == 91
+
+
+@pytest.mark.asyncio
+async def test_reverify_broker_union_keys_on_account_AND_instrument(monkeypatch):
+    """#841 HIGH-2: the broker union must key on account AND instrument, not account
+    alone. A FLAT loaded seat sharing a broker account with an OPEN seat on a
+    DIFFERENT instrument must NOT be dragged into the re-verify — otherwise the
+    #831 core reports the flat seat confirmed-naked → (auto-flatten on) closeposition
+    against the sibling's REAL position. DB set is empty, so account-only keying
+    would enumerate the flat seat; account+instrument keying must not."""
+    from src.live import executor as ex_mod
+
+    async def _instant(*_a, **_k):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+    # Flat seat: account SimCT-Apex-8, instrument NQ. Broker shows an open position
+    # on the SAME account but a DIFFERENT instrument (MES) — belongs to another seat.
+    flat_seat = _SiblingLike(strategy_id=92, account="SimCT-Apex-8", instrument="NQ.v.0")
+    trader = _ReverifyTrader(
+        # Open broker position on the SAME account but a DIFFERENT instrument (MES),
+        # belonging to another seat. Would look naked if the flat NQ seat were
+        # wrongly enumerated by account-only keying.
+        positions=[_pos("SimCT-Apex-8", 1, instrument="MES JUN26")],
+        orders_by_account={"SimCT-Apex-8": []},
+    )
+    h = _ReverifyHarness(trader, strategies=[flat_seat])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _ReverifyDBCtx(_ReverifyDB(rows=[])))
+    method = _bind(
+        ex_mod.StrategyExecutor._reverify_fleet_brackets_after_global_cancel, h,
+    )
+    await method(56)
+    assert h.naked_calls == [], (
+        "a flat seat sharing an account but on a DIFFERENT instrument must NOT be "
+        "enumerated (account+instrument keying, not account alone)"
+    )
