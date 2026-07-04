@@ -1,0 +1,18 @@
+[Unit]
+Description=Ralph Funnel-Freshness Watchdog Timer (positive-liveness, issue #883)
+
+[Timer]
+# Daily at 14:30 UTC on ralph-discovery. Gate B+ reconcile (2026-07-04): the
+# --user timers already on ralph-discovery occupy 00:00 (bench-refresh),
+# 01:34 (firm-score), 11:00 (winner-refresh), 12:00 (health-check + weekly-digest),
+# 13:00 (ft-funnel), 19:15 (coordinator-schedule), 20:05 (nightly-batch),
+# 23:45 (edge-validate). 14:30 is an empty slot — no collision — and lands AFTER
+# the overnight funnel stages (bench 00:00, exec-verify/live-eval 00:30,
+# edge-validate 23:45, ft-funnel 13:00) so it observes the night's results.
+# Fires a single Telegram per stalled stage (per-stage content-keyed dedup);
+# clears per-stage on freshness recovery.
+OnCalendar=*-*-* 14:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
