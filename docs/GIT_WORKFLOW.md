@@ -23,6 +23,53 @@ The primary `~/live/ralph-trades-v3` checkout is therefore the deploy *source* a
 
 ---
 
+## Deploy auth — repo-scoped read-only deploy keys (issue #746)
+
+Both VPS boxes reach `origin` over SSH using a **read-only, repo-scoped GitHub deploy key** — **not** the broad personal `jdrolls` key. A deploy key can only read/write the one repo it is attached to (and here write is disabled), so a compromise of either host collapses to "read `ralph-trades-v3`" instead of "write to every repo the `jdrolls` account can touch." This is the least-privilege posture for a real-money host that only needs to `git pull` one repo.
+
+**Current state (verified 2026-07-03):**
+
+| Host | Key file | GitHub deploy key | Access |
+|------|----------|-------------------|--------|
+| ralph-live (dora) | `~/.ssh/id_ed25519` (comment `ralph-live`) | `ralph-live (deploy plane #743)` | read-only |
+| ralph-discovery | `~/.ssh/id_ed25519` (comment `ralph-discovery`) | `ralph-discovery (deploy plane #743)` | read-only |
+
+- Each host carries **only** its deploy keypair as `~/.ssh/id_ed25519[.pub]` — the broad personal `jdrolls` key was **removed**, and no `ssh-agent` runs. So there is nothing for git to fall back to: the deploy key is the only identity available, which is a stronger guarantee than merely pinning it.
+- `~/.ssh/config` additionally pins `github.com` to that key with `IdentitiesOnly yes`, so even if a personal key is ever dropped into `~/.ssh/` later, git will still only offer the deploy key:
+
+  ```
+  Host github.com
+      HostName github.com
+      User git
+      IdentityFile ~/.ssh/id_ed25519
+      IdentitiesOnly yes
+  ```
+
+- `authorized_keys` on each host governs **inbound** SSH (operator/Mac access) and is unrelated to this **outbound** git auth.
+
+**Verify the deploy-key path works (read-only, repo-scoped):**
+
+```bash
+# Confirms auth is the REPO (deploy key), not a USER (personal key):
+ssh <host> 'ssh -T git@github.com'
+#   → "Hi jdrolls/ralph-trades-v3! You've successfully authenticated…"   (deploy key ✓)
+#     (a personal key would say "Hi jdrolls!" instead)
+
+# End-to-end fetch using only the deploy key:
+ssh <host> 'cd ~/live/ralph-trades-v3 && git fetch --ff-only origin main'
+```
+
+**Rollback (re-point to a personal key if the deploy key must be revoked):** on the affected host, drop a personal key at `~/.ssh/id_personal`, then either delete `~/.ssh/config` (falls back to default key discovery) **or** re-point it in one line:
+
+```bash
+# One-liner rollback: point github.com at a personal key instead of the deploy key
+printf 'Host github.com\n    HostName github.com\n    User git\n    IdentityFile ~/.ssh/id_personal\n    IdentitiesOnly yes\n' > ~/.ssh/config
+```
+
+Then confirm with `ssh <host> 'ssh -T git@github.com'` (now shows `Hi jdrolls!`) and a `git fetch`. The GitHub-side deploy keys live at **repo Settings → Deploy keys** (`gh api repos/jdrolls/ralph-trades-v3/keys`); revoke a key there to cut a host off entirely.
+
+---
+
 ## Worktree location standard
 
 `/FixIssue` and agent worktrees live **outside the repo and outside `~/live`** — at `~/ralph-worktrees/<branch>` — so they never pollute the primary's `git status` or any sync surface:
