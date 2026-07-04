@@ -86,14 +86,19 @@ The recommended option 2 below is now built: `RalphFillsExporter.cs` subscribes 
    spam. Read-only — it never mutates or cancels an order, and the handler is fire-and-forget
    (never blocks/throws on the NT event thread).
 2. **Receiver** — `services/nt-webhook/server.py` `/order_update` (same Bearer secret as
-   `/fills`) inserts into `nt_order_events` with `ON CONFLICT (order_id, order_state) DO
-   NOTHING` (keeps the earliest timestamp of each transition).
+   `/fills`) inserts into `nt_order_events` with `ON CONFLICT (account, order_id, order_state,
+   nt_time) DO NOTHING` — dedups exact retries without dropping a recycled NT OrderId's event
+   on a later session (a bare OrderId is not durably unique across daily NT restarts).
 3. **Table** — `scripts/migrate_2026-07-03_nt_order_events.sql` (idempotent).
 4. **Analyzer** — `engine/scripts/analyze_bracket_placement_latency.py` joins each stop leg's
-   earliest `Submitted`/`Accepted` time against the entry fill it protects (the latest fill on
-   the same `(account, instrument)` at or before the stop submit, within `--window` seconds)
-   and reports **per-instrument** p50/p90/max. Any stop with no matching entry fill is surfaced
-   as a loud **COVERAGE GAP** (never silently dropped).
+   earliest placement time (`Submitted`/`Accepted`/`Working` — `Working` is the truest "active"
+   instant for a LOCAL stop and guards against silent no-capture if the earlier states don't
+   appear) against the fill it protects (the latest fill on the same `(account, instrument)` at
+   or before the stop submit, within `--window` seconds) and reports **per-instrument**
+   p50/p90/max. Any stop with no matching fill is a loud **COVERAGE GAP**; stop orders present
+   but never reaching a placement state are surfaced distinctly (not conflated with "no data").
+   `nt_executions` has no entry/exit flag, so the matched fill can be a prior trade's exit on a
+   rapid re-entry — an accepted sim approximation; scope with `--since`.
 
 **Measure it:**
 
@@ -111,7 +116,7 @@ SELECT oe.instrument,
 FROM (
     SELECT order_id, account, instrument, MIN(nt_time) AS nt_time
     FROM nt_order_events
-    WHERE order_type IN ('StopMarket','StopLimit') AND order_state IN ('Submitted','Accepted')
+    WHERE order_type IN ('StopMarket','StopLimit') AND order_state IN ('Submitted','Accepted','Working')
     GROUP BY order_id, account, instrument
 ) oe
 JOIN LATERAL (

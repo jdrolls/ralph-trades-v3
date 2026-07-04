@@ -24,9 +24,16 @@
 --   - engine/scripts/analyze_bracket_placement_latency.py joins the stop legs'
 --     earliest Submitted/Accepted time against nt_executions entry fills.
 --
--- Dedup: UNIQUE (order_id, order_state) keeps the EARLIEST timestamp of each
--- state transition per order (the placement analyzer wants the earliest
--- Submitted/Accepted). ON CONFLICT DO NOTHING at insert time.
+-- Dedup: UNIQUE (account, order_id, order_state, nt_time). A bare NT OrderId is
+-- NOT durably unique across NT sessions — NT restarts daily and can recycle
+-- OrderIds (the fill handler composites execution_id from account+orderId+time
+-- for the same reason). A (order_id, order_state)-only key would silently drop a
+-- recycled OrderId's real event via ON CONFLICT DO NOTHING, under-capturing the
+-- forward-looking series with no coverage-gap signal. Including nt_time makes the
+-- key drop ONLY exact retries (a network retry re-POSTs the identical event with
+-- the same nt_time) while keeping every genuinely-distinct event. The exporter
+-- already dedups per (order_id, order_state) within a session client-side, so at
+-- most one nt_time per (order_id, order_state) is ever sent per session.
 --
 -- Forward-looking: no historical data; the series accumulates going forward.
 -- Sim-only in intent, but the addon subscribes for every account (like fills).
@@ -51,9 +58,9 @@ CREATE TABLE IF NOT EXISTS nt_order_events (
     nt_time       TIMESTAMP WITH TIME ZONE NOT NULL,
     raw_json      JSONB,
     received_at   TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    -- One row per (order, state) — keeps the earliest timestamp of each
-    -- transition and makes the exporter's re-send idempotent.
-    CONSTRAINT nt_order_events_order_state_uniq UNIQUE (order_id, order_state)
+    -- One row per (account, order, state, event-time) — dedups exact retries
+    -- without dropping a recycled OrderId's event on a later session.
+    CONSTRAINT nt_order_events_uniq UNIQUE (account, order_id, order_state, nt_time)
 );
 
 -- Placement-gap join: stop legs by (account, instrument) ordered by time, matched

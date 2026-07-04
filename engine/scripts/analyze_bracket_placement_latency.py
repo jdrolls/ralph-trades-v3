@@ -11,9 +11,12 @@ This tool reads the DIRECT placement signal now captured by ``RalphFillsExporter
 Submitted/Accepted timestamp of each stop leg, joined against the entry fill it
 protects (``nt_executions``). gap = stop_submit − entry_fill.
 
-Matching rule: a stop leg is attributed to the LATEST entry fill on the SAME
+Matching rule: a stop leg is attributed to the LATEST fill on the SAME
 (account, instrument) at or before the stop's submit time, within ``--window`` seconds.
-Any stop with no entry fill inside that window is surfaced as a loud COVERAGE GAP
+``nt_executions`` carries no entry/exit flag, so on a rapid exit-then-reenter the
+matched fill could be a prior trade's EXIT rather than the new entry — an accepted
+approximation for a sim tool; scope with ``--since`` to a recent window to bound it.
+Any stop with no fill inside that window is surfaced as a loud COVERAGE GAP
 (never silently dropped), mirroring the sibling tool's honesty discipline.
 
 Stdlib-only + loadable by file path, so the unit test is immune to the engine's
@@ -38,9 +41,14 @@ from dataclasses import dataclass, field
 # stop — unlike the TP leg (a Limit, indistinguishable by type from a limit entry).
 STOP_ORDER_TYPES = ("StopMarket", "StopLimit")
 
-# Order states that represent the order reaching the venue. The EARLIEST of these
-# per order is the placement instant.
-PLACEMENT_STATES = ("Submitted", "Accepted")
+# Order states that represent the stop entering the order pipeline. The EARLIEST
+# of these per order is the placement instant. "Working" is included because the
+# bracket stop/TP are LOCAL NT orders (held, not wire-transmitted until triggered)
+# — depending on the NT state machine they may reach "Working" without a distinct
+# wire "Accepted", so restricting to Submitted/Accepted risks capturing nothing
+# (a silent no-op). Submitted→Working is near-instant for a local order, so the
+# earliest across the three is the placement instant regardless of which fired.
+PLACEMENT_STATES = ("Submitted", "Accepted", "Working")
 
 DEFAULT_WINDOW_S = 120.0
 
@@ -68,32 +76,47 @@ class CoverageGap:
 class Analysis:
     gaps: list = field(default_factory=list)
     coverage_gaps: list = field(default_factory=list)
+    # Distinct stop-type orders present in ANY state — lets the report distinguish
+    # "no stop orders at all" (no data yet) from "stop orders exist but none
+    # reached a placement state" (a real capture/state-machine problem).
+    stop_orders_seen: int = 0
+    stops_in_placement_state: int = 0
 
 
 def _earliest_stop_placement(order_events):
-    """Collapse order events to the EARLIEST placement (Submitted/Accepted) time
-    per stop order_id. Returns {order_id: {account, instrument, oco_id, epoch}}."""
+    """Collapse order events to the EARLIEST placement time per stop leg.
+
+    Keyed on (account, order_id) so a recycled OrderId on a DIFFERENT account
+    can't collide. Returns (best, stop_type_keys_seen) where best maps
+    (account, order_id) -> {account, instrument, order_id, oco_id, epoch} and
+    stop_type_keys_seen is the set of (account, order_id) with a stop-type order
+    in ANY state (for the no-placement-state diagnostic)."""
     best = {}
+    stop_type_keys_seen = set()
     for ev in order_events:
         if ev.get("order_type") not in STOP_ORDER_TYPES:
             continue
+        oid = ev.get("order_id")
+        if not oid:
+            continue
+        acct = ev.get("account") or "unknown"
+        key = (acct, oid)
+        stop_type_keys_seen.add(key)
         if ev.get("order_state") not in PLACEMENT_STATES:
             continue
         epoch = ev.get("nt_time")
         if epoch is None:
             continue
-        oid = ev.get("order_id")
-        if not oid:
-            continue
-        cur = best.get(oid)
+        cur = best.get(key)
         if cur is None or epoch < cur["epoch"]:
-            best[oid] = {
-                "account": ev.get("account") or "unknown",
+            best[key] = {
+                "account": acct,
                 "instrument": ev.get("instrument") or "unknown",
+                "order_id": oid,
                 "oco_id": ev.get("oco_id") or "",
                 "epoch": epoch,
             }
-    return best
+    return best, stop_type_keys_seen
 
 
 def compute_placement_gaps(order_events, fills, window_s=DEFAULT_WINDOW_S) -> Analysis:
@@ -104,7 +127,7 @@ def compute_placement_gaps(order_events, fills, window_s=DEFAULT_WINDOW_S) -> An
                   order_state, oco_id, nt_time(epoch)}.
     fills:        iterable of dicts {account, instrument, nt_time(epoch)}.
     """
-    stops = _earliest_stop_placement(order_events)
+    stops, stop_type_keys_seen = _earliest_stop_placement(order_events)
 
     fills_by_key = defaultdict(list)
     for fx in fills:
@@ -116,9 +139,13 @@ def compute_placement_gaps(order_events, fills, window_s=DEFAULT_WINDOW_S) -> An
     for key in fills_by_key:
         fills_by_key[key].sort()
 
-    out = Analysis()
-    for oid in sorted(stops):  # deterministic order
-        s = stops[oid]
+    out = Analysis(
+        stop_orders_seen=len(stop_type_keys_seen),
+        stops_in_placement_state=len(stops),
+    )
+    for stop_key in sorted(stops):  # (account, order_id) — deterministic order
+        s = stops[stop_key]
+        oid = s["order_id"]
         key = (s["account"], s["instrument"])
         submit = s["epoch"]
         candidates = fills_by_key.get(key, [])
@@ -186,7 +213,16 @@ def render_report(analysis: Analysis) -> str:
     lines.append("=== NT bracket-stop PLACEMENT latency (entry fill → stop submit) ===")
     summary = summarize_by_instrument(analysis.gaps)
     if not summary:
-        lines.append("(no matched stop placements — no OrderUpdate stop legs joined to an entry fill yet)")
+        if analysis.stop_orders_seen > 0 and analysis.stops_in_placement_state == 0:
+            # A real problem, NOT "no data": stop-type orders exist but none reached
+            # a placement state (Submitted/Accepted/Working). Surface it distinctly so
+            # a broken capture can't hide behind the empty-result message.
+            lines.append(
+                f"⚠ {analysis.stop_orders_seen} stop-type order(s) present but NONE reached a "
+                f"placement state {PLACEMENT_STATES} — check the NT order state machine / capture."
+            )
+        else:
+            lines.append("(no matched stop placements — no OrderUpdate stop legs joined to an entry fill yet)")
     else:
         lines.append(f"{'instrument':<16} {'n':>4} {'p50_ms':>10} {'p90_ms':>10} {'max_ms':>10}")
         for instr in sorted(summary):
@@ -200,9 +236,11 @@ def render_report(analysis: Analysis) -> str:
     return "\n".join(lines)
 
 
-def _fetch_from_db(dsn, since, account, window_s):
-    import psycopg2  # imported lazily so the module (and its unit tests) load without a DB
-
+def _build_queries(since, account, window_s):
+    """Pure SQL/arg builder (no DB). Returns (stop_sql, stop_args, fill_sql,
+    fill_args). Extracted so a unit test can assert placeholder/arg alignment
+    without a live DB — a %s/arg mismatch here would crash or mis-query at run
+    time, exactly the silent-capture class the analyzer exists to avoid."""
     stop_where = ["order_type = ANY(%s)", "order_state = ANY(%s)"]
     stop_args = [list(STOP_ORDER_TYPES), list(PLACEMENT_STATES)]
     fill_where = []
@@ -229,6 +267,13 @@ def _fetch_from_db(dsn, since, account, window_s):
         "SELECT account, instrument, EXTRACT(EPOCH FROM nt_time) FROM nt_executions"
         + (" WHERE " + " AND ".join(fill_where) if fill_where else "")
     )
+    return stop_sql, stop_args, fill_sql, fill_args
+
+
+def _fetch_from_db(dsn, since, account, window_s):
+    import psycopg2  # imported lazily so the module (and its unit tests) load without a DB
+
+    stop_sql, stop_args, fill_sql, fill_args = _build_queries(since, account, window_s)
 
     with psycopg2.connect(dsn) as conn:
         with conn.cursor() as cur:

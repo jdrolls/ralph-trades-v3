@@ -70,15 +70,18 @@ SNAPSHOT_REQUIRED_FIELDS = ("account", "cash_value", "net_liquidation", "observe
 
 # /order_update — issue #752 (AC-5 follow-up to #654/#661). Persists NT
 # OrderUpdate state transitions so the entry-fill → bracket-stop PLACEMENT gap
-# is measured directly. UNIQUE (order_id, order_state) keeps the EARLIEST
-# timestamp of each transition; the exporter already dedups client-side, so the
-# ON CONFLICT DO NOTHING is belt-and-suspenders for addon re-sends.
+# is measured directly. UNIQUE (account, order_id, order_state, nt_time) dedups
+# exact retries without dropping a recycled OrderId's event on a later session
+# (a bare OrderId is not durably unique across daily NT restarts — same reason
+# /fills composites execution_id). The exporter also dedups client-side per
+# (order_id, order_state) within a session, so this ON CONFLICT DO NOTHING only
+# ever fires on a genuine network retry of the identical event.
 ORDER_INSERT_SQL = """
 INSERT INTO nt_order_events
     (order_id, account, instrument, order_name, order_type, order_action,
      order_state, oco_id, quantity, limit_price, stop_price, nt_time, raw_json)
 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-ON CONFLICT (order_id, order_state) DO NOTHING
+ON CONFLICT (account, order_id, order_state, nt_time) DO NOTHING
 RETURNING id
 """
 

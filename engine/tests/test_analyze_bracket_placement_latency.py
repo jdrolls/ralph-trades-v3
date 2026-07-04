@@ -61,16 +61,72 @@ def test_earliest_placement_state_wins():
     assert res.gaps[0].gap_s == pytest.approx(0.5)  # from Submitted, not Accepted
 
 
-def test_non_stop_and_non_placement_states_ignored():
+def test_non_stop_order_type_ignored():
+    # A Market entry (Filled) and a TP Limit leg are NOT protective stops — the
+    # order_type filter must exclude both so only the StopMarket leg is measured.
     events = [
-        _order("entry1", "Filled", 1000.0, otype="Market"),   # entry, not a stop
-        _order("stop1", "Working", 1000.6),                    # Working != placement state
-        _order("stop1", "Submitted", 1000.5),                  # the real placement
+        _order("entry1", "Filled", 1000.0, otype="Market"),   # entry
+        _order("tp1", "Submitted", 1000.4, otype="Limit"),    # profit-target leg
+        _order("stop1", "Submitted", 1000.5, otype="StopMarket"),
     ]
     fills = [_fill(1000.0)]
     res = A.compute_placement_gaps(events, fills)
     assert len(res.gaps) == 1
+    assert res.gaps[0].order_id == "stop1"
     assert res.gaps[0].gap_s == pytest.approx(0.5)
+    assert res.stop_orders_seen == 1  # only the StopMarket counts as a stop leg
+
+
+def test_working_is_a_placement_state():
+    # A local NT stop may reach Working without a distinct Submitted/Accepted in
+    # the event stream — Working must still count as placement (else silent no-op).
+    events = [_order("stop1", "Working", 1000.5)]
+    fills = [_fill(1000.0)]
+    res = A.compute_placement_gaps(events, fills)
+    assert len(res.gaps) == 1
+    assert res.gaps[0].gap_s == pytest.approx(0.5)
+
+
+def test_earliest_across_placement_states_wins_non_coincidentally():
+    # Working fires EARLIER than Submitted here — if the earliest-of logic were
+    # wrong (e.g. only honored Submitted) the gap would be 0.5 not 0.3. The
+    # ordering is deliberately anti-coincidental.
+    events = [
+        _order("stop1", "Submitted", 1000.5),
+        _order("stop1", "Working", 1000.3),
+    ]
+    fills = [_fill(1000.0)]
+    res = A.compute_placement_gaps(events, fills)
+    assert res.gaps[0].gap_s == pytest.approx(0.3)
+
+
+def test_stop_present_but_no_placement_state_is_a_diagnostic_not_silent():
+    # Stop-type order exists but only ever in Cancelled — NOT a placement state.
+    # Must not silently vanish: no gap, but the diagnostic counters flag it.
+    events = [_order("stop1", "Cancelled", 1000.5)]
+    fills = [_fill(1000.0)]
+    res = A.compute_placement_gaps(events, fills)
+    assert res.gaps == []
+    assert res.coverage_gaps == []
+    assert res.stop_orders_seen == 1
+    assert res.stops_in_placement_state == 0
+    out = A.render_report(res)
+    assert "NONE reached a placement state" in out
+
+
+def test_recycled_order_id_on_different_account_does_not_collide():
+    # Same order_id "12345" on two accounts — keyed on (account, order_id), both
+    # measured independently (a bare-order_id key would collapse them to one).
+    events = [
+        _order("12345", "Submitted", 1000.5, account="ACC1"),
+        _order("12345", "Submitted", 2000.7, account="ACC2"),
+    ]
+    fills = [_fill(1000.0, account="ACC1"), _fill(2000.0, account="ACC2")]
+    res = A.compute_placement_gaps(events, fills)
+    assert len(res.gaps) == 2
+    gaps_by_acct = {g.account: g.gap_s for g in res.gaps}
+    assert gaps_by_acct["ACC1"] == pytest.approx(0.5)
+    assert gaps_by_acct["ACC2"] == pytest.approx(0.7)
 
 
 def test_latest_preceding_fill_is_chosen():
@@ -165,6 +221,39 @@ def test_render_report_empty_is_explicit_not_silent():
     res = A.compute_placement_gaps([], [])
     out = A.render_report(res)
     assert "no matched stop placements" in out
+
+
+# ── DB query builder (placeholder/arg alignment — the untested real-consumer path) ──
+
+def _placeholder_count(sql):
+    return sql.count("%s")
+
+
+def test_build_queries_no_filters_placeholder_alignment():
+    stop_sql, stop_args, fill_sql, fill_args = A._build_queries(None, None, 120.0)
+    # stop query always binds ANY(order_types), ANY(states) → exactly 2 placeholders.
+    assert _placeholder_count(stop_sql) == len(stop_args) == 2
+    assert stop_args[0] == list(A.STOP_ORDER_TYPES)
+    assert stop_args[1] == list(A.PLACEMENT_STATES)
+    # no since/account → fill query has no WHERE, no placeholders/args.
+    assert _placeholder_count(fill_sql) == len(fill_args) == 0
+    assert "WHERE" not in fill_sql
+
+
+def test_build_queries_since_and_account_alignment():
+    stop_sql, stop_args, fill_sql, fill_args = A._build_queries("2026-07-03", "ACC1", 90.0)
+    # stop: ANY, ANY, since, account = 4 placeholders / 4 args.
+    assert _placeholder_count(stop_sql) == len(stop_args) == 4
+    # fill: since interval uses TWO %s (%s::timestamptz - (%s||' seconds')) + account = 3.
+    assert _placeholder_count(fill_sql) == len(fill_args) == 3
+    assert fill_args == ["2026-07-03", "90.0", "ACC1"]
+    assert "nt_order_events" in stop_sql and "nt_executions" in fill_sql
+
+
+def test_build_queries_since_only_alignment():
+    stop_sql, stop_args, fill_sql, fill_args = A._build_queries("2026-07-03", None, 120.0)
+    assert _placeholder_count(stop_sql) == len(stop_args) == 3
+    assert _placeholder_count(fill_sql) == len(fill_args) == 2
 
 
 if __name__ == "__main__":
