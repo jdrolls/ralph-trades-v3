@@ -17,6 +17,10 @@
 //     buffers latest values per account, POSTs an /account_snapshot every
 //     60s. Drives prop_farm_accounts.current_balance from broker truth
 //     (issue #201) instead of sim-master P&L (gotcha #83).
+//   - Subscribes to Account.OrderUpdate (issue #752) and POSTs each order-state
+//     transition (submit/accept of the bracket stop/TP legs) to /order_update,
+//     deduped per (order_id, state). Read-only — never mutates an order. Lets the
+//     entry-fill → stop-placement gap be measured directly (AC-5 follow-up to #654).
 //   - CSV audit trail: Documents\NinjaTrader 8\outputs\RalphFills-YYYYMMDD.csv
 //   - Auto-exports an NT Grid CSV at session close (16:05 ET) to
 //     %USERPROFILE%\Documents\backtests\ (Syncthing-watched) for post-market audit.
@@ -49,7 +53,7 @@ namespace NinjaTrader.NinjaScript.AddOns
         // ── Configuration ──────────────────────────────────────────────────────
         // Bump ADDON_VERSION on every recompile so the deploy step can visually
         // confirm the new DLL loaded (look for the version string in NT Output).
-        private const string ADDON_VERSION   = "v2026-05-16-issue253-258";
+        private const string ADDON_VERSION   = "v2026-07-03-issue752-orderupdate";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from dora .env
         private const string AUTH_TOKEN      = "ba73e9204e28040cae9de0903aa8fdd55760c6e6cabb99e9f8c7a45ced8f10a1";
         private const string WEBHOOK_PRIMARY = "http://dora:8900/fills";
@@ -57,6 +61,11 @@ namespace NinjaTrader.NinjaScript.AddOns
         // Account snapshot endpoints (issue #201) — same Bearer auth as /fills.
         private const string SNAPSHOT_PRIMARY  = "http://dora:8900/account_snapshot";
         private const string SNAPSHOT_FALLBACK = "http://100.82.174.29:8900/account_snapshot";
+        // Order-event endpoints (issue #752) — captures OrderUpdate state
+        // transitions (submit/accept of the bracket stop/TP legs) so the
+        // entry-fill → stop-placement gap is measured directly. Same Bearer auth.
+        private const string ORDER_PRIMARY   = "http://dora:8900/order_update";
+        private const string ORDER_FALLBACK  = "http://100.82.174.29:8900/order_update";
         // ───────────────────────────────────────────────────────────────────────
 
         // Session-end grid export at 16:05 ET
@@ -119,6 +128,17 @@ namespace NinjaTrader.NinjaScript.AddOns
         private readonly object _snapshotLock = new object();
         private Timer _snapshotTimer;
 
+        // Order-event de-dup (issue #752). Account.OrderUpdate fires on every
+        // order-state change AND on price/qty modifications (e.g. a trailing
+        // stop re-emits "Working" on each move). We only care about the FIRST
+        // time each (order_id, order_state) is seen — the placement analyzer
+        // wants the earliest Submitted/Accepted per leg — so a HashSet on
+        // "orderId|state" collapses the modification churn to one POST per
+        // transition. The set is per-addon-lifecycle (NT restarts daily) and
+        // bounded by orders × states, so it never grows unbounded in practice.
+        private readonly HashSet<string> _orderEventSeen = new HashSet<string>();
+        private readonly object _orderSeenLock = new object();
+
         // ── AddOn lifecycle ────────────────────────────────────────────────────
 
         protected override void OnStateChange()
@@ -180,6 +200,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                     {
                         acct.ExecutionUpdate    -= OnAccountExecution;
                         acct.AccountItemUpdate  -= OnAccountItemUpdate;
+                        acct.OrderUpdate        -= OnAccountOrder;   // issue #752
                     }
                     _subscribed.Clear();
                 }
@@ -209,6 +230,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 {
                     acct.ExecutionUpdate   += OnAccountExecution;
                     acct.AccountItemUpdate += OnAccountItemUpdate;  // issue #201
+                    acct.OrderUpdate       += OnAccountOrder;       // issue #752
                     Log($"Subscribed account={acct.Name}");
                 }
             }
@@ -285,6 +307,72 @@ namespace NinjaTrader.NinjaScript.AddOns
 
             long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             Task.Run(async () => await PostFillAsync(payload, account, instrument, startMs).ConfigureAwait(false));
+        }
+
+        // ── Order-update handler (issue #752) ─────────────────────────────────
+        // Captures every order-state transition so the entry-fill → bracket-stop
+        // PLACEMENT gap can be measured directly (AC-5 follow-up to #654/#661).
+        // Read-only: it never mutates or cancels an order. Fire-and-forget POST,
+        // exactly like OnAccountExecution — NEVER block or throw on the NT event
+        // thread (an exception here would break NT's order-event dispatch).
+        private void OnAccountOrder(object sender, OrderEventArgs e)
+        {
+            try
+            {
+                Order ord = e.Order;
+                if (ord == null) return;
+
+                string orderState = e.OrderState.ToString();
+                string orderId    = ord.OrderId ?? e.OrderId ?? "";
+                if (string.IsNullOrEmpty(orderId)) return;
+
+                // De-dup per (order_id, state): a trailing stop re-emits "Working"
+                // on every price move — we only want the first sighting of each
+                // transition (earliest Submitted/Accepted drives placement latency).
+                string seenKey = orderId + "|" + orderState;
+                lock (_orderSeenLock)
+                {
+                    if (!_orderEventSeen.Add(seenKey))
+                        return;
+                }
+
+                string account    = ord.Account?.Name ?? "unknown";
+                string instrument = ord.Instrument?.FullName ?? "unknown";
+                string orderName  = ord.Name ?? "";
+                string orderType  = ord.OrderType.ToString();     // Market / Limit / StopMarket / StopLimit / ...
+                string orderAction= ord.OrderAction.ToString();   // Buy / Sell / BuyToCover / SellShort
+                string ocoId      = ord.Oco ?? "";
+                // e.Time is the state-transition instant; force UTC regardless of
+                // NT's DateTimeKind (mirrors the fill handler's timestamp).
+                string timestamp  = DateTime.SpecifyKind(e.Time, DateTimeKind.Utc).ToString("o");
+
+                Log($"ORDER account={account} instrument={instrument} name={orderName} type={orderType} " +
+                    $"action={orderAction} state={orderState} oco={ocoId} order_id={orderId}");
+
+                var payload = JsonConvert.SerializeObject(new Dictionary<string, object>
+                {
+                    ["order_id"]     = orderId,
+                    ["account"]      = account,
+                    ["instrument"]   = instrument,
+                    ["order_name"]   = orderName,
+                    ["order_type"]   = orderType,
+                    ["order_action"] = orderAction,
+                    ["order_state"]  = orderState,
+                    ["oco_id"]       = ocoId,
+                    ["quantity"]     = e.Quantity,
+                    ["limit_price"]  = e.LimitPrice,
+                    ["stop_price"]   = e.StopPrice,
+                    ["timestamp"]    = timestamp,
+                });
+
+                long startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                Task.Run(async () => await PostOrderEventAsync(payload, account, orderId, startMs).ConfigureAwait(false));
+            }
+            catch (Exception ex)
+            {
+                // Never let an order-capture error propagate onto NT's event thread.
+                Log($"ORDER_HANDLER_FAILED err={ex.Message}");
+            }
         }
 
         // ── Account-item update handler (issue #201) ──────────────────────────
@@ -474,6 +562,38 @@ namespace NinjaTrader.NinjaScript.AddOns
             catch (Exception ex)
             {
                 Log($"POST_FAILED account={account} instrument={instrument} err={ex.Message} — fill is in CSV only");
+            }
+        }
+
+        // ── Order-event POST (issue #752, runs on threadpool) ─────────────────
+
+        private async Task PostOrderEventAsync(string json, string account, string orderId, long startMs)
+        {
+            string url = ORDER_PRIMARY;
+            try
+            {
+                var content  = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
+                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                Log($"ORDER_POSTED account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
+                return;
+            }
+            catch (Exception ex)
+            {
+                Log($"ORDER_POST_RETRY account={account} order_id={orderId} primary_err={ex.Message} trying fallback");
+            }
+
+            url = ORDER_FALLBACK;
+            try
+            {
+                var content  = new StringContent(json, Encoding.UTF8, "application/json");
+                var response = await _http.PostAsync(url, content).ConfigureAwait(false);
+                long ms      = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - startMs;
+                Log($"ORDER_POSTED(fallback) account={account} order_id={orderId} status={(int)response.StatusCode} latency={ms}ms url={url}");
+            }
+            catch (Exception ex)
+            {
+                Log($"ORDER_POST_FAILED account={account} order_id={orderId} err={ex.Message} — order event dropped");
             }
         }
 
