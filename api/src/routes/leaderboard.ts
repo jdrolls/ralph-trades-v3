@@ -57,6 +57,30 @@ const FUNDED_RANKING_MODE =
     ? 'legacy'
     : 'firm_table';
 
+// Issue #866 — Apex-native category best-winner honest ranking (read-side sibling
+// of #862's funded-picker honest floor).
+//
+// The apex branch of /api/categories/firm reads directly from `winners` (Apex is
+// the native discovery target; winner_firm_scores has zero apex rows by design).
+// Historically it surfaced best_winner_id/best_winner_name via ARRAY_AGG ordered
+// by `apex_potential_score DESC` — the stored, look-ahead INFLATED discovery
+// score — so the "best winner" surfaced per category could be a net-losing
+// look-ahead loser (causal fresh_profit_factor < 1.0).
+//
+// This flag ranks the per-category best winner by the honest causal `fresh_score`
+// (fresh_pf < 1.0 ⟺ net_profit < 0 ⟹ fresh_score = 0, so net-losers sink last),
+// with `apex_potential_score` as the tiebreak and NULLS LAST — mirroring #862.
+// Category ORDERING and membership stay on MAX(apex_potential_score): Apex is the
+// native discovery target, so which categories appear (and in what order) is
+// intentionally unchanged; only the representative winner picked WITHIN a category
+// becomes honest.
+//   fresh (default) → best-winner ranked by fresh_score DESC, apex tiebreak
+//   legacy          → prior apex_potential_score-only ranking (byte-identical rollback)
+const APEX_CATEGORY_RANKING =
+  (process.env.RALPH_APEX_CATEGORY_RANKING ?? 'fresh') === 'legacy'
+    ? 'legacy'
+    : 'fresh';
+
 router.get('/api/leaderboard', async (c) => {
   const limit = parseInt(c.req.query('limit') || '25');
   const offset = parseInt(c.req.query('offset') || '0');
@@ -572,6 +596,27 @@ router.get('/api/categories/firm/:firm', async (c) => {
     const apexSortExpr = apexSortExprMap[sort] || apexSortExprMap['score'];
     const apexSortOrder = order === 'asc' ? sql`ASC` : sql`DESC`;
 
+    // Issue #866 — how the representative "best winner" is picked WITHIN each
+    // category.
+    //  fresh (default): honest 3-tier rank that mirrors #862's floor —
+    //    (1) demote known net-losers (causal fresh_profit_factor < 1.0) to a LAST
+    //        tier via a CASE, so a net-loser only surfaces when the whole category
+    //        is net-losers (the display analog of #862 EXCLUDING them);
+    //    (2) within a tier, rank by honest fresh_score DESC NULLS LAST — so
+    //        positive-scored > unscored(NULL) > known-losers;
+    //    (3) apex_potential_score DESC as tiebreak.
+    //  legacy: prior apex-only order (rollback).
+    // Both fragments end in `w.id DESC` so every ARRAY_AGG below (name/id/fresh_*)
+    // resolves an exact tie to the SAME physical row — deterministic coherence.
+    // best_score stays MAX(apex) (a category-level aggregate, see below), so this
+    // ordering never affects the category's displayed score, only which winner is
+    // surfaced. In legacy mode the winner pick reduces to apex_potential_score DESC
+    // (the pre-#866 order) plus the deterministic id tiebreak.
+    const bestWinnerOrder =
+      APEX_CATEGORY_RANKING === 'fresh'
+        ? sql`(CASE WHEN w.fresh_profit_factor < 1.0 THEN 1 ELSE 0 END) ASC, w.fresh_score DESC NULLS LAST, ${apexScoreCol} DESC NULLS LAST, w.id DESC`
+        : sql`${apexScoreCol} DESC NULLS LAST, w.id DESC`;
+
     try {
       const categories = await sql`
         SELECT
@@ -579,13 +624,20 @@ router.get('/api/categories/firm/:firm', async (c) => {
           w.instrument_id,
           r.base_timeframe as timeframe,
           COUNT(*) as variant_count,
+          -- best_score is the CATEGORY-level peak apex score (a MAX aggregate,
+          -- always > 0 per the HAVING). Unchanged from pre-#866 and independent of
+          -- which winner is surfaced, so it can never render NULL/nonpositive; the
+          -- surfaced winner's own honest quality is exposed via best_winner_fresh_*.
           MAX(${apexScoreCol}) as best_score,
           AVG(${apexScoreCol}) as avg_score,
           AVG(${apexPassRateCol}) as avg_pass_rate,
           MAX(${apexPassRateCol}) as best_pass_rate,
           AVG(${apexDaysCol}) as avg_days,
-          (ARRAY_AGG(w.name ORDER BY ${apexScoreCol} DESC NULLS LAST))[1] as best_winner_name,
-          (ARRAY_AGG(w.id ORDER BY ${apexScoreCol} DESC NULLS LAST))[1]::text as best_winner_id,
+          (ARRAY_AGG(w.name ORDER BY ${bestWinnerOrder}))[1] as best_winner_name,
+          (ARRAY_AGG(w.id ORDER BY ${bestWinnerOrder}))[1]::text as best_winner_id,
+          -- honest causal metrics of the SURFACED best winner (null when unscored)
+          (ARRAY_AGG(w.fresh_score ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_score,
+          (ARRAY_AGG(w.fresh_profit_factor ORDER BY ${bestWinnerOrder}))[1] as best_winner_fresh_pf,
           MAX(w.fresh_score_at) as last_scored,
           MAX(w.fresh_data_end) as fresh_data_end,
           COUNT(*) as compatible_count

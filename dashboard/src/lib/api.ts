@@ -333,6 +333,11 @@ export interface Category {
   best_session?: string | null;
   session_verdict_kind?: string | null;
   gates?: CandidateGates;
+  // #866: honest causal metrics of the SURFACED best winner (Apex-native category
+  // view only). Emitted by /api/categories/firm/apex; the surfaced best winner is
+  // ranked by fresh_score (apex tiebreak), so these describe that same winner.
+  best_winner_fresh_score?: number | null;
+  best_winner_fresh_pf?: number | null;
 }
 
 export interface CategoryVariant {
