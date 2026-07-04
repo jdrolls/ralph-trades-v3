@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  com.ralph.nt-grid-rsync-to-dora — Mac launchd job that bridges NinjaTrader Grid CSVs
+  from the Mac (Syncthing endpoint) to ralph-live, where the post-market audit reads
+  them. See scripts/ship_nt_csv_to_ralph_live.sh and docs/NT_CSV_BRIDGE.md (issue #824).
+
+  This is the VERSION-CONTROLLED source of truth for the launchd job. The prior live
+  plist embedded an inline rsync to the STALE dora:/home/administrator/... path (broke
+  at the dora-split; ralph-live user is `ubuntu`) and logged rc=0 on failure to /tmp —
+  it rotted silently for weeks. This version delegates to the fail-loud script instead
+  of an inline command, so the logic is tracked and alerts on failure.
+
+  DEPLOY (on the Mac, after `git pull` of the merged main):
+    cp scripts/launchd/com.ralph.nt-grid-rsync-to-dora.plist ~/Library/LaunchAgents/
+    launchctl unload ~/Library/LaunchAgents/com.ralph.nt-grid-rsync-to-dora.plist 2>/dev/null || true
+    launchctl load   ~/Library/LaunchAgents/com.ralph.nt-grid-rsync-to-dora.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ralph.nt-grid-rsync-to-dora</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>-lc</string>
+        <string>/Users/jdrolls/live/ralph-trades-v3/scripts/ship_nt_csv_to_ralph_live.sh</string>
+    </array>
+    <!-- Daily 14:30 MT: after Syncthing delivers the 14:05 CSV to the Mac, before the
+         ~16:00 MT (22:00 UTC) orchestrator recheck (run_nt_csv_recheck.sh). -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>14</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/Users/jdrolls/Library/Logs/ralph-nt-grid-rsync.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/jdrolls/Library/Logs/ralph-nt-grid-rsync.err.log</string>
+</dict>
+</plist>

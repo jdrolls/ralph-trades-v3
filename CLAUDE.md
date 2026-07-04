@@ -143,6 +143,8 @@ ssh nt-windows "Get-ChildItem 'C:\backtests' | Sort LastWriteTime -Descending | 
 #   CopyDailyNTGridCsv  → daily 15:15 CT, copies grid CSVs into Syncthing-watched folder
 ```
 
+**NT Grid CSV bridge (Mac → ralph-live).** The audit's NT CSV cross-reference (`post_market_audit.py` → `find_nt_csv_for_date`) reads `~/live/ninjatrader/backtests/` on the host it runs on — **ralph-live** since the dora-split — but Syncthing delivers the Grid CSVs to the **Mac** only. A Mac launchd job (`com.ralph.nt-grid-rsync-to-dora`, daily 14:30 MT) runs `scripts/ship_nt_csv_to_ralph_live.sh` to rsync them onward, else the CSV layer skips daily and auto-files an "[Audit Degraded] NT CSV cross-reference skipped" issue. Full topology + deploy: [docs/NT_CSV_BRIDGE.md](docs/NT_CSV_BRIDGE.md) (issue #824).
+
 Authorized keys live in `C:\ProgramData\ssh\administrators_authorized_keys` (Windows OpenSSH treats Administrators-group accounts specially — keys in `%USERPROFILE%\.ssh\authorized_keys` are silently ignored for admins). Provisioning details + the GitHub-sideload workaround for DISM-stuck hosts are documented in gotcha #89.
 
 ## Critical Gotchas (Inline)
