@@ -111,7 +111,26 @@ def test_stop_present_but_no_placement_state_is_a_diagnostic_not_silent():
     assert res.stop_orders_seen == 1
     assert res.stops_in_placement_state == 0
     out = A.render_report(res)
-    assert "NONE reached a placement state" in out
+    assert "0 of 1 reached a placement state" in out
+    assert "never reached a placement state" in out
+
+
+def test_partial_mix_surfaces_unplaced_legs():
+    # One stop placed (produces a gap) + one stop-type order that never reaches a
+    # placement state. The un-placed leg must NOT be silently omitted just because
+    # the summary is non-empty — the footer shows "1 of 2" and warns.
+    events = [
+        _order("stop_ok", "Submitted", 1000.5),
+        _order("stop_bad", "Cancelled", 1000.5),  # stop-type, never placed
+    ]
+    fills = [_fill(1000.0)]
+    res = A.compute_placement_gaps(events, fills)
+    assert len(res.gaps) == 1
+    assert res.stop_orders_seen == 2
+    assert res.stops_in_placement_state == 1
+    out = A.render_report(res)
+    assert "1 of 2 reached a placement state" in out
+    assert "never reached a placement state" in out
 
 
 def test_recycled_order_id_on_different_account_does_not_collide():

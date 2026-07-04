@@ -63,6 +63,27 @@ CREATE TABLE IF NOT EXISTS nt_order_events (
     CONSTRAINT nt_order_events_uniq UNIQUE (account, order_id, order_state, nt_time)
 );
 
+-- Idempotent constraint reconciliation. CREATE TABLE IF NOT EXISTS defines the
+-- correct UNIQUE for a FRESH install but cannot alter an EXISTING table's key —
+-- so if an earlier draft of this migration had already created the table with
+-- UNIQUE (order_id, order_state), a re-apply would COMMIT with only NOTICEs
+-- (false success) while the wrong key survived, and server.py's
+-- ON CONFLICT (account, order_id, order_state, nt_time) would then 500 on every
+-- POST. Drop any superseded key and ensure the intended one exists, so applying
+-- fresh, re-applying, or applying over the draft all converge.
+ALTER TABLE nt_order_events DROP CONSTRAINT IF EXISTS nt_order_events_order_state_uniq;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'nt_order_events'::regclass
+          AND conname = 'nt_order_events_uniq'
+    ) THEN
+        ALTER TABLE nt_order_events
+            ADD CONSTRAINT nt_order_events_uniq UNIQUE (account, order_id, order_state, nt_time);
+    END IF;
+END $$;
+
 -- Placement-gap join: stop legs by (account, instrument) ordered by time, matched
 -- to the preceding entry fill in nt_executions on the same (account, instrument).
 CREATE INDEX IF NOT EXISTS idx_nt_order_events_acct_instr_time

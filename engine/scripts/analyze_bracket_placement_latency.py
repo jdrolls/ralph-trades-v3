@@ -213,21 +213,27 @@ def render_report(analysis: Analysis) -> str:
     lines.append("=== NT bracket-stop PLACEMENT latency (entry fill → stop submit) ===")
     summary = summarize_by_instrument(analysis.gaps)
     if not summary:
-        if analysis.stop_orders_seen > 0 and analysis.stops_in_placement_state == 0:
-            # A real problem, NOT "no data": stop-type orders exist but none reached
-            # a placement state (Submitted/Accepted/Working). Surface it distinctly so
-            # a broken capture can't hide behind the empty-result message.
-            lines.append(
-                f"⚠ {analysis.stop_orders_seen} stop-type order(s) present but NONE reached a "
-                f"placement state {PLACEMENT_STATES} — check the NT order state machine / capture."
-            )
-        else:
-            lines.append("(no matched stop placements — no OrderUpdate stop legs joined to an entry fill yet)")
+        lines.append("(no matched stop placements — no OrderUpdate stop legs joined to an entry fill yet)")
     else:
         lines.append(f"{'instrument':<16} {'n':>4} {'p50_ms':>10} {'p90_ms':>10} {'max_ms':>10}")
         for instr in sorted(summary):
             s = summary[instr]
             lines.append(f"{instr:<16} {s['n']:>4} {s['p50_ms']:>10.1f} {s['p90_ms']:>10.1f} {s['max_ms']:>10.1f}")
+
+    # ALWAYS surface the stop-leg placement coverage (even in a partial mix where
+    # some legs produced gaps): "N of M reached a placement state". This makes the
+    # legs that never reached Submitted/Accepted/Working visible instead of
+    # silently omitted — a capture/state-machine problem can't hide behind a
+    # non-empty summary. Loud when the count is zero.
+    if analysis.stop_orders_seen > 0:
+        placed, seen = analysis.stops_in_placement_state, analysis.stop_orders_seen
+        line = f"stop legs: {placed} of {seen} reached a placement state {PLACEMENT_STATES}"
+        if placed < seen:
+            unplaced = seen - placed
+            line = (f"⚠ {line} — {unplaced} stop order(s) never reached a placement state "
+                    f"(check the NT order state machine / capture)")
+        lines.append("")
+        lines.append(line)
     if analysis.coverage_gaps:
         lines.append("")
         lines.append(f"⚠ COVERAGE GAP — {len(analysis.coverage_gaps)} stop leg(s) not matched to an entry fill:")
