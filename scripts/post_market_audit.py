@@ -389,7 +389,8 @@ def load_live_data(db, target_date):
     positions = db.execute(text("""
         SELECT live_strategy_id, quantity, avg_entry_price, realized_pnl,
                opened_at, closed_at,
-               EXTRACT(EPOCH FROM (closed_at - opened_at)) as duration_secs
+               EXTRACT(EPOCH FROM (closed_at - opened_at)) as duration_secs,
+               COALESCE(entry_suspect, FALSE) AS entry_suspect
         FROM live_positions
         WHERE opened_at >= :start AND opened_at < :end_dt
         ORDER BY live_strategy_id, opened_at
@@ -966,6 +967,21 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
         if not _strategy_had_risk_gate(strategy, log_info) or (
             count_unmatched_bt_entries(bt_entries, live_trades, timing_tolerance_secs) == 0
         ):
+            # #571 Ask #3a — a would-be A_MATCH whose fill is entry_suspect is a
+            # stale-fill phantom (correct entry signal, frozen price), NOT a clean
+            # match → B_DATA_SOURCE (its phantom P&L, the 2026-06-10 +$9,724 day /
+            # real follower −$920, is then broken out by build_suspect_pnl_line).
+            # SCOPED to the A_MATCH path ONLY (PR #894 Forge HIGH / Engineer MED): a
+            # co-occurring real executor bug fails this count/direction match and
+            # falls through to the F_ branches below, so it still surfaces as F_BUG
+            # rather than being masked into the acceptable-variance B_DATA_SOURCE
+            # bucket (#700 "surface F_BUG loudly, never silently downgrade" doctrine).
+            n_suspect = sum(1 for t in live_trades if t.get("entry_suspect"))
+            if n_suspect:
+                return "B_DATA_SOURCE", (
+                    f"{n_suspect} entry_suspect stale-fill round-trip(s) — frozen NT "
+                    f"feed (#564/#571); phantom P&L, not a clean match"
+                )
             return "A_MATCH", f"BT={bt_count} Live={live_count} directions match"
 
     # Check F: phantom trades (live with no BT signal)
@@ -1156,6 +1172,17 @@ def classify_strategy_log_based(strategy_id, strategy_type_id, instrument_id, li
 
     if live_count == 0:
         return "D_RISK_GATE", "no trades — max_positions or session gate (no log evidence of bug)"
+
+    # #571 Ask #3a — a would-be LIVE_NO_BT with an entry_suspect fill is a
+    # stale-fill phantom → B_DATA_SOURCE. SCOPED to the LIVE_NO_BT path (below the
+    # G_DATA_QUALITY / D_RISK_GATE returns above) so an emergency-disabled or
+    # data-quality strategy isn't masked into acceptable-variance (PR #894 review).
+    n_suspect = sum(1 for t in live_trades if t.get("entry_suspect"))
+    if n_suspect:
+        return "B_DATA_SOURCE", (
+            f"{n_suspect} entry_suspect stale-fill round-trip(s) — frozen NT feed "
+            f"(#564/#571); phantom P&L, not LIVE_NO_BT"
+        )
 
     # Strategy had trades — summarize but note no BT comparison available
     avg_dur = sum(t["duration_secs"] for t in live_trades) / live_count if live_count else 0
@@ -3117,6 +3144,32 @@ def send_daily_signal_parity_summary(
     )
 
 
+def build_suspect_pnl_line(pos_map) -> str | None:
+    """#571 Ask #3b — separate stale-fill phantom P&L from legit P&L.
+
+    A frozen-NT-feed round-trip (flagged by the #564/#570 detector via
+    ``live_positions.entry_suspect``) books phantom profit — the 2026-06-10 GC
+    incident reported +$9,724 while the real Apex follower LOST ~$920. Reporting
+    the day's ``Total live P&L`` unqualified launders that phantom as profit.
+
+    Returns a one-line breakout separating suspect P&L (to EXCLUDE) from the
+    clean remainder, or ``None`` when no position this run is entry_suspect
+    (so the byte-output of a clean day is unchanged). Pure over ``pos_map``
+    (``{sid: [trade_dict, ...]}``) for direct unit testing.
+    """
+    suspect = [t for v in pos_map.values() for t in v if t.get("entry_suspect")]
+    if not suspect:
+        return None
+    suspect_pnl = sum(t["pnl"] for t in suspect)
+    total_pnl = sum(t["pnl"] for v in pos_map.values() for t in v)
+    clean_pnl = total_pnl - suspect_pnl
+    return (
+        f"⚠️  Suspect-fill P&L (entry_suspect, stale NT feed #564/#571): "
+        f"${suspect_pnl:,.2f} across {len(suspect)} position(s) — EXCLUDE from "
+        f"legit; clean P&L ${clean_pnl:,.2f}"
+    )
+
+
 def build_daily_signal_parity_summary_line(parity_records: list[dict]) -> str | None:
     """Pure-function variant of the daily summary line — returns the
     `🎯 Signal parity: ...` string for non-bench-only runs, or None for
@@ -3330,6 +3383,11 @@ def main() -> int:
             "opened_at": p[4],
             "closed_at": p[5],
             "duration_secs": float(p[6]) if p[6] else 0,
+            # #571 Ask #3: stale-fill phantom join key (live_positions.entry_suspect,
+            # set by the #564/#570 observe-only round-trip detector). p[7] is appended
+            # LAST in load_live_data's SELECT so positional consumers (cross_check_nt
+            # reads p[0..6]) are unaffected.
+            "entry_suspect": bool(p[7]),
         })
 
     # Build rejection map
@@ -3353,6 +3411,9 @@ def main() -> int:
     print(f"  Strategies with trades: {len([s for s in strats if pos_map.get(s[0])])}")
     print(f"  Total live trades: {sum(len(v) for v in pos_map.values())}")
     print(f"  Total live P&L: ${sum(t['pnl'] for v in pos_map.values() for t in v):,.2f}")
+    _suspect_line = build_suspect_pnl_line(pos_map)
+    if _suspect_line:
+        print(f"  {_suspect_line}")
     print(f"  Signal dedup skips: {log_info.get('signal_bar_dedup_skip', 0)}")
     print(f"  IBKR stale bar events: {log_info.get('ibkr_stale_bars_detected', 0)}")
     print(f"  Session flattens: {log_info.get('session_close_flattening', 0)}")
@@ -3770,6 +3831,19 @@ def main() -> int:
         recs.append(f"SYSTEM: Strategy {item['id']} produced phantom trades — check executor state machine")
     for item in categories.get("F_BUG_DIRECTION_MISMATCH", []):
         recs.append(f"DATA: Strategy {item['id']} has mid-session direction divergence — check IBKR vs NT data for this instrument")
+
+    # #571 Ask #3 — surface entry_suspect stale-fill positions as an operator rec.
+    # Their classification (B_DATA_SOURCE) folds into acceptable_variance (PASS), so
+    # without this a phantom day is a silent pass; the rec + the SESSION SUMMARY
+    # suspect-P&L breakout make it operator-visible (PR #894 Forge HIGH).
+    _suspect_positions = [(sid, t) for sid, v in pos_map.items() for t in v if t.get("entry_suspect")]
+    if _suspect_positions:
+        _susp_sids = sorted({sid for sid, _ in _suspect_positions})
+        recs.append(
+            f"DATA: {len(_suspect_positions)} entry_suspect stale-fill position(s) on "
+            f"strategies {_susp_sids} — phantom P&L (frozen NT feed #564/#571); EXCLUDE "
+            f"from legit, investigate NT data-health (#571 Ask #2)"
+        )
 
     if total_rejections > 5:
         recs.append(f"OPS: {total_rejections} rejections today — check CrossTrade/NinjaTrader account config")
