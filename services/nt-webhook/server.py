@@ -3,7 +3,10 @@ ralph-nt-webhook — receives fill-event POSTs from the RalphFillsExporter
 NinjaScript add-on on the Windows NT VPS and writes raw NT execution rows
 into nt_executions. Also receives /account_snapshot POSTs (issue #201) and
 writes them into nt_account_snapshots so prop-farm balance updates run off
-broker truth, not sim-master P&L (gotcha #83).
+broker truth, not sim-master P&L (gotcha #83). Also receives /order_update
+POSTs (issue #752) — NT OrderUpdate state transitions — and writes them into
+nt_order_events so the entry-fill → bracket-stop placement gap is measured
+directly.
 
 Bind: tailscale IP only (reachable from tailnet peers, not public internet).
 Auth: Bearer token in Authorization header.
@@ -65,6 +68,22 @@ RETURNING id
 
 SNAPSHOT_REQUIRED_FIELDS = ("account", "cash_value", "net_liquidation", "observed_at")
 
+# /order_update — issue #752 (AC-5 follow-up to #654/#661). Persists NT
+# OrderUpdate state transitions so the entry-fill → bracket-stop PLACEMENT gap
+# is measured directly. UNIQUE (order_id, order_state) keeps the EARLIEST
+# timestamp of each transition; the exporter already dedups client-side, so the
+# ON CONFLICT DO NOTHING is belt-and-suspenders for addon re-sends.
+ORDER_INSERT_SQL = """
+INSERT INTO nt_order_events
+    (order_id, account, instrument, order_name, order_type, order_action,
+     order_state, oco_id, quantity, limit_price, stop_price, nt_time, raw_json)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (order_id, order_state) DO NOTHING
+RETURNING id
+"""
+
+ORDER_REQUIRED_FIELDS = ("order_id", "account", "instrument", "order_state", "timestamp")
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ralph-nt-webhook/1.0"
@@ -81,6 +100,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/account_snapshot":
             self._handle_account_snapshot()
+            return
+        if self.path == "/order_update":
+            self._handle_order_update()
             return
         self._send(404, {"error": "not found"})
 
@@ -228,6 +250,81 @@ class Handler(BaseHTTPRequestHandler):
             payload["observed_at"],
         )
         self._send(200, {"status": "stored", "id": inserted_id})
+
+    def _handle_order_update(self):
+        """Issue #752 — accept an NT OrderUpdate state transition and append to
+        nt_order_events. Deduped on (order_id, order_state) so the earliest
+        timestamp of each transition is kept (placement analyzer wants the
+        earliest Submitted/Accepted per leg). Shares the /fills Bearer secret."""
+        if not self._check_auth():
+            return
+        payload, ok = self._read_json_body()
+        if not ok:
+            return
+
+        missing = [f for f in ORDER_REQUIRED_FIELDS if f not in payload]
+        if missing:
+            self._send(400, {"error": f"missing fields: {missing}"})
+            return
+
+        # Numeric casts — quantity is INTEGER, the prices are DOUBLE PRECISION,
+        # all nullable. Reject non-numeric outright so a bad payload fails fast
+        # instead of silently storing garbage (mirrors /account_snapshot).
+        try:
+            quantity    = int(payload["quantity"])       if payload.get("quantity")    is not None else None
+            limit_price = float(payload["limit_price"])  if payload.get("limit_price") is not None else None
+            stop_price  = float(payload["stop_price"])   if payload.get("stop_price")  is not None else None
+        except (TypeError, ValueError) as e:
+            self._send(400, {"error": f"bad numeric field: {e}"})
+            return
+
+        try:
+            with psycopg2.connect(DB_DSN) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        ORDER_INSERT_SQL,
+                        (
+                            payload["order_id"],
+                            payload["account"],
+                            payload["instrument"],
+                            payload.get("order_name"),
+                            payload.get("order_type"),
+                            payload.get("order_action"),
+                            payload["order_state"],
+                            payload.get("oco_id"),
+                            quantity,
+                            limit_price,
+                            stop_price,
+                            payload["timestamp"],
+                            Json(payload),
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+        except Exception:
+            log.exception("order_event_insert_failed")
+            self._send(500, {"error": "order event insert failed"})
+            return
+
+        if row is not None:
+            inserted_id = row[0]
+            log.info(
+                "order_event_stored: id=%d order_id=%s account=%s instrument=%s type=%s state=%s",
+                inserted_id,
+                payload["order_id"],
+                payload["account"],
+                payload["instrument"],
+                payload.get("order_type"),
+                payload["order_state"],
+            )
+            self._send(200, {"status": "stored", "id": inserted_id})
+        else:
+            log.info(
+                "order_event_duplicate: order_id=%s state=%s",
+                payload["order_id"],
+                payload["order_state"],
+            )
+            self._send(200, {"status": "duplicate"})
 
     def _send(self, status, body):
         payload_bytes = json.dumps(body).encode()
