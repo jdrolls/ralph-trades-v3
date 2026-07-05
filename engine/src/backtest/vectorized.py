@@ -42,14 +42,14 @@ HOLIDAY_EARLY_CLOSES: Dict[str, Tuple[int, int]] = {
     "2025-01-20": (13, 0),  # MLK Day Eve (if applicable)
     "2025-05-23": (13, 0),  # Friday before Memorial Day
     "2025-07-03": (13, 0),  # July 3rd
-    "2025-11-26": (13, 0),  # Day before Thanksgiving
+    "2025-11-28": (13, 0),  # Friday after Thanksgiving (half-day; Wed 11-26 is a full session)
     "2025-12-24": (13, 0),  # Christmas Eve
     "2025-12-31": (13, 0),  # New Year's Eve
     # 2026 Early Closes
     "2026-01-19": (13, 0),  # MLK Day Eve
     "2026-05-22": (13, 0),  # Friday before Memorial Day
     "2026-07-02": (13, 0),  # Day before July 4th (observed)
-    "2026-11-25": (13, 0),  # Day before Thanksgiving
+    "2026-11-27": (13, 0),  # Friday after Thanksgiving (half-day; Wed 11-25 is a full session)
     "2026-12-24": (13, 0),  # Christmas Eve
     "2026-12-31": (13, 0),  # New Year's Eve
 }
