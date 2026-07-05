@@ -1230,6 +1230,10 @@ class StrategyExecutor:
         #     meanwhile) is not re-triggered before its cooldown elapses.
         self._feed_wide_dark_since: Optional[float] = None
         self._feed_wide_reconnect_last_at: float = 0.0
+        #   _feed_wide_reconnect_count: forced reconnects fired in the CURRENT episode;
+        #     capped per episode (PR #912 review) so an unmodeled legitimate closure
+        #     can't re-drop the feed once per cooldown across the whole session window.
+        self._feed_wide_reconnect_count: int = 0
 
         # #829: short-TTL cache for the firm-floor breaker's nt_account_snapshots
         # read. Keyed on account_name → (monotonic_fetched_at, snapshot_or_None).
@@ -5046,11 +5050,16 @@ class StrategyExecutor:
             daily 16:55-18:05 ET maintenance halt) legitimately delivers no data, so a
             reconnect there would only thrash IB Gateway. This is the SAME gate every
             sibling feed-health path uses. KNOWN RESIDUAL: cme_globex_open does not
-            model CME holiday EARLY-CLOSES (e.g. 2026-07-03), so a forced reconnect can
-            fire on a holiday afternoon — harmless (data-only feed, cooldown-bounded,
-            only while sessions are active, and no new positions open on stale bars),
-            but noisy. Extending cme_globex_open with an early-close calendar (which
-            would benefit all feed-health paths, not just this one) is the follow-up.
+            model CME holiday EARLY-CLOSES (e.g. 2026-07-03) or unmodeled full-closure
+            weekdays, so a forced reconnect can fire on such a day — but the per-episode
+            cap (below) bounds it to max_per_episode reconnects (default 2), which is
+            harmless (data-only feed, no new positions open on stale bars). Modelling
+            early-closes belongs to the #886/#910 holiday-calendar family, not here.
+          - Per-episode reconnect CAP (max_per_episode): at most N forced reconnects per
+            continuous feed-wide-dark episode. A real transient farm-drop recovers within
+            1-2 reconnects; beyond that more re-drops don't help (upstream outage) — the
+            standing per-instrument alarms + this page cover it. Reset when the feed
+            recovers.
           - EVERY expected-live instrument (enabled non-bench strategy with an ACTIVE
             session) is dark, AND there are >= min_instruments of them. A single dark
             instrument is a per-instrument subscription drop the resubscribe paths own;
@@ -5067,10 +5076,10 @@ class StrategyExecutor:
         from src.config import get_settings
 
         now_et = datetime.now(ET)
-        # Closed market → no data expected. Reset the episode clock so a fresh episode
-        # after re-open starts counting cleanly, and never reconnect while closed.
+        # Closed market → no data expected. Disarm the episode so a fresh one after
+        # re-open counts cleanly, and never reconnect while closed.
         if not cme_globex_open(now_et):
-            self._feed_wide_dark_since = None
+            self._disarm_feed_wide()
             return
 
         settings = get_settings()
@@ -5078,10 +5087,32 @@ class StrategyExecutor:
         reconnect_after = int(getattr(settings, "ralph_feed_wide_reconnect_after_seconds", 180))
         reconnect_cooldown = int(getattr(settings, "ralph_feed_wide_reconnect_cooldown_seconds", 600))
         min_instruments = int(getattr(settings, "ralph_feed_wide_reconnect_min_instruments", 2))
+        # PR #912 review (Forge HIGH): cap forced reconnects per feed-wide-dark
+        # EPISODE. cme_globex_open does not model CME holiday early-closes (e.g.
+        # 2026-07-03) or unmodeled full-closure weekdays, so on such a day sessions
+        # read active while the market is legitimately closed → every in-session
+        # instrument legitimately stale. Without a cap the escalation would re-drop the
+        # IB connection once per cooldown across the whole session window (~17×),
+        # thrashing IB Gateway with a clientId-slot-wedge risk. A real transient
+        # farm-drop recovers within 1-2 full reconnects; if it does not, more re-drops
+        # won't help (upstream outage) — fall through to the existing
+        # _notify_stale_recovery_failing / ibkr_feed_stuck alarms + the page below.
+        # (A calendar gate is deliberately NOT used: is_trading_day is calendar-day
+        # based and would wrongly suppress legitimate Sunday-evening / overnight
+        # sessions that span a non-trading calendar day. The cap bounds the residual
+        # calendar-independently. Modelling early-closes belongs to the #886/#910
+        # holiday-calendar family, not here.)
+        max_per_episode = int(getattr(settings, "ralph_feed_wide_reconnect_max_per_episode", 2))
 
         # Expected-live instruments: enabled non-bench strategies whose trading session
         # is currently active (mirrors _check_dark_instruments' watch-set construction —
-        # GOTCHA #48: the window lives in s.session, not on LiveStrategy directly).
+        # GOTCHA #48: the window lives in s.session, not on LiveStrategy directly). Keyed
+        # on the BASE instrument_id — the feed is seeded via set_instruments() on
+        # {s.instrument_id} (base ids; the discovery/signal instrument), so
+        # get_stale_instruments returns base ids. Using live_instrument_id (the mini/
+        # micro EXECUTION contract for a remapped seat) would make expected.issubset(stale)
+        # permanently False whenever a remapped seat is enabled → escalation disarmed
+        # portfolio-wide (PR #912 review, Forge MED namespace mask).
         expected: set[str] = set()
         for s in self.strategies:
             acct = (s.broker_account_name or "").strip().lower()
@@ -5089,12 +5120,12 @@ class StrategyExecutor:
                 continue  # bench / forward-test seat — never drives a live reconnect
             if not (s.session and s.session.is_active(now_et)):
                 continue  # outside this strategy's session — bars may legitimately lag
-            expected.add(s.live_instrument_id or s.instrument_id)
+            expected.add(s.instrument_id)
 
         if len(expected) < min_instruments:
             # Too few active instruments to distinguish a farm-drop from a normal
             # single-instrument drop — leave recovery to the per-instrument resubscribe.
-            self._feed_wide_dark_since = None
+            self._disarm_feed_wide()
             return
 
         try:
@@ -5108,7 +5139,8 @@ class StrategyExecutor:
 
         if not feed_wide:
             # At least one expected instrument is delivering data — not a farm-wide drop.
-            self._feed_wide_dark_since = None
+            # This also ends the episode: a recovered feed resets the per-episode cap.
+            self._disarm_feed_wide()
             return
 
         # Feed-wide dark. Start / continue the episode clock.
@@ -5125,6 +5157,14 @@ class StrategyExecutor:
         if dark_for < reconnect_after:
             return  # still inside the resubscribe confirmation window
 
+        # Per-episode cap: once we've force-reconnected max_per_episode times without the
+        # feed recovering, stop re-dropping (a legitimate closure or an upstream outage —
+        # more reconnects won't help). The episode's page already fired; the standing
+        # per-instrument alarms remain. Count resets only when the feed recovers (the
+        # not-feed-wide branch above → _disarm_feed_wide).
+        if self._feed_wide_reconnect_count >= max_per_episode:
+            return
+
         # Cooldown: a prior forced reconnect is still re-establishing (feed stays dark
         # meanwhile) — don't re-drop before it has had time to recover.
         if (
@@ -5135,20 +5175,31 @@ class StrategyExecutor:
 
         log.error(
             "feed_wide_blackout_escalation: %d instrument(s) dark feed-wide for %.0fs "
-            "(per-instrument resubscribe ineffective) — forcing full IB reconnect. instruments=%s",
-            len(expected), dark_for, ",".join(sorted(expected)),
+            "(per-instrument resubscribe ineffective) — forcing full IB reconnect "
+            "(attempt %d/%d this episode). instruments=%s",
+            len(expected), dark_for, self._feed_wide_reconnect_count + 1,
+            max_per_episode, ",".join(sorted(expected)),
         )
         dropped = False
         try:
             dropped = self.md_feed.force_reconnect(reason="feed_wide_blackout")
         except Exception as e:
             log.error("feed_wide_force_reconnect_error: %s", str(e))
-        # Stamp the cooldown and reset the episode clock BEFORE the notify await so a
-        # slow Telegram send cannot re-enter this branch. The cooldown (not the reset)
-        # is what prevents a re-drop while the reconnect re-establishes.
+        # Stamp the cooldown + increment the episode count BEFORE the notify await so a
+        # slow Telegram send cannot re-enter this branch. Do NOT reset _feed_wide_dark_since
+        # here — the episode stays OPEN across cooldown windows so the per-episode cap
+        # holds; it clears only when the feed recovers (_disarm_feed_wide).
         self._feed_wide_reconnect_last_at = now_mono
-        self._feed_wide_dark_since = None
+        self._feed_wide_reconnect_count += 1
         await self._notify_feed_wide_reconnect(sorted(expected), int(dark_for), dropped)
+
+    def _disarm_feed_wide(self) -> None:
+        """PR #912: end the current feed-wide-blackout episode. Clears both the episode
+        clock and the per-episode forced-reconnect counter so a fresh episode (after the
+        feed recovers, the market closes, or too few instruments are active) starts a
+        clean count."""
+        self._feed_wide_dark_since = None
+        self._feed_wide_reconnect_count = 0
 
     async def _notify_feed_wide_reconnect(
         self, instruments: list[str], dark_seconds: int, dropped: bool
