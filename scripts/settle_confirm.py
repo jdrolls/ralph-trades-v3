@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import pandas as pd
 
 # Add engine to path so we reuse the engine's canonical session-close constants
@@ -86,6 +87,16 @@ from src.data.loader import (  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
+
+# The CME day session for the default (equity index / metals / energy / bonds /
+# FX) products ends ~17:00 ET (16:00 CT Globex halt) and the next session
+# reopens ~18:00 ET. This cutoff isolates the DAY session (which must reach the
+# engine's 16:59-ET close) from the evening-reopen bars that share the same ET
+# calendar date under useRTH=False fetches. (Grains reopen 20:00 ET — also
+# excluded — but their day session ends earlier and they are not in the default
+# instrument set; see docs/prd/nightly-batch-settle-confirm.md.)
+DAY_SESSION_CUTOFF = dtime(17, 30)   # ET; after 16:59 close, before ~18:00 reopen
+EVENING_REOPEN_HOUR = 18             # ET hour at/after which an evening reopen bar sits
 
 # Core CME/CBOT/NYMEX product set the nightly batch scores. Kept in sync with
 # scripts/ibkr_backfill.py INSTRUMENT_MAP (the tool re-imports the real map at
@@ -125,8 +136,9 @@ def expected_session_close_et(d: date) -> dtime:
 def _et_date_slice(df: pd.DataFrame, d: date) -> pd.DataFrame:
     """Bars whose ET wall-clock calendar date equals ``d``.
 
-    ``df`` must have a UTC (tz-aware) or tz-naive-UTC DatetimeIndex. tz-naive is
-    treated as UTC (the backfill stores naive-UTC in ``*_stitched.parquet``).
+    ``df`` must have a tz-aware UTC or tz-naive DatetimeIndex. tz-naive is
+    treated as UTC (the backfill stores tz-aware UTC in ``*_stitched.parquet``;
+    this branch is just defensive).
     """
     if df is None or df.empty:
         return df if df is not None else pd.DataFrame()
@@ -187,7 +199,9 @@ def _frames_identical_on_date(a: pd.DataFrame, b: pd.DataFrame, d: date) -> tupl
     cols = [c for c in _OHLCV if c in a_d.columns and c in b_d.columns]
     va = a_d[cols].to_numpy()
     vb = b_d[cols].to_numpy()
-    if va.shape != vb.shape or not (va == vb).all():
+    # equal_nan: two identical fetches carrying a NaN OHLC cell must compare
+    # equal (NaN != NaN would otherwise report a spurious value change).
+    if va.shape != vb.shape or not np.array_equal(va, vb, equal_nan=True):
         notes.append("ohlcv_values_changed")
         return False, notes
     return True, notes
@@ -199,13 +213,19 @@ def evaluate_settlement(
     fetch_a: pd.DataFrame,
     fetch_b: pd.DataFrame,
     cache_df: Optional[pd.DataFrame] = None,
+    cache_requested: bool = False,
 ) -> SettleVerdict:
     """Pure settle decision from two IBKR fetches (+ optional on-disk cache).
 
     PASS  iff STABLE (two fetches bit-identical over ``trade_date``) AND
-             COMPLETE (bars reach the session close for ``trade_date``) AND
-             (cache_df is None OR cache matches a fresh fetch over the date).
+             completeness is not a *fatal* shortfall (see below) AND
+             (cache not requested OR cache matches a fresh fetch over the date).
+
+    A cache check is considered requested when ``cache_requested`` is True OR a
+    ``cache_df`` was supplied; a requested-but-missing/unreadable cache
+    (``cache_df is None``) is a FAIL, not a silent skip.
     """
+    cache_requested = cache_requested or (cache_df is not None)
     v = SettleVerdict(symbol=symbol, trade_date=trade_date.isoformat())
     close_et = expected_session_close_et(trade_date)
     v.expected_close_et = close_et.strftime("%H:%M ET")
@@ -228,34 +248,77 @@ def evaluate_settlement(
     v.details.extend(notes)
 
     # --- COMPLETENESS ----------------------------------------------------
-    idx_a = a_d.index
-    idx_a = idx_a.tz_convert(UTC) if idx_a.tz is not None else idx_a.tz_localize(UTC)
-    last_et = idx_a.tz_convert(ET).max()
-    v.last_bar_et = last_et.strftime("%Y-%m-%d %H:%M ET")
-    last_wall = dtime(hour=int(last_et.hour), minute=int(last_et.minute))
-    v.complete = last_wall >= close_et
-    if not v.complete:
+    # useRTH=False bars run ~24h, so the ET calendar date ALSO carries the next
+    # session's evening-reopen bars (>= ~18:00 ET). Judging completeness off
+    # max(all ET-date bars) is defeated by those evening bars — a truncated
+    # afternoon still shows a 23:59 "last bar" (Engineer HIGH / Forge MED on
+    # PR #921). So restrict to the DAY session (ET time <= DAY_SESSION_CUTOFF)
+    # and require IT to reach the close. Evening-reopen presence proves a normal
+    # Mon-Thu full trading day whose afternoon SHOULD be present -> an interior
+    # truncation is a hard FAIL. When there is NO evening reopen (Friday /
+    # pre-holiday / early-close, and the engine early-close table is
+    # known-imperfect — Thanksgiving dates, issue #922) the data cannot
+    # confirm the close, so a shortfall is a non-fatal WARN and STABILITY
+    # governs the verdict.
+    idx_et = (
+        a_d.index.tz_convert(ET) if a_d.index.tz is not None
+        else a_d.index.tz_localize(UTC).tz_convert(ET)
+    )
+    et_minutes = (idx_et.hour * 60 + idx_et.minute).to_numpy()
+    cutoff_min = DAY_SESSION_CUTOFF.hour * 60 + DAY_SESSION_CUTOFF.minute
+    day_mask = et_minutes <= cutoff_min
+    evening_present = bool((idx_et.hour.to_numpy() >= EVENING_REOPEN_HOUR).any())
+    day_idx = idx_et[day_mask]
+
+    if len(day_idx) == 0:
+        v.complete = False
+        v.details.append("no_day_session_bars (only evening/next-session bars present)")
+    else:
+        last_day_et = day_idx.max()
+        v.last_bar_et = last_day_et.strftime("%Y-%m-%d %H:%M ET")
+        last_wall = dtime(hour=int(last_day_et.hour), minute=int(last_day_et.minute))
+        v.complete = last_wall >= close_et
+        if not v.complete:
+            v.details.append(
+                f"day_session_short last_day_bar={last_wall.strftime('%H:%M')} "
+                f"< close={close_et.strftime('%H:%M')} ET "
+                f"(evening_reopen={'present' if evening_present else 'absent'})"
+            )
+    # A completeness shortfall is FATAL only when an evening reopen proves a
+    # normal full day; otherwise it is an advisory WARN.
+    completeness_fatal = (not v.complete) and evening_present
+    if (not v.complete) and (not evening_present):
         v.details.append(
-            f"session_truncated last_bar={last_wall.strftime('%H:%M')} "
-            f"< close={close_et.strftime('%H:%M')} ET"
+            "completeness_indeterminate: no evening reopen to confirm a normal "
+            "full session (Fri/pre-holiday/early-close); stability governs"
         )
 
     # --- CACHE CONSISTENCY (optional) ------------------------------------
-    if cache_df is not None:
-        cache_ok, cnotes = _frames_identical_on_date(fetch_a, cache_df, trade_date)
-        v.cache_consistent = cache_ok
-        if not cache_ok:
-            v.details.append("cache_mismatch: " + "; ".join(cnotes) if cnotes else "cache_mismatch")
+    if cache_requested:
+        if cache_df is None:
+            v.cache_consistent = False
+            v.details.append("cache_unreadable: on-disk stitched parquet missing or unreadable")
+        else:
+            cache_ok, cnotes = _frames_identical_on_date(fetch_a, cache_df, trade_date)
+            v.cache_consistent = cache_ok
+            if not cache_ok:
+                v.details.append(
+                    "cache_mismatch: " + ("; ".join(cnotes) if cnotes else "differs from fresh fetch")
+                )
 
-    v.passed = bool(v.stable and v.complete and (v.cache_consistent in (None, True)))
+    v.passed = bool(
+        v.stable and (not completeness_fatal) and (v.cache_consistent in (None, True))
+    )
     if v.passed:
         v.reason = "settled"
     elif not v.stable:
         v.reason = "unstable_bars"
-    elif not v.complete:
+    elif completeness_fatal:
         v.reason = "incomplete_session"
-    else:
+    elif v.cache_consistent is False:
         v.reason = "cache_mismatch"
+    else:
+        v.reason = "unknown"
     return v
 
 
@@ -286,7 +349,7 @@ def most_recent_completed_trading_day(now_utc: Optional[datetime] = None) -> dat
 
 
 def _bars_to_df(bars) -> pd.DataFrame:
-    """Convert ib_async BarData list to the backfill's naive-UTC OHLCV frame."""
+    """Convert ib_async BarData list to the backfill's tz-aware-UTC OHLCV frame."""
     records = []
     for bar in bars:
         ts = bar.date
@@ -309,24 +372,37 @@ def _bars_to_df(bars) -> pd.DataFrame:
     return df
 
 
+_BF_MODULE = None
+
+
+def _load_backfill_module():
+    """Load scripts/ibkr_backfill.py once and cache it (for INSTRUMENT_MAP)."""
+    global _BF_MODULE
+    if _BF_MODULE is None:
+        import importlib.util
+        bf_path = Path(__file__).resolve().parent / "ibkr_backfill.py"
+        spec = importlib.util.spec_from_file_location("ibkr_backfill", bf_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore
+        _BF_MODULE = mod
+    return _BF_MODULE
+
+
 async def fetch_date_bars(ib, symbol: str, trade_date: date):
     """Fetch ~2 days of 1-min bars ending just after ``trade_date`` from IBKR.
 
     Mirrors ``ibkr_backfill.fetch_historical_bars`` fetch params EXACTLY
     (useRTH=False, formatDate=2, whatToShow=TRADES, 1 min) so this tool sees
-    the same bars the cache is built from. Returns a naive-UTC OHLCV frame.
+    the same bars the cache is built from. Returns a tz-aware-UTC OHLCV frame.
     """
     # Import the real map + contract helpers so we resolve identically to the
-    # backfill (not a divergent copy).
+    # backfill (not a divergent copy). The backfill module is loaded once and
+    # cached (its top-level imports ib_async, so this stays lazy — only the
+    # live fetch path pays it).
     from ib_async import ContFuture, Future  # type: ignore
-    import importlib.util
 
-    bf_path = Path(__file__).resolve().parent / "ibkr_backfill.py"
-    spec = importlib.util.spec_from_file_location("ibkr_backfill", bf_path)
-    bf = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(bf)  # type: ignore
-
+    bf = _load_backfill_module()
     mapping = bf.INSTRUMENT_MAP.get(symbol)
     if not mapping:
         log.warning("no IBKR mapping for %s, skipping", symbol)
@@ -370,6 +446,7 @@ def load_cache_for_date(symbol: str, trade_date: date) -> Optional[pd.DataFrame]
             try:
                 df = pd.read_parquet(p)
                 df.index = pd.to_datetime(df.index, utc=True)
+                df.sort_index(inplace=True)  # fetched frames are sorted; match for positional compare
                 return df
             except Exception as e:  # pragma: no cover
                 log.warning("could not read cache %s: %s", p, e)
@@ -396,7 +473,10 @@ async def _run_live(args) -> list[SettleVerdict]:
                 await asyncio.sleep(args.gap_seconds)
                 fetch_b = await fetch_date_bars(ib, symbol, trade_date)
                 cache_df = load_cache_for_date(symbol, trade_date) if args.cache_check else None
-                v = evaluate_settlement(trade_date, symbol, fetch_a, fetch_b, cache_df)
+                v = evaluate_settlement(
+                    trade_date, symbol, fetch_a, fetch_b,
+                    cache_df=cache_df, cache_requested=args.cache_check,
+                )
             except Exception as e:  # per-instrument isolation; a fetch error FAILS that symbol
                 v = SettleVerdict(symbol=symbol, trade_date=trade_date.isoformat(),
                                   reason=f"fetch_error: {e}")
@@ -436,9 +516,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                    help="IB clientId (reserved band, avoid backfill 50-54 / executor 10)")
     args = p.parse_args(argv)
     args.instruments = [s.strip() for s in args.instruments.split(",") if s.strip()]
+    if not args.instruments:
+        # A misconfigured empty list must never look like a green "checked OK".
+        print("ALARM: settle_confirm no instruments to check (empty --instruments)")
+        return 2
 
     verdicts = asyncio.run(_run_live(args))
-    trade_date = verdicts[0].trade_date if verdicts else (args.date or "unknown")
+    if not verdicts:
+        print("ALARM: settle_confirm produced no verdicts (nothing checked)")
+        return 1
+    trade_date = verdicts[0].trade_date
     out = _write_jsonl(verdicts, trade_date)
 
     n_pass = sum(1 for v in verdicts if v.passed)

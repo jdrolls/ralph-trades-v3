@@ -22,7 +22,7 @@ points:
 1. **The backfill fetches full electronic-session bars, not RTH.**
    `scripts/ibkr_backfill.py` calls `reqHistoricalData(useRTH=False,
    formatDate=2, whatToShow="TRADES", barSizeSetting="1 min")` and stores
-   **naive-UTC** bars in `engine/data/nt_exports/cache/<sym>_stitched.parquet`.
+   **tz-aware UTC** bars in `engine/data/nt_exports/cache/<sym>_stitched.parquet`.
    So "final at RTH close 14:00 MST" is not the bar the pipeline consumes.
 
 2. **The engine's canonical "session close" is 16:59 ET**, not per-product RTH.
@@ -47,7 +47,7 @@ reduces to two checkable properties of a **completed** trading date:
 | Property | What it proves | How `settle_confirm.py` checks it |
 |---|---|---|
 | **Stability** | IBKR historical 1-min bars for a past date do not revise | two fetches ~20 s apart are **bit-identical** over the date (same timestamp set + identical OHLCV) |
-| **Completeness** | the backfill captured through session close | last ET-date bar time ≥ 16:59 ET (or the date's early close) |
+| **Completeness** | the backfill captured through session close | last **day-session** bar (ET ≤ 17:30, excluding the ~18:00-ET evening reopen) ≥ 16:59 ET (or the date's early close). Hard-FAIL only when an evening reopen is present (proving a normal Mon–Thu full day whose afternoon was truncated); when no evening reopen exists (Fri / pre-holiday / early-close) a shortfall is an advisory WARN and stability governs |
 | **Cache consistency** (opt-in `--cache-check`) | the on-disk parquet matches a fresh fetch | fresh fetch == `<sym>_stitched.parquet` over the date |
 
 The tool is **read-only** (never writes the parquet) and **fails loud**
@@ -75,10 +75,14 @@ Notes:
 - All times are **standard-vs-daylight stable in exchange local time** — CT/ET/MT
   all shift together across US DST, so the CT column is the DST-invariant anchor.
 - Early-close holidays (MLK, Presidents, Memorial, Juneteenth, Independence,
-  Labor, Thanksgiving eve, Dec 24/31) settle ~2 h early; the engine models these
-  via `HOLIDAY_EARLY_CLOSES` (13:00 ET) — see `engine/src/data/loader.py` and
-  `trading_calendar.py` (#886: CME full-closure holidays are only New Year's,
-  Good Friday, Christmas).
+  Labor, day-after-Thanksgiving, Dec 24/31) settle ~2 h early; the engine models
+  these via `HOLIDAY_EARLY_CLOSES` (13:00 ET) — see `engine/src/data/loader.py`
+  and `trading_calendar.py` (#886: CME full-closure holidays are only New Year's,
+  Good Friday, Christmas). **Note:** the loader's Thanksgiving early-close dates
+  are wrong (list the Wed-before, should be the Fri-after) — issue #922. This
+  tool is defensively robust to it: a completeness shortfall on a no-evening-reopen
+  day (which the real Fri-after-Thanksgiving is) degrades to WARN, not FAIL, so it
+  does not false-alarm; the loader fix is tracked separately as money-path.
 - **Nothing in the FT pipeline consumes official settlement PRICES** — the cache
   is TRADES bars. This table is the *timing* source-of-truth for reasoning about
   when a day's bars are final, not a price feed.
