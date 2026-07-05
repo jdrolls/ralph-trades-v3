@@ -20,6 +20,7 @@
 #   api/**                                         -> ralph-api       (ralph-live)
 #   engine/src/live|crosstrade|tradovate/**        -> ralph-live svc  (money path)
 #   engine/** (else)                               -> ralph-engine    (ralph-discovery)
+#   scripts/**                                     -> code-sync (pull BOTH boxes, no restart)
 #   docs/** | *.md only                            -> no-op (docs-only)
 #
 # Deploy discipline:
@@ -227,7 +228,7 @@ restart_ralph_live() {
 # the target service tokens (space-sep) / "docs-only" / "none". Pure (no git):
 # unit-testable with a synthetic file list.
 classify_paths() {
-  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 non_doc=0 seen=0
+  local want_dashboard=0 want_api=0 want_live=0 want_engine=0 want_sync=0 non_doc=0 seen=0
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
@@ -239,6 +240,11 @@ classify_paths() {
       engine/src/live/*|engine/src/crosstrade/*|engine/src/tradovate/*)
                    want_live=1;      non_doc=1 ;;
       engine/*)    want_engine=1;    non_doc=1 ;;
+      # scripts/** runs ON the boxes via systemd timers (firm-score, FT pipeline, post-market
+      # audits) — a scripts-only merge previously classified "none" (zero pulls), stranding
+      # timer code until the daily parity self-heal AND tripping the orchestrator's no-marker
+      # money-path assert (the 2026-07-05 #907 false SHA-MISMATCH halt, issue #918).
+      scripts/*)   want_sync=1;      non_doc=1 ;;
       *)           non_doc=1 ;;                 # other code — no owned service
     esac
   done
@@ -251,6 +257,7 @@ classify_paths() {
   [ "$want_api" -eq 1 ]       && out+=" ralph-api"
   [ "$want_live" -eq 1 ]      && out+=" ralph-live"
   [ "$want_engine" -eq 1 ]    && out+=" ralph-engine"
+  [ "$want_sync" -eq 1 ]      && out+=" code-sync"
   # Trim; if only non-owned code changed, there is nothing to deploy.
   out="$(echo "$out" | sed 's/^ *//;s/ *$//')"
   [ -z "$out" ] && out="none"
@@ -452,6 +459,24 @@ deploy_engine() {
   return 0
 }
 
+# deploy_code_sync — scripts/tooling that runs on the boxes via systemd timers
+# (firm-score, FT pipeline, post-market audits). Pull + SHA-assert BOTH boxes;
+# NO service restart ever — timers load the new code on their next fire. The
+# pull_and_assert host markers ("✓ [ralph-live] pulled + SHA-assert OK") are
+# what the IssueChain orchestrator parses to know which boxes to verify (#918).
+deploy_code_sync() {
+  local host
+  for host in "$LIVE_HOST" "$DISCOVERY_HOST"; do
+    PRIOR_SHA=""
+    if ! pull_and_assert "$host"; then
+      [ -n "$PRIOR_SHA" ] && rollback_box "$host" "$PRIOR_SHA"
+      return 1
+    fi
+  done
+  log "= [code-sync] scripts/tooling pulled on both boxes — no restart (timers load new code on next fire)"
+  return 0
+}
+
 # deploy_live — money-path executor on ralph-live. Pull + SHA-assert. DEFAULT
 # hot-reload (no restart). Restart only with --allow-restart AND the safety
 # gate. Sets DEPLOY_QUEUED=1 (→ overall exit 42) when a restart is gated.
@@ -524,6 +549,8 @@ print_plan() {
         else
           log "         no restart (loads on next off-market start / nightly-batch)"
         fi ;;
+      code-sync)
+        log "  [code-sync] would: box_git $LIVE_HOST + $DISCOVERY_HOST fetch+pull --ff-only; assert containment; NO restart (timers load on next fire)" ;;
       ralph-live)
         log "  [ralph-live] would: box_git $LIVE_HOST fetch+pull --ff-only; assert HEAD==$MERGE_SHA;"
         if [ "$ALLOW_RESTART" -eq 1 ]; then
@@ -593,6 +620,7 @@ main() {
       ralph-api|ralph-dashboard) deploy_web_service "$svc" || failed=1 ;;
       ralph-engine)              deploy_engine       || failed=1 ;;
       ralph-live)                deploy_live         || failed=1 ;;
+      code-sync)                 deploy_code_sync    || failed=1 ;;
     esac
   done
 
