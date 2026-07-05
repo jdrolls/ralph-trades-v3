@@ -737,6 +737,51 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
     return {**base, **verdict}
 
 
+# Every `winners` column this scorer READS or WRITES that is owned by a session-grid
+# migration (#598 foundation / #612 / #625). If the deployed code is AHEAD of the applied
+# schema (the #753 deploy-drift class: version bump + persist shipped, migration not run),
+# every per-winner persist fails with `column X does not exist`. That failure is only
+# SURFACED if the run reaches the persist chunk — a slow bar-load hitting the nightly
+# `timeout` (rc=124) kills the run FIRST, the persist-anomaly 🚨 never fires, and the whole
+# fleet re-drain stalls SILENTLY (the exact #753 incident: 0 winners at v3 for ~3 weeks).
+# The preflight below checks this set BEFORE any bar-load and fails loud.
+REQUIRED_WINNER_COLUMNS = (
+    "best_session",
+    "session_scored_at",
+    "sessions_tried",
+    "session_grid_version",
+    "session_verdict_kind",
+    "session_oos_pvalue",
+    "session_selected_window",
+    "session_defer_count",
+    "session_last_attempt_at",
+)
+
+
+def _missing_required_columns(present_columns, required=REQUIRED_WINNER_COLUMNS):
+    """Pure core of the deploy-drift preflight: given the set of column names PRESENT on
+    `winners`, return the required session-grid columns that are MISSING (order-preserved,
+    empty list = contract satisfied). No DB / no sqlalchemy — unit-testable on a depless host."""
+    present = set(present_columns)
+    return [c for c in required if c not in present]
+
+
+def preflight_schema_contract(get_db_fn, *, required=REQUIRED_WINNER_COLUMNS):
+    """Deploy-drift guard (#753): return the REQUIRED `winners` columns missing from the live
+    DB (empty = OK). Mirrors the real persist's dependency on these columns by reading the same
+    catalog the driver resolves against (`information_schema.columns`), so a code/migration split
+    is caught here instead of as a silent mid-fleet persist failure hidden behind a bar-load
+    timeout. Read-only; any DB/connection error propagates (a broken DB is itself a hard failure)."""
+    from sqlalchemy import text  # type: ignore  (lazy: keep module importable on a depless host)
+
+    with get_db_fn() as db:
+        rows = db.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'winners'"
+        )).fetchall()
+    return _missing_required_columns((r[0] for r in rows), required)
+
+
 def _persist_session(db, wid, best_session, sessions_tried, grid_version, dry_run: bool,
                      *, verdict_kind=None, oos_pvalue=None, selected_window=None):
     """Scoped single-row write of the session columns. No-op under dry_run.
@@ -1290,6 +1335,25 @@ def main() -> int:
 
     import edge_validate as ev  # type: ignore
     from src.live.session import SESSION_GRID_VERSION  # type: ignore
+
+    # Deploy-drift guard (#753): fail LOUD before any bar-load / write if the deployed scorer's
+    # required winners columns are missing (code shipped ahead of its migration). Guards BOTH the
+    # normal scoring path AND --bh-fdr (both persist to these columns). Runs in every mode incl.
+    # --dry-run: a schema-broken DB makes even a dry-run's persist path a fiction, and surfacing
+    # the drift early is the whole point. Exit 3 (distinct from 124=timeout / 0=clean) routes the
+    # wrapper to its FAILED-page branch so a code/migration split pages on run #1 instead of
+    # stalling the fleet silently for weeks.
+    from src.database.connection import get_db as _get_db_preflight  # type: ignore
+    missing_cols = preflight_schema_contract(_get_db_preflight)
+    if missing_cols:
+        line = (f"🚨 session_grid_score: SCHEMA CONTRACT VIOLATION — winners is missing required "
+                f"column(s): {', '.join(missing_cols)}. The deployed scorer needs a schema "
+                f"migration that has NOT been applied to this database (deploy-drift, #753). "
+                f"Aborting BEFORE bar-load so this pages immediately instead of silently stalling "
+                f"the fleet re-drain.")
+        print(line)
+        print(line, file=sys.stderr)  # journal-independent channel (survives an unwritable log)
+        return 3
 
     # #625 — the BH-FDR finalizer is a self-contained block pass (no backtests). Branch BEFORE
     # the scoring setup so it never loads bars / forks workers.

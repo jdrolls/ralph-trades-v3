@@ -1342,6 +1342,92 @@ def test_grid_version_is_v3():
     assert SESSION_GRID_VERSION == 3
 
 
+# --------------------------------------------------------------------------- #
+# Deploy-drift schema-contract preflight (#753)
+# --------------------------------------------------------------------------- #
+
+class _FakeSchemaResult:
+    def __init__(self, rows): self._rows = rows
+    def fetchall(self): return self._rows
+
+
+class _FakeSchemaDB:
+    """Mimics the REAL preflight consumer path: execute(text("SELECT column_name ...")).fetchall()
+    yields 1-tuples of column names (exactly information_schema.columns' shape). Single positional
+    arg to execute() — the preflight query carries no bind params, unlike the persist path."""
+    def __init__(self, present_columns):
+        self.present = list(present_columns)
+        self.statements = []
+    def execute(self, stmt):
+        self.statements.append(str(stmt))
+        return _FakeSchemaResult([(c,) for c in self.present])
+
+
+def test_missing_required_columns_all_present():
+    # Full contract present -> nothing missing. Extra unrelated columns don't matter.
+    assert sgs._missing_required_columns(sgs.REQUIRED_WINNER_COLUMNS) == []
+    present = list(sgs.REQUIRED_WINNER_COLUMNS) + ["id", "instrument_id", "raw_results"]
+    assert sgs._missing_required_columns(present) == []
+
+
+def test_missing_required_columns_flags_absent_one():
+    # THE #753 case: plumbing correct (table + every OTHER required column present) but the one
+    # migration-added column absent -> the preflight FLAGS it (not verified-by-coincidence).
+    present = [c for c in sgs.REQUIRED_WINNER_COLUMNS if c != "session_oos_pvalue"]
+    assert sgs._missing_required_columns(present) == ["session_oos_pvalue"]
+
+
+def test_missing_required_columns_order_preserved_multi():
+    present = [c for c in sgs.REQUIRED_WINNER_COLUMNS
+               if c not in ("session_oos_pvalue", "session_selected_window")]
+    # Missing list follows REQUIRED_WINNER_COLUMNS order, not the input's.
+    assert sgs._missing_required_columns(present) == [
+        "session_oos_pvalue", "session_selected_window"]
+
+
+def test_preflight_schema_contract_reads_real_consumer_path():
+    _ensure_sqlalchemy_stub()
+    # (a) full schema -> [] ; and the query hits information_schema for the winners table.
+    db_ok = _FakeSchemaDB(list(sgs.REQUIRED_WINNER_COLUMNS) + ["id"])
+    assert sgs.preflight_schema_contract(_fake_get_db(db_ok)) == []
+    assert "information_schema.columns" in db_ok.statements[0]
+    assert "winners" in db_ok.statements[0]
+    # (b) one migration column absent -> flagged (the deploy-drift signal the fleet-stall hid).
+    db_drift = _FakeSchemaDB(
+        [c for c in sgs.REQUIRED_WINNER_COLUMNS if c != "session_verdict_kind"])
+    assert sgs.preflight_schema_contract(_fake_get_db(db_drift)) == ["session_verdict_kind"]
+
+
+def test_main_aborts_exit3_on_schema_drift():
+    # main() must return 3 + print the loud 🚨 SCHEMA CONTRACT VIOLATION line (routing the wrapper
+    # to its FAILED page) when the preflight finds a missing column, BEFORE any bar-load. Runs only
+    # where main()'s heavy imports resolve (dora venv); skips cleanly on a depless host.
+    try:
+        import edge_validate  # noqa: F401
+        import src.database.connection  # noqa: F401
+    except Exception:
+        print("SKIP test_main_aborts_exit3_on_schema_drift (engine deps absent — runs on dora venv)")
+        return
+    import io
+    import contextlib
+    orig_preflight = sgs.preflight_schema_contract
+    orig_argv = sys.argv[:]
+    sgs.preflight_schema_contract = lambda *a, **k: ["session_oos_pvalue"]
+    sys.argv = ["session_grid_score.py", "--dry-run"]
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = sgs.main()
+        out = buf.getvalue()
+    finally:
+        sgs.preflight_schema_contract = orig_preflight
+        sys.argv = orig_argv
+    assert rc == 3, f"expected exit 3 on schema drift, got {rc}"
+    assert "SCHEMA CONTRACT VIOLATION" in out
+    assert "session_oos_pvalue" in out
+    assert "🚨" in out
+
+
 def _run_all():
     fns = [g for n, g in sorted(globals().items()) if n.startswith("test_") and callable(g)]
     passed = failed = 0
