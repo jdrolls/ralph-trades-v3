@@ -71,10 +71,14 @@ class _ScriptedCT:
     normalizes to [] (legacy default).
     """
 
-    def __init__(self, outcomes):
+    def __init__(self, outcomes, flatten_result=True):
         self.outcomes = list(outcomes)
         self.calls: list[bool] = []
         self.flatten_calls: list[tuple[str, str]] = []
+        # Real CrossTradeTrader.flatten_position returns True on success / False on
+        # failure (#906). Default True mirrors the success path the executor's
+        # bool-gated post-session resolve now depends on.
+        self.flatten_result = flatten_result
 
     async def get_positions(self, account=None, raise_on_degraded=False):
         self.calls.append(raise_on_degraded)
@@ -87,7 +91,7 @@ class _ScriptedCT:
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))
-        return None
+        return self.flatten_result
 
 
 def _pos(account="SimCT-Apex-1", instrument="MES SEP26", net_pos=2):
@@ -130,10 +134,17 @@ class _PendingHarness:
         self._pending_orders = [pending]
         self._flatten_pending = set()
         self._consecutive_failures = {}
+        self._post_session_flatten_failures: dict[int, int] = {}
         self.discarded_ids: list = []
         # recovery hooks — return False so a genuinely-flat late recheck
         # falls through to the real discard (exercised by the positive test).
         self._entry_only_calls = 0
+        # #906: post-session flatten now consults _flatten_cross_close_risk. With
+        # strategies=[] the guard sees zero owners → False → flatten proceeds, so the
+        # #846 fail-closed assertions are unchanged. Bind the REAL guard so it runs.
+        self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
+            self, type(self)
+        )
 
     def _try_nt_execution_recovery(self, pending):
         return False

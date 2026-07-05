@@ -259,6 +259,11 @@ _DARK_RECOVERY_ESCALATE_AFTER = 3
 # cooldown, 3 ineffective attempts ≈ 15+ min of failed self-heal before paging.
 _ENSURE_SUB_ESCALATE_AFTER = 3
 
+# #906/PR#916: consecutive post-session flatten failures before the keep-pending
+# retry escalates to a Telegram page (a persistent broker/webhook outage leaving a
+# real position open outside RTH). 3 ticks ≈ 15s of the 5s pending loop.
+_POST_SESSION_FLATTEN_ALERT_AFTER = 3
+
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
 # at the top of each cycle; a hung/crashed recovery task stops stamping and the
@@ -1171,6 +1176,10 @@ class StrategyExecutor:
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
         self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
+        # #906 (P1): consecutive post-session flatten failures per strategy. A
+        # persistently-failing flatten keeps the order pending (retry), but a broker/
+        # webhook outage would otherwise retry silently — escalate (page) after N.
+        self._post_session_flatten_failures: dict[int, int] = {}
         # V4.1.2: Gradual recovery after pause — extra cooldown on first retries
         self._failure_recovery_until: dict[int, float] = {}  # strategy_id -> gradual retry cooldown
         # V4.1.2: Daily rejection counter for Telegram alerts
@@ -1706,6 +1715,37 @@ class StrategyExecutor:
                 continue
             groups.setdefault((acct, base), []).append(s.id)
         return {k: ids for k, ids in groups.items() if len(ids) >= 2}
+
+    def _flatten_cross_close_risk(self, account: str, ct_instrument: str) -> bool:
+        """#906 (P2): True if an account-wide flatten of ``(account, instrument)``
+        would cross-close a sibling seat's position — i.e. ≥2 loaded seats share
+        this broker account + base instrument.
+
+        CrossTrade ``closeposition`` / ``flatten_position`` is keyed on
+        ``(broker_account_name, instrument)``, NOT the owning strategy, and a netted
+        broker account cannot close only one seat's share. Diversification doctrine
+        (one winner per PA account) forbids two seats sharing an account+instrument,
+        so this is a defensive guard, not an expected path. Normalisation MUST mirror
+        `_compute_exit_attribution_collisions` (#708) — strip ``.v.0``/spaces, first
+        token, lower-cased account — so the two collision notions agree. Computed
+        fresh from ``self.strategies`` (cheap; few seats) rather than the reload-time
+        `_exit_attribution_collisions` set so a safety flatten never fires on a stale
+        snapshot.
+        """
+        acct = (account or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not acct or not base:
+            return False
+        n = 0
+        for s in self.strategies:
+            s_acct = (s.broker_account_name or "").strip().lower()
+            s_inst = s.live_instrument_id or s.instrument_id or ""
+            s_base = s_inst.replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+            if s_acct == acct and s_base == base:
+                n += 1
+                if n >= 2:
+                    return True
+        return False
 
     @staticmethod
     def _strategy_field_fingerprint(s: "LiveStrategy") -> tuple:
@@ -5358,6 +5398,77 @@ class StrategyExecutor:
                 await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
         except Exception as e:
             log.warning("telegram_exit_attribution_collision_failed: %s", str(e))
+
+    async def _notify_flatten_cross_close_blocked(
+        self, strategy: "LiveStrategy", ct_instrument: str, source: str
+    ) -> None:
+        """#906 (P2): page when a safety flatten was REFUSED because ≥2 seats share
+        the broker account + base instrument, so an account-wide `closeposition`
+        would cross-close a sibling's live position. Deduped (per account+base key)
+        so a 5s/300s retry loop doesn't spam."""
+        from src.live._alert_dedup import should_fire
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not await should_fire("flatten_cross_close_blocked", f"{acct}:{base}", window_minutes=360):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            "🚨 <b>Flatten refused — cross-close risk (#906)</b>\n\n"
+            f"A <b>{source}</b> safety flatten for strategy {strategy.id} on "
+            f"<b>{strategy.broker_account_name}</b> / {ct_instrument} was REFUSED: "
+            "≥2 loaded seats share this broker account + instrument, so an account-wide "
+            "<code>closeposition</code> would cross-close a sibling seat's live position.\n\n"
+            "The position was left as-is and the order kept pending (post-session). "
+            "Diversification doctrine forbids two seats on one PA account+instrument — "
+            "resolve the shared-account config, then flatten manually if needed."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
+
+    async def _notify_post_session_flatten_stuck(
+        self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
+    ) -> None:
+        """#906/PR#916: page when a post-session safety flatten has FAILED
+        `_POST_SESSION_FLATTEN_ALERT_AFTER`+ consecutive ticks. The order is kept
+        pending and retried every 5s, but a persistent broker/webhook outage would
+        otherwise retry silently while a real position stays open outside RTH.
+        Deduped (per account+base key) so the 5s retry loop doesn't spam."""
+        from src.live._alert_dedup import should_fire
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            "🚨 <b>Post-session flatten STUCK (#906)</b>\n\n"
+            f"Strategy {strategy.id} on <b>{strategy.broker_account_name}</b> / {ct_instrument}: "
+            f"the post-session safety flatten has failed <b>{consecutive_failures}</b> consecutive "
+            "ticks. The order is kept pending and retried every 5s, but a real position may be "
+            "open outside RTH.\n\n"
+            "Check CrossTrade/NinjaTrader connectivity and flatten manually if the position is live."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_post_session_flatten_stuck_failed: %s", str(e))
 
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
@@ -9473,16 +9584,72 @@ class StrategyExecutor:
                     post_session_ct_pos = True
 
                 if post_session_ct_pos:
+                    ct_instrument = strategy.live_instrument_id or strategy.instrument_id
+                    # #906 (P2): CrossTrade `closeposition` is scoped by
+                    # (account, instrument), not strategy — it cannot close only
+                    # this seat's share of a netted account position. If ≥2 loaded
+                    # seats share this broker account + base instrument, an
+                    # account-wide flatten would cross-close a sibling's live
+                    # position. Diversification doctrine forbids that config; guard
+                    # defensively and PAGE rather than fire an ambiguous flatten.
+                    # Keep the order PENDING (do not resolve) so the state stays
+                    # loud, never silently discarded.
+                    if self._flatten_cross_close_risk(strategy.broker_account_name, ct_instrument):
+                        log.critical(
+                            "post_session_flatten_cross_close_blocked: strategy_id=%d account=%s "
+                            "instrument=%s — ≥2 seats share this account+instrument; refusing "
+                            "account-wide flatten (would cross-close a sibling). Order kept pending.",
+                            strategy.id, strategy.broker_account_name, ct_instrument,
+                        )
+                        try:
+                            await self._notify_flatten_cross_close_blocked(
+                                strategy, ct_instrument, "post_session",
+                            )
+                        except Exception as _e:  # noqa: BLE001 — paging must never break the tick
+                            log.warning("post_session_flatten_cross_close_page_failed: %s", str(_e))
+                        # Do NOT resolve — leave pending for operator/next tick.
+                        continue
+
                     log.warning(
                         "post_session_fill_detected_flattening: strategy_id=%d instrument=%s — session ended, flattening real position",
                         strategy.id, instrument,
                     )
+                    flat_ok = False
                     try:
-                        ct_instrument = strategy.live_instrument_id or strategy.instrument_id
-                        await self.ct_trader.flatten_position(strategy.broker_account_name, ct_instrument)
+                        flat_ok = await self.ct_trader.flatten_position(strategy.broker_account_name, ct_instrument)
                     except Exception as e:
                         log.error("post_session_flatten_failed: strategy_id=%d error=%s", strategy.id, str(e))
+                        flat_ok = False
+                    if not flat_ok:
+                        # #906 (P1): #846 made the flatten DECISION fail-closed; this
+                        # is the EXECUTION half. flatten_position returns False (or
+                        # raised) on a failed flatten — the position may still be
+                        # open outside RTH. Do NOT resolve/discard the pending order:
+                        # keep it pending so the next 5s tick retries, backstopped by
+                        # the 300s reconcile db_pos==0/nt_pos!=0 orphan-flatten branch.
+                        fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
+                        self._post_session_flatten_failures[strategy.id] = fails
+                        log.error(
+                            "post_session_flatten_unconfirmed: strategy_id=%d instrument=%s "
+                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending for retry",
+                            strategy.id, instrument, fails,
+                        )
+                        # #906/PR#916 review: a persistent flatten failure (broker/
+                        # webhook outage) would otherwise retry SILENTLY. Escalate
+                        # after N consecutive failures so a real position stuck open
+                        # outside RTH is operator-visible (deduped inside the notify).
+                        if fails >= _POST_SESSION_FLATTEN_ALERT_AFTER:
+                            try:
+                                await self._notify_post_session_flatten_stuck(
+                                    strategy, ct_instrument, fails,
+                                )
+                            except Exception as _e:  # noqa: BLE001 — paging must never break the tick
+                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
+                        continue
+                    # Flatten confirmed — clear the consecutive-failure counter.
+                    self._post_session_flatten_failures.pop(strategy.id, None)
                 else:
+                    self._post_session_flatten_failures.pop(strategy.id, None)
                     log.warning(
                         "post_session_pending_order_discarded: strategy_id=%d instrument=%s — session ended, no CT position",
                         strategy.id, instrument,
@@ -10813,6 +10980,25 @@ class StrategyExecutor:
             elif db_pos == 0 and nt_pos != 0:
                 # NinjaTrader has a position but DB thinks we're flat
                 # This is an orphan position — flatten it on NinjaTrader
+                # #906 (P2): same account-wide cross-close guard as the post-session
+                # flatten — an orphan flatten of (account, instrument) would also
+                # cross-close a sibling seat's live position when ≥2 seats share the
+                # account+instrument. Doctrine forbids that config; PAGE + skip the
+                # ambiguous flatten rather than cross-close a sibling.
+                if self._flatten_cross_close_risk(strategy.broker_account_name, instrument):
+                    log.critical(
+                        "reconcile_orphan_flatten_cross_close_blocked: strategy_id=%d account=%s "
+                        "instrument=%s nt_pos=%d — ≥2 seats share this account+instrument; refusing "
+                        "account-wide orphan flatten (would cross-close a sibling).",
+                        strategy.id, strategy.broker_account_name, instrument, nt_pos,
+                    )
+                    try:
+                        await self._notify_flatten_cross_close_blocked(
+                            strategy, instrument, "reconcile_orphan",
+                        )
+                    except Exception as _e:  # noqa: BLE001 — paging must never break the sweep
+                        log.warning("reconcile_orphan_flatten_cross_close_page_failed: %s", str(_e))
+                    continue
                 log.warning(
                     "reconcile_flattening_orphan: strategy_id=%d account=%s nt_pos=%d",
                     strategy.id, strategy.broker_account_name, nt_pos,

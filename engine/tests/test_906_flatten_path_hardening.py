@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Executor flatten-path hardening regression for #906 (follow-ups to #846/#841).
+
+Two money-path gaps in the CrossTrade safety-flatten paths:
+
+  P1 (MED) — `flatten_position` return ignored on the post-session flatten path.
+     `_check_fills_crosstrade`'s post-session branch called
+     `await self.ct_trader.flatten_position(...)` and then `resolved.append(pending)`
+     REGARDLESS of the bool return. `flatten_position` returns False on a failed
+     flatten, so a flatten that FAILED still resolved/discarded the pending order —
+     the position could stay open outside RTH with the order silently dropped.
+     #846 made the flatten DECISION fail-closed; this is the EXECUTION half.
+     Fix: gate the resolve on the bool — on False/raise, keep the order pending so
+     the next 5s tick retries (backstopped by the 300s reconcile orphan-flatten).
+
+  P2 (MED) — `closeposition`/`flatten_position` scoped by (account, instrument),
+     not strategy. A broker `closeposition` closes the whole netted account+
+     instrument position, so if ≥2 loaded seats share it an account-wide safety
+     flatten would cross-close a sibling's live position. Diversification doctrine
+     forbids that config, but nothing structurally guarded it. Fix: a
+     `_flatten_cross_close_risk` guard on the post-session AND reconcile-orphan
+     flatten sites — on a collision, PAGE + skip the ambiguous flatten (and keep the
+     order pending on the post-session path) rather than cross-close a sibling.
+
+Binds the real StrategyExecutor methods to a minimal harness (the pattern used by
+test_846_positions_consumers_fail_closed.py) so the production code path is
+exercised without IBKR / Tradovate / Postgres. Imports httpx via the crosstrade
+client -> run on the real engine venv.
+
+Run:  python3 -m pytest engine/tests/test_906_flatten_path_hardening.py
+"""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+
+import pytest
+
+from src.live import executor as ex_mod
+
+
+# Pollution-immune stand-ins (graduated sibling-pollution gotcha): a sibling test
+# (test_bar_export_alert) does sys.modules.setdefault("src.crosstrade.{trading,
+# client}", MagicMock()) at import, so importing PositionInfo from those modules
+# binds to MagicMock attributes under polluter-first collection. These local plain
+# objects expose exactly the attrs the executor reads (.instrument / .avg_price /
+# .net_pos), so the test is order-independent.
+class _Pos:
+    __slots__ = ("account_name", "instrument", "net_pos", "avg_price", "unrealized_pnl")
+
+    def __init__(self, instrument="MES SEP26", net_pos=2, avg_price=100.0):
+        self.account_name = "SimCT-Apex-1"
+        self.instrument = instrument
+        self.net_pos = net_pos
+        self.avg_price = avg_price
+        self.unrealized_pnl = 0.0
+
+
+class _ScriptedCT:
+    """CrossTrade trader stub. get_positions returns the scripted per-call outcome;
+    flatten_position records its (account, instrument) and returns flatten_result
+    (True on success mirrors the real bool contract), or raises if flatten_raises.
+    """
+
+    def __init__(self, outcomes, flatten_result=True, flatten_raises=False, repeat=False):
+        self.outcomes = list(outcomes)
+        self.flatten_result = flatten_result
+        self.flatten_raises = flatten_raises
+        # repeat=True re-serves the last outcome once exhausted (multi-tick tests).
+        self.repeat = repeat
+        self._last_out = [] if not outcomes else outcomes[-1]
+        self.flatten_calls: list[tuple[str, str]] = []
+
+    async def get_positions(self, account=None, raise_on_degraded=False):
+        if self.outcomes:
+            self._last_out = self.outcomes.pop(0)
+            return self._last_out
+        return self._last_out if self.repeat else []
+
+    async def flatten_position(self, account, instrument):
+        self.flatten_calls.append((account, instrument))
+        if self.flatten_raises:
+            raise RuntimeError("flatten webhook failed (test)")
+        return self.flatten_result
+
+
+class _Session:
+    def __init__(self, active):
+        self._active = active
+
+    def is_active(self):
+        return self._active
+
+
+class _Strategy:
+    def __init__(self, *, strategy_id=56, account="SimCT-Apex-1",
+                 instrument="MES.v.0", session=None, current_position=0):
+        self.id = strategy_id
+        self.current_position = current_position
+        self.broker_account_name = account
+        self.live_instrument_id = instrument
+        self.instrument_id = instrument
+        self.session = session
+        self.follower_accounts = None
+
+
+class _PendingHarness:
+    """Surface for StrategyExecutor._check_fills_crosstrade pending-order loop.
+
+    `strategies` defaults to a single-owner list (the pending's own seat), so the
+    collision guard sees exactly one owner and does NOT fire — set it to ≥2 seats
+    sharing account+instrument to exercise the cross-close guard. All seats carry
+    current_position=0 so the post-loop exit-detection loop is a no-op.
+    """
+
+    def __init__(self, ct_trader, pending, strategies=None):
+        self.ct_trader = ct_trader
+        self.strategies = strategies if strategies is not None else [pending["strategy"]]
+        self._pending_orders = [pending]
+        self._flatten_pending = set()
+        self._consecutive_failures = {}
+        self._post_session_flatten_failures: dict[int, int] = {}
+        self.discarded_ids: list = []
+        self.cross_close_pages: list[tuple[int, str, str]] = []
+        self.stuck_pages: list[tuple[int, str, int]] = []
+        # Bind the REAL guard (it reads only self.strategies) so the production
+        # collision logic is under test, not a reimplementation.
+        self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
+            self, type(self)
+        )
+
+    def _try_nt_execution_recovery(self, pending):
+        return False
+
+    def _try_nt_entry_only_recovery(self, pending):
+        return False
+
+    def _mark_order_discarded(self, order_db_id):
+        self.discarded_ids.append(order_db_id)
+
+    async def _update_position_prices(self):
+        return None
+
+    async def _notify_flatten_cross_close_blocked(self, strategy, ct_instrument, source):
+        # Record the page attempt; do not touch real settings/telegram in the test.
+        self.cross_close_pages.append((strategy.id, ct_instrument, source))
+
+    async def _notify_post_session_flatten_stuck(self, strategy, ct_instrument, consecutive_failures):
+        self.stuck_pages.append((strategy.id, ct_instrument, consecutive_failures))
+
+
+def _run_check(harness, monkeypatch):
+    async def _no_sleep(_s):
+        return None
+    monkeypatch.setattr(ex_mod.asyncio, "sleep", _no_sleep)
+    check = ex_mod.StrategyExecutor._check_fills_crosstrade.__get__(harness, type(harness))
+    asyncio.run(check())
+
+
+def _pending(strategy, *, order_db_id=777, instrument="MES.v.0"):
+    return {
+        "strategy": strategy,
+        "instrument": instrument,
+        "order_db_id": order_db_id,
+        "quantity": 1,
+        "action": "buy",
+        "placed_at": datetime.utcnow() - timedelta(seconds=1),
+    }
+
+
+# ---------------------------------------------------------------------------
+# P1 — post-session flatten return value is now load-bearing
+# ---------------------------------------------------------------------------
+
+
+def test_post_session_flatten_success_resolves(monkeypatch):
+    """flatten_position returns True → order resolved (genuine path preserved)."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending not in harness._pending_orders, "a successful flatten must resolve the order"
+
+
+def test_post_session_flatten_false_keeps_pending(monkeypatch):
+    """flatten_position returns False (failed flatten) → order stays PENDING for the
+    next-tick retry, NOT silently resolved. This is the #906 P1 fix."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=False)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "flatten must be attempted"
+    assert pending in harness._pending_orders, (
+        "a FAILED flatten (False) must keep the order pending, not resolve/discard it"
+    )
+    assert harness.discarded_ids == [], "no discard on a failed flatten"
+
+
+def test_post_session_flatten_raises_keeps_pending(monkeypatch):
+    """flatten_position raises → treated as failure → order stays pending."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_raises=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")]
+    assert pending in harness._pending_orders, (
+        "a raising flatten must keep the order pending, not resolve/discard it"
+    )
+
+
+def test_post_session_persistent_failure_escalates_then_resets(monkeypatch):
+    """A persistently-failing flatten escalates (pages) after
+    _POST_SESSION_FLATTEN_ALERT_AFTER consecutive ticks, keeps the order pending
+    throughout, and clears the counter once a flatten succeeds. #906 'escalate'."""
+    n = ex_mod._POST_SESSION_FLATTEN_ALERT_AFTER
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+
+    # Run n-1 failing ticks: pending stays, no page yet.
+    for _ in range(n - 1):
+        _run_check(harness, monkeypatch)
+        assert pending in harness._pending_orders
+        assert harness.stuck_pages == [], "must not page before the threshold"
+
+    # nth failing tick: threshold reached → page fires with the failure count.
+    _run_check(harness, monkeypatch)
+    assert harness.stuck_pages == [(56, "MES.v.0", n)], "page after N consecutive failures"
+    assert pending in harness._pending_orders
+    assert harness._post_session_flatten_failures.get(56) == n
+
+    # Flatten now succeeds → order resolves and the failure counter clears.
+    ct.flatten_result = True
+    _run_check(harness, monkeypatch)
+    assert pending not in harness._pending_orders, "a successful flatten resolves the order"
+    assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
+
+
+def test_post_session_no_position_still_resolves(monkeypatch):
+    """No CT position (genuinely flat) → discard path preserved: no flatten, order
+    resolved. The bool gate must not alter the no-position branch."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[]])  # valid-empty → post_session_ct_pos False
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [], "no position → no flatten"
+    assert pending not in harness._pending_orders, "no-position path still resolves the order"
+
+
+# ---------------------------------------------------------------------------
+# P2 — cross-close collision guard
+# ---------------------------------------------------------------------------
+
+
+def test_post_session_collision_skips_flatten_and_keeps_pending(monkeypatch):
+    """≥2 seats share account+instrument → account-wide flatten would cross-close a
+    sibling → skip the flatten, PAGE, and keep the order pending. #906 P2 fix."""
+    strategy = _Strategy(strategy_id=56, session=_Session(active=False))
+    sibling = _Strategy(strategy_id=99, session=_Session(active=True))  # shares acct+inst
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending, strategies=[strategy, sibling])
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [], (
+        "a shared-account flatten must be REFUSED (would cross-close the sibling)"
+    )
+    assert harness.cross_close_pages == [(56, "MES.v.0", "post_session")], "must page"
+    assert pending in harness._pending_orders, "blocked flatten keeps the order pending, not resolved"
+
+
+def test_single_owner_does_not_trip_collision_guard(monkeypatch):
+    """Exactly one seat owns account+instrument → guard does NOT fire → flatten
+    proceeds normally (no false positive)."""
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending, strategies=[strategy])
+    _run_check(harness, monkeypatch)
+
+    assert ct.flatten_calls == [("SimCT-Apex-1", "MES.v.0")], "single owner flattens normally"
+    assert harness.cross_close_pages == [], "no page for a single-owner flatten"
+    assert pending not in harness._pending_orders
+
+
+# ---------------------------------------------------------------------------
+# P2 — _flatten_cross_close_risk unit behaviour (normalisation mirrors #708)
+# ---------------------------------------------------------------------------
+
+
+class _RiskProbe:
+    def __init__(self, strategies):
+        self.strategies = strategies
+        self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
+            self, type(self)
+        )
+
+
+def test_flatten_cross_close_risk_normalisation():
+    # Strategies carry .v.0-form live_instrument_id (never month-form); normalisation
+    # mirrors #708 exactly: strip .v.0/spaces, first token, lower-cased account.
+    a = _Strategy(strategy_id=1, account="SimCT-Apex-1", instrument="MES.v.0")
+    b = _Strategy(strategy_id=2, account="simct-apex-1", instrument="MES.v.0")   # case-diff account
+    c = _Strategy(strategy_id=3, account="SimCT-Apex-1", instrument="MNQ.v.0")   # different base
+    d = _Strategy(strategy_id=4, account="SimCT-Apex-2", instrument="MES.v.0")   # different account
+
+    # a alone → no collision
+    assert _RiskProbe([a])._flatten_cross_close_risk("SimCT-Apex-1", "MES.v.0") is False
+    # a + b (same acct case-insensitively, same base) → collision
+    assert _RiskProbe([a, b])._flatten_cross_close_risk("SimCT-Apex-1", "MES.v.0") is True
+    # query normalisation is symmetric — a mixed-case/spaced query still trips it
+    assert _RiskProbe([a, b])._flatten_cross_close_risk("simct-apex-1", " MES.v.0 ") is True
+    # a + c (different base) → no collision on MES
+    assert _RiskProbe([a, c])._flatten_cross_close_risk("SimCT-Apex-1", "MES.v.0") is False
+    # a + d (different account) → no collision
+    assert _RiskProbe([a, d])._flatten_cross_close_risk("SimCT-Apex-1", "MES.v.0") is False
+    # empty / missing inputs → safe False (never guard on garbage)
+    assert _RiskProbe([a, b])._flatten_cross_close_risk("", "MES.v.0") is False
+    assert _RiskProbe([a, b])._flatten_cross_close_risk("SimCT-Apex-1", "") is False
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(pytest.main([__file__, "-q"]))
