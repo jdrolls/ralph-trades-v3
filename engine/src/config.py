@@ -427,6 +427,25 @@ class Settings(BaseSettings):
     # Set False to revert to CT-REST-only polling (legacy behaviour).
     ralph_event_driven_fills: bool = Field(default=True)
 
+    # #750 (AC-4 follow-up): CrossTrade entry-order FORMAT selection for the
+    # detect-lag A/B. "atomic" = the existing single-webhook MARKET-entry bracket
+    # (place_bracket). "limit" = the marketable-LIMIT-entry bracket
+    # (place_limit_bracket) — same single atomic webhook, limit entry leg. The
+    # `analyze_detect_lag.py --compare-by order_format` harness A/Bs the two.
+    #   ralph_crosstrade_order_format          — GLOBAL default format for every
+    #       CrossTrade seat ("atomic" | "limit"). Leave "atomic" in production.
+    #   ralph_crosstrade_limit_format_seats    — comma-separated live_strategies IDs
+    #       that use "limit" REGARDLESS of the global default, so BOTH formats can
+    #       run CONCURRENTLY on sim seats for a clean (non-time-confounded) A/B.
+    #       Empty = none. SIM-ONLY intent.
+    #   ralph_crosstrade_limit_buffer_ticks    — ticks to price the limit THROUGH
+    #       the market (marketable-limit) so it still fills promptly. Default 4.
+    # NOTE (gotcha #4): workers cache settings at startup — a change here needs a
+    # full engine/executor restart to take effect.
+    ralph_crosstrade_order_format: str = Field(default="atomic")
+    ralph_crosstrade_limit_format_seats: str = Field(default="")
+    ralph_crosstrade_limit_buffer_ticks: int = Field(default=4)
+
     # V4.1.28 (issue #102): Auto-flatten copy-trade follower when sim is flat
     # but follower still holds a position (= no protective order). Default OFF
     # — first deploy ships alert-only; flip after one observed real divergence
