@@ -285,5 +285,13 @@ pull_and_assert() { PRIOR_SHA=""; [ "$1" = "$DISCOVERY_HOST" ] && return 1; retu
 rollback_box() { :; }
 deploy_code_sync && die "Case12b — a failed pull must fail the code-sync deploy (fail-closed)"
 ok "Case12b (#918) — code-sync fails closed when either box pull fails"
+# Rollback actually fires for the failing host when its pre-pull HEAD was probed
+# (PRIOR_SHA set), and targets THAT host only (Forge #919 LOW-1).
+ROLLED=""
+pull_and_assert() { PRIOR_SHA="cafe1234"; [ "$1" = "$DISCOVERY_HOST" ] && return 1; return 0; }
+rollback_box() { ROLLED+=" $1:$2"; }
+deploy_code_sync && die "Case12c — failed pull with PRIOR_SHA set must still fail"
+[ "$ROLLED" = " $DISCOVERY_HOST:cafe1234" ] || die "Case12c — rollback target: got '$ROLLED' (want failing host only, its own prior sha)"
+ok "Case12c (#918) — code-sync rollback fires for the failing host only, with its own prior SHA"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"

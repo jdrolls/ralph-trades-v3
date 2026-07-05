@@ -469,6 +469,11 @@ deploy_code_sync() {
   for host in "$LIVE_HOST" "$DISCOVERY_HOST"; do
     PRIOR_SHA=""
     if ! pull_and_assert "$host"; then
+      # Roll back ONLY the failing host. Deliberately NO cross-rollback of an
+      # already-pulled sibling: reverting the money-path box after a discovery
+      # failure is a bigger mutation than the split it fixes — code-sync never
+      # restarts anything, the split is scripts/timer code only, and the exit-1
+      # is fail-closed (orchestrator halts + reports). (Forge #919 LOW-2)
       [ -n "$PRIOR_SHA" ] && rollback_box "$host" "$PRIOR_SHA"
       return 1
     fi
