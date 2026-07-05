@@ -1180,6 +1180,49 @@ class IBKRFeed:
             log.error("ibkr_resubscribe_failed: instrument=%s", instrument_id)
         return success
 
+    def force_reconnect(self, reason: str = "feed_wide_blackout") -> bool:
+        """Issue #888: force a FULL IB reconnect by dropping the live connection.
+
+        Why this exists: when IB's market-data farm connection wedges but the API
+        socket stays up, ``isConnected()`` keeps returning True, so ``connect()``
+        never enters its except/reconnect branch and per-instrument
+        ``resubscribe_instrument`` re-runs ``reqHistoricalDataAsync`` — which returns
+        the STALE historical snapshot (logging ``ibkr_resubscribed`` "success") while
+        ``keepUpToDate`` live updates never resume. The feed stays dark for hours; the
+        only proven recovery is a full ``ralph-live`` restart, which re-runs the
+        startup qualify+subscribe path against a fresh connection.
+
+        This method reproduces that recovery IN-PROCESS: dropping the connection makes
+        the ``connect()`` keep-alive loop's ``while self._running and
+        self._ib.isConnected()`` condition go False → the finally block cancels all
+        subscriptions (``_cleanup_subscriptions``) → the loop reconnects and re-runs
+        ``_qualify_and_subscribe`` (fresh ``reqHistoricalData`` for every instrument).
+        The IBKRFeed is DATA-ONLY (reqHistoricalData/qualifyContracts — no order
+        methods), and order execution runs on a separate CrossTrade/NT path, so
+        dropping this connection cannot disturb an in-flight order — it only refreshes
+        bar delivery, which is already dark.
+
+        Returns True if a live connection was actually dropped (a reconnect is now in
+        flight). Returns False if not connected — in which case ``connect()`` is
+        already reconnecting on its own and no action is needed.
+        """
+        if not self._ib.isConnected():
+            log.warning(
+                "ibkr_force_reconnect_skipped: not connected — connect() loop already reconnecting (reason=%s)",
+                reason,
+            )
+            return False
+        log.error(
+            "ibkr_force_reconnect: dropping IB connection to force full re-subscribe (reason=%s)",
+            reason,
+        )
+        try:
+            self._ib.disconnect()
+            return True
+        except Exception as e:
+            log.error("ibkr_force_reconnect_error: reason=%s error=%s", reason, str(e))
+            return False
+
     async def fetch_gap_bars(
         self,
         instrument_id: str,
