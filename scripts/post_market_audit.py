@@ -50,6 +50,13 @@ TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m":
 # genuine same-bar double-fires stay covered by the clustered-extras gate.
 COMPOUND_COINCIDENCE_MAX_SECS = 180
 
+# C_FLAT_GATE / grid signature: a seat whose signal-only BT count exceeds live's by this
+# factor is a grid/HFT strategy where live holds one position and can't re-enter at every
+# grid level (max_positions / position-holding), NOT a risk-gate throttle. This is (1) the
+# threshold classify_divergence uses to label C_FLAT_GATE, and (2) the gate that scopes the
+# #895 max_positions position-window model so every non-grid seat stays byte-identical.
+C_FLAT_GATE_BT_LIVE_RATIO = 10
+
 # Strategy types whose live-vs-BT divergence is CONFIRMED data-source drift
 # (#301/#309): razor-edge EMA-crossover families where sub-tick IBKR-feed vs
 # parquet differences flip crossovers and HTF bull/bear state. For these ONLY,
@@ -386,7 +393,8 @@ def load_live_data(db, target_date):
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
                COALESCE(sa.broker_account_name, sa.name), ls.contract_size,
                ls.daily_loss_limit, ls.max_drawdown,
-               ls.session_start, ls.session_end, ls.trading_days, sa.role
+               ls.session_start, ls.session_end, ls.trading_days, sa.role,
+               ls.max_positions
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -942,7 +950,110 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     )
 
 
-def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None):
+def _position_window_applies(max_positions, bt_count, live_count) -> bool:
+    """Gate for the #895 position-window (max_positions) model. Apply ONLY when BOTH hold:
+
+      * the seat is SINGLE-position (``max_positions == 1``). The model's premise is that live
+        PROVABLY could not re-enter while holding — true only at a cap of 1. A pyramiding seat
+        (``max_positions > 1``) could legitimately stack another concurrent position, and
+        ``max_positions is None`` = no cap (faithful execution, executor.py:1474), so on either
+        of those a BT re-entry inside a held window is NOT an un-takeable position-cap decline —
+        suppressing it would MASK a real "live under-stacked / missed re-entry" divergence
+        (corroborated Forge + Engineer MED, #895 review). Those seats stay byte-identical.
+      * the seat shows the C_FLAT_GATE / grid signature: a signal-only BT count exceeding live's
+        by the ratio, with ``live_count > 0``.
+
+    All 302 live seats today are max_positions=1 (grid_scalp 322/329 included) or the lone
+    uncapped NULL; this gate future-proofs the >1 case both verifiers flagged.
+    """
+    return (
+        live_count > 0
+        and bt_count > live_count * C_FLAT_GATE_BT_LIVE_RATIO
+        and max_positions == 1
+    )
+
+
+def apply_position_window_to_bt_entries(entries, live_trades, timing_tolerance_secs=0):
+    """#761 follow-up (#895) — model live's max_positions / position-holding in the BT
+    counterfactual for grid-like seats. The signal-only BT counterfactual emits at EVERY grid
+    level, while live holds one position and cannot re-enter until that position exits. Drop BT
+    re-entries that fall STRICTLY INSIDE a window where live PROVABLY held an open position (from
+    live's OWN live_positions entry/exit fills), so the BT declines the same re-entries live's
+    position cap declined — collapsing grid_scalp C_FLAT_GATE (BT>>live, seats 322/329) to
+    A_MATCH (the issue's cosmetic count-to-~0 goal) WITHOUT re-simulating strategy state.
+
+    SAFE BY CONSTRUCTION (anti-masking — preserves the post_market_audit.py:509 anti-criterion):
+      * Suppresses ONLY inside a proven live-held-position window (opened_at, closed_at) —
+        positive-evidence-only, never speculative. No live position => returned unchanged.
+      * STRICT-inside only: a BT entry AT or AFTER live's actual exit fill (closed_at) is KEPT,
+        so a real "live should have re-entered after its position closed" bug still surfaces as
+        a divergence (the #895 masking-regression check). Boundary entries at opened_at are kept.
+      * Proximity guard: a BT entry with a nearby live trade is KEPT (that's a real pairing, not
+        a position-cap decline) — mirrors apply_risk_gate_to_bt_entries's guard exactly.
+      * Reduces ONLY the BT count, never live trades. A live-side bug (phantom/flip) is
+        classified off the live side and untouched. A stuck / should-have-closed position is
+        caught by the exit-side checks (#564/#570 stale-fill, entry_suspect), not by this
+        entry-count comparison.
+      * closed_at is None (position still open at audit time) => the window is open-ended to
+        session end (live held through the rest of the session and could not re-enter).
+
+    Returns (filtered_entries, note); note is None when nothing was suppressed.
+    """
+    if not entries or not live_trades:
+        return entries, None
+
+    # Build live-held-position windows (opened_at, closed_at) and the live entry timestamps
+    # for the proximity guard. closed_at None => open-ended (still holding).
+    windows = []
+    live_ts = []
+    for lt in live_trades:
+        try:
+            o = _ts_naive(lt["opened_at"])
+        except (KeyError, TypeError):
+            continue
+        live_ts.append(o)
+        c_raw = lt.get("closed_at")
+        c = None
+        if c_raw is not None:
+            try:
+                c = _ts_naive(c_raw)
+            except (KeyError, TypeError):
+                c = None
+        windows.append((o, c))
+
+    if not windows:
+        return entries, None
+
+    def _strictly_inside_held_window(et) -> bool:
+        for (o, c) in windows:
+            if c is None:
+                if et > o:      # open-ended: live still holding after this entry
+                    return True
+            elif o < et < c:    # strict-inside a bounded held window
+                return True
+        return False
+
+    def _live_near(et) -> bool:
+        return any(abs((et - lts).total_seconds()) <= timing_tolerance_secs for lts in live_ts)
+
+    kept, suppressed = [], 0
+    for e in entries:
+        et = _ts_naive(e["time"])
+        if _strictly_inside_held_window(et) and not _live_near(et):
+            suppressed += 1     # live held a position across this signal and did not re-enter
+        else:
+            kept.append(e)
+
+    if suppressed <= 0:
+        return entries, None
+    return kept, (
+        f"suppressed {suppressed} BT re-entr{'y' if suppressed == 1 else 'ies'} inside "
+        f"live-held-position window(s) (max_positions model; {len(kept)} kept)"
+    )
+
+
+def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minutes_val, log_info=None,
+                        position_window_suppressed=False):
     """Classify the divergence into categories A-H (requires backtest signals).
 
     `log_info` (optional, #308): the parse_executor_logs() result. When
@@ -965,7 +1076,7 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     timing_tolerance_secs = tf_minutes_val * 60 * 3  # 3 bars of slack
 
     # Check C: flat-gate divergence (BT >> Live)
-    if bt_count > live_count * 10 and live_count > 0:
+    if bt_count > live_count * C_FLAT_GATE_BT_LIVE_RATIO and live_count > 0:
         # Verify first trade timing matches within 3 bars
         if bt_entries:
             bt_first = pd.Timestamp(bt_entries[0]["time"]).tz_convert(None) if pd.Timestamp(bt_entries[0]["time"]).tzinfo else pd.Timestamp(bt_entries[0]["time"])
@@ -976,14 +1087,15 @@ def classify_divergence(strategy, bt_entries, live_trades, rejections, tf_minute
     # Check A: exact match
     if bt_count == live_count and bt_dirs == live_dirs:
         # #761 anti-masking: for a strategy whose BT was risk-gate-suppressed
-        # (apply_risk_gate_to_bt_entries dropped post-gate entries), equal count+direction
-        # is NOT sufficient. Suppression can manufacture a count coincidence — a MISSED
-        # pre-gate BT signal + a PHANTOM post-gate live trade both reduce to count 1, same
-        # direction — that the count-only check would false-label A_MATCH, masking two real
-        # bugs (the :509 anti-criterion). For these strategies require the surviving entries
-        # to actually PAIR within timing tolerance; otherwise fall through so the divergence
-        # is surfaced. Non-gate strategies are unaffected (byte-identical classification).
-        if not _strategy_had_risk_gate(strategy, log_info) or (
+        # (apply_risk_gate_to_bt_entries dropped post-gate entries) OR position-window-
+        # suppressed (#895 apply_position_window_to_bt_entries dropped in-position re-entries),
+        # equal count+direction is NOT sufficient. Suppression can manufacture a count
+        # coincidence — a MISSED pre-suppression BT signal + a PHANTOM live trade both reduce
+        # to count 1, same direction — that the count-only check would false-label A_MATCH,
+        # masking two real bugs (the :509 anti-criterion). For these strategies require the
+        # surviving entries to actually PAIR within timing tolerance; otherwise fall through so
+        # the divergence is surfaced. Non-suppressed strategies are unaffected (byte-identical).
+        if (not _strategy_had_risk_gate(strategy, log_info) and not position_window_suppressed) or (
             count_unmatched_bt_entries(bt_entries, live_trades, timing_tolerance_secs) == 0
         ):
             # #571 Ask #3a — a would-be A_MATCH whose fill is entry_suspect is a
@@ -3496,11 +3608,24 @@ def main() -> int:
             # divergence -> A_MATCH). Positive-evidence-only + BT-count-only (never masks a
             # live-side bug). No-op when there is no gate evidence for this strategy.
             gate_note = None
+            pw_note = None
             if entries:
                 _gate_tol = TF_MINUTES.get(params.get("base_timeframe", "1m"), 1) * 60 * 3
                 entries, gate_note = apply_risk_gate_to_bt_entries(
                     entries, sid, log_info, live_trades, _gate_tol
                 )
+                # #895 — model live's max_positions / position-holding for grid-like seats:
+                # collapse the signal-only BT's in-position grid re-entries that live's
+                # position cap declined (grid_scalp C_FLAT_GATE BT>>live -> A_MATCH). GATED by
+                # _position_window_applies: only single-position seats (max_positions == 1) with
+                # the count-ratio grid signature — so every non-grid AND every pyramiding/uncapped
+                # seat is byte-identical (anti-masking). Positive-evidence-only (no live position
+                # => no-op inside the function).
+                _max_positions = s[12] if len(s) > 12 else None
+                if _position_window_applies(_max_positions, len(entries), len(live_trades)):
+                    entries, pw_note = apply_position_window_to_bt_entries(
+                        entries, live_trades, _gate_tol
+                    )
 
             if error and "No data" in error:
                 cat = "G_DATA_QUALITY"
@@ -3509,7 +3634,8 @@ def main() -> int:
                 base_tf = params.get("base_timeframe", "1m")
                 tf_mins = TF_MINUTES.get(base_tf, 1)
                 divergence_cat, divergence_explanation = classify_divergence(
-                    s, entries, live_trades, rejections, tf_mins, log_info
+                    s, entries, live_trades, rejections, tf_mins, log_info,
+                    position_window_suppressed=bool(pw_note),
                 )
                 base_sym = instr.split(".")[0]
                 if base_sym in rolled_instruments and divergence_cat.startswith("F_"):
@@ -3532,11 +3658,16 @@ def main() -> int:
                 base_tf = params.get("base_timeframe", "1m")
                 tf_mins = TF_MINUTES.get(base_tf, 1)
                 cat, explanation = classify_divergence(
-                    s, entries, live_trades, rejections, tf_mins, log_info
+                    s, entries, live_trades, rejections, tf_mins, log_info,
+                    position_window_suppressed=bool(pw_note),
                 )
                 # #761 A2 — keep a trace when the risk-gate model aligned the BT to live.
                 if gate_note:
                     explanation = f"{explanation} [risk-gate model: {gate_note}]"
+                # #895 — trace when the max_positions position-window model collapsed the
+                # signal-only grid re-entries to match live's held-position count.
+                if pw_note:
+                    explanation = f"{explanation} [max_positions model: {pw_note}]"
                 # G: downgrade F_BUG to B_DATA_SOURCE if the instrument rolled today
                 # (contract-roll divergence is expected, not an executor bug)
                 base_sym = instr.split(".")[0]
