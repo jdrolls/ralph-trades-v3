@@ -371,11 +371,19 @@ def main():
                 winner_order.append(winner_id)
             by_winner[winner_id].append((firm, size))
 
+        # ``winner_order`` holds winner ids as Python ``str`` (build_priority_queue
+        # SELECTs ``w.id::text``). ``winners.id`` is a PG ``UUID`` column, so binding
+        # a ``str`` list makes psycopg2 send ``text[]`` and PG has no ``uuid = text``
+        # operator (#907: firm-score nightly crashed with
+        # ``operator does not exist: uuid = text``). Cast the bind to ``uuid[]`` so the
+        # comparison is uuid = uuid; the whole codebase keys winner_id as text elsewhere
+        # (e.g. ``wfs.winner_id::text = n.winner_id``), so the str-keyed downstream dict
+        # stays correct.
         winner_rows_raw = db.execute(text("""
             SELECT id, strategy_type_id, instrument_id, parameters,
                    apex_potential_score, winner_mode
             FROM winners
-            WHERE id = ANY(:ids)
+            WHERE id = ANY(:ids::uuid[])
         """), {"ids": winner_order}).fetchall()
         winner_rows: dict[str, tuple] = {
             str(r[0]): (r[1], r[2], r[3], r[4], r[5])
