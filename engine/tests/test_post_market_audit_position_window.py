@@ -46,6 +46,34 @@ def _live(open_hhmm, close_hhmm=None, action="Buy"):
     }
 
 
+# ── _position_window_applies gate: single-position seats only (anti-masking) ──
+def test_gate_applies_for_single_position_grid_signature():
+    # max_positions == 1 AND BT > live * ratio AND live > 0.
+    assert M._position_window_applies(1, 154, 1) is True
+
+
+def test_gate_skips_pyramiding_seat_max_positions_gt_1():
+    # max_positions > 1 could legitimately stack a concurrent position -> suppressing an
+    # in-window BT re-entry would mask a "live under-stacked" divergence (Forge+Engineer MED).
+    assert M._position_window_applies(2, 154, 1) is False
+
+
+def test_gate_skips_uncapped_seat_max_positions_none():
+    # max_positions None = no cap (faithful execution) -> live COULD re-enter; a 154-vs-1 gap
+    # is then a genuine divergence, not a position-hold artifact -> never suppress.
+    assert M._position_window_applies(None, 154, 1) is False
+
+
+def test_gate_skips_non_grid_low_ratio():
+    # BT not >> live -> not the C_FLAT_GATE signature -> byte-identical classification.
+    assert M._position_window_applies(1, 9, 1) is False       # 9 == 1*ratio-1, not strictly >
+    assert M._position_window_applies(1, 20, 3) is False       # 20 <= 3*10
+
+
+def test_gate_skips_zero_live():
+    assert M._position_window_applies(1, 154, 0) is False
+
+
 # ── positive-evidence-only: no live position => never suppress ───────────────
 def test_no_live_trades_returns_unchanged():
     entries = [_e("14:00"), _e("14:30")]
@@ -110,11 +138,15 @@ def test_post_exit_missed_reentry_surfaces_as_divergence_not_a_match():
     bt = [_e("14:00"), _e("14:10"), _e("15:00")]  # 14:10 in-position; 15:00 is the missed re-entry
     out, note = M.apply_position_window_to_bt_entries(bt, live, timing_tolerance_secs=60)
     assert note is not None
+    # LOAD-BEARING assertion: the post-exit signal survives suppression (the masking regression).
     assert any(str(e["time"].time()) == "15:00:00" for e in out)  # post-exit signal survived
     cat, expl = M.classify_divergence(
         (8, "grid_scalp", "MES.v.0"), out, live, [], 1, None, position_window_suppressed=True
     )
-    # BT=2 (14:00 + 15:00) vs live=1: the surviving post-exit signal does not pair -> NOT A_MATCH.
+    # Corroborating (NOT the tightening's load-bearing test — bt=2 vs live=1 never reaches the
+    # A_MATCH branch; the A_MATCH pairing tightening is proven by
+    # test_suppression_cannot_manufacture_a_false_a_match, mutation-confirmed). Here we only
+    # confirm the surviving post-exit divergence is not swallowed into A_MATCH.
     assert cat != "A_MATCH", expl
 
 

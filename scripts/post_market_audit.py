@@ -393,7 +393,8 @@ def load_live_data(db, target_date):
         SELECT ls.id, w.strategy_type_id, w.instrument_id, w.parameters::text,
                COALESCE(sa.broker_account_name, sa.name), ls.contract_size,
                ls.daily_loss_limit, ls.max_drawdown,
-               ls.session_start, ls.session_end, ls.trading_days, sa.role
+               ls.session_start, ls.session_end, ls.trading_days, sa.role,
+               ls.max_positions
         FROM live_strategies ls
         JOIN winners w ON ls.winner_id = w.id
         JOIN sim_accounts sa ON ls.sim_account_id = sa.id
@@ -946,6 +947,29 @@ def apply_risk_gate_to_bt_entries(entries, strategy_id, log_info, live_trades=No
     return kept, (
         f"suppressed {suppressed} BT entr{'y' if suppressed == 1 else 'ies'} "
         f"({reason}, {where}; {len(kept)} kept)"
+    )
+
+
+def _position_window_applies(max_positions, bt_count, live_count) -> bool:
+    """Gate for the #895 position-window (max_positions) model. Apply ONLY when BOTH hold:
+
+      * the seat is SINGLE-position (``max_positions == 1``). The model's premise is that live
+        PROVABLY could not re-enter while holding — true only at a cap of 1. A pyramiding seat
+        (``max_positions > 1``) could legitimately stack another concurrent position, and
+        ``max_positions is None`` = no cap (faithful execution, executor.py:1474), so on either
+        of those a BT re-entry inside a held window is NOT an un-takeable position-cap decline —
+        suppressing it would MASK a real "live under-stacked / missed re-entry" divergence
+        (corroborated Forge + Engineer MED, #895 review). Those seats stay byte-identical.
+      * the seat shows the C_FLAT_GATE / grid signature: a signal-only BT count exceeding live's
+        by the ratio, with ``live_count > 0``.
+
+    All 302 live seats today are max_positions=1 (grid_scalp 322/329 included) or the lone
+    uncapped NULL; this gate future-proofs the >1 case both verifiers flagged.
+    """
+    return (
+        live_count > 0
+        and bt_count > live_count * C_FLAT_GATE_BT_LIVE_RATIO
+        and max_positions == 1
     )
 
 
@@ -3592,10 +3616,13 @@ def main() -> int:
                 )
                 # #895 — model live's max_positions / position-holding for grid-like seats:
                 # collapse the signal-only BT's in-position grid re-entries that live's
-                # position cap declined (grid_scalp C_FLAT_GATE BT>>live -> A_MATCH). SCOPED to
-                # the C_FLAT_GATE signature (BT > live * ratio) so every non-grid seat is
-                # byte-identical, and positive-evidence-only (no live position => no-op).
-                if live_trades and len(entries) > len(live_trades) * C_FLAT_GATE_BT_LIVE_RATIO:
+                # position cap declined (grid_scalp C_FLAT_GATE BT>>live -> A_MATCH). GATED by
+                # _position_window_applies: only single-position seats (max_positions == 1) with
+                # the count-ratio grid signature — so every non-grid AND every pyramiding/uncapped
+                # seat is byte-identical (anti-masking). Positive-evidence-only (no live position
+                # => no-op inside the function).
+                _max_positions = s[12] if len(s) > 12 else None
+                if _position_window_applies(_max_positions, len(entries), len(live_trades)):
                     entries, pw_note = apply_position_window_to_bt_entries(
                         entries, live_trades, _gate_tol
                     )
