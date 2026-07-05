@@ -12242,7 +12242,41 @@ class StrategyExecutor:
 
                 # V4.1.17: Compute expected session end in naive UTC for comparison.
                 # Bars index is naive UTC (see ibkr_feed._bar_to_dict → tzinfo stripped).
-                completeness_threshold = session_end_utc - timedelta(minutes=5)
+                #
+                # Issue #911: on CME equity-index early-close days (~11/yr — MLK,
+                # Presidents, Memorial, Juneteenth, day-before/of July 4, Labor,
+                # Thanksgiving, Black Friday, Christmas Eve) Globex halts ~13:00 ET,
+                # so the last bar legitimately lands hours short of the strategy's
+                # nominal 16:00 ET session end. Without clamping, that fires a
+                # futile ~3h gap-fill against a halted market plus a false
+                # 'Bar Export Short' Telegram. Clamp the expected end to the
+                # actual early close for the date; get_early_close() returns None
+                # on normal days (zero behaviour change) or if pmc is unavailable.
+                # A REAL feed drop BEFORE the early close still shorts the clamped
+                # threshold, so genuine subscription failures remain detected.
+                effective_session_end_utc = session_end_utc
+                try:
+                    from src.utils.trading_calendar import get_early_close
+                    early_close = get_early_close(today_et)
+                    if early_close is not None:
+                        early_close_utc = early_close.astimezone(_tz.utc).replace(
+                            tzinfo=None
+                        )
+                        if early_close_utc < effective_session_end_utc:
+                            effective_session_end_utc = early_close_utc
+                            log.info(
+                                "daily_bar_export_early_close_clamp: instrument=%s "
+                                "date=%s nominal_end=%s clamped_end=%s",
+                                instrument_id, today_et, session_end_utc,
+                                effective_session_end_utc,
+                            )
+                except Exception as ec_err:  # noqa: BLE001 — never break the export
+                    log.debug(
+                        "daily_bar_export_early_close_clamp_skipped: instrument=%s "
+                        "date=%s error=%s", instrument_id, today_et, str(ec_err),
+                    )
+
+                completeness_threshold = effective_session_end_utc - timedelta(minutes=5)
 
                 last_bar = bars.index.max()
 
@@ -12252,7 +12286,7 @@ class StrategyExecutor:
                     log.warning(
                         "daily_bar_export_gap_detected: instrument=%s last_bar=%s "
                         "expected_end=%s — fetching gap",
-                        instrument_id, last_bar, session_end_utc,
+                        instrument_id, last_bar, effective_session_end_utc,
                     )
                     # V4.1.29 (issue #159): chunked retry — partial recovery
                     # beats none. 1h chunks ride well under IB's 86400 S limit
@@ -12272,11 +12306,11 @@ class StrategyExecutor:
                 # Telegram listing all affected instruments, 60-min dedup on
                 # the combined-list signature.
                 if last_bar < completeness_threshold:
-                    gap_minutes = int((session_end_utc - last_bar).total_seconds() / 60)
+                    gap_minutes = int((effective_session_end_utc - last_bar).total_seconds() / 60)
                     log.warning(
                         "daily_bar_export_short: instrument=%s last_bar=%s "
                         "expected_end=%s gap_minutes=%d",
-                        instrument_id, last_bar, session_end_utc, gap_minutes,
+                        instrument_id, last_bar, effective_session_end_utc, gap_minutes,
                     )
                     self._buffer_bar_export_short(instrument_id, last_bar, gap_minutes)
 

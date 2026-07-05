@@ -9,7 +9,7 @@ Tests cover:
 """
 
 import pytest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import pandas as pd
 
 from src.utils import trading_calendar as tc
@@ -462,3 +462,151 @@ class TestIssue886Regression:
             f"seed: {[str(w.message)[:120] for w in fallback_warnings]}"
         )
         assert date(2026, 7, 3) not in result
+
+
+class TestIssue911EarlyClose:
+    """Issue #911: get_early_close() sources CME equity-index early-close times
+    (~13:00 ET on ~11 days/yr) so daily-bar completeness checks can clamp their
+    expected session end and stop false-alarming 'Bar Export Short' on days the
+    market legitimately closed early."""
+
+    def _require_pmc(self):
+        try:
+            import pandas_market_calendars  # noqa: F401
+        except ImportError:
+            pytest.skip("pandas_market_calendars not installed")
+
+    def test_known_early_close_returns_13et(self):
+        """A recognized early-close day returns a 13:00 ET close (in UTC)."""
+        self._require_pmc()
+        from zoneinfo import ZoneInfo
+
+        # 2025-11-28 = Black Friday (day after Thanksgiving) — CME equity index
+        # halts at 13:00 ET. 2025-07-03 = day before Independence Day — same.
+        for d in (date(2025, 11, 28), date(2025, 7, 3), date(2025, 5, 26)):
+            ec = tc.get_early_close(d)
+            assert ec is not None, f"{d}: expected an early close, got None"
+            assert ec.tzinfo is not None, "early close must be tz-aware"
+            et = ec.astimezone(ZoneInfo("America/New_York"))
+            assert et.date() == d
+            assert (et.hour, et.minute) == (13, 0), (
+                f"{d}: expected 13:00 ET early close, got {et.time()}"
+            )
+
+    def test_normal_day_returns_none(self):
+        """A normal full-length session returns None (zero clamp / no change)."""
+        self._require_pmc()
+        # 2025-07-07 (Mon), 2025-11-26 (Wed) — ordinary trading days.
+        assert tc.get_early_close(date(2025, 7, 7)) is None
+        assert tc.get_early_close(date(2025, 11, 26)) is None
+
+    def test_full_closure_returns_none(self):
+        """A full CME closure (Christmas) is not in the equity schedule at all,
+        so get_early_close returns None — and is_trading_day filters it upstream
+        so the clamp is never reached on those days anyway."""
+        self._require_pmc()
+        assert tc.get_early_close(date(2025, 12, 25)) is None  # Christmas
+        assert is_trading_day(date(2025, 12, 25)) is False
+
+    def test_weekend_returns_none(self):
+        """A weekend has no equity session → None."""
+        self._require_pmc()
+        assert tc.get_early_close(date(2025, 7, 5)) is None  # Saturday
+
+    def test_degrades_to_none_when_pmc_unavailable(self, monkeypatch):
+        """If pmc import fails inside get_early_close, it returns None (callers
+        fall back to unclamped behaviour) rather than raising."""
+        import builtins
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "pandas_market_calendars":
+                raise ImportError("forced for test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        # Clear the lru_cache so the patched import path is actually exercised.
+        tc.get_early_close.cache_clear()
+        try:
+            assert tc.get_early_close(date(2025, 11, 28)) is None
+        finally:
+            tc.get_early_close.cache_clear()
+
+
+class TestIssue911PartialSetFloor:
+    """Issue #911: _build_cme_holidays() must reject a NON-empty but partial
+    pmc holiday set (a year contributing <2 full closures) and fall back to the
+    seed — the prior code only rejected a fully-empty set, so a source that
+    populated only some years would silently narrow is_trading_day() and trade
+    a closed market."""
+
+    def _window_years(self):
+        current = datetime.now(timezone.utc).year
+        return range(current - tc._HOLIDAY_LOOKBACK, current + tc._HOLIDAY_LOOKAHEAD + 1)
+
+    def _healthy_set(self):
+        s: set = set()
+        for y in self._window_years():
+            s |= {date(y, 1, 1), date(y, 4, 10), date(y, 12, 25)}
+        return s
+
+    def test_healthy_full_window_set_is_accepted(self, monkeypatch):
+        """A set with ≥2 full closures for every window year passes the floor
+        and is returned verbatim — no fallback warning."""
+        healthy = self._healthy_set()
+        monkeypatch.setattr(tc, "_load_cme_holidays_from_pmc", lambda: healthy)
+        import warnings as _w
+
+        with _w.catch_warnings(record=True) as caught:
+            _w.simplefilter("always")
+            result = tc._build_cme_holidays()
+        fallback = [w for w in caught if "falling back" in str(w.message)]
+        assert not fallback, f"healthy set should not warn: {[str(w.message) for w in fallback]}"
+        assert result == healthy
+
+    def test_partial_set_thin_year_falls_back_to_seed(self, monkeypatch):
+        """A set where one window year has <2 closures trips the floor → warns
+        'falling back' and returns the seed."""
+        current = datetime.now(timezone.utc).year
+        thin = self._healthy_set() - {date(current, 4, 10), date(current, 12, 25)}
+        # current year now has only Jan 1 (1 < 2).
+        monkeypatch.setattr(tc, "_load_cme_holidays_from_pmc", lambda: thin)
+
+        with pytest.warns(UserWarning, match="falling back"):
+            result = tc._build_cme_holidays()
+        # Fell back to the seed (full-closure seed contents present).
+        assert date(2025, 12, 25) in result
+        assert date(2027, 12, 24) in result
+
+    def test_empty_set_still_falls_back(self, monkeypatch):
+        """The original empty-set rejection is preserved."""
+        monkeypatch.setattr(tc, "_load_cme_holidays_from_pmc", lambda: set())
+        with pytest.warns(UserWarning, match="falling back"):
+            result = tc._build_cme_holidays()
+        assert date(2025, 12, 25) in result
+
+    def test_importerror_branch_logs(self, monkeypatch, caplog):
+        """Issue #911 nit: the ImportError fallback branch must ALSO log (not
+        just warn), so the fallback is visible in the log file even when stderr
+        is discarded (the backfill gate runs under 2>/dev/null)."""
+        import builtins
+        import logging as _logging
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "pandas_market_calendars":
+                raise ImportError("forced for test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        caplog.set_level(_logging.WARNING, logger="src.utils.trading_calendar")
+        import warnings as _w
+
+        with _w.catch_warnings():
+            _w.simplefilter("ignore")
+            tc._build_cme_holidays()
+        assert "pandas_market_calendars not installed" in caplog.text, (
+            f"ImportError branch must log a warning; caplog: {caplog.text!r}"
+        )

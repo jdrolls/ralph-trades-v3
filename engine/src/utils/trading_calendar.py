@@ -39,7 +39,7 @@ years out (apex phase planning, etc.) is correct.
 
 import logging
 import warnings
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import List, Set, Optional, Union, Any, TYPE_CHECKING
 from functools import lru_cache
 
@@ -127,7 +127,7 @@ def _load_cme_holidays_from_pmc() -> Set[date]:
     # bugs meant this loader had NEVER successfully run and every import
     # silently fell back to the (also-wrong) hardcoded seed.
     cal = mcal.get_calendar("us_futures")
-    this_year = datetime.utcnow().year
+    this_year = datetime.now(timezone.utc).year
     lo = date(this_year - _HOLIDAY_LOOKBACK, 1, 1)
     hi = date(this_year + _HOLIDAY_LOOKAHEAD, 12, 31)
     # ``cal.holidays()`` returns a ``CustomBusinessDay`` whose ``.holidays``
@@ -152,6 +152,31 @@ def _build_cme_holidays() -> Set[date]:
         loaded = _load_cme_holidays_from_pmc()
         if not loaded:
             raise RuntimeError("pandas_market_calendars returned empty holiday set")
+        # Issue #911: partial-set sanity floor. A healthy ``us_futures`` load
+        # yields exactly 3 full closures per year (New Year's, Good Friday,
+        # Christmas). The prior empty-check let a NON-empty but partial/garbage
+        # set through — a source that populated only some years would silently
+        # NARROW the holiday set and make ``is_trading_day()`` return True on
+        # real full closures (the dangerous direction: trading a closed market).
+        # Require every year in the materialisation window to contribute ≥2 full
+        # closures (≥2, not 3, tolerates a boundary weekend-observance quirk);
+        # otherwise treat the load as untrustworthy and fall back to the seed.
+        this_year = datetime.now(timezone.utc).year
+        per_year: dict[int, int] = {}
+        for h in loaded:
+            per_year[h.year] = per_year.get(h.year, 0) + 1
+        thin_years = [
+            y
+            for y in range(
+                this_year - _HOLIDAY_LOOKBACK, this_year + _HOLIDAY_LOOKAHEAD + 1
+            )
+            if per_year.get(y, 0) < 2
+        ]
+        if thin_years:
+            raise RuntimeError(
+                "pandas_market_calendars us_futures returned a partial holiday "
+                f"set: years {thin_years} have <2 full closures (expected 3/yr)"
+            )
         return loaded
     except ImportError as exc:
         warnings.warn(
@@ -161,6 +186,15 @@ def _build_cme_holidays() -> Set[date]:
             f"current. ({exc})",
             UserWarning,
             stacklevel=2,
+        )
+        # Issue #911 nit: mirror the general-Exception branch and ALSO log, so
+        # the fallback is visible in the log file even when Python warnings are
+        # silenced or stderr is discarded (the daily-ibkr-backfill gate runs the
+        # importing process under ``2>/dev/null``, which swallows warn output).
+        logger.warning(
+            "pandas_market_calendars not installed; using hardcoded CME_HOLIDAYS "
+            "seed (valid through 2031). Install it to keep the set current. (%s)",
+            exc,
         )
     except Exception as exc:  # noqa: BLE001 — defensive, surface any pmc failure
         warnings.warn(
@@ -175,7 +209,7 @@ def _build_cme_holidays() -> Set[date]:
     # Fallback path. Also emit a staleness warning if the seed's max year is
     # already behind the current year + 1.
     max_seed_year = max(d.year for d in _CME_HOLIDAYS_SEED)
-    current_year = datetime.utcnow().year
+    current_year = datetime.now(timezone.utc).year
     if max_seed_year < current_year + 1:
         warnings.warn(
             f"CME_HOLIDAYS fallback seed ends at {max_seed_year} but current "
@@ -237,6 +271,60 @@ def is_trading_day(d: date) -> bool:
         return False
 
     return True
+
+
+@lru_cache(maxsize=512)
+def get_early_close(d: date) -> Optional[datetime]:
+    """Return the CME equity-index early-close time (UTC, tz-aware) for ``d``.
+
+    On ~11 sessions/year (MLK, Presidents Day, Memorial Day, Juneteenth, the
+    day before and of Independence Day, Labor Day, Thanksgiving, Black Friday,
+    Christmas Eve) CME equity-index Globex halts around 13:00 ET — hours short
+    of the RTH 16:00 ET close. Daily-bar completeness checks must clamp their
+    expected session end to this time on those days, or they false-alarm a
+    "Bar Export Short" against a market that closed early (issue #911).
+
+    Args:
+        d: The date to check.
+
+    Returns:
+        The early-close instant as a tz-aware UTC ``datetime`` if ``d`` is a
+        recognized CME equity-index early-close day; otherwise ``None`` (normal
+        full session, full closure, weekend, or — defensively — any failure to
+        source the schedule, so callers degrade to their unclamped behaviour
+        rather than crash).
+
+    Source: ``pandas_market_calendars`` ``CME_Equity`` — the calendar that
+    models these intraday early closes. NOTE: ``us_futures`` (the full-closure
+    source used by ``is_trading_day``) does NOT model early closes — its
+    ``early_closes()`` is empty — so it cannot be reused here (issue #911). The
+    two calendars are consistent for this use: ``is_trading_day`` filters the
+    full closures (New Year's, Good Friday, Christmas) upstream, so those never
+    reach this clamp; the remaining early-close days are exactly the set above.
+    """
+    try:
+        import pandas_market_calendars as mcal  # type: ignore[import-untyped]
+
+        cal = mcal.get_calendar("CME_Equity")
+        iso = d.isoformat()
+        sched = cal.schedule(iso, iso)
+        if sched.empty:
+            # d is a FULL CME_Equity closure — no early-close clamp applies.
+            return None
+        early = cal.early_closes(sched)
+        if early.empty:
+            # Normal full-length session.
+            return None
+        market_close = early.iloc[0]["market_close"]
+        # ``market_close`` is a tz-aware pandas Timestamp in UTC; hand back a
+        # plain tz-aware ``datetime`` for the caller to convert as it sees fit.
+        return market_close.to_pydatetime()
+    except Exception:  # noqa: BLE001 — never let a calendar hiccup break callers
+        logger.debug(
+            "get_early_close: could not source early close for %s; "
+            "no clamp applied", d, exc_info=True,
+        )
+        return None
 
 
 def count_trading_days(start: date, end: date) -> int:
