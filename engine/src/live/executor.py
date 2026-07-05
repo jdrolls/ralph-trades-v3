@@ -54,6 +54,8 @@ from src.live._flatten_recovery import (
     format_recovered_seat_leftover_msg,
     format_recovery_exhausted_msg,
     format_recovery_success_msg,
+    instrument_matches,
+    instrument_root,
     log_flatten_attempt,
     match_bracket_orders,
     reverify_siblings_after_global_cancel,
@@ -6626,7 +6628,7 @@ class StrategyExecutor:
             sibling_open = max(
                 self._count_open_sibling_positions(strategy.id),
                 await self._count_open_sibling_positions_broker(
-                    strategy.broker_account_name
+                    strategy.broker_account_name, ct_instrument,
                 ),
             )
 
@@ -6803,10 +6805,10 @@ class StrategyExecutor:
             return 1
 
     async def _count_open_sibling_positions_broker(
-        self, exclude_account_name: str,
+        self, exclude_account_name: str, exclude_instrument: str = "",
     ) -> int:
-        """#841: count broker-OPEN positions on accounts OTHER than the recovering
-        seat's, from CrossTrade /positions (all accounts, unfiltered).
+        """#841: count broker-OPEN sibling positions from CrossTrade /positions
+        (all accounts, unfiltered).
 
         Closes the DB-vs-broker TOCTOU in the skip decision: a sibling that FILLED
         on the broker but is not yet booked to live_positions (sub-second fast-poll
@@ -6814,9 +6816,19 @@ class StrategyExecutor:
         would fire and strip its stop. Broker /positions is the ground truth, so
         combining the two (max) closes the window.
 
+        #898 gap-1: a sibling is any open broker position that is NOT the recovering
+        seat's OWN — keyed on (account, instrument-root). The old code excluded the
+        WHOLE recovering account (`account != exclude_account_name`), so a
+        filled-but-unbooked sibling on the SAME account but a DIFFERENT instrument
+        counted 0 and the global cancel could strip its stop. Now only the recovering
+        seat's own (exclude_account_name, root(exclude_instrument)) pair is excluded;
+        a same-account other-instrument open position counts as an exposed sibling.
+        exclude_instrument defaults to "" (root "") — a value no real position carries
+        — so an unspecified instrument excludes nothing and errs TOWARD skip (safe).
+
         CrossTrade's ?account= filter is broken, so get_positions(None) returns
         EVERY account's open positions; PositionInfo already drops flat (qty==0)
-        rows. Counts DISTINCT other accounts holding an open position. Fail-safe:
+        rows. Counts DISTINCT (account, instrument-root) sibling pairs. Fail-safe:
         on a query error return 1 so recovery ERRS TOWARD skipping the
         fleet-stripping cancel, mirroring the DB counter's posture.
 
@@ -6835,12 +6847,17 @@ class StrategyExecutor:
                 exclude_account_name, str(e),
             )
             return 1
-        other_accounts = {
-            p.account_name
+        exclude_root = instrument_root(exclude_instrument)
+        sibling_keys = {
+            (p.account_name, instrument_root(getattr(p, "instrument", "") or ""))
             for p in positions
-            if getattr(p, "net_pos", 0) != 0 and p.account_name != exclude_account_name
+            if getattr(p, "net_pos", 0) != 0
+            and not (
+                p.account_name == exclude_account_name
+                and instrument_root(getattr(p, "instrument", "") or "") == exclude_root
+            )
         }
-        return len(other_accounts)
+        return len(sibling_keys)
 
     async def _reverify_fleet_brackets_after_global_cancel(
         self, exclude_strategy_id: int,
@@ -6909,14 +6926,13 @@ class StrategyExecutor:
                 or getattr(seat, "instrument_id", "")
                 or ""
             )
-            seat_base = seat_instr.replace(".v.0", "")
             for p in broker_open:
                 if p.account_name != seat.broker_account_name:
                     continue
-                p_inst = (getattr(p, "instrument", "") or "").replace(" ", "").split(" ")[0]
-                # Same prefix rule as the pure-core matcher (handles ".v.0" strip
-                # + contract-month suffixes on either side).
-                if p_inst.startswith(seat_base) or seat_base.startswith(p_inst):
+                # #898 gap-5: collision-safe ROOT equality (the shared matcher),
+                # not the old bidirectional startswith — an SI seat must not be
+                # dragged in by a SIL position on the same account.
+                if instrument_matches(getattr(p, "instrument", "") or "", seat_instr):
                     return True
             return False
 
@@ -6934,13 +6950,23 @@ class StrategyExecutor:
             exclude_strategy_id, len(siblings),
         )
 
+        # #898 gap-3: fail-CLOSED /orders read for the sibling re-verify. Without
+        # raise_on_degraded a degraded /orders body normalizes to [] → the pure core
+        # sees 'no Working STOP' → declares a bracketed sibling confirmed_naked (and,
+        # with ralph_auto_flatten_on_naked_bracket on, flattens a HEALTHY seat).
+        # raise_on_degraded=True RAISES → the core retries then pages 'unconfirmed'
+        # (confirmed_naked=False), never auto-flattening on a degraded read. Mirrors
+        # the #841 leftover-net _get_orders_fail_closed wrapper.
+        async def _get_orders_strict(account_name):
+            return await self.ct_trader.get_orders(account_name, raise_on_degraded=True)
+
         # Delegate to the dependency-injected pure core (unit-testable without
         # the executor). It reuses match_bracket_orders (identical naked-detection
         # as _try_save_bracket_order_ids) and routes confirmed-naked seats through
         # _handle_naked_bracket (page + gated emergency-flatten).
         outcomes = await reverify_siblings_after_global_cancel(
             siblings=siblings,
-            get_orders=self.ct_trader.get_orders,
+            get_orders=_get_orders_strict,
             on_naked=self._handle_naked_bracket,
         )
         naked = [o for o in outcomes if o.get("action") == "routed_naked"]
@@ -6969,7 +6995,9 @@ class StrategyExecutor:
         async def _siblings_exposed() -> int:
             return max(
                 self._count_open_sibling_positions(strategy.id),
-                await self._count_open_sibling_positions_broker(exclude_account),
+                await self._count_open_sibling_positions_broker(
+                    exclude_account, ct_instrument,
+                ),
             )
 
         def _on_unclearable(strat, instrument, order_ids, *, reason) -> None:

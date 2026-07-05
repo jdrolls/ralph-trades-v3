@@ -254,14 +254,29 @@ class CrossTradeClient:
         CrossTradeAPIError instead of normalizing to []. Without this a degraded
         read masquerades as 'no open positions', so a consumer that treats [] as
         'confirmed flat' (the follower-liveness heartbeat) silently fails OPEN.
-        Default False preserves every existing caller byte-for-byte."""
+        Default False preserves every existing caller byte-for-byte.
+
+        #898 gap-4: a body that CARRIES the 'positions' key but whose value is not a
+        list — {'positions': null} or an error envelope like
+        {'positions': null, 'success': false} — used to slip past the bare
+        "'positions' in result" check and be returned verbatim (a non-list, e.g.
+        None) even in strict mode, so a keyed-but-degraded read never raised. Now a
+        non-list value RAISES in strict mode and normalizes to [] otherwise (this
+        function is typed -> list[dict] and must never return a non-list)."""
         if account:
             result = await self.get(f"/positions?account={account}")
         else:
             result = await self.get("/positions")
         # Response format: {"positions": [...], "count": N, "success": true}
         if isinstance(result, dict) and "positions" in result:
-            return result["positions"]
+            val = result["positions"]
+            if isinstance(val, list):
+                return val
+            if raise_on_degraded:
+                raise CrossTradeAPIError(
+                    f"degraded /positions response ('positions' present but not a list): "
+                    f"{type(val).__name__} {str(val)[:200]}")
+            return []
         if isinstance(result, list):
             return result
         if raise_on_degraded:
@@ -281,13 +296,27 @@ class CrossTradeClient:
         /orders read masquerades as 'no working orders', so a consumer that treats
         [] as 'no resting bracket legs' (the #841 recovered-seat leftover-leg net)
         silently fails OPEN and leaves a resting leg uncleared. Default False
-        preserves every existing caller byte-for-byte."""
+        preserves every existing caller byte-for-byte.
+
+        #898 gap-4: a body that CARRIES the 'orders' key but whose value is not a
+        list — {'orders': null} or an error envelope like
+        {'orders': null, 'success': false} — used to slip past the bare
+        "'orders' in result" check and be returned verbatim (a non-list, e.g. None)
+        even in strict mode, so a keyed-but-degraded read never raised. Now a
+        non-list value RAISES in strict mode and normalizes to [] otherwise."""
         if account:
             result = await self.get(f"/orders?account={account}")
         else:
             result = await self.get("/orders")
         if isinstance(result, dict) and "orders" in result:
-            return result["orders"]
+            val = result["orders"]
+            if isinstance(val, list):
+                return val
+            if raise_on_degraded:
+                raise CrossTradeAPIError(
+                    f"degraded /orders response ('orders' present but not a list): "
+                    f"{type(val).__name__} {str(val)[:200]}")
+            return []
         if isinstance(result, list):
             return result
         if raise_on_degraded:

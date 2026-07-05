@@ -61,6 +61,31 @@ def test_bare_list_returned_when_strict():
     assert _get_orders(body, raise_on_degraded=True) == body
 
 
+def test_keyed_but_non_list_raises_when_strict():
+    """#898 gap-4: a body that CARRIES the 'orders' key but whose value is not a list
+    ({'orders': null}, or an error envelope keying it to a non-list) used to slip past
+    the "'orders' in result" check and return a non-list (None) even in strict mode.
+    Now it RAISES in strict mode."""
+    for bad in ({"orders": None},
+                {"orders": None, "success": False, "error": "down"},
+                {"orders": {"unexpected": "shape"}},
+                {"orders": "oops"}):
+        raised = False
+        try:
+            _get_orders(bad, raise_on_degraded=True)
+        except CrossTradeAPIError:
+            raised = True
+        assert raised, f"expected CrossTradeAPIError for keyed-but-non-list body {bad!r}"
+
+
+def test_keyed_but_non_list_normalizes_to_empty_when_not_strict():
+    """#898 gap-4: in the default (non-strict) mode a keyed-but-non-list value
+    normalizes to [] — never a non-list (the function is typed -> list[dict])."""
+    assert _get_orders({"orders": None}) == []
+    assert _get_orders({"orders": {"unexpected": "shape"}}) == []
+    assert _get_orders({"orders": "oops"}) == []
+
+
 def test_default_off_preserves_empty_normalization():
     """Every existing caller (default raise_on_degraded=False) keeps the
     []-on-degraded behavior byte-for-byte — zero blast radius."""

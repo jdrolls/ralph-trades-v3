@@ -46,6 +46,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time as _time_mod
 from datetime import datetime
 from pathlib import Path
@@ -139,6 +140,60 @@ def log_flatten_attempt(
         log.warning("flatten_retry_log_write_failed: error=%s", str(e))
 
 
+# #898 gap-5: SI↔SIL prefix collision in the shared instrument matcher.
+# The old bidirectional `a.startswith(b) or b.startswith(a)` dragged an SI seat
+# onto a SIL position (SIL startswith SI) — a wrong-instrument match. Silver
+# (SI/SIL) is dormant so the collision is latent, but the shared matcher is the
+# single source of truth for naked-bracket / leftover-leg / flat-verify decisions,
+# so it must not conflate two distinct instruments. Fix: extract the collision-safe
+# ROOT symbol and compare with EXACT equality.
+#
+# A trailing futures contract-month suffix is a month code (F G H J K M N Q U V X Z)
+# or a 3-letter month abbreviation, followed by a 1-2 digit year — anchored to END so
+# an embedded token isn't mistaken for a suffix. Stripping it off "MESU5"/"MESJUN26"
+# leaves "MES"; on "SILU26" the trailing "U26" strips to leave "SIL" (NOT "SI"), so
+# SIL and SI no longer collide.
+_MONTH_SUFFIX_RE = re.compile(
+    r"(?:[FGHJKMNQUVXZ]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{1,2}$"
+)
+
+
+def instrument_root(instrument: str) -> str:
+    """Collision-safe root symbol from a CrossTrade instrument/position string.
+
+    CT instruments arrive space-separated ('MES JUN26'), glued ('MESU5'), or as a
+    bare / continuous root ('ES', 'ES.v.0'). Returns the ROOT:
+      1. strip a '.v.0' continuous-contract suffix,
+      2. take the whitespace-delimited first token,
+      3. strip a trailing contract-month suffix (month code/abbrev + 1-2 digit year)
+         IFF that leaves a non-empty root — so 'MESU5'->'MES', 'MESJUN26'->'MES',
+         but 'SILU26'->'SIL' (its 'U26' strips to 'SIL', not 'SI') and a bare
+         month-like token is left intact.
+    Callers compare roots with EXACT equality, which does not collide SI with SIL. (#898)
+    """
+    tokens = (instrument or "").replace(".v.0", "").split()
+    if not tokens:
+        return ""
+    root = tokens[0]
+    m = _MONTH_SUFFIX_RE.search(root)
+    if m and m.start() > 0:
+        return root[: m.start()]
+    return root
+
+
+def instrument_matches(candidate_instrument: str, seat_instrument: str) -> bool:
+    """True iff two instrument strings share the same collision-safe root symbol.
+
+    Replaces the old bidirectional prefix match
+    (`a.startswith(b) or b.startswith(a)`) at every shared-matcher call site so an
+    SI seat is never dragged onto a SIL position (issue #898). Both sides are
+    root-normalized, so 'MES' matches 'MES JUN26'/'MESU5'/'MES.v.0' but 'SI' does
+    NOT match 'SIL SEP26'.
+    """
+    root = instrument_root(candidate_instrument)
+    return root != "" and root == instrument_root(seat_instrument)
+
+
 def _verify_flat(positions, base_symbol: str) -> bool:
     """Return True iff CT /positions shows no open position for base_symbol.
 
@@ -146,11 +201,13 @@ def _verify_flat(positions, base_symbol: str) -> bool:
     recovery loop applies the same "still open?" check as the primary
     flatten path. Caller passes positions (list[PositionInfo]) so we don't
     couple this helper to the CT trader instance.
+
+    #898 gap-5: uses the shared collision-safe instrument_matches so an SI flatten
+    check is not falsely held open by a sibling SIL position.
     """
     for p in positions:
         try:
-            instr_first_token = (p.instrument or "").replace(" ", "").split(" ")[0]
-            if instr_first_token.startswith(base_symbol):
+            if instrument_matches(p.instrument or "", base_symbol):
                 return False
         except Exception:
             continue
@@ -171,17 +228,18 @@ def match_bracket_orders(
     A CrossTrade /orders row looks like:
         {"orderId": "<32-hex>", "instrument": "MES JUN26", "orderType": "stop"|"limit"|...}
     Order IDs are 32-char hex UUID strings (issue #141) — returned as str.
-    Instrument matches when either token prefixes the other (handles ".v.0"
-    stripping and contract-month suffixes on both sides).
+    Instrument matches on collision-safe ROOT equality (instrument_matches, #898):
+    handles ".v.0" stripping and contract-month suffixes without the old
+    bidirectional-prefix SI↔SIL collision.
     """
     tp_id: Optional[str] = None
     sl_id: Optional[str] = None
     for o in ct_orders:
         try:
-            o_inst = (o.get("instrument", "") or "").replace(" ", "").split(" ")[0]
+            o_inst = o.get("instrument", "") or ""
         except AttributeError:
             continue
-        if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+        if not instrument_matches(o_inst, base_symbol):
             continue
         o_type = (o.get("orderType", o.get("type", "")) or "").lower()
         o_id = o.get("orderId") or o.get("id")
@@ -204,16 +262,16 @@ def orders_for_instrument(ct_orders: list, base_symbol: str) -> list[str]:
     recovered-seat leftover-leg net, where any resting order (a leftover TP limit
     OR a leftover SL stop) is a phantom-re-entry hazard on a now-flat seat, and the
     operator page needs the full list. Uses the identical instrument-match rule as
-    match_bracket_orders (either token prefixes the other), so the two agree on
-    which rows belong to the seat.
+    match_bracket_orders (collision-safe ROOT equality, instrument_matches, #898), so
+    the two agree on which rows belong to the seat.
     """
     ids: list[str] = []
     for o in ct_orders:
         try:
-            o_inst = (o.get("instrument", "") or "").replace(" ", "").split(" ")[0]
+            o_inst = o.get("instrument", "") or ""
         except AttributeError:
             continue
-        if not (o_inst.startswith(base_symbol) or base_symbol.startswith(o_inst)):
+        if not instrument_matches(o_inst, base_symbol):
             continue
         o_id = o.get("orderId") or o.get("id")
         if o_id:
