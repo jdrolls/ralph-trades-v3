@@ -158,7 +158,9 @@ class TestExportDailyBarsTradingDayGate:
         [
             (date(2026, 5, 16), False, "Saturday"),
             (date(2026, 5, 17), False, "Sunday"),
-            (date(2026, 5, 25), False, "Memorial Day (CME holiday)"),
+            (date(2026, 12, 25), False, "Christmas (full CME closure)"),
+            (date(2026, 5, 25), True, "Memorial Day (CME early-close = trading day, #886)"),
+            (date(2026, 7, 3), True, "2026-07-03 federal observed holiday — CME OPEN (issue #886)"),
             (date(2026, 5, 19), True, "Tuesday (trading day)"),
         ],
     )

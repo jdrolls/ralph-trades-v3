@@ -11,12 +11,26 @@ Key distinction:
 A strategy that only trades once per week will take 5x longer in tradeable days
 than its "days with trades" would suggest.
 
-Holiday sourcing (issue #287):
-- Primary: ``pandas_market_calendars`` (``CMEGlobex_Futures`` exchange).
-  Holiday rules are bundled in the package — no network call at import.
-- Fallback: the ``_CME_HOLIDAYS_SEED`` literal below (covers 2024-2027). Used
+Holiday sourcing (issue #287, corrected by issue #886):
+- Primary: ``pandas_market_calendars`` (``us_futures`` calendar — CME Globex
+  FULL-closure days only). Holiday rules are bundled in the package — no
+  network call at import.
+- Fallback: the ``_CME_HOLIDAYS_SEED`` literal below (covers 2024-2031). Used
   only when ``pandas_market_calendars`` is unavailable. On fallback, a warning
   is emitted at module-import time so silence cannot mask staleness.
+
+Holiday SEMANTICS (issue #886): a "holiday" here means a FULL CME Globex
+closure — only New Year's Day, Good Friday, and Christmas (observed). All
+other US holidays (MLK, Presidents Day, Memorial Day, Juneteenth,
+Independence Day, Labor Day, Thanksgiving) are EARLY-CLOSE sessions on CME:
+Globex trades a real (shortened) session, real fills occur, and daily bars
+exist — so ``is_trading_day()`` returns True for them. Receipt: 2026-07-03
+(the federal "observed" Independence Day for Saturday July 4) traded a full
+normal CME session (107 live executions), but the old federal-style holiday
+list flagged it closed, which skipped the entire daily_bars export sweep and
+blocked the post-market audit. CME does NOT follow the 5 U.S.C. 6103
+Saturday→Friday federal observance rule. Never re-add federal-calendar
+observance dates to this module.
 
 The auto-sourced range is ``[current_year - 4, current_year + 5]`` so that
 historical backtests still resolve and any forward projection up to five
@@ -39,53 +53,48 @@ logger = logging.getLogger(__name__)
 # unavailable. The auto-sourced ``CME_HOLIDAYS`` below supersedes this on
 # every healthy import. Do NOT extend this seed annually — fix the source
 # dependency instead.
-# Source: CME Group Holiday Calendar
+#
+# FULL-CLOSURE days only (issue #886): New Year's Day, Good Friday, and
+# Christmas (observed). Mirrors ``pandas_market_calendars`` ``us_futures``
+# verbatim for 2024-2031. Early-close holidays (MLK, Presidents, Memorial,
+# Juneteenth, Independence Day, Labor Day, Thanksgiving) are TRADING days —
+# see module docstring. NEVER add a federal Saturday→Friday "observed" date
+# (e.g. 2026-07-03): CME trades those days.
 _CME_HOLIDAYS_SEED: Set[date] = {
     # 2024
-    date(2024, 1, 1),  # New Year's Day
-    date(2024, 1, 15),  # MLK Day
-    date(2024, 2, 19),  # Presidents Day
-    date(2024, 3, 29),  # Good Friday
-    date(2024, 5, 27),  # Memorial Day
-    date(2024, 6, 19),  # Juneteenth
-    date(2024, 7, 4),  # Independence Day
-    date(2024, 9, 2),  # Labor Day
-    date(2024, 11, 28),  # Thanksgiving
+    date(2024, 1, 1),    # New Year's Day
+    date(2024, 3, 29),   # Good Friday
     date(2024, 12, 25),  # Christmas
     # 2025
-    date(2025, 1, 1),  # New Year's Day
-    date(2025, 1, 20),  # MLK Day
-    date(2025, 2, 17),  # Presidents Day
-    date(2025, 4, 18),  # Good Friday
-    date(2025, 5, 26),  # Memorial Day
-    date(2025, 6, 19),  # Juneteenth
-    date(2025, 7, 4),  # Independence Day
-    date(2025, 9, 1),  # Labor Day
-    date(2025, 11, 27),  # Thanksgiving
+    date(2025, 1, 1),    # New Year's Day
+    date(2025, 4, 18),   # Good Friday
     date(2025, 12, 25),  # Christmas
     # 2026
-    date(2026, 1, 1),  # New Year's Day
-    date(2026, 1, 19),  # MLK Day
-    date(2026, 2, 16),  # Presidents Day
-    date(2026, 4, 3),  # Good Friday
-    date(2026, 5, 25),  # Memorial Day
-    date(2026, 6, 19),  # Juneteenth
-    date(2026, 7, 3),  # Independence Day (observed - July 4 is Saturday)
-    date(2026, 9, 7),  # Labor Day
-    date(2026, 11, 26),  # Thanksgiving
+    date(2026, 1, 1),    # New Year's Day
+    date(2026, 4, 3),    # Good Friday
     date(2026, 12, 25),  # Christmas
     # 2027
-    date(2027, 1, 1),  # New Year's Day
-    date(2027, 1, 18),  # MLK Day
-    date(2027, 2, 15),  # Presidents Day
-    date(2027, 3, 26),  # Good Friday
-    date(2027, 5, 31),  # Memorial Day
-    date(2027, 6, 18),  # Juneteenth (observed - June 19 is Saturday)
-    date(2027, 7, 5),  # Independence Day (observed - July 4 is Sunday)
-    date(2027, 9, 6),  # Labor Day
-    date(2027, 11, 25),  # Thanksgiving
-    date(2027, 12, 24),  # Christmas (observed - Dec 25 is Saturday)
+    date(2027, 1, 1),    # New Year's Day
+    date(2027, 3, 26),   # Good Friday
+    date(2027, 12, 24),  # Christmas (observed - Dec 25 is Saturday; CME closes Fri)
+    # 2028
+    date(2028, 1, 1),    # New Year's Day (Saturday — weekend rule already covers)
+    date(2028, 4, 14),   # Good Friday
+    date(2028, 12, 25),  # Christmas
+    # 2029
+    date(2029, 1, 1),    # New Year's Day
+    date(2029, 3, 30),   # Good Friday
+    date(2029, 12, 25),  # Christmas
+    # 2030
+    date(2030, 1, 1),    # New Year's Day
+    date(2030, 4, 19),   # Good Friday
+    date(2030, 12, 25),  # Christmas
+    # 2031
+    date(2031, 1, 1),    # New Year's Day
+    date(2031, 4, 11),   # Good Friday
+    date(2031, 12, 25),  # Christmas
 }
+
 
 
 # How far back / forward to materialise the auto-sourced holiday set.
@@ -110,14 +119,27 @@ def _load_cme_holidays_from_pmc() -> Set[date]:
     import pandas_market_calendars as mcal  # type: ignore[import-untyped]
     import pandas as _pd
 
-    cal = mcal.get_calendar("CMEGlobex_Futures")
+    # ``us_futures`` = CME Globex FULL-closure days only (New Year's, Good
+    # Friday, Christmas). Issue #886: the previous name "CMEGlobex_Futures"
+    # is NOT a registered pmc calendar (get_calendar raised RuntimeError),
+    # and ``cal.holidays().holidays`` is a TUPLE attribute, not a method —
+    # the old ``.holidays(start=..., end=...)`` call raised TypeError. Both
+    # bugs meant this loader had NEVER successfully run and every import
+    # silently fell back to the (also-wrong) hardcoded seed.
+    cal = mcal.get_calendar("us_futures")
     this_year = datetime.utcnow().year
-    start = _pd.Timestamp(year=this_year - _HOLIDAY_LOOKBACK, month=1, day=1)
-    end = _pd.Timestamp(year=this_year + _HOLIDAY_LOOKAHEAD, month=12, day=31)
-    # ``holidays()`` returns an ``AbstractHolidayCalendar`` whose ``.holidays()``
-    # accepts a (start, end) range and returns a ``DatetimeIndex``.
-    holiday_index = cal.holidays().holidays(start=start, end=end, return_name=False)
-    return {_pd.Timestamp(d).date() for d in holiday_index}
+    lo = date(this_year - _HOLIDAY_LOOKBACK, 1, 1)
+    hi = date(this_year + _HOLIDAY_LOOKAHEAD, 12, 31)
+    # ``cal.holidays()`` returns a ``CustomBusinessDay`` whose ``.holidays``
+    # attribute is a tuple of numpy.datetime64 spanning the calendar's full
+    # rule range; filter it to our materialisation window.
+    all_holidays = cal.holidays().holidays
+    out: Set[date] = set()
+    for d in all_holidays:
+        dd = _pd.Timestamp(d).date()
+        if lo <= dd <= hi:
+            out.add(dd)
+    return out
 
 
 def _build_cme_holidays() -> Set[date]:
@@ -134,7 +156,7 @@ def _build_cme_holidays() -> Set[date]:
     except ImportError as exc:
         warnings.warn(
             "pandas_market_calendars not installed; falling back to hardcoded "
-            "CME_HOLIDAYS seed (valid through 2027 only). Install it with "
+            "CME_HOLIDAYS seed (valid through 2031 only). Install it with "
             "`pip install pandas_market_calendars` to keep the holiday set "
             f"current. ({exc})",
             UserWarning,
@@ -143,7 +165,7 @@ def _build_cme_holidays() -> Set[date]:
     except Exception as exc:  # noqa: BLE001 — defensive, surface any pmc failure
         warnings.warn(
             "Failed to auto-source CME holidays from pandas_market_calendars; "
-            "falling back to hardcoded seed (valid through 2027 only). "
+            "falling back to hardcoded seed (valid through 2031 only). "
             f"Error: {exc!r}",
             UserWarning,
             stacklevel=2,
@@ -195,7 +217,10 @@ def is_trading_day(d: date) -> bool:
     """
     Check if a given date is a CME trading day.
 
-    A trading day is any weekday (Mon-Fri) that is not a CME holiday.
+    A trading day is any weekday (Mon-Fri) that is not a FULL CME closure
+    (New Year's Day, Good Friday, Christmas). Early-close holidays (MLK,
+    Memorial Day, Thanksgiving, etc.) ARE trading days — Globex trades a
+    shortened session with real fills and real daily bars (issue #886).
 
     Args:
         d: The date to check
