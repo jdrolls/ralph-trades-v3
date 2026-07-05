@@ -43,11 +43,14 @@ from src.live._flatten_recovery import (
     format_recovered_seat_leftover_msg,
     format_recovery_exhausted_msg,
     format_recovery_success_msg,
+    instrument_matches,
+    instrument_root,
     log_flatten_attempt,
     match_bracket_orders,
     orders_for_instrument,
     reverify_siblings_after_global_cancel,
 )
+from src.live._flatten_recovery import _verify_flat
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +640,14 @@ class _DriveExecutor:
     # #841 surface: _run_orphan_recovery now also consults the broker sibling
     # count (TOCTOU close) and runs the recovered-seat leftover-leg net on the
     # SKIP path. Defaults keep legacy behaviour (no broker siblings).
-    async def _count_open_sibling_positions_broker(self, exclude_account_name) -> int:
+    async def _count_open_sibling_positions_broker(
+        self, exclude_account_name, exclude_instrument="",
+    ) -> int:
+        # #898 gap-1: the real method now also takes the recovering seat's instrument
+        # (so a same-account other-instrument sibling counts). Record it so the e2e
+        # can assert it is threaded through.
+        self._broker_count_calls = getattr(self, "_broker_count_calls", [])
+        self._broker_count_calls.append((exclude_account_name, exclude_instrument))
         return getattr(self, "_sibling_broker_count", 0)
 
     async def _clear_recovered_seat_leftover_legs(self, strategy, ct_instrument) -> None:
@@ -1038,6 +1048,75 @@ def test_match_bracket_orders_ignores_other_instruments():
 
 def test_match_bracket_orders_empty():
     assert match_bracket_orders([], "MES") == (None, None)
+
+
+# ---- #898 gap-5: collision-safe instrument matcher (SI↔SIL) ----
+
+
+def test_instrument_root_extracts_collision_safe_root():
+    """Root extraction handles space-separated, glued, bare, and .v.0 forms; the
+    SIL root strips its own contract-month suffix to 'SIL', never to 'SI'."""
+    assert instrument_root("MES JUN26") == "MES"
+    assert instrument_root("MESU5") == "MES"        # glued month code + year
+    assert instrument_root("MESJUN26") == "MES"     # glued abbrev + year
+    assert instrument_root("ES") == "ES"
+    assert instrument_root("ES.v.0") == "ES"
+    assert instrument_root("SI SEP26") == "SI"
+    assert instrument_root("SIU26") == "SI"          # SI contract, month code U
+    assert instrument_root("SIL SEP26") == "SIL"
+    assert instrument_root("SILU26") == "SIL"        # NOT "SI" — the collision case
+    assert instrument_root("M2K SEP26") == "M2K"     # digit inside root, no suffix
+    assert instrument_root("ESU2026") == "ES"        # #898: glued 4-digit year strips too
+    assert instrument_matches("ESU2026", "ES")       # 4-digit-year glued form still matches
+    # A token that is ENTIRELY a month-like suffix has no root before it — keep it
+    # intact (m.start()==0 → not stripped), never collapse to "" (mutation guard on
+    # the `m.start() > 0` condition).
+    assert instrument_root("U26") == "U26"
+    assert instrument_root("JUN26") == "JUN26"
+    assert instrument_root("") == ""
+
+
+def test_instrument_matches_does_not_collide_si_with_sil():
+    """The core #898 assertion: an SI seat must NOT match a SIL position (and vice
+    versa), while every legitimate root/contract-month form still matches."""
+    # SI↔SIL must NOT match either direction.
+    assert not instrument_matches("SIL SEP26", "SI.v.0")
+    assert not instrument_matches("SILU26", "SI")
+    assert not instrument_matches("SI SEP26", "SIL.v.0")
+    # Same instrument still matches across space/glued/.v.0 forms.
+    assert instrument_matches("SI SEP26", "SI.v.0")
+    assert instrument_matches("SIL SEP26", "SIL.v.0")
+    assert instrument_matches("MES JUN26", "MES.v.0")
+    assert instrument_matches("MESU5", "MES")
+    # A blank candidate never matches.
+    assert not instrument_matches("", "MES")
+
+
+def test_match_bracket_orders_no_si_sil_collision():
+    """match_bracket_orders on an SI seat must ignore a SIL stop order (was a
+    bidirectional-startswith collision)."""
+    orders = [_order("sil_stop", "SIL SEP26", "stop")]
+    _tp, sl_id = match_bracket_orders(orders, "SI")
+    assert sl_id is None, "SIL stop must NOT be matched to the SI seat"
+    # And the SI seat's own stop still matches.
+    _tp2, sl2 = match_bracket_orders([_order("si_stop", "SI SEP26", "stop")], "SI")
+    assert sl2 == "si_stop"
+
+
+def test_orders_for_instrument_no_si_sil_collision():
+    orders = [_order("sil", "SIL SEP26", "stop"), _order("si", "SI SEP26", "limit")]
+    assert orders_for_instrument(orders, "SI") == ["si"]
+    assert orders_for_instrument(orders, "SIL") == ["sil"]
+
+
+def test_verify_flat_no_si_sil_collision():
+    """_verify_flat for an SI seat must report FLAT when only a SIL position is open
+    (the old startswith held it falsely open)."""
+    sil_pos = _pos("SimCT-Apex-1", 1, instrument="SIL SEP26")
+    assert _verify_flat([sil_pos], "SI") is True, "SIL open must not hold SI 'not flat'"
+    # An actual SI position correctly reports not-flat.
+    si_pos = _pos("SimCT-Apex-1", 1, instrument="SI SEP26")
+    assert _verify_flat([si_pos], "SI") is False
 
 
 # ---- reverify_siblings_after_global_cancel (detection net, ISC-3/5) ----
@@ -1700,14 +1779,16 @@ async def test_broker_sibling_count_excludes_own_account():
     queries get_positions(None) — all accounts, unfiltered."""
     from src.live import executor as ex_mod
     positions = [
-        _pos("SimCT-Apex-1", 2),   # recovering seat's own
+        _pos("SimCT-Apex-1", 2),   # recovering seat's own (MES)
         _pos("SimCT-Apex-2", 1),   # sibling A
         _pos("SimCT-Apex-3", -1),  # sibling B
     ]
     trader = _StubCTTrader(positions_sequence=[positions])
     h = _BrokerCountHarness(trader)
     method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
-    assert await method("SimCT-Apex-1") == 2
+    # #898 gap-1: pass the recovering seat's instrument so ONLY its own
+    # (account, instrument) pair is excluded — the two other accounts count.
+    assert await method("SimCT-Apex-1", "MES.v.0") == 2
     assert trader.get_positions_calls == [None], "must query all accounts (unfiltered)"
     # #841 CRITICAL: must fail-CLOSE on a degraded read (raise_on_degraded=True),
     # else a 204/null body normalizes to [] and the fail-safe never fires.
@@ -1716,14 +1797,45 @@ async def test_broker_sibling_count_excludes_own_account():
 
 @pytest.mark.asyncio
 async def test_broker_sibling_count_zero_when_only_own_account_open():
-    """R2: only the recovering seat's own account is open → 0 exposed siblings."""
+    """R2: only the recovering seat's own account+instrument is open → 0 siblings."""
     from src.live import executor as ex_mod
     trader = _StubCTTrader(
         positions_sequence=[[_pos("SimCT-Apex-1", 2)]],
     )
     h = _BrokerCountHarness(trader)
     method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
-    assert await method("SimCT-Apex-1") == 0
+    assert await method("SimCT-Apex-1", "MES.v.0") == 0
+
+
+@pytest.mark.asyncio
+async def test_broker_sibling_count_same_account_other_instrument_counts():
+    """#898 gap-1: a filled-but-unbooked sibling on the SAME account but a
+    DIFFERENT instrument must count as exposed — the old code excluded the whole
+    recovering account, so this position (whose stop the global cancel would strip)
+    counted 0. Only the recovering seat's OWN (account, instrument) is excluded now."""
+    from src.live import executor as ex_mod
+    positions = [
+        _pos("SimCT-Apex-1", 2, instrument="MES JUN26"),   # recovering seat's own
+        _pos("SimCT-Apex-1", 1, instrument="NQ JUN26"),    # SAME account, OTHER instrument
+    ]
+    trader = _StubCTTrader(positions_sequence=[positions])
+    h = _BrokerCountHarness(trader)
+    method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
+    assert await method("SimCT-Apex-1", "MES.v.0") == 1, (
+        "same-account other-instrument open position must count as an exposed sibling"
+    )
+
+
+@pytest.mark.asyncio
+async def test_broker_sibling_count_no_instrument_errs_toward_skip():
+    """#898 gap-1 fail-safe: with no recovering instrument given (default ""), nothing
+    is excluded (root "" matches no real position) → the seat's own position also
+    counts, erring TOWARD skipping the fleet-stripping cancel (never fail-open)."""
+    from src.live import executor as ex_mod
+    trader = _StubCTTrader(positions_sequence=[[_pos("SimCT-Apex-1", 2)]])
+    h = _BrokerCountHarness(trader)
+    method = _bind(ex_mod.StrategyExecutor._count_open_sibling_positions_broker, h)
+    assert await method("SimCT-Apex-1") >= 1
 
 
 @pytest.mark.asyncio
@@ -1774,11 +1886,17 @@ class _IdRow:
 
 
 class _ReverifyTrader:
-    def __init__(self, *, positions, orders_by_account, positions_raises=None):
+    def __init__(self, *, positions, orders_by_account, positions_raises=None,
+                 orders_degraded_accounts=None):
         self._positions = positions
         self._orders_by_account = orders_by_account
         self._positions_raises = positions_raises
+        # #898 gap-3: accounts whose /orders body is DEGRADED — get_orders raises
+        # CrossTradeAPIError when called with raise_on_degraded=True (mirroring the
+        # real client), and would silently return [] otherwise (the fail-OPEN bug).
+        self._orders_degraded_accounts = set(orders_degraded_accounts or ())
         self.get_orders_calls: list = []
+        self.get_orders_raise_on_degraded: list = []
 
     async def get_positions(self, account_name=None, raise_on_degraded=False):
         if self._positions_raises is not None:
@@ -1786,7 +1904,13 @@ class _ReverifyTrader:
         return self._positions
 
     async def get_orders(self, account_name, raise_on_degraded=False):
+        from src.crosstrade.client import CrossTradeAPIError
         self.get_orders_calls.append(account_name)
+        self.get_orders_raise_on_degraded.append(raise_on_degraded)
+        if account_name in self._orders_degraded_accounts:
+            if raise_on_degraded:
+                raise CrossTradeAPIError("degraded /orders (keyed-but-null body)")
+            return []  # the fail-OPEN path the fix closes
         return self._orders_by_account.get(account_name, [])
 
 
@@ -1891,4 +2015,42 @@ async def test_reverify_broker_union_keys_on_account_AND_instrument(monkeypatch)
     assert h.naked_calls == [], (
         "a flat seat sharing an account but on a DIFFERENT instrument must NOT be "
         "enumerated (account+instrument keying, not account alone)"
+    )
+
+
+@pytest.mark.asyncio
+async def test_reverify_uses_fail_closed_get_orders(monkeypatch):
+    """#898 gap-3: the sibling re-verify must read /orders with raise_on_degraded=True.
+    A degraded /orders body (which would normalize to [] without the flag) must NOT
+    let the core declare a bracketed sibling confirmed_naked (→ auto-flatten a healthy
+    seat). With the fail-closed read it RAISES → the core pages 'unconfirmed'
+    (confirmed_naked=False) instead."""
+    from src.live import executor as ex_mod
+
+    async def _instant(*_a, **_k):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+    sib = _SiblingLike(strategy_id=94, account="SimCT-Apex-9")
+    trader = _ReverifyTrader(
+        positions=[_pos("SimCT-Apex-9", 1)],   # broker-open (unbooked) → enumerated
+        orders_by_account={},
+        orders_degraded_accounts={"SimCT-Apex-9"},  # /orders body is degraded
+    )
+    h = _ReverifyHarness(trader, strategies=[sib])
+    monkeypatch.setattr(ex_mod, "get_db", lambda: _ReverifyDBCtx(_ReverifyDB(rows=[])))
+    method = _bind(
+        ex_mod.StrategyExecutor._reverify_fleet_brackets_after_global_cancel, h,
+    )
+    await method(56)
+    # The re-verify queried /orders in STRICT mode (fail-closed).
+    assert trader.get_orders_raise_on_degraded, "get_orders must have been called"
+    assert all(trader.get_orders_raise_on_degraded), (
+        "the sibling re-verify must pass raise_on_degraded=True on every /orders read"
+    )
+    # A degraded read must NOT confirm-naked (page-only, confirmed_naked=False),
+    # never auto-flatten a possibly-still-bracketed seat.
+    assert len(h.naked_calls) == 1
+    assert h.naked_calls[0]["confirmed_naked"] is False, (
+        "a degraded /orders read must page unconfirmed, never confirmed_naked=True"
     )
