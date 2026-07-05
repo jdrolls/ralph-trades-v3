@@ -380,6 +380,11 @@ def get_early_close(
         )
         return None  # NOT cached — retry on the next tick
 
+    # Bound the cache (PR #920 review): a long-running executor would otherwise
+    # accrue ~one entry per (date, calendar) forever. A flat clear on overflow
+    # is fine — values are deterministic and repopulate on demand.
+    if len(_early_close_cache) > 4096:
+        _early_close_cache.clear()
     _early_close_cache[key] = result
     return result
 
