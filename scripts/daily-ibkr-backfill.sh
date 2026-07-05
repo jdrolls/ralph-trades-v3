@@ -77,14 +77,20 @@ send_telegram() {
 START_TS="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
 # Market-day gate. The timer schedule is `Mon..Fri *-*-* 22:30:00` so weekdays
-# are already covered by systemd, but US futures holidays (New Year's, MLK,
-# Presidents', Good Friday, Memorial Day, Juneteenth, Independence Day, Labor
-# Day, Thanksgiving, Christmas) still fall on weekdays. Skipping on those days
-# avoids the IBKR rate-limit hit + the noisy Telegram for a no-op pass.
+# are already covered by systemd, but full CME closures (New Year's Day, Good
+# Friday, Christmas) still fall on weekdays. Skipping on those days avoids the
+# IBKR rate-limit hit + the noisy Telegram for a no-op pass.
 #
-# Approach: use US-futures-holiday rough check via `python3 -c` against pandas
-# (always installed in engine venv). Falls open if pandas/holidays is missing
-# so a typo here never blocks a real refresh.
+# Issue #886: this gate previously used pandas USFederalHolidayCalendar — the
+# WRONG calendar for a CME futures job. The federal 5 U.S.C. 6103 rule observes
+# Saturday holidays on Friday (e.g. 2026-07-03 for Saturday July 4), but CME
+# trades those Fridays normally; the federal calendar also flags MLK/Memorial/
+# Thanksgiving etc., which are CME EARLY-CLOSE days with real bars worth
+# refreshing. Now defers to the engine's own CME-aware is_trading_day() so this
+# script and the executor's daily-bar-export gate can never disagree.
+#
+# Falls open if the import/python fails so a typo here never blocks a real
+# refresh.
 HOLIDAY_CHECK_PY="$ENGINE_DIR/.venv/bin/python3"
 TODAY_US_DATE=$(TZ='America/New_York' date '+%Y-%m-%d')
 IS_HOLIDAY=0
@@ -93,23 +99,23 @@ if [[ -x "$HOLIDAY_CHECK_PY" ]]; then
     # gate is OPT-IN — wrong "false-not-holiday" never blocks; wrong
     # "false-holiday" wastes one no-op pass against IBKR. Failing open is
     # the strictly safer side for a cache-refresh job.
-    IS_HOLIDAY=$("$HOLIDAY_CHECK_PY" -c "
+    # cd to ENGINE_DIR so `src.utils.trading_calendar` resolves; subshell so
+    # the caller's cwd is untouched.
+    IS_HOLIDAY=$(cd "$ENGINE_DIR" && "$HOLIDAY_CHECK_PY" -c "
 import datetime
 try:
-    from pandas.tseries.holiday import USFederalHolidayCalendar
-    cal = USFederalHolidayCalendar()
+    from src.utils.trading_calendar import is_trading_day
     today = datetime.date.fromisoformat('${TODAY_US_DATE}')
-    holidays = cal.holidays(start=today, end=today)
-    print(1 if len(holidays) > 0 else 0)
+    print(0 if is_trading_day(today) else 1)
 except Exception:
     print(0)
 " 2>/dev/null || echo 0)
 fi
 
 if [[ "$IS_HOLIDAY" == "1" ]]; then
-    echo "$START_TS Skipped — US holiday (${TODAY_US_DATE})" >> "$LOG_FILE"
+    echo "$START_TS Skipped — non-trading day per CME calendar (${TODAY_US_DATE})" >> "$LOG_FILE"
     send_telegram "🗓️ <b>Daily IBKR Backfill: SKIPPED</b>
-${TODAY_US_DATE} is a US federal holiday — futures session was closed.
+${TODAY_US_DATE} is a non-trading day (full CME closure) — futures session was closed.
 Cache stays at prior business-day mtime. Sunday weekly re-baseline still runs Sat 23:00 UTC."
     exit 0
 fi

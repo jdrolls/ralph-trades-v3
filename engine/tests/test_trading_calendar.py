@@ -50,34 +50,49 @@ class TestIsTradingDay:
         # Sunday Jan 5, 2025
         assert is_trading_day(date(2025, 1, 5)) is False
 
-    def test_cme_holidays_not_trading_day(self):
-        """CME federal holidays should not be trading days."""
+    def test_full_cme_closures_not_trading_day(self):
+        """Full CME closures (New Year's, Good Friday, Christmas) are the
+        ONLY holidays that make a weekday a non-trading day (issue #886)."""
         # New Year's Day 2025
         assert is_trading_day(date(2025, 1, 1)) is False
-        # MLK Day 2025
-        assert is_trading_day(date(2025, 1, 20)) is False
-        # Presidents Day 2025
-        assert is_trading_day(date(2025, 2, 17)) is False
         # Good Friday 2025
         assert is_trading_day(date(2025, 4, 18)) is False
-        # Memorial Day 2025
-        assert is_trading_day(date(2025, 5, 26)) is False
-        # Juneteenth 2025
-        assert is_trading_day(date(2025, 6, 19)) is False
-        # Independence Day 2025
-        assert is_trading_day(date(2025, 7, 4)) is False
-        # Labor Day 2025
-        assert is_trading_day(date(2025, 9, 1)) is False
-        # Thanksgiving 2025
-        assert is_trading_day(date(2025, 11, 27)) is False
         # Christmas 2025
         assert is_trading_day(date(2025, 12, 25)) is False
+        # Good Friday 2026
+        assert is_trading_day(date(2026, 4, 3)) is False
+
+    def test_early_close_holidays_are_trading_days(self):
+        """Issue #886: CME trades a real (shortened) Globex session on all
+        federal holidays other than the three full closures — these MUST be
+        trading days or the daily-bar export sweep silently skips days with
+        real fills."""
+        # MLK Day 2025
+        assert is_trading_day(date(2025, 1, 20)) is True
+        # Presidents Day 2025
+        assert is_trading_day(date(2025, 2, 17)) is True
+        # Memorial Day 2025
+        assert is_trading_day(date(2025, 5, 26)) is True
+        # Juneteenth 2025
+        assert is_trading_day(date(2025, 6, 19)) is True
+        # Independence Day 2025 (Friday — early close, still trades)
+        assert is_trading_day(date(2025, 7, 4)) is True
+        # Labor Day 2025
+        assert is_trading_day(date(2025, 9, 1)) is True
+        # Thanksgiving 2025
+        assert is_trading_day(date(2025, 11, 27)) is True
 
     def test_observed_holidays(self):
-        """Test observed holidays when actual holiday falls on weekend."""
-        # 2026: July 4 is Saturday, observed Friday July 3
-        assert is_trading_day(date(2026, 7, 3)) is False  # Observed
+        """Observed-date handling when the actual holiday falls on a weekend.
+
+        Issue #886 receipt: 2026-07-03 (federal observed Independence Day for
+        Saturday July 4) traded a FULL normal CME session — 107 live
+        executions. CME does not follow the federal Saturday→Friday
+        observance rule; only Christmas/New Year's observance applies."""
+        assert is_trading_day(date(2026, 7, 3)) is True   # CME OPEN (#886)
         assert is_trading_day(date(2026, 7, 4)) is False  # Saturday
+        # Christmas 2027: Dec 25 is Saturday, CME closes Friday Dec 24
+        assert is_trading_day(date(2027, 12, 24)) is False
 
     def test_future_holidays_autosourced(self):
         """Issue #287 — holidays past the hardcoded seed (2027) must still be
@@ -90,12 +105,14 @@ class TestIsTradingDay:
         except ImportError:
             pytest.skip("pandas_market_calendars not installed; future-year coverage relies on it")
 
-        # 2028 MLK Day (Monday Jan 17, 2028).
-        assert is_trading_day(date(2028, 1, 17)) is False
-        # 2028 Memorial Day (Monday May 29, 2028).
-        assert is_trading_day(date(2028, 5, 29)) is False
+        # 2028 Good Friday (April 14, 2028).
+        assert is_trading_day(date(2028, 4, 14)) is False
+        # 2029 Good Friday (March 30, 2029).
+        assert is_trading_day(date(2029, 3, 30)) is False
         # 2030 Christmas (Wednesday Dec 25, 2030).
         assert is_trading_day(date(2030, 12, 25)) is False
+        # 2028 MLK Day is an EARLY-CLOSE trading day (issue #886 semantics).
+        assert is_trading_day(date(2028, 1, 17)) is True
 
 
 class TestCountTradingDays:
@@ -117,9 +134,10 @@ class TestCountTradingDays:
         assert count_trading_days(date(2025, 1, 6), date(2025, 1, 17)) == 10
 
     def test_thanksgiving_week(self):
-        """Thanksgiving week should have 4 trading days."""
-        # Nov 24-28, 2025 (Mon-Fri, Thu is Thanksgiving)
-        assert count_trading_days(date(2025, 11, 24), date(2025, 11, 28)) == 4
+        """Thanksgiving week has 5 trading days — Thanksgiving Thursday is a
+        CME early-close session, not a full closure (issue #886)."""
+        # Nov 24-28, 2025 (Mon-Fri, Thu is Thanksgiving = early close)
+        assert count_trading_days(date(2025, 11, 24), date(2025, 11, 28)) == 5
 
     def test_christmas_week(self):
         """Christmas week should have 4 trading days."""
@@ -151,9 +169,9 @@ class TestCountTradingDays:
     def test_full_year_2025(self):
         """2025 should have approximately 250-252 trading days."""
         trading_days = count_trading_days(date(2025, 1, 1), date(2025, 12, 31))
-        # Typical year has 252 trading days, minus ~10 holidays
-        # 2025 has 10 CME holidays, so expect ~251-252
-        assert 249 <= trading_days <= 253
+        # 2025 has 261 weekdays minus 3 full CME closures = 258 (issue #886:
+        # early-close holidays count as trading days).
+        assert 256 <= trading_days <= 260
 
 
 class TestGetTradingDays:
@@ -180,11 +198,14 @@ class TestGetTradingDays:
         assert date(2025, 1, 12) not in days
 
     def test_excludes_holidays(self):
-        """Holidays should not be in the list."""
-        days = get_trading_days(date(2025, 11, 24), date(2025, 11, 28))
-        # Thanksgiving Nov 27 should be excluded
-        assert date(2025, 11, 27) not in days
+        """Full-closure holidays should not be in the list."""
+        days = get_trading_days(date(2025, 12, 22), date(2025, 12, 26))
+        # Christmas Dec 25 (full closure) should be excluded
+        assert date(2025, 12, 25) not in days
         assert len(days) == 4
+        # Thanksgiving (early close) IS included (issue #886)
+        tg_days = get_trading_days(date(2025, 11, 24), date(2025, 11, 28))
+        assert date(2025, 11, 27) in tg_days
 
     def test_reversed_dates(self):
         """Reversed dates should return empty list."""
@@ -217,7 +238,8 @@ class TestGetTradingDaysInYear:
         """A typical year should have approximately 252 trading days."""
         # Most years have 252 trading days (365 - weekends - holidays)
         days_2025 = get_trading_days_in_year(2025)
-        assert 249 <= days_2025 <= 253
+        # 261 weekdays - 3 full closures (issue #886 semantics)
+        assert 256 <= days_2025 <= 260
 
     def test_caching(self):
         """Results should be cached for performance."""
@@ -276,9 +298,12 @@ class TestNavigationFunctions:
         assert get_next_trading_day(date(2025, 1, 11)) == date(2025, 1, 13)
 
     def test_next_trading_day_from_holiday(self):
-        """Next trading day from holiday should skip the holiday."""
-        # Day before Thanksgiving (Wed) -> Friday
-        assert get_next_trading_day(date(2025, 11, 26)) == date(2025, 11, 28)
+        """Next trading day should skip full-closure holidays."""
+        # Christmas Eve 2025 (Wed) -> Friday Dec 26 (Dec 25 full closure)
+        assert get_next_trading_day(date(2025, 12, 24)) == date(2025, 12, 26)
+        # Day before Thanksgiving (Wed) -> Thanksgiving Thursday itself
+        # (early close = trading day, issue #886)
+        assert get_next_trading_day(date(2025, 11, 26)) == date(2025, 11, 27)
 
     def test_previous_trading_day_from_weekday(self):
         """Previous trading day from a weekday should be the previous day."""
@@ -308,11 +333,14 @@ class TestHolidaySet:
         # But observed dates should be weekdays
         assert len(weekend_holidays) <= 5  # Allow a few weekend dates
 
-    def test_ten_holidays_per_year(self):
-        """Each year should have approximately 10 holidays."""
-        for year in [2024, 2025, 2026]:
+    def test_three_full_closures_per_year(self):
+        """Each year has exactly 3 full CME closures: New Year's Day, Good
+        Friday, Christmas (issue #886 — early closes are trading days)."""
+        for year in [2024, 2025, 2026, 2027]:
             year_holidays = [h for h in CME_HOLIDAYS if h.year == year]
-            assert 9 <= len(year_holidays) <= 11
+            assert len(year_holidays) == 3, (
+                f"{year}: expected 3 full closures, got {sorted(year_holidays)}"
+            )
 
 
 class TestAutoSourcedHolidays:
@@ -350,14 +378,18 @@ class TestAutoSourcedHolidays:
         assert len(CME_HOLIDAYS) >= original_size - 1
 
     def test_fallback_seed_intact(self):
-        """The fallback seed must cover 2024-2027 at minimum so the engine
-        keeps running even if pandas_market_calendars import fails."""
+        """The fallback seed must cover 2024-2031 so the engine keeps running
+        even if pandas_market_calendars import fails — full closures only."""
         seed = tc._CME_HOLIDAYS_SEED
-        for year in [2024, 2025, 2026, 2027]:
+        for year in range(2024, 2032):
             year_holidays = [h for h in seed if h.year == year]
-            assert 9 <= len(year_holidays) <= 11, (
-                f"fallback seed missing year {year}"
+            assert len(year_holidays) == 3, (
+                f"fallback seed year {year}: expected 3 full closures, "
+                f"got {sorted(year_holidays)}"
             )
+        # Issue #886: the federal Saturday→Friday observance date must NEVER
+        # reappear in the seed — CME traded 2026-07-03 normally.
+        assert date(2026, 7, 3) not in seed
 
     def test_build_emits_warning_when_pmc_missing(self, monkeypatch):
         """If pandas_market_calendars import fails, _build_cme_holidays must
@@ -378,3 +410,55 @@ class TestAutoSourcedHolidays:
         # Returned the fallback seed contents.
         assert date(2025, 12, 25) in result
         assert date(2027, 12, 24) in result
+
+
+class TestIssue886Regression:
+    """Issue #886: 2026-07-03 was wrongly flagged a holiday (federal
+    Saturday→Friday observance), which skipped the entire daily_bars export
+    sweep on a day with 107 real executions and blocked the post-market
+    audit. These tests pin the corrected behavior on BOTH source paths."""
+
+    def test_2026_07_03_is_trading_day(self):
+        """The #886 date is a trading day regardless of active source."""
+        assert is_trading_day(date(2026, 7, 3)) is True
+        assert date(2026, 7, 3) not in CME_HOLIDAYS
+
+    def test_pmc_loader_actually_runs(self):
+        """Issue #886 root cause 2: PR #294's loader used an unregistered
+        calendar name AND called a tuple attribute as a method — it had
+        NEVER successfully run. Prove the repaired loader executes and
+        returns sane full-closure data."""
+        try:
+            import pandas_market_calendars  # noqa: F401
+        except ImportError:
+            pytest.skip("pandas_market_calendars not installed")
+
+        loaded = tc._load_cme_holidays_from_pmc()
+        assert loaded, "loader returned empty set"
+        assert date(2026, 12, 25) in loaded   # Christmas 2026 full closure
+        assert date(2026, 4, 3) in loaded     # Good Friday 2026 full closure
+        assert date(2026, 7, 3) not in loaded  # the #886 date — CME OPEN
+
+    def test_build_uses_pmc_without_fallback_warning(self):
+        """With pmc installed, _build_cme_holidays must use the primary path
+        and emit NO fallback warning. This is the test that would have
+        caught #294's silently-dead loader on day one."""
+        try:
+            import pandas_market_calendars  # noqa: F401
+        except ImportError:
+            pytest.skip("pandas_market_calendars not installed")
+
+        import warnings as _warnings
+        with _warnings.catch_warnings(record=True) as caught:
+            _warnings.simplefilter("always")
+            result = tc._build_cme_holidays()
+        fallback_warnings = [
+            w for w in caught
+            if issubclass(w.category, UserWarning)
+            and "falling back" in str(w.message)
+        ]
+        assert not fallback_warnings, (
+            f"pmc is installed but _build_cme_holidays fell back to the "
+            f"seed: {[str(w.message)[:120] for w in fallback_warnings]}"
+        )
+        assert date(2026, 7, 3) not in result
