@@ -379,11 +379,17 @@ def main():
         # comparison is uuid = uuid; the whole codebase keys winner_id as text elsewhere
         # (e.g. ``wfs.winner_id::text = n.winner_id``), so the str-keyed downstream dict
         # stays correct.
+        # Use ``CAST(:ids AS uuid[])`` and NOT the ``:name`` + ``::`` juxtaposition —
+        # SQLAlchemy text()'s bindparam regex breaks when a bind name is immediately
+        # followed by a ``::`` cast (it drops the ``:ids`` bind and matches a phantom
+        # ``:id``, raising a missing-parameter error). This is the exact footgun
+        # documented at ~line 112 for ``stale_cutoff``; ``CAST(...)`` sidesteps it
+        # entirely. (Verified: text()._bindparams keeps ``ids``.)
         winner_rows_raw = db.execute(text("""
             SELECT id, strategy_type_id, instrument_id, parameters,
                    apex_potential_score, winner_mode
             FROM winners
-            WHERE id = ANY(:ids::uuid[])
+            WHERE id = ANY(CAST(:ids AS uuid[]))
         """), {"ids": winner_order}).fetchall()
         winner_rows: dict[str, tuple] = {
             str(r[0]): (r[1], r[2], r[3], r[4], r[5])

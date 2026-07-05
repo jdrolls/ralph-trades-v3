@@ -72,7 +72,8 @@ def install_import_shims() -> None:
     # succeed.
     honest_floor = types.ModuleType("src.core.honest_floor")
     honest_floor.fails_honest_floor = (
-        lambda fresh_score, fresh_pf, min_score, min_pf, require_fresh=False: False
+        lambda fresh_score, fresh_pf, min_fresh_score, min_fresh_pf,
+        require_fresh=False: False
     )
     honest_floor.DEFAULT_MIN_FRESH_PF = 1.0
     honest_floor.DEFAULT_MIN_FRESH_SCORE = 0.0
@@ -113,23 +114,38 @@ def test_winners_lookup_casts_ids_bind_to_uuid_array():
     Python ``str`` (build_priority_queue SELECTs ``w.id::text``) — against
     ``winners.id``, a PG ``UUID`` column. A bare ``id = ANY(:ids)`` makes psycopg2
     send ``text[]`` and PG has no ``uuid = text`` operator, crashing the nightly run
-    (``operator does not exist: uuid = text``). The bind MUST cast to ``::uuid[]``.
+    (``operator does not exist: uuid = text``). The bind MUST cast to ``uuid[]``.
 
-    Empirically proven against a real postgres@14 cluster (uncast → the exact
-    operator error; ``::uuid[]`` → matches). SQLite (the repo's hermetic DB-path
-    stand-in) is lenient on the ``uuid`` type and would NOT catch this, so this is a
-    source-pin guard: it fails if a future edit drops the cast."""
+    Two independent traps, both pinned here:
+      1. The cast must be present (no bare ``ANY(:ids)`` str-list-vs-uuid bind).
+      2. The cast must use ``CAST(:ids AS uuid[])``, NOT ``:ids::uuid[]`` — SQLAlchemy
+         text()'s bindparam regex breaks on ``:name`` immediately followed by ``::``,
+         dropping the ``ids`` bind (binds a phantom ``id``) and raising a
+         missing-parameter error at execute — swapping one crash for another. The file
+         documents this exact footgun (~line 112). Verified on the real SQLAlchemy:
+         ``text("... ANY(:ids::uuid[])")._bindparams`` == {'id'} (BROKEN);
+         ``ANY(CAST(:ids AS uuid[]))`` == {'ids'} (OK). Also proven end-to-end against a
+         real postgres@14 cluster through the SQLAlchemy text() layer.
+
+    SQLite (the repo's hermetic DB-path stand-in) is lenient on the ``uuid`` type and
+    would NOT catch trap 1, so this is a source-pin guard."""
     src = (Path(__file__).resolve().parent / "firm_score_worker.py").read_text()
     # Normalize whitespace so the assertion is layout-insensitive.
     flat = " ".join(src.split())
-    # The winners lookup must carry the uuid[] cast on its ids bind.
-    assert "id = ANY(:ids::uuid[])" in flat, \
-        "winners batch-lookup must cast the :ids bind to uuid[] (#907: str list vs " \
-        "uuid column raises 'operator does not exist: uuid = text')"
-    # And no un-cast ANY(:ids) survives (a str-list bind against a uuid column).
+    # Trap 1: the winners lookup must carry the uuid[] cast on its ids bind.
+    assert "ANY(CAST(:ids AS uuid[]))" in flat, \
+        "winners batch-lookup must cast the :ids bind to uuid[] via CAST(:ids AS " \
+        "uuid[]) (#907: str list vs uuid column raises 'operator does not exist: " \
+        "uuid = text')"
+    # Trap 1: no un-cast ANY(:ids) survives (a str-list bind against a uuid column).
     assert "ANY(:ids)" not in flat, \
         "found an un-cast ANY(:ids) bind — a str list vs uuid column will crash " \
         "with 'operator does not exist: uuid = text' (#907)"
+    # Trap 2: the SQLAlchemy-breaking ``:ids::`` form must NOT be used — it drops the
+    # bind and re-crashes with a missing-parameter error (#907 Forge CRITICAL).
+    assert ":ids::" not in flat, \
+        "':ids::' breaks SQLAlchemy text() bindparam parsing (drops the ids bind); " \
+        "use CAST(:ids AS uuid[]) instead (#907)"
 
 
 def test_main_persist_block_runs_no_compute_and_savepoints_each_winner():
