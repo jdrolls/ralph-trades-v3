@@ -1066,6 +1066,13 @@ def test_instrument_root_extracts_collision_safe_root():
     assert instrument_root("SIL SEP26") == "SIL"
     assert instrument_root("SILU26") == "SIL"        # NOT "SI" — the collision case
     assert instrument_root("M2K SEP26") == "M2K"     # digit inside root, no suffix
+    assert instrument_root("ESU2026") == "ES"        # #898: glued 4-digit year strips too
+    assert instrument_matches("ESU2026", "ES")       # 4-digit-year glued form still matches
+    # A token that is ENTIRELY a month-like suffix has no root before it — keep it
+    # intact (m.start()==0 → not stripped), never collapse to "" (mutation guard on
+    # the `m.start() > 0` condition).
+    assert instrument_root("U26") == "U26"
+    assert instrument_root("JUN26") == "JUN26"
     assert instrument_root("") == ""
 
 

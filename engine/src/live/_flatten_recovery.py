@@ -149,12 +149,15 @@ def log_flatten_attempt(
 # ROOT symbol and compare with EXACT equality.
 #
 # A trailing futures contract-month suffix is a month code (F G H J K M N Q U V X Z)
-# or a 3-letter month abbreviation, followed by a 1-2 digit year — anchored to END so
+# or a 3-letter month abbreviation, followed by a 1-4 digit year — anchored to END so
 # an embedded token isn't mistaken for a suffix. Stripping it off "MESU5"/"MESJUN26"
 # leaves "MES"; on "SILU26" the trailing "U26" strips to leave "SIL" (NOT "SI"), so
-# SIL and SI no longer collide.
+# SIL and SI no longer collide. The year is \d{1,4} (not \d{1,2}) so a glued 4-digit
+# year ("ESU2026") still strips to "ES" — CrossTrade emits 2-digit years today, but a
+# 2-digit-only bound would fail-OPEN (no match → no strip → no instrument match) if a
+# feed ever glues a 4-digit year (#898 Forge re-verify).
 _MONTH_SUFFIX_RE = re.compile(
-    r"(?:[FGHJKMNQUVXZ]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{1,2}$"
+    r"(?:[FGHJKMNQUVXZ]|JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\d{1,4}$"
 )
 
 
