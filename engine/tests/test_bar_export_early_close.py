@@ -173,30 +173,73 @@ class TestEarlyCloseCompletenessClamp:
         ex._buffer_bar_export_short.assert_called_once()
 
 
+def _drive_real(ex, test_date):
+    """Run the real export for ``test_date`` with NO get_early_close patch —
+    exercises the real per-product pmc clamp end-to-end. datetime patched so
+    'now' is well past 16:00 ET."""
+    today_iso = test_date.isoformat()
+    fake_utcnow = datetime(test_date.year, test_date.month, test_date.day, 23, 0)
+    fake_now_et = datetime(test_date.year, test_date.month, test_date.day, 18, 0,
+                           tzinfo=_ET)
+    with patch("src.live.executor.datetime") as mock_dt, \
+            patch.object(pd.DataFrame, "to_parquet", MagicMock()):
+        mock_dt.now = MagicMock(return_value=fake_now_et)
+        mock_dt.utcnow = MagicMock(return_value=fake_utcnow)
+        mock_dt.combine = datetime.combine
+        _run(StrategyExecutor._export_daily_bars_per_instrument(ex, today_iso))
+
+
 class TestEarlyCloseEndToEndRealPmc:
     """End-to-end through the REAL get_early_close + real pandas_market_calendars
-    (no patch of the calendar) — proves the whole chain, not just the wiring."""
+    (no patch of the calendar) — proves the whole PER-PRODUCT chain, not just the
+    wiring. Requires pmc installed (skips otherwise)."""
 
-    def test_real_pmc_black_friday_no_false_short(self):
+    def setup_method(self):
         try:
             import pandas_market_calendars  # noqa: F401
         except ImportError:
             pytest.skip("pandas_market_calendars not installed")
-        from src.utils.trading_calendar import get_early_close, is_trading_day
-        d = date(2025, 11, 28)  # Black Friday
-        assert is_trading_day(d) is True  # it IS a trading day (early close)
-        assert get_early_close(d) is not None  # real pmc knows it's early
 
-        ex = _make_executor()
+    def test_equity_black_friday_complete_no_short(self):
+        """NQ on Black Friday, bars complete to the real 13:00 ET halt → no short."""
+        from src.utils.trading_calendar import get_early_close, is_trading_day
+        d = date(2025, 11, 28)
+        assert is_trading_day(d) is True
+        assert get_early_close(d, "NQ") is not None
+        ex = _make_executor("NQ.v.0")
         ex.md_feed.get_bars = MagicMock(return_value=_bars_ending_at_et(d, 13, 0))
-        today_iso = d.isoformat()
-        fake_utcnow = datetime(d.year, d.month, d.day, 23, 0)
-        fake_now_et = datetime(d.year, d.month, d.day, 18, 0, tzinfo=_ET)
-        with patch("src.live.executor.datetime") as mock_dt, \
-                patch.object(pd.DataFrame, "to_parquet", MagicMock()):
-            mock_dt.now = MagicMock(return_value=fake_now_et)
-            mock_dt.utcnow = MagicMock(return_value=fake_utcnow)
-            mock_dt.combine = datetime.combine
-            _run(StrategyExecutor._export_daily_bars_per_instrument(ex, today_iso))
-        # Real pmc-sourced clamp → complete-to-13:00 bars are NOT short.
+        _drive_real(ex, d)
         ex._buffer_bar_export_short.assert_not_called()
+
+    def test_gold_memorial_day_complete_no_short(self):
+        """GC on Memorial Day, bars complete to the real 14:30 ET gold halt →
+        no short. A naive 13:00 equity clamp would (wrongly) also pass here, so
+        this alone is not the regression pin — the next test is."""
+        d = date(2025, 5, 26)  # Memorial Day — gold halts 14:30 ET
+        ex = _make_executor("GC.v.0")
+        ex.md_feed.get_bars = MagicMock(return_value=_bars_ending_at_et(d, 14, 30))
+        _drive_real(ex, d)
+        ex._buffer_bar_export_short.assert_not_called()
+
+    def test_gold_memorial_day_real_drop_still_shorts(self):
+        """PR #920 HIGH regression pin: GC on Memorial Day with a REAL feed drop
+        at 14:00 ET (before the 14:30 gold halt) MUST still buffer a short. A
+        naive 13:00 equity clamp would set the threshold to 12:55 and silently
+        SWALLOW this genuine multi-hour outage — the exact bug Forge caught."""
+        d = date(2025, 5, 26)
+        ex = _make_executor("GC.v.0")
+        ex.md_feed.get_bars = MagicMock(return_value=_bars_ending_at_et(d, 14, 0))
+        _drive_real(ex, d)
+        ex._buffer_bar_export_short.assert_called_once()
+
+    def test_gold_full_session_day_real_drop_shorts(self):
+        """GC on 2025-07-03 (a FULL session for gold, though equity closes
+        early): get_early_close returns None → no clamp → nominal 16:00 ET
+        threshold stands, so a real drop at 15:00 ET still shorts."""
+        d = date(2025, 7, 3)
+        from src.utils.trading_calendar import get_early_close
+        assert get_early_close(d, "GC") is None  # full session for gold
+        ex = _make_executor("GC.v.0")
+        ex.md_feed.get_bars = MagicMock(return_value=_bars_ending_at_et(d, 15, 0))
+        _drive_real(ex, d)
+        ex._buffer_bar_export_short.assert_called_once()

@@ -12257,7 +12257,13 @@ class StrategyExecutor:
                 effective_session_end_utc = session_end_utc
                 try:
                     from src.utils.trading_calendar import get_early_close
-                    early_close = get_early_close(today_et)
+                    # PER-PRODUCT clamp: pass the instrument root so the correct
+                    # product calendar is used. A single equity calendar would
+                    # clamp gold/crude/treasury seats earlier than their real
+                    # halt and silently swallow genuine feed-drop shorts (#911).
+                    early_close = get_early_close(
+                        today_et, instrument_id.split(".")[0]
+                    )
                     if early_close is not None:
                         early_close_utc = early_close.astimezone(_tz.utc).replace(
                             tzinfo=None

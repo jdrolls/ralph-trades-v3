@@ -273,58 +273,115 @@ def is_trading_day(d: date) -> bool:
     return True
 
 
-@lru_cache(maxsize=512)
-def get_early_close(d: date) -> Optional[datetime]:
-    """Return the CME equity-index early-close time (UTC, tz-aware) for ``d``.
+# Instrument-root → pandas_market_calendars calendar for early-close
+# resolution (issue #911, PR #920). This is a STATIC PRODUCT taxonomy (which
+# CME product a root belongs to), NOT a date list — so it does not go stale
+# annually the way a hardcoded holiday seed would; the dates/times come from
+# pmc. CRITICAL (money-path): the early-close time is PER PRODUCT — on the same
+# calendar date CME equity index halts ~13:00 ET while metals/energy trade to
+# ~13:45/14:30 ET (or a full session) and treasuries to ~13:00/13:15 ET. A
+# single equity clamp applied to a gold/crude seat would set the completeness
+# threshold EARLIER than that product's real halt and SILENTLY SWALLOW a
+# genuine feed-drop 'Bar Export Short'. A root ABSENT here resolves to no clamp
+# at all — the safe direction (a tolerated false alarm, never a suppressed real
+# short). All calendar→time pairs verified live against the CME early-close
+# schedule (2025-05-26 / 2025-07-03 / 2025-11-28).
+_EARLY_CLOSE_CALENDAR: dict[str, str] = {
+    # Equity index — halt 13:00 ET on early-close days.
+    "ES": "CME_Equity", "MES": "CME_Equity",
+    "NQ": "CME_Equity", "MNQ": "CME_Equity",
+    "RTY": "CME_Equity", "M2K": "CME_Equity",
+    "YM": "CME_Equity", "MYM": "CME_Equity",
+    # Metals — halt 14:30 (e.g. Memorial Day) / 13:45 (Black Friday); some
+    # equity-holiday dates are a FULL session for metals (e.g. 2025-07-03).
+    "GC": "CMEGlobex_Gold", "MGC": "CMEGlobex_Gold",
+    "SI": "CMEGlobex_Silver", "SIL": "CMEGlobex_Silver",
+    # Energy — same shape as metals.
+    "CL": "CMEGlobex_Crude", "MCL": "CMEGlobex_Crude",
+    "NG": "CMEGlobex_NatGas", "QG": "CMEGlobex_NatGas",
+    # Treasuries — halt 13:00 ET / 13:15 (Black Friday).
+    "UB": "CME_Bond", "ZB": "CME_Bond", "ZN": "CME_Bond",
+    "ZF": "CME_Bond", "ZT": "CME_Bond",
+}
+
+# Determined-result cache keyed by (date, calendar). Unlike lru_cache this does
+# NOT memoize the exception path, so a transient pmc hiccup at one export tick
+# does not stick a "no clamp" verdict for the rest of a long-running process
+# (PR #920 review). Keyed by calendar (not root) so roots sharing a calendar
+# share one entry.
+_early_close_cache: dict = {}
+
+
+def get_early_close(
+    d: date, instrument_root: Optional[str] = None
+) -> Optional[datetime]:
+    """Return the CME early-close time (UTC, tz-aware) for ``d`` and product.
 
     On ~11 sessions/year (MLK, Presidents Day, Memorial Day, Juneteenth, the
     day before and of Independence Day, Labor Day, Thanksgiving, Black Friday,
-    Christmas Eve) CME equity-index Globex halts around 13:00 ET — hours short
-    of the RTH 16:00 ET close. Daily-bar completeness checks must clamp their
-    expected session end to this time on those days, or they false-alarm a
-    "Bar Export Short" against a market that closed early (issue #911).
+    Christmas Eve) CME Globex halts hours short of the RTH 16:00 ET close.
+    Daily-bar completeness checks must clamp their expected session end to this
+    time on those days, or they false-alarm a "Bar Export Short" against a
+    market that closed early (issue #911).
+
+    The halt time is PER PRODUCT (equity index ~13:00 ET, metals/energy
+    ~13:45/14:30 ET, treasuries ~13:00/13:15 ET), so the caller MUST pass the
+    instrument root and this resolves the product-specific calendar. Passing a
+    single calendar for all products would clamp non-equity seats EARLIER than
+    their real halt and silently swallow genuine feed-drop shorts (PR #920).
 
     Args:
         d: The date to check.
+        instrument_root: The instrument root (e.g. ``"NQ"``, ``"GC"``,
+            ``"MCL"``). Case-insensitive. Roots not in
+            ``_EARLY_CLOSE_CALENDAR`` (or ``None``) resolve to ``None`` — no
+            clamp, the safe direction.
 
     Returns:
-        The early-close instant as a tz-aware UTC ``datetime`` if ``d`` is a
-        recognized CME equity-index early-close day; otherwise ``None`` (normal
-        full session, full closure, weekend, or — defensively — any failure to
-        source the schedule, so callers degrade to their unclamped behaviour
-        rather than crash).
+        The early-close instant as a tz-aware UTC ``datetime`` if ``d`` is an
+        early-close day for that product; otherwise ``None`` (normal full
+        session, full closure, weekend, unmapped/unknown product, or — since
+        every failure path returns None — any error sourcing the schedule, so
+        callers degrade to their unclamped behaviour rather than crash).
 
-    Source: ``pandas_market_calendars`` ``CME_Equity`` — the calendar that
-    models these intraday early closes. NOTE: ``us_futures`` (the full-closure
-    source used by ``is_trading_day``) does NOT model early closes — its
-    ``early_closes()`` is empty — so it cannot be reused here (issue #911). The
-    two calendars are consistent for this use: ``is_trading_day`` filters the
-    full closures (New Year's, Good Friday, Christmas) upstream, so those never
-    reach this clamp; the remaining early-close days are exactly the set above.
+    Source: ``pandas_market_calendars`` product calendars. NOTE: ``us_futures``
+    (the full-closure source used by ``is_trading_day``) does NOT model early
+    closes — its ``early_closes()`` is empty — so it cannot be reused here
+    (issue #911). ``is_trading_day`` filters full closures (New Year's, Good
+    Friday, Christmas) upstream, so those never reach this clamp.
     """
+    cal_name = _EARLY_CLOSE_CALENDAR.get((instrument_root or "").upper())
+    if cal_name is None:
+        return None  # unmapped/unknown product → never clamp (safe)
+
+    key = (d, cal_name)
+    if key in _early_close_cache:
+        return _early_close_cache[key]
+
     try:
         import pandas_market_calendars as mcal  # type: ignore[import-untyped]
 
-        cal = mcal.get_calendar("CME_Equity")
+        cal = mcal.get_calendar(cal_name)
         iso = d.isoformat()
         sched = cal.schedule(iso, iso)
         if sched.empty:
-            # d is a FULL CME_Equity closure — no early-close clamp applies.
-            return None
-        early = cal.early_closes(sched)
-        if early.empty:
-            # Normal full-length session.
-            return None
-        market_close = early.iloc[0]["market_close"]
-        # ``market_close`` is a tz-aware pandas Timestamp in UTC; hand back a
-        # plain tz-aware ``datetime`` for the caller to convert as it sees fit.
-        return market_close.to_pydatetime()
+            result: Optional[datetime] = None  # full closure for this product
+        else:
+            early = cal.early_closes(sched)
+            if early.empty:
+                result = None  # normal full-length session
+            else:
+                # tz-aware pandas Timestamp (UTC) → plain tz-aware datetime.
+                result = early.iloc[0]["market_close"].to_pydatetime()
     except Exception:  # noqa: BLE001 — never let a calendar hiccup break callers
         logger.debug(
-            "get_early_close: could not source early close for %s; "
-            "no clamp applied", d, exc_info=True,
+            "get_early_close: could not source early close for %s (%s); "
+            "no clamp applied", d, cal_name, exc_info=True,
         )
-        return None
+        return None  # NOT cached — retry on the next tick
+
+    _early_close_cache[key] = result
+    return result
 
 
 def count_trading_days(start: date, end: date) -> int:
