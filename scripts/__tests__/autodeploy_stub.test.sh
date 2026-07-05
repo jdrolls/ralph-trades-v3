@@ -75,9 +75,18 @@ resource
 [ "$(printf 'engine/src/main.py\n' | classify_paths)" = "ralph-engine" ] || die "Case2 — engine else"
 [ "$(printf 'docs/GIT_WORKFLOW.md\nAGENTS.md\n' | classify_paths)" = "docs-only" ] || die "Case2 — docs-only"
 [ "$(printf '' | classify_paths)" = "none" ] || die "Case2 — empty→none"
+# #918: scripts/** = code-sync — timer/audit tooling runs ON the boxes; a scripts-only merge
+# must pull both boxes, not classify "none" and strand timer code until the parity self-heal.
+[ "$(printf 'scripts/firm_score_worker.py\n' | classify_paths)" = "code-sync" ] || die "Case2 — scripts→code-sync"
+[ "$(printf 'scripts/__tests__/x.test.sh\n' | classify_paths)" = "code-sync" ] || die "Case2 — nested scripts→code-sync"
+# Non-owned code (not scripts/, not a service path) still classifies "none" — the orchestrator's
+# no-op contract depends on this branch staying reachable.
+[ "$(printf '.github/workflows/ci.yml\n' | classify_paths)" = "none" ] || die "Case2 — non-owned→none"
 MULTI="$(printf 'dashboard/x.tsx\napi/y.ts\nengine/src/live/z.py\nengine/src/main.py\n' | classify_paths)"
 [ "$MULTI" = "ralph-dashboard ralph-api ralph-live ralph-engine" ] || die "Case2 — multi: got '$MULTI'"
-ok "Case2 (ISC-9) — path classification correct for every service class + docs-only + multi"
+MULTI_SYNC="$(printf 'engine/src/main.py\nscripts/audit.py\n' | classify_paths)"
+[ "$MULTI_SYNC" = "ralph-engine code-sync" ] || die "Case2 — engine+scripts multi: got '$MULTI_SYNC'"
+ok "Case2 (ISC-9) — path classification correct for every service class + docs-only + code-sync + multi"
 
 # ── Case 3: docs/*.md never spuriously trigger a service; mixed doc+code deploys code ──
 [ "$(printf 'docs/a.md\ndocs/prop-farming/b.md\n' | classify_paths)" = "docs-only" ] || die "Case3 — nested docs"
@@ -259,5 +268,30 @@ MSHA="$(git -C "$MREPO" rev-parse HEAD)"
 CLS="$(cd "$MREPO" && classify_services "$MSHA")"
 [ "$CLS" = "ralph-api" ] || die "Case11 — true-merge classify should be 'ralph-api' (merged-in service), got '$CLS'"
 ok "Case11 — classify_services on a real --no-ff merge → correct service (diff-tree would give 'none')"
+
+# ── Case 12 (#918): deploy_code_sync pulls BOTH boxes in order, never restarts,
+#    fails closed when either pull fails. ──
+resource
+SYNC_HOSTS=""
+pull_and_assert() { SYNC_HOSTS+=" $1"; PRIOR_SHA=""; return 0; }
+RESTART_CALLED=0
+restart_ralph_live() { RESTART_CALLED=1; return 0; }
+rollback_box() { die "Case12 — rollback must not run on the happy path"; }
+deploy_code_sync || die "Case12 — code-sync should succeed when both pulls pass"
+[ "$SYNC_HOSTS" = " $LIVE_HOST $DISCOVERY_HOST" ] || die "Case12 — hosts pulled: got '$SYNC_HOSTS' (want both, live first)"
+[ "$RESTART_CALLED" -eq 0 ] || die "Case12 — code-sync must NEVER restart a service"
+ok "Case12a (#918) — code-sync pulls ralph-live + ralph-discovery, zero restarts"
+pull_and_assert() { PRIOR_SHA=""; [ "$1" = "$DISCOVERY_HOST" ] && return 1; return 0; }
+rollback_box() { :; }
+deploy_code_sync && die "Case12b — a failed pull must fail the code-sync deploy (fail-closed)"
+ok "Case12b (#918) — code-sync fails closed when either box pull fails"
+# Rollback actually fires for the failing host when its pre-pull HEAD was probed
+# (PRIOR_SHA set), and targets THAT host only (Forge #919 LOW-1).
+ROLLED=""
+pull_and_assert() { PRIOR_SHA="cafe1234"; [ "$1" = "$DISCOVERY_HOST" ] && return 1; return 0; }
+rollback_box() { ROLLED+=" $1:$2"; }
+deploy_code_sync && die "Case12c — failed pull with PRIOR_SHA set must still fail"
+[ "$ROLLED" = " $DISCOVERY_HOST:cafe1234" ] || die "Case12c — rollback target: got '$ROLLED' (want failing host only, its own prior sha)"
+ok "Case12c (#918) — code-sync rollback fires for the failing host only, with its own prior SHA"
 
 echo "═══ stub-harness PASSED ($PASS checks) ═══"
