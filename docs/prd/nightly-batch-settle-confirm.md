@@ -1,6 +1,6 @@
 # Nightly-Batch Settle-Confirm (issue #535, Phase 5)
 
-**Status:** tooling + reference shipped; live empirical run gated on post-close IB Gateway (see §5).
+**Status:** **confirmed** — live empirical run green on ralph-live IB Gateway 2026-07-05: 5/5 core instruments PASS on stability + completeness + cache-check for a clean full day (2026-07-01); the early-close path (2026-07-02) was also exercised live (see §5). One cache-ingestion gap surfaced (GC 2026-07-02 evening truncation → #925), distinct from the settlement-timing claim Phase 5 confirms.
 **Companion to:** [`nightly-batch-orchestration.md`](./nightly-batch-orchestration.md) (§2.6, Phase 5).
 **Tool:** [`scripts/settle_confirm.py`](../../scripts/settle_confirm.py) · **Tests:** [`scripts/test_settle_confirm.py`](../../scripts/test_settle_confirm.py)
 
@@ -103,18 +103,56 @@ Output: a per-instrument PASS/FAIL line, a JSONL row per instrument to
 instrument fails. Runs against IB Gateway on **ralph-live** (`127.0.0.1:4001`),
 clientId 55 (reserved band; backfill uses 50–54, executor 10).
 
-## 5. Remaining live-empirical step (factual precondition)
+## 5. Live-empirical confirmation (2026-07-05, ralph-live IB Gateway) — DONE
 
 The tool's logic is proven by `scripts/test_settle_confirm.py` (mock frames,
 incl. stable-but-truncated / complete-but-unstable / cache-mismatch). The
 one-time **empirical confirmation** — run `settle_confirm.py --cache-check`
-against live IB Gateway on ralph-live post-close and confirm PASS across the
-core set — requires the gateway to be up and a completed trading day, so it is
-deferred to a monitored ralph-live session. Once green there for ≥1 run, this
-doc's Status flips to "confirmed", closing Phase 5's empirical AC.
+against live IB Gateway on ralph-live and confirm PASS across the core set —
+was executed on **2026-07-05** (clientId 55 → `127.0.0.1:4001`, gateway up).
 
-Optional hardening (not required to close Phase 5): wire `settle_confirm.py` as
-a lightweight guard step inside `nightly-batch.sh` (fail the batch loud, do NOT
-block, if the most-recent cache day is unstable/incomplete) — tracked as a
-follow-up, since the timer-offset analysis (§2) already makes the batch safe
-by construction.
+**Run A — clean full trading day, 2026-07-01 (all green):**
+
+```
+settle_confirm.py --date 2026-07-01 --instruments ES.v.0,GC.v.0,CL.v.0,NQ.v.0,MES.v.0 --cache-check
+SETTLE_CONFIRM date=2026-07-01 pass=5 fail=0   (exit 0)
+```
+
+All five core instruments PASS on **stability** (two fetches bit-identical),
+**completeness** (day-session bars reach the 16:59-ET close: 1380/1380 bars,
+last bar 16:59 ET), and **cache consistency** (fresh fetch == on-disk
+`<sym>_stitched.parquet`). This is ≥1 green run across the core set — Phase 5's
+empirical AC. Evidence JSONL: `logs/settle-confirm/2026-07-01.jsonl` on
+ralph-live.
+
+**Run B — early-close day, 2026-07-02 (exercised the early-close + cache-check
+paths):** 2026-07-02 is a registered 13:00-ET early close (day before the
+observed 2026-07-03 Independence Day holiday;
+`loader.HOLIDAY_EARLY_CLOSES['2026-07-02']=(13,0)`), so this run also confirmed
+the early-close branch live. **Stability + completeness PASS** for ES/GC/CL
+(the fresh IBKR bars are final and complete). `--cache-check` surfaced **one
+real cache-ingestion gap**: for `GC.v.0` on 2026-07-02 the on-disk cache holds
+only **1052 bars** vs the **1380** a fresh IBKR fetch returns
+(`cache_mismatch: bar_count_changed a=1380 b=1052`, `logs/settle-confirm/2026-07-02.jsonl`).
+Direct inspection of `GC_stitched.parquet` shows the cached bars stop at
+**18:31 ET** — the post-18:31 evening session is missing — while a full day
+(ES, and GC on the surrounding days) runs to 23:59 ET. (The JSONL's
+`last_bar_et=16:59 ET` is the *day-session* completeness anchor, not the raw
+last bar, so there is no contradiction.) This is **isolated** (GC 2026-07-01
+/ 06-30 / 06-29 caches are full + consistent) and is a **cache-ingestion**
+gap at the holiday boundary, *not* a settlement-timing issue — filed as **#925**.
+The detection is exactly what `--cache-check` exists to catch; it does not
+reopen Phase 5's settlement-timing premise (IBKR bars for a completed day are
+provably final + complete).
+
+**Conclusion:** Phase 5's finality question is answered **yes** — for a completed
+trading date, IBKR 1-min bars are stable and complete through the engine's
+session close, confirmed live across the core set. Status is **confirmed**.
+
+Optional hardening (still a follow-up, now with a concrete motivating case in
+#925): wire `settle_confirm.py` as a lightweight, non-blocking, fail-loud guard
+step inside `nightly-batch.sh` (alarm — do NOT block — if the most-recent cache
+day is unstable/incomplete/inconsistent). The #925 GC truncation is the exact
+class such a guard would have auto-caught. The timer-offset analysis (§2)
+already makes the batch safe *by construction*, so this remains hardening, not
+a correctness gap.
