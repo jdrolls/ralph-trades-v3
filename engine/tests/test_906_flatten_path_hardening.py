@@ -62,14 +62,20 @@ class _ScriptedCT:
     (True on success mirrors the real bool contract), or raises if flatten_raises.
     """
 
-    def __init__(self, outcomes, flatten_result=True, flatten_raises=False):
+    def __init__(self, outcomes, flatten_result=True, flatten_raises=False, repeat=False):
         self.outcomes = list(outcomes)
         self.flatten_result = flatten_result
         self.flatten_raises = flatten_raises
+        # repeat=True re-serves the last outcome once exhausted (multi-tick tests).
+        self.repeat = repeat
+        self._last_out = [] if not outcomes else outcomes[-1]
         self.flatten_calls: list[tuple[str, str]] = []
 
     async def get_positions(self, account=None, raise_on_degraded=False):
-        return self.outcomes.pop(0) if self.outcomes else []
+        if self.outcomes:
+            self._last_out = self.outcomes.pop(0)
+            return self._last_out
+        return self._last_out if self.repeat else []
 
     async def flatten_position(self, account, instrument):
         self.flatten_calls.append((account, instrument))
@@ -113,8 +119,10 @@ class _PendingHarness:
         self._pending_orders = [pending]
         self._flatten_pending = set()
         self._consecutive_failures = {}
+        self._post_session_flatten_failures: dict[int, int] = {}
         self.discarded_ids: list = []
         self.cross_close_pages: list[tuple[int, str, str]] = []
+        self.stuck_pages: list[tuple[int, str, int]] = []
         # Bind the REAL guard (it reads only self.strategies) so the production
         # collision logic is under test, not a reimplementation.
         self._flatten_cross_close_risk = ex_mod.StrategyExecutor._flatten_cross_close_risk.__get__(
@@ -136,6 +144,9 @@ class _PendingHarness:
     async def _notify_flatten_cross_close_blocked(self, strategy, ct_instrument, source):
         # Record the page attempt; do not touch real settings/telegram in the test.
         self.cross_close_pages.append((strategy.id, ct_instrument, source))
+
+    async def _notify_post_session_flatten_stuck(self, strategy, ct_instrument, consecutive_failures):
+        self.stuck_pages.append((strategy.id, ct_instrument, consecutive_failures))
 
 
 def _run_check(harness, monkeypatch):
@@ -202,6 +213,35 @@ def test_post_session_flatten_raises_keeps_pending(monkeypatch):
     assert pending in harness._pending_orders, (
         "a raising flatten must keep the order pending, not resolve/discard it"
     )
+
+
+def test_post_session_persistent_failure_escalates_then_resets(monkeypatch):
+    """A persistently-failing flatten escalates (pages) after
+    _POST_SESSION_FLATTEN_ALERT_AFTER consecutive ticks, keeps the order pending
+    throughout, and clears the counter once a flatten succeeds. #906 'escalate'."""
+    n = ex_mod._POST_SESSION_FLATTEN_ALERT_AFTER
+    strategy = _Strategy(session=_Session(active=False))
+    ct = _ScriptedCT([[_Pos()]], flatten_result=False, repeat=True)
+    pending = _pending(strategy)
+    harness = _PendingHarness(ct, pending)
+
+    # Run n-1 failing ticks: pending stays, no page yet.
+    for _ in range(n - 1):
+        _run_check(harness, monkeypatch)
+        assert pending in harness._pending_orders
+        assert harness.stuck_pages == [], "must not page before the threshold"
+
+    # nth failing tick: threshold reached → page fires with the failure count.
+    _run_check(harness, monkeypatch)
+    assert harness.stuck_pages == [(56, "MES.v.0", n)], "page after N consecutive failures"
+    assert pending in harness._pending_orders
+    assert harness._post_session_flatten_failures.get(56) == n
+
+    # Flatten now succeeds → order resolves and the failure counter clears.
+    ct.flatten_result = True
+    _run_check(harness, monkeypatch)
+    assert pending not in harness._pending_orders, "a successful flatten resolves the order"
+    assert harness._post_session_flatten_failures.get(56) is None, "counter cleared on success"
 
 
 def test_post_session_no_position_still_resolves(monkeypatch):

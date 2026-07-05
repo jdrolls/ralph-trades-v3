@@ -134,6 +134,7 @@ class _PendingHarness:
         self._pending_orders = [pending]
         self._flatten_pending = set()
         self._consecutive_failures = {}
+        self._post_session_flatten_failures: dict[int, int] = {}
         self.discarded_ids: list = []
         # recovery hooks — return False so a genuinely-flat late recheck
         # falls through to the real discard (exercised by the positive test).

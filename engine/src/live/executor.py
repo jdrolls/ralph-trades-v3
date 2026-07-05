@@ -259,6 +259,11 @@ _DARK_RECOVERY_ESCALATE_AFTER = 3
 # cooldown, 3 ineffective attempts ≈ 15+ min of failed self-heal before paging.
 _ENSURE_SUB_ESCALATE_AFTER = 3
 
+# #906/PR#916: consecutive post-session flatten failures before the keep-pending
+# retry escalates to a Telegram page (a persistent broker/webhook outage leaving a
+# real position open outside RTH). 3 ticks ≈ 15s of the 5s pending loop.
+_POST_SESSION_FLATTEN_ALERT_AFTER = 3
+
 # PR #623: how long _feed_recovery_loop may go without completing a cycle before
 # _heartbeat_loop surfaces it. The recovery loop stamps _last_recovery_iteration
 # at the top of each cycle; a hung/crashed recovery task stops stamping and the
@@ -1171,6 +1176,10 @@ class StrategyExecutor:
         # Consecutive failure tracking — pause strategy after 3 failures
         self._consecutive_failures: dict[int, int] = {}  # strategy_id -> failure count
         self._failure_pause_until: dict[int, float] = {}  # strategy_id -> pause until timestamp
+        # #906 (P1): consecutive post-session flatten failures per strategy. A
+        # persistently-failing flatten keeps the order pending (retry), but a broker/
+        # webhook outage would otherwise retry silently — escalate (page) after N.
+        self._post_session_flatten_failures: dict[int, int] = {}
         # V4.1.2: Gradual recovery after pause — extra cooldown on first retries
         self._failure_recovery_until: dict[int, float] = {}  # strategy_id -> gradual retry cooldown
         # V4.1.2: Daily rejection counter for Telegram alerts
@@ -5426,6 +5435,41 @@ class StrategyExecutor:
         except Exception as e:
             log.warning("telegram_flatten_cross_close_blocked_failed: %s", str(e))
 
+    async def _notify_post_session_flatten_stuck(
+        self, strategy: "LiveStrategy", ct_instrument: str, consecutive_failures: int
+    ) -> None:
+        """#906/PR#916: page when a post-session safety flatten has FAILED
+        `_POST_SESSION_FLATTEN_ALERT_AFTER`+ consecutive ticks. The order is kept
+        pending and retried every 5s, but a persistent broker/webhook outage would
+        otherwise retry silently while a real position stays open outside RTH.
+        Deduped (per account+base key) so the 5s retry loop doesn't spam."""
+        from src.live._alert_dedup import should_fire
+        acct = (strategy.broker_account_name or "").strip().lower()
+        base = (ct_instrument or "").replace(".v.0", "").replace(" ", "").split(" ")[0].lower()
+        if not await should_fire("post_session_flatten_stuck", f"{acct}:{base}", window_minutes=30):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        msg = (
+            "🚨 <b>Post-session flatten STUCK (#906)</b>\n\n"
+            f"Strategy {strategy.id} on <b>{strategy.broker_account_name}</b> / {ct_instrument}: "
+            f"the post-session safety flatten has failed <b>{consecutive_failures}</b> consecutive "
+            "ticks. The order is kept pending and retried every 5s, but a real position may be "
+            "open outside RTH.\n\n"
+            "Check CrossTrade/NinjaTrader connectivity and flatten manually if the position is live."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"})
+        except Exception as e:
+            log.warning("telegram_post_session_flatten_stuck_failed: %s", str(e))
+
     async def _notify_recovery_loop_stalled(self, age_seconds: float) -> None:
         """PR #623: deduped page when _feed_recovery_loop has stopped completing
         cycles (hung await) for longer than _RECOVERY_STALL_WARN_SECONDS. The
@@ -9583,13 +9627,29 @@ class StrategyExecutor:
                         # open outside RTH. Do NOT resolve/discard the pending order:
                         # keep it pending so the next 5s tick retries, backstopped by
                         # the 300s reconcile db_pos==0/nt_pos!=0 orphan-flatten branch.
+                        fails = self._post_session_flatten_failures.get(strategy.id, 0) + 1
+                        self._post_session_flatten_failures[strategy.id] = fails
                         log.error(
-                            "post_session_flatten_unconfirmed: strategy_id=%d instrument=%s — "
-                            "flatten returned False/failed; keeping order pending for retry",
-                            strategy.id, instrument,
+                            "post_session_flatten_unconfirmed: strategy_id=%d instrument=%s "
+                            "consecutive_failures=%d — flatten returned False/failed; keeping order pending for retry",
+                            strategy.id, instrument, fails,
                         )
+                        # #906/PR#916 review: a persistent flatten failure (broker/
+                        # webhook outage) would otherwise retry SILENTLY. Escalate
+                        # after N consecutive failures so a real position stuck open
+                        # outside RTH is operator-visible (deduped inside the notify).
+                        if fails >= _POST_SESSION_FLATTEN_ALERT_AFTER:
+                            try:
+                                await self._notify_post_session_flatten_stuck(
+                                    strategy, ct_instrument, fails,
+                                )
+                            except Exception as _e:  # noqa: BLE001 — paging must never break the tick
+                                log.warning("post_session_flatten_stuck_page_failed: %s", str(_e))
                         continue
+                    # Flatten confirmed — clear the consecutive-failure counter.
+                    self._post_session_flatten_failures.pop(strategy.id, None)
                 else:
+                    self._post_session_flatten_failures.pop(strategy.id, None)
                     log.warning(
                         "post_session_pending_order_discarded: strategy_id=%d instrument=%s — session ended, no CT position",
                         strategy.id, instrument,
