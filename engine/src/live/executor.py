@@ -3321,8 +3321,23 @@ class StrategyExecutor:
             })
             return
 
+        # #750: CrossTrade order-format for the detect-lag A/B — resolved per seat
+        # (None for tradovate; stamped onto the pending dict so the fast-poll
+        # telemetry can tag `order_format=`). The limit→atomic FALLBACK is applied
+        # HERE (where entry_price lives): "limit" needs a bracket (tp+sl>0) AND a
+        # positive reference price; otherwise it degrades to atomic and is tagged
+        # honestly (Verifier-Fidelity: tag what actually ran).
+        _order_format_used: Optional[str] = None
         if self.broker == "crosstrade":
-            result = await self._execute_crosstrade(strategy, action, quantity, tp_ticks, sl_ticks, instrument)
+            _order_format_used = self._resolve_crosstrade_order_format(strategy)
+            if _order_format_used == "limit" and not self._crosstrade_limit_eligible(
+                tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+            ):
+                _order_format_used = "atomic"
+            result = await self._execute_crosstrade(
+                strategy, action, quantity, tp_ticks, sl_ticks, instrument,
+                entry_price=entry_price, order_format=_order_format_used,
+            )
         else:
             result = await self._execute_tradovate(strategy, action, quantity, tp_ticks, sl_ticks)
 
@@ -3431,6 +3446,9 @@ class StrategyExecutor:
                 "placed_at": datetime.utcnow(),
                 "broker": self.broker,
                 "instrument": instrument,
+                # #750: order-format for the detect-lag A/B (atomic|limit for
+                # CrossTrade; None for tradovate/legacy). Read by _fast_poll_after_send.
+                "order_format": _order_format_used,
             })
             # V4.1.15: Post-send fast poll for CrossTrade to catch tight-SL trades
             # that open and close inside one regular (5s) poll cycle. Addresses
@@ -7102,12 +7120,104 @@ class StrategyExecutor:
                 strategy.id, str(e),
             )
 
+    @staticmethod
+    def _crosstrade_limit_eligible(
+        tp_ticks: int, sl_ticks: int, entry_price: Optional[float], tick_size: Optional[float],
+    ) -> bool:
+        """#750: single source of truth for "is the LIMIT format usable for this order?"
+
+        Used by BOTH `_send_order_now` (to pick + honestly TAG the format) and
+        `_execute_crosstrade` (to ROUTE), so the tag and the broker method invoked
+        can never diverge (PR #913 review: a duplicated predicate that drifts would
+        silently mis-tag an A/B sample). "limit" needs a real bracket (tp+sl>0), a
+        positive reference price to anchor the marketable limit, AND a positive
+        tick_size (else the limit can't be offset/aligned and would rest
+        non-marketable). Anything else → atomic market entry.
+        """
+        return (
+            tp_ticks > 0 and sl_ticks > 0
+            and entry_price is not None and entry_price > 0
+            and tick_size is not None and tick_size > 0
+        )
+
+    def _resolve_crosstrade_order_format(self, strategy: "LiveStrategy") -> str:
+        """#750: pick the CrossTrade entry-order FORMAT for this seat.
+
+        Per-seat allowlist (`ralph_crosstrade_limit_format_seats`, comma-separated
+        live_strategies IDs) wins so BOTH formats can run concurrently on sim for a
+        clean (non-time-confounded) A/B; otherwise the global default
+        (`ralph_crosstrade_order_format`) applies. Fail-safe to "atomic" (the
+        production format) on any settings/parse error — format selection must
+        never block or change a real order beyond the A/B intent.
+
+        SIM-ONLY ENFORCEMENT (PR #913 review): the marketable-limit format can
+        no-fill/strand in a fast market where the atomic market entry cannot, so
+        it must never drive a FUNDED account. The CrossTrade order is placed on a
+        sim master, but a seat with `follower_accounts` fans the fill out to
+        funded NT-Copier accounts — so a seat with ANY follower is treated as
+        money-path and DOWNGRADED to atomic (loud WARN). This makes the SIM-ONLY
+        intent structural, not doc-only.
+        """
+        try:
+            from src.config import get_settings as _gs
+            s = _gs()
+            seats_raw = str(getattr(s, "ralph_crosstrade_limit_format_seats", "") or "")
+            limit_seats = {tok.strip() for tok in seats_raw.split(",") if tok.strip()}
+            if str(strategy.id) in limit_seats:
+                fmt = "limit"
+            else:
+                default = str(getattr(s, "ralph_crosstrade_order_format", "atomic") or "atomic").strip().lower()
+                fmt = "limit" if default == "limit" else "atomic"
+            if fmt == "limit" and getattr(strategy, "follower_accounts", None):
+                log.warning(
+                    "crosstrade_limit_downgraded_funded_followers: strategy_id=%s followers=%d "
+                    "— limit format is SIM-ONLY, using atomic",
+                    getattr(strategy, "id", "?"), len(strategy.follower_accounts),
+                )
+                return "atomic"
+            return fmt
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                "crosstrade_order_format_resolve_error: strategy_id=%s error=%s — defaulting atomic",
+                getattr(strategy, "id", "?"), str(e),
+            )
+            return "atomic"
+
     async def _execute_crosstrade(
         self, strategy: LiveStrategy, action: str, quantity: int,
         tp_ticks: int, sl_ticks: int, instrument: str,
+        entry_price: Optional[float] = None,
+        order_format: str = "atomic",
     ):
-        """Execute via CrossTrade webhook. TP/SL in ticks — no conversion needed."""
+        """Execute via CrossTrade webhook. TP/SL in ticks — no conversion needed.
+
+        `order_format` is the ALREADY-RESOLVED format for this seat
+        ("atomic" | "limit"); the caller (`_send_order_now`) owns resolution and
+        the limit→atomic fallback (it holds `entry_price`). "limit" (the #750
+        marketable-limit-entry bracket) delegates to `place_limit_bracket`;
+        "atomic" (or anything else) is the existing market-entry `place_bracket`.
+        Returns the single broker result (unchanged contract).
+        """
         if tp_ticks > 0 and sl_ticks > 0:
+            if order_format == "limit" and self._crosstrade_limit_eligible(
+                tp_ticks, sl_ticks, entry_price, getattr(strategy, "tick_size", None),
+            ):
+                try:
+                    from src.config import get_settings as _gs
+                    buffer_ticks = max(0, int(_gs().ralph_crosstrade_limit_buffer_ticks))
+                except Exception:  # noqa: BLE001
+                    buffer_ticks = 4
+                return await self.ct_trader.place_limit_bracket(
+                    account_name=strategy.broker_account_name,
+                    instrument_id=instrument,
+                    action=action,
+                    quantity=quantity,
+                    entry_price=entry_price,
+                    tick_size=float(strategy.tick_size or 0.0),
+                    tp_ticks=tp_ticks,
+                    sl_ticks=sl_ticks,
+                    buffer_ticks=buffer_ticks,
+                )
             return await self.ct_trader.place_bracket(
                 account_name=strategy.broker_account_name,
                 instrument_id=instrument,
@@ -8646,10 +8756,10 @@ class StrategyExecutor:
                     log.info(
                         "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
                         "detect_lag_s=%.3f poll_tick=%d lag_from_placed_s=%.2f source=%s "
-                        "detect_method=db db_poll_count=%d",
+                        "detect_method=db db_poll_count=%d order_format=%s",
                         strategy.id, instrument, book_price,
                         _detect_elapsed, _fp_tick + 1, _lag_from_placed, fill_source,
-                        _db_poll_count,
+                        _db_poll_count, pending.get("order_format") or "unspecified",
                     )
                     # #751: persist the AC-3 detection telemetry (best-effort, non-fatal).
                     self._record_fill_detection_metrics(
@@ -8734,10 +8844,10 @@ class StrategyExecutor:
             log.info(
                 "fast_poll_entry_fill_detected: strategy_id=%d instrument=%s fill_price=%.2f "
                 "detect_lag_s=%.2f poll_tick=%d lag_from_placed_s=%.2f source=%s "
-                "detect_method=ct_rest db_poll_count=%d",
+                "detect_method=ct_rest db_poll_count=%d order_format=%s",
                 strategy.id, instrument, book_price,
                 _detect_elapsed, _fp_tick, _lag_from_placed, fill_source,
-                _db_poll_count,
+                _db_poll_count, pending.get("order_format") or "unspecified",
             )
             # #751: persist the AC-3 detection telemetry (best-effort, non-fatal).
             self._record_fill_detection_metrics(

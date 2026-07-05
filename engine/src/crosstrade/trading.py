@@ -250,6 +250,67 @@ class CrossTradeTrader:
                 status="Rejected", error=str(e),
             )
 
+    async def place_limit_bracket(
+        self,
+        account_name: str,
+        instrument_id: str,
+        action: Literal["Buy", "Sell"],
+        quantity: int,
+        entry_price: float,
+        tick_size: float,
+        tp_ticks: int = 0,
+        sl_ticks: int = 0,
+        buffer_ticks: int = 4,
+    ) -> BracketOrderResult:
+        """Second CrossTrade order FORMAT (issue #750, AC-4 follow-up): a
+        MARKETABLE-LIMIT-entry bracket, as the A/B counterpart to the atomic
+        MARKET-entry `place_bracket`.
+
+        Both formats are a single atomic webhook (entry + TP + SL in one call),
+        so this avoids the #575 naked-bracket window entirely. The ONLY
+        difference is the entry leg's order_type: `place_bracket` sends a market
+        entry (`order_format=atomic`); this sends a LIMIT entry priced
+        `buffer_ticks` THROUGH the reference market so it still fills like a
+        market order but exercises the limit-order code path
+        (`order_format=limit`). That is exactly the dimension the
+        `analyze_detect_lag.py --compare-by order_format` harness measures:
+        does the entry order type change `detect_lag_s` / slippage / placeability?
+
+        `entry_price` is the caller's reference price (the executor passes the
+        latest IBKR bar close). The limit is offset toward the market —
+        UP for a Buy, DOWN for a Sell — and rounded to the instrument tick so
+        NinjaTrader accepts it. A non-positive `tick_size` disables the offset
+        (limit == reference price).
+
+        Delegates the actual webhook build/send to `place_bracket` (the single
+        tested send path) with `entry_price` set → `order_type=limit`.
+        """
+        if tick_size and tick_size > 0:
+            offset = max(0, buffer_ticks) * tick_size  # never offset AWAY from the market
+            raw_limit = entry_price + offset if action == "Buy" else entry_price - offset
+            # Tick-align so NinjaTrader does not reject a fractional-tick limit. round(…,6)
+            # strips binary float artifacts (e.g. 5000.2500000001 on 0.1-tick GC) that NT
+            # would otherwise reject as off-tick.
+            limit_price = round(round(raw_limit / tick_size) * tick_size, 6)
+        else:
+            limit_price = entry_price
+
+        log.info(
+            "placing_limit_bracket: account=%s instrument=%s action=%s qty=%d "
+            "ref_price=%.4f limit_price=%.4f buffer_ticks=%d tp=%dticks sl=%dticks",
+            account_name, self._instrument_for_nt(instrument_id), action, quantity,
+            entry_price, limit_price, buffer_ticks, tp_ticks, sl_ticks,
+        )
+        return await self.place_bracket(
+            account_name=account_name,
+            instrument_id=instrument_id,
+            action=action,
+            quantity=quantity,
+            tp_ticks=tp_ticks,
+            sl_ticks=sl_ticks,
+            entry_price=limit_price,
+        )
+
     async def place_order(
         self,
         account_name: str,
