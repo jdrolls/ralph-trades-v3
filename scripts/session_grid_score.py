@@ -737,14 +737,17 @@ def compute_session_score(winner: dict, args, slippage_eta: float) -> dict:
     return {**base, **verdict}
 
 
-# Every `winners` column this scorer READS or WRITES that is owned by a session-grid
-# migration (#598 foundation / #612 / #625). If the deployed code is AHEAD of the applied
-# schema (the #753 deploy-drift class: version bump + persist shipped, migration not run),
-# every per-winner persist fails with `column X does not exist`. That failure is only
-# SURFACED if the run reaches the persist chunk — a slow bar-load hitting the nightly
-# `timeout` (rc=124) kills the run FIRST, the persist-anomaly 🚨 never fires, and the whole
-# fleet re-drain stalls SILENTLY (the exact #753 incident: 0 winners at v3 for ~3 weeks).
-# The preflight below checks this set BEFORE any bar-load and fails loud.
+# Every migration-added `winners` column this scorer READS or WRITES: the session-grid set
+# (#598 foundation / #612 / #625) plus discovery_data_end (#869 — the OOS split boundary read
+# by _load_winners; the newest non-session column and the one plausibly at future deploy-drift
+# risk). If the deployed code is AHEAD of the applied schema (the #753 class: version bump +
+# persist shipped, migration not run), every per-winner persist fails with `column X does not
+# exist`. That failure is only SURFACED if the run reaches the persist chunk — a slow bar-load
+# hitting the nightly `timeout` (rc=124) kills the run FIRST, the persist-anomaly 🚨 never fires,
+# and the whole fleet re-drain stalls SILENTLY (the exact #753 incident: 0 winners at v3 for
+# ~3 weeks). The preflight below checks this set BEFORE any bar-load and fails loud. Bedrock
+# columns (id/instrument_id/parameters/strategy_type_id/status) are omitted — they predate every
+# session migration and are not the code-ahead-of-migration class this guard exists for.
 REQUIRED_WINNER_COLUMNS = (
     "best_session",
     "session_scored_at",
@@ -755,6 +758,7 @@ REQUIRED_WINNER_COLUMNS = (
     "session_selected_window",
     "session_defer_count",
     "session_last_attempt_at",
+    "discovery_data_end",
 )
 
 
@@ -775,9 +779,15 @@ def preflight_schema_contract(get_db_fn, *, required=REQUIRED_WINNER_COLUMNS):
     from sqlalchemy import text  # type: ignore  (lazy: keep module importable on a depless host)
 
     with get_db_fn() as db:
+        # table_schema='public' qualifier: the unqualified `UPDATE winners` in the persist path
+        # resolves to public.winners on this DB, so scope the catalog read to the same schema.
+        # Without it, a same-named table in another schema on the search_path would UNION its
+        # columns into the present-set and could MASK a genuinely missing public.winners column
+        # (a fail-OPEN — the exact drift this guard must catch). Cross-vendor + in-house review
+        # both flagged this.
         rows = db.execute(text(
             "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = 'winners'"
+            "WHERE table_name = 'winners' AND table_schema = 'public'"
         )).fetchall()
     return _missing_required_columns((r[0] for r in rows), required)
 
