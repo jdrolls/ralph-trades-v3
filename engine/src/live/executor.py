@@ -1220,6 +1220,17 @@ class StrategyExecutor:
         self._dark_watch_active: set[str] = set()  # instruments currently alerted-dark (ack-on-clear)
         self._dark_watch_last_check: float = 0.0   # monotonic of last watchdog pass (5-min throttle)
 
+        # issue #888: feed-wide-blackout → forced-reconnect escalation state.
+        #   _feed_wide_dark_since: monotonic when the CURRENT feed-wide-dark episode
+        #     first appeared (None when the feed is not feed-wide-dark). A full
+        #     reconnect fires only after the episode persists long enough that a
+        #     per-instrument resubscribe has provably NOT restored the feed.
+        #   _feed_wide_reconnect_last_at: monotonic of the last forced reconnect, so a
+        #     reconnect (which itself takes ~15-30s to re-establish and stays dark
+        #     meanwhile) is not re-triggered before its cooldown elapses.
+        self._feed_wide_dark_since: Optional[float] = None
+        self._feed_wide_reconnect_last_at: float = 0.0
+
         # #829: short-TTL cache for the firm-floor breaker's nt_account_snapshots
         # read. Keyed on account_name → (monotonic_fetched_at, snapshot_or_None).
         # A ~5s TTL keeps the read event-driven per entry attempt (≪ the 60s snapshot
@@ -5014,6 +5025,177 @@ class StrategyExecutor:
         if _fails >= _DARK_RECOVERY_ESCALATE_AFTER:
             await self._notify_stale_recovery_failing(instrument_id, _fails)
         return False
+
+    async def _check_feed_wide_blackout(self) -> None:
+        """issue #888: escalate a FEED-WIDE dark feed to a forced full IB reconnect.
+
+        The per-instrument resubscribe paths (get_stale_instruments →
+        _recover_stale_instrument, dark-watchdog → _recover_dark_instrument) re-run
+        reqHistoricalData, which returns the STALE historical snapshot and logs
+        ``ibkr_resubscribed`` "success" even when IB's market-data farm connection has
+        wedged and keepUpToDate never resumes (the API socket stays isConnected()=True,
+        so connect()'s own reconnect path never fires and ibkr_feed_stuck never trips).
+        When that happens FEED-WIDE — every instrument that should be delivering data
+        goes dark at once and stays dark across resubscribe attempts — the only proven
+        recovery is a full reconnect (md_feed.force_reconnect), the in-process
+        equivalent of a ralph-live restart. This is the escalation the 2026-07-03
+        5.5-hour blackout (#888) lacked.
+
+        Guards (all must hold to force a reconnect):
+          - CME Globex OPEN (cme_globex_open) — a closed market (weekend, overnight,
+            daily 16:55-18:05 ET maintenance halt) legitimately delivers no data, so a
+            reconnect there would only thrash IB Gateway. This is the SAME gate every
+            sibling feed-health path uses. KNOWN RESIDUAL: cme_globex_open does not
+            model CME holiday EARLY-CLOSES (e.g. 2026-07-03), so a forced reconnect can
+            fire on a holiday afternoon — harmless (data-only feed, cooldown-bounded,
+            only while sessions are active, and no new positions open on stale bars),
+            but noisy. Extending cme_globex_open with an early-close calendar (which
+            would benefit all feed-health paths, not just this one) is the follow-up.
+          - EVERY expected-live instrument (enabled non-bench strategy with an ACTIVE
+            session) is dark, AND there are >= min_instruments of them. A single dark
+            instrument is a per-instrument subscription drop the resubscribe paths own;
+            simultaneous feed-wide darkness is the farm-connection-drop signature.
+          - The feed-wide-dark episode has persisted >= reconnect_after seconds, so a
+            per-instrument resubscribe has had a full confirmation window (a live
+            resubscribe restores 1-min bars within ~1-2 min).
+          - No forced reconnect within reconnect_cooldown seconds (a reconnect's own
+            re-establish window keeps the feed dark; don't re-drop before it recovers).
+
+        Feed-level only: never disables a strategy, never touches a position. Fully
+        guarded by the caller; also guards its own md_feed reads.
+        """
+        from src.config import get_settings
+
+        now_et = datetime.now(ET)
+        # Closed market → no data expected. Reset the episode clock so a fresh episode
+        # after re-open starts counting cleanly, and never reconnect while closed.
+        if not cme_globex_open(now_et):
+            self._feed_wide_dark_since = None
+            return
+
+        settings = get_settings()
+        stale_threshold = int(getattr(settings, "ralph_feed_wide_stale_threshold_seconds", 300))
+        reconnect_after = int(getattr(settings, "ralph_feed_wide_reconnect_after_seconds", 180))
+        reconnect_cooldown = int(getattr(settings, "ralph_feed_wide_reconnect_cooldown_seconds", 600))
+        min_instruments = int(getattr(settings, "ralph_feed_wide_reconnect_min_instruments", 2))
+
+        # Expected-live instruments: enabled non-bench strategies whose trading session
+        # is currently active (mirrors _check_dark_instruments' watch-set construction —
+        # GOTCHA #48: the window lives in s.session, not on LiveStrategy directly).
+        expected: set[str] = set()
+        for s in self.strategies:
+            acct = (s.broker_account_name or "").strip().lower()
+            if acct.startswith(_FWD_TEST_PREFIX):
+                continue  # bench / forward-test seat — never drives a live reconnect
+            if not (s.session and s.session.is_active(now_et)):
+                continue  # outside this strategy's session — bars may legitimately lag
+            expected.add(s.live_instrument_id or s.instrument_id)
+
+        if len(expected) < min_instruments:
+            # Too few active instruments to distinguish a farm-drop from a normal
+            # single-instrument drop — leave recovery to the per-instrument resubscribe.
+            self._feed_wide_dark_since = None
+            return
+
+        try:
+            stale = set(self.md_feed.get_stale_instruments(max_age_seconds=stale_threshold))
+        except Exception as e:
+            log.error("feed_wide_blackout_stale_check_error: %s", str(e))
+            return
+
+        now_mono = _time_mod.monotonic()
+        feed_wide = expected.issubset(stale)  # EVERY expected-live instrument dark
+
+        if not feed_wide:
+            # At least one expected instrument is delivering data — not a farm-wide drop.
+            self._feed_wide_dark_since = None
+            return
+
+        # Feed-wide dark. Start / continue the episode clock.
+        if self._feed_wide_dark_since is None:
+            self._feed_wide_dark_since = now_mono
+            log.warning(
+                "feed_wide_blackout_detected: instruments=%s — arming forced-reconnect "
+                "escalation (fires after %ds if still feed-wide dark)",
+                ",".join(sorted(expected)), reconnect_after,
+            )
+            return
+
+        dark_for = now_mono - self._feed_wide_dark_since
+        if dark_for < reconnect_after:
+            return  # still inside the resubscribe confirmation window
+
+        # Cooldown: a prior forced reconnect is still re-establishing (feed stays dark
+        # meanwhile) — don't re-drop before it has had time to recover.
+        if (
+            self._feed_wide_reconnect_last_at
+            and (now_mono - self._feed_wide_reconnect_last_at) < reconnect_cooldown
+        ):
+            return
+
+        log.error(
+            "feed_wide_blackout_escalation: %d instrument(s) dark feed-wide for %.0fs "
+            "(per-instrument resubscribe ineffective) — forcing full IB reconnect. instruments=%s",
+            len(expected), dark_for, ",".join(sorted(expected)),
+        )
+        dropped = False
+        try:
+            dropped = self.md_feed.force_reconnect(reason="feed_wide_blackout")
+        except Exception as e:
+            log.error("feed_wide_force_reconnect_error: %s", str(e))
+        # Stamp the cooldown and reset the episode clock BEFORE the notify await so a
+        # slow Telegram send cannot re-enter this branch. The cooldown (not the reset)
+        # is what prevents a re-drop while the reconnect re-establishes.
+        self._feed_wide_reconnect_last_at = now_mono
+        self._feed_wide_dark_since = None
+        await self._notify_feed_wide_reconnect(sorted(expected), int(dark_for), dropped)
+
+    async def _notify_feed_wide_reconnect(
+        self, instruments: list[str], dark_seconds: int, dropped: bool
+    ) -> None:
+        """issue #888: deduped Telegram page when a feed-wide blackout forced a full IB
+        reconnect. Suppressed while Globex is closed (the caller already gates on it;
+        the guard here keeps a direct call safe). Mirrors the sibling notify helpers,
+        including the httpx 4xx/5xx status check (#620 review-gate finding — httpx does
+        not raise on error responses, so a bad token/chat_id is otherwise swallowed)."""
+        if not cme_globex_open(datetime.now(_SESSION_ET)):
+            return
+        from src.live._alert_dedup import should_fire
+        if not await should_fire("feed_wide_reconnect", "all", window_minutes=30):
+            return
+        from src.config import get_settings
+        settings = get_settings()
+        token = settings.telegram_bot_token
+        chat_id = settings.telegram_chat_id
+        if not token or not chat_id:
+            return
+        action = (
+            "dropped IB connection — full re-subscribe in flight"
+            if dropped
+            else "connection already down — reconnect in flight"
+        )
+        msg = (
+            "🔌 <b>Ralph IBKR feed-wide blackout — forced reconnect (#888)</b>\n\n"
+            f"All {len(instruments)} in-session instrument(s) went dark for "
+            f"~{dark_seconds}s with per-instrument resubscribe ineffective.\n"
+            f"Action: {action}.\n"
+            f"instruments: {', '.join(instruments)}\n\n"
+            "If bars do not resume within ~2 min, restart ralph-live."
+        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.post(
+                    url, json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}
+                )
+                if resp.status_code >= 400:
+                    log.warning(
+                        "telegram_feed_wide_reconnect_http_%d: %s",
+                        resp.status_code, resp.text[:200],
+                    )
+        except Exception as e:
+            log.warning("telegram_feed_wide_reconnect_failed: %s", str(e))
 
     def _on_critical_task_done(self, name: str, task: "asyncio.Task") -> None:
         """PR #623: done-callback for the heartbeat / feed-recovery tasks. A task
@@ -11950,6 +12132,19 @@ class StrategyExecutor:
                         await self._check_dark_instruments()
                 except Exception as e:
                     log.error("dark_watchdog_error: %s", str(e))
+
+                # issue #888: feed-wide-blackout escalation. When EVERY instrument
+                # that should be delivering data (enabled non-bench strategy with an
+                # active session) is dark simultaneously and per-instrument
+                # resubscribe has provably not restored it, force a full IB reconnect
+                # (the in-process ralph-live-restart equivalent). Gated on
+                # cme_globex_open so it never fires during a legitimate closure
+                # (weekend/overnight/holiday early-close). Fully guarded so a bug
+                # here can never disrupt the heartbeat or the trading loop.
+                try:
+                    await self._check_feed_wide_blackout()
+                except Exception as e:
+                    log.error("feed_wide_blackout_check_error: %s", str(e))
 
             except asyncio.CancelledError:
                 break
