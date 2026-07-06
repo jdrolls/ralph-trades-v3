@@ -29,7 +29,7 @@ Two scheduled triggers:
 
 | Timer | Schedule | Wrapper | Window | Purpose |
 |-------|----------|---------|--------|---------|
-| `ralph-daily-ibkr-backfill.timer` | Mon-Fri 22:30 UTC | `scripts/daily-ibkr-backfill.sh` | `--days 3` | Daily incremental refresh — keeps cache at most 1 trading-day stale (issue #349) |
+| `ralph-daily-ibkr-backfill.timer` | Mon-Fri 22:30 UTC | `scripts/daily-ibkr-backfill.sh` | `--gap-driven --days 7` | Daily incremental refresh — each instrument's window self-sizes from its cache gap, clamped `[7, 20]`d, so one successful run heals an orphaned evening up to ~20 days old (issues #349, #925, #928) |
 | `ralph-sunday-ibkr-backfill.timer` | Sat 23:00 UTC | `scripts/sunday-ibkr-backfill.sh` | `--days 365` + `--reenable` + `--restart-engine` | Weekly full re-baseline, instrument-lifecycle changes, engine restart (issues #181, #268) |
 
 Both wrappers:
@@ -57,9 +57,10 @@ python3 ../scripts/ibkr_backfill.py --days 90
 ```
 
 Use `--days 90` for a normal recovery; `--days 365` only when the cache is
-empty or you suspect bar corruption. The daily wrapper uses `--days 3` —
-do not copy that flag for a recovery, it is sized for incremental gap-fill
-and will not heal a multi-day hole.
+empty or you suspect bar corruption. The daily wrapper uses `--gap-driven`
+(with a `--days 7` fresh-instrument fallback) — do not copy those flags for a
+recovery, they self-size to the incremental gap and will not force a
+multi-day re-baseline.
 
 ---
 
