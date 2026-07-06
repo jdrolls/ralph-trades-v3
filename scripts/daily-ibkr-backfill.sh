@@ -1,6 +1,6 @@
 #!/bin/bash
 # Daily IBKR Backfill (Mon-Fri)
-# Light-touch 7-day window refresh of the _stitched.parquet cache so the
+# Light-touch gap-driven refresh (issue #928) of the _stitched.parquet cache so the
 # weekday cache never goes more than 1 trading-day stale. Companion to
 # scripts/sunday-ibkr-backfill.sh (weekly 365-day re-baseline + --reenable).
 #
@@ -130,7 +130,7 @@ Started at ${START_TS}
 Host: $(hostname)
 Log: ${LOG_FILE}"
 
-echo "$START_TS Starting daily IBKR backfill (7-day window)..." >> "$LOG_FILE"
+echo "$START_TS Starting daily IBKR backfill (gap-driven window, --days 7 fallback)..." >> "$LOG_FILE"
 
 # Pre-flight: verify IB Gateway is reachable before spending time in .venv
 # activation. Mirrors sunday-ibkr-backfill.sh exactly.
@@ -157,42 +157,50 @@ source .venv/bin/activate
 #
 # --wait-for-gateway: cap defaults to 30 min in ibkr_backfill.py, overridable
 #                     via env IBKR_GATEWAY_WAIT_MINUTES (issue #268).
-# --days 7:           the daily run fires 22:30 UTC (18:30 ET in EDT) — MID-evening-
-#                     session, so it only captures the CURRENT ET calendar date
-#                     through ~18:31 ET. That day's remaining evening bars
-#                     (18:31→23:59 ET) are completed by the NEXT successful daily
-#                     run, whose useRTH=False fetch re-covers the prior day fully
-#                     and the union merge (save_to_cache: concat + dedup keep-last)
-#                     back-fills the tail. That self-heal FAILS when the next run
-#                     is skipped (a genuine full-CME-closure day) or fails
-#                     (gateway down / crashed run) AND a weekend follows: from the
-#                     next Monday run, a 3-day window can no longer reach back to
-#                     the orphaned day. That is exactly issue #925 — GC 2026-07-02's
-#                     evening (18:31→23:59 ET) was lost when the 2026-07-03 daily
-#                     run was skipped and Sat/Sun carried no run; a 3-day Monday
-#                     window ends at 2026-07-06 and never re-touches 2026-07-02.
-#                     7 days bridges the worst realistic US-market cluster: the
-#                     longest single-miss is partial-evening Thu → full-closure Fri
-#                     → Sat/Sun → Mon run (4 calendar days back); a rare adjacent
-#                     Monday holiday pushes it to Tue (5 days). CME never has two
-#                     consecutive full-closure weekdays, and a Mon run's --days 7
-#                     reaches ~6 calendar days back, so 7 clears the worst case with
-#                     margin — a single missed/failed daily run can never orphan a
-#                     day's evening session. Request count is unchanged (7d < 20d
-#                     CHUNK_DAYS = still ONE IBKR request per instrument; only the
-#                     payload grows). On the happy path the keep-last union merge
-#                     (save_to_cache: concat + dedup keep-last) makes a wider window
-#                     strictly safe — it only ADDS missing bars or replaces a partial
-#                     day with the complete one, never truncating a cleanly-read
-#                     cache. (Caveat: save_to_cache's read-error except branch would
-#                     overwrite with the fetched window alone — pre-existing, and the
-#                     wider window makes that LESS harmful; tracked separately.)
-#                     (#925 root-cause; the sibling #886 fix stops MIS-classifying
-#                     2026-07-03 as a skip, but a GENUINE Friday full-closure
-#                     orphaning Thursday's evening across the weekend is the residual
-#                     gap this window closes. Structural follow-up: the 18:30-ET
-#                     mid-evening fire time itself — a finite window can't heal an
-#                     outage > its span; see follow-up #928.)
+# --gap-driven:       STRUCTURAL fix for issue #928. The daily run fires 22:30 UTC
+#   (issue #928)      (18:30 ET in EDT) — MID-evening-session, so it only captures
+#                     the CURRENT ET calendar date through ~18:31 ET; that day's
+#                     remaining evening bars (18:31→23:59 ET) are always INITIALLY
+#                     PARTIAL and depend on a FUTURE successful run to heal them via
+#                     the save_to_cache keep-last union. A FIXED `--days N` window
+#                     (was 3, widened to 7 by #925/#927) only bounds how many days
+#                     back a later run can reach — an outage/skip cluster LONGER than
+#                     N days still permanently orphans a day's evening (the finite-
+#                     window root #927 could mitigate but not remove; Forge MED).
+#
+#                     --gap-driven removes the fixed cap: each instrument's window is
+#                     self-sized from its cache gap (now − last cached bar), padded by
+#                     GAP_OVERLAP_DAYS and clamped to [GAP_MIN_WINDOW_DAYS,
+#                     GAP_MAX_WINDOW_DAYS] (3..20 in ibkr_backfill.py). So ANY single
+#                     successful run heals a partial/orphaned evening as old as ~20
+#                     calendar days — well past the 4–5 day worst-case US-market
+#                     closure cluster #927 sized 7 for — instead of silently giving up
+#                     once the fixed window slides past it. The floor is pinned to 7
+#                     (GAP_MIN_WINDOW_DAYS) so a normal ~1-day gap still fetches the
+#                     same 7-day reach #927 established — gap-driven is a strict
+#                     SUPERSET, never an under-reach relative to the just-merged
+#                     window; it only grows the window when a larger gap is detected.
+#
+#                     Why this and NOT rescheduling the fire time (#928 option 1/3):
+#                     firing "after the ET calendar boundary" (~00:05 ET) lands inside
+#                     IBKR's daily maintenance window (~23:45 ET / 03:45 UTC — see the
+#                     timer unit's own comment), risking an unreachable-gateway abort,
+#                     and the 22:30-UTC fire time is load-bearing for settle_confirm.py's
+#                     prior-day ordering. Gap-driven fixes the orphan ROOT without
+#                     touching the fire time or the maintenance-window margin.
+#
+# --days 7:           FALLBACK window only. Used verbatim when an instrument has NO
+#                     cache yet (fresh instrument / wiped cache) — gap-driven can't
+#                     measure a gap it has no baseline for, so it defers to this fixed
+#                     value; fresh-baselining is the weekly Sunday --days 365 job's
+#                     domain. 7d < 20d CHUNK_DAYS = still ONE IBKR request. The union
+#                     merge (save_to_cache: concat + dedup keep-last) only ADDS/heals
+#                     bars, never truncates a cleanly-read cache. (Caveat unchanged:
+#                     save_to_cache's read-error except branch overwrites with the
+#                     fetched window alone — pre-existing, tracked separately.)
+#
+#                     Extended outages beyond GAP_MAX_WINDOW_DAYS remain the weekly
+#                     Sunday --days 365 re-baseline's job (the designed backstop).
 # NO --reenable:      lifecycle changes belong to the weekly Sunday job.
 # NO --restart-engine: ralph-engine reloads parquet on its own cycle; no
 #                     reason to incur restart blast-radius on a daily refresh.
@@ -201,6 +209,7 @@ source .venv/bin/activate
 EXIT_CODE=0
 python3 -u "$SCRIPT_DIR/ibkr_backfill.py" \
     --wait-for-gateway \
+    --gap-driven \
     --days 7 \
     >> "$LOG_FILE" 2>&1 || EXIT_CODE=$?
 
