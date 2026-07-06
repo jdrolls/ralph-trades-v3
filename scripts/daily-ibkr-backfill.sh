@@ -171,7 +171,7 @@ source .venv/bin/activate
 #                     --gap-driven removes the fixed cap: each instrument's window is
 #                     self-sized from its cache gap (now − last cached bar), padded by
 #                     GAP_OVERLAP_DAYS and clamped to [GAP_MIN_WINDOW_DAYS,
-#                     GAP_MAX_WINDOW_DAYS] (3..20 in ibkr_backfill.py). So ANY single
+#                     GAP_MAX_WINDOW_DAYS] (7..20 in ibkr_backfill.py). So ANY single
 #                     successful run heals a partial/orphaned evening as old as ~20
 #                     calendar days — well past the 4–5 day worst-case US-market
 #                     closure cluster #927 sized 7 for — instead of silently giving up
