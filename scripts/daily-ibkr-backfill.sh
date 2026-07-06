@@ -171,18 +171,28 @@ source .venv/bin/activate
 #                     evening (18:31→23:59 ET) was lost when the 2026-07-03 daily
 #                     run was skipped and Sat/Sun carried no run; a 3-day Monday
 #                     window ends at 2026-07-06 and never re-touches 2026-07-02.
-#                     7 days bridges the worst realistic US-market cluster
-#                     (partial-evening Thu → full-closure Fri → Sat/Sun → Mon
-#                     reaches back 5 calendar days, +2 margin for a rare adjacent
-#                     Monday holiday), so a single missed/failed daily run can
-#                     never orphan a day's evening session. Cost is unchanged: 7d
-#                     is still ONE ≤20-day (CHUNK_DAYS) IBKR request, and the
-#                     keep-last union merge makes a wider window strictly safe —
-#                     it only ADDS missing bars or replaces a partial day with the
-#                     complete one, never truncates. (#925 root-cause; the sibling
-#                     #886 fix stops MIS-classifying 2026-07-03 as a skip, but a
-#                     GENUINE Friday full-closure orphaning Thursday's evening
-#                     across the weekend is the residual gap this window closes.)
+#                     7 days bridges the worst realistic US-market cluster: the
+#                     longest single-miss is partial-evening Thu → full-closure Fri
+#                     → Sat/Sun → Mon run (4 calendar days back); a rare adjacent
+#                     Monday holiday pushes it to Tue (5 days). CME never has two
+#                     consecutive full-closure weekdays, and a Mon run's --days 7
+#                     reaches ~6 calendar days back, so 7 clears the worst case with
+#                     margin — a single missed/failed daily run can never orphan a
+#                     day's evening session. Request count is unchanged (7d < 20d
+#                     CHUNK_DAYS = still ONE IBKR request per instrument; only the
+#                     payload grows). On the happy path the keep-last union merge
+#                     (save_to_cache: concat + dedup keep-last) makes a wider window
+#                     strictly safe — it only ADDS missing bars or replaces a partial
+#                     day with the complete one, never truncating a cleanly-read
+#                     cache. (Caveat: save_to_cache's read-error except branch would
+#                     overwrite with the fetched window alone — pre-existing, and the
+#                     wider window makes that LESS harmful; tracked separately.)
+#                     (#925 root-cause; the sibling #886 fix stops MIS-classifying
+#                     2026-07-03 as a skip, but a GENUINE Friday full-closure
+#                     orphaning Thursday's evening across the weekend is the residual
+#                     gap this window closes. Structural follow-up: the 18:30-ET
+#                     mid-evening fire time itself — a finite window can't heal an
+#                     outage > its span; see follow-up #928.)
 # NO --reenable:      lifecycle changes belong to the weekly Sunday job.
 # NO --restart-engine: ralph-engine reloads parquet on its own cycle; no
 #                     reason to incur restart blast-radius on a daily refresh.

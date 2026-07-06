@@ -131,6 +131,7 @@ EOF
 # ===========================================================================
 A_OUT="$(run_wrapper_with_holiday "0")"
 A_TRANSCRIPT="$(printf '%s\n' "$A_OUT" | sed -n '1p')"
+A_EXIT="$(printf '%s\n' "$A_OUT" | sed -n '2p')"
 
 if grep -qE '^python3 .*--days 7( |$)' "$A_TRANSCRIPT"; then
     pass "backfill invoked with --days 7 (#925 fix value)"
@@ -154,6 +155,21 @@ if grep -q "^python3" "$A_TRANSCRIPT"; then
     pass "python3 backfill stub was invoked (assertions above are not vacuous)"
 else
     fail "python3 backfill stub NEVER invoked — wrapper aborted before the call"
+fi
+
+# Case A also runs to completion: the backfill python3 stub exits 0, so the
+# wrapper must reach the COMPLETED path and exit 0. Guards against a
+# post-invocation failure passing silently (the wrapper succeeded to the end,
+# not just up to the fetch call).
+if [ "$A_EXIT" = "0" ]; then
+    pass "wrapper exited 0 on the success path (ran to completion)"
+else
+    fail "wrapper exit was '$A_EXIT', expected 0 on the success path"
+fi
+if grep -q "COMPLETED" "$A_TRANSCRIPT"; then
+    pass "COMPLETED Telegram fired on the success path"
+else
+    fail "COMPLETED Telegram NOT fired — wrapper did not reach the success block"
 fi
 
 # ===========================================================================
