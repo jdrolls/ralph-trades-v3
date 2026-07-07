@@ -812,7 +812,7 @@ router.get('/api/leaderboard/candidates', async (c) => {
   const minTpd = minTpdRaw !== undefined && minTpdRaw !== '' ? parseFloat(minTpdRaw) : null;
 
   // Gate-aware sort — whitelist → escaped identifier (never interpolated).
-  const sortKey = c.req.query('sort') || DEFAULT_CANDIDATE_SORT;
+  const sortKey = c.req.query('sort') || (mode === 'eval' ? 'eval_score' : DEFAULT_CANDIDATE_SORT);
   // hasOwnProperty guard: a plain object literal inherits constructor/__proto__/
   // toString, which would otherwise resolve to truthy non-strings, bypass the
   // `|| DEFAULT` fallback, and reach sql(sortColumn) as a function.
