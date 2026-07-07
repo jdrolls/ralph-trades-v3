@@ -34,6 +34,7 @@ _spec.loader.exec_module(_mod)
 
 detect_stale_ticks = _mod.detect_stale_ticks
 normalize_root = _mod.normalize_root
+canonical_nt_contract = _mod.canonical_nt_contract
 StaleTickFinding = _mod.StaleTickFinding
 
 NOW = datetime(2026, 7, 4, 15, 30, 0, tzinfo=timezone.utc)
@@ -79,6 +80,20 @@ def test_normalize_root(raw, expected):
 def test_micro_and_full_stay_distinct():
     # "GC" and "MGC" are different instruments — must not cross-attribute.
     assert normalize_root("GC 06-26") != normalize_root("MGC 06-26")
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("SI SEP26", "SI 09-26"),
+        ("SI 09-26", "SI 09-26"),
+        ("GC AUG26", "GC 08-26"),
+        ("GC", ""),
+        (None, ""),
+    ],
+)
+def test_canonical_nt_contract(raw, expected):
+    assert canonical_nt_contract(raw) == expected
 
 
 # ── core stale detection ────────────────────────────────────────────────────
@@ -194,11 +209,56 @@ def test_nt_keyed_by_bare_root_joins():
 
 
 def test_multiple_heartbeats_same_root_keeps_freshest():
-    # A micro + full-size both reporting GC-root ticks: a live tick on ANY of them
-    # proves the root's feed is not frozen -> the freshest wins -> no finding.
+    # Observe-only root fallback: a live tick on ANY contract of the root proves
+    # the root is not frozen -> the freshest wins -> no finding.
     findings = _run(
         ibkr={"GC.v.0": _ago(5)},
         nt={"GC 06-26": _ago(120), "GC 08-26": _ago(10)},
+    )
+    assert findings == []
+
+
+def test_per_contract_lookup_does_not_let_back_month_mask_traded_contract():
+    # Entry-gating passes an exact NT contract. On roll day, a fresh back-month
+    # tick must not mask the traded/front contract's frozen tick.
+    findings = detect_stale_ticks(
+        now_utc=NOW,
+        ibkr_last_bar_utc={"SI.v.0": _ago(5)},
+        nt_last_tick_utc={"SI JUL26": _ago(120), "SI SEP26": _ago(10)},
+        nt_stale_threshold_s=NT_THRESH,
+        ibkr_fresh_max_age_s=IBKR_FRESH,
+        instrument_nt_contracts={"SI.v.0": "SI 07-26"},
+    )
+    assert len(findings) == 1
+    assert findings[0].root == "SI"
+    assert findings[0].nt_contract == "SI 07-26"
+
+
+def test_per_contract_lookup_does_not_gate_stale_non_traded_contract():
+    # Inverse roll-day guard: a stale old contract must not gate entries when the
+    # current traded/front contract is fresh.
+    findings = detect_stale_ticks(
+        now_utc=NOW,
+        ibkr_last_bar_utc={"SI.v.0": _ago(5)},
+        nt_last_tick_utc={"SI JUL26": _ago(120), "SI SEP26": _ago(10)},
+        nt_stale_threshold_s=NT_THRESH,
+        ibkr_fresh_max_age_s=IBKR_FRESH,
+        instrument_nt_contracts={"SI.v.0": "SI 09-26"},
+    )
+    assert findings == []
+
+
+def test_per_contract_duplicate_aliases_keep_freshest_same_contract():
+    # The same contract can appear in numeric and month-name forms. Keep the
+    # freshest same-contract heartbeat; otherwise insertion order could fabricate
+    # a stale finding and phantom-block entries when the gate is enabled.
+    findings = detect_stale_ticks(
+        now_utc=NOW,
+        ibkr_last_bar_utc={"SI.v.0": _ago(5)},
+        nt_last_tick_utc={"SI SEP26": _ago(120), "SI 09-26": _ago(10)},
+        nt_stale_threshold_s=NT_THRESH,
+        ibkr_fresh_max_age_s=IBKR_FRESH,
+        instrument_nt_contracts={"SI.v.0": "SI 09-26"},
     )
     assert findings == []
 

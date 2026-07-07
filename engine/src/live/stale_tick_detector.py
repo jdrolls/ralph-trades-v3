@@ -43,10 +43,11 @@ from typing import Mapping, Optional
 class StaleTickFinding:
     """One instrument whose NT tick clock is frozen while IBKR is live."""
 
-    root: str                 # normalized root symbol, e.g. "GC"
-    instrument_id: str        # md_feed key that referenced it, e.g. "GC.v.0"
-    nt_last_tick_age_s: float  # age of the NT master's last tick (seconds)
-    ibkr_bar_age_s: float      # age of the executor's IBKR reference bar (seconds)
+    root: str                  # normalized traded root symbol, e.g. "GC"
+    instrument_id: str         # md_feed key that referenced it, e.g. "GC.v.0"
+    nt_last_tick_age_s: float   # age of the NT master's last tick (seconds)
+    ibkr_bar_age_s: float       # age of the executor's IBKR reference bar (seconds)
+    nt_contract: Optional[str] = None  # canonical NT contract, e.g. "GC 08-26"
 
 
 def normalize_root(symbol: Optional[str]) -> str:
@@ -70,6 +71,38 @@ def normalize_root(symbol: Optional[str]) -> str:
     if s.endswith(".v.0"):
         s = s[: -len(".v.0")]              # "GC.v.0" -> "GC"
     return s.upper()
+
+
+_MONTH_ABBR_TO_MM = {
+    "JAN": "01", "FEB": "02", "MAR": "03", "APR": "04",
+    "MAY": "05", "JUN": "06", "JUL": "07", "AUG": "08",
+    "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12",
+}
+
+
+def canonical_nt_contract(symbol: Optional[str]) -> str:
+    """Canonicalize an NT contract to ``ROOT MM-YY`` for per-contract joins.
+
+    The heartbeat exporter currently emits NT FullName-like values such as
+    ``"SI SEP26"`` while CrossTrade resolves orders as ``"SI 09-26"``. A
+    root-only join is acceptable for observe-only alarms, but a real entry gate
+    must not let a fresh back-month tick mask a frozen traded/front contract (or
+    vice versa) on roll days. Empty / root-only inputs return ``""`` so callers
+    can fail-safe to UNKNOWN instead of fabricating a stale contract.
+    """
+    raw = (symbol or "").strip().upper()
+    if not raw:
+        return ""
+    parts = raw.split()
+    if len(parts) < 2:
+        return ""
+    root = normalize_root(parts[0])
+    month_year = parts[1].replace("-", "")
+    if len(month_year) == 4 and month_year[:2].isdigit() and month_year[2:].isdigit():
+        return f"{root} {month_year[:2]}-{month_year[2:]}"
+    if len(month_year) == 5 and month_year[:3] in _MONTH_ABBR_TO_MM and month_year[3:].isdigit():
+        return f"{root} {_MONTH_ABBR_TO_MM[month_year[:3]]}-{month_year[3:]}"
+    return ""
 
 
 def _to_aware_utc(ts: Optional[datetime]) -> Optional[datetime]:
@@ -112,11 +145,32 @@ def _lookup_nt_tick(
     on how the addon reports; normalize both sides so the join is robust. When
     several heartbeat keys collapse to the same root (a micro + a full-size both
     trading, or a mid-roll dual contract), keep the FRESHEST — a live tick on any
-    contract of the root proves that root's feed is not frozen.
+    contract of the root proves that root's feed is not frozen. This root-level
+    fallback is observe-only; entry-gating passes an exact contract map and uses
+    _lookup_nt_tick_for_contract instead.
     """
     freshest: Optional[datetime] = None
     for key, ts in nt_last_tick_utc.items():
         if normalize_root(key) != root:
+            continue
+        ats = _to_aware_utc(ts)
+        if ats is None:
+            continue
+        if freshest is None or ats > freshest:
+            freshest = ats
+    return freshest
+
+
+def _lookup_nt_tick_for_contract(
+    nt_last_tick_utc: Mapping[str, Optional[datetime]], contract: str
+) -> Optional[datetime]:
+    """Find the freshest NT heartbeat for one canonical contract."""
+    canonical = canonical_nt_contract(contract)
+    if not canonical:
+        return None
+    freshest: Optional[datetime] = None
+    for key, ts in nt_last_tick_utc.items():
+        if canonical_nt_contract(key) != canonical:
             continue
         ats = _to_aware_utc(ts)
         if ats is None:
@@ -133,6 +187,7 @@ def detect_stale_ticks(
     nt_last_tick_utc: Mapping[str, Optional[datetime]],
     nt_stale_threshold_s: float,
     ibkr_fresh_max_age_s: float,
+    instrument_nt_contracts: Optional[Mapping[str, str]] = None,
 ) -> list[StaleTickFinding]:
     """Return the instruments whose NT tick clock is frozen while IBKR is live.
 
@@ -149,6 +204,10 @@ def detect_stale_ticks(
         ibkr_fresh_max_age_s: the IBKR reference bar must be younger than this to
             attribute staleness to NT. If IBKR is itself quiet (overnight, halt,
             or its own drop), we cannot say NT is the frozen side → no finding.
+        instrument_nt_contracts: optional md_feed instrument_id -> expected NT
+            traded contract (``ROOT MM-YY`` / ``ROOT MONYY``). When present for an
+            instrument, the NT lookup is per-contract instead of root-freshest so
+            a live back month cannot mask the traded/front contract on roll days.
 
     Fail-safe (ISC-4): emits nothing for a missing NT heartbeat or an
     unproven-fresh IBKR reference. Only a heartbeat that EXISTS and is old, with a
@@ -167,7 +226,13 @@ def detect_stale_ticks(
             continue
 
         # 2) NT heartbeat must EXIST. Missing == UNKNOWN, never stale (fail-safe).
-        nt_ts = _lookup_nt_tick(nt_last_tick_utc, root)
+        nt_contract = ""
+        if instrument_nt_contracts is not None and instrument_id in instrument_nt_contracts:
+            nt_contract = canonical_nt_contract(instrument_nt_contracts[instrument_id])
+            nt_ts = _lookup_nt_tick_for_contract(nt_last_tick_utc, nt_contract)
+            root = normalize_root(nt_contract) or root
+        else:
+            nt_ts = _lookup_nt_tick(nt_last_tick_utc, root)
         nt_age = _age_s(now_utc, nt_ts)
         if nt_age is None:
             continue
@@ -181,6 +246,7 @@ def detect_stale_ticks(
                     instrument_id=instrument_id,
                     nt_last_tick_age_s=nt_age,
                     ibkr_bar_age_s=ibkr_age,
+                    nt_contract=nt_contract or None,
                 )
             )
     return findings
