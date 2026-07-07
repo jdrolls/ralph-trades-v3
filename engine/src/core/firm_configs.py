@@ -675,7 +675,8 @@ def days_until_contract_expiry(base_symbol: str, mmyy: str, ref_date=None) -> in
 
     Expiry conventions (approximate — intentionally conservative for alerts):
       - Quarterly (ES/NQ/YM/RTY indices, currencies, bonds): ~14th of delivery month
-      - Bimonthly (GC, SI): ~14th of delivery month
+      - Bimonthly gold (GC/MGC): ~14th of delivery month
+      - Silver (SI/SIL): ~25th of month BEFORE delivery month
       - Monthly (CL, MCL, NG, etc.): ~25th of month BEFORE delivery month
     """
     from datetime import datetime, date as _date
@@ -692,7 +693,7 @@ def days_until_contract_expiry(base_symbol: str, mmyy: str, ref_date=None) -> in
                       "ZN", "ZB", "ZF", "ZT", "UB", "SR3", "PA", "HE", "LE", "GF",
                       "6A", "6B", "6C", "6E", "6J", "6S", "6N", "6M",
                       "M6A", "M6B", "M6E"}
-    _BIMONTHLY_SET = {"GC", "MGC", "SI", "SIL"}
+    _BIMONTHLY_SET = {"GC", "MGC"}
 
     if base_symbol in _QUARTERLY_SET or base_symbol in _BIMONTHLY_SET:
         expiry = _date(delivery_year, delivery_month, 14)
