@@ -49,6 +49,9 @@ TF_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "10m": 10, "15m": 15, "30m": 30, "60m":
 # execution_verify pairing tolerance and the "nearly the same time" semantic;
 # genuine same-bar double-fires stay covered by the clustered-extras gate.
 COMPOUND_COINCIDENCE_MAX_SECS = 180
+NT_PHANTOM_MATCH_TOLERANCE_SECS = 30
+NT_RACE_MATCH_TOLERANCE_SECS = 60
+NT_EXIT_CLOSE_TOLERANCE_SECS = 60
 
 # C_FLAT_GATE / grid signature: a seat whose signal-only BT count exceeds live's by this
 # factor is a grid/HFT strategy where live holds one position and can't re-enter at every
@@ -411,23 +414,35 @@ def load_live_data(db, target_date):
         role = r[11] if len(r) > 11 else None
         if isinstance(role, str) and role.strip().lower() == "bench":
             bench_strategy_ids.add(sid)
-        strats.append(tuple(r[:11]))
+        strats.append(tuple(r[:13]))
 
     positions = db.execute(text("""
-        SELECT live_strategy_id, quantity, avg_entry_price, realized_pnl,
-               opened_at, closed_at,
-               EXTRACT(EPOCH FROM (closed_at - opened_at)) as duration_secs,
-               COALESCE(entry_suspect, FALSE) AS entry_suspect
-        FROM live_positions
-        WHERE opened_at >= :start AND opened_at < :end_dt
-        ORDER BY live_strategy_id, opened_at
+        SELECT lp.live_strategy_id, lp.quantity, lp.avg_entry_price, lp.realized_pnl,
+               lp.opened_at, lp.closed_at,
+               EXTRACT(EPOCH FROM (lp.closed_at - lp.opened_at)) as duration_secs,
+               COALESCE(lp.entry_suspect, FALSE) AS entry_suspect,
+               COALESCE(sa.broker_account_name, sa.name) AS effective_account,
+               w.instrument_id,
+               split_part(w.instrument_id, '.', 1) AS instrument_base
+        FROM live_positions lp
+        LEFT JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+        LEFT JOIN winners w ON ls.winner_id = w.id
+        LEFT JOIN sim_accounts sa ON ls.sim_account_id = sa.id
+        WHERE lp.opened_at >= :start AND lp.opened_at < :end_dt
+        ORDER BY lp.live_strategy_id, lp.opened_at
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     orders = db.execute(text("""
-        SELECT live_strategy_id, status, error_message, created_at, signal_reason
-        FROM live_orders
-        WHERE created_at >= :start AND created_at < :end_dt
-        ORDER BY live_strategy_id, created_at
+        SELECT lo.live_strategy_id, lo.status, lo.error_message, lo.created_at, lo.signal_reason,
+               COALESCE(sa.broker_account_name, sa.name) AS effective_account,
+               w.instrument_id,
+               split_part(w.instrument_id, '.', 1) AS instrument_base
+        FROM live_orders lo
+        LEFT JOIN live_strategies ls ON lo.live_strategy_id = ls.id
+        LEFT JOIN winners w ON ls.winner_id = w.id
+        LEFT JOIN sim_accounts sa ON ls.sim_account_id = sa.id
+        WHERE lo.created_at >= :start AND lo.created_at < :end_dt
+        ORDER BY lo.live_strategy_id, lo.created_at
     """), {"start": start_dt, "end_dt": end_dt}).fetchall()
 
     return strats, positions, orders, bench_strategy_ids
@@ -2200,6 +2215,30 @@ def find_nt_csv_for_date(target_date: date) -> str | None:
     return os.path.join(nt_dir, best_fn)
 
 
+def parse_nt_grid_export_ts_from_filename(csv_path: str) -> datetime | None:
+    """Parse ``NinjaTrader Grid YYYY-MM-DD HH-MM AM/PM.csv`` as ET → naive UTC."""
+    fn = os.path.basename(csv_path or "")
+    m = re.fullmatch(
+        r"NinjaTrader Grid (\d{4}-\d{2}-\d{2}) (\d{2})-(\d{2}) (AM|PM)\.csv",
+        fn,
+    )
+    if not m:
+        return None
+    date_s, hour_s, minute_s, ampm = m.groups()
+    try:
+        hour = int(hour_s)
+        minute = int(minute_s)
+        if hour < 1 or hour > 12 or minute > 59:
+            return None
+        hour24 = hour % 12
+        if ampm == "PM":
+            hour24 += 12
+        local_dt = datetime.combine(date.fromisoformat(date_s), dtime(hour24, minute))
+    except ValueError:
+        return None
+    return ET.localize(local_dt).astimezone(pytz.utc).replace(tzinfo=None)
+
+
 def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) -> int:
     """Issue #784: re-run ONLY the NT CSV cross-reference for ``target_date``.
 
@@ -2239,7 +2278,14 @@ def run_nt_csv_recheck(target_date: date, nt_csv_override: str | None = None) ->
             db.close()
 
         nt_execs = parse_nt_executions(nt_csv_path, target_date)
-        findings = cross_check_nt(strats, orders, positions, nt_execs)
+        nt_coverage_max_ts = parse_nt_grid_export_ts_from_filename(nt_csv_path) or max(
+            (e.get("ts_utc") for e in nt_execs if e.get("ts_utc") is not None),
+            default=None,
+        )
+        findings = cross_check_nt(
+            strats, orders, positions, nt_execs,
+            nt_csv_coverage_max_ts=nt_coverage_max_ts,
+        )
         phantom = [f for f in findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
         race = [f for f in findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
         collisions = [f for f in findings if f["kind"] == "F_BUG_ACCOUNT_COLLISION"]
@@ -2316,7 +2362,80 @@ def parse_nt_executions(csv_path: str, target_date: date) -> list:
     return out
 
 
-def cross_check_nt(strats, orders, positions, nt_execs) -> list:
+def _append_unique(mapping: dict, key: tuple, value) -> None:
+    if value not in mapping[key]:
+        mapping[key].append(value)
+
+
+def _activity_account_base(row, account_idx: int, instrument_idx: int, base_idx: int):
+    """Return trailing account/base metadata appended by load_live_data, if present."""
+    try:
+        account = row[account_idx]
+    except (IndexError, TypeError):
+        account = None
+    try:
+        base = row[base_idx]
+    except (IndexError, TypeError):
+        base = None
+    if not base:
+        try:
+            instrument_id = row[instrument_idx]
+        except (IndexError, TypeError):
+            instrument_id = None
+        if instrument_id:
+            base = str(instrument_id).split(".")[0]
+    return account, base
+
+
+def _order_expected_side(order) -> str | None:
+    """Derive entry side from live_orders.signal_reason when present."""
+    try:
+        signal_reason = order[4]
+    except (IndexError, TypeError):
+        return None
+    if not signal_reason:
+        return None
+    reason = str(signal_reason).lower()
+    if "entry_long" in reason:
+        return "Long"
+    if "entry_short" in reason:
+        return "Short"
+    return None
+
+
+def _position_exit_expected_side(position) -> str | None:
+    """Derive NT exit side from live_positions.quantity when present."""
+    try:
+        if len(position) <= 8:
+            return None
+    except TypeError:
+        return None
+    try:
+        qty = position[1]
+    except (IndexError, TypeError):
+        return None
+    try:
+        qty = float(qty)
+    except (TypeError, ValueError):
+        return None
+    if qty > 0:
+        return "Short"
+    if qty < 0:
+        return "Long"
+    return None
+
+
+def _side_matches(expected_side: str | None, nt_exec) -> bool:
+    """Preserve legacy matching unless both sides are known and contradictory."""
+    if expected_side is None:
+        return True
+    nt_side = nt_exec.get("mkt_pos") if isinstance(nt_exec, dict) else None
+    if not nt_side:
+        return True
+    return str(nt_side).lower() == expected_side.lower()
+
+
+def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=None) -> list:
     """V4.1.16: Reconcile Ralph DB against NinjaTrader executions.
 
     Emits findings:
@@ -2336,6 +2455,16 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     SIM_PREFIX = ("Sim",)
     FIRM_PREFIX = ("APEX", "MFFUEVFLX", "TDFYSL", "LTE", "BLX")
 
+    MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
+
+    def _account_base_keys(account, base):
+        if not account or not base:
+            return []
+        keys = [(account, base)]
+        if base in MINI:
+            keys.append((account, MINI[base]))
+        return keys
+
     # Build NT exec index by (account, base_instrument) → list[ts]
     by_acct_instr = defaultdict(list)
     for e in nt_execs:
@@ -2352,13 +2481,11 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     # pre-#569 loop was first-match-wins and silently suppressed or mis-attributed
     # findings for the second sid. Emit F_BUG_ACCOUNT_COLLISION upfront so the operator
     # can fix the duplicate before mis-attribution occurs (issue #569).
-    _MINI_CM = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
     _acct_base_to_sids: dict[tuple, list] = defaultdict(list)
     for s in strats:
         _sbase = s[2].split(".")[0]
-        _acct_base_to_sids[(s[4], _sbase)].append(s[0])
-        if _sbase in _MINI_CM:
-            _acct_base_to_sids[(s[4], _MINI_CM[_sbase])].append(s[0])
+        for _key in _account_base_keys(s[4], _sbase):
+            _append_unique(_acct_base_to_sids, _key, s[0])
     for (_c_acct, _c_base), _c_sids in sorted(_acct_base_to_sids.items()):
         if len(_c_sids) > 1:
             findings.append({
@@ -2373,26 +2500,59 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
                 ),
             })
 
+    # Race matching needs historical activity, not only currently-enabled
+    # strategies: an NT exec for account+base can already be reconciled to an
+    # order/position under a now-disabled live_strategy_id. Keep collision
+    # detection above scoped to current rows; historical rows are candidates
+    # for suppression/attribution only.
+    _activity_acct_base_to_sids: dict[tuple, list] = defaultdict(list)
+    for _key, _sids in _acct_base_to_sids.items():
+        for _sid in _sids:
+            _append_unique(_activity_acct_base_to_sids, _key, _sid)
+    for o in orders:
+        _acct, _base = _activity_account_base(o, 5, 6, 7)
+        for _key in _account_base_keys(_acct, _base):
+            _append_unique(_activity_acct_base_to_sids, _key, o[0])
+    for p in positions:
+        _acct, _base = _activity_account_base(p, 8, 9, 10)
+        for _key in _account_base_keys(_acct, _base):
+            _append_unique(_activity_acct_base_to_sids, _key, p[0])
+
+    coverage_cutoff = None
+    if nt_csv_coverage_max_ts is not None:
+        coverage_cutoff = _ts_naive(nt_csv_coverage_max_ts) + pd.Timedelta(
+            seconds=NT_PHANTOM_MATCH_TOLERANCE_SECS
+        )
+
     # 1. Phantom DB fills: Ralph Filled but no NT exec
     for o in orders:
         sid, status, _err, created_at = o[0], o[1], o[2], o[3]
         if status != "Filled":
             continue
-        account = sid_account.get(sid)
+        created_ts = _ts_naive(created_at)
+        if coverage_cutoff is not None and created_ts > coverage_cutoff:
+            continue
+        meta_account, meta_base = _activity_account_base(o, 5, 6, 7)
+        account = sid_account.get(sid) or meta_account
         if not account or not account.startswith(SIM_PREFIX):
             continue
         # Find strategy instrument
         strat = next((s for s in strats if s[0] == sid), None)
-        if not strat:
+        base = strat[2].split(".")[0] if strat else meta_base
+        if not base:
             continue
-        base = strat[2].split(".")[0]
         # Look for any NT exec on (account, base) within ±30s of created_at
         candidates = by_acct_instr.get((account, base), [])
         # also try mini equivalents (M2K for RTY, MNQ for NQ, MES for ES, MYM for YM)
-        MINI = {"RTY": "M2K", "NQ": "MNQ", "ES": "MES", "YM": "MYM"}
         if base in MINI:
             candidates = candidates + by_acct_instr.get((account, MINI[base]), [])
-        matched = any(abs((c["ts_utc"] - created_at).total_seconds()) <= 30 for c in candidates)
+        expected_side = _order_expected_side(o)
+        matched = any(
+            abs((_ts_naive(c["ts_utc"]) - created_ts).total_seconds())
+            <= NT_PHANTOM_MATCH_TOLERANCE_SECS
+            and _side_matches(expected_side, c)
+            for c in candidates
+        )
         if not matched:
             findings.append({
                 "kind": "F_BUG_PHANTOM_DB_FILL",
@@ -2409,7 +2569,7 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
     SESSION_START_UTC_MINUTES = 13 * 60 + 30  # 13:30 UTC = 09:30 EDT (session open)
     by_sid_orders = defaultdict(list)
     for o in orders:
-        by_sid_orders[o[0]].append(o[3])
+        by_sid_orders[o[0]].append((_ts_naive(o[3]), _order_expected_side(o)))
 
     # Build exit-fill index from live_positions.closed_at.  Exit fills (SL/TP/
     # flatten) never produce a live_orders row — the executor only records entry
@@ -2421,33 +2581,44 @@ def cross_check_nt(strats, orders, positions, nt_execs) -> list:
             ct = p[5]
             if hasattr(ct, "tzinfo") and ct.tzinfo is not None:
                 ct = ct.replace(tzinfo=None)
-            by_sid_closed_at[p[0]].append(ct)
+            by_sid_closed_at[p[0]].append(
+                (_ts_naive(ct), _position_exit_expected_side(p))
+            )
 
     for (acct, base), execs in by_acct_instr.items():
         if not acct.startswith(SIM_PREFIX) or acct.startswith(FIRM_PREFIX):
             continue
-        # which strategy maps to this account+instrument? Use the pre-built map; any
+        # Which strategies plausibly map to this account+instrument? Use current
+        # enabled rows plus historical order/position metadata. Any current-row
         # collision (>1 sids) is already reported above as F_BUG_ACCOUNT_COLLISION.
-        # For collisions we use the first sid for attribution (stable and explicit —
-        # the alarm already flagged the ambiguity for operator investigation).
-        _key_sids = _acct_base_to_sids.get((acct, base))
+        _key_sids = _activity_acct_base_to_sids.get((acct, base))
         if not _key_sids:
             continue
-        sid_match = _key_sids[0]
-        ralph_times = by_sid_orders.get(sid_match, [])
-        exit_times = by_sid_closed_at.get(sid_match, [])
+        current_sids = _acct_base_to_sids.get((acct, base)) or []
+        sid_match = current_sids[0] if current_sids else _key_sids[0]
         for e in execs:
             # Pre-session NT test fills have no DB rows — skip before any matching.
             if (e["ts_utc"].hour * 60 + e["ts_utc"].minute) < SESSION_START_UTC_MINUTES:
                 continue
-            close = any(abs((e["ts_utc"] - rt).total_seconds()) <= 60 for rt in ralph_times)
+            e_ts = _ts_naive(e["ts_utc"])
+            close = any(
+                abs((e_ts - rt).total_seconds()) <= NT_RACE_MATCH_TOLERANCE_SECS
+                and _side_matches(expected_side, e)
+                for candidate_sid in _key_sids
+                for rt, expected_side in by_sid_orders.get(candidate_sid, [])
+            )
             if not close:
                 # Exit fills (SL/TP/flatten) are not in live_orders — match
-                # against live_positions.closed_at instead.  30s covers the
-                # CT poll interval (up to 5s) plus round-trip latency and
-                # NT timestamp skew (V4.1.32: widened from 10s, issue #176).
-                if any(abs((e["ts_utc"] - et).total_seconds()) <= 30 for et in exit_times):
-                    continue
+                # against live_positions.closed_at instead. 60s covers the
+                # observed CT/position close lag while aligning with order
+                # race matching.
+                close = any(
+                    abs((e_ts - et).total_seconds()) <= NT_EXIT_CLOSE_TOLERANCE_SECS
+                    and _side_matches(expected_side, e)
+                    for candidate_sid in _key_sids
+                    for et, expected_side in by_sid_closed_at.get(candidate_sid, [])
+                )
+            if not close:
                 findings.append({
                     "kind": "F_BUG_RACE_FILL_MISS",
                     "strategy_id": sid_match,
@@ -3931,7 +4102,14 @@ def main() -> int:
             print(f"  Source: {nt_csv_path}")
             nt_execs = parse_nt_executions(nt_csv_path, target_date)
             print(f"  NT executions for {target_date}: {len(nt_execs)}")
-            nt_findings = cross_check_nt(strats, orders, positions, nt_execs)
+            nt_coverage_max_ts = parse_nt_grid_export_ts_from_filename(nt_csv_path) or max(
+                (e.get("ts_utc") for e in nt_execs if e.get("ts_utc") is not None),
+                default=None,
+            )
+            nt_findings = cross_check_nt(
+                strats, orders, positions, nt_execs,
+                nt_csv_coverage_max_ts=nt_coverage_max_ts,
+            )
             phantom_fills = [f for f in nt_findings if f["kind"] == "F_BUG_PHANTOM_DB_FILL"]
             race_misses = [f for f in nt_findings if f["kind"] == "F_BUG_RACE_FILL_MISS"]
             print(f"  Phantom DB fills (Ralph Filled, no NT exec): {len(phantom_fills)}")

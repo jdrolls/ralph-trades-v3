@@ -191,10 +191,10 @@ def test_load_live_data_select_positional_contract():
 
     field [4] is consumed by index everywhere (cross_check_nt s[4], sid_account,
     sid_by_acct_instr). The COALESCE must stay in the 5th column slot — immediately
-    after w.parameters::text (field [3]) — and sa.role must remain the trailing
-    column (it is carved off into bench_strategy_ids before strats is truncated to
-    r[:10]). A future SELECT reorder would keep the regex guard above green while
-    silently moving the effective account off [4]; this pins the order.
+    after w.parameters::text (field [3]) — and sa.role must remain just before
+    ls.max_positions (it is carved off into bench_strategy_ids before strats is
+    truncated). A future SELECT reorder would keep the regex guard above green
+    while silently moving the effective account off [4]; this pins the order.
     """
     script_path = Path(__file__).resolve().parents[2] / "scripts" / "post_market_audit.py"
     src = script_path.read_text()
@@ -202,5 +202,7 @@ def test_load_live_data_select_positional_contract():
         r"w\.parameters::text,\s*COALESCE\(\s*sa\.broker_account_name\s*,\s*sa\.name\s*\)",
         src,
     ), "COALESCE effective-account moved off field [4] (must follow w.parameters::text) — #563"
-    assert re.search(r"ls\.session_end,\s*sa\.role\s*\n\s*FROM live_strategies", src), \
-        "sa.role no longer the trailing SELECT column — strats[:10] carve-out assumption broken"
+    assert re.search(r"ls\.session_end,\s*ls\.trading_days,\s*sa\.role,\s*ls\.max_positions", src), \
+        "sa.role no longer immediately before ls.max_positions — strats carve-out assumption broken"
+    assert "strats.append(tuple(r[:13]))" in src, \
+        "strats tuple must retain role + max_positions for #895 position-window model"
