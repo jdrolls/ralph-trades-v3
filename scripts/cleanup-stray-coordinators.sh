@@ -12,9 +12,10 @@
 set -u
 
 PATTERN='python.*-m[[:space:]]src\.coordinator'
+PROCESS_USER="${RALPH_COORDINATOR_USER:-$(id -u)}"
 
 # First pass: polite SIGTERM
-pgrep -u administrator -f "$PATTERN" | while read -r pid; do
+pgrep -u "$PROCESS_USER" -f "$PATTERN" | while read -r pid; do
     # Don't kill ourselves or our parent shell
     if [[ "$pid" != "$$" && "$pid" != "$PPID" ]]; then
         kill -TERM "$pid" 2>/dev/null || true
@@ -24,7 +25,7 @@ done
 sleep 5
 
 # Second pass: SIGKILL anything still alive
-pgrep -u administrator -f "$PATTERN" | while read -r pid; do
+pgrep -u "$PROCESS_USER" -f "$PATTERN" | while read -r pid; do
     if [[ "$pid" != "$$" && "$pid" != "$PPID" ]]; then
         kill -KILL "$pid" 2>/dev/null || true
     fi
