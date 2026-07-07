@@ -12,7 +12,7 @@ entries on FRESH 60s nt_account_snapshots broker truth, failing CLOSED.
 Covers the four mandated design constraints:
   (a) FAIL CLOSED — a missing OR stale snapshot BLOCKS entries (never skips).
   (b) event-driven freshness (verified via _compute_snapshot_stale threshold).
-  (c) freshness computed from NOW − observed_at (the NT emission ts).
+  (c) freshness computed from NOW − received_at (snapshot arrival ts).
   (d) daily-reset boundary honored — a cross-day-stale snapshot blocks (the
       freshness threshold is ≪ one trading day; EOD HWM ratchet owns the reset).
 """
@@ -267,23 +267,23 @@ class TestFirmFloorPrecedence:
 
 
 # ---------------------------------------------------------------------------
-# Freshness helper — NOW − observed_at (emission ts), fail-closed
+# Freshness helper — NOW − received_at (snapshot arrival ts), fail-closed
 # ---------------------------------------------------------------------------
 
 class TestComputeSnapshotStale:
 
-    def test_none_observed_at_is_stale(self):
+    def test_none_received_at_is_stale(self):
         assert _compute_snapshot_stale(None, datetime.utcnow()) is True
 
     def test_fresh_snapshot_not_stale(self):
         now = datetime.utcnow()
-        observed = now - timedelta(seconds=30)  # well within 180s
-        assert _compute_snapshot_stale(observed, now) is False
+        received = now - timedelta(seconds=30)  # well within 180s
+        assert _compute_snapshot_stale(received, now) is False
 
     def test_old_snapshot_is_stale(self):
         now = datetime.utcnow()
-        observed = now - timedelta(seconds=NT_SNAPSHOT_STALENESS_SECONDS + 60)
-        assert _compute_snapshot_stale(observed, now) is True
+        received = now - timedelta(seconds=NT_SNAPSHOT_STALENESS_SECONDS + 60)
+        assert _compute_snapshot_stale(received, now) is True
 
     def test_cross_day_snapshot_is_stale_reset_boundary(self):
         """Constraint (d): a snapshot from a prior trading day is far beyond the
@@ -294,7 +294,7 @@ class TestComputeSnapshotStale:
         assert _compute_snapshot_stale(yesterday, now) is True
 
     def test_future_dated_snapshot_is_stale(self):
-        """Clock-skew / bad data: an observed_at well ahead of now is not trusted."""
+        """Clock-skew / bad data: a received_at well ahead of now is not trusted."""
         now = datetime.utcnow()
         future = now + timedelta(seconds=300)
         assert _compute_snapshot_stale(future, now) is True
@@ -305,8 +305,8 @@ class TestComputeSnapshotStale:
         slight_future = now + timedelta(seconds=5)
         assert _compute_snapshot_stale(slight_future, now) is False
 
-    def test_tz_aware_observed_at_normalized(self):
-        """tz-aware observed_at (defensive) is normalized to naive UTC, no raise."""
+    def test_tz_aware_received_at_normalized(self):
+        """tz-aware received_at (defensive) is normalized to naive UTC, no raise."""
         now = datetime.utcnow()
         aware = (now - timedelta(seconds=30)).replace(tzinfo=timezone.utc)
         assert _compute_snapshot_stale(aware, now) is False
@@ -383,9 +383,12 @@ class TestReadLatestAccountSnapshot:
         fake = SimpleNamespace(_snapshot_cache={}, _snapshot_cache_ttl_s=5.0)
         return StrategyExecutor._read_latest_account_snapshot, fake
 
-    def _ctx(self, row):
+    def _ctx(self, row, recorder=None):
         class _DB:
             def execute(self, *a, **k):
+                if recorder is not None:
+                    recorder["args"] = a
+                    recorder["kwargs"] = k
                 return SimpleNamespace(fetchone=lambda: row)
         class _Ctx:
             def __enter__(self):
@@ -401,12 +404,52 @@ class TestReadLatestAccountSnapshot:
 
     def test_row_returns_min_of_cash_and_netliq(self):
         method, fake = self._fake_self()
-        obs = datetime.utcnow()
-        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48200.0, observed_at=obs)
+        received = datetime.utcnow()
+        row = SimpleNamespace(
+            cash_value=48500.0,
+            net_liquidation=48200.0,
+            received_at=received,
+        )
         with patch("src.live.executor.get_db", return_value=self._ctx(row)):
             result = method(fake, "TDFY123")
-        # conservative equity = min(cash, netliq); observed_at passed through.
-        assert result == (48200.0, obs)
+        # conservative equity = min(cash, netliq); received_at passed through.
+        assert result == (48200.0, received)
+
+    def test_idle_account_old_observed_at_fresh_received_at_is_fresh(self):
+        """#929: idle accounts can have old observed_at while snapshots keep arriving."""
+        method, fake = self._fake_self()
+        now = datetime.utcnow()
+        old_observed = now - timedelta(hours=13)
+        fresh_received = now - timedelta(seconds=52)
+        row = SimpleNamespace(
+            cash_value=48500.0,
+            net_liquidation=48200.0,
+            observed_at=old_observed,
+            received_at=fresh_received,
+        )
+        with patch("src.live.executor.get_db", return_value=self._ctx(row)):
+            result = method(fake, "BX103090-08")
+        assert result == (48200.0, fresh_received)
+        assert _compute_snapshot_stale(result[1], now) is False
+
+    def test_query_orders_latest_snapshot_by_received_at(self):
+        method, fake = self._fake_self()
+        received = datetime.utcnow()
+        row = SimpleNamespace(
+            cash_value=48500.0,
+            net_liquidation=48200.0,
+            received_at=received,
+        )
+        recorder = {}
+        with patch("sqlalchemy.text", side_effect=lambda sql: sql):
+            with patch("src.live.executor.get_db", return_value=self._ctx(row, recorder)):
+                result = method(fake, "TDFY123")
+        assert result == (48200.0, received)
+        sql = recorder["args"][0]
+        assert "SELECT cash_value, net_liquidation, received_at" in sql
+        assert "ORDER BY received_at DESC" in sql
+        assert "NULLS LAST" in sql
+        assert "observed_at" not in sql
 
     def test_no_row_returns_none(self):
         method, fake = self._fake_self()
@@ -419,19 +462,25 @@ class TestReadLatestAccountSnapshot:
             # Any error → None (caller treats None as no snapshot → BLOCK).
             assert method(fake, "TDFY123") is None
 
-    def test_null_observed_at_returns_none(self):
+    def test_null_received_at_returns_none(self):
         method, fake = self._fake_self()
-        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48200.0, observed_at=None)
+        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48200.0, received_at=None)
+        with patch("src.live.executor.get_db", return_value=self._ctx(row)):
+            assert method(fake, "TDFY123") is None
+
+    def test_no_usable_balance_returns_none(self):
+        method, fake = self._fake_self()
+        row = SimpleNamespace(cash_value=None, net_liquidation=None, received_at=datetime.utcnow())
         with patch("src.live.executor.get_db", return_value=self._ctx(row)):
             assert method(fake, "TDFY123") is None
 
     def test_cache_hit_skips_db(self):
         method, fake = self._fake_self()
-        obs = datetime.utcnow()
-        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48500.0, observed_at=obs)
+        received = datetime.utcnow()
+        row = SimpleNamespace(cash_value=48500.0, net_liquidation=48500.0, received_at=received)
         with patch("src.live.executor.get_db", return_value=self._ctx(row)) as gdb:
             first = method(fake, "TDFY123")
             # second call within TTL must NOT hit the DB again.
             second = method(fake, "TDFY123")
-        assert first == second == (48500.0, obs)
+        assert first == second == (48500.0, received)
         assert gdb.call_count == 1

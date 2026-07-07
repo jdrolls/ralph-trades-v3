@@ -329,40 +329,41 @@ def _compute_real_balance_stale(
     return (now - ts).total_seconds() > threshold_seconds
 
 
-# #829: a broker snapshot (nt_account_snapshots) older than this is treated as
-# STALE by the firm-floor breaker → BLOCK (fail-closed). NT publishes an
-# AccountItemUpdate snapshot every ~60s; 180s tolerates a couple of missed beats
-# but blocks a genuine outage. This is the DEFAULT; the live value is read from
-# settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
+# #829/#929: a broker snapshot arrival (nt_account_snapshots.received_at) older
+# than this is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
+# NT publishes an AccountItemUpdate snapshot every ~60s; 180s tolerates a couple
+# of missed beats but blocks a genuine outage. This is the DEFAULT; the live
+# value is read from settings.ralph_firm_floor_snapshot_max_age_seconds at call
+# time.
 NT_SNAPSHOT_STALENESS_SECONDS = 180.0
 
 
 def _compute_snapshot_stale(
-    observed_at: Optional[datetime],
+    snapshot_received_at: Optional[datetime],
     now: datetime,
     threshold_seconds: float = NT_SNAPSHOT_STALENESS_SECONDS,
 ) -> bool:
     """#829: decide whether an nt_account_snapshots row is STALE for the firm-floor breaker.
 
-    Pure, unit-testable. Freshness is computed as ``now − observed_at`` where
-    ``observed_at`` is the NT-side EMISSION timestamp of the snapshot (when NT
-    actually observed the account balance), NOT any DB-write/stored ``received_at``
-    or ``balance_updated_at`` stamp — a stored stamp can be refreshed without the
-    underlying data being current, which is exactly the staleness blind spot #829
-    fixes. Returns True (stale → the caller BLOCKS) whenever freshness cannot be
-    proven fresh, so the money-path gate fails CLOSED:
+    Pure, unit-testable. Freshness is computed as ``now − received_at`` where
+    ``received_at`` is the timestamp of the latest confirmed snapshot arrival in
+    the DB. Idle real accounts can keep sending current account snapshots while
+    NT's source-side ``observed_at`` stays old; using arrival time proves the
+    snapshot stream is alive while still failing closed if arrivals stop. Returns
+    True (stale → the caller BLOCKS) whenever freshness cannot be proven fresh,
+    so the money-path gate fails CLOSED:
 
-    - ``observed_at is None`` (no snapshot / untimestamped) → True.
-    - tz-aware ``observed_at`` is normalized to naive UTC before comparison.
-    - a FUTURE-dated snapshot (``observed_at`` more than a small skew ahead of
+    - ``snapshot_received_at is None`` (no snapshot / untimestamped) → True.
+    - tz-aware ``snapshot_received_at`` is normalized to naive UTC before comparison.
+    - a FUTURE-dated snapshot (``snapshot_received_at`` more than a small skew ahead of
       ``now``) is suspect (clock skew / bad data) → True.
-    - otherwise True iff ``now − observed_at`` exceeds ``threshold_seconds``.
+    - otherwise True iff ``now − snapshot_received_at`` exceeds ``threshold_seconds``.
 
     ``now`` must be naive UTC (callers pass ``datetime.utcnow()``).
     """
-    if observed_at is None:
+    if snapshot_received_at is None:
         return True
-    ts = observed_at
+    ts = snapshot_received_at
     if ts.tzinfo is not None:
         ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
     age = (now - ts).total_seconds()
@@ -1251,7 +1252,8 @@ class StrategyExecutor:
         # A ~5s TTL keeps the read event-driven per entry attempt (≪ the 60s snapshot
         # cadence, so a new snapshot is seen within ~5s of landing) without a DB
         # round-trip on every single tick. Freshness is still computed from the
-        # snapshot's own observed_at, so the cache TTL never masks a stale feed.
+        # snapshot's received_at arrival timestamp, so the cache TTL never masks a
+        # stopped snapshot stream.
         self._snapshot_cache: dict[str, tuple[float, Optional[tuple]]] = {}
         self._snapshot_cache_ttl_s: float = 5.0
 
@@ -1877,19 +1879,20 @@ class StrategyExecutor:
     def _read_latest_account_snapshot(
         self, account_name: Optional[str]
     ) -> Optional[tuple[float, datetime]]:
-        """#829: latest nt_account_snapshots (balance, observed_at) for an account.
+        """#829/#929: latest nt_account_snapshots (balance, received_at) for an account.
 
-        Returns ``(balance, observed_at)`` where ``balance`` is the more
+        Returns ``(balance, received_at)`` where ``balance`` is the more
         conservative of cash_value / net_liquidation (equal at entry time, since
-        entries are flat-gated) and ``observed_at`` is the NT-side EMISSION
-        timestamp used for the NOW − observed_at freshness computation. Returns
-        ``None`` on a missing account_name, no snapshot row, or ANY error — the
-        caller treats None as "no fresh broker truth" → BLOCK (fail-closed), so a
-        DB hiccup can never silently open the gate.
+        entries are flat-gated) and ``received_at`` is the DB-side confirmed
+        snapshot arrival timestamp used for the NOW − received_at freshness
+        computation. Returns ``None`` on a missing account_name, no snapshot row,
+        NULL received_at, no usable balance, or ANY error — the caller treats None
+        as "no fresh broker truth" → BLOCK (fail-closed), so a DB hiccup can never
+        silently open the gate.
 
         A ~5s in-process cache (keyed on account_name) keeps this event-driven per
         entry attempt without a per-tick DB round-trip; the cached value still
-        carries the real observed_at, so staleness is never masked by the cache.
+        carries the real received_at, so staleness is never masked by the cache.
         """
         if not account_name:
             return None
@@ -1906,15 +1909,15 @@ class StrategyExecutor:
             with get_db() as db:
                 row = db.execute(
                     text("""
-                        SELECT cash_value, net_liquidation, observed_at
+                        SELECT cash_value, net_liquidation, received_at
                         FROM nt_account_snapshots
                         WHERE account_name = :acct
-                        ORDER BY observed_at DESC
+                        ORDER BY received_at DESC NULLS LAST
                         LIMIT 1
                     """),
                     {"acct": key},
                 ).fetchone()
-            if row is not None and row.observed_at is not None:
+            if row is not None and row.received_at is not None:
                 cash = float(row.cash_value) if row.cash_value is not None else None
                 netliq = (
                     float(row.net_liquidation)
@@ -1927,7 +1930,7 @@ class StrategyExecutor:
                 # defensive so a NULL never crashes the money-path read.
                 candidates = [v for v in (cash, netliq) if v is not None]
                 if candidates:
-                    result = (min(candidates), row.observed_at)
+                    result = (min(candidates), row.received_at)
         except Exception as exc:  # noqa: BLE001 — fail-closed: None → caller BLOCKS
             log.warning(
                 "firm_floor_snapshot_read_failed: account=%s err=%s — treating as "
@@ -11683,8 +11686,9 @@ class StrategyExecutor:
                     # per-seat DLL is inert (NULL/0) and only when the breaker is
                     # armed — every other seat skips the read entirely (byte-identical).
                     # The read is event-driven here (per entry attempt, ≪60s cadence);
-                    # freshness is computed as NOW − observed_at (the NT emission ts),
-                    # NOT any stored/write timestamp. Missing snapshot / unresolved
+                    # freshness is computed as NOW − received_at, the last confirmed
+                    # snapshot arrival. Idle accounts may have old observed_at while
+                    # still receiving snapshots; missing snapshot / unresolved
                     # account_name → snapshot_balance None + snapshot_stale True →
                     # can_trade BLOCKS (fail-closed).
                     _has_real_account = _derive_has_real_account(
