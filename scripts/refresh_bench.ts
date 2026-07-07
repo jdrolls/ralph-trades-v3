@@ -51,7 +51,8 @@ type RetireReason =
   | 'quarantine'
   | 'upstream_demoted'
   | 'rotated_out'
-  | 'cross_firm_collapse';
+  | 'cross_firm_collapse'
+  | 'edge_rejected_post_verify';
 
 interface CliOptions {
   command: Command | null;
@@ -1927,6 +1928,7 @@ async function observeSim(sql: Sql, row: BenchRow): Promise<SimObservation> {
 // ============================================================================
 
 async function runRetire(sql: Sql, opts: CliOptions, summary: RefreshSummary): Promise<void> {
+  await retirePredicate(sql, opts, summary, 'edge_rejected_post_verify', predicateRetireEdgeRejectedPostVerify);
   await retirePredicate(sql, opts, summary, 'decay',          predicateRetireDecay);
   await retirePredicate(sql, opts, summary, 'timeout',        predicateRetireTimeout);
   await retirePredicate(sql, opts, summary, 'quarantine',     predicateFailQuarantine);
@@ -2020,6 +2022,38 @@ function benchSeatVerified(sql: Sql) {
            AND ls.is_enabled = true
            AND ls.execution_status = 'execution_verified'
       )`;
+}
+
+export async function predicateRetireEdgeRejectedPostVerify(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {
+  // Issue #870 — #798 correctly protects execution_verified seats from performance/age churn,
+  // but if the winner's edge gate later decays to edge_rejected, that protection turns the
+  // bench seat into a zombie. Release only active, verified bench seats whose CURRENT winner is
+  // edge_rejected; leave live_strategies.execution_* evidence latched and let retirePredicate's
+  // paired-disable flow stand the bench row down.
+  return sql<RetirePredicateRow[]>`
+    UPDATE forward_test_bench
+       SET status = 'retired',
+           retired_at = now(),
+           retire_reason = 'edge_rejected_post_verify'
+      FROM winners w
+     WHERE forward_test_bench.status IN ('testing', 'graduated')
+       AND forward_test_bench.verification_pin = false
+       AND w.id = forward_test_bench.winner_id
+       AND w.edge_status = 'edge_rejected'
+       AND ${benchSeatVerified(sql)}
+       AND NOT EXISTS (
+             SELECT 1 FROM live_positions lp
+               JOIN live_strategies ls ON lp.live_strategy_id = ls.id
+              WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+                AND ls.role = 'bench'
+                AND lp.closed_at IS NULL
+           )
+       ${opts.firm ? sql`AND forward_test_bench.firm = ${opts.firm}` : sql``}
+     RETURNING forward_test_bench.id AS bench_row_id,
+               forward_test_bench.sim_account_id,
+               forward_test_bench.winner_id,
+               (forward_test_bench.graduated_pa_at IS NOT NULL OR forward_test_bench.graduated_eval_at IS NOT NULL) AS was_graduated
+  `;
 }
 
 export async function predicateRetireDecay(sql: Sql, opts: CliOptions): Promise<RetirePredicateRow[]> {

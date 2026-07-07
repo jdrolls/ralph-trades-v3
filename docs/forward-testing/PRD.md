@@ -309,13 +309,13 @@ CREATE TABLE forward_test_bench (
     retired_at TIMESTAMP,
     upstream_demoted_at TIMESTAMP,
     retire_reason VARCHAR(50),
-        -- decay | timeout | rule_violation | quarantine | upstream_demoted | rotated_out
+        -- decay | timeout | rule_violation | quarantine | upstream_demoted | rotated_out | cross_firm_collapse | edge_rejected_post_verify
 
     CONSTRAINT bench_status_chk
         CHECK (status IN ('testing','graduated','retired','failed','re_evaluate')),
     CONSTRAINT bench_retire_reason_chk
         CHECK (retire_reason IS NULL OR retire_reason IN
-              ('decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out')),
+              ('decay','timeout','rule_violation','quarantine','upstream_demoted','rotated_out','cross_firm_collapse','edge_rejected_post_verify')),
     CONSTRAINT bench_terminal_has_reason
         CHECK ((status IN ('retired','failed')) = (retire_reason IS NOT NULL))
 );
@@ -1094,6 +1094,23 @@ WHERE status IN ('testing','graduated')
 UPDATE forward_test_bench SET status='retired', retired_at = now(), retire_reason='timeout'
 WHERE status='testing'
   AND (CURRENT_DATE - enrolled_at::date) > 60;
+
+-- RETIRE_EDGE_REJECTED_POST_VERIFY (testing/graduated → retired, reason=edge_rejected_post_verify)
+-- Releases execution-verified bench seats whose winner later flips to edge_rejected;
+-- preserves latched execution evidence while freeing the bench slot.
+UPDATE forward_test_bench SET status='retired', retired_at = now(), retire_reason='edge_rejected_post_verify'
+FROM winners w
+WHERE forward_test_bench.status IN ('testing','graduated')
+  AND w.id = forward_test_bench.winner_id
+  AND w.edge_status = 'edge_rejected'
+  AND EXISTS (
+    SELECT 1 FROM live_strategies ls
+    WHERE ls.sim_account_id = forward_test_bench.sim_account_id
+      AND ls.role = 'bench'
+      AND ls.winner_id = forward_test_bench.winner_id
+      AND ls.is_enabled = true
+      AND ls.execution_status = 'execution_verified'
+  );
 
 -- RE_EVALUATE (upstream demotion mid-test)
 UPDATE forward_test_bench SET status='re_evaluate', upstream_demoted_at = now()
