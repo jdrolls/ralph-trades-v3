@@ -552,6 +552,26 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
   // make the row FAIL the deleted perf gate (forward_score < 0.70 AND/OR sim_trade_count < 6*ewt)
   // while still passing the kept fidelity clauses (coverage, quarantine).
   type Seed = { execStatus: string; fwd: number; trades: number; ageDays: number };
+  async function allowEdgeRejectedPostVerifyReason(tx: ReturnType<typeof postgres>): Promise<void> {
+    await tx`ALTER TABLE forward_test_bench DROP CONSTRAINT IF EXISTS bench_retire_reason_chk`;
+    await tx`
+      ALTER TABLE forward_test_bench ADD CONSTRAINT bench_retire_reason_chk
+      CHECK (
+        retire_reason IS NULL
+        OR retire_reason::text = ANY (ARRAY[
+          'decay',
+          'timeout',
+          'rule_violation',
+          'quarantine',
+          'upstream_demoted',
+          'rotated_out',
+          'cross_firm_collapse',
+          'edge_rejected_post_verify'
+        ]::text[])
+      )
+    `;
+  }
+
   async function seed(tx: ReturnType<typeof postgres>, s: Seed): Promise<{ benchId: number; saId: number }> {
     await tx`
       INSERT INTO forward_test_config (firm, target_bench_size, target_pa_slots, target_eval_slots, enabled)
@@ -640,6 +660,71 @@ describe('Scenario 9: #798 — graduation keyed to execution fidelity, not perfo
       expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
       const row = await tx<{ status: string }[]>`SELECT status FROM forward_test_bench WHERE id = ${benchId}`;
       expect(row[0].status).toBe('testing');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#870: edge_rejected verified bench seat is retired despite execution_verified eviction protection', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      await allowEdgeRejectedPostVerifyReason(tx as unknown as ReturnType<typeof postgres>);
+      const { benchId } = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'execution_verified', fwd: -50, trades: 55, ageDays: 10 });
+      await tx`
+        UPDATE winners w
+           SET edge_status = 'edge_rejected'
+          FROM forward_test_bench b
+         WHERE b.id = ${benchId}
+           AND w.id = b.winner_id
+      `;
+      await tx`
+        UPDATE forward_test_bench
+           SET status = 'graduated', graduated_eval_at = NOW()
+         WHERE id = ${benchId}
+      `;
+      const retired = await mod.predicateRetireEdgeRejectedPostVerify(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).toContain(benchId);
+      const row = await tx<{ status: string; retire_reason: string | null }[]>`
+        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0].status).toBe('retired');
+      expect(row[0].retire_reason).toBe('edge_rejected_post_verify');
+      throw new Error('intentional rollback');
+    }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
+  });
+
+  test('#870: open bench live_position blocks edge_rejected post-verify retirement', async () => {
+    const mod = await import('../refresh_bench.ts');
+    await sql.begin(async (tx) => {
+      await allowEdgeRejectedPostVerifyReason(tx as unknown as ReturnType<typeof postgres>);
+      const { benchId, saId } = await seed(tx as unknown as ReturnType<typeof postgres>,
+        { execStatus: 'execution_verified', fwd: -50, trades: 55, ageDays: 10 });
+      await tx`
+        UPDATE winners w
+           SET edge_status = 'edge_rejected'
+          FROM forward_test_bench b
+         WHERE b.id = ${benchId}
+           AND w.id = b.winner_id
+      `;
+      await tx`
+        UPDATE forward_test_bench
+           SET status = 'graduated', graduated_eval_at = NOW()
+         WHERE id = ${benchId}
+      `;
+      const ls = await tx<{ id: number }[]>`
+        SELECT id FROM live_strategies WHERE sim_account_id = ${saId} AND role = 'bench'
+      `;
+      await tx`
+        INSERT INTO live_positions (live_strategy_id, contract_symbol, quantity, avg_entry_price, current_price, opened_at)
+        VALUES (${ls[0].id}, 'NQ 09-26', 1, 20000, 20000, NOW())
+      `;
+      const retired = await mod.predicateRetireEdgeRejectedPostVerify(tx as never, { firm: 'apex' } as never);
+      expect(retired.map((r) => r.bench_row_id)).not.toContain(benchId);
+      const row = await tx<{ status: string; retire_reason: string | null }[]>`
+        SELECT status, retire_reason FROM forward_test_bench WHERE id = ${benchId}
+      `;
+      expect(row[0].status).toBe('graduated');
+      expect(row[0].retire_reason).toBeNull();
       throw new Error('intentional rollback');
     }).catch((e: Error) => { if (e.message !== 'intentional rollback') throw e; });
   });
