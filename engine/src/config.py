@@ -339,12 +339,12 @@ class Settings(BaseSettings):
     # ~daily balances). Default OFF → byte-identical until explicitly armed, after
     # live snapshot resolution is confirmed for every real NULL-DLL seat.
     ralph_firm_floor_snapshot_breaker_enabled: bool = Field(default=False)
-    # #829: a broker snapshot older than this (NOW − observed_at, seconds) is
-    # treated as STALE by the firm-floor breaker → BLOCK (fail-closed). NT publishes
-    # every ~60s; 180s tolerates a couple of missed beats but blocks a genuine feed
-    # outage. Far tighter than any firm daily-reset boundary, so a cross-day-stale
-    # snapshot is always blocked (the #472/#629 boundary is owned by the EOD HWM
-    # ratchet in the daily balance pipeline, not by this intraday gate).
+    # #829/#929: a broker snapshot arrival older than this (NOW − received_at,
+    # seconds) is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
+    # NT publishes every ~60s; 180s tolerates a couple of missed beats but blocks a
+    # genuine feed outage. Far tighter than any firm daily-reset boundary, so a
+    # cross-day-stale snapshot is always blocked (the #472/#629 boundary is owned by
+    # the EOD HWM ratchet in the daily balance pipeline, not by this intraday gate).
     ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=180.0)
 
     # V4.0: Performance Monitoring

@@ -199,8 +199,8 @@ class RiskManager:
         # trailing floor — and, unlike #387, it FAILS CLOSED: a missing or stale
         # snapshot BLOCKS entries (never skips the gate). It runs in faithful mode
         # too (real seats only), mirroring the #550b posture. The executor feeds it
-        # fresh snapshot equity + a freshness verdict computed as NOW − emission_ts
-        # (nt_account_snapshots.observed_at), read event-driven per entry attempt
+        # fresh snapshot equity + a freshness verdict computed as NOW − received_at
+        # (last confirmed snapshot arrival), read event-driven per entry attempt
         # (≪ the 60s snapshot cadence).
         #
         # `is True` (not bool()) is deliberate: this arms a MONEY-PATH breaker that
@@ -686,7 +686,8 @@ class RiskManager:
         through to the remaining gates). Only ever called for a real seat with the
         breaker armed. Pure w.r.t. I/O (all inputs are supplied by the executor);
         the DB read of the snapshot happens in the executor, and freshness is
-        computed there as NOW − nt_account_snapshots.observed_at (emission_ts).
+        computed there as NOW − nt_account_snapshots.received_at (last confirmed
+        snapshot arrival).
 
         FAIL-CLOSED contract (the whole point of #829 — the fleet's documented
         bias is fail-OPEN: #387, #652, HFT-policy leg — this gate must not add
