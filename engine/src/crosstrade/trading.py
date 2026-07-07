@@ -61,7 +61,7 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     Roll conventions differ by expiry cycle:
     - Quarterly/bimonthly: contract expires ~14th-21st of delivery month.
       Roll after the 14th of the delivery month.
-    - Monthly (NG, CL, HG, PL, etc.): contract expires ~25th-28th of the
+    - Monthly-style (NG, CL, SI, PL, etc.): contract expires ~25th-28th of the
       month BEFORE the delivery month. Roll after the 25th of the prior month.
     """
     if ref_date is None:
@@ -92,7 +92,6 @@ def _get_front_month_mmyy(base_symbol: str, ref_date: Optional[datetime] = None)
     is_monthly = (
         base_symbol not in _QUARTERLY
         and base_symbol not in _BIMONTHLY
-        and base_symbol not in _SILVER
         and base_symbol not in _COPPER
     )
 

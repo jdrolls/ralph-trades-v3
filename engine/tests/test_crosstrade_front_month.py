@@ -29,9 +29,9 @@ from src.crosstrade.trading import _get_front_month_mmyy
         # _BIMONTHLY = Gold {2,4,6,8,10,12}
         ("GC",  datetime(2026, 5, 19), "06-26"),
         ("GC",  datetime(2026, 6, 15), "08-26"),
-        # _SILVER {3,5,7,9,12}
-        ("SI",  datetime(2026, 5, 19), "07-26"),  # May expired May 14
-        ("SI",  datetime(2026, 5, 10), "05-26"),
+        # _SILVER {3,5,7,9,12}; rolls before delivery month.
+        ("SI",  datetime(2026, 5, 19), "07-26"),  # May expired before delivery month
+        ("SI",  datetime(2026, 7, 7),  "09-26"),  # July expired before delivery month
         # _COPPER {3,5,7,9,12} — same metals cycle as silver (issue #411)
         ("HG",  datetime(2026, 5, 19), "07-26"),  # May expired May 14
         ("HG",  datetime(2026, 5, 10), "05-26"),
@@ -94,7 +94,33 @@ _SI_HG_LISTED_MONTHS = {3, 5, 7, 9, 12}
 _PL_LISTED_MONTHS = {1, 4, 7, 10}
 
 
-@pytest.mark.parametrize("base", ["SI", "HG"])
+@pytest.mark.parametrize(
+    "ref, expected",
+    [
+        # SI lists Mar/May/Jul/Sep/Dec but rolls before delivery month.
+        (datetime(2026, 1, 5),   "03-26"),
+        (datetime(2026, 1, 31),  "03-26"),
+        (datetime(2026, 2, 25),  "03-26"),
+        (datetime(2026, 2, 26),  "05-26"),
+        (datetime(2026, 3, 14),  "05-26"),
+        (datetime(2026, 4, 25),  "05-26"),
+        (datetime(2026, 4, 26),  "07-26"),
+        (datetime(2026, 5, 14),  "07-26"),
+        (datetime(2026, 6, 25),  "07-26"),
+        (datetime(2026, 6, 26),  "09-26"),
+        (datetime(2026, 7, 7),   "09-26"),
+        (datetime(2026, 8, 25),  "09-26"),
+        (datetime(2026, 8, 26),  "12-26"),
+        (datetime(2026, 9, 14),  "12-26"),
+        (datetime(2026, 11, 25), "12-26"),
+        (datetime(2026, 11, 26), "03-27"),
+        (datetime(2026, 12, 14), "03-27"),
+    ],
+)
+def test_si_listed_months_roll_before_delivery_month(ref, expected):
+    assert _get_front_month_mmyy("SI", ref_date=ref) == expected
+
+
 @pytest.mark.parametrize(
     "ref, expected",
     [
@@ -123,8 +149,8 @@ _PL_LISTED_MONTHS = {1, 4, 7, 10}
         (datetime(2026, 12, 15), "03-27"),
     ],
 )
-def test_si_hg_listed_months_only(base, ref, expected):
-    assert _get_front_month_mmyy(base, ref_date=ref) == expected
+def test_hg_listed_months_only(ref, expected):
+    assert _get_front_month_mmyy("HG", ref_date=ref) == expected
 
 
 @pytest.mark.parametrize(
