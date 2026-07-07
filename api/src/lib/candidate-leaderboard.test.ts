@@ -47,6 +47,7 @@ const deployedRow: CandidateLeaderboardRow = {
   eval_avg_days: '4.1',
   pa_avg_cycles: '2.6',
   scored_at: new Date('2026-06-23T14:05:00Z'),
+  data_end_timestamp: new Date('2026-06-22T00:00:00Z'),
   ft_graduated_eval_at: '2026-05-22T00:00:00Z',
   ft_graduated_pa_at: '2026-06-01T00:00:00Z',
   ft_forward_score_eval: '0.74',
@@ -92,6 +93,7 @@ const undeployedStaleRow: CandidateLeaderboardRow = {
   eval_avg_days: null,
   pa_avg_cycles: null,
   scored_at: null,
+  data_end_timestamp: null,
   ft_graduated_eval_at: null,
   ft_graduated_pa_at: null,
   ft_forward_score_eval: null,
@@ -155,6 +157,7 @@ describe('toCandidateEntry — #780 display metrics', () => {
     expect(e.eval_avg_days).toBe(4.1);
     expect(e.pa_avg_cycles).toBe(2.6);
     expect(e.scored_at).toBe('2026-06-23T14:05:00.000Z');
+    expect(e.data_end_timestamp).toBe('2026-06-22T00:00:00.000Z');
     expect(typeof e.eval_pass_rate).toBe('number');
   });
 
@@ -165,11 +168,17 @@ describe('toCandidateEntry — #780 display metrics', () => {
     expect(e.eval_avg_days).toBeNull();
     expect(e.pa_avg_cycles).toBeNull();
     expect(e.scored_at).toBeNull();
+    expect(e.data_end_timestamp).toBeNull();
   });
 
-  test('scored_at accepts a string timestamp (fixture/json form) and normalizes to ISO', () => {
-    const e = toCandidateEntry({ ...deployedRow, scored_at: '2026-06-23 14:05:00' });
+  test('scored_at and data_end_timestamp accept string timestamps and normalize to ISO', () => {
+    const e = toCandidateEntry({
+      ...deployedRow,
+      scored_at: '2026-06-23 14:05:00',
+      data_end_timestamp: '2026-06-22 00:00:00',
+    });
     expect(e.scored_at).toBe(new Date('2026-06-23 14:05:00').toISOString());
+    expect(e.data_end_timestamp).toBe(new Date('2026-06-22 00:00:00').toISOString());
   });
 });
 

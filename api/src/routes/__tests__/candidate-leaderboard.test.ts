@@ -37,6 +37,12 @@ const fixtureRow = {
   eval_score: '88.5',
   pa_score: '91.2',
   account_size: 50000,
+  eval_pass_rate: '0.92',
+  pa_survival_rate: '0.83',
+  eval_avg_days: '4.1',
+  pa_avg_cycles: '2.6',
+  scored_at: '2026-06-23T14:05:00Z',
+  data_end_timestamp: '2026-06-22T00:00:00Z',
   ft_graduated_eval_at: '2026-05-22T00:00:00Z',
   ft_graduated_pa_at: null,
   ft_forward_score_eval: '0.74',
@@ -126,8 +132,9 @@ describe('GET /api/leaderboard/candidates — envelope + source (ISC-1)', () => 
     expect(e.gates.execution_verified).toBe(true);
     expect(e.gates.news_safe).toBe(true);
     expect(e.gates.contract_compatible).toBe(true);
-    // numeric coercion through the route
+    // numeric/timestamp coercion through the route
     expect(e.pa_score).toBe(91.2);
+    expect(e.data_end_timestamp).toBe('2026-06-22T00:00:00.000Z');
   });
 });
 
@@ -216,6 +223,11 @@ describe('GET /api/leaderboard/candidates — gate-aware sort whitelist', () => 
     await router.request("/api/leaderboard/candidates?sort=pa_score;DROP TABLE winners");
     expect(identifierLog).toContain('pa_score');
     expect(identifierLog).not.toContain('pa_score;DROP TABLE winners');
+  });
+
+  test('eval mode defaults to eval_score when sort is omitted', async () => {
+    await router.request('/api/leaderboard/candidates?mode=eval');
+    expect(identifierLog).toContain('eval_score');
   });
 
   test('prototype keys do not bypass the whitelist (hasOwnProperty guard)', async () => {
