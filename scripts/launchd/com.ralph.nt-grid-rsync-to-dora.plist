@@ -24,7 +24,7 @@
     <array>
         <string>/bin/bash</string>
         <string>-lc</string>
-        <string>/Users/jdrolls/live/ralph-trades-v3/scripts/ship_nt_csv_to_ralph_live.sh</string>
+        <string>bash /Users/jdrolls/live/ralph-trades-v3/scripts/ship_nt_csv_to_ralph_live.sh</string>
     </array>
     <!-- Daily 14:30 MT: after Syncthing delivers the 14:05 CSV to the Mac, before the
          ~16:00 MT (22:00 UTC) orchestrator recheck (run_nt_csv_recheck.sh). -->
