@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 
 import pandas as pd
 import pytz
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from src.database.connection import SyncSessionLocal
 # NOTE: src.strategies and src.core.apex are lazy-imported inside
@@ -97,6 +97,7 @@ ACCEPTABLE_VARIANCE_CATS = frozenset({
     "LIVE_NO_BT",
 })
 FINDING_CATS = frozenset({
+    "F_COPY_TRADE_PNL_DIVERGENCE",
     "F_BUG_PHANTOM_TRADES",
     "F_BUG_DIRECTION_MISMATCH",
     "F_BUG_EXTRA_TRADES",
@@ -108,6 +109,31 @@ NEEDS_REVIEW_CATS = frozenset({
     "UNKNOWN",
     "ERROR",
 })
+
+COPY_TRADE_WINDOW_PADDING_SECS = 120
+COPY_TRADE_PNL_TOLERANCE_DOLLARS = 1.0
+
+# Point value per full price point. Used only by the post-market copy-trade
+# parity audit when reconstructing mirror P&L from nt_executions.
+COPY_TRADE_POINT_VALUE_BY_ROOT = {
+    "ES": 50.0,
+    "MES": 5.0,
+    "NQ": 20.0,
+    "MNQ": 2.0,
+    "YM": 5.0,
+    "MYM": 0.5,
+    "RTY": 50.0,
+    "M2K": 5.0,
+    "CL": 1000.0,
+    "MCL": 100.0,
+    "NG": 10000.0,
+    "GC": 100.0,
+    "MGC": 10.0,
+    "SI": 5000.0,
+    "SIL": 1000.0,
+    "HG": 25000.0,
+    "PL": 50.0,
+}
 
 
 def summarize_category_rollup(categories: dict) -> dict:
@@ -2630,6 +2656,361 @@ def cross_check_nt(strats, orders, positions, nt_execs, nt_csv_coverage_max_ts=N
     return findings
 
 
+def _copy_trade_instrument_root(value) -> str:
+    """Normalize DB/NT instrument strings to a comparable root (e.g. SI JUL26 -> SI)."""
+    if value is None:
+        return ""
+    root = str(value).strip().split(" ")[0].split(".")[0].upper()
+    return root
+
+
+def _copy_trade_side_sign(side) -> int | None:
+    side_s = str(side or "").strip().lower()
+    if side_s == "long":
+        return 1
+    if side_s == "short":
+        return -1
+    return None
+
+
+def reconstruct_copy_trade_mirror_pnl(fills: list[dict], instrument_root: str | None = None) -> dict:
+    """Reconstruct mirror round-trip P&L from actual NT mirror executions.
+
+    NinjaTrader mirror rows do not carry realized P&L. For post-market parity we
+    replay the mirror execution stream as FIFO lots, so split/partial fills on
+    either leg still reconstruct the same economic roundtrip instead of becoming
+    false same-side warnings.
+    """
+    sorted_fills = sorted(fills or [], key=lambda f: _ts_naive(f.get("nt_time")))
+    root = _copy_trade_instrument_root(
+        instrument_root or (sorted_fills[0].get("instrument") if sorted_fills else "")
+    )
+    point_value = COPY_TRADE_POINT_VALUE_BY_ROOT.get(root)
+    roundtrips = []
+    warnings = []
+    open_lots: list[dict] = []
+
+    if point_value is None:
+        return {
+            "pnl": 0.0,
+            "roundtrips": [],
+            "warnings": [f"missing point value for instrument root {root or '?'}"],
+        }
+
+    for idx, fill in enumerate(sorted_fills):
+        sign = _copy_trade_side_sign(fill.get("side"))
+        try:
+            qty_remaining = abs(float(fill.get("quantity") or 0))
+            price = float(fill.get("price"))
+        except (TypeError, ValueError):
+            warnings.append(f"invalid fill price/quantity at index {idx}")
+            continue
+
+        if sign is None:
+            warnings.append(f"invalid fill side at index {idx}: {fill.get('side')}")
+            continue
+        if qty_remaining <= 0:
+            warnings.append(f"non-positive fill quantity at index {idx}")
+            continue
+
+        while qty_remaining > 0 and open_lots and open_lots[0]["sign"] != sign:
+            lot = open_lots[0]
+            close_qty = min(qty_remaining, lot["quantity"])
+            pnl = (price - lot["price"]) * lot["sign"] * close_qty * point_value
+            roundtrips.append({
+                "entry": lot["fill"],
+                "exit": fill,
+                "quantity": close_qty,
+                "point_value": point_value,
+                "pnl": pnl,
+            })
+            lot["quantity"] -= close_qty
+            qty_remaining -= close_qty
+            if lot["quantity"] <= 1e-9:
+                open_lots.pop(0)
+
+        if qty_remaining > 1e-9:
+            open_lots.append({
+                "sign": sign,
+                "price": price,
+                "quantity": qty_remaining,
+                "fill": fill,
+            })
+
+    if open_lots:
+        leftover = sum(lot["quantity"] for lot in open_lots)
+        warnings.append(f"unclosed mirror quantity {leftover:g} after replay")
+
+    return {
+        "pnl": sum(rt["pnl"] for rt in roundtrips),
+        "roundtrips": roundtrips,
+        "warnings": warnings,
+    }
+
+
+def build_copy_trade_parity_findings(
+    source_positions: list[dict],
+    mirror_fills: list[dict],
+    *,
+    window_padding_secs: int = COPY_TRADE_WINDOW_PADDING_SECS,
+    pnl_tolerance: float = COPY_TRADE_PNL_TOLERANCE_DOLLARS,
+) -> list[dict]:
+    """Compare source live_positions P&L against actual mirror NT executions.
+
+    ``source_positions`` rows must include source/mirror account names plus the
+    source live_position window. ``mirror_fills`` are raw nt_executions rows with
+    ``classification='mirror'``. No DB writes; this is pure audit logic.
+    """
+    by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+    for idx, fill in enumerate(mirror_fills or []):
+        if str(fill.get("classification") or "mirror").lower() != "mirror":
+            continue
+        account = fill.get("account")
+        root = _copy_trade_instrument_root(fill.get("instrument"))
+        if account and root:
+            by_account_root[(account, root)].append((idx, fill))
+
+    grouped: dict[tuple[int, str], dict] = {}
+    used_fill_indices_by_leg: dict[tuple[int, str, str], set[int]] = defaultdict(set)
+    for pos in source_positions or []:
+        closed_at = pos.get("closed_at")
+        opened_at = pos.get("opened_at")
+        if opened_at is None or closed_at is None:
+            continue
+
+        sid = int(pos["live_strategy_id"])
+        mirror_account = pos.get("mirror_account")
+        source_account = pos.get("source_account")
+        root = _copy_trade_instrument_root(
+            pos.get("contract_symbol") or pos.get("instrument") or pos.get("instrument_id")
+        )
+        if not mirror_account or not root:
+            continue
+
+        opened = _ts_naive(opened_at)
+        closed = _ts_naive(closed_at)
+        lo = opened - pd.Timedelta(seconds=window_padding_secs)
+        hi = closed + pd.Timedelta(seconds=window_padding_secs)
+        all_fills = by_account_root.get((mirror_account, root), [])
+        used_key = (sid, mirror_account, root)
+        used_indices = used_fill_indices_by_leg[used_key]
+        expected_entry_side = "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
+        expected_exit_side = "Short" if expected_entry_side == "Long" else "Long"
+        needed_qty = abs(float(pos.get("quantity") or 0)) or 1.0
+
+        def _select_leg_fills(center, expected_side: str) -> list[tuple[int, dict]]:
+            center_ts = _ts_naive(center)
+            candidates = []
+            for fill_idx, fill in all_fills:
+                if fill_idx in used_indices:
+                    continue
+                if str(fill.get("side") or "").strip().lower() != expected_side.lower():
+                    continue
+                fill_ts = _ts_naive(fill.get("nt_time"))
+                delta = abs((fill_ts - center_ts).total_seconds())
+                if delta <= window_padding_secs:
+                    candidates.append((delta, fill_idx, fill))
+            selected = []
+            qty_seen = 0.0
+            for _, fill_idx, fill in sorted(candidates, key=lambda x: x[0]):
+                selected.append((fill_idx, fill))
+                try:
+                    qty_seen += abs(float(fill.get("quantity") or 0))
+                except (TypeError, ValueError):
+                    pass
+                if qty_seen >= needed_qty:
+                    break
+            return selected
+
+        selected_entry = _select_leg_fills(opened, expected_entry_side)
+        selected_exit = _select_leg_fills(closed, expected_exit_side)
+        selected_pairs = sorted(
+            {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
+            key=lambda item: _ts_naive(item[1].get("nt_time")),
+        )
+        fills = [fill for _, fill in selected_pairs]
+        for fill_idx, _ in selected_pairs:
+            used_indices.add(fill_idx)
+        reconstructed = reconstruct_copy_trade_mirror_pnl(fills, root)
+        source_pnl = float(pos.get("realized_pnl") or 0.0)
+        mirror_pnl = float(reconstructed["pnl"])
+        diff = source_pnl - mirror_pnl
+        sign_mismatch = (
+            abs(source_pnl) > pnl_tolerance
+            and abs(mirror_pnl) > pnl_tolerance
+            and ((source_pnl > 0) != (mirror_pnl > 0))
+        )
+        entry_suspect = bool(pos.get("entry_suspect"))
+        missing_or_bad_fills = len(fills) < 2 or bool(reconstructed["warnings"])
+        diverged = abs(diff) > pnl_tolerance or sign_mismatch or entry_suspect or missing_or_bad_fills
+
+        group_key = (sid, mirror_account)
+        group = grouped.setdefault(group_key, {
+            "kind": "F_COPY_TRADE_PNL_DIVERGENCE",
+            "live_strategy_id": sid,
+            "source_account": source_account,
+            "mirror_account": mirror_account,
+            "instrument": root,
+            "source_pnl": 0.0,
+            "mirror_pnl": 0.0,
+            "diff": 0.0,
+            "entry_suspect_count": 0,
+            "positions": [],
+            "_has_divergence": False,
+        })
+        group["source_pnl"] += source_pnl
+        group["mirror_pnl"] += mirror_pnl
+        group["entry_suspect_count"] += 1 if entry_suspect else 0
+        group["_has_divergence"] = group["_has_divergence"] or diverged
+        group["positions"].append({
+            "position_id": pos.get("position_id"),
+            "source_pnl": source_pnl,
+            "mirror_pnl": mirror_pnl,
+            "diff": diff,
+            "entry_suspect": entry_suspect,
+            "opened_at": opened_at,
+            "closed_at": closed_at,
+            "fills": fills,
+            "roundtrips": reconstructed["roundtrips"],
+            "warnings": reconstructed["warnings"],
+            "diverged": diverged,
+        })
+
+    findings = []
+    for group in grouped.values():
+        group["diff"] = group["source_pnl"] - group["mirror_pnl"]
+        total_sign_mismatch = (
+            abs(group["source_pnl"]) > pnl_tolerance
+            and abs(group["mirror_pnl"]) > pnl_tolerance
+            and ((group["source_pnl"] > 0) != (group["mirror_pnl"] > 0))
+        )
+        if group.pop("_has_divergence") or abs(group["diff"]) > pnl_tolerance or total_sign_mismatch:
+            findings.append(group)
+    return findings
+
+
+def load_copy_trade_parity_findings(db, target_date: date) -> list[dict]:
+    """Read source live_positions + mirror nt_executions and compute parity findings."""
+    mt_start = MT.localize(datetime.combine(target_date, dtime.min))
+    mt_end = MT.localize(datetime.combine(target_date + timedelta(days=1), dtime.min))
+    start_dt = mt_start.astimezone(pytz.utc).replace(tzinfo=None)
+    end_dt = mt_end.astimezone(pytz.utc).replace(tzinfo=None)
+
+    source_rows = db.execute(text("""
+        SELECT DISTINCT
+               ls.id AS live_strategy_id,
+               COALESCE(sa.broker_account_name, sa.name) AS source_account,
+               pfa.account_name AS mirror_account,
+               w.instrument_id,
+               lp.id AS position_id,
+               lp.contract_symbol,
+               lp.quantity,
+               lp.avg_entry_price,
+               lp.opened_at,
+               lp.closed_at,
+               lp.realized_pnl,
+               COALESCE(lp.entry_suspect, FALSE) AS entry_suspect
+        FROM live_strategies ls
+        JOIN winners w ON w.id = ls.winner_id
+        JOIN sim_accounts sa ON sa.id = ls.sim_account_id
+        JOIN prop_farm_accounts pfa
+          ON pfa.sim_account_id = ls.sim_account_id
+        JOIN live_positions lp ON lp.live_strategy_id = ls.id
+        WHERE lp.opened_at >= :start
+          AND lp.opened_at < :end_dt
+          AND lp.closed_at IS NOT NULL
+          AND pfa.account_name IS NOT NULL
+          AND pfa.status IN (
+                'eval', 'eval_passed', 'pa_pending',
+                'pa_active', 'funded', 'payout_received'
+              )
+        ORDER BY ls.id, pfa.account_name, lp.opened_at
+    """), {"start": start_dt, "end_dt": end_dt}).fetchall()
+
+    source_positions = [
+        {
+            "live_strategy_id": int(r[0]),
+            "source_account": r[1],
+            "mirror_account": r[2],
+            "instrument_id": r[3],
+            "position_id": int(r[4]),
+            "contract_symbol": r[5],
+            "quantity": r[6],
+            "avg_entry_price": r[7],
+            "opened_at": r[8],
+            "closed_at": r[9],
+            "realized_pnl": r[10],
+            "entry_suspect": bool(r[11]),
+        }
+        for r in source_rows
+    ]
+    if not source_positions:
+        return []
+
+    accounts = sorted({p["mirror_account"] for p in source_positions if p.get("mirror_account")})
+    if not accounts:
+        return []
+
+    fill_start = start_dt - timedelta(seconds=COPY_TRADE_WINDOW_PADDING_SECS)
+    fill_end = end_dt + timedelta(seconds=COPY_TRADE_WINDOW_PADDING_SECS)
+    fill_stmt = text("""
+        SELECT account, instrument, side, quantity, price, nt_time, classification, matched_position_id
+        FROM nt_executions
+        WHERE classification = 'mirror'
+          AND account IN :accounts
+          AND nt_time >= :start
+          AND nt_time < :end_dt
+        ORDER BY account, instrument, nt_time
+    """).bindparams(bindparam("accounts", expanding=True))
+    fill_rows = db.execute(fill_stmt, {
+        "accounts": accounts,
+        "start": fill_start,
+        "end_dt": fill_end,
+    }).fetchall()
+    mirror_fills = [
+        {
+            "account": r[0],
+            "instrument": r[1],
+            "side": r[2],
+            "quantity": r[3],
+            "price": r[4],
+            "nt_time": r[5],
+            "classification": r[6],
+            "matched_position_id": r[7],
+        }
+        for r in fill_rows
+    ]
+    return build_copy_trade_parity_findings(source_positions, mirror_fills)
+
+
+def print_copy_trade_parity(findings: list[dict]) -> None:
+    print("\nCOPY-TRADE PARITY — source sim vs prop-farm mirror executions")
+    if not findings:
+        print("  ✓ No source-vs-mirror P&L divergence detected")
+        return
+
+    print(f"  ⚠ {len(findings)} copy-trade parity failure(s)")
+    for f in findings:
+        print(
+            f"  [F_COPY_TRADE_PNL_DIVERGENCE] sid={f['live_strategy_id']} "
+            f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
+            f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
+            f"mirror_pnl=${f['mirror_pnl']:,.2f} diff=${f['diff']:,.2f} "
+            f"entry_suspect={f.get('entry_suspect_count', 0)}"
+        )
+        for p in f.get("positions", [])[:8]:
+            fills_desc = ", ".join(
+                f"{fill.get('side')} {float(fill.get('price')):.3f} @{fill.get('nt_time')}"
+                for fill in p.get("fills", [])[:4]
+            ) or "no mirror fills"
+            warn = f" warnings={'; '.join(p['warnings'])}" if p.get("warnings") else ""
+            print(
+                f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
+                f"mirror=${p['mirror_pnl']:,.2f} suspect={str(p.get('entry_suspect')).lower()} "
+                f"fills=[{fills_desc}]{warn}"
+            )
+
+
 # =============================================================================
 # Issue #312 — Signal-Emission Parity
 # =============================================================================
@@ -3692,6 +4073,12 @@ def main() -> int:
             "entry_suspect": bool(p[7]),
         })
 
+    db_copy = SyncSessionLocal()
+    try:
+        copy_trade_findings = load_copy_trade_parity_findings(db_copy, target_date)
+    finally:
+        db_copy.close()
+
     # Build rejection map
     rej_map = defaultdict(list)
     for o in orders:
@@ -3732,6 +4119,7 @@ def main() -> int:
     print(f"  Late fills (ct_late_fill_detected):    {clf}")
     print(f"  Orphan quarantines:                    {oq}")
     print(f"  Orphan auto-cleared (sweep recovered): {oac}")
+    print_copy_trade_parity(copy_trade_findings)
 
     if log_info.get("emergency_disabled_strategy_ids"):
         ids = sorted(log_info["emergency_disabled_strategy_ids"])
@@ -3863,6 +4251,29 @@ def main() -> int:
             "live_trades": live_trades,
         })
 
+    sid_to_strat_for_copy = {int(s[0]): s for s in strats}
+    for f in copy_trade_findings:
+        sid = int(f["live_strategy_id"])
+        s = sid_to_strat_for_copy.get(sid)
+        categories["F_COPY_TRADE_PNL_DIVERGENCE"].append({
+            "id": sid,
+            "type": s[1] if s is not None else "unknown",
+            "instr": s[2] if s is not None else f.get("instrument", "?"),
+            "account": f.get("source_account") or "?",
+            "bt_count": None,
+            "live_count": len(f.get("positions", [])),
+            "live_pnl": float(f.get("source_pnl") or 0.0),
+            "rejections": 0,
+            "explanation": (
+                f"copy-trade parity failure: source {f.get('source_account') or '?'} "
+                f"${f['source_pnl']:,.2f} vs mirror {f.get('mirror_account') or '?'} "
+                f"${f['mirror_pnl']:,.2f} (diff ${f['diff']:,.2f}, "
+                f"entry_suspect={f.get('entry_suspect_count', 0)})"
+            ),
+            "bt_entries": None,
+            "live_trades": pos_map.get(sid, []),
+        })
+
     # Issue #312 — Signal-Emission Parity. Compute BEFORE the summary
     # so Category I can appear alongside A-H in the all_cats roster, and
     # so the JSONL sidecar lands even when the rest of the audit later
@@ -3989,6 +4400,7 @@ def main() -> int:
     # Summary
     all_cats = [
         "A_MATCH", "B_DATA_SOURCE", "B_DATA_SOURCE_DRIFT", "C_FLAT_GATE", "D_RISK_GATE", "E_DEDUP",
+        "F_COPY_TRADE_PNL_DIVERGENCE",
         "F_BUG_PHANTOM_TRADES", "F_BUG_DIRECTION_MISMATCH", "F_BUG_EXTRA_TRADES",
         "G_DATA_QUALITY", "G_DATA_QUALITY_DEGRADED", "H_PARAMETER_RACE",
         "I_SUPPRESSION_DIVERGENCE",
@@ -4153,6 +4565,12 @@ def main() -> int:
 
     if bug_cats:
         recs.append("SYSTEM: Investigate Category F bugs in executor code — see detail above")
+    if copy_trade_findings:
+        recs.append(
+            f"EXECUTION-FIDELITY: {len(copy_trade_findings)} source-vs-mirror copy-trade "
+            f"P&L parity failure(s) — reconstruct mirror P&L from nt_executions.classification='mirror' "
+            f"and investigate CrossTrade copy/fill divergence before trusting prop-seat P&L."
+        )
     for item in categories.get("F_BUG_EXTRA_TRADES", []):
         recs.append(f"SYSTEM: Strategy {item['id']} signal-bar dedup may have failed — check logs for signal_bar_dedup_skip events")
     for item in categories.get("F_BUG_PHANTOM_TRADES", []):
