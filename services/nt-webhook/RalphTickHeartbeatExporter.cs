@@ -67,8 +67,8 @@ namespace NinjaTrader.NinjaScript.AddOns
         private const string ADDON_VERSION = "v2026-07-04-issue571-tickheartbeat";
         // TODO: replace with value of RALPH_NT_WEBHOOK_TOKEN from ralph-live .env
         private const string AUTH_TOKEN       = "REPLACE_WITH_RALPH_NT_WEBHOOK_TOKEN";
-        private const string HEARTBEAT_PRIMARY  = "http://dora:8900/tick_heartbeat";
-        private const string HEARTBEAT_FALLBACK = "http://100.82.174.29:8900/tick_heartbeat";
+        private const string HEARTBEAT_PRIMARY  = "http://ralph-live:8900/tick_heartbeat";
+        private const string HEARTBEAT_FALLBACK = "http://100.92.182.40:8900/tick_heartbeat";
         // ───────────────────────────────────────────────────────────────────────
 
         // Heartbeat push cadence — POST every tracked instrument's latest tick time.
