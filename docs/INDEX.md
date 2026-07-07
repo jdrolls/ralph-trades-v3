@@ -63,6 +63,8 @@ V4.1 replaces Tradovate with CrossTrade for multi-account order execution via cl
 
 **Key files:** `engine/src/crosstrade/` (auth, client, trading), `engine/src/live/executor.py`
 
+**Safety doctrine:** [#860 retry-amplification cross-check](forward-testing/860-retry-amplification-cross-check.md) — named failure class + propose/validate/approve/enforce map for the live executor path.
+
 ---
 
 ## V4.0 Features (Live Trading + Performance Monitoring)
