@@ -1192,10 +1192,12 @@ class StrategyExecutor:
         # Dedup: don't send a reconcile-mismatch Telegram more than once per 5 min per strategy
         self._last_mismatch_alert_sent: dict[int, float] = {}
 
-        # #571 Ask #2: roots whose NT tick clock is currently suspected FROZEN
-        # (observe-only). Populated by _check_stale_ticks each recovery cycle;
-        # reserved for a FUTURE entry-gate consumer (default-OFF, not wired here).
+        # #571 Ask #2 / #904: NT tick clocks currently suspected FROZEN.
+        # Populated by _check_stale_ticks each recovery cycle. Roots are kept for
+        # operator-readable alarms; contracts are the entry-gate authority so a
+        # fresh back month cannot mask a stale traded/front contract on roll day.
         self._stale_tick_suspect_roots: set[str] = set()
+        self._stale_tick_suspect_contracts: set[str] = set()
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -2361,6 +2363,61 @@ class StrategyExecutor:
         "1m": "1min", "2m": "2min", "5m": "5min",
         "10m": "10min", "15m": "15min", "30m": "30min", "60m": "60min",
     }
+
+    def _nt_contract_key_for_strategy(self, strategy: "LiveStrategy") -> str:
+        """Resolve the actual NT traded contract for stale-tick gating (#904)."""
+        effective_instrument = strategy.live_instrument_id or strategy.instrument_id
+        base = (effective_instrument or "").replace(".v.0", "")
+        if not base:
+            return ""
+        try:
+            from src.crosstrade.trading import _get_front_month_mmyy
+            from src.live.stale_tick_detector import canonical_nt_contract
+            return canonical_nt_contract(f"{base} {_get_front_month_mmyy(base)}")
+        except Exception as exc:  # noqa: BLE001 — fail-open, but loudly
+            log.warning(
+                "stale_tick_contract_resolve_failed: strategy_id=%d instrument=%s err=%s — entry gate skipped",
+                strategy.id, effective_instrument, exc,
+            )
+            return ""
+
+    def _stale_tick_entry_block(self, strategy: "LiveStrategy") -> Optional[str]:
+        """Default-OFF #904 pre-entry gate for proven stale NT tick clocks.
+
+        Missing heartbeat / unresolved contract remains UNKNOWN and does not gate.
+        When a contract can be resolved, block only that exact currently-suspect
+        NT contract; do not root-gate on roll days where another contract of the
+        same root is live.
+        """
+        try:
+            from src.config import get_settings
+            enabled = bool(getattr(get_settings(), "ralph_stale_tick_entry_gate_enabled", False))
+        except Exception as exc:  # noqa: BLE001 — config read failure must not phantom-disable
+            log.warning(
+                "stale_tick_entry_gate_config_failed: strategy_id=%d err=%s — entry gate skipped",
+                strategy.id, exc,
+            )
+            return None
+        if not enabled:
+            return None
+
+        contract = self._nt_contract_key_for_strategy(strategy)
+        if contract:
+            if contract not in self._stale_tick_suspect_contracts:
+                return None
+            log.warning(
+                "stale_tick_entry_gate_block: strategy_id=%d instrument=%s nt_contract=%s — stale_tick_suspect active",
+                strategy.id,
+                strategy.live_instrument_id or strategy.instrument_id,
+                contract,
+            )
+            return "stale_tick_suspect"
+
+        # Contract resolution failed or produced no key. UNKNOWN must not gate:
+        # no root fallback, because a root-only block can phantom-disable the
+        # traded contract on roll days when another contract of the same root is
+        # the actual suspect.
+        return None
 
     def _live_only_entry_block(
         self,
@@ -5612,9 +5669,14 @@ class StrategyExecutor:
         #    Only instruments with a ready feed contribute — an un-ready seat has no
         #    reference to attribute NT staleness against.
         ibkr_last_bar_utc: dict[str, Optional[datetime]] = {}
+        instrument_nt_contracts: dict[str, str] = {}
         for s in self.strategies:
             inst = s.instrument_id
-            if inst in ibkr_last_bar_utc:
+            contract_key = self._nt_contract_key_for_strategy(s)
+            detector_key = f"{inst}|{contract_key}" if contract_key else inst
+            if contract_key:
+                instrument_nt_contracts[detector_key] = contract_key
+            if detector_key in ibkr_last_bar_utc:
                 continue
             ts: Optional[datetime] = None
             try:
@@ -5632,7 +5694,7 @@ class StrategyExecutor:
             except Exception as e:
                 log.debug("stale_tick_ibkr_bar_probe_failed: instrument=%s err=%s", inst, str(e))
                 ts = None
-            ibkr_last_bar_utc[inst] = ts
+            ibkr_last_bar_utc[detector_key] = ts
 
         if not ibkr_last_bar_utc:
             return
@@ -5670,23 +5732,29 @@ class StrategyExecutor:
             nt_last_tick_utc=nt_last_tick_utc,
             nt_stale_threshold_s=nt_threshold,
             ibkr_fresh_max_age_s=ibkr_fresh_max,
+            instrument_nt_contracts=instrument_nt_contracts,
         )
         if not findings:
             # Clear any prior suspect set — the feed recovered.
             self._stale_tick_suspect_roots = set()
+            self._stale_tick_suspect_contracts = set()
             return
 
-        # Expose the suspect roots for a FUTURE entry-gate consumer (default-OFF,
-        # not wired to the entry path in this PR — the deferred #571 follow-up).
+        # Expose suspect roots/contracts for the default-OFF #904 entry gate.
+        # Contracts are authoritative when available; roots stay useful in logs.
         self._stale_tick_suspect_roots = {f.root for f in findings}
+        self._stale_tick_suspect_contracts = {
+            f.nt_contract for f in findings if f.nt_contract
+        }
 
         from src.live._alert_dedup import should_fire
 
         for f in findings:
             log.warning(
-                "stale_tick_suspect: root=%s instrument=%s nt_last_tick_age=%.0fs "
+                "stale_tick_suspect: root=%s instrument=%s nt_contract=%s nt_last_tick_age=%.0fs "
                 "ibkr_bar_age=%.0fs threshold=%.0fs",
-                f.root, f.instrument_id, f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
+                f.root, f.instrument_id, f.nt_contract or "unknown",
+                f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
             )
             try:
                 # Dedup per root so a persistent freeze pages once per window, not
@@ -11847,6 +11915,11 @@ class StrategyExecutor:
                     trade_signal = await self.generate_signal(strategy)
                     _dbg_signal_checked += 1
                     if trade_signal:
+                        _stale_tick_block = self._stale_tick_entry_block(strategy)
+                        if _stale_tick_block == "stale_tick_suspect":
+                            _dbg_risk_blocked += 1
+                            _dbg_risk_reasons[strategy.id] = "stale_tick_suspect"
+                            continue
                         _dbg_signal_found += 1
                         # #407: defer dispatch — collect now, fire together below.
                         to_dispatch.append((strategy, trade_signal))

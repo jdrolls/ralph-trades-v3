@@ -43,6 +43,8 @@ def _make_executor(strategies, md_bars):
     ex = object.__new__(StrategyExecutor)
     ex.strategies = strategies
     ex._stale_tick_suspect_roots = set()
+    ex._stale_tick_suspect_contracts = set()
+    ex._nt_contract_key_for_strategy = lambda s: f"{s.instrument_id.replace('.v.0', '')} 06-26"
     md = mock.MagicMock()
     md.is_ready.return_value = True
     # md_bars maps instrument_id -> last IBKR bar UTC datetime; return the real
@@ -93,8 +95,10 @@ def test_stale_nt_fires_once_and_awaits_dedup():
     assert notify.await_count == 1
     assert sf.await_count == 1                     # proves the await (async should_fire)
     assert ex._stale_tick_suspect_roots == {"GC"}
+    assert ex._stale_tick_suspect_contracts == {"GC 06-26"}
     (finding, _thresh) = notify.await_args.args
     assert finding.root == "GC"
+    assert finding.nt_contract == "GC 06-26"
 
 
 def test_dedup_suppresses_second_fire():
@@ -149,3 +153,35 @@ def test_db_query_failure_is_failsafe_silent():
 
     notify, sf = _run(ex, rows=[], get_db=_boom)
     assert notify.await_count == 0  # no crash, no alarm
+
+
+def test_stale_tick_entry_gate_default_off_fail_open():
+    ex = object.__new__(StrategyExecutor)
+    ex._stale_tick_suspect_roots = {"GC"}
+    ex._stale_tick_suspect_contracts = {"GC 06-26"}
+    ex._nt_contract_key_for_strategy = lambda _s: "GC 06-26"
+    strategy = SimpleNamespace(id=1, instrument_id="GC.v.0", live_instrument_id=None)
+    with mock.patch("src.config.get_settings", return_value=SimpleNamespace()):
+        assert ex._stale_tick_entry_block(strategy) is None
+
+
+def test_stale_tick_entry_gate_blocks_exact_suspect_contract_only():
+    ex = object.__new__(StrategyExecutor)
+    ex._stale_tick_suspect_roots = {"SI"}
+    ex._stale_tick_suspect_contracts = {"SI 07-26"}
+    strategy = SimpleNamespace(id=1, instrument_id="SI.v.0", live_instrument_id=None)
+    with mock.patch("src.config.get_settings", return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True)):
+        ex._nt_contract_key_for_strategy = lambda _s: "SI 09-26"
+        assert ex._stale_tick_entry_block(strategy) is None
+        ex._nt_contract_key_for_strategy = lambda _s: "SI 07-26"
+        assert ex._stale_tick_entry_block(strategy) == "stale_tick_suspect"
+
+
+def test_stale_tick_entry_gate_unresolved_contract_is_unknown_not_root_blocked():
+    ex = object.__new__(StrategyExecutor)
+    ex._stale_tick_suspect_roots = {"SI"}
+    ex._stale_tick_suspect_contracts = set()
+    ex._nt_contract_key_for_strategy = lambda _s: ""
+    strategy = SimpleNamespace(id=1, instrument_id="SI.v.0", live_instrument_id=None)
+    with mock.patch("src.config.get_settings", return_value=SimpleNamespace(ralph_stale_tick_entry_gate_enabled=True)):
+        assert ex._stale_tick_entry_block(strategy) is None

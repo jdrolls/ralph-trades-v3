@@ -134,6 +134,10 @@ class Settings(BaseSettings):
         default=60.0,
         description="#571: the IBKR reference bar must be younger than this (seconds) to attribute an NT freeze — else IBKR may itself be quiet/halted and we cannot blame NT",
     )
+    ralph_stale_tick_entry_gate_enabled: bool = Field(
+        default=False,
+        description="#904: default-OFF entry gate; when true, skip new entries whose traded NT contract is currently stale_tick_suspect. Missing heartbeat remains UNKNOWN and never gates.",
+    )
 
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(
