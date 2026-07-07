@@ -67,10 +67,37 @@ case "$RESULT" in
   *) echo "log_audit_run: invalid result '$RESULT' (expected pass|fail|partial|no_trades|error)" >&2; exit 2 ;;
 esac
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "log_audit_run: jq required but not found in PATH" >&2
-  exit 3
-fi
+json_escape() {
+  local LC_ALL=C
+  local s="$1"
+  local out=""
+  local ch=""
+  local esc=""
+  local i=0
+
+  for (( i = 0; i < ${#s}; i++ )); do
+    ch="${s:i:1}"
+    case "$ch" in
+      $'\\') out+="\\\\" ;;
+      $'"')  out+="\\\"" ;;
+      $'\b') out+="\\b" ;;
+      $'\f') out+="\\f" ;;
+      $'\n') out+="\\n" ;;
+      $'\r') out+="\\r" ;;
+      $'\t') out+="\\t" ;;
+      *)
+        if [[ "$ch" < $' ' ]]; then
+          printf -v esc '\\u%04x' "'$ch"
+          out+="$esc"
+        else
+          out+="$ch"
+        fi
+        ;;
+    esac
+  done
+
+  printf '%s' "$out"
+}
 
 LOG_FILE="${RALPH_AUDIT_LOG:-$HOME/live/ralph-trades-v3/logs/audit-runs.jsonl}"
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -79,31 +106,44 @@ COMPLETED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 [ -z "$STARTED_AT" ] && STARTED_AT="$COMPLETED_AT"
 HOST="$(hostname -s 2>/dev/null || hostname)"
 
-LINE="$(jq -nc \
-  --arg started_at   "$STARTED_AT" \
-  --arg completed_at "$COMPLETED_AT" \
-  --arg check_type   "$CHECK_TYPE" \
-  --arg source       "$SOURCE" \
-  --arg result       "$RESULT" \
-  --arg summary      "$SUMMARY" \
-  --arg issues       "$ISSUES" \
-  --arg error        "$ERROR_MSG" \
-  --arg host         "$HOST" \
-  '{
-    started_at:    $started_at,
-    completed_at:  $completed_at,
-    check_type:    $check_type,
-    source:        $source,
-    result:        $result,
-    summary:       $summary,
-    github_issues: $issues,
-    error:         $error,
-    host:          $host
-  }')"
+if command -v jq >/dev/null 2>&1; then
+  LINE="$(jq -nc \
+    --arg started_at   "$STARTED_AT" \
+    --arg completed_at "$COMPLETED_AT" \
+    --arg check_type   "$CHECK_TYPE" \
+    --arg source       "$SOURCE" \
+    --arg result       "$RESULT" \
+    --arg summary      "$SUMMARY" \
+    --arg issues       "$ISSUES" \
+    --arg error        "$ERROR_MSG" \
+    --arg host         "$HOST" \
+    '{
+      started_at:    $started_at,
+      completed_at:  $completed_at,
+      check_type:    $check_type,
+      source:        $source,
+      result:        $result,
+      summary:       $summary,
+      github_issues: $issues,
+      error:         $error,
+      host:          $host
+    }')"
+else
+  LINE="$(printf '{"started_at":"%s","completed_at":"%s","check_type":"%s","source":"%s","result":"%s","summary":"%s","github_issues":"%s","error":"%s","host":"%s"}' \
+    "$(json_escape "$STARTED_AT")" \
+    "$(json_escape "$COMPLETED_AT")" \
+    "$(json_escape "$CHECK_TYPE")" \
+    "$(json_escape "$SOURCE")" \
+    "$(json_escape "$RESULT")" \
+    "$(json_escape "$SUMMARY")" \
+    "$(json_escape "$ISSUES")" \
+    "$(json_escape "$ERROR_MSG")" \
+    "$(json_escape "$HOST")")"
+fi
 
-# Sanity check before append — if jq emitted nothing, fail loudly rather than corrupt the log.
+# Sanity check before append — if JSON generation emitted nothing, fail loudly rather than corrupt the log.
 if [ -z "$LINE" ]; then
-  echo "log_audit_run: jq produced empty output — refusing to append" >&2
+  echo "log_audit_run: JSON generation produced empty output — refusing to append" >&2
   exit 4
 fi
 
