@@ -2,22 +2,22 @@
 
 Conventions for working in this repo, especially when multiple agents are operating in parallel.
 
-> **Updated:** 2026-06-04
+> **Updated:** 2026-07-07
 
 ---
 
 ## git is the single deploy plane — keep the primary clean, work in worktrees
 
-**git is the only way code reaches dora (issue #743).** dora pulls production code from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) and **Syncthing is not in the ralph code path.** The canonical deploy is:
+**git is the only way code reaches the VPS boxes (issues #743, #863).** ralph-live and ralph-discovery each pull production code directly from `git@github.com:jdrolls/ralph-trades-v3.git` (SSH) and **Syncthing is not in the ralph code path.** ralph-discovery does **not** receive code through dora-legacy, ralph-live, rsync, or any relay; its checkout has its own GitHub deploy key and fetches `origin/main` itself. The canonical deploy is:
 
-> **merge to `main` → `git pull --ff-only origin main` on dora → restart the affected services.**
+> **merge to `main` → `git pull --ff-only origin main` on each affected VPS → restart the affected services.**
 
 The primary `~/live/ralph-trades-v3` checkout is therefore the deploy *source* and the parity baseline — not a workbench. Treat it as a pinned hub:
 
 - **Keep it clean and on `origin/main`.** The primary should sit on a clean `main` at `origin/main` with zero tracked-dirty files. All work happens in **worktrees off `origin/main`** — which `/FixIssue` already does (`git worktree add … origin/main -b <type>/<N>-<desc>`). Never branch, edit, or commit in the primary checkout itself; an uncommitted edit in the primary does **not** deploy (Syncthing no longer carries it), it just makes the primary drift off its baseline. If a change isn't committed and merged, it isn't deployed.
-- **Host-local files stay host-local.** `engine/data/` (self-generated parquets), `engine/state/*.json` (runtime), `.env`, and build artifacts are gitignored/untracked and never propagated — so `git pull` on dora stays perfectly clean.
+- **Host-local files stay host-local.** `engine/data/` (self-generated parquets), `engine/state/*.json` (runtime), `.env`, and build artifacts are gitignored/untracked and never propagated — so `git pull` on each VPS stays perfectly clean.
 
-**Why keep it clean (enforced, not advisory):** the continuous deploy-parity check (`scripts/check-deploy-parity.sh`, run every 30 min via `check-deploy-parity-cron.sh`) asserts **git state** on both hosts — Mac primary and dora must each be 0 tracked-dirty AND `HEAD == origin/main` — and Telegram-alerts on drift (#464). With dora on real git, this git-state check is the **authoritative** parity signal: a matching HEAD on a clean tree guarantees matching content. Don't route around it; if it fires, the primary or dora has un-gitted state that needs salvaging to a branch + PR.
+**Why keep it clean (enforced, not advisory):** the deploy-parity check (`scripts/check-deploy-parity.sh`) asserts **git state** on the Mac primary plus ralph-live and ralph-discovery — each must be 0 tracked-dirty AND `HEAD == origin/main` — and Telegram-alerts on drift (#464). With both VPS boxes on direct GitHub pulls, this git-state check is the **authoritative** parity signal: a matching HEAD on a clean tree guarantees matching content. Don't route around it; if it fires, the named host has un-gitted state or missed a pull that needs correcting through git.
 
 > **History:** before #743, dora's working tree was Syncthing-mirrored, so an uncommitted edit WAS a silent, un-gitted production change — that is how `backtest-faithful` mode ran untracked on dora for days (2026-06-03, #463) and how the primary drifted 27 commits behind with ~39 uncommitted files (2026-06-04, #443). #743 removed Syncthing from the code path, closing that bypass class.
 
@@ -27,13 +27,14 @@ The primary `~/live/ralph-trades-v3` checkout is therefore the deploy *source* a
 
 Both VPS boxes reach `origin` over SSH using a **read-only, repo-scoped GitHub deploy key** — **not** the broad personal `jdrolls` key. A deploy key can only read/write the one repo it is attached to (and here write is disabled), so a compromise of either host collapses to "read `ralph-trades-v3`" instead of "write to every repo the `jdrolls` account can touch." This is the least-privilege posture for a real-money host that only needs to `git pull` one repo.
 
-**Current state (verified 2026-07-03):**
+**Current state (verified 2026-07-07):**
 
 | Host | Key file | GitHub deploy key | Access |
 |------|----------|-------------------|--------|
 | ralph-live (dora) | `~/.ssh/id_ed25519` (comment `ralph-live`) | `ralph-live (deploy plane #743)` | read-only |
 | ralph-discovery | `~/.ssh/id_ed25519` (comment `ralph-discovery`) | `ralph-discovery (deploy plane #743)` | read-only |
 
+- ralph-discovery is a first-class deploy target, not a downstream mirror: `origin` is `git@github.com:jdrolls/ralph-trades-v3.git`, `git fetch origin main` resolves GitHub `origin/main` directly, and deploy waits only on the normal remote `main` ref being advanced.
 - Each host carries **only** its deploy keypair as `~/.ssh/id_ed25519[.pub]` — the broad personal `jdrolls` key was **removed**, and no `ssh-agent` runs. So there is nothing for git to fall back to: the deploy key is the only identity available, which is a stronger guarantee than merely pinning it.
 - `~/.ssh/config` additionally pins `github.com` to that key with `IdentitiesOnly yes`, so even if a personal key is ever dropped into `~/.ssh/` later, git will still only offer the deploy key:
 

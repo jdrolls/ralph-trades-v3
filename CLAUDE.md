@@ -195,7 +195,7 @@ Ralph is real-money trading code. Open PRs get a layered pre-merge review, then 
 
 ## Deployment
 
-**Deploy = git-only (issue #743).** Code reaches the VPS boxes (ralph-live, ralph-discovery) through a committed git ref, never rsync/Syncthing. Land your change through the normal worktree → PR → merge flow first, then:
+**Deploy = git-only (issues #743, #863).** Code reaches the VPS boxes (ralph-live, ralph-discovery) through a committed git ref, never rsync/Syncthing and never a dora-legacy relay. ralph-discovery pulls **directly** from GitHub over SSH using its own read-only repo deploy key; its `origin` is `git@github.com:jdrolls/ralph-trades-v3.git`. Land your change through the normal worktree → PR → merge flow first, then:
 
 ```bash
 # 1. Pull the merged main on each affected box (SSH remote git@github.com:jdrolls/ralph-trades-v3.git)

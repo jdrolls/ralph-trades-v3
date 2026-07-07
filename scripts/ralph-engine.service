@@ -5,7 +5,7 @@ Wants=postgresql.service
 
 [Service]
 Type=simple
-WorkingDirectory=/home/administrator/live/ralph-trades-v3/engine
+WorkingDirectory=/root/live/ralph-trades-v3/engine
 Environment=POSTGRES_PASSWORD=ralph
 Environment=POSTGRES_HOST=localhost
 Environment=POSTGRES_USER=ralph
@@ -16,8 +16,11 @@ Environment=POSTGRES_DB=ralph
 # wrapper's own cmdline contained "src.coordinator", so `pkill -f` matched its
 # own parent and crash-looped. The script is invoked by path, so the pattern
 # never appears in the shell's argv.
-ExecStartPre=/home/administrator/live/ralph-trades-v3/scripts/cleanup-stray-coordinators.sh
-ExecStart=/home/administrator/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 12
+# 2026-07-07 (#863): ralph-discovery runs the user service as root, so the
+# tracked unit must match the live /root checkout instead of dora-legacy's
+# retired /home/administrator path.
+ExecStartPre=/root/live/ralph-trades-v3/scripts/cleanup-stray-coordinators.sh
+ExecStart=/root/live/ralph-trades-v3/engine/.venv/bin/python -m src.coordinator --workers 12
 
 # Restart policy - auto-restart on crash
 Restart=always
@@ -36,4 +39,4 @@ Nice=5
 MemoryMax=28G
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target
