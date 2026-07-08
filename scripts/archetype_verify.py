@@ -7,6 +7,10 @@ strategy state is changed, and nothing reads this script's shadow output. The
 producer reuses persisted per-seat execution-fidelity evidence from
 live_strategies, performs no backtest re-run, and writes ONLY
 archetype_shadow_verdicts.
+
+derive_archetype_key stays narrow because refresh_bench.ts coverage-quorum
+enrollment and pool_archetype_evidence already depend on that deployed key.
+derive_planning_key is additive for bench-roster reports only.
 """
 
 import argparse
@@ -168,6 +172,86 @@ def derive_archetype_key(instrument_id, contract_size, strategy_type, slippage_t
         )
     except Exception:
         return "UNKNOWN|standard|type:unknown|unknown"
+
+
+def timeframe_class(base_timeframe) -> str:
+    """Bucket a base_timeframe string into a coarse class for bench-roster planning.
+
+    Defensive: any unparseable/None input returns 'unknown'. Examples: '1m'/'2m'/'3m' -> 'scalp',
+    '5m'/'10m'/'15m' -> 'intraday_fast', '30m'/'1h'/'2h' -> 'intraday_slow', '4h'/'1d'/daily+ -> 'swing'.
+    """
+    try:
+        raw = str(base_timeframe if base_timeframe is not None else "").strip().lower()
+        if not raw:
+            return "unknown"
+        i = 0
+        while i < len(raw) and raw[i].isdigit():
+            i += 1
+        if i == 0:
+            return "unknown"
+        value = int(raw[:i])
+        unit = raw[i:].strip()
+        if value <= 0:
+            return "unknown"
+        if unit in {"m", "min", "mins", "minute", "minutes"}:
+            minutes = value
+        elif unit in {"h", "hr", "hrs", "hour", "hours"}:
+            minutes = value * 60
+        elif unit in {"d", "day", "days"}:
+            minutes = value * 1440
+        else:
+            return "unknown"
+        if minutes <= 3:
+            return "scalp"
+        elif minutes <= 15:
+            return "intraday_fast"
+        elif minutes <= 120:
+            return "intraday_slow"
+        else:
+            return "swing"
+    except Exception:
+        return "unknown"
+
+
+def session_window_class(best_session) -> str:
+    """Normalize winners.best_session into a planning-key class.
+
+    Returns uppercased best_session when it is a known SESSION_GRID_TIMES key (RTH, NY_EXT,
+    LONDON, OVERLAP, ASIA, GLOBEX), 'unscored' when None/empty, and 'other' for any
+    unrecognized non-empty value (defensive — never raise on unexpected data).
+    """
+    try:
+        raw = str(best_session if best_session is not None else "").strip().upper()
+        if not raw:
+            return "unscored"
+        if raw in {"RTH", "NY_EXT", "LONDON", "OVERLAP", "ASIA", "GLOBEX"}:
+            return raw
+        return "other"
+    except Exception:
+        return "unscored"
+
+
+def derive_planning_key(instrument_id, contract_size, strategy_type, slippage_tier, sl_ticks, base_timeframe, best_session) -> str:
+    """Wide bench-roster planning key (issue #961).
+
+    Extends derive_archetype_key with timeframe + session considerations. Reuses
+    instrument_root/contract_scale/entry_mechanic_class/bracket_band for the first 4 segments
+    so results stay consistent with derive_archetype_key, then appends timeframe_class and
+    session_window_class. Format:
+    f"{instrument_root}|{contract_scale}|{entry_mechanic}|{bracket_band}|{timeframe_class}|{session_class}"
+    Must never raise — falls back to 'UNKNOWN|standard|type:unknown|unknown|unknown|unscored'.
+    """
+    try:
+        return (
+            f"{instrument_root(instrument_id)}|"
+            f"{contract_scale(contract_size)}|"
+            f"{entry_mechanic_class(strategy_type, slippage_tier)}|"
+            f"{bracket_band(sl_ticks)}|"
+            f"{timeframe_class(base_timeframe)}|"
+            f"{session_window_class(best_session)}"
+        )
+    except Exception:
+        return "UNKNOWN|standard|type:unknown|unknown|unknown|unscored"
 
 
 def pool_archetype_evidence(contributors) -> dict:

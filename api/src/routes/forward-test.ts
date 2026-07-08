@@ -28,7 +28,9 @@
  * Backwards-compat: existing /summary, /bench, /learnings consumers unchanged.
  * The new /bench/provisional endpoint is additive. The existing /bench endpoint
  * also accepts `?include_provisional=1` to attach a tier label to each row
- * without changing the existing row shape.
+ * without changing the existing row shape. /bench also now always attaches
+ * `verification_pin` (from forward_test_bench) and a computed `selection_reason`
+ * string explaining why each bench winner is currently selected (issue #961).
  */
 
 import { Hono } from 'hono';
@@ -36,6 +38,60 @@ import * as fs from 'fs';
 import { sql } from '../db';
 
 const router = new Hono();
+
+// ────────────────────────────────────────────────────────────────────────
+// computeSelectionReason — pure, single-row "why is this bench winner
+// selected" classifier (issue #961). Lighter-weight than the sibling Python
+// `scripts/bench_roster_report.py` classifier: this operates on one row at a
+// time using data already available on the /bench query, with no
+// cross-row/category context. Precedence: first matching branch wins.
+// ────────────────────────────────────────────────────────────────────────
+export interface BenchRowForReason {
+  status: string;
+  retire_reason: string | null;
+  verification_pin: boolean | null;
+  execution_status: string | null;
+  matched_trades: number | null;
+  t0_count: number | null;
+}
+
+export function computeSelectionReason(row: BenchRowForReason): string {
+  // 1. Terminal states first — retired/failed/re_evaluate always explain via
+  //    retire_reason regardless of any other field.
+  if (row.status === 'retired') {
+    return `Retired: ${row.retire_reason ?? 'reason not recorded'}`;
+  }
+  if (row.status === 'failed') {
+    return `Failed: ${row.retire_reason ?? 'reason not recorded'}`;
+  }
+  if (row.status === 're_evaluate') {
+    return `Re-evaluation: ${row.retire_reason ?? 'reason not recorded'}`;
+  }
+
+  // 2. Pinned verification cohort seats are protected from rotation
+  //    regardless of execution/trade state.
+  if (row.verification_pin === true) {
+    return 'Pinned verification cohort seat — protected from rotation';
+  }
+
+  // 3. Execution-verified — proven coverage for its category.
+  if (row.execution_status === 'execution_verified') {
+    return 'Execution-verified — retained as proven coverage for its category';
+  }
+
+  // 4. Known execution problems, still under investigation.
+  if (row.execution_status === 'exec_failed' || row.execution_status === 'quarantined') {
+    return `Execution issue detected (${row.execution_status}) — under investigation`;
+  }
+
+  // 5. No fills yet at all.
+  if ((row.matched_trades ?? 0) === 0) {
+    return 'Awaiting first fill evidence';
+  }
+
+  // 6. Default: has some fills, not yet verified/failed/pinned.
+  return 'Accumulating execution evidence toward verification';
+}
 
 // ────────────────────────────────────────────────────────────────────────
 // GET /api/forward-test/summary
@@ -111,23 +167,39 @@ router.get('/api/forward-test/bench', async (c) => {
         b.enrolled_at,
         b.retired_at,
         b.retire_reason,
+        b.verification_pin,
         ROUND(EXTRACT(EPOCH FROM (now() - b.enrolled_at)) / 86400.0)::int AS days_on_bench,
         w.name             AS winner_name,
         w.instrument_id,
         w.strategy_type_id,
-        sa.name            AS sim_account_name
+        sa.name            AS sim_account_name,
+        ls.execution_status,
+        ls.matched_trades,
+        ls.t0_count
       FROM forward_test_bench b
       JOIN winners w ON w.id = b.winner_id
       LEFT JOIN sim_accounts sa ON sa.id = b.sim_account_id
+      LEFT JOIN live_strategies ls
+        ON ls.winner_id = b.winner_id
+       AND ls.sim_account_id = b.sim_account_id
+       AND ls.role = 'bench'
       WHERE 1 = 1
       ${firmFilter}
       ${statusFilter}
       ORDER BY b.firm ASC, b.enrolled_at DESC
     `;
 
+    // selection_reason is attached unconditionally (issue #961) — every /bench
+    // consumer, tiered or not, gets an explanation of why the row is selected.
+    const rowsWithReason = (rows as any[]).map((r) => ({
+      ...r,
+      selection_reason: computeSelectionReason(r),
+    }));
+
     if (!includeProvisional) {
-      // Backwards-compat: no flag → exact unchanged row shape.
-      return c.json(rows);
+      // Backwards-compat: no flag → same row shape plus the new additive
+      // verification_pin / selection_reason fields (existing fields unchanged).
+      return c.json(rowsWithReason);
     }
 
     // include_provisional=1 → attach a tier label per row.
@@ -136,7 +208,7 @@ router.get('/api/forward-test/bench', async (c) => {
     //   provisional — status='testing' AND sim_trade_count > 0 (and not graduated)
     //   testing    — status='testing' but no trades yet
     //   retired/failed/re_evaluate — pass through status
-    const decorated = (rows as any[]).map((r) => {
+    const decorated = rowsWithReason.map((r) => {
       let tier: string;
       if (r.graduated_pa_at !== null || r.graduated_eval_at !== null) {
         tier = 'graduated';
