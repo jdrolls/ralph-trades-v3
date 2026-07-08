@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import traceback
 from collections import Counter, defaultdict
 from datetime import datetime
 
@@ -20,6 +21,10 @@ from datetime import datetime
 DEFAULT_MIN_MATCHED = 20
 DEFAULT_MIN_REGIMES = 2
 INVESTIGATE_STATUSES = {"exec_failed", "quarantined"}
+# execution_verify.py --historical-rescore is a heavy multi-worker scorer (see its own
+# --workers option); bound the subprocess so a stall here fails loud instead of hanging
+# this read-only report indefinitely.
+HISTORICAL_RESCORE_TIMEOUT_SECONDS = 1800
 
 
 def _row_get(row, key, default=None):
@@ -111,14 +116,26 @@ def _historical_temp_path():
 
 def read_historical_report(path):
     rows = []
+    total_lines = 0
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
+            total_lines += 1
             record = json.loads(line)
             if record.get("record_type") == "seat":
                 rows.append(record)
+    # Visibility guard: "summary"/"candidate"/"evidence_gap" records are expected and
+    # legitimately skipped (see _write_historical_report in execution_verify.py), but a
+    # non-empty file that yields ZERO seat rows means either the producer emitted nothing
+    # usable or its record_type tag drifted — either way this report's evidence-gap section
+    # would silently look "healthy" (no gaps found) for the wrong reason. Flag it loudly.
+    if total_lines > 0 and not rows:
+        print(
+            f"ALARM: bench_roster_report — {path} has {total_lines} line(s) but 0 "
+            "record_type=seat rows; historical evidence is effectively empty"
+        )
     return rows
 
 
@@ -256,6 +273,12 @@ def _investigate_reason(historical_row):
 
 
 def classify_bench_row(row, historical_row, category_winners, min_keep_per_category):
+    # _safe_bool(None) defaults to False for both verification_pin and has_open_position
+    # below — safe today because forward_test_bench.verification_pin is NOT NULL DEFAULT
+    # false and has_open_position is an EXISTS(...) subquery result (never NULL), so a
+    # missing/None value here means "not pinned" / "no open position", never "unknown".
+    # If either source ever becomes nullable-with-unknown-semantics, this default must be
+    # revisited — a silent False here would wrongly permit rotation.
     planning_key = row.get("planning_key")
     winner_id = _winner_key(row.get("winner_id"))
 
@@ -426,7 +449,7 @@ def _load_winner_context(db, winner_ids):
     rows = db.execute(
         text(
             "SELECT id, instrument_id, strategy_type_id, base_timeframe, parameters, best_session "
-            "FROM winners WHERE id = ANY(:ids)"
+            "FROM winners WHERE id = ANY(CAST(:ids AS uuid[]))"
         ),
         {"ids": ids},
     ).fetchall()
@@ -465,7 +488,17 @@ def _run_historical_rescore(report_path):
         "--historical-report-jsonl",
         report_path,
     ]
-    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            cmd, check=False, capture_output=True, text=True,
+            timeout=HISTORICAL_RESCORE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        print(
+            "ALARM: execution_verify historical rescore timed out after "
+            f"{HISTORICAL_RESCORE_TIMEOUT_SECONDS}s"
+        )
+        return None
     if result.stdout:
         print(result.stdout, end="")
     if result.stderr:
@@ -544,6 +577,20 @@ def run(args):
     finally:
         db.close()
 
+    # Visibility guard: a non-empty bench inventory where NOT ONE row matched a historical
+    # rescore row (even though historical rows exist for some other winner/role) usually means
+    # a join-key mismatch or a genuinely fresh bench, not a healthy "no gaps" report — either
+    # way an operator reading only the summary line should not mistake this for coverage.
+    by_live, by_winner = historical_lookup(historical)
+    matched_count = sum(
+        1 for row in inventory if matching_historical_row(row, by_live, by_winner) is not None
+    )
+    if inventory and historical and matched_count == 0:
+        print(
+            f"ALARM: bench_roster_report — 0 of {len(inventory)} enabled bench row(s) matched "
+            f"any of {len(historical)} historical evidence row(s); check winner_id/live_strategy_id join"
+        )
+
     min_keep = max(_safe_int(args.min_keep_per_category, 1), 1)
     bench_records = classify_inventory_rows(inventory, historical, min_keep)
     active_winner_ids = set(row["winner_id"] for row in inventory if row.get("role") in {"bench", "live"})
@@ -573,6 +620,7 @@ def main(argv=None):
         return run(args)
     except Exception as exc:
         print(f"ALARM: bench_roster_report failed: {exc}")
+        traceback.print_exc(file=sys.stderr)
         return 1
 
 
