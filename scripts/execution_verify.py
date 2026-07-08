@@ -20,7 +20,8 @@ are MOSTLY unscorable DEFERS via --uncomputable-rate-max. A computable matched T
 still quarantines unchanged — a real per-trade divergence never rides through.
 """
 
-import sys, os, argparse, math, multiprocessing
+import sys, os, argparse, math, multiprocessing, json
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, date, timedelta
@@ -172,6 +173,14 @@ def _import_post_market_audit():
     if sd not in sys.path:
         sys.path.insert(0, sd)
     return importlib.import_module("post_market_audit")
+
+
+def _import_archetype_verify():
+    import importlib, sys, os
+    sd = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    return importlib.import_module("archetype_verify")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -981,7 +990,8 @@ def _effective_window_start(window_start, reset_at):
 
 
 def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_seat=False,
-                          session_start=None, session_end=None, trading_days=None):
+                          session_start=None, session_end=None, trading_days=None,
+                          exclude_pre_session_test=False, reset_after=None):
     """
     Load live round trips from nt_executions as ground truth.
 
@@ -1009,6 +1019,8 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
     all the flooring, including the current seat's own epoch.
     """
     from sqlalchemy import text
+
+    fill_filter = "AND COALESCE(ne.classification, '') <> 'pre_session_test' " if exclude_pre_session_test else ""
 
     if cross_seat and winner_id is not None:
         rows = db.execute(
@@ -1045,6 +1057,7 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 "       AND sib.session_end IS NOT DISTINCT FROM :cur_se "
                 "       AND sib.trading_days IS NOT DISTINCT FROM :cur_td)) "
                 "AND lp.opened_at >= :start "
+                + fill_filter +
                 # per-sibling evidence epoch: a re-pointed sibling contributes only post-swap fills.
                 "AND (sib.execution_evidence_reset_at IS NULL "
                 "     OR lp.opened_at >= sib.execution_evidence_reset_at) "
@@ -1063,9 +1076,11 @@ def _load_live_roundtrips(db, sid, window_start_date, *, winner_id=None, cross_s
                 "FROM nt_executions ne "
                 "JOIN live_positions lp ON ne.matched_position_id = lp.id "
                 "WHERE lp.live_strategy_id = :sid AND lp.opened_at >= :start "
+                "AND (:reset_after IS NULL OR lp.opened_at >= :reset_after) "
+                + fill_filter +
                 "ORDER BY lp.id, ne.nt_time"
             ),
-            {"sid": sid, "start": window_start_date},
+            {"sid": sid, "start": window_start_date, "reset_after": reset_after},
         ).fetchall()
 
     grouped = {}
@@ -1707,13 +1722,17 @@ def _load_roundtrips_for_seat(db, sid, winner_id, reset_at, window_start_base, a
     cross_seat = bool(getattr(args, "cross_seat_fills", False)) and winner_id is not None
     if cross_seat:
         window_start = window_start_base
+        reset_after = None
     else:
         window_start = _effective_window_start(window_start_base, reset_at)
+        reset_after = reset_at if bool(getattr(args, "historical_rescore", False)) else None
     roundtrips = _load_live_roundtrips(
         db, sid, window_start, winner_id=winner_id, cross_seat=cross_seat,
         session_start=_row_get(seat, "session_start") if seat is not None else None,
         session_end=_row_get(seat, "session_end") if seat is not None else None,
         trading_days=_row_get(seat, "trading_days") if seat is not None else None,
+        exclude_pre_session_test=bool(getattr(args, "historical_rescore", False)),
+        reset_after=reset_after,
     )
     return window_start, roundtrips
 
@@ -1731,6 +1750,18 @@ def verify_seat(db, seat, args, slippage_eta) -> dict:
         "execution_status": _row_get(seat, "execution_status"),
         "winner_id": _row_get(seat, "winner_id"),
         "contract_size": _row_get(seat, "contract_size"),
+        "role": _row_get(seat, "role"),
+        "is_enabled": _row_get(seat, "is_enabled"),
+        "account_category": _row_get(seat, "account_category"),
+        "account_name": _row_get(seat, "account_name"),
+        "base_timeframe": _row_get(seat, "base_timeframe"),
+        "stored_t0": _row_get(seat, "stored_t0"),
+        "stored_t1": _row_get(seat, "stored_t1"),
+        "stored_t2": _row_get(seat, "stored_t2"),
+        "stored_matched": _row_get(seat, "stored_matched"),
+        "stored_regimes": _row_get(seat, "stored_regimes"),
+        "stored_pnl_gap": _row_get(seat, "stored_pnl_gap"),
+        "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
@@ -1830,6 +1861,295 @@ def _load_seats(db, args):
     ).fetchall()
 
 
+def _load_historical_seats(db, args):
+    """Load read-only historical re-score seats with usable real fill evidence.
+
+    Historical reporting is deliberately broader than the daily promotion scorer:
+    enabled and disabled bench/live rows are included when they have joined
+    live_positions/nt_executions evidence in the staleness window. role='test' and
+    pre-session connectivity-test fills are excluded so synthetic plumbing checks do
+    not become strategy-signal evidence.
+    """
+    from sqlalchemy import text
+
+    limit_clause = " LIMIT :limit" if args.limit is not None else ""
+    target_date = date.today()
+    window_start_base = target_date - timedelta(days=args.match_staleness_days)
+    params = {"start": window_start_base}
+    if args.limit is not None:
+        params["limit"] = args.limit
+
+    return db.execute(
+        text(
+            "SELECT ls.id, ls.execution_status, ls.winner_id, ls.contract_size, "
+            "ls.execution_evidence_reset_at, "
+            "ls.session_start, ls.session_end, ls.trading_days, "
+            "ls.role, ls.is_enabled, "
+            "ls.t0_count AS stored_t0, ls.t1_count AS stored_t1, "
+            "ls.t2_count AS stored_t2, ls.matched_trades AS stored_matched, "
+            "ls.regime_buckets_covered AS stored_regimes, ls.pnl_gap AS stored_pnl_gap, "
+            "COALESCE(sa.role, ls.role, 'unknown') AS account_category, "
+            "sa.name AS account_name, "
+            "w.strategy_type_id, w.instrument_id, w.parameters, "
+            "w.best_session, w.base_timeframe, "
+            "EXISTS ("
+            "  SELECT 1 FROM forward_test_bench ftb "
+            "  WHERE ftb.winner_id = ls.winner_id "
+            "    AND (ftb.sim_account_id = ls.sim_account_id OR ftb.sim_account_id IS NULL) "
+            "    AND ftb.retired_at IS NULL"
+            ") AS has_forward_bench_row "
+            "FROM live_strategies ls "
+            "JOIN winners w ON ls.winner_id = w.id "
+            "LEFT JOIN sim_accounts sa ON sa.id = ls.sim_account_id "
+            "WHERE ls.role IN ('bench','live') "
+            "AND COALESCE(ls.role, '') <> 'test' "
+            "AND EXISTS ("
+            "  SELECT 1 "
+            "  FROM live_positions lp "
+            "  JOIN nt_executions ne ON ne.matched_position_id = lp.id "
+            "  WHERE lp.live_strategy_id = ls.id "
+            "    AND lp.opened_at >= :start "
+            "    AND (ls.execution_evidence_reset_at IS NULL "
+            "         OR lp.opened_at >= ls.execution_evidence_reset_at) "
+            "    AND COALESCE(ne.classification, '') <> 'pre_session_test'"
+            ") "
+            "ORDER BY ls.role, ls.id" + limit_clause
+        ),
+        params,
+    ).fetchall()
+
+
+def _historical_report_path(args):
+    if getattr(args, "historical_report_jsonl", None):
+        return args.historical_report_jsonl
+    stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
+    return os.path.join(os.getcwd(), "reports", f"execution_verify_historical_{stamp}.jsonl")
+
+
+def _safe_json_value(value):
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    try:
+        import decimal
+        if isinstance(value, decimal.Decimal):
+            return float(value)
+    except Exception:
+        pass
+    return value
+
+
+def _json_dump(record):
+    def _default(value):
+        converted = _safe_json_value(value)
+        if converted is value:
+            return str(value)
+        return converted
+    return json.dumps(record, sort_keys=True, default=_default)
+
+
+def _base_timeframe_for_report(seat):
+    base_tf = _row_get(seat, "base_timeframe")
+    if base_tf:
+        return base_tf
+    return _params_from_seat(seat).get("base_timeframe")
+
+
+def _deploy_relevance(seat):
+    role = str(_row_get(seat, "role", "") or "").lower()
+    enabled = bool(_row_get(seat, "is_enabled", False))
+    if role == "bench":
+        if enabled:
+            return "enabled_bench_candidate"
+        return "disabled_bench_historical_evidence"
+    if role == "live":
+        if enabled:
+            return "enabled_live_evidence"
+        return "disabled_live_historical_evidence"
+    return "not_deploy_relevant"
+
+
+def _derive_report_archetype_key(seat):
+    params = _params_from_seat(seat)
+    slippage_tier = params.get("slippage_tier")
+    sl_ticks = params.get("sl_ticks")
+    try:
+        av = _import_archetype_verify()
+        return av.derive_archetype_key(
+            _row_get(seat, "instrument_id"),
+            _row_get(seat, "contract_size"),
+            _row_get(seat, "strategy_type_id"),
+            slippage_tier,
+            sl_ticks,
+        )
+    except Exception:
+        inst = str(_row_get(seat, "instrument_id") or "UNKNOWN").split(".")[0].upper()
+        try:
+            scale = "micro" if float(_row_get(seat, "contract_size") or 1.0) < 1.0 else "standard"
+        except Exception:
+            scale = "standard"
+        return f"{inst}|{scale}|type:{str(_row_get(seat, 'strategy_type_id') or 'unknown').lower()}|unknown"
+
+
+def _stale_status_flags(current_status, recomputed_status):
+    current = str(current_status or "")
+    recomputed = str(recomputed_status or "")
+    terminal_failures = {"exec_failed", "quarantined"}
+    stale = (
+        (current in {"exec_failed", "quarantined"} and recomputed != current)
+        or (current == "execution_verified" and recomputed in terminal_failures)
+    )
+    retry = current in terminal_failures and recomputed not in terminal_failures
+    return stale, retry
+
+
+def _historical_candidate_sufficient(result):
+    return (
+        int(result.get("matched", 0) or 0) >= DEFAULT_MIN_MATCHED
+        and int(result.get("t0", 0) or 0) == 0
+        and int(result.get("regimes", 0) or 0) >= DEFAULT_MIN_REGIMES
+    )
+
+
+def _historical_row_record(seat, result):
+    current_status = _row_get(seat, "execution_status")
+    recomputed_status = result.get("status")
+    stale, retry = _stale_status_flags(current_status, recomputed_status)
+    archetype_key = _derive_report_archetype_key(seat)
+    base_tf = _base_timeframe_for_report(seat)
+    gap_key = f"{_row_get(seat, 'instrument_id')}|{_row_get(seat, 'strategy_type_id')}|{base_tf}"
+    candidate_sufficient = _historical_candidate_sufficient(result)
+    return {
+        "record_type": "seat",
+        "live_strategy_id": _row_get(seat, "id"),
+        "winner_id": str(_row_get(seat, "winner_id")),
+        "role": _row_get(seat, "role"),
+        "account_category": _row_get(seat, "account_category"),
+        "account_name": _row_get(seat, "account_name"),
+        "deploy_relevance": _deploy_relevance(seat),
+        "is_enabled": bool(_row_get(seat, "is_enabled", False)),
+        "strategy_type_id": _row_get(seat, "strategy_type_id"),
+        "instrument_id": _row_get(seat, "instrument_id"),
+        "base_timeframe": base_tf,
+        "contract_size": _row_get(seat, "contract_size"),
+        "current_stored_status": current_status,
+        "recomputed_status": recomputed_status,
+        "stored_t0": _row_get(seat, "stored_t0"),
+        "stored_t1": _row_get(seat, "stored_t1"),
+        "stored_t2": _row_get(seat, "stored_t2"),
+        "stored_matched": _row_get(seat, "stored_matched"),
+        "stored_regimes": _row_get(seat, "stored_regimes"),
+        "stored_pnl_gap": _row_get(seat, "stored_pnl_gap"),
+        "t0": result.get("t0", 0),
+        "t1": result.get("t1", 0),
+        "t2": result.get("t2", 0),
+        "matched": result.get("matched", 0),
+        "unmatched_bt": result.get("unmatched_bt", 0),
+        "unmatched_live": result.get("unmatched_live", 0),
+        "matched_unscorable": result.get("matched_unscorable", 0),
+        "coverage": result.get("coverage", 0.0),
+        "regimes": result.get("regimes", 0),
+        "live_pnl": result.get("live_pnl"),
+        "bt_pnl": result.get("bt_pnl"),
+        "pnl_gap": result.get("pnl_gap"),
+        "median_entry_fill_delta_ticks": result.get("median_entry_fill_delta_ticks"),
+        "median_exit_fill_delta_ticks": result.get("median_exit_fill_delta_ticks"),
+        "stale_status": stale,
+        "retry_recommended": retry,
+        "candidate_category": "sufficient_evidence" if candidate_sufficient else "evidence_gap",
+        "candidate_sufficient": candidate_sufficient,
+        "archetype_key": archetype_key,
+        "candidate_key": archetype_key,
+        "evidence_gap_key": gap_key,
+        "has_forward_bench_row": bool(_row_get(seat, "has_forward_bench_row", False)),
+        "reason": result.get("reason"),
+    }
+
+
+def _historical_summary_records(row_records):
+    status_counts = Counter(r["recomputed_status"] for r in row_records)
+    role_counts = Counter(r["role"] for r in row_records)
+    stale_count = sum(1 for r in row_records if r["stale_status"])
+    retry_count = sum(1 for r in row_records if r["retry_recommended"])
+
+    gap_groups = defaultdict(lambda: {"rows": 0, "matched": 0, "roles": Counter(), "statuses": Counter()})
+    candidate_groups = defaultdict(lambda: {"rows": 0, "matched": 0, "t0": 0, "regimes": 0, "roles": Counter(), "statuses": Counter()})
+    for r in row_records:
+        gap = gap_groups[r["evidence_gap_key"]]
+        gap["rows"] += 1
+        gap["matched"] += int(r.get("matched", 0) or 0)
+        gap["roles"][r["role"]] += 1
+        gap["statuses"][r["recomputed_status"]] += 1
+
+        cand = candidate_groups[r["archetype_key"]]
+        cand["rows"] += 1
+        cand["matched"] += int(r.get("matched", 0) or 0)
+        cand["t0"] += int(r.get("t0", 0) or 0)
+        cand["regimes"] = max(cand["regimes"], int(r.get("regimes", 0) or 0))
+        cand["roles"][r["role"]] += 1
+        cand["statuses"][r["recomputed_status"]] += 1
+
+    summary = {
+        "record_type": "summary",
+        "total": len(row_records),
+        "recomputed_status_counts": dict(status_counts),
+        "role_counts": dict(role_counts),
+        "stale_status_count": stale_count,
+        "retry_recommended_count": retry_count,
+        "candidate_sufficient_rows": sum(1 for r in row_records if r["candidate_sufficient"]),
+    }
+
+    candidate_records = []
+    for key, agg in sorted(candidate_groups.items(), key=lambda kv: (-kv[1]["matched"], kv[0])):
+        sufficient = (
+            agg["matched"] >= DEFAULT_MIN_MATCHED
+            and agg["t0"] == 0
+            and agg["regimes"] >= DEFAULT_MIN_REGIMES
+        )
+        candidate_records.append({
+            "record_type": "candidate",
+            "archetype_key": key,
+            "rows": agg["rows"],
+            "matched": agg["matched"],
+            "t0": agg["t0"],
+            "regimes": agg["regimes"],
+            "roles": dict(agg["roles"]),
+            "recomputed_status_counts": dict(agg["statuses"]),
+            "candidate_sufficient": sufficient,
+        })
+
+    gap_records = []
+    for key, agg in sorted(gap_groups.items(), key=lambda kv: (kv[1]["matched"], kv[0])):
+        gap_records.append({
+            "record_type": "evidence_gap",
+            "evidence_gap_key": key,
+            "rows": agg["rows"],
+            "matched": agg["matched"],
+            "roles": dict(agg["roles"]),
+            "recomputed_status_counts": dict(agg["statuses"]),
+        })
+
+    return [summary], candidate_records, gap_records
+
+
+def _write_historical_report(path, row_records):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    summary_records, candidate_records, gap_records = _historical_summary_records(row_records)
+    with open(path, "w", encoding="utf-8") as fh:
+        for record in row_records:
+            fh.write(_json_dump(record) + "\n")
+        for record in summary_records:
+            fh.write(_json_dump(record) + "\n")
+        for record in candidate_records:
+            fh.write(_json_dump(record) + "\n")
+        for record in gap_records:
+            fh.write(_json_dump(record) + "\n")
+    return {
+        "summary": summary_records[0],
+        "candidates": candidate_records,
+        "gaps": gap_records,
+    }
+
+
 def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
     sid = _row_get(seat, "id")
     # #666: args carries --cross-seat-fills. Default None (no args) -> single-seat path, so any
@@ -1843,6 +2163,18 @@ def _seat_to_dict(seat, db, window_start_base, target_date, args=None):
         "execution_status": _row_get(seat, "execution_status"),
         "winner_id": _row_get(seat, "winner_id"),
         "contract_size": _row_get(seat, "contract_size"),
+        "role": _row_get(seat, "role"),
+        "is_enabled": _row_get(seat, "is_enabled"),
+        "account_category": _row_get(seat, "account_category"),
+        "account_name": _row_get(seat, "account_name"),
+        "base_timeframe": _row_get(seat, "base_timeframe"),
+        "stored_t0": _row_get(seat, "stored_t0"),
+        "stored_t1": _row_get(seat, "stored_t1"),
+        "stored_t2": _row_get(seat, "stored_t2"),
+        "stored_matched": _row_get(seat, "stored_matched"),
+        "stored_regimes": _row_get(seat, "stored_regimes"),
+        "stored_pnl_gap": _row_get(seat, "stored_pnl_gap"),
+        "has_forward_bench_row": _row_get(seat, "has_forward_bench_row"),
         "execution_evidence_reset_at": _row_get(seat, "execution_evidence_reset_at"),
         "strategy_type_id": _row_get(seat, "strategy_type_id"),
         "instrument_id": _row_get(seat, "instrument_id"),
@@ -2060,6 +2392,15 @@ def _parse_args(argv=None):
                         help="#725: force-enable auto-demote for THIS --live-monitor run, "
                              "overriding ft_pipeline_config.l3_monitor_autodemote_enabled (which "
                              "defaults FALSE = observe-only). Used by the AC-7 fixture test.")
+    parser.add_argument("--historical-rescore", action="store_true",
+                        help="#960: read-only historical re-score/report mode. Loads historical "
+                             "role='bench' and role='live' seats with usable real fills, excludes "
+                             "role='test' and pre_session_test fills, recomputes verdicts with the "
+                             "same pairing engine, writes JSONL, and never persists live_strategy "
+                             "status changes.")
+    parser.add_argument("--historical-report-jsonl", default=None,
+                        help="#960: JSONL output path for --historical-rescore. Defaults to "
+                             "./reports/execution_verify_historical_<utc>.jsonl")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--workers", type=int, default=1, help="Backtest compute worker processes")
     parser.add_argument("--chunk-size", type=int, default=10,
@@ -2270,6 +2611,60 @@ def run_l3_monitor(results, args):
         db.close()
 
 
+def run_historical_rescore(args, slippage_eta):
+    """Read-only historical re-score/report mode for issue #960."""
+    from src.database.connection import SyncSessionLocal
+
+    args.dry_run = True
+    args.historical_rescore = True
+    report_path = _historical_report_path(args)
+    results = []
+
+    db = SyncSessionLocal()
+    try:
+        seats_raw = _load_historical_seats(db, args)
+        total = len(seats_raw)
+        print(f"HISTORICAL_RE_SCORE loaded {total} historical bench/live seat(s)")
+        target_date = date.today()
+        window_start_base = target_date - timedelta(days=args.match_staleness_days)
+        seats = [
+            _seat_to_dict(seat, db, window_start_base, target_date, args)
+            for seat in seats_raw
+        ]
+    finally:
+        db.close()
+
+    if args.workers > 1 and seats:
+        _prepare_for_fork(seats)
+    results = compute_all_seat_verdicts(seats, args, slippage_eta, args.workers)
+    row_records = [_historical_row_record(seat, result) for seat, result in zip(seats, results)]
+    report = _write_historical_report(report_path, row_records)
+
+    summary = report["summary"]
+    print("HISTORICAL_RE_SCORE_SUMMARY")
+    print(
+        f"total={summary['total']} roles={summary['role_counts']} "
+        f"statuses={summary['recomputed_status_counts']} "
+        f"stale_status={summary['stale_status_count']} "
+        f"retry_recommended={summary['retry_recommended_count']} "
+        f"candidate_sufficient_rows={summary['candidate_sufficient_rows']} "
+        f"report={report_path}"
+    )
+    for cand in [c for c in report["candidates"] if c["candidate_sufficient"]][:10]:
+        print(
+            "HISTORICAL_CANDIDATE "
+            f"archetype_key={cand['archetype_key']} rows={cand['rows']} "
+            f"matched={cand['matched']} regimes={cand['regimes']} roles={cand['roles']}"
+        )
+    for gap in report["gaps"][:10]:
+        print(
+            "HISTORICAL_EVIDENCE_GAP "
+            f"key={gap['evidence_gap_key']} rows={gap['rows']} "
+            f"matched={gap['matched']} roles={gap['roles']}"
+        )
+    return 0
+
+
 def main(argv=None):
     args = _parse_args(argv)
 
@@ -2292,6 +2687,9 @@ def main(argv=None):
           f"min_live_pnl={getattr(args, 'min_live_pnl', DEFAULT_MIN_LIVE_PNL)} "
           f"max_fill_delta_ticks={getattr(args, 'max_fill_delta_ticks', DEFAULT_MAX_FILL_DELTA_TICKS)} "
           f"cross_seat_fills={getattr(args, 'cross_seat_fills', False)} dry_run={args.dry_run}")
+
+    if getattr(args, "historical_rescore", False):
+        return run_historical_rescore(args, slippage_eta)
 
     results = []
     commit_failures = 0
