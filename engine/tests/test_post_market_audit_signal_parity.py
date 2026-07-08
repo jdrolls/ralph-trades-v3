@@ -530,6 +530,121 @@ def _record_with_softblock(softblock: dict | None, executed: int = 0):
     }
 
 
+def _expected_gap_record(strategy_id: int, gates: dict, top_gate: str | None):
+    return {
+        "strategy_id": strategy_id,
+        "is_bench": False,
+        "signals_emitted_today": 0,
+        "signals_executed_today": 0,
+        "backtest_signals_today": 3,
+        "matched": 0,
+        "emitted_but_not_executed": 0,
+        "expected_but_not_emitted": 3,
+        "suppression_gates_fired": gates,
+        "top_gate": top_gate,
+        "data_fresh": True,
+        "data_freshness": "fresh",
+        "data_fresh_reason": "ok",
+        "explainable": False,
+        "expected_gap_explainable": False,
+    }
+
+
+def test_render_signal_parity_demotes_expected_gap_when_explainable_gate_covers_gap():
+    """Issue #949: strategy 353's startup_no_daily_loss_limit count covers the
+    expected gap, so it is D_RISK_GATE, not Category I."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(
+        353,
+        {"startup_no_daily_loss_limit": 3},
+        "startup_no_daily_loss_limit",
+    )
+    rec["explainable"] = True
+    rec["expected_gap_explainable"] = True
+
+    lines, findings = mod.render_signal_parity([rec])
+
+    assert not any(f.get("subkind") == "expected_but_not_emitted" for f in findings)
+    demoted = [f for f in findings if f["kind"] == "I_DEMOTED_RISK_GATE"]
+    assert len(demoted) == 1
+    assert demoted[0]["strategy_id"] == 353
+    assert demoted[0]["top_gate"] == "startup_no_daily_loss_limit"
+    assert any(
+        "#949 demoted Category I" in ln
+        and "D_RISK_GATE" in ln
+        and "startup_no_daily_loss_limit" in ln
+        for ln in lines
+    )
+
+
+def test_render_signal_parity_expected_gap_no_top_gate_remains_category_i():
+    """Issue #949 anti-mask: strategy 363 has no covering top_gate, so it stays
+    a hard expected_but_not_emitted Category I finding."""
+    mod = load_post_market_audit_module()
+    rec = _expected_gap_record(363, {}, None)
+
+    _lines, findings = mod.render_signal_parity([rec])
+
+    hard = [f for f in findings if f.get("subkind") == "expected_but_not_emitted"]
+    assert len(hard) == 1
+    assert hard[0]["strategy_id"] == 363
+    assert hard[0]["kind"] == "I_SUPPRESSION_DIVERGENCE"
+    assert hard[0]["top_gate"] is None
+    assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
+
+
+def test_compute_signal_parity_marks_expected_gap_explainable_by_gate_counts():
+    """Gate coverage is measured against expected_but_not_emitted, not just
+    emitted_but_not_executed."""
+    mod = load_post_market_audit_module()
+    log_info = {
+        "signal_emit_by_strategy": {353: 0},
+        "suppression_gates_by_strategy": {353: {"startup_no_daily_loss_limit": 3}},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(353)],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 5, 19),
+            run_backtests=True,
+            bt_entry_counts={353: 3},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 3
+    assert records[0]["expected_gap_explainable"] is True
+    assert records[0]["top_gate"] == "startup_no_daily_loss_limit"
+
+
+def test_compute_signal_parity_does_not_double_count_gate_hits_across_gap_kinds():
+    """One gate-hit pool cannot fully explain both emitted and expected gaps."""
+    mod = load_post_market_audit_module()
+    log_info = {
+        "signal_emit_by_strategy": {354: 1},
+        "suppression_gates_by_strategy": {354: {"startup_no_daily_loss_limit": 3}},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(354)],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 5, 19),
+            run_backtests=True,
+            bt_entry_counts={354: 4},
+        )
+
+    assert records[0]["emitted_but_not_executed"] == 1
+    assert records[0]["expected_but_not_emitted"] == 3
+    assert records[0]["emitted_gap_explainable"] is True
+    assert records[0]["expected_gap_explainable"] is False
+
+
 def test_render_signal_parity_demotes_session_covering_softblock():
     """The seat-278 case (2026-06-11 audit): 0/3 executed, fresh bars, but the
     journal shows a session-covering `max_drawdown_real_balance_unloaded`

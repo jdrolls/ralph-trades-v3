@@ -2748,9 +2748,15 @@ def reconstruct_copy_trade_mirror_pnl(fills: list[dict], instrument_root: str | 
     }
 
 
+def _copy_trade_source_fill_classification(fill: dict) -> bool:
+    classification = str(fill.get("classification") or "").lower()
+    return classification == "matched_order" or classification.startswith("matched_position")
+
+
 def build_copy_trade_parity_findings(
     source_positions: list[dict],
     mirror_fills: list[dict],
+    source_fills: list[dict] | None = None,
     *,
     window_padding_secs: int = COPY_TRADE_WINDOW_PADDING_SECS,
     pnl_tolerance: float = COPY_TRADE_PNL_TOLERANCE_DOLLARS,
@@ -2761,39 +2767,34 @@ def build_copy_trade_parity_findings(
     source live_position window. ``mirror_fills`` are raw nt_executions rows with
     ``classification='mirror'``. No DB writes; this is pure audit logic.
     """
-    by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+    mirror_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
     for idx, fill in enumerate(mirror_fills or []):
         if str(fill.get("classification") or "mirror").lower() != "mirror":
             continue
         account = fill.get("account")
         root = _copy_trade_instrument_root(fill.get("instrument"))
         if account and root:
-            by_account_root[(account, root)].append((idx, fill))
+            mirror_by_account_root[(account, root)].append((idx, fill))
+
+    source_by_account_root: dict[tuple[str, str], list[tuple[int, dict]]] = defaultdict(list)
+    for idx, fill in enumerate(source_fills or []):
+        if not _copy_trade_source_fill_classification(fill):
+            continue
+        account = fill.get("account")
+        root = _copy_trade_instrument_root(fill.get("instrument"))
+        if account and root:
+            source_by_account_root[(account, root)].append((idx, fill))
 
     grouped: dict[tuple[int, str], dict] = {}
-    used_fill_indices_by_leg: dict[tuple[int, str, str], set[int]] = defaultdict(set)
-    for pos in source_positions or []:
-        closed_at = pos.get("closed_at")
-        opened_at = pos.get("opened_at")
-        if opened_at is None or closed_at is None:
-            continue
+    used_fill_indices_by_leg: dict[tuple, set[int]] = defaultdict(set)
 
-        sid = int(pos["live_strategy_id"])
-        mirror_account = pos.get("mirror_account")
-        source_account = pos.get("source_account")
-        root = _copy_trade_instrument_root(
-            pos.get("contract_symbol") or pos.get("instrument") or pos.get("instrument_id")
-        )
-        if not mirror_account or not root:
-            continue
-
-        opened = _ts_naive(opened_at)
-        closed = _ts_naive(closed_at)
-        lo = opened - pd.Timedelta(seconds=window_padding_secs)
-        hi = closed + pd.Timedelta(seconds=window_padding_secs)
-        all_fills = by_account_root.get((mirror_account, root), [])
-        used_key = (sid, mirror_account, root)
-        used_indices = used_fill_indices_by_leg[used_key]
+    def _position_fills(
+        all_fills: list[tuple[int, dict]],
+        used_indices: set[int],
+        pos: dict,
+        opened: pd.Timestamp,
+        closed: pd.Timestamp,
+    ) -> list[dict]:
         expected_entry_side = "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
         expected_exit_side = "Short" if expected_entry_side == "Long" else "Long"
         needed_qty = abs(float(pos.get("quantity") or 0)) or 1.0
@@ -2828,12 +2829,56 @@ def build_copy_trade_parity_findings(
             {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
             key=lambda item: _ts_naive(item[1].get("nt_time")),
         )
-        fills = [fill for _, fill in selected_pairs]
         for fill_idx, _ in selected_pairs:
             used_indices.add(fill_idx)
+        return [fill for _, fill in selected_pairs]
+
+    for pos in source_positions or []:
+        closed_at = pos.get("closed_at")
+        opened_at = pos.get("opened_at")
+        if opened_at is None or closed_at is None:
+            continue
+
+        sid = int(pos["live_strategy_id"])
+        mirror_account = pos.get("mirror_account")
+        source_account = pos.get("source_account")
+        root = _copy_trade_instrument_root(
+            pos.get("contract_symbol") or pos.get("instrument") or pos.get("instrument_id")
+        )
+        if not mirror_account or not root:
+            continue
+
+        opened = _ts_naive(opened_at)
+        closed = _ts_naive(closed_at)
+        fills = _position_fills(
+            mirror_by_account_root.get((mirror_account, root), []),
+            used_fill_indices_by_leg[(sid, mirror_account, root)],
+            pos,
+            opened,
+            closed,
+        )
+        source_diag_fills = []
+        source_reconstructed = None
+        source_fill_pnl = None
+        copy_slippage_pnl = None
+        source_warnings = []
+        source_all_fills = source_by_account_root.get((source_account, root), [])
+        if source_fills is not None and source_account and source_all_fills:
+            source_diag_fills = _position_fills(
+                source_all_fills,
+                used_fill_indices_by_leg[(sid, source_account, root, mirror_account)],
+                pos,
+                opened,
+                closed,
+            )
+            source_reconstructed = reconstruct_copy_trade_mirror_pnl(source_diag_fills, root)
+            source_fill_pnl = float(source_reconstructed["pnl"])
+            source_warnings = source_reconstructed["warnings"]
         reconstructed = reconstruct_copy_trade_mirror_pnl(fills, root)
         source_pnl = float(pos.get("realized_pnl") or 0.0)
         mirror_pnl = float(reconstructed["pnl"])
+        if source_fill_pnl is not None:
+            copy_slippage_pnl = source_fill_pnl - mirror_pnl
         diff = source_pnl - mirror_pnl
         sign_mismatch = (
             abs(source_pnl) > pnl_tolerance
@@ -2852,24 +2897,42 @@ def build_copy_trade_parity_findings(
             "mirror_account": mirror_account,
             "instrument": root,
             "source_pnl": 0.0,
+            "source_fill_pnl": None,
             "mirror_pnl": 0.0,
+            "source_vs_mirror_slippage": None,
+            "copy_slippage_pnl": None,
             "diff": 0.0,
             "entry_suspect_count": 0,
             "positions": [],
             "_has_divergence": False,
         })
         group["source_pnl"] += source_pnl
+        if source_fill_pnl is not None:
+            group["source_fill_pnl"] = (group["source_fill_pnl"] or 0.0) + source_fill_pnl
         group["mirror_pnl"] += mirror_pnl
+        if copy_slippage_pnl is not None:
+            group["source_vs_mirror_slippage"] = (
+                (group["source_vs_mirror_slippage"] or 0.0) + copy_slippage_pnl
+            )
+            group["copy_slippage_pnl"] = (
+                (group["copy_slippage_pnl"] or 0.0) + copy_slippage_pnl
+            )
         group["entry_suspect_count"] += 1 if entry_suspect else 0
         group["_has_divergence"] = group["_has_divergence"] or diverged
         group["positions"].append({
             "position_id": pos.get("position_id"),
             "source_pnl": source_pnl,
+            "source_fill_pnl": source_fill_pnl,
             "mirror_pnl": mirror_pnl,
+            "source_vs_mirror_slippage": copy_slippage_pnl,
+            "copy_slippage_pnl": copy_slippage_pnl,
             "diff": diff,
             "entry_suspect": entry_suspect,
             "opened_at": opened_at,
             "closed_at": closed_at,
+            "source_fills": source_diag_fills,
+            "source_roundtrips": source_reconstructed["roundtrips"] if source_reconstructed else [],
+            "source_warnings": source_warnings,
             "fills": fills,
             "roundtrips": reconstructed["roundtrips"],
             "warnings": reconstructed["warnings"],
@@ -2947,8 +3010,9 @@ def load_copy_trade_parity_findings(db, target_date: date) -> list[dict]:
     if not source_positions:
         return []
 
-    accounts = sorted({p["mirror_account"] for p in source_positions if p.get("mirror_account")})
-    if not accounts:
+    mirror_accounts = sorted({p["mirror_account"] for p in source_positions if p.get("mirror_account")})
+    source_accounts = sorted({p["source_account"] for p in source_positions if p.get("source_account")})
+    if not mirror_accounts:
         return []
 
     fill_start = start_dt - timedelta(seconds=COPY_TRADE_WINDOW_PADDING_SECS)
@@ -2963,7 +3027,7 @@ def load_copy_trade_parity_findings(db, target_date: date) -> list[dict]:
         ORDER BY account, instrument, nt_time
     """).bindparams(bindparam("accounts", expanding=True))
     fill_rows = db.execute(fill_stmt, {
-        "accounts": accounts,
+        "accounts": mirror_accounts,
         "start": fill_start,
         "end_dt": fill_end,
     }).fetchall()
@@ -2980,7 +3044,39 @@ def load_copy_trade_parity_findings(db, target_date: date) -> list[dict]:
         }
         for r in fill_rows
     ]
-    return build_copy_trade_parity_findings(source_positions, mirror_fills)
+    source_fill_rows = []
+    if source_accounts:
+        source_fill_stmt = text("""
+            SELECT account, instrument, side, quantity, price, nt_time, classification, matched_position_id
+            FROM nt_executions
+            WHERE account IN :accounts
+              AND nt_time >= :start
+              AND nt_time < :end_dt
+              AND (
+                    classification = 'matched_order'
+                    OR classification LIKE 'matched_position%'
+                  )
+            ORDER BY account, instrument, nt_time
+        """).bindparams(bindparam("accounts", expanding=True))
+        source_fill_rows = db.execute(source_fill_stmt, {
+            "accounts": source_accounts,
+            "start": fill_start,
+            "end_dt": fill_end,
+        }).fetchall()
+    source_fills = [
+        {
+            "account": r[0],
+            "instrument": r[1],
+            "side": r[2],
+            "quantity": r[3],
+            "price": r[4],
+            "nt_time": r[5],
+            "classification": r[6],
+            "matched_position_id": r[7],
+        }
+        for r in source_fill_rows
+    ]
+    return build_copy_trade_parity_findings(source_positions, mirror_fills, source_fills)
 
 
 def print_copy_trade_parity(findings: list[dict]) -> None:
@@ -2991,11 +3087,20 @@ def print_copy_trade_parity(findings: list[dict]) -> None:
 
     print(f"  ⚠ {len(findings)} copy-trade parity failure(s)")
     for f in findings:
+        source_fill_part = (
+            f" source_fill_pnl=${f['source_fill_pnl']:,.2f}"
+            if f.get("source_fill_pnl") is not None else ""
+        )
+        slippage_part = (
+            f" copy_slippage_pnl=${f['copy_slippage_pnl']:,.2f}"
+            if f.get("copy_slippage_pnl") is not None else ""
+        )
         print(
             f"  [F_COPY_TRADE_PNL_DIVERGENCE] sid={f['live_strategy_id']} "
             f"source={f.get('source_account') or '?'} mirror={f.get('mirror_account') or '?'} "
             f"instr={f.get('instrument') or '?'} source_pnl=${f['source_pnl']:,.2f} "
-            f"mirror_pnl=${f['mirror_pnl']:,.2f} diff=${f['diff']:,.2f} "
+            f"mirror_pnl=${f['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
+            f"diff=${f['diff']:,.2f} "
             f"entry_suspect={f.get('entry_suspect_count', 0)}"
         )
         for p in f.get("positions", [])[:8]:
@@ -3004,9 +3109,18 @@ def print_copy_trade_parity(findings: list[dict]) -> None:
                 for fill in p.get("fills", [])[:4]
             ) or "no mirror fills"
             warn = f" warnings={'; '.join(p['warnings'])}" if p.get("warnings") else ""
+            source_fill_part = (
+                f" source_fill=${p['source_fill_pnl']:,.2f}"
+                if p.get("source_fill_pnl") is not None else ""
+            )
+            slippage_part = (
+                f" copy_slip=${p['copy_slippage_pnl']:,.2f}"
+                if p.get("copy_slippage_pnl") is not None else ""
+            )
             print(
                 f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
-                f"mirror=${p['mirror_pnl']:,.2f} suspect={str(p.get('entry_suspect')).lower()} "
+                f"mirror=${p['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
+                f"suspect={str(p.get('entry_suspect')).lower()} "
                 f"fills=[{fills_desc}]{warn}"
             )
 
@@ -3239,16 +3353,25 @@ def compute_signal_parity(
         data_fresh = (data_freshness == "fresh")
 
         # A signal-gap is "explainable" iff every refused signal maps to
-        # an EXPLAINABLE gate AND the gate counts cover the gap. If the
-        # gate counts cover only part of the gap, we treat the remainder
-        # as unexplained — a partial Category I finding.
+        # an EXPLAINABLE gate AND the gate counts cover the gap. When both
+        # emitted and expected gaps are non-zero, allocate gate hits to the
+        # emitted gap first; the expected gap is explainable only if the same
+        # gate evidence covers the combined missing-signal surface. This avoids
+        # double-counting one gate hit against two independent gaps.
         explainable_gate_hits = sum(
             gates.get(name, 0) for name in EXPLAINABLE_GATES
         )
-        explainable = (
+        emitted_gap_explainable = (
             emitted_but_not_executed >= 1
             and explainable_gate_hits >= emitted_but_not_executed
         )
+        expected_gap_explainable = (
+            expected_but_not_emitted >= 1
+            and explainable_gate_hits >= (
+                emitted_but_not_executed + expected_but_not_emitted
+            )
+        )
+        explainable = emitted_gap_explainable or expected_gap_explainable
 
         # Issue #581 — summarise this seat's risk-gate soft-block run. A gate
         # that soft-blocks entries (without disabling the seat) across the
@@ -3315,6 +3438,8 @@ def compute_signal_parity(
             "data_freshness": data_freshness,          # tri-state #315
             "data_fresh_reason": data_reason,
             "explainable": explainable,
+            "emitted_gap_explainable": emitted_gap_explainable,
+            "expected_gap_explainable": expected_gap_explainable,
             "risk_gate_softblock": risk_gate_softblock,  # #581
         })
 
@@ -3439,11 +3564,30 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             f"strategies={len(bench)} (excluded from Category I + HARD alerts)"
         )
 
+    def _expected_gap_explainable_gate(r: dict) -> str | None:
+        if r.get("expected_gap_explainable") is True:
+            for name in SUPPRESSION_GATE_ORDER:
+                if name in EXPLAINABLE_GATES and r["suppression_gates_fired"].get(name, 0) > 0:
+                    return name
+            return r.get("top_gate")
+        if r.get("expected_gap_explainable") is False:
+            return None
+        if r["expected_but_not_emitted"] < 1:
+            return None
+        hits = sum(r["suppression_gates_fired"].get(name, 0) for name in EXPLAINABLE_GATES)
+        if hits < r["expected_but_not_emitted"]:
+            return None
+        for name in SUPPRESSION_GATE_ORDER:
+            if name in EXPLAINABLE_GATES and r["suppression_gates_fired"].get(name, 0) > 0:
+                return name
+        return r.get("top_gate")
+
     # Build Category I findings — ONLY for non-bench, non-explainable rows.
     for r in non_bench:
         if r["is_bench"]:
             continue
-        if r["emitted_but_not_executed"] >= 1 and not r["explainable"]:
+        emitted_gap_explainable = r.get("emitted_gap_explainable", r["explainable"])
+        if r["emitted_but_not_executed"] >= 1 and not emitted_gap_explainable:
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
@@ -3488,6 +3632,31 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                     f"Emission counter artifact, not a non-emission."
                 )
             else:
+                expected_gate = _expected_gap_explainable_gate(r)
+                if expected_gate:
+                    lines.append(
+                        f"  ℹ #949 demoted Category I (expected_but_not_emitted) "
+                        f"→ D_RISK_GATE for strategy_id={r['strategy_id']}: "
+                        f"gate `{expected_gate}` covered the expected gap "
+                        f"(gap={r['expected_but_not_emitted']}, "
+                        f"gate_count={r['suppression_gates_fired'].get(expected_gate, 0)})."
+                    )
+                    findings.append({
+                        "kind": "I_DEMOTED_RISK_GATE",
+                        "strategy_id": r["strategy_id"],
+                        "subkind": "demoted_to_risk_gate",
+                        "count": r["expected_but_not_emitted"],
+                        "top_gate": expected_gate,
+                        "gates": dict(r["suppression_gates_fired"]),
+                        "detail": (
+                            f"Backtest produced {r['backtest_signals_today']} signal(s) "
+                            f"but live emitted {r['signals_emitted_today']}; "
+                            f"gate `{expected_gate}` covered the expected gap "
+                            f"({r['expected_but_not_emitted']} signal(s)). "
+                            f"Classified D_RISK_GATE (#949), not Category I."
+                        ),
+                    })
+                    continue
                 # Issue #581 — risk-gate dissolution. A seat that executed
                 # NOTHING (executed == 0) AND was risk-gate soft-blocked across
                 # the session is D_RISK_GATE, not a feed/eval divergence: the

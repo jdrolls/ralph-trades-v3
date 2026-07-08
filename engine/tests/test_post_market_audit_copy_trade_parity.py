@@ -49,7 +49,14 @@ def _position(
     }
 
 
-def _fill(side: str, price: float, nt_time: datetime, *, account: str = MIRROR):
+def _fill(
+    side: str,
+    price: float,
+    nt_time: datetime,
+    *,
+    account: str = MIRROR,
+    classification: str = "mirror",
+):
     return {
         "account": account,
         "instrument": "SI JUL26",
@@ -57,7 +64,7 @@ def _fill(side: str, price: float, nt_time: datetime, *, account: str = MIRROR):
         "quantity": 1,
         "price": price,
         "nt_time": nt_time,
-        "classification": "mirror",
+        "classification": classification,
         "matched_position_id": None,
     }
 
@@ -170,3 +177,60 @@ def test_copy_trade_parity_uses_mirror_nt_executions_not_source_live_positions_a
     assert len(findings) == 1
     assert round(findings[0]["source_pnl"], 2) == 100.00
     assert round(findings[0]["mirror_pnl"], 2) == -100.00
+
+
+def test_copy_trade_parity_reports_source_fill_slippage_same_direction_mismatch():
+    """Same-sign copy slippage: source and mirror both win, but not equally."""
+    audit = load_post_market_audit_module()
+    positions = [
+        _position(8003, _utc(2026, 7, 7, 14, 0), _utc(2026, 7, 7, 14, 1), 100.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 7, 14, 0, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 7, 14, 1, 0), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 7, 14, 0, 5)),
+        _fill("Short", 62.015, _utc(2026, 7, 7, 14, 0, 55)),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills)
+
+    assert len(findings) == 1
+    f = findings[0]
+    assert round(f["source_pnl"], 2) == 100.00
+    assert round(f["source_fill_pnl"], 2) == 100.00
+    assert round(f["mirror_pnl"], 2) == 75.00
+    assert round(f["source_vs_mirror_slippage"], 2) == 25.00
+    assert round(f["copy_slippage_pnl"], 2) == 25.00
+    assert round(f["positions"][0]["source_fill_pnl"], 2) == 100.00
+    assert round(f["positions"][0]["copy_slippage_pnl"], 2) == 25.00
+    assert f["positions"][0]["source_fills"] == source_fills
+
+
+def test_copy_trade_source_diagnostics_reusable_across_multiple_mirrors():
+    """One source fill stream can diagnose each prop mirror independently."""
+    audit = load_post_market_audit_module()
+    mirror_2 = "BX-SECOND"
+    positions = [
+        _position(8004, _utc(2026, 7, 7, 14, 0), _utc(2026, 7, 7, 14, 1), 100.0),
+        {**_position(8004, _utc(2026, 7, 7, 14, 0), _utc(2026, 7, 7, 14, 1), 100.0), "mirror_account": mirror_2},
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 7, 14, 0, 0), account=SOURCE, classification="matched_order"),
+        _fill("Short", 62.020, _utc(2026, 7, 7, 14, 1, 0), account=SOURCE, classification="matched_position_exit"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 7, 14, 0, 5)),
+        _fill("Short", 62.015, _utc(2026, 7, 7, 14, 0, 55)),
+        _fill("Long", 62.000, _utc(2026, 7, 7, 14, 0, 6), account=mirror_2),
+        _fill("Short", 62.010, _utc(2026, 7, 7, 14, 0, 56), account=mirror_2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills)
+
+    by_mirror = {f["mirror_account"]: f for f in findings}
+    assert set(by_mirror) == {MIRROR, mirror_2}
+    assert round(by_mirror[MIRROR]["source_fill_pnl"], 2) == 100.00
+    assert round(by_mirror[mirror_2]["source_fill_pnl"], 2) == 100.00
+    assert round(by_mirror[mirror_2]["copy_slippage_pnl"], 2) == 50.00
