@@ -116,6 +116,33 @@ def failed_reason(row):
     return fr or "(no reason recorded — see execution_verify log)"
 
 
+def bench_context(row):
+    """Optional active forward_test_bench context for a failed bench seat."""
+    bench_id = _g(row, "bench_row_id")
+    if bench_id is None:
+        return None
+    return {
+        "bench_row_id": bench_id,
+        "firm": _g(row, "firm"),
+        "forward_score_eval": _g(row, "forward_score_eval"),
+        "sim_trade_count": _int(_g(row, "sim_trade_count")),
+    }
+
+
+def format_bench_context(ctx):
+    if not ctx:
+        return ""
+    parts = [f"bench#{ctx.get('bench_row_id')}"]
+    firm = ctx.get("firm")
+    if firm:
+        parts.append(str(firm))
+    score = ctx.get("forward_score_eval")
+    if score is not None:
+        parts.append(f"eval={score}")
+    parts.append(f"sim_trades={_int(ctx.get('sim_trade_count'))}")
+    return " · ".join(parts)
+
+
 def _label(row):
     seat = _g(row, "seat_id")
     inst = _g(row, "instrument") or _g(row, "instrument_id") or "?"
@@ -151,6 +178,10 @@ def enrich_row(row, min_matched=DEFAULT_MIN_MATCHED, min_regimes=DEFAULT_MIN_REG
         rec["blocker"] = pending_blocker(row, min_matched, min_regimes)
     elif bucket == _FAILED:
         rec["reason"] = failed_reason(row)
+        ctx = bench_context(row)
+        if ctx:
+            rec.update(ctx)
+            rec["bench_context"] = ctx
     return rec
 
 
@@ -195,6 +226,9 @@ def render_stdout(funnel):
             detail = rec.get("blocker", "")
         elif rec["bucket"] == _FAILED:
             detail = "T0: " + rec.get("reason", "")
+            ctx = format_bench_context(rec.get("bench_context"))
+            if ctx:
+                detail += " · " + ctx
         elif rec["bucket"] == _VERIFIED and rec.get("promotion_block"):
             detail = "READY · promotion BLOCKED: " + rec["promotion_block"]
         elif rec["bucket"] == _VERIFIED:
@@ -218,7 +252,9 @@ def render_telegram(funnel, max_pending=6):
     if failed:
         out.append("🔴 <b>FAILED</b> (needs attention):")
         for r in failed:
-            out.append(f" • {esc(r['label'])} — T0: {esc(r.get('reason', ''))}")
+            ctx = format_bench_context(r.get("bench_context"))
+            suffix = f" — {esc(ctx)}" if ctx else ""
+            out.append(f" • {esc(r['label'])} — T0: {esc(r.get('reason', ''))}{suffix}")
 
     # #724 (AC-9): verified bench seats held back from live by a diversity cap / payout-unsafe
     # exclude — deployable strategies the operator should see (the book is concentrated/starved).
@@ -292,10 +328,16 @@ def load_seats(db):
             "ls.execution_verified_at AS execution_verified_at, ls.winner_id AS winner_id, "
             "w.edge_status AS edge_status, w.strategy_type_id AS strategy_type_id, "
             "COALESCE(i.symbol, w.instrument_id) AS instrument, "
+            "ftb.id AS bench_row_id, ftb.firm AS firm, "
+            "ftb.forward_score_eval AS forward_score_eval, ftb.sim_trade_count AS sim_trade_count, "
             + promotion_block_col +
             "FROM live_strategies ls "
             "LEFT JOIN winners w ON ls.winner_id = w.id "
             "LEFT JOIN instruments i ON w.instrument_id = i.id "
+            "LEFT JOIN forward_test_bench ftb "
+            "  ON ftb.winner_id = ls.winner_id "
+            " AND ftb.sim_account_id = ls.sim_account_id "
+            " AND ftb.status = 'testing' "
             "WHERE ls.role IN ('bench', 'live') AND ls.is_enabled = true "
             "ORDER BY ls.id"
         )

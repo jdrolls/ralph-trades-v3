@@ -14,9 +14,11 @@
 # decision: zero trading outage):
 #   * execution_verify._load_seats default query selects only
 #     `execution_status IN ('pending','verifying') AND != 'grandfathered'`.
+#     This wrapper adds `--include-failed` so exec_failed bench seats are
+#     re-verifiable triage; quarantined/grandfathered rows remain excluded.
 #   * execution_verify._persist short-circuits on `current_status='grandfathered'`.
-#   This wrapper runs the scorer with DEFAULT args (no --strategy-id targeting a
-#   grandfathered seat, no override) — so grandfathered seats stay grandfathered.
+#   This wrapper never uses --strategy-id targeting a grandfathered seat or any
+#   grandfather override — so grandfathered seats stay grandfathered.
 #
 # DESIGN (PRD §9.2): execution_verify.py is fail-SAFE — any uncomputable/missing/
 # NaT/non-finite mark, a backtest error, or a DB error DEFERS ('verifying'),
@@ -110,7 +112,7 @@ fi
 
 EXIT_CODE=0
 # shellcheck disable=SC2086 # CROSS_SEAT_FLAG is intentionally word-split (flag or empty)
-timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" --workers "${EXECUTION_VERIFY_WORKERS:-1}" $CROSS_SEAT_FLAG > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
+timeout "$RUN_TIMEOUT" python3 -u "$SCRIPT_DIR/execution_verify.py" --workers "${EXECUTION_VERIFY_WORKERS:-1}" --include-failed $CROSS_SEAT_FLAG > "$RUN_OUT" 2>&1 || EXIT_CODE=$?
 # Non-fatal: an unwritable log dir must NOT abort under `set -e` before the
 # result Telegram fires — losing the COMPLETED/FAILED signal is the exact
 # silent-failure mode this wrapper exists to prevent.

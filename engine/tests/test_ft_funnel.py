@@ -21,12 +21,14 @@ _spec.loader.exec_module(ff)
 
 
 def _seat(seat_id, status, matched=0, regimes=0, fail_reason=None, instrument="MNQ",
-          role="bench", edge_status="edge_validated", t0=0, t1=0, t2=0, verified_at=None):
+          role="bench", edge_status="edge_validated", t0=0, t1=0, t2=0, verified_at=None,
+          bench_row_id=None, firm=None, forward_score_eval=None, sim_trade_count=None):
     return {
         "seat_id": seat_id, "execution_status": status, "matched_trades": matched,
         "regime_buckets_covered": regimes, "fail_reason": fail_reason, "instrument": instrument,
         "role": role, "edge_status": edge_status, "t0_count": t0, "t1_count": t1, "t2_count": t2,
-        "execution_verified_at": verified_at,
+        "execution_verified_at": verified_at, "bench_row_id": bench_row_id, "firm": firm,
+        "forward_score_eval": forward_score_eval, "sim_trade_count": sim_trade_count,
     }
 
 
@@ -127,6 +129,27 @@ def test_render_telegram_shows_failed_full_and_pending_blockers():
     assert "verified 0" in msg and "failed 1" in msg                   # header counts
 
 
+def test_failed_rows_render_bench_context_stdout_and_telegram():
+    row = _seat(3, "exec_failed", instrument="GC", fail_reason="T0 fatal: basis",
+                bench_row_id=258, firm="apex", forward_score_eval=87.5, sim_trade_count=24)
+    funnel = ff.build_funnel([row], 20, 1)
+    rec = funnel["rows"][0]
+    assert rec["bench_row_id"] == 258
+    assert rec["firm"] == "apex"
+    assert rec["forward_score_eval"] == 87.5
+    assert rec["sim_trade_count"] == 24
+    assert rec["bench_context"] == {
+        "bench_row_id": 258,
+        "firm": "apex",
+        "forward_score_eval": 87.5,
+        "sim_trade_count": 24,
+    }
+    out = ff.render_stdout(funnel)
+    msg = ff.render_telegram(funnel)
+    assert "bench#258 · apex · eval=87.5 · sim_trades=24" in out
+    assert "bench#258 · apex · eval=87.5 · sim_trades=24" in msg
+
+
 def test_render_telegram_caps_pending_and_notes_overflow():
     rows = [_seat(100 + i, "pending", matched=i, regimes=1) for i in range(10)]
     msg = ff.render_telegram(ff.build_funnel(rows, 20, 1), max_pending=3)
@@ -134,10 +157,14 @@ def test_render_telegram_caps_pending_and_notes_overflow():
 
 
 def test_render_telegram_escapes_dynamic_text():
-    row = _seat(3, "exec_failed", instrument="A&B", fail_reason="bad <tag> & stuff")
+    row = _seat(3, "exec_failed", instrument="A&B", fail_reason="bad <tag> & stuff",
+                bench_row_id=44, firm="apex <main>", forward_score_eval="8 < 9",
+                sim_trade_count=12)
     msg = ff.render_telegram(ff.build_funnel([row], 20, 1))
     assert "&amp;" in msg and "&lt;tag&gt;" in msg
     assert "<tag>" not in msg          # raw angle brackets must be escaped
+    assert "apex &lt;main&gt;" in msg and "8 &lt; 9" in msg
+    assert "apex <main>" not in msg and "8 < 9" not in msg
 
 
 def test_summary_line_counts():

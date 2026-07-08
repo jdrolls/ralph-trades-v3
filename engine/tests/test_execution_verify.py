@@ -519,6 +519,27 @@ def test_persist_pending_uses_two_updates_and_no_direct_verify_jump(real_sqlalch
     assert not ("execution_status=:s" in first_stmt and first_params.get("s") == "execution_verified")
 
 
+def test_persist_exec_failed_can_defer_back_to_verifying_for_reverification():
+    db = _FakeDB(rowcount=1)
+    xv._persist(db, 123, "exec_failed", "verifying", 0, 0, 0, 0, 0, 0.0, "needs more evidence", False)
+    assert len(db.calls) == 1
+    stmt, params = db.calls[0]
+    assert "execution_status=:s" in stmt
+    assert params["s"] == "verifying"
+    assert params["fr"] == "needs more evidence"
+
+
+def test_persist_exec_failed_can_remain_exec_failed_after_reverification():
+    db = _FakeDB(rowcount=1)
+    xv._persist(db, 123, "exec_failed", "exec_failed", 0, 2, 18, 20, 2, -50.0, "still failed", False)
+    assert len(db.calls) == 1
+    stmt, params = db.calls[0]
+    assert "execution_status=:s" in stmt
+    assert params["s"] == "exec_failed"
+    assert params["fr"] == "still failed"
+    assert params["m"] == 20
+
+
 def test_defer_failsafe():
     # matched below minimum -> defer
     status, _ = xv.decide_execution_verdict(0, 1, 0, 1, 1, 1, True, 0.0, 20, 0.90, 1, 1)
@@ -904,7 +925,7 @@ _SCHEMA_SNAPSHOT = os.path.join(
 )
 
 
-def _load_default_seats_sql():
+def _load_default_seats_sql(include_failed=False):
     """Capture the default (all-seats) SQL string _load_seats emits."""
     import re
 
@@ -916,6 +937,7 @@ def _load_default_seats_sql():
     class _Args0:
         strategy_id = None
         limit = None
+    _Args0.include_failed = include_failed
 
     db = _FakeDB(rowcount=0)
     xv._load_seats(db, _Args0())
@@ -947,6 +969,14 @@ def test_load_seats_scopes_to_bench_role():
     sql = _load_default_seats_sql().lower()
     assert "ls.role = 'bench'" in sql, f"cohort must be role='bench' (mirrors promote gate): {sql}"
     assert "ls.execution_status in ('pending','verifying')" in sql, sql
+    assert "exec_failed" not in sql, f"default cohort must not reprocess failed seats without flag: {sql}"
+
+
+def test_load_seats_include_failed_reverifies_exec_failed_only():
+    sql = _load_default_seats_sql(include_failed=True).lower()
+    assert "ls.execution_status in ('pending','verifying','exec_failed')" in sql, sql
+    assert "quarantined" not in sql, f"--include-failed must not pull quarantined seats: {sql}"
+    assert "ls.execution_status != 'grandfathered'" in sql, sql
 
 
 def test_load_seats_columns_exist_in_real_schema():
