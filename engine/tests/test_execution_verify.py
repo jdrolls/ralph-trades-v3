@@ -1044,6 +1044,25 @@ def test_load_seats_strategy_id_path_has_no_is_enabled_filter(real_sqlalchemy):
     assert "is_enabled" not in sql, f"--strategy-id path must not gain the is_enabled gate: {sql}"
 
 
+def test_load_historical_seats_includes_bench_live_with_usable_fills_and_excludes_tests(real_sqlalchemy):
+    class _ArgsHist:
+        limit = None
+        match_staleness_days = 90
+
+    db = _FakeDB(rowcount=0)
+    xv._load_historical_seats(db, _ArgsHist())
+    sql = " ".join(db.calls[0][0].split()).lower()
+    assert "ls.role in ('bench','live')" in sql, sql
+    assert "coalesce(ls.role, '') <> 'test'" in sql, sql
+    assert "from live_positions lp" in sql and "join nt_executions ne" in sql, sql
+    assert "coalesce(ne.classification, '') <> 'pre_session_test'" in sql, sql
+    assert (
+        "and (ls.execution_evidence_reset_at is null "
+        "or lp.opened_at >= ls.execution_evidence_reset_at)"
+    ) in sql, sql
+    assert "ls.is_enabled = true" not in sql, "historical mode must include disabled rows with fills"
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # No-ground-truth defer (issue #503)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1521,6 +1540,50 @@ def test_cross_seat_with_null_winner_falls_back_to_single_seat_flooring():
     assert db.calls[0].get("sid") == 7
 
 
+def test_historical_single_seat_roundtrip_loader_filters_after_precise_reset(real_sqlalchemy):
+    class _ArgsHist(_ArgsDry):
+        historical_rescore = True
+        cross_seat_fills = False
+
+    db = _FakeDB(rowcount=0)
+    reset = xv.datetime(2026, 6, 10, 14, 37, 12)
+    base = xv.date(2026, 3, 1)
+    ws, roundtrips = xv._load_roundtrips_for_seat(
+        db, 7, "winner-a", reset, base, _ArgsHist(),
+        seat={"session_start": None, "session_end": None, "trading_days": None},
+    )
+
+    sql = " ".join(db.calls[0][0].split()).lower()
+    params = db.calls[0][1]
+    assert ws == xv.date(2026, 6, 10), ws
+    assert roundtrips == []
+    assert "and (:reset_after is null or lp.opened_at >= :reset_after)" in sql, sql
+    assert params["reset_after"] is reset
+    assert params["start"] == xv.date(2026, 6, 10)
+    assert "winner_id" not in params
+
+
+def test_normal_single_seat_roundtrip_loader_does_not_require_reset_after(real_sqlalchemy):
+    class _ArgsNormal(_ArgsDry):
+        historical_rescore = False
+        cross_seat_fills = False
+
+    db = _FakeDB(rowcount=0)
+    reset = xv.datetime(2026, 6, 10, 14, 37, 12)
+    base = xv.date(2026, 3, 1)
+    ws, _ = xv._load_roundtrips_for_seat(
+        db, 7, "winner-a", reset, base, _ArgsNormal(),
+        seat={"session_start": None, "session_end": None, "trading_days": None},
+    )
+
+    sql = " ".join(db.calls[0][0].split()).lower()
+    params = db.calls[0][1]
+    assert ws == xv.date(2026, 6, 10), ws
+    assert "and (:reset_after is null or lp.opened_at >= :reset_after)" in sql, sql
+    assert params["reset_after"] is None
+    assert params["start"] == xv.date(2026, 6, 10)
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # unmatched_live gate + regime-load fail-safe + wiring (issue #507, Forge F1/F2 + verifier gaps)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1816,6 +1879,133 @@ def test_main_dry_run_never_commits(monkeypatch):
     rc = xv.main(["--dry-run"])
     assert db.commits == 0 and db.rollbacks == 0
     assert rc == 0
+
+
+def test_historical_rescore_writes_report_and_never_persists(monkeypatch, tmp_path):
+    class _HistDB:
+        def __init__(self):
+            self.closed = False
+            self.commits = 0
+            self.rollbacks = 0
+
+        def commit(self):
+            self.commits += 1
+            raise AssertionError("historical mode must not commit")
+
+        def rollback(self):
+            self.rollbacks += 1
+            raise AssertionError("historical mode must not roll back writes")
+
+        def close(self):
+            self.closed = True
+
+    db = _HistDB()
+    fake_src = types.ModuleType("src")
+    fake_db_pkg = types.ModuleType("src.database")
+    fake_conn = types.ModuleType("src.database.connection")
+    fake_conn.SyncSessionLocal = lambda: db
+    monkeypatch.setitem(sys.modules, "src", fake_src)
+    monkeypatch.setitem(sys.modules, "src.database", fake_db_pkg)
+    monkeypatch.setitem(sys.modules, "src.database.connection", fake_conn)
+
+    rows = [
+        {
+            "id": 101, "execution_status": "exec_failed", "winner_id": "winner-a",
+            "contract_size": 0.5, "role": "bench", "is_enabled": False,
+            "account_category": "bench", "account_name": "Bench-1",
+            "strategy_type_id": "orb", "instrument_id": "MNQ.v.0",
+            "base_timeframe": "5m", "parameters": {"sl_ticks": 16},
+            "stored_t0": 1, "stored_t1": 2, "stored_t2": 3,
+            "stored_matched": 6, "stored_regimes": 1, "stored_pnl_gap": -12.5,
+            "has_forward_bench_row": True,
+        },
+        {
+            "id": 202, "execution_status": "execution_verified", "winner_id": "winner-b",
+            "contract_size": 1.0, "role": "live", "is_enabled": True,
+            "account_category": "funded", "account_name": "Live-1",
+            "strategy_type_id": "trend", "instrument_id": "ES.v.0",
+            "base_timeframe": "15m", "parameters": {"sl_ticks": 40},
+            "stored_t0": 0, "stored_t1": 20, "stored_t2": 0,
+            "stored_matched": 20, "stored_regimes": 2, "stored_pnl_gap": 1.0,
+            "has_forward_bench_row": False,
+        },
+    ]
+
+    monkeypatch.setattr(xv, "_load_historical_seats", lambda _db, _args: rows)
+    monkeypatch.setattr(
+        xv,
+        "_seat_to_dict",
+        lambda seat, _db, _ws, _td, _args=None: dict(seat, live_roundtrips=[{"stub": True}]),
+    )
+    monkeypatch.setattr(xv, "_derive_report_archetype_key", lambda seat: f"arch:{seat['id']}")
+
+    def _fake_compute_all(seats, _args, _eta, _workers):
+        return [
+            {
+                "id": 101, "status": "execution_verified", "matched": 21,
+                "t0": 0, "t1": 21, "t2": 0, "unmatched_bt": 1,
+                "unmatched_live": 0, "matched_unscorable": 0, "coverage": 21 / 22,
+                "regimes": 2, "live_pnl": 100.0, "bt_pnl": 90.0,
+                "pnl_gap": 10.0, "reason": "stub verified",
+            },
+            {
+                "id": 202, "status": "exec_failed", "matched": 20,
+                "t0": 0, "t1": 10, "t2": 10, "unmatched_bt": 0,
+                "unmatched_live": 0, "matched_unscorable": 0, "coverage": 1.0,
+                "regimes": 2, "live_pnl": -1.0, "bt_pnl": 20.0,
+                "pnl_gap": -21.0, "reason": "stub failed",
+            },
+        ]
+
+    monkeypatch.setattr(xv, "compute_all_seat_verdicts", _fake_compute_all)
+    monkeypatch.setattr(
+        xv,
+        "persist_seat_result",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("persist called")),
+    )
+    monkeypatch.setattr(
+        xv,
+        "_persist",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("_persist called")),
+    )
+
+    class _ArgsHist:
+        dry_run = False
+        historical_rescore = True
+        historical_report_jsonl = str(tmp_path / "historical.jsonl")
+        limit = None
+        match_staleness_days = 90
+        workers = 1
+
+    rc = xv.run_historical_rescore(_ArgsHist(), 0.0)
+    assert rc == 0
+    assert db.closed is True
+    assert db.commits == 0 and db.rollbacks == 0
+
+    records = [
+        __import__("json").loads(line)
+        for line in (tmp_path / "historical.jsonl").read_text().splitlines()
+    ]
+    seats = [r for r in records if r["record_type"] == "seat"]
+    assert {r["role"] for r in seats} == {"bench", "live"}
+    bench = next(r for r in seats if r["live_strategy_id"] == 101)
+    live = next(r for r in seats if r["live_strategy_id"] == 202)
+    assert bench["current_stored_status"] == "exec_failed"
+    assert bench["recomputed_status"] == "execution_verified"
+    assert bench["stale_status"] is True and bench["retry_recommended"] is True
+    assert bench["deploy_relevance"] == "disabled_bench_historical_evidence"
+    assert live["current_stored_status"] == "execution_verified"
+    assert live["recomputed_status"] == "exec_failed"
+    assert live["stale_status"] is True and live["retry_recommended"] is False
+    summary = next(r for r in records if r["record_type"] == "summary")
+    assert summary["role_counts"] == {"bench": 1, "live": 1}
+    assert summary["stale_status_count"] == 2
+
+
+def test_historical_stale_status_flags_preserve_insufficient_evidence_verified_rows():
+    assert xv._stale_status_flags("exec_failed", "verifying") == (True, True)
+    assert xv._stale_status_flags("execution_verified", "verifying") == (False, False)
+    assert xv._stale_status_flags("execution_verified", "exec_failed") == (True, False)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
