@@ -58,6 +58,12 @@ type BenchRow = {
   // with ?include_provisional=1, or always present on rows from
   // /api/forward-test/bench/provisional. See PRD §7.6.
   tier?: 'graduated' | 'provisional' | 'testing' | 'retired' | 'failed' | 're_evaluate';
+  // #961 — whether this row is a pinned verification cohort seat, and a
+  // computed human-readable explanation of why the row is currently
+  // selected on the bench (pinned / execution-verified / under
+  // investigation / retired / awaiting evidence).
+  verification_pin?: boolean;
+  selection_reason?: string;
 };
 
 // Returned by GET /api/forward-test/bench/provisional. Tier 2 of the
@@ -280,8 +286,16 @@ export default async function ForwardTestPage() {
                           <span className={`inline-block px-2 py-0.5 text-xs font-medium rounded border ${statusColor}`}>
                             {r.status}
                           </span>
+                          {r.verification_pin && (
+                            <span className="inline-block ml-1 px-2 py-0.5 text-xs font-medium rounded border bg-ralph-accent/20 text-ralph-accent border-ralph-accent/30">
+                              PINNED
+                            </span>
+                          )}
                           {r.retire_reason && (
                             <div className="text-xs text-ralph-muted mt-1">{r.retire_reason}</div>
+                          )}
+                          {r.selection_reason && (
+                            <div className="text-xs text-ralph-muted mt-1 italic">{r.selection_reason}</div>
                           )}
                         </td>
                         <td className="px-4 py-2 text-right text-ralph-text font-mono">

@@ -85,6 +85,62 @@ def test_derive_archetype_key_same_axes_same_key_and_band_changes_key():
     assert key1 != key3
 
 
+def test_timeframe_class_known_buckets():
+    assert av.timeframe_class("1m") == "scalp"
+    assert av.timeframe_class("2m") == "scalp"
+    assert av.timeframe_class("3m") == "scalp"
+    assert av.timeframe_class("5m") == "intraday_fast"
+    assert av.timeframe_class("10m") == "intraday_fast"
+    assert av.timeframe_class("15m") == "intraday_fast"
+    assert av.timeframe_class("30m") == "intraday_slow"
+    assert av.timeframe_class("1h") == "intraday_slow"
+    assert av.timeframe_class("2h") == "intraday_slow"
+    assert av.timeframe_class("4h") == "swing"
+    assert av.timeframe_class("1d") == "swing"
+    assert av.timeframe_class("1D") == "swing"
+    assert av.timeframe_class("240m") == "swing"
+
+
+def test_timeframe_class_invalid_inputs_are_unknown():
+    assert av.timeframe_class(None) == "unknown"
+    assert av.timeframe_class("") == "unknown"
+    assert av.timeframe_class("daily") == "unknown"
+    assert av.timeframe_class("0m") == "unknown"
+    assert av.timeframe_class([]) == "unknown"
+    assert av.timeframe_class(_BadStr()) == "unknown"
+
+
+def test_session_window_class_known_unscored_and_other():
+    for session in ("RTH", "NY_EXT", "LONDON", "OVERLAP", "ASIA", "GLOBEX"):
+        assert av.session_window_class(session.lower()) == session
+    assert av.session_window_class(None) == "unscored"
+    assert av.session_window_class("") == "unscored"
+    assert av.session_window_class("CUSTOM") == "other"
+    assert av.session_window_class(_BadStr()) == "unscored"
+
+
+def test_derive_planning_key_adds_timeframe_and_session_segments():
+    key = av.derive_planning_key("MNQ.v.0", 0.5, "orb", "standard", 16, "5m", "RTH")
+    assert key == "MNQ|micro|stop_breakout|tight|intraday_fast|RTH"
+    assert len(key.split("|")) == 6
+
+
+def test_derive_planning_key_fallback_never_raises(monkeypatch):
+    monkeypatch.setattr(av, "instrument_root", lambda _value: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert (
+        av.derive_planning_key("MNQ.v.0", 0.5, "orb", "standard", 16, "5m", "RTH")
+        == "UNKNOWN|standard|type:unknown|unknown|unknown|unscored"
+    )
+
+
+def test_derive_planning_key_timeframe_and_session_are_load_bearing():
+    base = av.derive_planning_key("MNQ.v.0", 0.5, "orb", "standard", 16, "5m", "RTH")
+    slow = av.derive_planning_key("MNQ.v.0", 0.5, "orb", "standard", 16, "30m", "RTH")
+    asia = av.derive_planning_key("MNQ.v.0", 0.5, "orb", "standard", 16, "5m", "ASIA")
+    assert base != slow
+    assert base != asia
+
+
 def test_pool_archetype_evidence_clears_floor_verified_and_regimes_max_not_sum():
     # regimes pool by MAX not SUM: 3 contributors each covering 2 regimes -> pooled 2 (not 6),
     # which also clears the #835-restored floor of 2 (ARCHETYPE_MIN_REGIMES mirrors execution_verify).
