@@ -124,6 +124,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "engine"))
 
 # Dedup key namespace.
 _ALERT_TYPE = "follower_propagation_heartbeat"
+DEFAULT_DEDUP_MINUTES = 240
 
 
 # --------------------------------------------------------------------------- #
@@ -729,8 +730,8 @@ def main() -> int:
                          "held-open divergence never ages out")
     ap.add_argument("--max-lag-minutes", type=int, default=10,
                     help="a net mismatch persisting beyond this is DIVERGENT (default 10)")
-    ap.add_argument("--dedup-minutes", type=int, default=30,
-                    help="page-dedup window per (seat,follower,type) (default 30)")
+    ap.add_argument("--dedup-minutes", type=int, default=DEFAULT_DEDUP_MINUTES,
+                    help="page-dedup window per (seat,follower,type) (default 240)")
     ap.add_argument("--dry-run", action="store_true",
                     help="detect + report but write no dedup row (no page suppression)")
     ap.add_argument("--ct-probe", action=argparse.BooleanOptionalAction, default=True,

@@ -44,6 +44,7 @@ def _make_executor(strategies, md_bars):
     ex.strategies = strategies
     ex._stale_tick_suspect_roots = set()
     ex._stale_tick_suspect_contracts = set()
+    ex._stale_tick_suspect_counts = {}
     ex._nt_contract_key_for_strategy = lambda s: f"{s.instrument_id.replace('.v.0', '')} 06-26"
     md = mock.MagicMock()
     md.is_ready.return_value = True
@@ -75,16 +76,22 @@ def _run(ex, rows, *, should_fire_ret=True, get_db=None):
     ex._notify_stale_tick_suspect = notify
     sf = mock.AsyncMock(return_value=should_fire_ret)
     gdb = get_db if get_db is not None else _fake_get_db(rows)
+    settings = SimpleNamespace(
+        ralph_stale_tick_detection_enabled=True,
+        ralph_stale_tick_nt_threshold_seconds=60.0,
+        ralph_stale_tick_ibkr_fresh_max_age_seconds=60.0,
+        ralph_stale_tick_persistence_probes=2,
+    )
     with mock.patch.object(ex_mod, "get_db", gdb), \
+         mock.patch("src.config.get_settings", return_value=settings), \
          mock.patch("src.live._alert_dedup.should_fire", sf):
         asyncio.run(ex._check_stale_ticks())
     return notify, sf
 
 
-def test_stale_nt_fires_once_and_awaits_dedup():
-    # The CRITICAL + HIGH regression guard: firing the alarm at all proves text()
-    # resolved (no swallowed NameError); sf.await_count == 1 proves should_fire was
-    # AWAITED, not left as a truthy coroutine.
+def test_first_stale_probe_tracks_suspect_but_does_not_page():
+    # The first suspect probe should update executor state only. It must not page
+    # or mutate dedup until the second consecutive stale probe.
     now = datetime.now(timezone.utc)
     ex = _make_executor(
         [SimpleNamespace(instrument_id="GC.v.0")],
@@ -92,26 +99,86 @@ def test_stale_nt_fires_once_and_awaits_dedup():
     )
     rows = [_row("GC 06-26", now - timedelta(seconds=300))]
     notify, sf = _run(ex, rows)
+    assert notify.await_count == 0
+    assert sf.await_count == 0                     # first suspect probe must not mutate dedup
+    assert ex._stale_tick_suspect_roots == {"GC"}
+    assert ex._stale_tick_suspect_counts == {"GC": 1}
+
+
+def test_second_consecutive_stale_probe_sends_one_rollup_and_awaits_dedup():
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0"), SimpleNamespace(instrument_id="NQ.v.0")],
+        {
+            "GC.v.0": now - timedelta(seconds=5),
+            "NQ.v.0": now - timedelta(seconds=6),
+        },
+    )
+    rows = [
+        _row("GC 06-26", now - timedelta(seconds=300)),
+        _row("NQ 06-26", now - timedelta(seconds=240)),
+    ]
+    notify, sf = _run(ex, rows)
+    assert notify.await_count == 0
+    assert sf.await_count == 0
+    assert ex._stale_tick_suspect_roots == {"GC", "NQ"}
+    assert ex._stale_tick_suspect_counts == {"GC": 1, "NQ": 1}
+
+    notify, sf = _run(ex, rows)
     assert notify.await_count == 1
     assert sf.await_count == 1                     # proves the await (async should_fire)
-    assert ex._stale_tick_suspect_roots == {"GC"}
-    assert ex._stale_tick_suspect_contracts == {"GC 06-26"}
-    (finding, _thresh) = notify.await_args.args
-    assert finding.root == "GC"
-    assert finding.nt_contract == "GC 06-26"
+    assert sf.await_args.args == ("stale_tick_suspect", "rollup")
+    assert sf.await_args.kwargs == {"window_minutes": 30}
+    assert ex._stale_tick_suspect_roots == {"GC", "NQ"}
+    assert ex._stale_tick_suspect_contracts == {"GC 06-26", "NQ 06-26"}
+    assert ex._stale_tick_suspect_counts == {"GC": 2, "NQ": 2}
+    (findings, _thresh) = notify.await_args.args
+    assert [f.root for f in findings] == ["GC", "NQ"]
+    assert [f.nt_contract for f in findings] == ["GC 06-26", "NQ 06-26"]
 
 
-def test_dedup_suppresses_second_fire():
+def test_dedup_suppresses_persistent_rollup_repeat():
     now = datetime.now(timezone.utc)
     ex = _make_executor(
         [SimpleNamespace(instrument_id="GC.v.0")],
         {"GC.v.0": now - timedelta(seconds=5)},
     )
     rows = [_row("GC 06-26", now - timedelta(seconds=300))]
+    notify, sf = _run(ex, rows)  # first suspect probe tracks only
+    assert notify.await_count == 0
+    assert sf.await_count == 0
     notify, sf = _run(ex, rows, should_fire_ret=False)  # dedup says "already fired"
     assert notify.await_count == 0                 # suppressed
     assert sf.await_count == 1                      # but the dedup WAS consulted+awaited
     assert ex._stale_tick_suspect_roots == {"GC"}   # suspect set still tracked
+    assert ex._stale_tick_suspect_counts == {"GC": 2}
+
+
+def test_cleared_root_resets_count_without_clearing_persistent_sibling():
+    now = datetime.now(timezone.utc)
+    ex = _make_executor(
+        [SimpleNamespace(instrument_id="GC.v.0"), SimpleNamespace(instrument_id="NQ.v.0")],
+        {
+            "GC.v.0": now - timedelta(seconds=5),
+            "NQ.v.0": now - timedelta(seconds=6),
+        },
+    )
+    stale_rows = [
+        _row("GC 06-26", now - timedelta(seconds=300)),
+        _row("NQ 06-26", now - timedelta(seconds=240)),
+    ]
+    _run(ex, stale_rows)
+    assert ex._stale_tick_suspect_counts == {"GC": 1, "NQ": 1}
+
+    gc_cleared_rows = [
+        _row("GC 06-26", now - timedelta(seconds=10)),
+        _row("NQ 06-26", now - timedelta(seconds=240)),
+    ]
+    notify, sf = _run(ex, gc_cleared_rows)
+    assert notify.await_count == 1
+    assert sf.await_args.args == ("stale_tick_suspect", "rollup")
+    assert ex._stale_tick_suspect_roots == {"NQ"}
+    assert ex._stale_tick_suspect_counts == {"NQ": 2}
 
 
 def test_fresh_heartbeat_no_alarm():
@@ -124,6 +191,7 @@ def test_fresh_heartbeat_no_alarm():
     notify, sf = _run(ex, rows)
     assert notify.await_count == 0
     assert ex._stale_tick_suspect_roots == set()
+    assert ex._stale_tick_suspect_counts == {}
 
 
 def test_empty_heartbeats_failsafe_no_alarm():

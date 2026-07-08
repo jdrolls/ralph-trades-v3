@@ -238,7 +238,7 @@ def test_isc13_ct_probe_off_never_fetches_and_e1_only():
     sv = m.SeatVerdict(strategy_id=243, sim_account="SimCT-Apex3", followers=["APEX"])
     sv.per_follower = [m.FollowerVerdict("APEX", status="ok", master_net=0, follower_net=0)]
     calls, fetch_calls = _install_fakes([_seat()], lambda *a, **k: sv, [], ct_fetch=None)
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False)          # ct_probe defaults False
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)  # ct_probe defaults False
     assert rc == 0 and payload["ok"] == 1 and payload["ct_probe"] is False
     assert fetch_calls == []   # never called
 
@@ -249,7 +249,7 @@ def test_isc10_one_fetch_for_all_accounts():
     sv_ok = m.SeatVerdict(strategy_id=0, sim_account="x", followers=[])
     sv_ok.per_follower = [m.FollowerVerdict("x", status="ok")]
     _, fetch_calls = _install_fakes(seats, lambda *a, **k: sv_ok, [], ct_fetch={})
-    m.run(None, 60, 10, 30, dry_run=False, ct_probe=True)
+    m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
     assert len(fetch_calls) == 1
     assert fetch_calls[0] == sorted(["SimCT-Apex3", "APEX", "SimCT-Apex-2", "PAAPEX"])
 
@@ -261,11 +261,11 @@ def test_isc3_run_surfaces_position_divergent():
     calls, fetch_calls = _install_fakes([_seat()], _REAL_CHECK_SEAT, [True], ct_fetch=ct)
     # Patch only the FILLS fetch so check_seat runs for real with no in-window fills.
     m.fetch_seat_fills = lambda db, seat, now, lb: ([], {"APEX": []})
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
     assert rc == 0 and payload["findings"] == 1
     surf = payload["surfaced"][0]
     assert surf["type"] == "POSITION_DIVERGENT" and surf["root"] == "MNQ"
-    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:POSITION_DIVERGENT", 30)]
+    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:POSITION_DIVERGENT", 240)]
 
 
 def test_isc6_ac3_copier_unreachable_pages_and_e1_still_runs():
@@ -280,7 +280,7 @@ def test_isc6_ac3_copier_unreachable_pages_and_e1_still_runs():
         return sv
     calls, fetch_calls = _install_fakes([_seat()], _check, [True],
                                         ct_fetch=RuntimeError("CT 503"))
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False, ct_probe=True)
     assert rc == 0                                  # fail-closed page, NOT crash
     assert payload["findings"] == 1
     assert payload["surfaced"][0]["type"] == "COPIER_UNREACHABLE"
@@ -293,7 +293,7 @@ def test_isc12_dry_run_reads_ct_but_no_dedup_write():
     ct = {"SimCT-Apex3": [_pos("SimCT-Apex3", 1)], "APEX": []}
     calls, fetch_calls = _install_fakes([_seat()], _REAL_CHECK_SEAT, [], ct_fetch=ct)
     m.fetch_seat_fills = lambda db, seat, now, lb: ([], {"APEX": []})
-    rc, payload = m.run(None, 60, 10, 30, dry_run=True, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True)
     assert payload["findings"] == 1 and fetch_calls == [["APEX", "SimCT-Apex3"]]
     assert calls == []   # dry-run wrote no dedup row
 
@@ -334,7 +334,7 @@ def test_dry_run_with_ct_failure_pages_but_no_dedup():
     sv.per_follower = [m.FollowerVerdict("APEX", status="ok")]
     calls, fetch_calls = _install_fakes([_seat()], lambda *a, **k: sv, [],
                                         ct_fetch=RuntimeError("CT down"))
-    rc, payload = m.run(None, 60, 10, 30, dry_run=True, ct_probe=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True, ct_probe=True)
     assert rc == 0 and payload["findings"] == 1
     assert payload["surfaced"][0]["type"] == "COPIER_UNREACHABLE"
     assert calls == []   # dry-run wrote no dedup row even for the liveness alarm
