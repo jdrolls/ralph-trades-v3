@@ -253,12 +253,12 @@ def test_run_surfaces_divergent_and_dedups():
     sv.per_follower = [m.FollowerVerdict("APEX", root="MNQ", status="divergent",
                                          master_net=1, follower_net=0, detail="d")]
     calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[True])
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
     assert rc == 0
     assert payload["seats_checked"] == 1 and payload["findings"] == 1 and payload["ok"] == 0
     assert payload["surfaced"][0]["type"] == "DIVERGENT" and payload["surfaced"][0]["root"] == "MNQ"
     # Dedup subject must include seat + follower + ROOT + type (distinct divergences page distinctly).
-    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT", 30)]
+    assert calls == [("follower_propagation_heartbeat", "243:APEX:MNQ:DIVERGENT", 240)]
 
 
 def test_run_dedup_suppresses_repeat():
@@ -267,7 +267,7 @@ def test_run_dedup_suppresses_repeat():
     sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
     _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[False])  # deduped
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
     assert payload["findings"] == 0 and payload["suppressed"] == 1
 
 
@@ -277,7 +277,7 @@ def test_run_dry_run_never_calls_dedup():
     sv.per_follower = [m.FollowerVerdict("APEX", status="divergent", master_net=1,
                                          follower_net=0, detail="d")]
     calls = _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
-    rc, payload = m.run(None, 60, 10, 30, dry_run=True)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=True)
     assert payload["findings"] == 1 and calls == []   # dry-run writes no dedup row
 
 
@@ -286,7 +286,7 @@ def test_run_clean_seat_counts_ok():
     sv = m.SeatVerdict(strategy_id=190, sim_account="SimCT-Apex-2", followers=["PAAPEX"])
     sv.per_follower = [m.FollowerVerdict("PAAPEX", status="ok", master_net=0, follower_net=0)]
     _install_fakes([seat], lambda *a, **k: sv, fire_sequence=[])
-    rc, payload = m.run(None, 60, 10, 30, dry_run=False)
+    rc, payload = m.run(None, 60, 10, m.DEFAULT_DEDUP_MINUTES, dry_run=False)
     assert payload["seats_checked"] == 1 and payload["findings"] == 0 and payload["ok"] == 1
 
 

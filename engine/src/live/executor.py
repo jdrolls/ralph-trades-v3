@@ -1198,6 +1198,10 @@ class StrategyExecutor:
         # fresh back month cannot mask a stale traded/front contract on roll day.
         self._stale_tick_suspect_roots: set[str] = set()
         self._stale_tick_suspect_contracts: set[str] = set()
+        # #571 noise guard: require a root to be stale across consecutive probes
+        # before paging, while preserving _stale_tick_suspect_roots immediately
+        # for future observe-only gating/inspection.
+        self._stale_tick_suspect_counts: dict[str, int] = {}
 
         # V4.1.28 (issue #102): Follower-divergence alert dedup keyed by
         # (strategy_id, follower_account); 5-min window matches sim mismatch.
@@ -5664,6 +5668,10 @@ class StrategyExecutor:
 
         nt_threshold = float(getattr(settings, "ralph_stale_tick_nt_threshold_seconds", 60.0))
         ibkr_fresh_max = float(getattr(settings, "ralph_stale_tick_ibkr_fresh_max_age_seconds", 60.0))
+        persistence_probes = max(
+            1,
+            int(getattr(settings, "ralph_stale_tick_persistence_probes", 2)),
+        )
 
         # 1) IBKR reference freshness per live-seat instrument (executor's own feed).
         #    Only instruments with a ready feed contribute — an un-ready seat has no
@@ -5738,14 +5746,31 @@ class StrategyExecutor:
             # Clear any prior suspect set — the feed recovered.
             self._stale_tick_suspect_roots = set()
             self._stale_tick_suspect_contracts = set()
+            self._stale_tick_suspect_counts = {}
             return
 
         # Expose suspect roots/contracts for the default-OFF #904 entry gate.
         # Contracts are authoritative when available; roots stay useful in logs.
-        self._stale_tick_suspect_roots = {f.root for f in findings}
+        findings_by_root = {}
+        for f in findings:
+            existing = findings_by_root.get(f.root)
+            if existing is None or f.nt_last_tick_age_s > existing.nt_last_tick_age_s:
+                findings_by_root[f.root] = f
+        current_roots = set(findings_by_root)
+        self._stale_tick_suspect_roots = current_roots
         self._stale_tick_suspect_contracts = {
             f.nt_contract for f in findings if f.nt_contract
         }
+
+        if not hasattr(self, "_stale_tick_suspect_counts"):
+            self._stale_tick_suspect_counts = {}
+        for root in list(self._stale_tick_suspect_counts):
+            if root not in current_roots:
+                self._stale_tick_suspect_counts.pop(root, None)
+        for root in current_roots:
+            self._stale_tick_suspect_counts[root] = (
+                self._stale_tick_suspect_counts.get(root, 0) + 1
+            )
 
         from src.live._alert_dedup import should_fire
 
@@ -5756,14 +5781,33 @@ class StrategyExecutor:
                 f.root, f.instrument_id, f.nt_contract or "unknown",
                 f.nt_last_tick_age_s, f.ibkr_bar_age_s, nt_threshold,
             )
-            try:
-                # Dedup per root so a persistent freeze pages once per window, not
-                # every 30s recovery tick. should_fire is async — MUST be awaited
-                # (an un-awaited coroutine is always truthy => dedup bypassed).
-                if await should_fire("stale_tick_suspect", f.root, window_minutes=30):
-                    await self._notify_stale_tick_suspect(f, nt_threshold)
-            except Exception as e:
-                log.warning("stale_tick_notify_failed: root=%s err=%s", f.root, str(e))
+
+        eligible_roots = sorted(
+            root for root, count in self._stale_tick_suspect_counts.items()
+            if root in current_roots and count >= persistence_probes
+        )
+        if not eligible_roots:
+            return
+
+        eligible_findings = [findings_by_root[root] for root in eligible_roots]
+        dedup_subject = "rollup"
+        try:
+            # Dedup the class, not the exact root list: if SI pages and NG joins
+            # five minutes later, the operator still gets ONE stale-tick rollup
+            # per window instead of root-list churn re-opening the floodgate.
+            # should_fire is async — MUST be awaited.
+            if await should_fire(
+                "stale_tick_suspect",
+                dedup_subject,
+                window_minutes=30,
+            ):
+                await self._notify_stale_tick_suspect(eligible_findings, nt_threshold)
+        except Exception as e:
+            log.warning(
+                "stale_tick_notify_failed: roots=%s err=%s",
+                ",".join(eligible_roots),
+                str(e),
+            )
 
     async def _notify_stale_tick_suspect(self, finding, nt_threshold_s: float) -> None:
         """#571 Ask #2 — observe-only Telegram alarm for a suspected FROZEN NT feed.
@@ -5782,13 +5826,19 @@ class StrategyExecutor:
         chat_id = settings.telegram_chat_id
         if not token or not chat_id:
             return
+        findings = list(finding) if isinstance(finding, (list, tuple, set)) else [finding]
+        findings = sorted(findings, key=lambda f: f.root)
+        roots = ", ".join(f.root for f in findings)
+        lines = "\n".join(
+            f"- {f.root}: NT tick {f.nt_last_tick_age_s:.0f}s ago "
+            f"(threshold {nt_threshold_s:.0f}s); IBKR {f.instrument_id} live "
+            f"({f.ibkr_bar_age_s:.0f}s old)"
+            for f in findings
+        )
         msg = (
-            f"🚨 <b>Ralph Stale-Tick Suspect: {finding.root}</b>\n\n"
-            f"NT master last tick: {finding.nt_last_tick_age_s:.0f}s ago "
-            f"(threshold {nt_threshold_s:.0f}s)\n"
-            f"IBKR feed for {finding.instrument_id}: live "
-            f"({finding.ibkr_bar_age_s:.0f}s old)\n"
-            f"NT market-data feed may be FROZEN — fills on {finding.root} risk "
+            f"🚨 <b>Ralph Stale-Tick Suspect: {roots}</b>\n\n"
+            f"{lines}\n"
+            f"NT market-data feed may be FROZEN — fills on these roots risk "
             f"being stale. Check the NT chart / data subscription on nt-windows.\n"
             f"(observe-only — no auto-disable; #571)"
         )

@@ -138,6 +138,10 @@ class Settings(BaseSettings):
         default=False,
         description="#904: default-OFF entry gate; when true, skip new entries whose traded NT contract is currently stale_tick_suspect. Missing heartbeat remains UNKNOWN and never gates.",
     )
+    ralph_stale_tick_persistence_probes: int = Field(
+        default=2,
+        description="#571: require this many consecutive stale-tick detector probes for a root before sending the observe-only Telegram alert",
+    )
 
     # V3.8: Timeframe exploration
     ralph_timeframe_exploration: bool = Field(
