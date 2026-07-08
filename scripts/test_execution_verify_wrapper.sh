@@ -131,6 +131,10 @@ grep -q "STARTING" "$TRANSCRIPT" && pass "STARTING Telegram fired" \
                  || fail "STARTING Telegram missing"
 grep -q "python3" "$TRANSCRIPT" && pass "python3 stub was invoked" \
                  || fail "python3 never invoked — aborted before the guarded call"
+grep -q -- "--include-failed" "$TRANSCRIPT" && pass "nightly passes --include-failed" \
+                 || fail "nightly python3 invocation missing --include-failed"
+grep -q -- "--cross-seat-fills" "$TRANSCRIPT" && pass "cross-seat default remains enabled" \
+                 || fail "cross-seat default flag missing"
 if grep -q "FAILED" "$TRANSCRIPT" && grep -q "Exit code: 17" "$TRANSCRIPT"; then
     py=$(grep -n "python3" "$TRANSCRIPT" | head -1 | cut -d: -f1)
     fl=$(grep -n "FAILED" "$TRANSCRIPT" | head -1 | cut -d: -f1)

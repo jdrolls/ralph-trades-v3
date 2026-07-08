@@ -1792,11 +1792,15 @@ def _load_seats(db, args):
             params,
         ).fetchall()
 
+    status_filter = "('pending','verifying','exec_failed')" if getattr(args, "include_failed", False) else "('pending','verifying')"
+
     # Cohort = promotion candidates only: live_strategies.role = 'bench'. This mirrors
     # the promotion gate (refresh_bench.ts promoteVerifiedBenchRows promotes ONLY
     # role='bench' rows) so P2 verifies exactly the seats P3 can promote — verify what
     # gets promoted, nothing else. Excludes role='live' (grandfathered production seats,
-    # also redundantly skipped via execution_status) and role='test'. The prior
+    # also redundantly skipped via execution_status) and role='test'. exec_failed can be
+    # re-verified via --include-failed because it is triage/actionable, not terminal;
+    # quarantined and grandfathered remain outside the default bench cohort. The prior
     # COALESCE(sa.account_type, ...) clause referenced a sim_accounts column that does
     # not exist on the prod schema (the real discriminator is the role column) and
     # crashed every default run; the sim_accounts JOIN existed only for that filter and
@@ -1816,7 +1820,7 @@ def _load_seats(db, args):
             "w.best_session "
             "FROM live_strategies ls "
             "JOIN winners w ON ls.winner_id = w.id "
-            "WHERE ls.execution_status IN ('pending','verifying') "
+            f"WHERE ls.execution_status IN {status_filter} "
             "AND ls.execution_status != 'grandfathered' "
             "AND ls.role = 'bench' "
             "AND ls.is_enabled = true "
@@ -2043,6 +2047,10 @@ def _parse_args(argv=None):
                              "enrolled bench seat inherit a live sibling's full fill history to "
                              "reach min_matched. Per-sibling evidence-epoch flooring preserved; "
                              "size fidelity scored per source seat. Default OFF (validate first).")
+    parser.add_argument("--include-failed", action="store_true",
+                        help="include enabled role='bench' exec_failed seats in the default cohort "
+                             "for re-verification triage. Does not include quarantined or "
+                             "grandfathered seats; --strategy-id still loads any single row.")
     parser.add_argument("--live-monitor", action="store_true",
                         help="#725 AC-7: L3 post-promotion fidelity monitor. Scores role='live' "
                              "is_enabled seats with the SAME T0/T1/P&L engine and auto-demotes a "
