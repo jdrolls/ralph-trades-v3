@@ -670,6 +670,44 @@ def test_compute_signal_parity_marks_firm_floor_expected_gap_explainable_by_gate
     assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
 
 
+def test_compute_signal_parity_firm_floor_config_missing_stays_category_i():
+    """#965 review: firm_floor_config_missing/firm_floor_config_error are
+    operational MISCONFIGURATIONS on a real seat, not protective blocks like
+    the three snapshot-freshness markers — they must NOT be in
+    EXPLAINABLE_GATES, or the post-market audit's only visibility into a
+    broken deployment (missing firm-floor config on a real NULL-DLL seat)
+    gets silently demoted to "explained" and never surfaces.
+    """
+    mod = load_post_market_audit_module()
+    assert "firm_floor_config_missing" not in mod.EXPLAINABLE_GATES
+    assert "firm_floor_config_error" not in mod.EXPLAINABLE_GATES
+    # Still tracked for top_gate attribution/observability.
+    assert "firm_floor_config_missing" in mod.SUPPRESSION_GATE_ORDER
+    assert "firm_floor_config_error" in mod.SUPPRESSION_GATE_ORDER
+
+    log_info = {
+        "signal_emit_by_strategy": {364: 0},
+        "suppression_gates_by_strategy": {364: {"firm_floor_config_missing": 9}},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(364, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 7, 8),
+            run_backtests=True,
+            bt_entry_counts={364: 9},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 9
+    # Gate hits exist (for top_gate observability) but must NOT explain the gap.
+    assert records[0]["expected_gap_explainable"] is False
+    assert records[0]["top_gate"] == "firm_floor_config_missing"
+
+
 def test_compute_signal_parity_does_not_double_count_gate_hits_across_gap_kinds():
     """One gate-hit pool cannot fully explain both emitted and expected gaps."""
     mod = load_post_market_audit_module()

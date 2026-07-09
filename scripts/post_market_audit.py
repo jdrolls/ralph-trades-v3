@@ -3229,14 +3229,22 @@ SUPPRESSION_GATE_ORDER = [
 # expected_but_not_emitted EXPLAINABLE (Category A-E behaviour) and
 # therefore MUST NOT trigger a HARD alert. Bulenox news lockout is the
 # canonical example — firm-side admin lockout is by design.
+#
+# #965 review note: firm_floor_config_missing / firm_floor_config_error are
+# deliberately EXCLUDED here. Unlike the three snapshot-freshness markers
+# (which are the breaker doing its protective job on a healthy seat), a
+# config-missing/config-error state on a real NULL-DLL seat is an
+# OPERATIONAL MISCONFIGURATION — the seat is fail-closed (blocked, money is
+# safe), but demoting it to "explainable" would silence the post-market
+# audit's only visibility into that misconfiguration (the seat would just
+# look like a routine gate-covered gap forever). Leave it as the louder
+# Category I finding so a broken deployment doesn't hide behind this gate.
 EXPLAINABLE_GATES = frozenset({
     "news_lockout",
     "daily_loss_limit",
     "firm_floor_snapshot_breaker",
     "firm_floor_stale_snapshot",
     "firm_floor_no_snapshot",
-    "firm_floor_config_error",
-    "firm_floor_config_missing",
     "startup_no_daily_loss_limit",
 })
 
