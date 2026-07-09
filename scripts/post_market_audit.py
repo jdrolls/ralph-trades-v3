@@ -2855,11 +2855,22 @@ def build_copy_trade_parity_findings(
                 abs((_ts_naive(fill.get("nt_time")) - _ts_naive(center)).total_seconds())
                 for _, fill in extended
             )
-            notes.append(
-                f"{leg_name} leg matched {max_delta:.0f}s from anchor (beyond the strict "
-                f"{window_padding_secs}s window) — likely source/mirror fill-recording skew, "
-                "not a real economic divergence"
-            )
+            if _leg_qty(extended) >= needed_qty:
+                notes.append(
+                    f"{leg_name} leg matched {max_delta:.0f}s from anchor (beyond the strict "
+                    f"{window_padding_secs}s window) — likely source/mirror fill-recording skew, "
+                    "not a real economic divergence"
+                )
+            else:
+                # Extended search helped but still didn't fully close the leg —
+                # do NOT claim "not a real divergence" here. The position still
+                # carries a genuine unclosed-quantity warning from the replay
+                # below; this note must not contradict it.
+                notes.append(
+                    f"{leg_name} leg partially recovered at {max_delta:.0f}s from anchor "
+                    f"(found {_leg_qty(extended):g} of {needed_qty:g} needed) — still short; "
+                    "treat as a genuine divergence, not fully explained by fill-recording skew"
+                )
             return extended
 
         selected_entry = _select_leg_with_fallback(opened, expected_entry_side, "entry")
