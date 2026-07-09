@@ -56,12 +56,13 @@ def _fill(
     *,
     account: str = MIRROR,
     classification: str = "mirror",
+    quantity: float = 1,
 ):
     return {
         "account": account,
         "instrument": "SI JUL26",
         "side": side,
-        "quantity": 1,
+        "quantity": quantity,
         "price": price,
         "nt_time": nt_time,
         "classification": classification,
@@ -234,3 +235,74 @@ def test_copy_trade_source_diagnostics_reusable_across_multiple_mirrors():
     assert round(by_mirror[MIRROR]["source_fill_pnl"], 2) == 100.00
     assert round(by_mirror[mirror_2]["source_fill_pnl"], 2) == 100.00
     assert round(by_mirror[mirror_2]["copy_slippage_pnl"], 2) == 50.00
+
+
+def test_mirror_exit_recorded_before_source_close_is_not_a_phantom_divergence():
+    """#964 (2026-07-08, sid=363/pos=7735) shape: the source's recorded closed_at
+    trails the mirror's real exit fill by 201s (source-side reconciliation lag),
+    landing just outside the 120s strict window. Before the fix this dropped the
+    real exit fill entirely -> "unclosed mirror quantity" warning -> a fabricated
+    $100 divergence. The economics are clean (mirror closed at the same price as
+    the source), so once the extended-window fallback recovers the real exit fill
+    there should be no finding at all."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7735, opened, closed, 100.0), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        # 201s before `closed` -- outside the 120s strict window, inside the 300s fallback.
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 4, 21), quantity=2),
+    ]
+
+    assert audit.build_copy_trade_parity_findings(positions, mirror_fills) == []
+
+
+def test_mirror_exit_extended_window_match_is_flagged_and_clears_the_unclosed_warning():
+    """Same shape as above, but forced visible via entry_suspect so the recovered
+    fill's diagnostics can be inspected directly: no unclosed-quantity warning,
+    mirror_pnl matches source, and a fill_window_notes entry records the skew."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7735, opened, closed, 100.0, entry_suspect=True), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 4, 21), quantity=2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    pos = findings[0]["positions"][0]
+    assert round(pos["mirror_pnl"], 2) == 100.00
+    assert pos["warnings"] == []
+    assert len(pos["fill_window_notes"]) == 1
+    assert "exit leg matched" in pos["fill_window_notes"][0]
+    assert "201s" in pos["fill_window_notes"][0]
+
+
+def test_mirror_exit_beyond_extended_window_stays_unclosed_and_flagged():
+    """A gap wider than the 300s extended fallback must NOT be silently matched --
+    proves the fallback is bounded, not an unlimited nearest-fill search."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7736, opened, closed, 100.0), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        # 522s before `closed` -- beyond even the 300s extended window.
+        _fill("Short", 62.010, _utc(2026, 7, 8, 14, 59, 0), quantity=2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    assert findings[0]["positions"][0]["warnings"] == ["unclosed mirror quantity 2 after replay"]
+    assert findings[0]["positions"][0]["fill_window_notes"] == []
