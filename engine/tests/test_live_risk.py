@@ -7,9 +7,11 @@ Covers:
 """
 
 import asyncio
+import importlib.util
 import logging
 import sys
 from datetime import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -42,6 +44,34 @@ sys.modules["src.config"].MINI_INSTRUMENT_MAP = {}
 from src.live.risk import RiskManager  # noqa: E402
 from src.live.executor import _unrealized_dll_breached  # noqa: E402
 from src.live.session import get_session_config  # noqa: E402
+
+
+def _load_real_config_module():
+    config_path = Path(__file__).resolve().parents[1] / "src" / "config.py"
+    spec = importlib.util.spec_from_file_location("real_config_for_defaults", config_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# ---------------------------------------------------------------------------
+# Settings defaults
+# ---------------------------------------------------------------------------
+
+def test_firm_floor_snapshot_max_age_default_pinned(monkeypatch, tmp_path):
+    monkeypatch.delenv("RALPH_FIRM_FLOOR_SNAPSHOT_MAX_AGE_SECONDS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    config = _load_real_config_module()
+
+    config.get_settings.cache_clear()
+    try:
+        assert (
+            config.get_settings().ralph_firm_floor_snapshot_max_age_seconds
+            == pytest.approx(900.0)
+        )
+    finally:
+        config.get_settings.cache_clear()
 
 
 # ---------------------------------------------------------------------------

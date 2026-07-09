@@ -5,7 +5,7 @@ Coverage targets (#315 HIGH 5-7, pr-test-analyzer):
      (matched, emitted_but_not_executed, expected_but_not_emitted).
   2. HARD-alert gate fires iff expected_but_not_emitted > 0 AND
      data_freshness == 'fresh' AND not bench.
-  3. parse_executor_logs recognises EACH of the 7 real suppression
+  3. parse_executor_logs recognises EACH of the 12 real suppression
      markers AND the list-format startup_no_daily_loss_limit line.
   4. send_hard_telegram_alert with a stub transport — exercises the
      placeholder-cred refusal AND HTTP-status branching.
@@ -351,27 +351,38 @@ _MARKER_FIXTURE = """\
 2026-05-19 14:40:00,000 INFO src.live.executor zero_quantity: strategy_id=12 contract_size=0.0 — skipping
 2026-05-19 14:45:00,000 INFO src.live.executor failure_pause_activated: strategy_id=13 instrument=ES.v.0 failures=3 paused_until=2026-05-19T15:00:00Z
 2026-05-19 14:50:00,000 INFO src.live.executor daily_loss_limit_unrealized_hit: strategy_id=14 unrealized=-500
+2026-05-19 14:50:01,000 INFO src.live.risk 🚨 firm_floor_config_missing: strategy_id=19 firm=tradeify account_size=50000 hwm=52000.0 — real NULL-DLL seat missing firm-floor config; BLOCKING (fail-closed).
+2026-05-19 14:50:02,000 INFO src.live.risk 🚨 firm_floor_no_snapshot: strategy_id=20 firm=tradeify — no fresh nt_account_snapshots broker truth for a real NULL-DLL seat; BLOCKING new entries (fail-closed).
+2026-05-19 14:50:03,000 INFO src.live.risk 🚨 firm_floor_stale_snapshot: strategy_id=21 firm=tradeify snapshot_stale=True — stale/unknown-freshness broker snapshot for a real NULL-DLL seat; BLOCKING (fail-closed).
+2026-05-19 14:50:04,000 INFO src.live.risk 🚨 firm_floor_config_error: strategy_id=22 firm=tradeify account_size=50000 — firm-config lookup failed; BLOCKING (fail-closed): boom
+2026-05-19 14:50:05,000 INFO src.live.risk 🚨 firm_floor_snapshot_breaker: strategy_id=23 firm=tradeify snapshot_balance=50500.00 floor=50000.00 distance=500.00 buffer=2.00x worst_case=500.00 required=1000.00 — real NULL-DLL seat at/near firm trailing floor on FRESH broker truth; BLOCKING new entries.
 2026-05-19 13:00:00,000 INFO src.live.executor startup_no_daily_loss_limit: strategy_ids=[15, 16, 17] — daily_loss_limit is NULL or ≤0, no DLL check will run
 2026-05-19 14:55:00,000 DEBUG src.live.executor entry_price_estimate_failed: strategy_id=18 err=NoQuoteAvailable
 """
 
 
-def test_parse_executor_logs_all_seven_real_markers(tmp_path, monkeypatch):
+def _patch_journalctl_fixture(monkeypatch, mod, fixture: str):
+    def _fake_run(*_a, **_kw):
+        class _R:
+            returncode = 0
+            stdout = fixture
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr(mod, "_line_within_mt_day", lambda *a, **kw: True)
+
+
+def test_parse_executor_logs_all_twelve_real_markers(monkeypatch):
     """Fixture exercises every gate the audit knows about. After parse
     each marker should land in suppression_gates_by_strategy under the
     correct gate key. Regression guard against a phantom (e.g.
     entry_skipped) sneaking back in.
     """
     mod = load_post_market_audit_module()
+    _patch_journalctl_fixture(monkeypatch, mod, _MARKER_FIXTURE)
 
-    log_path = tmp_path / "live-executor.log"
-    log_path.write_text(_MARKER_FIXTURE, encoding="utf-8")
-    monkeypatch.setattr(
-        mod.os.path, "expanduser",
-        lambda p: str(log_path) if "live-executor.log" in p else p,
-    )
-
-    patterns = mod.parse_executor_logs("2026-05-19")
+    patterns = mod.parse_executor_logs("2026-05-19", target_date=date(2026, 5, 19))
     gates = patterns["suppression_gates_by_strategy"]
 
     assert patterns["signal_emit_by_strategy"][10] == 1
@@ -380,6 +391,11 @@ def test_parse_executor_logs_all_seven_real_markers(tmp_path, monkeypatch):
     assert gates[12]["zero_quantity"] == 1
     assert gates[13]["failure_pause"] == 1
     assert gates[14]["daily_loss_limit"] == 1
+    assert gates[19]["firm_floor_config_missing"] == 1
+    assert gates[20]["firm_floor_no_snapshot"] == 1
+    assert gates[21]["firm_floor_stale_snapshot"] == 1
+    assert gates[22]["firm_floor_config_error"] == 1
+    assert gates[23]["firm_floor_snapshot_breaker"] == 1
     # startup_no_daily_loss_limit emits a strategy_ids=[a,b,c] list —
     # parser must distribute the count across all three IDs.
     assert gates[15]["startup_no_daily_loss_limit"] == 1
@@ -388,24 +404,35 @@ def test_parse_executor_logs_all_seven_real_markers(tmp_path, monkeypatch):
     assert gates[18]["entry_price_estimate_failed"] == 1
 
 
-def test_parse_executor_logs_rejects_phantom_entry_skipped(tmp_path, monkeypatch):
+def test_parse_executor_logs_captures_firm_floor_stale_snapshot(monkeypatch):
+    mod = load_post_market_audit_module()
+
+    _patch_journalctl_fixture(
+        monkeypatch,
+        mod,
+        "2026-07-08 15:21:00,000 INFO src.live.risk 🚨 firm_floor_stale_snapshot: "
+        "strategy_id=364 firm=tradeify snapshot_stale=True — stale/unknown-freshness "
+        "broker snapshot for a real NULL-DLL seat; BLOCKING (fail-closed).\n",
+    )
+
+    patterns = mod.parse_executor_logs("2026-07-08", target_date=date(2026, 7, 8))
+
+    assert patterns["suppression_gates_by_strategy"][364]["firm_floor_stale_snapshot"] == 1
+
+
+def test_parse_executor_logs_rejects_phantom_entry_skipped(monkeypatch):
     """A log line containing literal `entry_skipped` should NOT be
     routed to any gate bucket — the marker was removed in #315 BLOCKER 1.
     Regression test against the phantom re-appearing.
     """
     mod = load_post_market_audit_module()
-
-    log_path = tmp_path / "live-executor.log"
-    log_path.write_text(
+    _patch_journalctl_fixture(
+        monkeypatch,
+        mod,
         "2026-05-19 14:30:01 INFO src.live.executor entry_skipped: strategy_id=99 reason=fake\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        mod.os.path, "expanduser",
-        lambda p: str(log_path) if "live-executor.log" in p else p,
     )
 
-    patterns = mod.parse_executor_logs("2026-05-19")
+    patterns = mod.parse_executor_logs("2026-05-19", target_date=date(2026, 5, 19))
     # 99 should NOT appear in any gate bucket — the line is unmatched.
     assert 99 not in patterns["suppression_gates_by_strategy"], (
         "entry_skipped marker is a phantom and should NEVER match"
@@ -617,6 +644,68 @@ def test_compute_signal_parity_marks_expected_gap_explainable_by_gate_counts():
     assert records[0]["expected_but_not_emitted"] == 3
     assert records[0]["expected_gap_explainable"] is True
     assert records[0]["top_gate"] == "startup_no_daily_loss_limit"
+
+
+def test_compute_signal_parity_marks_firm_floor_expected_gap_explainable_by_gate_counts():
+    mod = load_post_market_audit_module()
+    log_info = {
+        "signal_emit_by_strategy": {364: 0},
+        "suppression_gates_by_strategy": {364: {"firm_floor_stale_snapshot": 9}},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(364, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 7, 8),
+            run_backtests=True,
+            bt_entry_counts={364: 9},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 9
+    assert records[0]["expected_gap_explainable"] is True
+    assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
+
+
+def test_compute_signal_parity_firm_floor_config_missing_stays_category_i():
+    """#965 review: firm_floor_config_missing/firm_floor_config_error are
+    operational MISCONFIGURATIONS on a real seat, not protective blocks like
+    the three snapshot-freshness markers — they must NOT be in
+    EXPLAINABLE_GATES, or the post-market audit's only visibility into a
+    broken deployment (missing firm-floor config on a real NULL-DLL seat)
+    gets silently demoted to "explained" and never surfaces.
+    """
+    mod = load_post_market_audit_module()
+    assert "firm_floor_config_missing" not in mod.EXPLAINABLE_GATES
+    assert "firm_floor_config_error" not in mod.EXPLAINABLE_GATES
+    # Still tracked for top_gate attribution/observability.
+    assert "firm_floor_config_missing" in mod.SUPPRESSION_GATE_ORDER
+    assert "firm_floor_config_error" in mod.SUPPRESSION_GATE_ORDER
+
+    log_info = {
+        "signal_emit_by_strategy": {364: 0},
+        "suppression_gates_by_strategy": {364: {"firm_floor_config_missing": 9}},
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(364, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 7, 8),
+            run_backtests=True,
+            bt_entry_counts={364: 9},
+        )
+
+    assert records[0]["expected_but_not_emitted"] == 9
+    # Gate hits exist (for top_gate observability) but must NOT explain the gap.
+    assert records[0]["expected_gap_explainable"] is False
+    assert records[0]["top_gate"] == "firm_floor_config_missing"
 
 
 def test_compute_signal_parity_does_not_double_count_gate_hits_across_gap_kinds():
