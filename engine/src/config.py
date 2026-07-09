@@ -349,11 +349,12 @@ class Settings(BaseSettings):
     ralph_firm_floor_snapshot_breaker_enabled: bool = Field(default=False)
     # #829/#929: a broker snapshot arrival older than this (NOW − received_at,
     # seconds) is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
-    # NT publishes every ~60s; 180s tolerates a couple of missed beats but blocks a
-    # genuine feed outage. Far tighter than any firm daily-reset boundary, so a
-    # cross-day-stale snapshot is always blocked (the #472/#629 boundary is owned by
-    # the EOD HWM ratchet in the daily balance pipeline, not by this intraday gate).
-    ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=180.0)
+    # Empirically, real-account RTH gaps run p90 300-420s / max 600-1260s; 900s
+    # clears normal cadence while still catching genuine multi-hour outages. Far
+    # tighter than any firm daily-reset boundary, so a cross-day-stale snapshot is
+    # always blocked (the #472/#629 boundary is owned by the EOD HWM ratchet in
+    # the daily balance pipeline, not by this intraday gate).
+    ralph_firm_floor_snapshot_max_age_seconds: float = Field(default=900.0)
 
     # V4.0: Performance Monitoring
     ralph_winner_reeval_enabled: bool = Field(default=True)

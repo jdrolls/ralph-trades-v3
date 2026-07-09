@@ -1820,6 +1820,26 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                 m = re.search(r"strategy_id=(\d+)", line)
                 if m:
                     patterns["suppression_gates_by_strategy"][int(m.group(1))]["daily_loss_limit"] += 1
+            elif "firm_floor_config_missing" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_config_missing"] += 1
+            elif "firm_floor_no_snapshot" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_no_snapshot"] += 1
+            elif "firm_floor_stale_snapshot" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_stale_snapshot"] += 1
+            elif "firm_floor_config_error" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_config_error"] += 1
+            elif "firm_floor_snapshot_breaker" in line:
+                m = re.search(r"strategy_id=(\d+)", line)
+                if m:
+                    patterns["suppression_gates_by_strategy"][int(m.group(1))]["firm_floor_snapshot_breaker"] += 1
             elif "startup_no_daily_loss_limit" in line:
                 # Session-wide marker — strategy_ids=[a,b,c] list, not a single id.
                 ids = re.findall(r"\b(\d+)\b", line.split("strategy_ids=", 1)[-1] if "strategy_ids=" in line else "")
@@ -1837,7 +1857,7 @@ def parse_executor_logs(ssh_date_str, target_date=None):
                     patterns["suppression_gates_by_strategy"][int(m.group(1))]["entry_price_estimate_failed"] += 1
             # NOTE: there is no `entry_skipped` marker emitted by executor.py.
             # Verified 2026-05-19 against engine/src/live/executor.py — the
-            # canonical entry-refusal markers are the seven cases above.
+            # canonical entry-refusal markers are the twelve cases above.
             # If a new marker is added there, append the branch HERE and
             # add the gate key to SUPPRESSION_GATE_ORDER below.
     except Exception as e:
@@ -3193,6 +3213,11 @@ SUPPRESSION_GATE_ORDER = [
     "sl_bar_overlap",
     "news_lockout",
     "daily_loss_limit",
+    "firm_floor_snapshot_breaker",
+    "firm_floor_stale_snapshot",
+    "firm_floor_no_snapshot",
+    "firm_floor_config_error",
+    "firm_floor_config_missing",
     "failure_pause",
     "zero_quantity",
     "entry_price_estimate_failed",
@@ -3207,6 +3232,11 @@ SUPPRESSION_GATE_ORDER = [
 EXPLAINABLE_GATES = frozenset({
     "news_lockout",
     "daily_loss_limit",
+    "firm_floor_snapshot_breaker",
+    "firm_floor_stale_snapshot",
+    "firm_floor_no_snapshot",
+    "firm_floor_config_error",
+    "firm_floor_config_missing",
     "startup_no_daily_loss_limit",
 })
 

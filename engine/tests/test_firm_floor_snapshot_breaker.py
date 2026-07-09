@@ -272,12 +272,15 @@ class TestFirmFloorPrecedence:
 
 class TestComputeSnapshotStale:
 
+    def test_default_snapshot_staleness_threshold_pinned(self):
+        assert NT_SNAPSHOT_STALENESS_SECONDS == 900.0
+
     def test_none_received_at_is_stale(self):
         assert _compute_snapshot_stale(None, datetime.utcnow()) is True
 
     def test_fresh_snapshot_not_stale(self):
         now = datetime.utcnow()
-        received = now - timedelta(seconds=30)  # well within 180s
+        received = now - timedelta(seconds=30)  # well within threshold
         assert _compute_snapshot_stale(received, now) is False
 
     def test_old_snapshot_is_stale(self):
@@ -287,7 +290,7 @@ class TestComputeSnapshotStale:
 
     def test_cross_day_snapshot_is_stale_reset_boundary(self):
         """Constraint (d): a snapshot from a prior trading day is far beyond the
-        freshness threshold → stale → BLOCK. The freshness window (180s) is ≪ one
+        freshness threshold → stale → BLOCK. The freshness window is ≪ one
         firm trading day, so no cross-day snapshot is ever trusted."""
         now = datetime.utcnow()
         yesterday = now - timedelta(days=1)

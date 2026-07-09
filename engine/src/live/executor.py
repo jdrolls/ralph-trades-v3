@@ -329,13 +329,16 @@ def _compute_real_balance_stale(
     return (now - ts).total_seconds() > threshold_seconds
 
 
-# #829/#929: a broker snapshot arrival (nt_account_snapshots.received_at) older
-# than this is treated as STALE by the firm-floor breaker → BLOCK (fail-closed).
-# NT publishes an AccountItemUpdate snapshot every ~60s; 180s tolerates a couple
-# of missed beats but blocks a genuine outage. This is the DEFAULT; the live
-# value is read from settings.ralph_firm_floor_snapshot_max_age_seconds at call
-# time.
-NT_SNAPSHOT_STALENESS_SECONDS = 180.0
+# #829/#929/#965: a broker snapshot arrival (nt_account_snapshots.received_at)
+# older than this is treated as STALE by the firm-floor breaker → BLOCK
+# (fail-closed). A 2026-07-08 RTH fleet-wide query across all real funded
+# accounts showed normal CrossTrade/NT snapshot gaps at p90 300-420s with
+# routine maxes 600-1260s, so 180s was tighter than normal delivery cadence.
+# 900s clears ordinary cadence while remaining far tighter than the multi-hour
+# outage patterns this gate must still catch (see #620/#888). This is the
+# DEFAULT; the live value is read from
+# settings.ralph_firm_floor_snapshot_max_age_seconds at call time.
+NT_SNAPSHOT_STALENESS_SECONDS = 900.0
 
 
 def _compute_snapshot_stale(
