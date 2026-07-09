@@ -56,12 +56,13 @@ def _fill(
     *,
     account: str = MIRROR,
     classification: str = "mirror",
+    quantity: float = 1,
 ):
     return {
         "account": account,
         "instrument": "SI JUL26",
         "side": side,
-        "quantity": 1,
+        "quantity": quantity,
         "price": price,
         "nt_time": nt_time,
         "classification": classification,
@@ -234,3 +235,170 @@ def test_copy_trade_source_diagnostics_reusable_across_multiple_mirrors():
     assert round(by_mirror[MIRROR]["source_fill_pnl"], 2) == 100.00
     assert round(by_mirror[mirror_2]["source_fill_pnl"], 2) == 100.00
     assert round(by_mirror[mirror_2]["copy_slippage_pnl"], 2) == 50.00
+
+
+def test_mirror_exit_recorded_before_source_close_is_not_a_phantom_divergence():
+    """#964 (2026-07-08, sid=363/pos=7735) shape: the source's recorded closed_at
+    trails the mirror's real exit fill by 201s (source-side reconciliation lag),
+    landing just outside the 120s strict window. Before the fix this dropped the
+    real exit fill entirely -> "unclosed mirror quantity" warning -> a fabricated
+    $100 divergence. The economics are clean (mirror closed at the same price as
+    the source), so once the extended-window fallback recovers the real exit fill
+    there should be no finding at all."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7735, opened, closed, 100.0), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        # 201s before `closed` -- outside the 120s strict window, inside the 300s fallback.
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 4, 21), quantity=2),
+    ]
+
+    assert audit.build_copy_trade_parity_findings(positions, mirror_fills) == []
+
+
+def test_mirror_exit_extended_window_match_is_flagged_and_clears_the_unclosed_warning():
+    """Same shape as above, but forced visible via entry_suspect so the recovered
+    fill's diagnostics can be inspected directly: no unclosed-quantity warning,
+    mirror_pnl matches source, and a fill_window_notes entry records the skew."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7735, opened, closed, 100.0, entry_suspect=True), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 4, 21), quantity=2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    pos = findings[0]["positions"][0]
+    assert round(pos["mirror_pnl"], 2) == 100.00
+    assert pos["warnings"] == []
+    assert len(pos["fill_window_notes"]) == 1
+    assert "exit leg matched" in pos["fill_window_notes"][0]
+    assert "201s" in pos["fill_window_notes"][0]
+
+
+def test_mirror_exit_beyond_extended_window_stays_unclosed_and_flagged():
+    """A gap wider than the 300s extended fallback must NOT be silently matched --
+    proves the fallback is bounded, not an unlimited nearest-fill search."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7736, opened, closed, 100.0), "quantity": 2},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=2),
+        # 522s before `closed` -- beyond even the 300s extended window.
+        _fill("Short", 62.010, _utc(2026, 7, 8, 14, 59, 0), quantity=2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    assert findings[0]["positions"][0]["warnings"] == ["unclosed mirror quantity 2 after replay"]
+    assert findings[0]["positions"][0]["fill_window_notes"] == []
+
+
+def test_partial_extended_match_does_not_overclaim_not_a_real_divergence():
+    """The extended window can find MORE quantity than the strict pass without
+    finding ENOUGH to close the leg. That must not emit the "not a real
+    economic divergence" note (which would contradict the genuine unclosed
+    warning sitting right next to it) -- it should be labeled as still short
+    and genuinely divergent."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7737, opened, closed, 100.0), "quantity": 3},
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 3), quantity=3),
+        # In the strict 120s window (delta 42s).
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 7, 0), quantity=1),
+        # Only reachable via the 300s extended window (delta 201s) -- still
+        # leaves the leg 1 short of the needed quantity 3.
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 4, 21), quantity=1),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    pos = findings[0]["positions"][0]
+    assert pos["warnings"] == ["unclosed mirror quantity 1 after replay"]
+    assert len(pos["fill_window_notes"]) == 1
+    note = pos["fill_window_notes"][0]
+    assert "partially recovered" in note
+    assert "still short" in note
+    assert "not a real" not in note
+
+
+def test_entry_leg_beyond_strict_window_matches_via_extended_fallback():
+    """The fallback is symmetric -- it must also recover an ENTRY fill that
+    lands outside the strict window relative to opened_at, not just exit
+    fills relative to closed_at."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        {**_position(7738, opened, closed, 100.0, entry_suspect=True), "quantity": 2},
+    ]
+    mirror_fills = [
+        # 200s before `opened` -- outside the 120s strict window, inside the
+        # 300s fallback. No other Long fill exists, so the strict pass finds 0.
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 44, 44), quantity=2),
+        _fill("Short", 62.010, _utc(2026, 7, 8, 15, 7, 40), quantity=2),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills)
+
+    assert len(findings) == 1
+    pos = findings[0]["positions"][0]
+    assert round(pos["mirror_pnl"], 2) == 100.00
+    assert pos["warnings"] == []
+    assert len(pos["fill_window_notes"]) == 1
+    assert "entry leg matched" in pos["fill_window_notes"][0]
+    assert "200s" in pos["fill_window_notes"][0]
+
+
+def test_source_diagnostics_leg_also_uses_extended_window_fallback():
+    """The fallback applies to BOTH call sites of _position_fills -- the mirror
+    leg and the source-diagnostics leg used for source_fill_pnl/copy_slippage_pnl.
+    Here the MIRROR fills close cleanly inside the strict window; only the
+    SOURCE's own exit fill lands outside it (mirroring the real #964 shape,
+    where source-side reconciliation lagged the true fill time)."""
+    audit = load_post_market_audit_module()
+    opened = _utc(2026, 7, 8, 14, 48, 4)
+    closed = _utc(2026, 7, 8, 15, 7, 42)
+    positions = [
+        _position(7739, opened, closed, 100.0),
+    ]
+    source_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 5), account=SOURCE, classification="matched_order"),
+        # 201s before `closed` -- outside the strict window for the source leg too.
+        _fill("Short", 62.020, _utc(2026, 7, 8, 15, 4, 21), account=SOURCE, classification="matched_position"),
+    ]
+    mirror_fills = [
+        _fill("Long", 62.000, _utc(2026, 7, 8, 14, 48, 5)),
+        _fill("Short", 62.015, _utc(2026, 7, 8, 15, 7, 40)),
+    ]
+
+    findings = audit.build_copy_trade_parity_findings(positions, mirror_fills, source_fills)
+
+    assert len(findings) == 1
+    pos = findings[0]["positions"][0]
+    assert round(pos["mirror_pnl"], 2) == 75.00
+    assert round(pos["source_fill_pnl"], 2) == 100.00
+    assert pos["source_warnings"] == []
+    assert pos["warnings"] == []
+    assert len(pos["fill_window_notes"]) == 1
+    assert "exit leg matched" in pos["fill_window_notes"][0]
+    assert "201s" in pos["fill_window_notes"][0]

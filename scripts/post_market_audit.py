@@ -111,6 +111,7 @@ NEEDS_REVIEW_CATS = frozenset({
 })
 
 COPY_TRADE_WINDOW_PADDING_SECS = 120
+COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS = 300
 COPY_TRADE_PNL_TOLERANCE_DOLLARS = 1.0
 
 # Point value per full price point. Used only by the post-market copy-trade
@@ -2759,6 +2760,7 @@ def build_copy_trade_parity_findings(
     source_fills: list[dict] | None = None,
     *,
     window_padding_secs: int = COPY_TRADE_WINDOW_PADDING_SECS,
+    extended_window_padding_secs: int = COPY_TRADE_EXTENDED_WINDOW_PADDING_SECS,
     pnl_tolerance: float = COPY_TRADE_PNL_TOLERANCE_DOLLARS,
 ) -> list[dict]:
     """Compare source live_positions P&L against actual mirror NT executions.
@@ -2794,12 +2796,12 @@ def build_copy_trade_parity_findings(
         pos: dict,
         opened: pd.Timestamp,
         closed: pd.Timestamp,
-    ) -> list[dict]:
+    ) -> tuple[list[dict], list[str]]:
         expected_entry_side = "Long" if float(pos.get("quantity") or 0) > 0 else "Short"
         expected_exit_side = "Short" if expected_entry_side == "Long" else "Long"
         needed_qty = abs(float(pos.get("quantity") or 0)) or 1.0
 
-        def _select_leg_fills(center, expected_side: str) -> list[tuple[int, dict]]:
+        def _select_leg_fills(center, expected_side: str, padding_secs: int) -> list[tuple[int, dict]]:
             center_ts = _ts_naive(center)
             candidates = []
             for fill_idx, fill in all_fills:
@@ -2809,7 +2811,7 @@ def build_copy_trade_parity_findings(
                     continue
                 fill_ts = _ts_naive(fill.get("nt_time"))
                 delta = abs((fill_ts - center_ts).total_seconds())
-                if delta <= window_padding_secs:
+                if delta <= padding_secs:
                     candidates.append((delta, fill_idx, fill))
             selected = []
             qty_seen = 0.0
@@ -2823,15 +2825,63 @@ def build_copy_trade_parity_findings(
                     break
             return selected
 
-        selected_entry = _select_leg_fills(opened, expected_entry_side)
-        selected_exit = _select_leg_fills(closed, expected_exit_side)
+        def _leg_qty(selected: list[tuple[int, dict]]) -> float:
+            total = 0.0
+            for _, fill in selected:
+                try:
+                    total += abs(float(fill.get("quantity") or 0))
+                except (TypeError, ValueError):
+                    pass
+            return total
+
+        notes: list[str] = []
+
+        def _select_leg_with_fallback(center, expected_side: str, leg_name: str) -> list[tuple[int, dict]]:
+            # Primary pass: the standard window. Source-side fill recording
+            # (matched_position_backfill / reconciliation lag) can trail the
+            # true execution time, so a mirror fill that closed the SAME
+            # round-trip can legitimately land outside the strict window even
+            # though it is not a real economic divergence — only fall back to
+            # a wider search when the strict pass leaves the leg short, and
+            # only accept the fallback if it actually finds MORE quantity
+            # (never silently prefer a farther match over a closer complete one).
+            strict = _select_leg_fills(center, expected_side, window_padding_secs)
+            if _leg_qty(strict) >= needed_qty or extended_window_padding_secs <= window_padding_secs:
+                return strict
+            extended = _select_leg_fills(center, expected_side, extended_window_padding_secs)
+            if _leg_qty(extended) <= _leg_qty(strict):
+                return strict
+            max_delta = max(
+                abs((_ts_naive(fill.get("nt_time")) - _ts_naive(center)).total_seconds())
+                for _, fill in extended
+            )
+            if _leg_qty(extended) >= needed_qty:
+                notes.append(
+                    f"{leg_name} leg matched {max_delta:.0f}s from anchor (beyond the strict "
+                    f"{window_padding_secs}s window) — likely source/mirror fill-recording skew, "
+                    "not a real economic divergence"
+                )
+            else:
+                # Extended search helped but still didn't fully close the leg —
+                # do NOT claim "not a real divergence" here. The position still
+                # carries a genuine unclosed-quantity warning from the replay
+                # below; this note must not contradict it.
+                notes.append(
+                    f"{leg_name} leg partially recovered at {max_delta:.0f}s from anchor "
+                    f"(found {_leg_qty(extended):g} of {needed_qty:g} needed) — still short; "
+                    "treat as a genuine divergence, not fully explained by fill-recording skew"
+                )
+            return extended
+
+        selected_entry = _select_leg_with_fallback(opened, expected_entry_side, "entry")
+        selected_exit = _select_leg_with_fallback(closed, expected_exit_side, "exit")
         selected_pairs = sorted(
             {fill_idx: fill for fill_idx, fill in [*selected_entry, *selected_exit]}.items(),
             key=lambda item: _ts_naive(item[1].get("nt_time")),
         )
         for fill_idx, _ in selected_pairs:
             used_indices.add(fill_idx)
-        return [fill for _, fill in selected_pairs]
+        return [fill for _, fill in selected_pairs], notes
 
     for pos in source_positions or []:
         closed_at = pos.get("closed_at")
@@ -2850,7 +2900,7 @@ def build_copy_trade_parity_findings(
 
         opened = _ts_naive(opened_at)
         closed = _ts_naive(closed_at)
-        fills = _position_fills(
+        fills, fill_window_notes = _position_fills(
             mirror_by_account_root.get((mirror_account, root), []),
             used_fill_indices_by_leg[(sid, mirror_account, root)],
             pos,
@@ -2862,9 +2912,10 @@ def build_copy_trade_parity_findings(
         source_fill_pnl = None
         copy_slippage_pnl = None
         source_warnings = []
+        source_window_notes = []
         source_all_fills = source_by_account_root.get((source_account, root), [])
         if source_fills is not None and source_account and source_all_fills:
-            source_diag_fills = _position_fills(
+            source_diag_fills, source_window_notes = _position_fills(
                 source_all_fills,
                 used_fill_indices_by_leg[(sid, source_account, root, mirror_account)],
                 pos,
@@ -2936,6 +2987,7 @@ def build_copy_trade_parity_findings(
             "fills": fills,
             "roundtrips": reconstructed["roundtrips"],
             "warnings": reconstructed["warnings"],
+            "fill_window_notes": [*fill_window_notes, *source_window_notes],
             "diverged": diverged,
         })
 
@@ -3117,11 +3169,15 @@ def print_copy_trade_parity(findings: list[dict]) -> None:
                 f" copy_slip=${p['copy_slippage_pnl']:,.2f}"
                 if p.get("copy_slippage_pnl") is not None else ""
             )
+            window_note = (
+                f" note={'; '.join(p['fill_window_notes'])}"
+                if p.get("fill_window_notes") else ""
+            )
             print(
                 f"    pos={p.get('position_id')} source=${p['source_pnl']:,.2f} "
                 f"mirror=${p['mirror_pnl']:,.2f}{source_fill_part}{slippage_part} "
                 f"suspect={str(p.get('entry_suspect')).lower()} "
-                f"fills=[{fills_desc}]{warn}"
+                f"fills=[{fills_desc}]{warn}{window_note}"
             )
 
 
