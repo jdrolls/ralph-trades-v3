@@ -3773,6 +3773,44 @@ FIRM_FLOOR_PROTECTIVE_GATES = (
     "firm_floor_stale_snapshot",
 )
 
+
+def _loud_firm_floor_config_gate(gates: dict | None) -> str | None:
+    """Pick count-dominant firm-floor config failure attribution.
+
+    Ties follow SUPPRESSION_GATE_ORDER so render output is deterministic.
+    """
+    gates = gates or {}
+    gate_rank = {name: idx for idx, name in enumerate(SUPPRESSION_GATE_ORDER)}
+    candidates = [
+        (name, int(gates.get(name, 0)))
+        for name in SUPPRESSION_GATE_ORDER
+        if name in FIRM_FLOOR_LOUD_CONFIG_GATES
+        and int(gates.get(name, 0)) > 0
+    ]
+    if not candidates:
+        return None
+    return max(
+        candidates,
+        key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
+    )[0]
+
+
+def _loud_firm_floor_config_detail(
+    *,
+    loud_config_gate: str,
+    gates: dict,
+    record_top_gate: str | None,
+    demotion_label: str,
+) -> str:
+    loud_count = int(gates.get(loud_config_gate, 0))
+    return (
+        f" Loud firm-floor config failure `{loud_config_gate}` "
+        f"was observed count={loud_count}; finding.top_gate "
+        f"uses this dominant loud attribution while the record "
+        f"top_gate remains `{record_top_gate or 'unknown'}`. "
+        f"This config failure intentionally prevented {demotion_label}."
+    )
+
 # Issue #384 — execution cross-check tolerance for the `expected_but_not_emitted`
 # HARD alert. A strategy that EXECUTED approximately its backtest count is NOT a
 # real non-emission; the `signals_emitted_today` counter is a broken telemetry
@@ -4262,28 +4300,6 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
         )[0]
 
-    def _loud_firm_floor_config_gate(r: dict) -> str | None:
-        """Pick the loud config attribution for an unexplained expected gap.
-
-        This intentionally does not alter the record-level top_gate ordering:
-        records keep their existing most-specific gate label, while a hard
-        finding with config-missing/error evidence attributes to the loud
-        operational failure that prevented D_RISK_GATE demotion.
-        """
-        gates = r.get("suppression_gates_fired") or {}
-        candidates = [
-            (name, int(gates.get(name, 0)))
-            for name in SUPPRESSION_GATE_ORDER
-            if name in FIRM_FLOOR_LOUD_CONFIG_GATES
-            and int(gates.get(name, 0)) > 0
-        ]
-        if not candidates:
-            return None
-        return max(
-            candidates,
-            key=lambda kv: (kv[1], -gate_rank.get(kv[0], 999)),
-        )[0]
-
     def _chronic_firm_floor_contributors(r: dict) -> list[dict]:
         chronic = [
             b for b in (r.get("firm_floor_blocks") or [])
@@ -4305,17 +4321,32 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
             continue
         emitted_gap_explainable = r.get("emitted_gap_explainable", r["explainable"])
         if r["emitted_but_not_executed"] >= 1 and not emitted_gap_explainable:
+            loud_config_gate = _loud_firm_floor_config_gate(
+                r.get("suppression_gates_fired")
+            )
+            hard_top_gate = loud_config_gate or r["top_gate"]
+            hard_gates = dict(r["suppression_gates_fired"])
+            loud_config_detail = (
+                _loud_firm_floor_config_detail(
+                    loud_config_gate=loud_config_gate,
+                    gates=hard_gates,
+                    record_top_gate=r.get("top_gate"),
+                    demotion_label="protective-count explainable demotion",
+                )
+                if loud_config_gate else ""
+            )
             findings.append({
                 "kind": "I_SUPPRESSION_DIVERGENCE",
                 "strategy_id": r["strategy_id"],
                 "subkind": "emitted_but_not_executed",
                 "count": r["emitted_but_not_executed"],
-                "top_gate": r["top_gate"],
-                "gates": dict(r["suppression_gates_fired"]),
+                "top_gate": hard_top_gate,
+                "gates": hard_gates,
                 "detail": (
                     f"Engine emitted {r['signals_emitted_today']} signal(s) but only "
                     f"{r['signals_executed_today']} reached the broker. Top gate: "
-                    f"{r['top_gate'] or 'unknown'}."
+                    f"{hard_top_gate or 'unknown'}."
+                    f"{loud_config_detail}"
                 ),
             })
         if (
@@ -4502,23 +4533,23 @@ def render_signal_parity(records: list[dict]) -> tuple[list[str], list[dict]]:
                         ),
                     })
                 else:
-                    loud_config_gate = _loud_firm_floor_config_gate(r)
+                    loud_config_gate = _loud_firm_floor_config_gate(
+                        r.get("suppression_gates_fired")
+                    )
                     hard_top_gate = loud_config_gate
                     hard_gates = (
                         dict(r["suppression_gates_fired"])
                         if loud_config_gate else {}
                     )
-                    loud_config_detail = ""
-                    if loud_config_gate:
-                        loud_count = hard_gates.get(loud_config_gate, 0)
-                        loud_config_detail = (
-                            f" Loud firm-floor config failure `{loud_config_gate}` "
-                            f"was observed count={loud_count}; finding.top_gate "
-                            f"uses this dominant loud attribution while the record "
-                            f"top_gate remains `{r.get('top_gate') or 'unknown'}`. "
-                            f"This config failure intentionally prevented protective-count "
-                            f"D_RISK_GATE demotion."
+                    loud_config_detail = (
+                        _loud_firm_floor_config_detail(
+                            loud_config_gate=loud_config_gate,
+                            gates=hard_gates,
+                            record_top_gate=r.get("top_gate"),
+                            demotion_label="protective-count D_RISK_GATE demotion",
                         )
+                        if loud_config_gate else ""
+                    )
                     findings.append({
                         "kind": "I_SUPPRESSION_DIVERGENCE",
                         "strategy_id": r["strategy_id"],
@@ -4881,6 +4912,8 @@ def _firm_floor_chronic_summary_suffix(parity_records: list[dict]) -> str:
     chronic: list[tuple[int, dict]] = []
     for r in parity_records:
         if r.get("is_bench"):
+            continue
+        if _loud_firm_floor_config_gate(r.get("suppression_gates_fired")):
             continue
         sid = r.get("strategy_id")
         for entry in (r.get("firm_floor_blocks") or []):

@@ -588,6 +588,72 @@ def test_send_daily_signal_parity_summary_body_includes_chronic_suffix(monkeypat
     assert "duration=3600s" in text
 
 
+@pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
+def test_969_daily_summary_and_transport_skip_loud_config_record_chronic_suffix(
+    monkeypatch, config_gate
+):
+    """A row with loud firm-floor config evidence must not also add a lower
+    urgency chronic suffix, but unrelated clean chronic rows remain eligible."""
+    mod = load_post_market_audit_module()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    requests = []
+
+    noisy_loud_config = {
+        "strategy_id": 96901, "is_bench": False,
+        "matched": 0, "signals_emitted_today": 0,
+        "backtest_signals_today": 3, "signals_executed_today": 0,
+        "suppression_gates_fired": {
+            "firm_floor_stale_snapshot": 3,
+            config_gate: 1,
+        },
+        "firm_floor_blocks": [{
+            "reason": "firm_floor_stale_snapshot",
+            "count": 3,
+            "span_secs": 7200.0,
+            "chronic": True,
+        }],
+    }
+    clean_chronic = {
+        "strategy_id": 96902, "is_bench": False,
+        "matched": 0, "signals_emitted_today": 0,
+        "backtest_signals_today": 2, "signals_executed_today": 0,
+        "suppression_gates_fired": {"firm_floor_stale_snapshot": 2},
+        "firm_floor_blocks": [{
+            "reason": "firm_floor_stale_snapshot",
+            "count": 2,
+            "span_secs": 3600.0,
+            "chronic": True,
+        }],
+    }
+    records = [noisy_loud_config, clean_chronic]
+
+    line = mod.build_daily_signal_parity_summary_line(records)
+    assert "firm-floor chronic: 1 strategy/reason" in line
+    assert "sid=96902" in line
+    assert "duration=3600s" in line
+    assert "sid=96901" not in line
+    assert "duration=7200s" not in line
+
+    def _capture_transport(req, timeout=None):
+        requests.append(req)
+        return _StubResponse(status=200, body=b"{}")
+
+    result = mod.send_daily_signal_parity_summary(
+        records, date(2026, 7, 8), transport=_capture_transport
+    )
+
+    assert result is True
+    assert len(requests) == 1
+    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
+    text = body["text"][0]
+    assert "firm-floor chronic: 1 strategy/reason" in text
+    assert "sid=96902" in text
+    assert "duration=3600s" in text
+    assert "sid=96901" not in text
+    assert "duration=7200s" not in text
+
+
 # ────────────────────────────────────────────────────────────────────────
 # Issue #581: session-long risk-gate soft-block demotes Category I → D_RISK_GATE
 # ────────────────────────────────────────────────────────────────────────
@@ -1529,6 +1595,64 @@ def test_969_config_loud_stays_category_i(config_gate):
     assert hard[0]["kind"] == "I_SUPPRESSION_DIVERGENCE"
     assert not any(f["kind"] == "I_DEMOTED_RISK_GATE" for f in findings)
     assert not any("⚠ #969 chronic firm-floor" in ln for ln in lines)
+
+
+def test_969_emitted_gap_mixed_protective_and_loud_config_attribution():
+    """Emitted-but-not-executed hard findings use count-dominant loud config
+    attribution when a config failure prevents explainable demotion."""
+    mod = load_post_market_audit_module()
+    sid = 96910
+    log_info = {
+        "signal_emit_by_strategy": {sid: 3},
+        "suppression_gates_by_strategy": {
+            sid: {
+                "firm_floor_stale_snapshot": 3,
+                "firm_floor_config_missing": 1,
+                "firm_floor_config_error": 2,
+            },
+        },
+        "firm_floor_span_by_strategy_reason": {
+            (sid, "firm_floor_stale_snapshot"): [
+                datetime(2026, 7, 8, 14, 30, 0),
+                datetime(2026, 7, 8, 15, 30, 0),
+            ],
+        },
+    }
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(sid, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=date(2026, 7, 8),
+            run_backtests=False,
+        )
+
+    assert records[0]["emitted_but_not_executed"] == 3
+    assert records[0]["emitted_gap_explainable"] is False
+    assert records[0]["loud_config_gate_fired"] is True
+    assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
+
+    _lines, findings = mod.render_signal_parity(records)
+
+    hard = [
+        f for f in findings
+        if f["kind"] == "I_SUPPRESSION_DIVERGENCE"
+        and f["subkind"] == "emitted_but_not_executed"
+    ]
+    assert len(hard) == 1
+    assert hard[0]["top_gate"] == "firm_floor_config_error"
+    assert hard[0]["gates"] == {
+        "firm_floor_stale_snapshot": 3,
+        "firm_floor_config_missing": 1,
+        "firm_floor_config_error": 2,
+    }
+    assert "Top gate: firm_floor_config_error." in hard[0]["detail"]
+    assert "Loud firm-floor config failure `firm_floor_config_error`" in hard[0]["detail"]
+    assert "record top_gate remains `firm_floor_stale_snapshot`" in hard[0]["detail"]
+    assert "prevented protective-count explainable demotion" in hard[0]["detail"]
 
 
 @pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
