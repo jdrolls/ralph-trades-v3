@@ -1063,6 +1063,55 @@ def _ff_line(ts: str, sid: int, reason: str) -> str:
     )
 
 
+def test_969_parse_firm_floor_span_uses_real_mt_day_filter(monkeypatch):
+    """Production parser path: do not patch `_line_within_mt_day`.
+
+    2026-07-08 in America/Denver is MDT, so the MT civil day maps to the
+    UTC log window 2026-07-08 06:00:00 through 2026-07-09 05:59:59.xxx.
+    Only the exact start and end-second boundary markers should contribute.
+    """
+    mod = load_post_market_audit_module()
+    sid = 96908
+    target = date(2026, 7, 8)
+    utc_start, utc_end = mod._mt_business_day_utc_range(target)
+    start_s = utc_start.strftime("%Y-%m-%d %H:%M:%S")
+    end_s = utc_end.strftime("%Y-%m-%d %H:%M:%S")
+    just_before = (utc_start - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+    just_after = (utc_end + timedelta(microseconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+
+    assert start_s == "2026-07-08 06:00:00"
+    assert end_s == "2026-07-09 05:59:59"
+    assert just_before == "2026-07-08 05:59:59"
+    assert just_after == "2026-07-09 06:00:00"
+
+    fixture = (
+        _ff_line(just_before, sid, "firm_floor_stale_snapshot")
+        + _ff_line(start_s, sid, "firm_floor_stale_snapshot")
+        + _ff_line(end_s, sid, "firm_floor_stale_snapshot")
+        + _ff_line(just_after, sid, "firm_floor_stale_snapshot")
+    )
+
+    def _fake_run(*_a, **_kw):
+        class _R:
+            returncode = 0
+            stdout = fixture
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+
+    patterns = mod.parse_executor_logs("2026-07-08", target_date=target)
+
+    gates = patterns["suppression_gates_by_strategy"][sid]
+    assert gates["firm_floor_stale_snapshot"] == 2
+    span = patterns["firm_floor_span_by_strategy_reason"][
+        (sid, "firm_floor_stale_snapshot")
+    ]
+    assert span[0] == datetime(2026, 7, 8, 6, 0, 0)
+    assert span[1] == datetime(2026, 7, 9, 5, 59, 59)
+    assert (span[1] - span[0]).total_seconds() == 86399.0
+
+
 def _record(sid, gates, *, ff_blocks=None, bench=False, explainable=None):
     """Mirror of compute_signal_parity's record shape (without compute)."""
     expected_but_not = max(sum(gates.values()), 0)
@@ -1765,3 +1814,112 @@ def test_974_fixture_parse_compute_render_summary_jsonl(tmp_path, monkeypatch):
     )
     assert payload["signal_parity"][0]["firm_floor_blocks"] == records[0]["firm_floor_blocks"]
     assert payload["demoted_to_risk_gate"] == demoted
+
+
+@pytest.mark.parametrize("config_gate", ["firm_floor_config_missing", "firm_floor_config_error"])
+def test_969_fixture_loud_config_parse_compute_render_jsonl_telegram(
+    tmp_path, monkeypatch, config_gate
+):
+    """Production-shaped flow for loud firm-floor config evidence.
+
+    Protective firm-floor markers are chronic and would otherwise cover the
+    expected gap, but a config_missing/config_error marker is a deployment
+    problem. It must stay a true Category I finding all the way through
+    render, JSONL, and HARD Telegram dispatch.
+    """
+    mod = load_post_market_audit_module()
+    sid = 96999
+    target = date(2026, 7, 8)
+    fixture = (
+        _ff_line("2026-07-08 14:30:00", sid, "firm_floor_stale_snapshot")
+        + _ff_line("2026-07-08 15:00:00", sid, config_gate)
+        + _ff_line("2026-07-08 15:00:00", sid, "firm_floor_stale_snapshot")
+        + _ff_line("2026-07-08 15:30:00", sid, "firm_floor_stale_snapshot")
+    )
+
+    def _fake_run(*_a, **_kw):
+        class _R:
+            returncode = 0
+            stdout = fixture
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    with mock.patch.object(
+        mod, "_is_data_fresh_for_strategy", return_value=("fresh", "ok")
+    ):
+        log_info = mod.parse_executor_logs("2026-07-08", target_date=target)
+        records = mod.compute_signal_parity(
+            strats=[_strategy_tuple(sid, "MGC.v.0")],
+            pos_map={},
+            log_info=log_info,
+            bench_strategy_ids=set(),
+            target_date=target,
+            run_backtests=True,
+            bt_entry_counts={sid: 3},
+        )
+
+    assert records[0]["top_gate"] == "firm_floor_stale_snapshot"
+    assert records[0]["loud_config_gate_fired"] is True
+    assert records[0]["expected_gap_explainable"] is False
+    assert records[0]["suppression_gates_fired"] == {
+        "firm_floor_stale_snapshot": 3,
+        config_gate: 1,
+    }
+    assert records[0]["firm_floor_blocks"] == [{
+        "reason": "firm_floor_stale_snapshot",
+        "count": 3,
+        "span_secs": 3600.0,
+        "chronic": True,
+    }]
+
+    lines, findings = mod.render_signal_parity(records)
+    true_category_i = [
+        f for f in findings if f.get("kind") == "I_SUPPRESSION_DIVERGENCE"
+    ]
+    demoted = [f for f in findings if f.get("kind") == "I_DEMOTED_RISK_GATE"]
+
+    assert len(true_category_i) == 1
+    hard = true_category_i[0]
+    assert hard["subkind"] == "expected_but_not_emitted"
+    assert hard["top_gate"] == config_gate
+    assert hard["gates"] == {
+        "firm_floor_stale_snapshot": 3,
+        config_gate: 1,
+    }
+    assert f"Loud firm-floor config failure `{config_gate}`" in hard["detail"]
+    assert "record top_gate remains `firm_floor_stale_snapshot`" in hard["detail"]
+    assert "intentionally prevented protective-count D_RISK_GATE demotion" in hard["detail"]
+    assert demoted == []
+    assert any("CATEGORY I" in ln for ln in lines)
+    assert not any("chronic firm-floor" in ln for ln in lines)
+
+    expected_jsonl = _redirect_signal_parity_jsonl(tmp_path, monkeypatch)
+    out = mod.write_signal_parity_jsonl(records, true_category_i, target)
+    assert Path(out) == expected_jsonl
+    payload = json.loads(expected_jsonl.read_text().splitlines()[-1])
+    assert payload["category_i_findings"] == true_category_i
+    assert payload["demoted_to_risk_gate"] == []
+    assert payload["category_i_findings"][0]["top_gate"] == config_gate
+    assert payload["category_i_findings"][0]["gates"] == hard["gates"]
+    assert payload["category_i_findings"][0]["detail"] == hard["detail"]
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "real_bot_token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    requests = []
+
+    def _capture_transport(req, timeout=None):
+        requests.append(req)
+        return _StubResponse(status=200, body=b"{}")
+
+    assert mod.send_hard_telegram_alert(
+        true_category_i, target, transport=_capture_transport
+    ) is True
+    assert len(requests) == 1
+    body = urllib.parse.parse_qs(requests[0].data.decode("utf-8"))
+    assert body["chat_id"] == ["123"]
+    text = body["text"][0]
+    assert f"Strategy {sid}: live engine missed 3 signal(s)" in text
+    assert f"Loud firm-floor config failure `{config_gate}`" in text
+    assert "record top_gate remains `firm_floor_stale_snapshot`" in text
+    assert "intentionally prevented protective-count D_RISK_GATE demotion" in text
